@@ -801,6 +801,7 @@ fn des_capture() {
                             raw_z: vte & (1 << 9) != 0,
                         };
                         let key = Key {
+                            rectangles: false,
                             gs: program_at(&dir, &gs),
                             ps: ps
                                 .as_ref()
@@ -812,6 +813,7 @@ fn des_capture() {
                                 3 => MTLPixelFormat::Depth32Float,
                                 _ => MTLPixelFormat::Invalid,
                             },
+                            stencil: MTLPixelFormat::Invalid,
                             blends,
                             masks,
                         };

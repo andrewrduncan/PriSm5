@@ -47,15 +47,29 @@ impl Hash for Program {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
+    rectangles: bool,
     gs: Program,
     ps: Program,
     shader: Graphics,
     formats: [MTLPixelFormat; 8],
     depth: MTLPixelFormat,
+    stencil: MTLPixelFormat,
     blends: [u32; 8],
     masks: u32,
+}
+
+// Preserve the persistent archive identity of existing triangle pipelines.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut key = f.debug_struct("Key");
+        if self.rectangles { key.field("rectangles", &true); }
+        key.field("gs", &self.gs).field("ps", &self.ps).field("shader", &self.shader)
+            .field("formats", &self.formats).field("depth", &self.depth);
+        if self.stencil != MTLPixelFormat::Invalid { key.field("stencil", &self.stencil); }
+        key.field("blends", &self.blends).field("masks", &self.masks).finish()
+    }
 }
 
 #[derive(Clone)]
@@ -68,22 +82,22 @@ struct Compiled {
 #[derive(Default)]
 pub(super) struct Cache {
     pipelines: HashMap<Key, Arc<OnceLock<Result<Compiled, String>>>>,
-    depth: HashMap<u32, DepthState>,
+    depth: HashMap<[u32; 4], DepthState>,
 }
 
 pub(super) struct Pass {
-    targets: [Option<Target>; 9],
+    targets: [Option<Target>; 10],
     encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
     copies: Vec<CopyImage>,
     dynamic: Option<Dynamic>,
     pipeline: Option<RenderPipeline>,
     pipeline_key: Option<Key>,
     compiled: Option<Compiled>,
-    depth_key: Option<u32>,
+    depth_key: Option<[u32; 4]>,
     depth: Option<DepthState>,
     bound_regions: Option<Buffer>,
     state: Option<guest_gpu::worklist::StateId>,
-    generations: [Option<u64>; 9],
+    generations: [Option<u64>; 10],
 }
 
 #[derive(Clone, Copy)]
@@ -237,9 +251,6 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
 // DB_* bases, sizes, formats and swizzle: runtime gpu/exec/draw.rs depth_surface.
 fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     let z = ctx(0x28040);
-    if ctx(0x28044) & 1 != 0 || ctx(0x28800) & 1 != 0 {
-        return Err("stencil".into());
-    }
     let (format, bytes) = match z & 3 {
         0 => return Ok(None),
         1 => (MTLPixelFormat::Depth16Unorm, 2),
@@ -271,6 +282,51 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
         class: 0,
         permutation: [0, 1, 2, 3],
     }))
+}
+
+fn stencil(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
+    let info = ctx(0x28044);
+    if info & 1 == 0 { return Ok(None); }
+    if ctx(0x28040) & (1 << 29) != 0 && info & (1 << 31) == 0 {
+        return Err("HTILE stencil".into());
+    }
+    if ctx(0x28008) != 0 || (info >> 16) & 15 != 0 {
+        return Err("stencil mip or slice".into());
+    }
+    let addr = |lo, hi| u64::from(ctx(lo)) << 8 | u64::from(ctx(hi) & 255) << 40;
+    let address = addr(0x2804c, 0x2806c);
+    if address != addr(0x28054, 0x28074) {
+        return Err("different stencil read/write bases".into());
+    }
+    let size = ctx(0x2801c);
+    Ok(Some(Target {
+        address, width: (size & 0x3fff) + 1, height: ((size >> 16) & 0x3fff) + 1,
+        format: MTLPixelFormat::Stencil8, bytes: 1, swizzle: (info >> 4) & 31,
+        class: 1, permutation: [0, 1, 2, 3],
+    }))
+}
+
+fn stencil_state(ops: u32, compare: u32, refs: u32) -> Result<Retained<MTLStencilDescriptor>, String> {
+    let op = |value| Ok(match value & 15 {
+        0 => MTLStencilOperation::Keep,
+        1 => MTLStencilOperation::Zero,
+        3 => MTLStencilOperation::Replace,
+        4 if (refs >> 24) & 255 == refs & 255 => MTLStencilOperation::Replace,
+        5 => MTLStencilOperation::IncrementClamp,
+        6 => MTLStencilOperation::DecrementClamp,
+        7 => MTLStencilOperation::Invert,
+        8 => MTLStencilOperation::IncrementWrap,
+        9 => MTLStencilOperation::DecrementWrap,
+        _ => return Err("unsupported stencil operation".to_string()),
+    });
+    let desc = MTLStencilDescriptor::new();
+    desc.setStencilCompareFunction(MTLCompareFunction((compare & 7) as usize));
+    desc.setStencilFailureOperation(op(ops)?);
+    desc.setDepthStencilPassOperation(op(ops >> 4)?);
+    desc.setDepthFailureOperation(op(ops >> 8)?);
+    desc.setReadMask((refs >> 8) & 255);
+    desc.setWriteMask((refs >> 16) & 255);
+    Ok(desc)
 }
 
 fn texture(
@@ -332,6 +388,7 @@ fn texture(
         slices: 1,
         base_slice: 0,
         volume: false,
+        compressed_extent: None,
         bytes: t.bytes as usize,
         alpha: 0,
         written: true,
@@ -382,6 +439,7 @@ fn mesh_descriptor(
         key.shader.mesh_threads as usize,
         key.formats,
         key.depth,
+        key.stencil,
         key.blends,
         key.masks,
     )
@@ -392,6 +450,7 @@ pub(super) fn descriptor_for_archive(
     threads: usize,
     formats: [MTLPixelFormat; 8],
     depth: MTLPixelFormat,
+    stencil: MTLPixelFormat,
     blends: [u32; 8],
     masks: u32,
 ) -> Result<Retained<MTLMeshRenderPipelineDescriptor>, String> {
@@ -408,6 +467,7 @@ pub(super) fn descriptor_for_archive(
     }
     desc.setMaxTotalThreadsPerMeshThreadgroup(threads);
     desc.setDepthAttachmentPixelFormat(depth);
+    desc.setStencilAttachmentPixelFormat(stencil);
     for i in 0..8 {
         let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
         a.setPixelFormat(formats[i]);
@@ -531,7 +591,7 @@ fn compile_source(
             .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?,
     };
     if let Some(a) = archive.as_mut().filter(|_| indexed) {
-        a.record(&archive::state_key(key), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.blends, key.masks));
+        a.record(&archive::state_key(key), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} stencil={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.stencil, key.blends, key.masks));
     }
     Ok(Compiled {
         pipeline,
@@ -610,7 +670,9 @@ impl MetalGpu {
         if ctx(0x28be0) & 7 != 0 {
             return Err("MSAA".into());
         }
-        let topology = uc(0x242) & 63;
+        let primitive = uc(0x242) & 63;
+        let rectangles = matches!(primitive, 7 | 17);
+        let topology = if rectangles { 4 } else { primitive };
         if !matches!(topology, 4 | 6) {
             let name = match topology {
                 1 => "point list",
@@ -637,6 +699,7 @@ impl MetalGpu {
         } else {
             wave
         };
+        if rectangles && group_size > 192 { return Err("rectangle subgroup exceeds mesh capacity".into()); }
         let mesh_threads = group_size.div_ceil(wave) * wave;
         let control = list.control(work.state);
         let index_size = if matches!(draw, Draw::Auto { .. }) {
@@ -678,24 +741,29 @@ impl MetalGpu {
         if index_size != 0 && topology == 6 && ctx(0x28a94) & 1 != 0 {
             return Err("primitive restart".into());
         }
-        let mut targets = [None; 9];
+        let mut targets = [None; 10];
+        let active_colors = ctx(0x28238) & ctx(0x2823c);
         for i in 0..8 {
-            targets[i] = color(&ctx, i as u32)?;
+            if (active_colors >> (i * 4)) & 15 != 0 {
+                targets[i] = color(&ctx, i as u32)?;
+            }
         }
-        targets[8] = depth(&ctx)?;
-        let (width, height) = targets
+        // A bound but disabled depth/stencil attachment has no effect on the draw.
+        if ctx(0x28800) & 0xe != 0 || ctx(0x2880c) & 1 != 0 { targets[8] = depth(&ctx)?; }
+        if ctx(0x28800) & 1 != 0 { targets[9] = stencil(&ctx)?; }
+        let target_extent = targets
             .iter()
             .flatten()
             .map(|t| (t.width, t.height))
-            .reduce(|(w, h), (tw, th)| (w.min(tw), h.min(th)))
-            .ok_or("no render targets")?;
+            .reduce(|(w, h), (tw, th)| (w.min(tw), h.min(th)));
         let mode = ctx(0x28814);
         if mode & 3 == 3 {
             return Ok(());
         }
-        if mode & 0x18 != 0 {
-            return Err("polygon fill mode".into());
-        }
+        // POLY_MODE enables the selected primitive type. A selected
+        // triangle is still filled, even when this register is nonzero.
+        let fill = if mode & 0x18 == 0 { 2 } else if mode & 1 != 0 { (mode >> 8) & 7 } else { (mode >> 5) & 7 };
+        if fill != 2 { return Err(format!("polygon fill type {fill}")); }
         let vte = ctx(0x28818);
         if ctx(0x28b70) & 1 != 0 {
             return Err("alpha to coverage".into());
@@ -719,6 +787,18 @@ impl MetalGpu {
         let (zs, zo) = (f(0x2844c), f(0x28450));
         if ![xs, xo, ys, yo, zs, zo].iter().all(|x| x.is_finite()) || xs == 0. || ys == 0. {
             return Err("invalid viewport".into());
+        }
+        // Attachmentless passes can execute shader memory writes. Their
+        // raster extent comes from the guest screen scissor and viewport.
+        let (width, height) = target_extent.unwrap_or_else(|| {
+            let br = ctx(0x28034);
+            let w = br & 0xffff;
+            let h = br >> 16;
+            (if w != 0 { w } else { (xo + xs.abs()).ceil().clamp(1., 16384.) as u32 },
+             if h != 0 { h } else { (yo + ys.abs()).ceil().clamp(1., 16384.) as u32 })
+        });
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err("attachmentless draw extent".into());
         }
         let gl_depth = ctx(0x28810) & (1 << 19) == 0;
         let (z0, z1) = if vte & 0x30 == 0x30 {
@@ -766,7 +846,7 @@ impl MetalGpu {
         if x1 <= x0 || y1 <= y0 {
             return Ok(());
         }
-        if span.render.as_ref().is_none_or(|p| {
+        if target_extent.is_none() || span.render.as_ref().is_none_or(|p| {
             !p.targets
                 .iter()
                 .zip(targets.iter())
@@ -794,7 +874,7 @@ impl MetalGpu {
             return Err("unmapped indices".into());
         }
         let mut target_ranges = Vec::<Range<u64>>::new();
-        let mut generations = [None; 9];
+        let mut generations = [None; 10];
         for (i, target) in targets.iter().enumerate() {
             let Some(t) = target else {
                 continue;
@@ -900,6 +980,7 @@ impl MetalGpu {
             raw_z: vte & (1 << 9) != 0,
         };
         let key = Key {
+            rectangles,
             gs,
             ps,
             shader,
@@ -907,6 +988,7 @@ impl MetalGpu {
                 targets[i].map_or(MTLPixelFormat::Invalid, |t| t.format)
             }),
             depth: targets[8].map_or(MTLPixelFormat::Invalid, |t| t.format),
+            stencil: targets[9].map_or(MTLPixelFormat::Invalid, |t| t.format),
             blends: std::array::from_fn(|i| {
                 if targets[i].is_some() {
                     ctx(0x28780 + 4 * i as u32)
@@ -949,7 +1031,8 @@ impl MetalGpu {
                                             return Ok(compiled);
                                         }
                                     }
-                                    let source = shader_msl::translate_graphics(
+                                    let translate = if key.rectangles { shader_msl::translate_rectangles } else { shader_msl::translate_graphics };
+                                    let source = translate(
                                         &key.gs.words,
                                         &key.ps.words,
                                         &key.shader,
@@ -972,19 +1055,20 @@ impl MetalGpu {
                 })
                 .clone()?
         };
-        let d = if targets[8].is_some() {
-            ctx(0x28800)
-        } else {
-            0
-        };
+        let d = (if targets[8].is_some() { ctx(0x28800) & !1 } else { 0 })
+            | (if targets[9].is_some() { ctx(0x28800) & !0xe } else { 0 });
+        let sctl = if targets[9].is_some() { ctx(0x2842c) } else { 0 };
+        let front_ref = if targets[9].is_some() { ctx(0x28430) } else { 0 };
+        let back_ref = if d & (1 << 7) != 0 { ctx(0x28434) } else { front_ref };
+        let depth_key = [d, sctl, front_ref, back_ref];
         if d & 8 != 0 {
             return Err("depth bounds".into());
         }
-        let ds = if let Some(pass) = span.render.as_ref().filter(|p| p.depth_key == Some(d)) {
+        let ds = if let Some(pass) = span.render.as_ref().filter(|p| p.depth_key == Some(depth_key)) {
             pass.depth.as_ref().ok_or("missing depth state")?.clone()
         } else {
             let mut cache = self.graphics.lock().unwrap();
-            if let Some(ds) = cache.depth.get(&d) {
+            if let Some(ds) = cache.depth.get(&depth_key) {
                 ds.clone()
             } else {
                 let desc = MTLDepthStencilDescriptor::new();
@@ -994,11 +1078,17 @@ impl MetalGpu {
                 } else {
                     MTLCompareFunction::Always
                 });
+                if targets[9].is_some() {
+                    let front = stencil_state(sctl, d >> 8, front_ref)?;
+                    let back = if d & (1 << 7) != 0 { stencil_state(sctl >> 12, d >> 20, back_ref)? } else { front.clone() };
+                    desc.setFrontFaceStencil(Some(&front));
+                    desc.setBackFaceStencil(Some(&back));
+                }
                 let ds = self
                     .device
                     .newDepthStencilStateWithDescriptor(&desc)
                     .ok_or("depth state allocation")?;
-                cache.depth.insert(d, ds.clone());
+                cache.depth.insert(depth_key, ds.clone());
                 ds
             }
         };
@@ -1098,14 +1188,20 @@ impl MetalGpu {
             let desc = MTLRenderPassDescriptor::new();
             desc.setRenderTargetWidth(width as usize);
             desc.setRenderTargetHeight(height as usize);
+            if target_extent.is_none() { desc.setDefaultRasterSampleCount(1); }
             let mut copies = Vec::new();
             for (i, target) in targets.iter().enumerate() {
                 let Some(t) = target else {
                     continue;
                 };
-                let (tex, copy) = texture(&self.device, &regions, *t, i == 8)?;
+                let (tex, copy) = texture(&self.device, &regions, *t, i >= 8)?;
                 if i == 8 {
                     let a = desc.depthAttachment();
+                    a.setTexture(Some(&tex));
+                    a.setLoadAction(MTLLoadAction::Load);
+                    a.setStoreAction(MTLStoreAction::Store);
+                } else if i == 9 {
+                    let a = desc.stencilAttachment();
                     a.setTexture(Some(&tex));
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
@@ -1223,7 +1319,8 @@ impl MetalGpu {
             enc.setDepthStencilState(Some(&ds));
             pass.depth = Some(ds);
         }
-        pass.depth_key = Some(d);
+        pass.depth_key = Some(depth_key);
+        if targets[9].is_some() { enc.setStencilFrontReferenceValue_backReferenceValue(front_ref & 255, back_ref & 255); }
         if pass
             .bound_regions
             .as_ref()

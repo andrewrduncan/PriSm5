@@ -1084,6 +1084,8 @@ fn mesh_triangle() {
         "depth_only",
         "mrtz",
         "stencil_export",
+        "stencil_test",
+        "attachmentless",
         "tiled",
         "image",
         "sample",
@@ -1095,7 +1097,7 @@ fn mesh_triangle() {
         "compressed",
         "mask",
         "boundary",
-        "unsupported_rect",
+        "rectangle",
         "unsupported_msaa",
         "unsupported_tess",
         "unsupported_streamout",
@@ -1162,6 +1164,10 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     // Vertex ID selects a float4 from a guest buffer.
     gs.mubuf("buffer_load_dwordx4", 10, 5, 8, I(0), 0, false, true);
     gs.sopp("s_waitcnt", 0);
+    if scenario == "attachmentless" {
+        gs.vop1("v_mov_b32", 20, L(0x12345678));
+        gs.mubuf("buffer_store_dword", 20, 5, 8, I(0), 0, false, true);
+    }
     if scenario == "lds" {
         gs.vop2("v_lshlrev_b32", 16, I(2), 5);
         gs.ds("ds_write_b32", 0, 16, 10, 0, 0);
@@ -1607,7 +1613,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             255
         } else if scenario == "mrt8" {
             u32::MAX
-        } else if scenario == "depth_only" {
+        } else if matches!(scenario, "depth_only" | "attachmentless") {
             0
         } else if scenario == "mask" {
             1
@@ -1622,7 +1628,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             255
         } else if scenario == "mrt8" {
             u32::MAX
-        } else if scenario == "depth_only" {
+        } else if matches!(scenario, "depth_only" | "attachmentless") {
             0
         } else {
             15
@@ -1713,13 +1719,24 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         c(&mut b, 0x2801c, 63 | 63 << 16);
         c(&mut b, 0x28800, 6 | (1 << 4));
     }
+    if scenario == "stencil_test" {
+        c(&mut b, 0x28044, 1);
+        c(&mut b, 0x2804c, (depth >> 8) as u32);
+        c(&mut b, 0x2806c, (depth >> 40) as u32);
+        c(&mut b, 0x28054, (depth >> 8) as u32);
+        c(&mut b, 0x28074, (depth >> 40) as u32);
+        c(&mut b, 0x2801c, 63 | 63 << 16);
+        c(&mut b, 0x28800, 1 | (7 << 8));
+        c(&mut b, 0x2842c, 3 << 4);
+        c(&mut b, 0x28430, 7 | (255 << 8) | (255 << 16));
+    }
     set(
         &mut b,
         Bank::Uconfig,
         0x242,
         &[if strip {
             6
-        } else if scenario == "unsupported_rect" {
+        } else if scenario == "rectangle" {
             17
         } else {
             4
@@ -1835,7 +1852,6 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     eprintln!("{scenario}: {status}");
     if scenario.starts_with("unsupported_") {
         let reason = match scenario {
-            "unsupported_rect" => "rectangle list",
             "unsupported_msaa" => "MSAA",
             "unsupported_tess" => "tessellation",
             "unsupported_streamout" => "streamout",
@@ -1864,6 +1880,11 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     } else {
         assert!(status.contains("1 render passes"), "{scenario}: {status}");
     }
+    if scenario == "attachmentless" {
+        for i in 0..vertex_count as usize {
+            assert_eq!(unsafe { *((vertex_address as *const u32).add(i * 4)) }, 0x12345678);
+        }
+    }
     let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, 64 * 64) };
     let layout = tiling::layout(
         if matches!(scenario, "tiled" | "boundary") {
@@ -1881,7 +1902,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     // Interpolated unorm channel values allow one LSB for rasterizer precision.
     for y in 0..64 {
         for x in 0..64 {
-            let inside = if strip {
+            let inside = if strip || scenario == "rectangle" {
                 x >= 16 && x < 48 && y >= 16 && y < 48
             } else if scenario == "instances" {
                 y >= 16 && ((x < 32 && x + y < 47) || (x >= 32 && x + y < 79))
@@ -1895,7 +1916,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 && (scenario != "scissor" || (x >= 24 && x < 40 && y >= 20 && y < 40));
             let expected = if scenario == "mask" {
                 if inside { 0x112233ff } else { 0x11223344 }
-            } else if !inside || scenario == "depth_only" {
+            } else if !inside || matches!(scenario, "depth_only" | "attachmentless") {
                 0
             } else if scenario == "blend" {
                 0x60008040
@@ -1953,6 +1974,10 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                     },
                     "depth ({x},{y})"
                 );
+            }
+            if scenario == "stencil_test" {
+                let value = unsafe { *((depth as *const u8).add(y * 256 + x)) };
+                assert_eq!(value, if inside { 7 } else { 0 }, "stencil ({x},{y})");
             }
             if scenario == "depth16" {
                 let z = unsafe { *((depth as *const u16).add(y * 128 + x)) };

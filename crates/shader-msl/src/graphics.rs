@@ -68,6 +68,23 @@ pub fn translate_graphics(
     ps: &[u32],
     spec: &Graphics,
 ) -> Result<GraphicsMsl, Unsupported> {
+    translate_graphics_impl(gs, ps, spec, false)
+}
+
+pub fn translate_rectangles(
+    gs: &[u32],
+    ps: &[u32],
+    spec: &Graphics,
+) -> Result<GraphicsMsl, Unsupported> {
+    translate_graphics_impl(gs, ps, spec, true)
+}
+
+fn translate_graphics_impl(
+    gs: &[u32],
+    ps: &[u32],
+    spec: &Graphics,
+    rectangles: bool,
+) -> Result<GraphicsMsl, Unsupported> {
     if spec.gs_user_sgprs > 32 || spec.ps_user_sgprs > 32 || spec.gs_lds_bytes > 32768 {
         return Err(feature("graphics register allocation"));
     }
@@ -347,6 +364,22 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
     if !vertex_channels.is_empty() {
         source.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     }
+    if rectangles {
+        if mixed_bary || !vertex_channels.is_empty() {
+            return Err(feature("rectangle per-vertex interpolation"));
+        }
+        source = source.replace("mesh<Vertex, Primitive, MESH_THREADS, MESH_THREADS, topology::triangle>", "mesh<Vertex, Primitive, 256, 128, topology::triangle>");
+        source.push_str("threadgroup Vertex corners[MESH_THREADS]; corners[tid]=vert; threadgroup_barrier(mem_flags::mem_threadgroup); if(np>64) np=0; if(tid==0) out.set_primitive_count(np*2); if(tid<np) { uint3 ix=uint3(prim&511,(prim>>10)&511,(prim>>20)&511); if((prim>>31)||any(ix>=nv)) ix=uint3(0); Vertex a=corners[ix.x], b=corners[ix.y], c=corners[ix.z]; float2 p0=a.position.xy/a.position.w, p1=b.position.xy/b.position.w, p2=c.position.xy/c.position.w; float3 d=float3(dot(p1-p2,p1-p2),dot(p2-p0,p2-p0),dot(p0-p1,p0-p1)); if(d.y>d.x && d.y>d.z) { Vertex t=a; a=b; b=c; c=t; } else if(d.z>d.x && d.z>d.y) { Vertex t=a; a=c; c=b; b=t; } Vertex fourth=a; fourth.position=b.position+c.position-a.position; ");
+        for (i, &input) in spec.ps_inputs.iter().enumerate() {
+            if input & 32 == 0 {
+                writeln!(source, "fourth.a{i}=b.a{i}+c.a{i}-a.a{i};").unwrap();
+                if mixed[i] {
+                    writeln!(source, "fourth.al{i}=b.al{i}+c.al{i}-a.al{i};").unwrap();
+                }
+            }
+        }
+        source.push_str("uint base=tid*4; out.set_vertex(base,a); out.set_vertex(base+1,b); out.set_vertex(base+2,c); out.set_vertex(base+3,fourth); uint k=tid*6; out.set_index(k,base); out.set_index(k+1,base+1); out.set_index(k+2,base+2); out.set_index(k+3,base+2); out.set_index(k+4,base+1); out.set_index(k+5,base+3); } }\n");
+    } else {
     source.push_str("if(tid<nv) out.set_vertex(tid,vert); if(tid==0) out.set_primitive_count(np); if(tid<np) { uint3 ix=uint3(prim&511,(prim>>10)&511,(prim>>20)&511); if((prim>>31)||any(ix>=nv)) ix=uint3(0); for(uint k=0;k<3;k++) out.set_index(tid*3+k,ix[k]);");
     if mixed_bary || !vertex_channels.is_empty() {
         source.push_str("Primitive p; ");
@@ -359,6 +392,7 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
         source.push_str("out.set_primitive(tid,p);");
     }
     source.push_str("} }\n");
+    }
     registers::lower(&mut source, register_start);
     if !ps.is_empty() {
         let register_start = source.len();

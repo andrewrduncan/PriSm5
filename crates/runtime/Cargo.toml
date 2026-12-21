@@ -15,9 +15,9 @@ name = "prism5"
 path = "src/main.rs"
 
 [features]
-# No effect since the Metal backend moved to crates/backend-metal (ARCH-SPEC M1, 2026-12-20);
-# kept so scripts/package-unix.sh's macOS line still parses until the Mac agent wires its crate.
-metal = []
+# Metal is selected on macOS. The dependency is target-specific.
+default = ["metal"]
+metal = ["dep:backend-metal"]
 
 [dependencies]
 platform = { path = "../platform" }
@@ -110,6 +110,8 @@ sdl3 = { version = "0.22", features = ["ash", "use-pkg-config"] }
 backend-amd = { path = "../backend-amd" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+backend-metal = { path = "../backend-metal", optional = true }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-graphics", "objc2-core-foundation"] }
 sdl3 = { version = "0.22", features = ["ash", "build-from-source-static"] }
 # The Metal backend (gpu::hal::metal): Metal through objc2, SPIR-V to MSL through SPIRV-Cross.
 objc2 = "0.6"

@@ -22,6 +22,7 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // (The native backend runs on work lists only, ARCH-SPEC §13.)
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
         if std::env::var("DS_WORK_LISTS").ok().as_deref() != Some("1") && !super::backend::native() {
             return false;
         }
@@ -130,6 +131,14 @@ impl Host for Guest {
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        for work in list.work() {
+            match work.node.op {
+                Op::Draw(_) => { cp::DRAWS.fetch_add(1, Ordering::Relaxed); }
+                Op::Dispatch(_) => { cp::DISPATCHES.fetch_add(1, Ordering::Relaxed); }
+                _ => {}
+            }
+        }
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         self.last = Some(self.backend.submit(self.queue, list));
         if ends_frame {

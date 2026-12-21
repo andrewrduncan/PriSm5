@@ -1,0 +1,137 @@
+//! macOS host for the guest-work Metal recorder.
+use backend_metal::{
+    cp::Guest,
+    engine::{MetalBackend, MetalHost},
+    metal::{DisplayFormat, DisplaySurface, MetalGpu},
+};
+use gpu_backend::{Backend, FlipItem, PresentResult};
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_quartz_core::CAMetalLayer;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+static GPU: std::sync::OnceLock<Arc<MetalGpu>> = std::sync::OnceLock::new();
+static LAYER: AtomicUsize = AtomicUsize::new(0);
+struct Host(String);
+impl Guest for Host {
+    fn valid(&self, address: u64, bytes: u64) -> bool {
+        super::super::cp::guest_readable(address, bytes)
+    }
+    fn gpu_clock(&self) -> u64 {
+        super::super::cp::gpu_clock()
+    }
+}
+impl MetalHost for Host {
+    fn metal_title_id(&self) -> Option<&str> {
+        Some(&self.0)
+    }
+    fn metal_display(&self, flip: &FlipItem) -> Option<DisplaySurface> {
+        let a = crate::hle::libs::videoout::metal_attributes(flip.attribute_set)?;
+        let format = match a.pixel_format {
+            0x8100000022000000 => DisplayFormat::Bgra8Srgb,
+            0x8100070422000000 => DisplayFormat::A2R10G10B10,
+            _ => {
+                crate::warn!("Metal: unsupported display format {:#x}", a.pixel_format);
+                return None;
+            }
+        };
+        Some(DisplaySurface {
+            width: a.width,
+            height: a.height,
+            pitch: a.pitch,
+            swizzle: if a.tiling == 0 { 10 } else { 0 },
+            format,
+        })
+    }
+    fn metal_layer(&self) -> Option<Retained<CAMetalLayer>> {
+        unsafe { Retained::retain(LAYER.load(Ordering::Acquire) as *mut CAMetalLayer) }
+    }
+    fn present(&self, _: &FlipItem) -> PresentResult {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 {
+            crate::warn!("Metal: missing display attributes (1 refused present)");
+        }
+        PresentResult::Failed
+    }
+    fn refuse(&self, reason: &str) -> ! {
+        crate::error!("Metal: refused work (1 fatal refusal): {reason}");
+        crate::log::flush();
+        unsafe { libc::_exit(3) }
+    }
+}
+
+pub fn install(title: &str) -> Result<(), String> {
+    let title = if matches!(title, "PPSA01341" | "PPSA01342") {
+        "des"
+    } else {
+        title
+    };
+    let host = Arc::new(Host(title.into()));
+    let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir())?);
+    let memory = gpu.clone();
+    let backend = Box::leak(Box::new(MetalBackend::with_gpu(
+        host,
+        gpu.clone(),
+        gpu.name(),
+        Box::new(move || memory.memory()),
+    )));
+    GPU.set(gpu).ok();
+    let mut message = String::new();
+    backend.describe(&mut message);
+    crate::info!("{}", message.trim_end());
+    super::install(backend);
+    Ok(())
+}
+
+pub fn window() -> Result<(), String> {
+    let window = super::super::window::create("PriSm5 - Demon's Souls", 1280, 720)?;
+    unsafe {
+        let view = sdl3::sys::metal::SDL_Metal_CreateView(window.hwnd as *mut _);
+        if view.is_null() {
+            return Err("SDL Metal view unavailable".into());
+        }
+        let layer = sdl3::sys::metal::SDL_Metal_GetLayer(view) as *mut AnyObject;
+        if layer.is_null() {
+            return Err("SDL Metal layer unavailable".into());
+        }
+        LAYER.store(layer as usize, Ordering::Release);
+    }
+    resize();
+    Ok(())
+}
+
+pub fn screenshot(flip: &FlipItem, name: &str) -> Result<(), String> {
+    let surface = Host(String::new())
+        .metal_display(flip)
+        .ok_or("display attributes")?;
+    let rgba = GPU
+        .get()
+        .ok_or("Metal device")?
+        .screenshot(flip.address, surface)?;
+    let path = crate::run_dir().ok_or("run directory")?.join(name);
+    std::fs::write(
+        path,
+        super::super::png::encode(surface.width, surface.height, &rgba),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn resize() {
+    if let Some(layer) = Host(String::new()).metal_layer() {
+        let mut size = layer.drawableSize();
+        size.width = super::super::window::CLIENT_W.load(Ordering::Relaxed) as f64;
+        size.height = super::super::window::CLIENT_H.load(Ordering::Relaxed) as f64;
+        if layer.drawableSize() != size {
+            layer.setDrawableSize(size);
+        }
+    }
+}
+
+pub fn flush_archive() {
+    if let Some(gpu) = GPU.get() {
+        gpu.flush_archive();
+    }
+}

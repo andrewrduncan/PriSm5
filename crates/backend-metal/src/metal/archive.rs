@@ -297,6 +297,10 @@ impl Archive {
                             .parse()
                             .ok()?,
                     );
+                    let stencil = entry.split_once("stencil=MTLPixelFormat(")
+                        .and_then(|(_, tail)| tail.split_once(')'))
+                        .and_then(|(value, _)| value.parse().ok())
+                        .map(MTLPixelFormat).unwrap_or(MTLPixelFormat::Invalid);
                     let blends = entry
                         .split_once("blends=[")?
                         .1
@@ -309,7 +313,7 @@ impl Archive {
                         .ok()?;
                     let masks = entry.split_once("masks=")?.1.parse().ok()?;
                     let desc = draw::descriptor_for_archive(
-                        &library, threads, formats, depth, blends, masks,
+                        &library, threads, formats, depth, stencil, blends, masks,
                     )
                     .ok()?;
                     desc.setBinaryArchives(Some(&self.binaries()));

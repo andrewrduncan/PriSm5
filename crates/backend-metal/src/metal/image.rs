@@ -157,13 +157,21 @@ pub(super) fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
         73 | 76 => (P::RGBA32Sint, 2),
         74 | 77 => (P::RGBA32Float, 0),
         1 => (P::R8Unorm, 0),
+        5 => (P::R8Uint, 1),
+        6 => (P::R8Sint, 2),
         14 => (P::RG8Unorm, 0),
         56 => (P::RGBA8Unorm, 0),
+        130 => (P::RGBA8Unorm_sRGB, 0),
+        169 => (P::BC1_RGBA, 0),
+        170 => (P::BC1_RGBA_sRGB, 0),
+        177 => (P::BC5_RGUnorm, 0),
+        178 => (P::BC5_RGSnorm, 0),
         7 => (P::R16Unorm, 0),
         23 => (P::RG16Unorm, 0),
         65 => (P::RGBA16Unorm, 0),
         13 => (P::R16Float, 0),
         29 => (P::RG16Float, 0),
+        36 => (P::RG11B10Float, 0),
         71 => (P::RGBA16Float, 0),
         _ => {
             return Err(format!(
@@ -185,6 +193,7 @@ pub(super) struct CopyImage {
     pub(super) slices: u32,
     pub(super) base_slice: u32,
     pub(super) volume: bool,
+    pub(super) compressed_extent: Option<(u32, u32)>,
     pub(super) bytes: usize,
     pub(super) alpha: u32,
     pub(super) written: bool,
@@ -199,6 +208,9 @@ impl CopyImage {
                 let metal_bytes = if self.bytes == 12 { 16 } else { self.bytes };
                 let row = mip.width as usize * metal_bytes;
                 let mut data = vec![0u8; row * mip.height as usize];
+                let (texel_width, texel_height) = self.compressed_extent.map_or((mip.width, mip.height), |(w, h)| {
+                    ((w >> (self.first + level)).max(1), (h >> (self.first + level)).max(1))
+                });
                 let region = MTLRegion {
                     origin: MTLOrigin {
                         x: 0,
@@ -206,8 +218,8 @@ impl CopyImage {
                         z: if self.volume { slice as usize } else { 0 },
                     },
                     size: MTLSize {
-                        width: mip.width as usize,
-                        height: mip.height as usize,
+                        width: texel_width as usize,
+                        height: texel_height as usize,
                         depth: 1,
                     },
                 };
@@ -462,7 +474,13 @@ impl Cache {
             for (entry, t) in entries.into_iter().enumerate() {
                 let id = ((t[1] >> 20) & 511) as u16;
                 let (format, class) = pixel_format(id)?;
-                let bytes = rdna::format::gfx10(id).unwrap().bytes() as usize;
+                let guest_format = rdna::format::gfx10(id).unwrap();
+                let bytes = guest_format.bytes() as usize;
+                let compressed = guest_format.block;
+                if compressed && (binding.written || !device.supportsBCTextureCompression()) {
+                    return Err("unsupported writable BC image or device BC support".into());
+                }
+                if id == 130 && binding.written { return Err("writable sRGB image".into()); }
                 let width = ((t[1] >> 30) | ((t[2] & 4095) << 2)) + 1;
                 let height = if matches!(binding.dim, 0 | 4) {
                     1
@@ -515,7 +533,15 @@ impl Cache {
                 if max_mip >= (32 - width.max(height).leading_zeros()) as usize {
                     return Err("invalid image mip count".into());
                 }
-                let layout = if bytes == 12 && sw == 0 {
+                let layout = if compressed {
+                    let mut layout = tiling::layout(sw, bytes.trailing_zeros(), width.div_ceil(4), height.div_ceil(4), max_mip as u32 + 1)
+                        .ok_or("compressed image layout")?;
+                    for (level, mip) in layout.mips.iter_mut().enumerate() {
+                        mip.width = (width >> level).max(1).div_ceil(4);
+                        mip.height = (height >> level).max(1).div_ceil(4);
+                    }
+                    layout
+                } else if bytes == 12 && sw == 0 {
                     tiling::linear_96(width, height, max_mip as u32 + 1)
                 } else if bytes == 12 {
                     return Err(format!(
@@ -569,12 +595,12 @@ impl Cache {
                             1
                         });
                     }
-                    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+                    desc.setUsage(if compressed || id == 130 { MTLTextureUsage::ShaderRead } else { MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite });
                     desc.setStorageMode(MTLStorageMode::Shared);
-                    let alignment = device.minimumLinearTextureAlignmentForPixelFormat(format);
+                    let alignment = if compressed || id == 130 { 0 } else { device.minimumLinearTextureAlignmentForPixelFormat(format) };
                     let row = mip.pitch as usize * bytes;
                     let at = offset + mip.offset as usize;
-                    let view = if !array
+                    let view = if !compressed && id != 130 && !array
                         && !volume
                         && sw == 0
                         && bytes != 12
@@ -604,7 +630,21 @@ impl Cache {
                     self.textures.insert(key, pair.clone());
                     pair
                 };
-                let range = address..address + size;
+                // Descriptor extents can cover an entire mip chain even when the
+                // shader accesses a single level. Test the actual selected subresources.
+                let subresources = (base_slice..base_slice + slices).flat_map(|slice| {
+                    let layout = &layout;
+                    (first..first + levels).map(move |level| {
+                        let mip = &layout.mips[level];
+                        let start = address + u64::from(slice) * layout.slice_size + mip.offset;
+                        let bytes = if mip.tail.is_some() {
+                            1u64 << layout.block_log2
+                        } else {
+                            u64::from(mip.pitch) * u64::from(mip.padded_height) * bytes as u64
+                        };
+                        start..start + bytes
+                    })
+                }).collect::<Vec<_>>();
                 let texture_id = texture.gpuResourceID();
                 let private = staging.is_some();
                 if private && !allow_private {
@@ -614,14 +654,13 @@ impl Cache {
                     *id != texture_id
                         && (binding.written || *written)
                         && (private || *other_private)
-                        && range.start < other.end
-                        && other.start < range.end
+                        && subresources.iter().any(|range| range.start < other.end && other.start < range.end)
                 }) {
                     return Err(
                         "unsupported overlapping private image views in one dispatch".into(),
                     );
                 }
-                ranges.push((range, texture_id, binding.written, private));
+                ranges.extend(subresources.into_iter().map(|range| (range, texture_id, binding.written, private)));
                 ids[id_base + class * slots + entry] =
                     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) };
                 if let Some(staging) = staging {
@@ -642,6 +681,7 @@ impl Cache {
                             slices,
                             base_slice,
                             volume,
+                            compressed_extent: compressed.then_some((width, height)),
                             bytes,
                             alpha: if class == 0 { 1.0f32.to_bits() } else { 1 },
                             written: binding.written,

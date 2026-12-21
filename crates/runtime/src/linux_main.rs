@@ -19,10 +19,15 @@ fn shutdown(code: i32) -> ! {
     info!("{}", platform::sparse::status());
     hle::libs::savedata::flush_on_exit();
     gpu::shutdown();
-    gpu::pcache::clear_crash_suspects();
-    gpu::precompile::exact_flush();
-    gpu::trcache::flush();
-    if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    gpu::backend::metal::flush_archive();
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        gpu::pcache::clear_crash_suspects();
+        gpu::precompile::exact_flush();
+        gpu::trcache::flush();
+        if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
+    }
     info!("Linux shutdown complete: status {code}; process-lifetime workers end together");
     log::flush();
     // Guest, Vulkan and SDL workers have process lifetime. libc exit runs DSO finalizers
@@ -118,6 +123,12 @@ static ALLOCATOR: Counted = Counted;
 fn main() {
     // DS_BACKEND: checked here, before any guest initialization; the native backend is opened
     // once the Vulkan device exists (`gpu::backend::native::select`), before the title's GPU work.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "metal" | "auto")) {
+        eprintln!("invalid DS_BACKEND={v}, expected metal or auto");
+        std::process::exit(1);
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
     if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "vulkan" | "native" | "auto")) {
         eprintln!("invalid DS_BACKEND={v}, expected vulkan, native or auto");
         std::process::exit(1);
@@ -248,6 +259,14 @@ fn run() -> Result<(), String> {
     // Hitch diagnostics can run during mapping/unmapping even in CPU-only modes.
     // Publish the clock before any mapping, signal service or GPU worker exists.
     hle::kernel::time::init();
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if prepare.is_some() || prepare_stage.is_some() || precompile.is_some() || platform_check
+        || scatter_check.is_some() || pb_check.is_some() || run_dispatch.is_some() || conformance
+        || e2_spec.is_some() || dispatch_bench || bvh_check.is_some() || compile_bench.is_some()
+        || translation_corpus.is_some()
+    {
+        return Err("Metal startup refused 1 Vulkan-only diagnostic or preparation request".into());
+    }
     if let Some(threads) = prepare {
         if headless || load_only || relay || precompile.is_some() || platform_check || audio_check || write_watch_check || scatter_check.is_some() || run_seconds.is_some() || prepare_stage.is_some() || pb_check.is_some() {
             return Err("--prepare-shaders accepts --app and optional --offscreen only; its children have built-in deadlines".into());
@@ -378,6 +397,8 @@ fn run() -> Result<(), String> {
     let hash = dsconfig::game::executable_hash(&game).map_err(|e| e.to_string())?;
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    gpu::backend::metal::install(&game.id)?;
     mem::reserve_guest_range()?;
     // (Linux's own host heap; macOS keeps the system's, GH-39.)
     #[cfg(target_os = "linux")]
@@ -419,6 +440,8 @@ fn run() -> Result<(), String> {
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     // `--translation-corpus <file>` (ARCH-SPEC M0): every learned spec translated afresh, before
     // anything starts making pipelines ahead.
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
     if let Some(out) = &translation_corpus {
         crate::gpu::hal::init()?;
         shutdown(gpu::precompile::translation_corpus(out));
@@ -470,6 +493,13 @@ fn run() -> Result<(), String> {
         }
         gpu::particles::start(game.source.clone());
         gpu::start_profiler();
+    }
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if !headless && !load_only {
+        gpu::backend::metal::window()?;
+        info!("Metal startup: skipped Vulkan initialization, precompile, capture, particles and profiler (5 subsystems)");
+        start_freeze_watch();
     }
     if let Some(phase) = pb_check { shutdown(gpu::pcache::pb_check(&phase)); }
     // `--compile-bench <min instructions> <max programs>` (`gpu::compbench::run`, with its
@@ -547,6 +577,7 @@ fn run() -> Result<(), String> {
     log::flush();
     if load_only { log::flush(); return Ok(()); }
     // `DS_MEM_POLL` (diagnosis): the range is watched from boot, not only from an `atprobe`.
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
     gpu::exec::start_mem_poll();
     if let Some(path) = &rpc_path {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;

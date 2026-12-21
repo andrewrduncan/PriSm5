@@ -57,7 +57,7 @@ if "backend-amd" in ws:
     # for present and fallback, and brings its private HAL transitively.
     rule("gpu-hal" not in direct["backend-amd"], "backend-amd depends directly on gpu-hal")
     rule("backend-metal" not in reach("backend-amd"), "backend-amd depends on backend-metal")
-rule("backend-metal" not in {d for n in ws for d in reach(n)}, "a workspace crate depends on backend-metal")
+rule("backend-metal" not in {d for n in ws if n != "prism5" for d in reach(n)}, "a workspace crate other than prism5 depends on backend-metal")
 
 if broken:
     print("crate dependency rules broken:\n  " + "\n  ".join(broken))

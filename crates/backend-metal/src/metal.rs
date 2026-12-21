@@ -109,6 +109,7 @@ struct Counts {
     render_passes: u64,
     skipped: BTreeMap<String, u64>,
     unaligned: u64,
+    gpu_ns: u64,
 }
 
 pub struct MetalGpu {
@@ -145,6 +146,7 @@ struct Span {
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     render: Option<draw::Pass>,
     render_images: Vec<image::Bound>,
+    gpu_ns: u64,
 }
 
 impl Span {
@@ -155,6 +157,7 @@ impl Span {
             encoder: None,
             render: None,
             render_images: Vec::new(),
+            gpu_ns: 0,
         }
     }
 
@@ -192,6 +195,7 @@ impl Span {
         if let Some(cb) = self.cb.take() {
             cb.commit();
             cb.waitUntilCompleted();
+            self.gpu_ns += ((cb.GPUEndTime() - cb.GPUStartTime()).max(0.0) * 1e9) as u64;
             self.render_images.clear();
             if cb.status() != MTLCommandBufferStatus::Completed {
                 return Err(format!("GPU command buffer: {:?}", cb.error()));
@@ -332,6 +336,10 @@ impl MetalGpu {
             graphics: Mutex::default(),
             render_active: Mutex::default(),
         })
+    }
+
+    pub fn flush_archive(&self) {
+        if let Some(archive) = &self.archive { archive.lock().unwrap().save(); }
     }
 
     pub fn name(&self) -> String {
@@ -586,6 +594,7 @@ impl Gpu for MetalGpu {
     }
 
     fn mapped(&self, mapping: &MapEvent<'_>) {
+        if mapping.kind == gpu_backend::MappingKind::Reserved { return; }
         let (base, size) = (mapping.range.start, mapping.range.size);
         if base % 16384 != 0 || size % 16384 != 0 || size == 0 {
             self.counts.lock().unwrap().unaligned += 1;
@@ -674,8 +683,8 @@ impl Gpu for MetalGpu {
         let c = self.counts.lock().unwrap();
         let _ = write!(
             out,
-            "{} dispatches, {} draws, {} skipped draws, {} render passes, {} unaligned mappings; skipped {:?}; ",
-            c.dispatches, c.draws, c.skipped_draws, c.render_passes, c.unaligned, c.skipped
+            "{} dispatches, {} draws, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms; skipped {:?}; ",
+            c.dispatches, c.draws, c.skipped_draws, c.render_passes, c.unaligned, c.gpu_ns / 1_000_000, c.skipped
         );
         if let Some(a) = self.archive.as_ref() {
             let a = a.lock().unwrap();
@@ -731,6 +740,7 @@ impl Gpu for MetalGpu {
                     .entry(reason)
                     .or_default() += 1;
             }
+            self.counts.lock().unwrap().gpu_ns += span.gpu_ns;
         });
     }
 }

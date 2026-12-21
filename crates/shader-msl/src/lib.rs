@@ -5,7 +5,7 @@ mod flow;
 mod graphics;
 mod image;
 mod registers;
-pub use graphics::{Graphics, GraphicsMsl, graphics_metadata, translate_graphics};
+pub use graphics::{Graphics, GraphicsMsl, graphics_metadata, translate_graphics, translate_rectangles};
 pub use image::ImageBinding;
 use std::fmt::{self, Write};
 

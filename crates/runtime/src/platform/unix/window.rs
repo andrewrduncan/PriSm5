@@ -94,6 +94,7 @@ impl State {
                 builder.maximized();
             }
         }
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
         builder.vulkan();
         builder.resizable().high_pixel_density();
         if hidden {
@@ -582,6 +583,8 @@ pub fn poll() -> bool {
         let width_changed = CLIENT_W.swap(w, Ordering::Relaxed) != w;
         let height_changed = CLIENT_H.swap(h, Ordering::Relaxed) != h;
         if width_changed || height_changed {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            crate::gpu::backend::metal::resize();
             RESIZED.store(true, Ordering::Release);
         }
         if width_changed || height_changed {

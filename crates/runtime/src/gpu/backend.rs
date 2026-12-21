@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) mod metal;
 #[cfg(target_os = "linux")]
 pub(crate) mod native;
 
@@ -45,7 +47,10 @@ static ACTIVE: OnceLock<&'static dyn Backend> = OnceLock::new();
 pub fn active() -> &'static dyn Backend {
     match ACTIVE.get() {
         Some(b) => *b,
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
         None => &VULKAN,
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        None => panic!("Metal backend not installed"),
     }
 }
 
@@ -83,7 +88,7 @@ pub fn native() -> bool {
 
 /// Makes `b` the process's backend, once.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn install(b: &'static dyn Backend) {
+pub(crate) fn install(b: &'static dyn Backend) {
     if ACTIVE.set(b).is_err() {
         panic!("the GPU backend was selected twice");
     }

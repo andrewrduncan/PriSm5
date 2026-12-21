@@ -366,6 +366,31 @@ impl MetalGpu {
         Ok((cb, used_metalfx))
     }
 
+    /// Read the display conversion into an RGBA8 texture for the runtime screenshot.
+    pub fn screenshot(&self, address: u64, surface: DisplaySurface) -> Result<Vec<u8>, String> {
+        autoreleasepool(|_| {
+            let (w, h) = (surface.width as usize, surface.height as usize);
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm, w, h, false)
+            };
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::RenderTarget);
+            let target = self.device.newTextureWithDescriptor(&desc).ok_or("screenshot texture")?;
+            let (cb, _) = self.encode_present(address, surface, &target, Ticket::global(0), false)?;
+            cb.commit();
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed { return Err("Metal screenshot command failed".into()); }
+            let mut bytes = vec![0u8; w * h * 4];
+            unsafe {
+                target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::new(bytes.as_mut_ptr().cast()).unwrap(), w * 4,
+                    MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } }, 0);
+            }
+            Ok(bytes)
+        })
+    }
+
     pub(super) fn submit_layer(
         self: Arc<Self>,
         address: u64,
