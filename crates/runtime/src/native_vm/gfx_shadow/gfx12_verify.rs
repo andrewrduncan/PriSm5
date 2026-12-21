@@ -65,6 +65,7 @@ struct Verify {
     scratch: Scratch,
     note: String,
     clean_pair: Option<CodePair>,
+    replay_original: bool,
 }
 
 fn verify_n() -> u32 {
@@ -118,9 +119,10 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let pair = replacement.then(|| CodePair::new(d));
     let root = if let Some(pair) = &pair {
         // A live replacement is certified by K successful comparisons of
-        // this exact shader pair in this process, with the real target data.
-        if verify_n() == 0 || verify_fill() {
-            return Err("GFX12 replacement requires real-data verification first".into());
+        // this exact draw in this process. A sentinel comparison is followed
+        // by a real translated replay after the original target is restored.
+        if verify_n() == 0 {
+            return Err("GFX12 replacement requires verification first".into());
         }
         let clean = CLEAN_PAIRS.lock().as_ref().and_then(|p| p.get(pair)).copied().unwrap_or(0);
         if clean >= verify_n() {
@@ -316,14 +318,20 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed, {identity}");
     // A zero-change comparison cannot certify that the shader wrote pixels.
     let clean_pair = if changed > 0 { pair } else { None };
-    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair });
+    let replay_original = replacement && verify_fill();
+    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original });
     Ok(note)
 }
 
 /// Compare the translated draw after the immediate executor has flushed it.
-pub fn verify_after() {
-    let Some(v) = PENDING.lock().take() else { return };
-    let Some(Some(m)) = MIRROR.get() else { return };
+/// Return true only if the original colour image was restored after a
+/// successful sentinel comparison and needs its real translated draw.
+pub fn verify_after() -> bool {
+    let Some(v) = PENDING.lock().take() else { return false };
+    let Some(Some(m)) = MIRROR.get() else {
+        crate::gpu::exec::lose_device();
+        return false;
+    };
     let result = (|| -> Result<String, String> {
         let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
         let mut g = SHADOW.lock();
@@ -405,6 +413,7 @@ pub fn verify_after() {
                 crate::info!("native gfx verify: shader pair certified {count}/{}", verify_n());
             }
             crate::info!("native gfx verify: {s}");
+            v.replay_original
         }
         Err(e) => {
             STOPPED.store(true, Relaxed);
@@ -412,6 +421,7 @@ pub fn verify_after() {
             // in the image. Stop the translated device as well as native work.
             crate::gpu::exec::lose_device();
             crate::info!("native gfx verify: failed: {e}");
+            false
         }
     }
 }
