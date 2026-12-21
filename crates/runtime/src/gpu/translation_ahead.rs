@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const MAX_REFERENCES: usize = 8192;
 const MAX_PENDING: usize = 8;
+const MAX_GRAPHICS_PENDING: usize = MAX_PENDING / 2;
 const MAX_CODE_WORDS: usize = 64 * 1024;
 const MIN_COMPUTE_WORDS: usize = 4096;
 const MIN_GRAPHICS_WORDS: usize = 1024;
@@ -211,29 +212,9 @@ fn enqueue(addr: u64, stage: Stage, source: Source, owned: Option<(u64, &Arc<Vec
         if mode < 2 {
             return;
         }
-        if let Some(i) = s.pending.iter().position(|queued| (queued.candidate.addr, queued.candidate.stage) == program) {
-            s.pending.remove(i);
-        } else if s.pending.len() == MAX_PENDING {
-            if source == Source::Object || stage != Stage::Compute {
-                add(DROPPED, 1);
-                return;
-            }
-            if let Some(dropped) = s.pending.pop_back() {
-                if let Some((hash, _)) = dropped.owned {
-                    if let Some(prior) = s.references.get_mut(&(dropped.candidate.addr, dropped.candidate.stage)) {
-                        if prior.owned_hash == Some(hash) {
-                            prior.owned_hash = None;
-                        }
-                    }
-                }
-            }
-            add(DROPPED, 1);
-        }
         let job = Job { candidate: c, owned: owned.map(|(hash, insts)| (hash, insts.clone())) };
-        if stage != Stage::Compute || source == Source::Object {
-            s.pending.push_back(job);
-        } else {
-            s.pending.push_front(job);
+        if !s.queue(job, source) {
+            return;
         }
         add(QUEUED, 1);
         if s.running {
@@ -408,6 +389,52 @@ fn eligible(vma: &mem::Vma, bytes: usize, stage: Stage) -> bool {
 }
 
 impl State {
+    fn forget_owned(&mut self, job: &Job) {
+        if let Some((hash, _)) = job.owned {
+            let c = job.candidate;
+            if let Some(r) = self.references.get_mut(&(c.addr, c.stage)) {
+                if r.owned_hash == Some(hash) {
+                    r.owned_hash = None;
+                }
+            }
+        }
+    }
+
+    fn queue(&mut self, job: Job, source: Source) -> bool {
+        let c = job.candidate;
+        let graphics = c.stage != Stage::Compute;
+        if let Some(i) = self.pending.iter().position(|j| j.candidate.addr == c.addr && j.candidate.stage == c.stage) {
+            self.pending.remove(i);
+        } else {
+            let full = self.pending.len() >= MAX_PENDING;
+            let graphics_full = self.pending.iter().filter(|j| j.candidate.stage != Stage::Compute).count() >= MAX_GRAPHICS_PENDING;
+            if full || graphics && graphics_full {
+                let victim = if graphics {
+                    None
+                } else {
+                    self.pending.iter().rposition(|j| j.candidate.stage != Stage::Compute)
+                        .or_else(|| (source != Source::Object).then(|| self.pending.len() - 1))
+                };
+                let Some(victim) = victim.and_then(|i| self.pending.remove(i)) else {
+                    self.forget_owned(&job);
+                    add(DROPPED, 1);
+                    return false;
+                };
+                self.forget_owned(&victim);
+                add(DROPPED, 1);
+            }
+        }
+        if graphics {
+            self.pending.push_back(job);
+        } else if source == Source::Object {
+            let i = self.pending.iter().position(|j| j.candidate.stage != Stage::Compute).unwrap_or(self.pending.len());
+            self.pending.insert(i, job);
+        } else {
+            self.pending.push_front(job);
+        }
+        true
+    }
+
     fn push_ready(&mut self, entry: Ready) {
         let bytes = entry.tr.spirv_len().saturating_mul(4);
         let graphics = entry.tr.spec.stage != Stage::Compute;
@@ -427,7 +454,7 @@ impl State {
                 // A graphics hint must not displace a compute result.
                 first.map(|(i, _)| i)
             } else if over_total {
-                Some(0)
+                Some(self.ready.iter().position(|r| r.tr.spec.stage != Stage::Compute).unwrap_or(0))
             } else {
                 break;
             };
@@ -562,6 +589,32 @@ mod tests {
     }
 
     #[test]
+    fn translation_ahead_graphics_queue_leaves_room_for_compute_objects() {
+        let job = |i, stage| Job {
+            candidate: Candidate {
+                addr: mem::GUEST_BASE + i * 256,
+                stage,
+                registration: None,
+                repage: 0,
+                since: Instant::now(),
+            },
+            owned: None,
+        };
+        let mut s = State::default();
+        for i in 0..MAX_GRAPHICS_PENDING as u64 {
+            assert!(s.queue(job(i, Stage::Fragment), Source::Scan));
+        }
+        assert!(!s.queue(job(100, Stage::Vertex), Source::Scan));
+        for i in 0..(MAX_PENDING - MAX_GRAPHICS_PENDING + 1) as u64 {
+            assert!(s.queue(job(200 + i, Stage::Compute), Source::Object));
+        }
+        assert_eq!(s.pending.len(), MAX_PENDING);
+        let first_graphics = s.pending.iter().position(|j| j.candidate.stage != Stage::Compute);
+        assert_eq!(first_graphics, Some(MAX_PENDING - MAX_GRAPHICS_PENDING + 1));
+        assert!(s.pending.iter().skip(first_graphics.unwrap()).all(|j| j.candidate.stage == Stage::Fragment));
+    }
+
+    #[test]
     fn translation_ahead_graphics_respects_the_compute_ready_budget() {
         let code = [0xbf81_0000]; // s_endpgm
         let hash = shaders::hash_words(&code);
@@ -589,7 +642,9 @@ mod tests {
         assert_eq!(s.ready.len(), MAX_READY);
         assert!(s.take_exact((hash, 100), &fragment.spec).is_none());
         assert!(s.take_exact((hash, 101), &compute.spec).is_none());
-        assert!(s.take_exact((hash, 101), &fragment.spec).is_some());
+        s.push_ready(ready(102, compute.clone()));
+        assert!(s.take_exact((hash, 101), &fragment.spec).is_none());
+        assert!(s.take_exact((hash, 1), &compute.spec).is_some());
     }
 
     #[test]
