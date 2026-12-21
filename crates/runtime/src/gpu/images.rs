@@ -7086,6 +7086,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
+    // Non-legacy attachment groups may register a mapping ticket under
+    // exclusion. Never wait for BATCHED under those MEM/IMAGES guards.
     if !legacy || sibling_pair.is_some() || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
     else { flush_uploads(); }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
@@ -7792,6 +7794,9 @@ impl NativePieceLease<'_> {
         data.mapping_registration = Some(reservation.register_mapping(ticket).ok_or("piece mapping ticket registration failed")?);
         let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
         let data = self.data.take().unwrap();
+        // Invalidate memoized handles before permitting disjoint recording.
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         super::vk::image_export::set_active(false);
         drop(self.cache.take());
         Ok(QueuedNativePieceHandback { data, acquire, written })
