@@ -171,10 +171,13 @@ pub(super) fn spawn() -> Result<bool, String> {
 }
 
 fn wait_for_parent() -> Result<(), String> {
-    if std::fs::read_link("/proc/self/fd/0").ok().as_deref() != Some(Path::new("anon_inode:[pidfd]")) {
-        return Err("post-exit worker requires an inherited pidfd".into());
+    let fd = libc::STDIN_FILENO;
+    // Signal zero validates the pidfd on both anon-inode and pidfs kernels.
+    let result = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, 0, std::ptr::null::<libc::siginfo_t>(), 0) };
+    if result < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        return Err(format!("post-exit worker requires an inherited pidfd: {}", io::Error::last_os_error()));
     }
-    let mut poll = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut poll, 1, 5_000) } != 1 || poll.revents & libc::POLLIN == 0 {
         return Err("foreground process did not exit before the handoff deadline".into());
     }
