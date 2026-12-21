@@ -318,7 +318,7 @@ pub fn replace(d: DrawIn) -> bool {
     match result {
         Ok(note) => {
             let n = REPLACED.fetch_add(1, Relaxed) + 1;
-            if gfx12 {
+            if gfx12 && verify_pending() {
                 crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
                 false
             } else {
