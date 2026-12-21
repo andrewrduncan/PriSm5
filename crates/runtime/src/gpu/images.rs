@@ -16909,10 +16909,12 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap();
             let sibling_span = guest_size(&sibling).unwrap();
             assert_eq!(span, 0x780000);
-            // The 3D guest tiling is 64 KiB; the title diagnostic printed the
-            // smaller 32 KiB cached host allocation (3D has no noted layout).
-            assert_eq!(sibling_span, if volume { 0x10000 } else { 0xa61000 });
-            assert!(native_overlap(tex.base, span, sibling.base, sibling_span));
+            // The 3D guest tiling is 64 KiB, versus the 32 KiB cached host
+            // allocation. The nine-mip guest span ends at the sample's base,
+            // but its host allocation extends by 0x11000. The overlap check
+            // intentionally uses max(span, bytes), as in the live census.
+            assert_eq!(sibling_span, if volume { 0x10000 } else { 0xa50000 });
+            assert_eq!(native_overlap(tex.base, span, sibling.base, sibling_span), volume);
             let end = (tex.base + span).max(sibling.base + sibling_span);
             let size = (end - base).next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
@@ -16953,7 +16955,10 @@ mod export_lease_tests {
                 assert!(im.map[&key].unsequenced_write);
                 assert!(im.map[&sibling_key].gpu_written);
                 assert_ne!(im.map[&key].mem.memory, im.map[&sibling_key].mem.memory);
-                assert!(!native_overlap_ordered(&im.map[&key], &im.map[&sibling_key]));
+                let other = &im.map[&sibling_key];
+                assert_eq!(other.span.max(other.bytes), if volume { 0x8000 } else { 0xa61000 });
+                assert!(native_overlap(tex.base, span, sibling.base, other.span.max(other.bytes)));
+                assert!(!native_overlap_ordered(&im.map[&key], other));
             });
             let sample = prepare_native_sample(&tex, None).unwrap();
             assert!(sample.dry_lookup.is_ok());
