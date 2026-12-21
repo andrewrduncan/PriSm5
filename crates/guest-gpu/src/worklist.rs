@@ -55,6 +55,13 @@ pub struct Work {
     words: u32,
 }
 
+/// A backend receipt for a submitted write that satisfies a memory wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmittedWait {
+    pub queue: u32,
+    pub seq: u64,
+}
+
 /// Blocks changed since the base beyond which the next list gets a new one: every list copies
 /// them again, a new base copies every block in use once.
 const DRIFT: u32 = 16;
@@ -143,12 +150,13 @@ pub struct WorkList {
     words: Vec<u32>,
     runs: Vec<Range<u32>>,
     items: Vec<(u32, u64)>,
+    submitted_waits: Vec<(u32, SubmittedWait)>,
 }
 
 impl WorkList {
     fn new(groups_of: [usize; 3], base: Arc<Base>) -> Self {
         let arena = Arena { base, first_on_base: false, blocks: Vec::new(), groups: Vec::new(), roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
-        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new(), items: Vec::new() }
+        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new(), items: Vec::new(), submitted_waits: Vec::new() }
     }
 
     /// Emptied, its allocations kept, to be handed back to a builder.
@@ -162,6 +170,7 @@ impl WorkList {
         self.words.clear();
         self.runs.clear();
         self.items.clear();
+        self.submitted_waits.clear();
         self
     }
 
@@ -205,7 +214,11 @@ impl WorkList {
             })
             .collect();
         let items = self.items.iter().filter(|i| range.contains(&i.0)).map(|&(at, n)| (at - range.start, n)).collect();
-        WorkList { arena, work, words: self.words.clone(), runs, items }
+        let submitted_waits = self.submitted_waits.iter()
+            .filter(|(at, _)| range.contains(at))
+            .map(|&(at, writer)| (at - range.start, writer))
+            .collect();
+        WorkList { arena, work, words: self.words.clone(), runs, items, submitted_waits }
     }
 
     /// The stretches of `work` the guest put nothing between that orders it: from a draw or dispatch
@@ -220,6 +233,18 @@ impl WorkList {
     /// is reached (`CompletionSink::reached`).
     pub fn items(&self) -> &[(u32, u64)] {
         &self.items
+    }
+
+    /// Memory waits paired with their submitted writer, in work order.
+    pub fn submitted_waits(&self) -> &[(u32, SubmittedWait)] {
+        &self.submitted_waits
+    }
+
+    /// A work-list slice begins with a wait the front end just tested on the CPU.
+    pub fn first_wait_passed(&mut self) {
+        if self.submitted_waits.first().is_some_and(|(at, _)| *at == 0) {
+            self.submitted_waits.remove(0);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -321,7 +346,7 @@ impl WorkList {
     pub fn bytes(&self) -> usize {
         let a = &self.arena;
         let base = if a.first_on_base { a.base.bytes() } else { 0 };
-        base + size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..]) + size_of_val(&self.runs[..])
+        base + size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..]) + size_of_val(&self.runs[..]) + size_of_val(&self.submitted_waits[..])
     }
 }
 
@@ -556,6 +581,11 @@ impl Builder {
             self.pending.push(Deferred { register, by });
             self.pending_changed = true;
         }
+    }
+
+    pub(crate) fn submitted_wait(&mut self, by: u32, writer: SubmittedWait) {
+        debug_assert!(matches!(self.list.work[by as usize].node.op, Op::Wait(_)));
+        self.list.submitted_waits.push((by, writer));
     }
 
     /// Work node `by` of the list being built is completion item `item`. In work order, one item a

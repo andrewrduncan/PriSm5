@@ -258,6 +258,16 @@ impl Queues {
         self.s.lanes.iter().find_map(|l| l.h.lost())
     }
 
+    /// The kernel fence of a successfully submitted native ticket. The queue's
+    /// VM-visible reservation watermark is published before the ioctl.
+    pub fn submitted_dependency(&self, writer: Ticket) -> Result<(u32, u64), String> {
+        let lane = self.s.lanes.get(writer.queue.0 as usize).ok_or("unknown native writer queue")?;
+        if writer.seq == 0 || writer.seq > lane.q.lock().unwrap().submitted() {
+            return Err("native label writer has not been submitted".into());
+        }
+        Ok((lane.h.syncobj(), writer.seq))
+    }
+
     /// Runs `list` on queue `q`; returns the ticket of its last kernel submission (the list's
     /// completion). May block for IB-arena room (back-pressure).
     pub fn submit(&self, q: QueueId, list: &[Entry]) -> Result<Ticket, QueueError> {

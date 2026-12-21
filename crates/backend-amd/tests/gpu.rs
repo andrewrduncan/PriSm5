@@ -428,6 +428,43 @@ fn bridge_dispatch_indirect() {
     drop((vm, code));
 }
 
+/// GFX produces the label and the compute ring consumes it through a kernel
+/// dependency. The consumer contains no PM4 memory poll.
+#[test]
+#[ignore = "GPU: run on evo under /data/games/gpu.lock"]
+fn submitted_label_fence_between_native_queues() {
+    use backend_amd::pm4::CacheInvalidate;
+    use backend_amd::submit::{Entry, Item, Queues, When};
+    use backend_amd::sync::Ticket;
+
+    let dev = Arc::new(Device::open_owned(128).expect("native device"));
+    let mem = Arc::new(Memfd::new(8 * MB));
+    let vm = Arc::new(VmManager::new_standalone(dev.clone(), mem.clone(), GUEST).unwrap());
+    let qs = Queues::new(&dev, vm.clone(), &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
+    let va = 0x40_0000_0000;
+    assert_eq!(vm.mapped(va, 8 * MB, Some((Section(0), 0)), || qs.submitted()), 0);
+    let gfx = QueueId(0);
+    let compute = QueueId(1);
+    assert!(qs.submitted_dependency(Ticket { queue: gfx, seq: 1 }).is_err());
+
+    for value in 1..=16 {
+        mem.set_u32(4, 0);
+        let writer = qs.submit(gfx, &[Entry {
+            item_seq: 0,
+            item: Item::LabelWrite { va, value, wide: false, when: When::EndOfPipe, cpu_visible: false },
+        }]).unwrap();
+        assert!(qs.submitted_dependency(Ticket { seq: writer.seq + 1, ..writer }).is_err());
+        let after = qs.submitted_dependency(writer).unwrap();
+        let reader = qs.submit_after(compute, &[
+            Entry { item_seq: 0, item: Item::CpBarrier { instruction: false } },
+            Entry { item_seq: 0, item: Item::CopyData { src: va, dst: va + 4, wide: false } },
+        ], CacheInvalidate::CONSERVATIVE, &[after]).unwrap();
+        assert!(qs.wait(reader, Duration::from_secs(2)).unwrap(), "reader after writer {writer:?}");
+        assert_eq!(mem.u32_at(4), value as u32);
+    }
+    assert!(qs.device_lost().is_none());
+}
+
 /// The submission layer: items cut at CPU-visible effects, the retire thread's sink calls in queue
 /// order after guest memory holds each label (§10's label rule), a GPU-side LabelWait across
 /// queues, and VM tombstones retired by the retire thread with no caller involvement.

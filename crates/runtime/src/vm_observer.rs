@@ -153,6 +153,9 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {
+        if crate::gpu::backend::native() {
+            crate::gpu::backend::active().host_wrote_pages(pages);
+        }
         crate::gpu::zk::cpu_written(pages);
     }
 
