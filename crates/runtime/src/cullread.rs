@@ -93,19 +93,33 @@ static ARRAY_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
 /// out (100 ms).
 static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-// This legacy title hook also embeds the Vulkan global completion word in generated CPU code.
-// Its pending writer must use the same global prefix, not compare independent queue sequences.
-fn pending_global(base: u64, size: u64) -> Option<gpu_backend::Ticket> {
-    let tickets = crate::gpu::backend::on_backend!(b => gpu_backend::Backend::pending_writer(b, gpu_backend::GuestRange { start: base, size }))?;
-    tickets.tickets().iter().copied().find(|t| t.queue == gpu_backend::QueueId::GLOBAL)
+// The generated fast path can compare only Vulkan's global completion word.
+// Once native raw writes are possible, always take the full ticket-set path.
+pub fn native_raw_submitted() {
+    // MAX is outside guest memory, so the generated address comparison
+    // always goes to read_wait even if a concurrent first read resets
+    // ARRAY_SEQ. ARRAY itself is initialized only from zero.
+    if ARRAY.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+        ARRAY_SEQ.store(u64::MAX, Ordering::Release);
+    }
 }
 
-fn completed(ticket: gpu_backend::Ticket) -> bool {
-    crate::gpu::backend::on_backend!(b => gpu_backend::Backend::done(b, ticket))
+fn pending(base: u64, size: u64) -> Option<gpu_backend::TicketSet> {
+    crate::gpu::backend::on_backend!(b => gpu_backend::Backend::pending_writer(b, gpu_backend::GuestRange { start: base, size }))
 }
 
-fn wait_writer(ticket: gpu_backend::Ticket) -> bool {
-    crate::gpu::backend::on_backend!(b => gpu_backend::Backend::wait(b, ticket, std::time::Duration::from_millis(100))) == gpu_backend::WaitResult::Complete
+fn completed(tickets: &gpu_backend::TicketSet) -> bool {
+    tickets.tickets().iter().all(|&ticket| {
+        crate::gpu::backend::on_backend!(b => gpu_backend::Backend::done(b, ticket))
+    })
+}
+
+fn wait_writers(tickets: &gpu_backend::TicketSet) -> bool {
+    let start = std::time::Instant::now();
+    tickets.tickets().iter().all(|&ticket| {
+        let left = std::time::Duration::from_millis(100).saturating_sub(start.elapsed());
+        crate::gpu::backend::on_backend!(b => gpu_backend::Backend::wait(b, ticket, left)) == gpu_backend::WaitResult::Complete
+    })
 }
 
 /// A batch submitted with its guest writes noted (`exec`): one that writes the array is the
@@ -113,7 +127,7 @@ fn wait_writer(ticket: gpu_backend::Ticket) -> bool {
 #[inline]
 pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
     let a = ARRAY.load(Ordering::Relaxed);
-    if a != 0 && writes.overlaps(a, ARRAY_BYTES) {
+    if a != 0 && a != u64::MAX && writes.overlaps(a, ARRAY_BYTES) {
         ARRAY_SEQ.fetch_max(seq, Ordering::AcqRel);
     }
 }
@@ -130,15 +144,17 @@ guest! {
 pub extern "sysv64" fn read_wait(r10: u64) {
     if ARRAY.load(Ordering::Acquire) == 0 && ARRAY.compare_exchange(0, r10, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         // (Batches submitted from now on are noted; earlier ones are found by their ranges.)
-        let seq = pending_global(r10, ARRAY_BYTES).map_or(0, |t| t.seq);
+        let seq = pending(r10, ARRAY_BYTES).and_then(|tickets| {
+            tickets.tickets().iter().find(|t| t.queue == gpu_backend::QueueId::GLOBAL).map(|t| t.seq)
+        }).unwrap_or(0);
         let _ = ARRAY_SEQ.compare_exchange(u64::MAX, seq, Ordering::AcqRel, Ordering::Acquire);
     }
-    let Some(seq) = pending_global(r10, ARRAY_BYTES) else { return };
-    if completed(seq) {
+    let Some(tickets) = pending(r10, ARRAY_BYTES) else { return };
+    if completed(&tickets) {
         return;
     }
     let t = std::time::Instant::now();
-    let ok = wait_writer(seq);
+    let ok = wait_writers(&tickets);
     READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
     READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     if !ok {
@@ -290,7 +306,7 @@ fn wait_masks(masks: &[(u64, u64)]) {
     // cull is taken up. One already done may be the last frame's.)
     // The backend's pending query already excludes completed writes, so a returned global
     // ticket is newer than the completion snapshot that preceded the original walk.
-    let recorded = masks.iter().any(|&(m, n)| pending_global(m, n).is_some());
+    let recorded = masks.iter().any(|&(m, n)| pending(m, n).is_some());
     let all = MASK_ALL.load(Ordering::Relaxed);
     let in_window = !MASK_LOAD_ONLY.load(Ordering::Relaxed) || {
         let l = LOAD_FLIP.load(Ordering::Relaxed);
@@ -324,10 +340,13 @@ fn wait_masks(masks: &[(u64, u64)]) {
             }
         }
     }
-    let latest = masks.iter().filter_map(|&(m, n)| pending_global(m, n)).max_by_key(|t| t.seq);
-    if let Some(seq) = latest.filter(|&t| !completed(t)) {
+    let mut tickets = gpu_backend::TicketSet::default();
+    for pending in masks.iter().filter_map(|&(m, n)| pending(m, n)) {
+        for &ticket in pending.tickets() { tickets.insert(ticket); }
+    }
+    if !completed(&tickets) {
         let t = std::time::Instant::now();
-        let ok = wait_writer(seq);
+        let ok = wait_writers(&tickets);
         MASK_WAITS[0].fetch_add(1, Ordering::Relaxed);
         MASK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         if !ok {
@@ -399,10 +418,10 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
         let _ = crate::gpu::wait_gfx_caught_up(std::time::Duration::from_millis(100));
     }
     if mode >= 1 {
-        match pending_global(mask, bytes) {
-            Some(seq) if !completed(seq) => {
+        match pending(mask, bytes) {
+            Some(tickets) if !completed(&tickets) => {
                 let t = std::time::Instant::now();
-                let ok = wait_writer(seq);
+                let ok = wait_writers(&tickets);
                 DECAL_WAITS[1].fetch_add(1, Ordering::Relaxed);
                 DECAL_WAITS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if !ok {
@@ -705,12 +724,12 @@ fn wait_submitted() {
 /// 75,000 dwords from r10) has completed, at most 100 ms (the title's reads then see the
 /// culling's whole result for the work submitted so far, as the console's timing gives them).
 fn wait_pending(r10: u64) {
-    let Some(seq) = pending_global(r10, 75_000 * 4) else { return };
-    if completed(seq) {
+    let Some(tickets) = pending(r10, 75_000 * 4) else { return };
+    if completed(&tickets) {
         return;
     }
     let t = std::time::Instant::now();
-    let ok = wait_writer(seq);
+    let ok = wait_writers(&tickets);
     WAITS[0].fetch_add(1, Ordering::Relaxed);
     WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     if !ok {

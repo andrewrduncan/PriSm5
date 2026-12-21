@@ -244,7 +244,11 @@ impl Backend for MetalBackend {
         self.shared.gpu.host_wrote(range);
     }
 
-    fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {}
+    /// Another backend's raw writes. Metal is the only backend on macOS, so none reach it;
+    /// nothing is added to `by`.
+    fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
+        by.clone()
+    }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {
         self.submissions.fetch_add(1, Ordering::Relaxed);

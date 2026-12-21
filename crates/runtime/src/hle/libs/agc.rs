@@ -506,8 +506,14 @@ sysv! {
                 let e = regs + 8 * i;
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
-                    let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr);
-                    guest_gpu::shader_metadata::register_shader(addr, stage, size as usize, || instance_offset_slot_of(h, stage));
+                    let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
+                    let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
+                    let instance_slot = instance_offset_slot_of(h, stage);
+                    if !crate::gpu::backend::register_shader_code(addr, extent, || {
+                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
+                    }) {
+                        return ERR_INVALID_SHADER_PROGRAM;
+                    }
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }

@@ -92,6 +92,14 @@ mod manager {
         in_ioctl: AtomicUsize,
     }
 
+    struct BoListUse<'a>(&'a AtomicUsize);
+
+    impl Drop for BoListUse<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn defer_on() -> bool {
         std::env::var("DS_NATIVE_VM_DEFER").ok().as_deref() != Some("0")
     }
@@ -241,14 +249,54 @@ mod manager {
                 self.in_ioctl.fetch_add(1, Ordering::AcqRel);
                 h
             };
-            struct Out<'a>(&'a AtomicUsize);
-            impl Drop for Out<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::AcqRel);
+            let _out = BoListUse(&self.in_ioctl);
+            Ok(f(h))
+        }
+
+        /// Select the live BOs of complete Access. The caller keeps guest
+        /// map/replace exclusion from its snapshot through all submits that
+        /// use the list. Pending VM operations refuse a guarded preflight.
+        pub fn prepare_access_bo_list(
+            &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
+        ) -> Result<super::kernel::AccessBoList, String> {
+            let st = if wait {
+                self.current()
+            } else {
+                self.sh.st.try_lock().map_err(|_| "native VM state busy")?
+            };
+            if self.worker.is_some() {
+                let events = self.sh.ev.try_lock().map_err(|_| "native VM event queue busy")?;
+                if st.applied < events.queued {
+                    return Err("native VM mapping events pending".into());
                 }
             }
-            let _out = Out(&self.in_ioctl);
-            Ok(f(h))
+            st.k.access_bo_list(st.t.live_bos(spans)?, extra)
+        }
+
+        /// Publish a ticket with a prepared Access list. Caller-held guest
+        /// mapping exclusion keeps the list valid after the preflight and
+        /// through the CS ioctl. Use the same manager that prepared the list.
+        /// The kernel retains its own BO references.
+        pub fn with_prepared_access_bo_list<R>(
+            &self, list: &super::kernel::AccessBoList, publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
+        ) -> R {
+            if self.worker.is_some() {
+                let _events = self.sh.ev.lock().unwrap();
+                publish();
+            } else {
+                let _state = self.sh.st.lock().unwrap();
+                publish();
+            }
+            submit(list.handle())
+        }
+
+        /// The one-ioctl form of prepared Access residency.
+        pub(crate) fn with_access_bo_list<R>(
+            &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
+            publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
+        ) -> Result<R, String> {
+            let list = self.prepare_access_bo_list(spans, extra, wait)?;
+            Ok(self.with_prepared_access_bo_list(&list, publish, submit))
         }
 
         pub fn gpu_live(&self, va: u64, len: u64) -> bool {

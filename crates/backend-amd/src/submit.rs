@@ -42,6 +42,8 @@ pub enum When {
 #[derive(Clone, Debug)]
 pub enum Item {
     Dispatch(Dispatch),
+    /// A dispatch whose group counts the GPU reads at `args` (guest VA, three dwords).
+    DispatchIndirect { d: Dispatch, args: u64 },
     /// Earlier dispatches finish and their writes are visible to later ones (a guest
     /// CS_PARTIAL_FLUSH + ACQUIRE_MEM pair).
     Barrier,
@@ -85,6 +87,8 @@ struct Lane {
     effects: Mutex<VecDeque<(u64, u64)>>,
     /// Every ticket from here on failed (0: none).
     failed_from: AtomicU64,
+    /// A compute ring (MEC), not the graphics ring.
+    mec: bool,
 }
 
 /// Reads a guest dword by guest VA (None: unmapped). Set by the runtime.
@@ -141,6 +145,7 @@ impl Queues {
                 completed: AtomicU64::new(0),
                 effects: Mutex::new(VecDeque::new()),
                 failed_from: AtomicU64::new(0),
+                mec: matches!(e, Engine::Compute { .. }),
             });
         }
         let s = Arc::new(Shared {
@@ -201,6 +206,11 @@ impl Queues {
         l.h.wait(t.seq, timeout)
     }
 
+    /// A lane's timeline syncobj as an fd (the caller owns and closes it).
+    pub fn export_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
+        self.s.lanes.get(q.0 as usize).ok_or_else(|| format!("no queue {q:?}"))?.h.export_fd()
+    }
+
     /// A lane's timeline point now (0 for a lane that does not exist).
     pub fn point(&self, q: QueueId) -> u64 {
         self.s.lanes.get(q.0 as usize).map_or(0, |l| l.h.point())
@@ -221,10 +231,39 @@ impl Queues {
     /// kernel IB of this list. Later splits and explicit barriers retain
     /// conservative invalidation until their own scopes are supplied.
     pub fn submit_with_initial_cache(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate) -> Result<Ticket, QueueError> {
+        self.submit_after(q, list, cache, &[])
+    }
+
+    /// As `submit_with_initial_cache`, the list's first kernel submission waiting GPU-side for
+    /// `after` (syncobj handle, timeline point), syncobjs of other APIs included.
+    pub fn submit_after(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate, after: &[(u32, u64)]) -> Result<Ticket, QueueError> {
+        self.submit_after_inner(q, list, cache, after, None, &mut false)
+    }
+
+    /// Composite supplies all guest spans, including any memory-backed PM4
+    /// operations. An outer error is safe to fall back from before the first ioctl.
+    pub(crate) fn submit_after_access(
+        &self, q: QueueId, list: &[Entry], cache: CacheInvalidate,
+        after: &[(u32, u64)], spans: &[(u64, u64)],
+    ) -> Result<Result<Ticket, QueueError>, String> {
+        let mut published = false;
+        let result = self.submit_after_inner(q, list, cache, after, Some(spans), &mut published);
+        match result {
+            Err(QueueError::Submit(reason)) if !published => Err(reason),
+            result => Ok(result),
+        }
+    }
+
+    fn submit_after_inner(
+        &self, q: QueueId, list: &[Entry], cache: CacheInvalidate, after: &[(u32, u64)],
+        spans: Option<&[(u64, u64)]>, published: &mut bool,
+    ) -> Result<Ticket, QueueError> {
         let s = &self.s;
         let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
         let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
         let mut queue = lane.q.lock().unwrap();
+        let access_list = spans.map(|spans| s.vm.prepare_access_bo_list(spans, &[], false))
+            .transpose().map_err(QueueError::Submit)?;
         let fresh = |gfx12| {
             let mut ib = Ib::new(gfx12);
             ib.acquire_inv();
@@ -234,13 +273,21 @@ impl Queues {
         ib.acquire_cache(cache);
         let mut body = false;
         let mut last: Option<Ticket> = None;
-        let mut waits: Vec<(u32, u64)> = Vec::new();
-        let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
+        let mut waits: Vec<(u32, u64)> = after.to_vec();
+        let mut flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
             let r = queue.reserve(ib)?;
             let next = queue.submitted() + 1;
-            let t = s.vm.with_bo_list(|| lane.submitted.store(next, Ordering::Release), |l| queue.submit_reserved(r, waits, l)).map_err(QueueError::Submit)??;
+            let publish = || {
+                lane.submitted.store(next, Ordering::Release);
+                *published = true;
+            };
+            let submit = |handle| queue.submit_reserved(r, waits, handle);
+            let t = match &access_list {
+                Some(list) => s.vm.with_prepared_access_bo_list(list, publish, submit),
+                None => s.vm.with_bo_list(publish, submit).map_err(QueueError::Submit)?,
+            }?;
             debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {
@@ -252,6 +299,7 @@ impl Queues {
         for e in list {
             match &e.item {
                 Item::Dispatch(d) => ib.dispatch(d),
+                Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
                 Item::Barrier => {
                     ib.cs_partial_flush();
                     ib.acquire_inv();
@@ -306,6 +354,44 @@ impl Queues {
         *m.lock().unwrap() += 1;
         cv.notify_one();
         Ok(last.expect("at least one submission"))
+    }
+
+    /// A single drained compute dispatch with imported image BO residency.
+    /// An outer error is a pre-publication refusal. Once published, errors
+    /// are terminal for the caller because the queue point is already visible
+    /// or the device is lost.
+    pub(crate) fn submit_image_dispatch(&self, q: QueueId, d: &Dispatch, extra: &[u32], after: &[(u32, u64)], release_va: u64) -> Result<Result<Ticket, QueueError>, String> {
+        let s = &self.s;
+        let lane = s.lanes.get(q.0 as usize).ok_or_else(|| format!("no queue {q:?}"))?;
+        let mut queue = lane.q.try_lock().map_err(|_| "native compute queue busy")?;
+        if let Some(error) = queue.lost() {
+            return Ok(Err(error));
+        }
+        if queue.completed() < queue.submitted() {
+            return Err("native compute queue not drained".into());
+        }
+        let mut ib = Ib::new(s.dev.info.gfx.is_some_and(|g| g.is_gfx12()));
+        ib.acquire_inv();
+        ib.dispatch(d);
+        ib.release(release_va, Some(1), false, true);
+        let reserved = queue.reserve(&mut ib).map_err(|e| format!("native image compute reservation failed: {e:?}"))?;
+        let next = queue.submitted() + 1;
+        let mut published = false;
+        let result = s.vm.try_with_bo_list_plus(extra, || {
+            lane.submitted.store(next, Ordering::Release);
+            published = true;
+        }, |list| queue.submit_reserved(reserved, after, list));
+        drop(queue);
+        match result {
+            Ok(result) => {
+                let (m, cv) = &s.kick;
+                *m.lock().unwrap() += 1;
+                cv.notify_one();
+                Ok(result)
+            }
+            Err(e) if published => Ok(Err(QueueError::Submit(e))),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn status(&self, out: &mut String) {

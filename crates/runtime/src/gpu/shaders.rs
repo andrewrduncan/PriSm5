@@ -538,7 +538,7 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
 /// as `rdna::decode_program` has it). Kept per address while its words are
 /// unchanged.
 fn unregistered_code_size(addr: u64) -> usize {
-    const LIMIT: usize = 0x40000;
+    const LIMIT: usize = guest_gpu::shader_metadata::MAX_SCANNED_SHADER_CODE_BYTES;
     static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
     let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
     let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
@@ -6480,22 +6480,43 @@ fn a_translations_kept_key_follows_from_its_own() {
 /// of which only the pipelines are kept (all translations of the game's
 /// files are ~566 million SPIR-V words).
 pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, &key_spec);
+    let (insts, plan, out) = translate_stored_code(code, code_hash, plan_key, &key_spec)?;
+    Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, key_spec))
+}
+
+fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
+    let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths());
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
-    let spec_hash = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key_spec.hash(&mut h);
-        h.finish()
+    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    Ok((insts, plan, out))
+}
+
+#[cfg(unix)]
+pub(super) enum PrebuildTranslation {
+    Existing,
+    Written,
+    Refused(String),
+}
+
+#[cfg(unix)]
+pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec) -> Result<PrebuildTranslation, String> {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, spec);
+    if super::trcache::load(plan_key, spec_hash).is_some() {
+        return Ok(PrebuildTranslation::Existing);
+    }
+    let (_, _, out) = match translate_stored_code(code, code_hash, plan_key, spec) {
+        Ok(result) => result,
+        Err(e) => return Ok(PrebuildTranslation::Refused(e)),
     };
-    let out = translate::translate(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
-    Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
+    super::trcache::store_prebuilt(plan_key, spec_hash, &out)?;
+    Ok(PrebuildTranslation::Written)
 }
 
 /// The code hash of the program at `addr` (as `prepare` keys it).
@@ -6519,10 +6540,15 @@ pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
 /// The key (`Translated::key`) of program `code_hash`'s translation for `key_spec`, without
 /// making it: `translate_code_for_spec`'s.
 pub(crate) fn key_for_spec(code_hash: u64, key_spec: &Spec) -> u64 {
+    let (plan_key, spec_hash) = stored_spec_keys(code_hash, key_spec);
+    plan_key ^ spec_hash.rotate_left(1)
+}
+
+fn stored_spec_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key_spec.hash(&mut h);
-    plan_key ^ h.finish().rotate_left(1)
+    (plan_key, h.finish())
 }
 
 pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {

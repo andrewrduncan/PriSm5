@@ -266,6 +266,16 @@ pub struct HostImage2d {
     pub dst_sel: u16,
 }
 
+/// Image and buffer descriptors hold a 48-bit address that the hardware
+/// sign-extends from bit 47 (RADV places imports in the high, canonical
+/// range). Every byte of the allocation must be a canonical address in the
+/// same half, so the 48-bit field names it.
+fn descriptor_addressable(va: u64, size: u64) -> bool {
+    let canonical = |address: u64| ((address << 16) as i64 >> 16) as u64 == address;
+    let Some(last) = va.checked_add(size.max(1) - 1) else { return false; };
+    canonical(va) && canonical(last) && (va >> 47) == (last >> 47)
+}
+
 /// Construct a runtime host T# for a proved non-DCC 2D view. Linear images
 /// can describe an explicit padded pitch. GFX11 64KB_R_X is admitted with
 /// an unpadded row only, as in the shared DeS8917 hardware fixture. Other
@@ -276,8 +286,7 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
         GfxLevel::Gfx12 => (17, 1u64 << 16, 1u32 << 16),
         _ => return None,
     };
-    if view.va & 255 != 0 || !matches!(view.va >> 48, 0 | 0xffff)
-        || view.va.checked_add(view.size).is_none()
+    if view.va & 255 != 0 || !descriptor_addressable(view.va, view.size)
         || !(1..=max_extent).contains(&view.width) || !(1..=max_extent).contains(&view.height)
         || view.dst_sel > 0xfff || (0..4).any(|channel| matches!((view.dst_sel >> (channel * 3)) & 7, 2 | 3))
     {
@@ -954,8 +963,8 @@ pub fn relocate_gfx11_sampled_radv_colour_modifier_view(gfx: GfxLevel, view: Rad
 
 fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descriptor: [u32; 8], base: [u32; 8]) -> Option<[u32; 8]> {
     if view.alignment < min_alignment || !view.alignment.is_power_of_two()
-        || view.va == 0 || view.va % view.alignment != 0 || !matches!(view.va >> 48, 0 | 0xffff)
-        || view.size == 0 || view.va.checked_add(view.size).is_none()
+        || view.va == 0 || view.va % view.alignment != 0
+        || view.size == 0 || !descriptor_addressable(view.va, view.size)
     {
         return None;
     }
@@ -1098,6 +1107,20 @@ pub fn relocate_gfx12_sampled_radv_linear_colour_view(view: RadvImageView<'_>, m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_addresses_are_canonical_48_bit() {
+        // Low and canonical high (RADV's import range) allocations are addressable.
+        assert!(descriptor_addressable(0x1234_5678_0000, 0x10000));
+        assert!(descriptor_addressable(0xffff_8000_0100_0000, 19_660_800));
+        assert!(descriptor_addressable(0xffff_ffff_ffff_0000, 0x10000));
+        // A non-canonical address, one that the 48-bit field would alias, or
+        // an allocation crossing bit 47 or the top of memory is refused.
+        assert!(!descriptor_addressable(0xffff_0000_0100_0000, 4096));
+        assert!(!descriptor_addressable(0x0001_0000_0000_0000, 4096));
+        assert!(!descriptor_addressable(0x7fff_ffff_0000, 0x20000));
+        assert!(!descriptor_addressable(0xffff_ffff_ffff_0000, 0x20000));
+    }
 
     #[test]
     fn pixel_memory_preflight_requires_both_execution_bits() {

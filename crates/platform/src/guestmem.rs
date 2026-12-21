@@ -360,10 +360,14 @@ impl MappingTable {
                 self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
             }
         }
-        // Return virtual ranges of released physical memory for the caller to unmap.
-        self
-            .vmas
-            .values()
+        self.direct_release_ranges(start, len)
+    }
+
+    /// Virtual aliases of a physical range that dmem_release will unmap.
+    /// A caller can use this before changing the table to retire GPU users.
+    pub fn direct_release_ranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        self.vmas.values()
             .filter(|v| v.kind == VmaKind::Direct && v.phys < end && start < v.phys + v.size)
             .map(|v| {
                 let s = v.start + start.saturating_sub(v.phys);
@@ -533,6 +537,44 @@ pub trait GuestMemoryHooks {
     fn physical_released(&self, start: u64, len: u64);
 }
 
+#[derive(Default)]
+struct SectionSpans {
+    // Sorted by physical start. The prefix end also covers ranges starting
+    // earlier that enclose one or more later entries.
+    spans: Vec<(u64, u64, u64)>, // offset, end, guest VA
+    prefix_end: Vec<u64>,
+    overflow: bool,
+}
+
+impl SectionSpans {
+    fn finish(&mut self) {
+        self.spans.sort_unstable();
+        let mut end = 0;
+        self.prefix_end.extend(self.spans.iter().map(|&(_, span_end, _)| {
+            end = end.max(span_end);
+            end
+        }));
+    }
+
+    fn unique(&self, offset: u64, end: u64, expected: u64) -> bool {
+        if self.overflow {
+            return false;
+        }
+        let first = self.prefix_end.partition_point(|&prefix| prefix <= offset);
+        self.spans[first..].iter().take_while(|&&(start, _, _)| start < end).all(|&(start, span_end, va)| {
+            let overlap = offset.max(start);
+            overlap >= end.min(span_end) || va + (overlap - start) == expected + (overlap - offset)
+        })
+    }
+}
+
+fn section_index(section: crate::sections::Sec) -> usize {
+    match section {
+        crate::sections::Sec::Dmem => 0,
+        crate::sections::Sec::Anon => 1,
+    }
+}
+
 /// Guest-memory mapping manager. The caller owns the existing serialized mapping lock.
 /// Host operations and observer implementations are typed to avoid dispatch or heap allocation
 /// on each mapping query or protection/remap guard.
@@ -541,11 +583,20 @@ pub struct GuestMemory<H: GuestMemoryHooks> {
     hooks: H,
     internal_cursor: u64,
     observer_seq: u64,
+    section_spans: std::sync::OnceLock<[SectionSpans; 2]>,
+    building_section_spans: parking_lot::Mutex<()>,
 }
 
 impl<H: GuestMemoryHooks> GuestMemory<H> {
     pub const fn new(internal_cursor: u64, hooks: H) -> Self {
-        Self { table: MappingTable::new(), hooks, internal_cursor, observer_seq: 0 }
+        Self {
+            table: MappingTable::new(),
+            hooks,
+            internal_cursor,
+            observer_seq: 0,
+            section_spans: std::sync::OnceLock::new(),
+            building_section_spans: parking_lot::Mutex::new(()),
+        }
     }
 
     pub fn observer_sequence(&self) -> u64 { self.observer_seq }
@@ -573,6 +624,53 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         Some(runs)
     }
 
+    /// Every byte has section backing and is reachable at only its given VA.
+    /// Even an alias inside the requested interval invalidates this proof.
+    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
+        let Some(runs) = self.phys_run(base, len) else { return false; };
+        if runs.is_empty() {
+            return true;
+        }
+        let index = self.section_spans.get().or_else(|| {
+            let _build = self.building_section_spans.try_lock()?;
+            Some(self.section_spans.get_or_init(|| {
+                let mut index: [SectionSpans; 2] = Default::default();
+                for mapping in self.table.vmas.values() {
+                    let Some((section, offset)) = section_backing(&self.hooks, mapping) else { continue };
+                    let spans = &mut index[section_index(section)];
+                    if let Some(end) = offset.checked_add(mapping.size) {
+                        spans.spans.push((offset, end, mapping.start));
+                    } else {
+                        spans.overflow = true;
+                    }
+                }
+                index.iter_mut().for_each(SectionSpans::finish);
+                index
+            }))
+        });
+        let mut expected = base;
+        for (section, offset, size) in runs {
+            let Some(end) = offset.checked_add(size) else { return false; };
+            if let Some(index) = index {
+                if !index[section_index(section)].unique(offset, end, expected) { return false; }
+            } else {
+                // Another reader is building the index. Do the original check
+                // against the live table without waiting for that reader.
+                for mapping in self.table.vmas.values() {
+                    let Some((other, backing)) = section_backing(&self.hooks, mapping) else { continue; };
+                    if section != other { continue; }
+                    let Some(backing_end) = backing.checked_add(mapping.size) else { return false; };
+                    let start = offset.max(backing);
+                    if start < end.min(backing_end) && mapping.start + (start - backing) != expected + (start - offset) {
+                        return false;
+                    }
+                }
+            }
+            expected += size;
+        }
+        true
+    }
+
     pub fn rg_update(&self, start: u64, end: u64) {
         crate::readability::update(&self.table, start, end);
     }
@@ -586,7 +684,11 @@ impl<H: GuestMemoryHooks> std::ops::Deref for GuestMemory<H> {
 
 impl<H: GuestMemoryHooks> std::ops::DerefMut for GuestMemory<H> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.table }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Bootstrap and legacy code can still change the table directly.
+        self.section_spans.take();
+        &mut self.table
+    }
 }
 
 pub fn bump_with_observer(observer: &impl VmObserver, start: u64, end: u64) {
@@ -634,6 +736,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
                 hi.off += lo.size;
             }
             hi.start = addr;
+            self.section_spans.take();
             self.table.vmas.insert(lo.start, lo);
             self.table.vmas.insert(hi.start, hi);
         }
@@ -654,6 +757,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         self.split_at(start, why);
         self.split_at(end, why);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
+        self.section_spans.take();
         for k in keys {
             let v = self.table.vmas.remove(&k).unwrap();
             self.hooks.observer().unmapping(observer_map_event(&mut self.observer_seq, &self.hooks, &v));
@@ -697,6 +801,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         if kind == VmaKind::Flexible {
             self.table.flexible_used += size;
         }
+        self.section_spans.take();
         self.table.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: self.hooks.observer().frame() });
         self.rg_update(addr, addr + size);
         let v = self.table.vmas.get(&addr).expect("mapping just inserted");
@@ -1094,48 +1199,70 @@ pub fn kernel_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, 
 /// A stable, read-only view of guest mappings. Some GPU callers must keep
 /// mappings stable while updating their page table or writing guest memory.
 /// Keep the lock order of the memory manager: mappings, readers, arming.
-pub struct MappingRead<'a, H: GuestMemoryHooks>(crate::memlock::Guard<'a, GuestMemory<H>>);
+pub struct MappingRead<'a, H: GuestMemoryHooks>(MappingGuard<'a, H>);
+
+enum MappingGuard<'a, H: GuestMemoryHooks> {
+    Exclusive(crate::memlock::Guard<'a, GuestMemory<H>>),
+    Shared(crate::memlock::ReadGuard<'a, GuestMemory<H>>),
+}
 
 impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
     #[inline]
     pub fn new(guard: crate::memlock::Guard<'a, GuestMemory<H>>) -> Self {
-        Self(guard)
+        Self(MappingGuard::Exclusive(guard))
+    }
+
+    #[inline]
+    pub fn shared(guard: crate::memlock::ReadGuard<'a, GuestMemory<H>>) -> Self {
+        Self(MappingGuard::Shared(guard))
+    }
+
+    #[inline]
+    fn state(&self) -> &GuestMemory<H> {
+        match &self.0 {
+            MappingGuard::Exclusive(guard) => guard,
+            MappingGuard::Shared(guard) => guard,
+        }
     }
 
     /// Resolve backing while this read guard keeps guest mappings stable.
     #[inline]
     pub fn phys_run(&self, base: u64, len: u64) -> Option<Vec<(crate::sections::Sec, u64, u64)>> {
-        self.0.phys_run(base, len)
+        self.state().phys_run(base, len)
+    }
+
+    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
+        self.state().has_unique_section_backing(base, len)
     }
 
     #[inline]
     pub fn find(&self, a: u64) -> Option<&Vma> {
-        self.0.find(a)
+        self.state().find(a)
     }
 
     #[inline]
     pub fn overlapping(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
-        self.0.vmas_over(a, e)
+        self.state().vmas_over(a, e)
     }
 
     #[inline]
     pub fn all(&self) -> impl Iterator<Item = &Vma> {
-        self.0.vmas.values()
+        self.state().vmas.values()
     }
 
     #[inline]
     pub fn before(&self, a: u64) -> Option<&Vma> {
-        self.0.vmas.range(..a).next_back().map(|(_, v)| v)
+        self.state().vmas.range(..a).next_back().map(|(_, v)| v)
     }
 
     #[inline]
     pub fn starting_at(&self, a: u64) -> Option<&Vma> {
-        self.0.vmas.get(&a)
+        self.state().vmas.get(&a)
     }
 
     #[inline]
     pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
-        self.0.vmas.range(a..e).map(|(_, v)| v)
+        self.state().vmas.range(a..e).map(|(_, v)| v)
     }
 }
 
@@ -1492,4 +1619,21 @@ pub fn host_readable_parts<H: GuestMemoryHooks>(a: u64, len: u64, parts: &[(u64,
 pub fn mapped_span<H: GuestMemoryHooks>(a: u64, mem: &crate::memlock::Lock<GuestMemory<H>>) -> Option<(u64, u64)> {
     let st = mem.lock();
     st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
+}
+
+#[cfg(test)]
+mod section_span_tests {
+    use super::SectionSpans;
+
+    #[test]
+    fn index_finds_an_earlier_enclosing_physical_alias() {
+        let mut spans = SectionSpans {
+            spans: vec![(0x280, 0x2c0, 0x5280), (0x100, 0x400, 0x1100), (0x200, 0x210, 0x2200)],
+            ..Default::default()
+        };
+        spans.finish();
+        assert!(!spans.unique(0x290, 0x2a0, 0x5290));
+        assert!(spans.unique(0x2c0, 0x300, 0x12c0));
+        assert!(spans.unique(0x130, 0x140, 0x1130));
+    }
 }

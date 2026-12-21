@@ -154,10 +154,11 @@ fn guest_stack_map(_name: &str, _size: u64) -> Option<u64> {
 /// Frees an ended thread's stack: its range back to no-access (as the guest range's unmapped
 /// memory is) and out of the guest memory map.
 fn guest_stack_unmap(base: u64, len: u64) {
+    let mut st = crate::mem::lock_image_mapping_write(&[(base, len)]);
     unsafe {
         libc::mmap(base as *mut libc::c_void, len as usize, libc::PROT_NONE, libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0);
     }
-    crate::mem::MEM.lock().unmap_range(base, base + len);
+    st.unmap_range(base, base + len);
 }
 
 /// Joins the guest threads that have ended and unmaps their stacks.

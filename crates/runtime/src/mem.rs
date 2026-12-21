@@ -359,6 +359,193 @@ pub fn mapping_read_for(d: std::time::Duration) -> Option<MappingRead> {
     MEM.try_lock_for(d).map(MappingRead::new)
 }
 
+/// Read-only source inspection. Legacy mapping transactions continue to take
+/// the exclusive guard because some also order page-table updates and receipts.
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn try_shared_mapping_read() -> Option<MappingRead> {
+    MEM.try_read().map(MappingRead::shared)
+}
+
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn shared_mapping_read_for(d: std::time::Duration) -> Option<MappingRead> {
+    MEM.try_read_for(d).map(MappingRead::shared)
+}
+
+/// Counts mapping writers that had to wait for image handback, repeated
+/// mapping-generation changes, and bounded refusals. No wait on the default
+/// path when no image ticket is registered.
+#[cfg(target_os = "linux")]
+static IMAGE_MAPPING_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_wait_counts() -> [u64; 3] {
+    IMAGE_MAPPING_WAITS.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Take the memory-table lock for a fixed-range unmap, remap or protection
+/// change. The image completion ticket is polled under MEM, but waited on
+/// only after releasing MEM. Reacquire and repeat before allowing mutation.
+/// For dynamically selected mappings the caller must choose/revalidate the
+/// final operation's range with the returned guard, and repeat if it changed.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> crate::memlock::Guard<'static, MemState> {
+    lock_image_mapping_write_with(ranges, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> crate::memlock::Guard<'static, MemState> {
+    let (guard, ()) = lock_image_mapping_plan_with(|_| (), |_, _| image_mapping_tickets_for(ranges), wait);
+    guard
+}
+
+/// Accumulate all image and raw access receipts for mapping changes.
+/// Call under MEM. Both registries are leaf queries and never acquire MEM.
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_tickets_for(ranges: &[(u64, u64)]) -> gpu_backend::TicketSet {
+    let mut tickets = gpu_backend::TicketSet::default();
+    for &(base, size) in ranges {
+        for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
+        for &ticket in crate::gpu::backend::pending_raw_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
+    }
+    tickets
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn mapping_tickets_active() -> bool {
+    crate::gpu::images::image_mapping_tickets_active() || crate::gpu::backend::raw_mapping_tickets_active()
+}
+
+/// For non-fixed mapping choice and physical-alias release, re-plan against
+/// the live mapping table after every wait. `plan` and `pending` only inspect
+/// MEM; the caller commits the returned plan under the returned guard.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_image_mapping_plan<T>(plan: impl FnMut(&MemState) -> T, pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> (crate::memlock::Guard<'static, MemState>, T) {
+    lock_image_mapping_plan_with(plan, pending, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet, mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> (crate::memlock::Guard<'static, MemState>, T) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    let mut guard = MEM.lock();
+    let mut started = None;
+    let mut reported = std::collections::HashSet::new();
+    let interval = Duration::from_millis(50);
+    loop {
+        let generation = MAP_GEN.load(Relaxed);
+        let proposal = plan(&guard);
+        let tickets = pending(&guard, &proposal);
+        if tickets.tickets().is_empty() { return (guard, proposal); }
+        drop(proposal);
+        drop(guard);
+        let start = *started.get_or_insert_with(Instant::now);
+        IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
+        for &ticket in tickets.tickets() {
+            let ranges = if ticket.queue.is_raw_receipt() {
+                crate::gpu::backend::raw_mapping_ticket_ranges(ticket)
+            } else {
+                crate::gpu::images::image_mapping_ticket_ranges(ticket)
+            };
+            loop {
+                let result = wait(ticket, interval);
+                if start.elapsed() >= interval && reported.insert((ticket.queue, ticket.seq)) {
+                    IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+                    crate::warn!("mapping writer stalled on native ticket {ticket:?}, guest ranges {ranges:x?}, waited {:?}", start.elapsed());
+                }
+                if result == gpu_backend::WaitResult::Failed || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                    crate::error!("mapping writer lost native ticket {ticket:?}, guest ranges {ranges:x?}");
+                    crate::gpu::exec::lose_device();
+                    // The normal device-lost worker terminates the process. Never
+                    // return a guest-visible failure or release the mapping early.
+                    loop { std::thread::park_timeout(Duration::from_secs(1)); }
+                }
+                if result == gpu_backend::WaitResult::Complete { break; }
+            }
+        }
+        // A completion notification may race publication of cache retirement.
+        std::thread::sleep(Duration::from_micros(100));
+        guard = MEM.lock();
+        if MAP_GEN.load(Relaxed) != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
+        // Recompute a dynamic proposal as well as querying any new tickets.
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lock_image_mapping_write(_ranges: &[(u64, u64)]) -> crate::memlock::Guard<'static, MemState> {
+    MEM.lock()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn image_mapping_tickets_for(_ranges: &[(u64, u64)]) -> gpu_backend::TicketSet {
+    gpu_backend::TicketSet::default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lock_image_mapping_plan<T>(mut plan: impl FnMut(&MemState) -> T, _pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> (crate::memlock::Guard<'static, MemState>, T) {
+    let guard = MEM.lock();
+    let proposal = plan(&guard);
+    (guard, proposal)
+}
+
+/// Releasing direct memory invalidates every virtual alias of the physical
+/// range, not just its first mapping. Recompute all aliases after a wait and
+/// do not release the physical backing until their mapping tickets have retired.
+pub(crate) fn release_direct_memory_checked(start: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    let (mut guard, ()) = lock_image_mapping_plan(|_| (), |st, _| {
+        let mut pending = gpu_backend::TicketSet::default();
+        if mapping_tickets_active() {
+            for (base, end) in st.direct_release_ranges(start, len) {
+                for &ticket in image_mapping_tickets_for(&[(base, end - base)]).tickets() {
+                    pending.insert(ticket);
+                }
+            }
+        }
+        pending
+    });
+    #[cfg(not(target_os = "linux"))]
+    let mut guard = MEM.lock();
+    guard.dmem_release(start, len);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "isolated CPU mapping replan fixture"]
+fn image_mapping_wait_replans_after_memory_table_changes() {
+    reserve_guest_range().unwrap();
+    let start = MEM.lock().find_free(MMAP_BASE, 3 * PAGE, PAGE, TITLE_END).unwrap();
+    let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+    let counters = image_mapping_wait_counts();
+    let mut timed_out = false;
+    let (mut guard, selected) = lock_image_mapping_plan_with(
+        |st| st.find_free(start, PAGE, PAGE, start + 3 * PAGE),
+        |_, selected| {
+            let mut tickets = gpu_backend::TicketSet::default();
+            if *selected == Some(start) { tickets.insert(ticket); }
+            tickets
+        },
+        |actual, _| {
+            assert_eq!(actual, ticket);
+            if !timed_out {
+                timed_out = true;
+                std::thread::sleep(std::time::Duration::from_millis(55));
+                return gpu_backend::WaitResult::Timeout;
+            }
+            let mut st = MEM.try_lock().expect("mapping wait must release MEM");
+            st.map(start, PAGE, VmaKind::Reserved, 0, 0, 0, "mapping-replan-race").unwrap();
+            gpu_backend::WaitResult::Complete
+        },
+    );
+    assert_eq!(selected, Some(start + PAGE));
+    assert!(guard.find(start).is_some());
+    assert!(image_mapping_wait_counts()[0] > counters[0]);
+    assert!(image_mapping_wait_counts()[1] > counters[1]);
+    assert!(image_mapping_wait_counts()[2] > counters[2]);
+    guard.unmap_range(start, start + PAGE);
+}
+
 /// Bounds of the non-reserved guest mapping containing this address, cached by generation.
 pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::vma_bounds(a, &MEM, &VM_OBSERVER)
@@ -2786,7 +2973,109 @@ mod tests {
         }
         let RecordedEvent::Unmapped(last) = &events[8] else { panic!("failed replacement unmap: {:?}", events[8]) };
         assert_eq!((last.start, last.end), (a, a + ANON_SIZE + PAGE));
+        st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "unique backing").unwrap();
+        assert!(st.has_unique_section_backing(a + PAGE, PAGE));
+        st.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
+        assert!(st.has_unique_section_backing(a, 3 * PAGE));
+        let alias = a + 4 * PAGE;
+        st.map(alias, PAGE, VmaKind::Direct, 3, physical + PAGE, 3, "physical alias").unwrap();
+        assert!(!st.has_unique_section_backing(a, 3 * PAGE));
+        assert!(st.has_unique_section_backing(a, PAGE));
+        st.unmap_range(alias, alias + PAGE);
+        assert!(st.has_unique_section_backing(a, 3 * PAGE));
         st.dmem_release(physical, 3 * PAGE);
+        assert!(!st.has_unique_section_backing(a, PAGE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn section_backing_index_matches_full_scan_after_mapping_edits() {
+        const CHILD: &str = "PRISM5_SECTION_INDEX_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mem::tests::section_backing_index_matches_full_scan_after_mapping_edits", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_SECTIONS", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "section index child did not run: {stdout}");
+            return;
+        }
+
+        use crate::sections::Sec;
+        let scan = |st: &MemState, start: u64, len: u64| {
+            let Some(runs) = st.phys_run(start, len) else { return false; };
+            let mut expected = start;
+            for (section, offset, size) in runs {
+                let end = offset + size;
+                for mapping in st.vmas.values() {
+                    let (other, base) = match mapping.kind {
+                        VmaKind::Reserved => continue,
+                        VmaKind::Direct => (Sec::Dmem, mapping.phys),
+                        _ => (Sec::Anon, mapping.off),
+                    };
+                    if section != other { continue; }
+                    let overlap = offset.max(base);
+                    if overlap < end.min(base + mapping.size)
+                        && mapping.start + (overlap - base) != expected + (overlap - offset)
+                    {
+                        return false;
+                    }
+                }
+                expected += size;
+            }
+            true
+        };
+
+        reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        const PAGES: u64 = 32;
+        let start = MMAP_BASE;
+        let end = start + PAGES * PAGE;
+        let mut st = MEM.lock();
+        let mut physical: [u64; 8] =
+            std::array::from_fn(|_| st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap());
+        let mut rng = 0x8e67_2d4c_a491_58b7u64;
+        let mut next = |limit: u64| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) % limit
+        };
+        let mut unique = 0;
+        let mut aliased = 0;
+        for step in 0..160 {
+            let pages = 1 + next(4);
+            let base = start + next(PAGES - pages + 1) * PAGE;
+            let size = pages * PAGE;
+            let slot = next(physical.len() as u64) as usize;
+            match step % 5 {
+                0 => {
+                    let offset = next(5 - pages) * PAGE;
+                    st.map(base, size, VmaKind::Direct, 3, physical[slot] + offset, 3, "index test direct").unwrap();
+                }
+                1 => {
+                    st.map(base, size, VmaKind::Flexible, 3, 0, 0, "index test flexible").unwrap();
+                }
+                2 => st.protect(base, base + size, PROT_CPU_READ).unwrap(),
+                3 => st.unmap_range(base, base + size),
+                _ => {
+                    st.dmem_release(physical[slot], 4 * PAGE);
+                    physical[slot] = st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap();
+                }
+            }
+
+            for _ in 0..24 {
+                let offset = next(PAGE);
+                let address = start + next(PAGES) * PAGE + offset;
+                let len = 1 + next((end - address).min(3 * PAGE));
+                let expected = scan(&st, address, len);
+                assert_eq!(st.has_unique_section_backing(address, len), expected,
+                    "section index differs after edit {step} for {address:#x}+{len:#x}");
+                unique += usize::from(expected);
+                aliased += usize::from(!expected && st.phys_run(address, len).is_some());
+            }
+        }
+        assert!(unique > 100 && aliased > 10, "weak mapping sample: {unique} unique, {aliased} aliased");
     }
 
     /// Cached readable runs survive mapping changes that do not touch them.

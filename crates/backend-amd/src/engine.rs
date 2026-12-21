@@ -14,7 +14,7 @@
 use crate::device::{Device, GfxLevel};
 use crate::pm4::{Cmp, Dispatch};
 use crate::program::{aco, store};
-use crate::queue::{Engine, GpuBuf};
+use crate::queue::{Engine, GpuBuf, QueueError};
 use crate::submit::{self, Entry, Item, Queues, When};
 use crate::sync::{self, MAX_QUEUES};
 use crate::vm::kernel::SectionFiles;
@@ -22,20 +22,39 @@ use crate::vm::table::Section;
 use crate::vm::VmManager;
 use gpu_backend::*;
 use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Memory, Op, Release, Sync as GuestSync};
+use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
-use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::analysis::{Prov, Ptr, ResKind, ScalarLoad};
 use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+mod host_images;
+pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
+
+/// Classify a guest code or descriptor source as CPU-current, with no pending
+/// GPU writer or unsynchronized GPU write. Refuse on doubt; this callback must
+/// not wait or make_current. Code uses the entire discovered program extent,
+/// descriptor sources use individual dwords.
+pub type DescriptorRead<'a> = dyn FnMut(u64, u64) -> Result<(), String> + 'a;
 
 /// What the backend needs from the process it runs in.
 pub trait NativeHost: Send + Sync {
     /// A guest dword (None: not mapped readable).
     fn read_u32(&self, va: u64) -> Option<u32>;
+    /// Runs `f` with a dword reader over guest memory that stays valid for the whole call (one
+    /// lock for many reads). The reader returns None for what is not mapped readable.
+    fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {
+        f(&|va| self.read_u32(va))
+    }
     /// The guest program at `code_base`, to its end.
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>>;
+    /// Exact current code identity; hosts may avoid an allocation on a match.
+    fn program_matches(&self, code_base: u64, expected: &[u32]) -> bool {
+        self.program(code_base).is_some_and(|words| words.as_ref() == expected)
+    }
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
     fn present(&self, flip: &FlipItem) -> PresentResult;
     fn budget(&self) -> MemBudget;
@@ -62,18 +81,132 @@ const CODE_BLOCK: u64 = 4 << 20;
 /// Tail padding after a placed program (instruction prefetch past the end).
 const CODE_PAD: u64 = 8 << 10;
 
+/// The guest ranges a dispatch reads and writes (ARCH-SPEC §15 (2)), from its buffers'
+/// descriptors and its global bases' constant extents; a set is None when the program reaches
+/// memory through something whose extent is not declared (an image, a raw pointer, a V# only
+/// known in part). The program's descriptors are part of its id, so they are its dispatch's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    pub reads: Option<Vec<(u64, u64)>>,
+    pub writes: Option<Vec<(u64, u64)>>,
+}
+
+impl Access {
+    /// Adds `other`'s ranges (an unknown set stays unknown).
+    pub fn add(&mut self, other: &Access) {
+        for (mine, theirs) in [(&mut self.reads, &other.reads), (&mut self.writes, &other.writes)] {
+            match (mine.as_mut(), theirs) {
+                (Some(m), Some(t)) => m.extend_from_slice(t),
+                _ => *mine = None,
+            }
+        }
+    }
+}
+
+struct PlanInfo {
+    id: u64,
+    words: Arc<[u32]>,
+    plan: Result<ComputePlan<'static>, String>,
+    bounded_buffers: Vec<bool>,
+    scalar_loads: Option<Vec<ScalarLoad>>,
+}
+
 struct Placed {
     va: u64,
     vgprs: u32,
+    /// What the dispatch reads and writes of guest memory.
+    access: Access,
 }
 
-/// Lifted programs in executable memory, by guest program and descriptor snapshot.
+/// Lifted programs in executable memory, by exact guest code/launch and descriptor rewrite class.
 #[derive(Default)]
 struct Code {
     blocks: Vec<GpuBuf>,
     used: u64,
-    programs: HashMap<u64, Result<Arc<Placed>, String>>,
+    // Exact class vectors, keyed by the analysis's unique code/launch identity.
+    // Only the executable placement is cached; Access belongs to each dispatch.
+    programs: HashMap<(u64, Vec<u32>), Result<(u64, u32), String>>,
+    /// The latest analysis at each guest launch, reused only after exact code comparison.
+    plans: HashMap<(u64, u32, u32, u8), Arc<PlanInfo>>,
+    next_plan: u64,
+    class_hits: u64,
+    class_us: u64,
+    unknown_access_causes: HashSet<(u64, &'static str, &'static str)>,
+    /// Placed host code by its bytes' hash: programs that differ only in what their descriptors
+    /// say (not in their code) share one copy.
+    placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
+    /// [new program ids, lifted (store misses), store hits, placements shared, us preparing
+    /// new program ids, us of it in reenc::prepare, already placed by store key]
+    stats: [u64; 7],
+    /// Placed code by store key id (the host program a key lifts to), so a new program id
+    /// whose key is known needs no store read: (va, VGPRs).
+    by_key: HashMap<String, (u64, u32)>,
 }
+
+fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -> Result<Arc<PlanInfo>, String> {
+    let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+    let cached = cache.lock().unwrap().plans.get(&key).cloned();
+    if let Some(info) = cached {
+        if host.program_matches(launch.code_base, &info.words) {
+            return Ok(info);
+        }
+    }
+    let words = host.program(launch.code_base)
+        .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
+    let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
+    let (bounded_buffers, scalar_loads) = plan.as_ref().ok().and_then(|plan| {
+        rdna::decode_words(&words).ok().map(|code| {
+            let analysis = plan.resources();
+            (bounded_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code))
+        })
+    }).unwrap_or_default();
+    let mut code = cache.lock().unwrap();
+    // Another queue may have analyzed this exact launch while we read it.
+    if let Some(info) = code.plans.get(&key).filter(|info| info.words == words) {
+        return Ok(info.clone());
+    }
+    let id = code.next_plan;
+    code.next_plan = id.checked_add(1).expect("native plan id exhausted");
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, scalar_loads });
+    code.plans.insert(key, info.clone());
+    drop(code);
+    // Diagnostic join from a Composite admission's process-local plan id to
+    // the guest code identity across runs. Never use the hash for admission.
+    if audit_programs() {
+        let mut hash = Fnv::new();
+        hash.add(&info.words);
+        eprintln!("native plan audit: id {} hash {:016x} words {} base {:#x} rsrc1 {:#x} rsrc2 {:#x} wave {}",
+            info.id, hash.0, info.words.len(), launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+    }
+    Ok(info)
+}
+
+
+fn audit_programs() -> bool {
+    static AUDIT: OnceLock<bool> = OnceLock::new();
+    *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1"))
+}
+
+fn audit_unknown_access(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool], scalar_unknown: bool) {
+    if scalar_unknown {
+        let cause = "scalar load address or width is unproved";
+        if code.unknown_access_causes.insert((id, "read", cause)) {
+            eprintln!("native unknown read audit: id {id} cause {cause}");
+        }
+    }
+    for (index, r) in resources.iter().enumerate() {
+        if r.kind == ResKind::Sampler { continue; }
+        let d = descriptors.get(index).and_then(|d| d.as_deref());
+        if let Err(cause) = resource_extent(r, d, bounded_buffers.get(index).copied().unwrap_or(false)) {
+            for (direction, access) in [("read", r.read || r.kind != ResKind::Buffer), ("write", r.written)] {
+                if access && code.unknown_access_causes.insert((id, direction, cause)) {
+                    eprintln!("native unknown {direction} audit: id {id} cause {cause}");
+                }
+            }
+        }
+    }
+}
+
 
 pub struct NativeBackend {
     caps: Caps,
@@ -82,11 +215,15 @@ pub struct NativeBackend {
     bridge: &'static aco::Bridge,
     store: store::Store,
     queues: Queues,
+    /// Other APIs' timelines imported for GPU-side waits.
+    imported: Mutex<Vec<crate::queue::ImportedSyncobj>>,
     host: Arc<dyn NativeHost>,
     /// Guest queue -> lane, in order of first use (lane 0 is graphics).
     lanes: Mutex<Vec<QueueId>>,
     sink: Arc<SinkAdapter>,
     code: Mutex<Code>,
+    /// Diagnostic: prepare every snapshot to isolate descriptor-class placement reuse.
+    bypass_descriptor_class: bool,
     refused: OnceLock<String>,
     /// What happened to the work in flight at the refusal.
     drained: OnceLock<String>,
@@ -153,10 +290,12 @@ impl NativeBackend {
             bridge,
             store: store::Store::open(store::Store::default_dir()),
             queues,
+            imported: Mutex::new(Vec::new()),
             host,
             lanes: Mutex::new(vec![QueueId(0)]),
             sink,
             code: Mutex::new(Code::default()),
+            bypass_descriptor_class: std::env::var("DS_NATIVE_BYPASS_DESCRIPTOR_CLASS").as_deref() == Ok("1"),
             refused: OnceLock::new(),
             drained: OnceLock::new(),
             lists: AtomicU64::new(0),
@@ -226,67 +365,95 @@ impl NativeBackend {
     }
 
     /// The host program for the dispatch, placed in executable memory.
-    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32]) -> Result<Arc<Placed>, String> {
-        let words = self.host.program(code_base).ok_or_else(|| format!("compute program at {code_base:#x} is not readable"))?;
+    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u64), String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let plan = ComputePlan::new(&words, launch).map_err(|e| e.0)?;
-        // Descriptor snapshots from the dispatch's user data and guest memory, now.
+        let info = plan_for(&self.code, self.host.as_ref(), launch)?;
+        // A code snapshot also comes from guest memory. The host discovers the
+        // extent while reading it; verify that complete extent before using the
+        // analysis or placement. The caller excludes writer/mapping changes
+        // over both the discovery read and this current-only classification.
+        if let Some(classify) = before_read.as_mut() {
+            let size = (info.words.len() as u64).checked_mul(4).ok_or("guest code extent overflows")?;
+            if size == 0 || code_base.checked_add(size).is_none() {
+                return Err("invalid guest code source extent".into());
+            }
+            classify(code_base, size).map_err(|reason| format!("guest code source {code_base:#x}+{size:#x}: {reason}"))?;
+        }
+        let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
+        // Read the current descriptors even when code and rewrite class match.
+        let (descriptors, source_reads, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read)?;
+        let mut access = access(resources, &descriptors, &info.bounded_buffers);
+        let scalar_unknown = scalar_reads.is_none();
+        if let Some(scalar) = scalar_reads {
+            if let Some(reads) = &mut access.reads {
+                reads.extend(source_reads);
+                reads.extend(scalar);
+            }
+        } else {
+            access.reads = None;
+        }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        let mut h = Fnv::new();
-        h.add(&[code_base as u32, (code_base >> 32) as u32, rsrc1, rsrc2, wave as u32]);
-        for (i, r) in resources.iter().enumerate() {
-            let Some(d) = r.dwords.iter().map(|p| self.word(p, user, code_base)).collect::<Option<Vec<u32>>>() else { continue };
-            h.add(&[i as u32]);
-            h.add(&d);
+        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
+            let Some(d) = d else { continue };
             match r.kind {
-                ResKind::Buffer => buffers[i] = d.try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.try_into().ok(),
-                ResKind::Image => images[i] = d.try_into().ok(),
+                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
+                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
+                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
                 _ => {}
             }
         }
-        let id = h.0;
-        if let Some(p) = self.code.lock().unwrap().programs.get(&id) {
-            return p.clone();
-        }
-        let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
-        let placed = prepared.and_then(|prepared| {
-            let key = store::Key {
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                code_base,
-                rsrc1,
-                rsrc2,
-                common_words: prepared.common_words,
-                listing: prepared.listing,
-                decoder: prepared.decoder_id.to_owned(),
-                stage: store::Stage::Compute,
-                wave,
-                gfx: aco::gfx_number(self.gfx),
-                reenc: REENC_VERSION,
-                bridge: self.bridge.build_id.clone(),
-                flags: aco::COMPUTE_ABI,
-                extra: Vec::new(),
-            };
-            if let Some(why) = self.store.quarantined(&key) {
-                return Err(format!("quarantined: {why}"));
+        let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        let t_class = Instant::now();
+        let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
+        let elapsed = t_class.elapsed().as_micros() as u64;
+        let key = (info.id, class?);
+        {
+            let mut code = self.code.lock().unwrap();
+            code.class_us += elapsed;
+            if !self.bypass_descriptor_class && let Some(placed) = code.programs.get(&key).cloned() {
+                code.class_hits += 1;
+                let (va, vgprs) = placed?;
+                if (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
+                    audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
+                }
+                return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
-            let (lifted, _, _) = self.store.get_or_lift(&key, || self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0))?;
-            self.place(&lifted)
+        }
+        let t_new = Instant::now();
+        let t_prep = Instant::now();
+        let prepared = reenc::prepare(plan, Descriptors::Guest(snapshot)).map_err(|e| e.0);
+        self.code.lock().unwrap().stats[5] += t_prep.elapsed().as_micros() as u64;
+        let placed = prepared.and_then(|prepared| {
+            self.place_compute_program(plan.words(), launch, prepared, Access::default())
+                .map(|p| (p.va, p.vgprs))
         });
-        let placed = placed.map(Arc::new);
-        self.code.lock().unwrap().programs.insert(id, placed.clone());
-        placed
+        let mut code = self.code.lock().unwrap();
+        code.stats[4] += t_new.elapsed().as_micros() as u64;
+        code.programs.insert(key, placed.clone());
+        if placed.is_ok() && (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
+            audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
+        }
+        drop(code);
+        let (va, vgprs) = placed?;
+        Ok((Arc::new(Placed { va, vgprs, access }), info.id))
     }
 
-    fn place(&self, lifted: &aco::Lifted) -> Result<Placed, String> {
+    fn place(&self, lifted: &aco::Lifted, access: Access) -> Result<Placed, String> {
         let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
         let need = (bytes.len() as u64 + CODE_PAD).next_multiple_of(256);
         if need > CODE_BLOCK {
             return Err(format!("program of {} bytes is larger than a code block", bytes.len()));
         }
+        let mut h = Fnv::new();
+        h.add(&lifted.code);
+        let hash = h.0;
         let mut code = self.code.lock().unwrap();
+        if let Some(&(_, va)) = code.placed.get(&hash).and_then(|v| v.iter().find(|(c, _)| **c == *lifted.code)) {
+            code.stats[3] += 1;
+            return Ok(Placed { va, vgprs: lifted.vgprs.max(1), access });
+        }
         if code.blocks.is_empty() || code.used + need > CODE_BLOCK {
             code.blocks.push(GpuBuf::shader_data(&self.dev, CODE_BLOCK, true)?);
             code.used = 0;
@@ -295,38 +462,16 @@ impl NativeBackend {
         code.used += need;
         let block = code.blocks.last().unwrap();
         block.write(at, &bytes);
-        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1) })
-    }
-
-    fn word(&self, p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
-        match p {
-            Prov::Const(c) => Some(*c),
-            Prov::User(i) => user.get(*i as usize).copied(),
-            Prov::Mem(q, off) => self.host.read_u32(self.ptr(q, user, code_base)? + *off as u64),
-            Prov::PtrLo(q, b) => Some((self.ptr(q, user, code_base)? + *b as u64) as u32),
-            Prov::PtrHi(q, b) => Some(((self.ptr(q, user, code_base)? + *b as u64) >> 32) as u32),
-            _ => None,
-        }
-    }
-
-    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
-        let u = |i: u16| user.get(i as usize).copied();
-        match p {
-            Ptr::User(i) => Some(u(*i)? as u64 | (u(*i + 1)? as u64) << 32),
-            Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
-                let b = self.ptr(inner, user, code_base)? + *off as u64;
-                let v = self.host.read_u32(b)? as u64 | (self.host.read_u32(b + 4)? as u64) << 32;
-                Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
-            }
-            Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
-            Ptr::Pc(o) => Some(code_base + o),
-        }
+        let va = block.va + at;
+        code.placed.entry(hash).or_default().push((lifted.code.as_slice().into(), va));
+        Ok(Placed { va, vgprs: lifted.vgprs.max(1), access })
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
-    fn translate(&self, lane: sync::QueueId, list: &WorkList) -> Result<Vec<Entry>, String> {
+    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Vec<Entry>, String> {
         let items: HashMap<u32, u64> = list.items().iter().copied().collect();
         let mut out = Vec::with_capacity(list.work().len());
+        let mut ordering_writes = Vec::new();
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
             let at = work.node.source.address;
@@ -341,7 +486,12 @@ impl NativeBackend {
                     }
                 }
                 Op::Sync(GuestSync::Event { counters: None, .. } | GuestSync::Acquire { .. }) => out.push(entry(Item::Barrier)),
-                Op::Release(r) => self.release(&mut out, r, item, at)?,
+                Op::Release(r) => {
+                    self.release(&mut out, r, item, at)?;
+                    if before_read.is_some() && r.data_kind() != 0 {
+                        ordering_writes.push((r.address, if r.data_kind() == 1 { 4 } else { 8 }));
+                    }
+                }
                 Op::Wait(w) => {
                     // A memory wait in a list was found satisfied before the list was sealed
                     // (`walk`): on the GPU it passes at once; it stays as the ordering point.
@@ -355,21 +505,40 @@ impl NativeBackend {
                     out.push(entry(Item::LabelWait { va: addr, reference, mask, cmp, writer: Some(sync::Ticket { queue: lane, seq: 0 }) }));
                 }
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
-                    out.push(entry(Item::WriteData { va: address, data: list.body(work).to_vec() }));
-                }
-                Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => {
-                    let r = |i: usize| list.register(work.state, Bank::Shader, i);
-                    let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
-                    let (rsrc1, rsrc2) = (r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
-                    if rsrc2 & 1 != 0 {
-                        return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
+                    let body = list.body(work);
+                    if before_read.is_some() {
+                        ordering_writes.push((address, 4 * body.len() as u64));
                     }
-                    let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
-                    let n_user = ((rsrc2 >> 1) & 31) as usize;
-                    let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
-                    let p = self.program(code_base, rsrc1, rsrc2, wave, &user).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+                    out.push(entry(Item::WriteData { va: address, data: body.to_vec() }));
+                }
+                Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
+                    let r = |i: usize| list.register(work.state, Bank::Shader, i);
+                    let mut sources = Vec::new();
+                    let (p, rsrc1, rsrc2, wave, user, _) = if let Some(classify) = before_read.as_mut() {
+                        let mut check = |va, size| {
+                            descriptor_source_disjoint(va, size, access.writes.as_deref(), &ordering_writes)?;
+                            classify(va, size)?;
+                            sources.push((va, size));
+                            Ok(())
+                        };
+                        self.dispatch_program(list, index, &mut Some(&mut check))?
+                    } else {
+                        self.dispatch_program(list, index, &mut None)?
+                    };
+                    for (va, size) in sources {
+                        descriptor_source_disjoint(va, size, p.access.writes.as_deref(), &[])?;
+                    }
+                    access.add(&p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
-                    out.push(entry(Item::Dispatch(Dispatch {
+                    let (groups, initiator, args) = match d {
+                        GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
+                        GuestDispatch::Indirect { arguments, initiator } => {
+                            let args = indirect_args(list, work.state, arguments);
+                            access.add(&Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
+                            ([0; 3], initiator, Some(args))
+                        }
+                    };
+                    let d = Dispatch {
                         code_va: p.va,
                         rsrc1: (rsrc1 & !0x3f) | ((rsrc1 & 0x3f).max((p.vgprs - 1) / granule)),
                         rsrc2,
@@ -379,13 +548,144 @@ impl NativeBackend {
                         tmpring: 0,
                         user,
                         initiator,
-                    })));
+                    };
+                    out.push(entry(match args {
+                        None => Item::Dispatch(d),
+                        Some(args) => Item::DispatchIndirect { d, args },
+                    }));
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 op => return Err(format!("{at:#x}: {}", unsupported(&op))),
             }
         }
         Ok(out)
+    }
+
+    /// The placed program of dispatch `index` of `list` and its launch registers.
+    fn dispatch_program(&self, list: &WorkList, index: usize, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>, u64), String> {
+        let work = &list.work()[index];
+        let at = work.node.source.address;
+        let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return Err(format!("{at:#x}: not a dispatch")) };
+        let r = |i: usize| list.register(work.state, Bank::Shader, i);
+        let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+        let (rsrc1, rsrc2) = (r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
+        if rsrc2 & 1 != 0 {
+            return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
+        }
+        let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
+        let n_user = ((rsrc2 >> 1) & 31) as usize;
+        let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
+        let (p, id) = self.program(code_base, rsrc1, rsrc2, wave, &user, before_read).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+        Ok((p, rsrc1, rsrc2, wave, user, id))
+    }
+
+    /// The guest launch registers of dispatch `index`, for diagnostics. The
+    /// exact current code identity is returned by `admit_dispatch_identity`.
+    pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
+        let work = &list.work()[index];
+        let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return None };
+        let r = |i: usize| list.register(work.state, Bank::Shader, i);
+        let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+        Some((code_base, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2), if initiator & 0x8000 != 0 { 32 } else { 64 }))
+    }
+
+    /// Whether dispatch `index` of `list` can run natively (Err with the reason when not), and
+    /// what it reads and writes.
+    pub fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String> {
+        self.admit_dispatch_identity(list, index).map(|(_, access)| access)
+    }
+
+    /// Fresh code identity, descriptor admission and access for this dispatch.
+    /// The id is unique to the exact code bytes and launch in this backend.
+    pub fn admit_dispatch_identity(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String> {
+        let (p, _, _, _, _, id) = self.dispatch_program(list, index, &mut None)?;
+        Ok((id, p.access.clone()))
+    }
+
+    /// Composite admission with a callback that verifies each descriptor source
+    /// before reading it and the discovered code source before using it. A
+    /// rejected source refuses native dispatch. The caller excludes mapping and
+    /// writer changes throughout the snapshot, including code discovery.
+    pub fn admit_dispatch_identity_with_descriptor_reads(&self, list: &WorkList, index: usize, before_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
+        let (p, _, _, _, _, id) = self.dispatch_program(list, index, &mut Some(before_read))?;
+        Ok((id, p.access.clone()))
+    }
+
+    /// Imports another API's timeline (a Vulkan timeline semaphore exported as an opaque fd; the
+    /// caller keeps and closes `fd`) for `try_submit_after`; kept for the process.
+    pub fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
+        let s = crate::queue::ImportedSyncobj::import(&self.dev, fd)?;
+        let h = s.handle;
+        self.imported.lock().unwrap().push(s);
+        Ok(h)
+    }
+
+    /// Guest queue `q`'s timeline as an fd (its tickets' seqs are its points; the caller owns
+    /// and closes the fd): what another API imports to wait on native work GPU-side.
+    pub fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
+        self.queues.export_fd(self.lane(q))
+    }
+
+    /// Runs `list` on queue `q`, or says why the native path cannot (nothing submitted then).
+    pub fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> {
+        self.try_submit_with(q, list, &mut |_| Ok(()))
+    }
+
+    /// `try_submit`, calling `before` with what the list's dispatches read and write once it is
+    /// translated and before it is submitted: an Err from it refuses the list (nothing submitted).
+    pub fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String> {
+        self.try_submit_after(q, list, before, &[])
+    }
+
+    /// `try_submit_with`, the list waiting GPU-side for `after`: (handle from
+    /// [`Self::import_timeline`], timeline point).
+    pub fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
+        let result = self.try_submit_after_inner(q, list, before, after, &mut None)?;
+        Ok(result.unwrap_or_else(|error| self.refuse(&format!("native submit failed: {error:?}"))))
+    }
+
+    /// Composite submission: classify the descriptor sources again before the final snapshot.
+    /// The caller excludes mapping/writer changes during the reads and through the submission.
+    /// The outer error precedes publication; the inner error requires terminal handling.
+    pub fn try_submit_after_with_descriptor_reads(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String> {
+        self.try_submit_after_inner(q, list, before, after, &mut Some(before_read))
+    }
+
+    fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Result<Ticket, QueueError>, String> {
+        let lane = self.lane(q);
+        let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+        let entries = self.translate(lane, list, &mut access, before_read)?;
+        if before_read.is_some() {
+            // A memory-backed PM4 wait reads the same guest VM as the shader.
+            // Include it in the caller's currentness and mapping receipt.
+            if let Some(reads) = &mut access.reads {
+                reads.extend(entries.iter().filter_map(|entry| match &entry.item {
+                    Item::LabelWait { va, .. } => Some((*va, 4)),
+                    _ => None,
+                }));
+            }
+        }
+        before(&access)?;
+        let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
+        let result = if before_read.is_some() {
+            let (Some(mut spans), Some(writes)) = (access.reads, access.writes) else {
+                return Err("native BO list requires complete access".into());
+            };
+            spans.extend(writes);
+            // The Composite caller includes ordering writes in its mapping receipt.
+            // The real encoded width is also needed in the selected BO list.
+            spans.extend(entries.iter().filter_map(|entry| match &entry.item {
+                Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
+                Item::LabelWrite { va, wide, .. } => Some((*va, if *wide { 8 } else { 4 })),
+                Item::Timestamp { va } => Some((*va, 8)),
+                _ => None,
+            }));
+            self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
+        } else {
+            self.queues.submit_after(lane, &entries, cache, after)
+        };
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
     fn release(&self, out: &mut Vec<Entry>, r: Release, item: Option<u64>, at: u64) -> Result<(), String> {
@@ -418,6 +718,232 @@ impl NativeBackend {
 
     fn ticket(&self, t: Ticket) -> Option<sync::Ticket> {
         Some(sync::Ticket { queue: self.known_lane(t.queue)?, seq: t.seq })
+    }
+}
+
+/// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
+/// written is not a buffer with a known V#, or a range is empty or implausible.
+/// The scalar payload ranges must be known from every executed memory
+/// instruction, not just from descriptor source dwords. Unsupported SMEM
+/// (including scalar stores) leaves the raw read set unknown, refusing the
+/// whole native dispatch. The cached values are address expressions only.
+fn scalar_read_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Option<Vec<ScalarLoad>> {
+    code.iter().filter(|instruction| instruction.enc == rdna::Enc::Smem)
+        .map(|instruction| plain_scalar_load(instruction, plan).ok().cloned()).collect()
+}
+
+fn plain_scalar_load<'a>(instruction: &rdna::Inst, analysis: &'a rdna::analysis::Plan) -> Result<&'a ScalarLoad, String> {
+    let width = match instruction.base_name() {
+        Some("s_load_dword") => 1,
+        Some("s_load_dwordx2") => 2,
+        Some("s_load_dwordx4") => 4,
+        Some("s_load_dwordx8") => 8,
+        Some("s_load_dwordx16") => 16,
+        _ => return Err("native compute has an unproved scalar instruction".into()),
+    };
+    let offset = instruction.smem_offset();
+    // Initial proof covers the captured plain immediate loads, no register
+    // offset, pointer bias, negative displacement or cache-policy modifiers.
+    if offset < 0 || offset % 4 != 0 || instruction.smem_soffset() != rdna::OP_NULL || rdna::bits(instruction.w0, 13, 5) != 0 {
+        return Err("native compute scalar instruction has an unproved offset or flags".into());
+    }
+    let load = analysis.inst_load.get(&instruction.pc).and_then(|&index| analysis.loads.get(index))
+        .ok_or("native compute scalar load has no resolved range")?;
+    if load.dwords != width || load.offset != offset as u32 {
+        return Err("native compute scalar load range differs from its instruction".into());
+    }
+    Ok(load)
+}
+
+
+/// Static proof, once per exact code plan. Only unindexed plain vector
+/// buffer loads/stores are qualified; any other instruction using a V#
+/// makes that resource unproved, even if its other uses were bounded.
+fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<bool> {
+    let mut bounded = vec![None; plan.resources.len()];
+    for instruction in code {
+        let Some(&(index, _)) = plan.inst_res.get(&instruction.pc) else { continue; };
+        if plan.resources.get(index).is_none_or(|r| r.kind != ResKind::Buffer) { continue; }
+        let plain = instruction.enc == rdna::Enc::Mubuf && !instruction.buf_idxen()
+            && matches!(instruction.base_name(), Some(
+                "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4"
+                | "buffer_store_dword" | "buffer_store_dwordx2" | "buffer_store_dwordx3" | "buffer_store_dwordx4"
+                | "buffer_load_sbyte" | "buffer_load_ubyte" | "buffer_load_sshort" | "buffer_load_ushort"
+                | "buffer_load_sbyte_d16" | "buffer_load_sbyte_d16_hi"
+                | "buffer_load_ubyte_d16" | "buffer_load_ubyte_d16_hi"
+                | "buffer_load_short_d16" | "buffer_load_short_d16_hi"
+                | "buffer_store_byte" | "buffer_store_byte_d16_hi"
+                | "buffer_store_short" | "buffer_store_short_d16_hi"
+            ));
+        bounded[index] = Some(bounded[index].unwrap_or(true) && plain);
+    }
+    bounded.into_iter().map(|proof| proof.unwrap_or(false)).collect()
+}
+
+/// A conservative raw extent or the reason that it cannot be declared from this snapshot.
+fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buffer: bool) -> Result<(u64, u64), &'static str> {
+    match (r.kind, d) {
+        (ResKind::Buffer, _) if r.runtime || r.open || r.picked => Err("buffer resource is dynamic or open"),
+        (ResKind::Buffer, Some(&[w0, w1, w2, w3])) => {
+            if !bounded_buffer { return Err("buffer instruction addressing is unproved"); }
+            if w1 & (3 << 30) != 0 || w3 & ((1 << 23) | (3 << 30)) != 0 { return Err("buffer swizzle, ADD_TID or type is unproved"); }
+            if (w1 >> 16) & 0x3fff != 0 { return Err("buffer stride is unproved"); }
+            if (w3 >> 28) & 3 != 3 { return Err("buffer OOB mode is unproved"); }
+            if (w3 >> 12) & 0x7f == 0 { return Err("buffer format is unproved"); }
+            // AMD RDNA3/RDNA4 ISA guides §9.4.1, tables 46/56: raw mode 3
+            // subtracts SGPR_offset from NUM_RECORDS and checks the payload
+            // (per component for untyped multi-dword memory operations).
+            // No indexed/stride or swizzled addressing.
+            let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
+            let bytes = w2 as u64;
+            if base == 0 { return Err("buffer base is null"); }
+            if bytes == 0 { return Err("buffer extent is zero"); }
+            // Allow for a dword component starting at the last in-range
+            // byte until both generations prove full-width range checking.
+            Ok((base, bytes + u64::from(u32::BITS / 8 - 1)))
+        }
+        (ResKind::Buffer, _) => Err("buffer descriptor is unresolved"),
+        (ResKind::Global, _) if r.written => Err("global write extent is unproved"),
+        (ResKind::Global, Some(&[lo, hi])) => r.extent.map(|n| (lo as u64 | (hi as u64) << 32, n as u64)).ok_or("global read extent is unproved"),
+        (ResKind::Global, _) => Err("global pointer is unresolved"),
+        (ResKind::Image, _) => Err("image backing has no raw extent"),
+        (ResKind::ImageTable, _) => Err("image descriptor table has no raw extent"),
+        (ResKind::Sampler, _) => Err("sampler has no raw extent"),
+    }
+}
+
+fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
+    let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
+    for (index, r) in resources.iter().enumerate() {
+        if r.kind == ResKind::Sampler { continue; }
+        let d = descriptors.get(index).and_then(|d| d.as_deref());
+        let extent = resource_extent(r, d, bounded_buffers.get(index).copied().unwrap_or(false)).ok();
+        let reading = r.read || !matches!(r.kind, ResKind::Buffer);
+        for (set, yes) in [(&mut reads, reading), (&mut writes, r.written)] {
+            if yes {
+                match extent {
+                    Some(e) => {
+                        if let Some(v) = set.as_mut() {
+                            v.push(e)
+                        }
+                    }
+                    None => *set = None,
+                }
+            }
+        }
+    }
+    Access { reads, writes }
+}
+
+/// The guest VA of an indirect dispatch's three group counts.
+fn indirect_args(list: &WorkList, state: guest_gpu::worklist::StateId, arguments: DispatchIndirectAddress) -> u64 {
+    match arguments {
+        DispatchIndirectAddress::Absolute(a) => a,
+        DispatchIndirectAddress::Offset(o) => list.control(state).dispatch_indirect_base + o as u64,
+    }
+}
+
+/// A CPU descriptor snapshot must not depend on guest writes that will only
+/// execute after this native piece is submitted. Also reject a dispatch that
+/// can overwrite its own dynamic descriptor sources during execution.
+fn descriptor_source_disjoint(va: u64, size: u64, writes: Option<&[(u64, u64)]>, ordering_writes: &[(u64, u64)]) -> Result<(), String> {
+    let end = va.checked_add(size).ok_or("descriptor source range overflows")?;
+    let writes = writes.ok_or("descriptor source may overlap unknown native writes")?;
+    for &(start, len) in writes.iter().chain(ordering_writes) {
+        let write_end = start.checked_add(len).ok_or("native write range overflows")?;
+        if len != 0 && size != 0 && start < end && va < write_end {
+            return Err(format!("descriptor source {va:#x}+{size:#x} overlaps native piece write {start:#x}+{len:#x}"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve descriptor provenance and collect the exact source dwords, including pointer loads.
+fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resource], scalar_loads: Option<&[ScalarLoad]>, user: &[u32], code_base: u64, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Vec<Option<Vec<u32>>>, Vec<(u64, u64)>, Option<Vec<(u64, u64)>>), String> {
+    let mut sources = Vec::new();
+    let mut values = HashMap::new();
+    let mut resolve = |read: &mut dyn FnMut(u64) -> Option<u32>| {
+        let mut tracked = |va: u64| {
+            if let Some(value) = values.get(&va) {
+                return *value;
+            }
+            va.checked_add(4)?;
+            let value = read(va);
+            sources.push((va, 4));
+            values.insert(va, value);
+            value
+        };
+        let descriptors = resources.iter().map(|r| r.dwords.iter().map(|p| word(&mut tracked, p, user, code_base)).collect::<Option<Vec<u32>>>()).collect::<Vec<_>>();
+        // Evaluate only pointers using the same source-current callback. Do
+        // not fetch ordinary scalar payloads on the CPU: Composite orders and
+        // makes their complete ranges current before native GPU execution.
+        let scalar_reads = scalar_loads.and_then(|loads| {
+            let mut ranges = Vec::with_capacity(loads.len());
+            for load in loads {
+                let base = ptr(&mut tracked, &load.ptr, user, code_base)?.checked_add(u64::from(load.offset))?;
+                let size = u64::from(load.dwords) * 4;
+                if base == 0 || base % 4 != 0 || size == 0 || base.checked_add(size).is_none() { return None; }
+                ranges.push((base, size));
+            }
+            Some(ranges)
+        });
+        (descriptors, scalar_reads)
+    };
+    let (descriptors, scalar_reads) = if let Some(before) = before_read.as_mut() {
+        // The callback classifies under the caller's exclusion, outside the host's mapping
+        // guard. No waits or make_current are permitted; each CPU read takes its normal guard.
+        let mut error = None;
+        let ds = resolve(&mut |va| {
+            if error.is_some() {
+                return None;
+            }
+            if let Err(reason) = before(va, 4) {
+                error = Some(format!("descriptor source {va:#x}+4: {reason}"));
+                return None;
+            }
+            host.read_u32(va)
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if ds.0.iter().any(Option::is_none) {
+            return Err("descriptor source provenance unresolved or unreadable".into());
+        }
+        ds
+    } else {
+        let mut ds = (Vec::new(), None);
+        host.read_with(&mut |read| ds = resolve(&mut |va| read(va)));
+        ds
+    };
+    Ok((descriptors, sources, scalar_reads))
+}
+
+/// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
+fn word(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
+    match p {
+        Prov::Const(c) => Some(*c),
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Mem(q, off) => {
+            let va = ptr(read, q, user, code_base)?.checked_add(*off as u64)?;
+            read(va)
+        }
+        Prov::PtrLo(q, b) => Some(ptr(read, q, user, code_base)?.checked_add(*b as u64)? as u32),
+        Prov::PtrHi(q, b) => Some((ptr(read, q, user, code_base)?.checked_add(*b as u64)? >> 32) as u32),
+        _ => None,
+    }
+}
+
+fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
+    let u = |i: u16| user.get(i as usize).copied();
+    match p {
+        Ptr::User(i) => Some(u(*i)? as u64 | (u(i.checked_add(1)?)? as u64) << 32),
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
+            let b = ptr(read, inner, user, code_base)?.checked_add(*off as u64)?;
+            let v = read(b)? as u64 | (read(b.checked_add(4)?)? as u64) << 32;
+            Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
+        }
+        Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
+        Ptr::Pc(o) => code_base.checked_add(*o),
     }
 }
 
@@ -506,18 +1032,12 @@ impl Backend for NativeBackend {
 
     fn host_wrote(&self, _range: GuestRange) {}
 
-    fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {}
+    fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
-        let lane = self.lane(q);
-        let entries = self.translate(lane, &list).unwrap_or_else(|e| self.refuse(&e));
-        self.lists.fetch_add(1, Ordering::Relaxed);
-        match self.queues.submit(lane, &entries) {
-            Ok(t) => Ticket { queue: q, seq: t.seq },
-            Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
-        }
+        self.try_submit(q, &list).unwrap_or_else(|e| self.refuse(&e))
     }
 
     fn satisfied(&self, _q: QueueId, cond: &WaitCond) -> bool {
@@ -581,12 +1101,21 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; ",
+            "native: {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
             refused,
-            (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10
+            (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10,
+            code.class_hits,
+            code.class_us / 1000,
+            code.stats[0],
+            code.stats[4] / 1000,
+            code.stats[5] / 1000,
+            code.stats[6],
+            code.stats[1],
+            code.stats[2],
+            code.stats[3]
         );
         drop(code);
         if let Some(r) = self.refused.get() {
@@ -601,6 +1130,149 @@ mod tests {
     use super::*;
 
     #[test]
+    fn descriptor_source_refuses_native_piece_write_dependencies() {
+        let writes = [(0x1000, 16)];
+        let ordering = [(0x2000, 8)];
+        assert!(descriptor_source_disjoint(0x100c, 4, Some(&writes), &ordering).is_err());
+        assert!(descriptor_source_disjoint(0x2004, 4, Some(&writes), &ordering).is_err());
+        assert!(descriptor_source_disjoint(0x1010, 4, Some(&writes), &ordering).is_ok());
+        assert!(descriptor_source_disjoint(0x1ffc, 4, Some(&writes), &ordering).is_ok());
+        assert!(descriptor_source_disjoint(0x3000, 4, None, &[]).is_err());
+        assert!(descriptor_source_disjoint(u64::MAX - 1, 4, Some(&[]), &[]).is_err());
+        assert!(descriptor_source_disjoint(0x3000, 4, Some(&[(u64::MAX - 1, 4)]), &[]).is_err());
+    }
+
+    struct PlanHost(Mutex<Arc<[u32]>>);
+
+    impl NativeHost for PlanHost {
+        fn read_u32(&self, _: u64) -> Option<u32> { None }
+        fn program(&self, _: u64) -> Option<Arc<[u32]>> { Some(self.0.lock().unwrap().clone()) }
+        fn present(&self, _: &FlipItem) -> PresentResult { PresentResult::Failed }
+        fn budget(&self) -> MemBudget { MemBudget::default() }
+        fn refuse(&self, reason: &str) -> ! { panic!("unexpected refusal: {reason}") }
+    }
+
+    fn launch() -> ComputeLaunch {
+        ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11 }
+    }
+
+    fn buffer_code() -> Vec<u32> {
+        use rdna::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false);
+        a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+        a.end();
+        a.words()
+    }
+
+    #[test]
+    fn cached_compute_plan_compares_current_words_and_launch() {
+        let original = buffer_code();
+        let host = PlanHost(Mutex::new(original.clone().into()));
+        let cache = Mutex::new(Code::default());
+        let first = plan_for(&cache, &host, launch()).unwrap();
+        assert!(first.plan.is_ok());
+        assert!(Arc::ptr_eq(&first, &plan_for(&cache, &host, launch()).unwrap()));
+        *host.0.lock().unwrap() = vec![0xbf810000].into();
+        let changed = plan_for(&cache, &host, launch()).unwrap();
+        assert_ne!(first.id, changed.id);
+        *host.0.lock().unwrap() = original.into();
+        let restored = plan_for(&cache, &host, launch()).unwrap();
+        assert_ne!(first.id, restored.id);
+        assert_eq!(first.words, restored.words);
+        let wave32 = plan_for(&cache, &host, ComputeLaunch { wave: 32, ..launch() }).unwrap();
+        assert_ne!(restored.id, wave32.id);
+    }
+
+    #[test]
+    fn concurrent_compute_plan_miss_shares_identity() {
+        let host = PlanHost(Mutex::new(buffer_code().into()));
+        let cache = Mutex::new(Code::default());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = || {
+                barrier.wait();
+                plan_for(&cache, &host, launch()).unwrap()
+            };
+            let a = scope.spawn(worker);
+            let b = scope.spawn(worker);
+            assert!(Arc::ptr_eq(&a.join().unwrap(), &b.join().unwrap()));
+        });
+        assert_eq!(cache.lock().unwrap().next_plan, 1);
+    }
+
+    #[test]
+    fn compute_class_reuses_placement_and_refreshes_access_ranges() {
+        let host = PlanHost(Mutex::new(buffer_code().into()));
+        let cache = Mutex::new(Code::default());
+        let info = plan_for(&cache, &host, launch()).unwrap();
+        let plan = info.plan.as_ref().unwrap();
+        let resources = &plan.resources().resources;
+        let buffers = |base, size| vec![Some(rdna::conformance::raw_buffer(base, size)); resources.len()];
+        let a = buffers(0x1000, 64);
+        let b = buffers(0x5000, 128);
+        let class = |d| reenc::descriptor_class(plan, &DescriptorSnapshots { buffers: d, ..Default::default() }).unwrap();
+        let a_key = (info.id, class(&a));
+        let b_key = (info.id, class(&b));
+        assert_eq!(a_key, b_key);
+        cache.lock().unwrap().programs.insert(a_key, Ok((0x6000, 8)));
+        assert_eq!(cache.lock().unwrap().programs.get(&b_key).unwrap().as_ref().unwrap(), &(0x6000, 8));
+        let snapshot = |d: Vec<Option<[u32; 4]>>| d.into_iter().map(|d| d.map(|r| r.to_vec())).collect::<Vec<_>>();
+        let aa = access(resources, &snapshot(a), &info.bounded_buffers);
+        let ba = access(resources, &snapshot(b), &info.bounded_buffers);
+        assert_eq!(aa.reads, Some(vec![(0x1000, 67)]));
+        assert_eq!(aa.writes, Some(vec![(0x1000, 67)]));
+        assert_eq!(ba.reads, Some(vec![(0x5000, 131)]));
+        assert_eq!(ba.writes, Some(vec![(0x5000, 131)]));
+    }
+
+    #[test]
+    fn descriptor_sources_are_made_current_before_nested_pointer_reads() {
+        use rdna::analysis::Shared;
+        struct ReadHost(Mutex<HashMap<u64, u32>>);
+        impl NativeHost for ReadHost {
+            fn read_u32(&self, va: u64) -> Option<u32> { Some(self.0.lock().unwrap()[&va]) }
+            fn read_with(&self, _: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) { panic!("pre-read callback must run outside read_with") }
+            fn program(&self, _: u64) -> Option<Arc<[u32]>> { None }
+            fn present(&self, _: &FlipItem) -> PresentResult { PresentResult::Failed }
+            fn budget(&self) -> MemBudget { MemBudget::default() }
+            fn refuse(&self, reason: &str) -> ! { panic!("unexpected refusal: {reason}") }
+        }
+        let words = buffer_code();
+        let plan = ComputePlan::new(&words, launch()).unwrap();
+        let mut resource = plan.resources().resources[0].clone();
+        let pointer = Ptr::Mem(Shared::new(Ptr::User(0)), 8);
+        let base = Ptr::Base(Shared::new(Ptr::User(0)), 16);
+        resource.dwords = vec![Prov::Mem(pointer.clone(), 0), Prov::Mem(pointer, 4), Prov::PtrLo(base.clone(), 4), Prov::PtrHi(base, 4)];
+        let guest = HashMap::from([(0x1008, 0x2000), (0x100c, 0), (0x2000, 7), (0x2004, 9), (0x1010, 0x3000), (0x1014, 0x1234_0000), (0x1018, 0x4000), (0x101c, 0)]);
+        let host = ReadHost(Mutex::new(HashMap::new()));
+        let mut calls = Vec::new();
+        let mut current = |va, size| {
+            assert_eq!(size, 4);
+            calls.push((va, size));
+            host.0.lock().unwrap().insert(va, guest[&va]);
+            Ok(())
+        };
+        let (descriptors, sources, scalar_reads) = descriptor_snapshot(&host, &[resource.clone()], Some(&[
+            ScalarLoad { ptr: Ptr::User(0), offset: 0x40, dwords: 4 },
+            ScalarLoad { ptr: Ptr::Mem(Shared::new(Ptr::User(0)), 24), offset: 0x20, dwords: 8 },
+        ]), &[0x1000, 0], 0, &mut Some(&mut current)).unwrap();
+        assert_eq!(scalar_reads, Some(vec![(0x1040, 16), (0x4020, 32)]));
+        assert_eq!(descriptors, vec![Some(vec![7, 9, 0x3004, 0])]);
+        assert_eq!(sources, vec![(0x1008, 4), (0x100c, 4), (0x2000, 4), (0x2004, 4), (0x1010, 4), (0x1014, 4), (0x1018, 4), (0x101c, 4)]);
+        assert_eq!(calls, sources);
+        host.0.lock().unwrap().clear();
+        let mut reject = |va, _| {
+            if va == 0x2000 { return Err("GPU-owned image".into()); }
+            host.0.lock().unwrap().insert(va, guest[&va]);
+            Ok(())
+        };
+        let error = descriptor_snapshot(&host, &[resource], Some(&[]), &[0x1000, 0], 0, &mut Some(&mut reject)).unwrap_err();
+        assert!(error.contains("descriptor source 0x2000+4: GPU-owned image"));
+        assert!(!host.0.lock().unwrap().contains_key(&0x2000));
+    }
+
+    #[test]
     fn wide_waits_narrow_to_the_tested_half() {
         assert_eq!(narrow(false, 5, 0xffff_ffff), Some((5, 0xffff_ffff)));
         assert_eq!(narrow(true, 7, 0xffff_ffff), Some((7, 0xffff_ffff)));
@@ -612,5 +1284,125 @@ mod tests {
     fn wait_functions() {
         assert_eq!(cmp(3), Some(Cmp::Equal));
         assert_eq!(cmp(7), None);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use rdna::analysis::{Resource, TableLayout};
+
+    fn res(kind: ResKind, read: bool, written: bool) -> Resource {
+        Resource {
+            kind,
+            dwords: Vec::new(),
+            written,
+            read,
+            formatted: false,
+            atomic: false,
+            table: None,
+            extent: None,
+            layout: TableLayout::default(),
+            dim: 0,
+            runtime: false,
+            open: false,
+            picked: false,
+        }
+    }
+
+    #[test]
+    fn buffers_declare_their_extents() {
+        // A raw buffer of 0x100 bytes at 0x1_2345_6000, read; a strided one (16 x 8) written.
+        let raw = Some(vec![0x2345_6000, 0x1, 0x100, 0x30014204]);
+        let strided = Some(vec![0x8000_0000, 0x2 | 16 << 16, 8, 0x30014204]);
+        let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None], &[true, true, false]);
+        assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x103)]));
+        assert_eq!(a.writes, None);
+    }
+
+    #[test]
+    fn every_use_of_a_buffer_must_have_bounded_addressing() {
+        use rdna::asm::{Asm, Src::I};
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11 };
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [true]);
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+        let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
+        assert_eq!(access(&plan.resources().resources, &raw, &[false]).writes, None);
+
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+    }
+
+    #[test]
+    fn unaligned_raw_tail_is_in_both_access_sets() {
+        let buffer = res(ResKind::Buffer, true, true);
+        for count in [61, 62, 63, 64, u32::MAX] {
+            let view = Some(vec![0x1000, 0, count, 0x30014204]);
+            let a = access(std::slice::from_ref(&buffer), &[view], &[true]);
+            let extent = Some(vec![(0x1000, u64::from(count) + 3)]);
+            assert_eq!(a.reads, extent);
+            assert_eq!(a.writes, extent);
+        }
+    }
+
+    #[test]
+    fn unknown_raw_read_causes_match_extent_admission() {
+        let buffer = res(ResKind::Buffer, true, false);
+        let view = [0x1000, 0, 64, 0x30014204];
+        assert_eq!(resource_extent(&buffer, Some(&view), true), Ok((0x1000, 67)));
+        assert_eq!(resource_extent(&buffer, Some(&view), false), Err("buffer instruction addressing is unproved"));
+        assert_eq!(resource_extent(&buffer, None, true), Err("buffer descriptor is unresolved"));
+        assert_eq!(resource_extent(&buffer, Some(&[0, 0, 16, 0x30014204]), true), Err("buffer base is null"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 0, 0x30014204]), true), Err("buffer extent is zero"));
+        for flags in [0x00014204, 0x10014204, 0x20014204] {
+            assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 64, flags]), true), Err("buffer OOB mode is unproved"));
+        }
+        for flags in [1 << 30, 1 << 31] {
+            assert_eq!(resource_extent(&buffer, Some(&[0x1000, flags, 64, 0x30014204]), true), Err("buffer swizzle, ADD_TID or type is unproved"));
+        }
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 64, 0x30814204]), true), Err("buffer swizzle, ADD_TID or type is unproved"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 16 << 16, 64, 0x30014204]), true), Err("buffer stride is unproved"));
+        let mut global = res(ResKind::Global, true, false);
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3]), false), Err("global read extent is unproved"));
+        global.extent = Some(32);
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3]), false), Ok((0x3_0000_5000, 32)));
+    }
+
+    #[test]
+    fn undeclared_extents_make_the_set_unknown() {
+        let v = Some(vec![0x1000, 0, 0x40, 0x30014204]);
+        // An open V# (NUM_RECORDS from earlier GPU work) is not its descriptor's extent.
+        let mut open = res(ResKind::Buffer, false, true);
+        open.open = true;
+        let a = access(&[res(ResKind::Buffer, true, false), open], &[v.clone(), v.clone()], &[true, true]);
+        assert_eq!((a.reads.is_some(), a.writes), (true, None));
+        // A storage image: both unknown. An unreadable descriptor: unknown.
+        let a = access(&[res(ResKind::Image, true, true)], &[Some(vec![0; 8])], &[false]);
+        assert_eq!((a.reads, a.writes), (None, None));
+        let a = access(&[res(ResKind::Buffer, true, false)], &[None], &[true]);
+        assert_eq!((a.reads, a.writes), (None, Some(Vec::new())));
+        // A global base with a constant extent is a declared read.
+        let mut g = res(ResKind::Global, true, false);
+        g.extent = Some(0x20);
+        let a = access(&[g], &[Some(vec![0x5000, 0x3])], &[false]);
+        assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
     }
 }

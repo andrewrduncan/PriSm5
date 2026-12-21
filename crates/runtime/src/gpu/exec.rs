@@ -9546,19 +9546,21 @@ fn releaser_thread(q: usize) {
             super::timeline::end(release_track, tl, || format!("wait: GPU completion #{} owner {} shaders {:?}", r.seq, r.name, r.shaders));
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ok && lose_device() {
-                let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
-                crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
-                // (The batch's programs as the title wrote them: a program that never ends, a loop
-                // waiting on memory, shows there.)
-                for &a in &r.shaders {
-                    log_program(a & 0x0000_FFFF_FFFF_FFFF);
-                }
-                // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
-                // refer to.)
-                let runs = draw::run_log_report();
-                if !runs.is_empty() {
-                    crate::warn!("gpu: the last GPU-resolved runs recorded:\n{runs}");
-                }
+                report_release_fault(&r.name, || {
+                    let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
+                    crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
+                    // (The batch's programs as the title wrote them: a program that never ends, a loop
+                    // waiting on memory, shows there.)
+                    for &a in &r.shaders {
+                        log_program(a & 0x0000_FFFF_FFFF_FFFF);
+                    }
+                    // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
+                    // refer to.)
+                    let runs = draw::run_log_report();
+                    if !runs.is_empty() {
+                        crate::warn!("gpu: the last GPU-resolved runs recorded:\n{runs}");
+                    }
+                });
             }
             FLUSHES.fetch_add(1, Ordering::Relaxed);
             let tl = super::timeline::mark();
@@ -11199,6 +11201,26 @@ pub fn race_line() -> String {
     out
 }
 
+/// Retire a native segment's raw guest-memory writes. The caller has waited
+/// for the physical GPU ticket and must keep the write receipt pending until
+/// all these effects are visible. Leased image targets are excluded: they
+/// are handed back via the image lease protocol.
+pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
+    let ranges: Vec<_> = writes.iter().collect();
+    if super::images::may_note(&ranges) {
+        super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
+    }
+    for &(base, size) in &ranges {
+        super::track::gpu_written(base, size);
+        super::forward::written(base, size);
+        super::homes::written_in_place(base, size);
+        super::fe2::invalidate(base, size);
+        GPU_PAGES.mark(base, size);
+    }
+    super::precache::invalidate_ranges(writes);
+    super::resident::gpu_wrote(writes);
+}
+
 /// The latest unfinished batch that writes guest [base, base+size) (shader
 /// writes and deferred CP writes), if any.
 pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
@@ -11593,6 +11615,20 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
     }
 }
 
+/// `wait_submitted` for at most `max`: whether batch `seq` was handed to Vulkan.
+pub(crate) fn wait_submitted_for(seq: u64, max: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + max;
+    let mut g = SUBMITTED.lock();
+    while *g < seq {
+        let now = std::time::Instant::now();
+        if now >= until || DEVICE_LOST.load(Ordering::Relaxed) {
+            return false;
+        }
+        SUBMITTED_CV.wait_for(&mut g, until - now);
+    }
+    true
+}
+
 /// Blocks until batch `seq` was submitted to Vulkan.
 fn wait_submitted(seq: u64) {
     let mut g = SUBMITTED.lock();
@@ -11804,6 +11840,19 @@ mod dcc_clear_tests {
     }
 }
 
+/// Fault diagnostics run on the retirement thread. In unwind builds a
+/// failed report must still let the thread publish retirement.
+#[cold]
+fn report_release_fault(_queue: &str, report: impl FnOnce()) {
+    #[cfg(panic = "unwind")]
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(report)).is_err() {
+        lose_device();
+        crate::error!("gpu[{_queue}]: reporting a release fault panicked; GPU execution stops");
+    }
+    #[cfg(panic = "abort")]
+    report();
+}
+
 /// Reports invocations the loop watchdog stopped (after each completed
 /// batch): once per program, which is saved for analysis.
 fn check_watchdog(queue: &str, shaders: &[u64]) {
@@ -11816,6 +11865,12 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     if n == 0 {
         return;
     }
+    WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
+}
+
+#[cold]
+fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
     // The SGPRs of the last invocation stopped (`rdna::translate::LOOP_LIMIT`).
     let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
@@ -11826,7 +11881,6 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     } else {
         Vec::new()
     };
-    WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
     let regs: Vec<String> = sgprs
         .iter()
@@ -19036,6 +19090,15 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        // A memo hit can bypass FE2's page-level pending-native check.
+        // Let the shared import path bind instead, once the caller has proved
+        // its native GPU wait and released any dirty mirror contents.
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Placement);
         if place_census_on() && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return self.fe2_place_census(base, size, written);
@@ -20064,6 +20127,12 @@ impl Exec {
     }
 
     fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
         use super::resident as res;
         let (mbuf, _) = res::mirror()?;
@@ -20570,6 +20639,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // The prologue may run on a queue outside the native-to-Vulkan
+        // dependency. Refuse even alignment padding and memoized copies.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let Some(&(buf, at)) = self.pres.get(&(base, size)) {
             PRE_REUSED.fetch_add(1, Ordering::Relaxed);
             PreClock::set(&mut clk, 1);
@@ -23788,6 +23862,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // CPU snapshots, including memo hits, cannot use an outstanding GPU
+        // write. The snapshot also copies alignment padding around the range.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));
