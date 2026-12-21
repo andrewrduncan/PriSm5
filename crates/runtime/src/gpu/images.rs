@@ -5936,18 +5936,21 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result
 enum NativeColourTargets<'a> {
     Base(&'a [(u64, u64)]),
     Exact(&'a [PreparedNativeColourTarget]),
+    /// Compute has no colour or depth attachment.
+    Compute,
 }
 
 #[cfg(target_os = "linux")]
 impl NativeColourTargets<'_> {
     fn len(&self) -> usize {
-        match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len() }
+        match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len(), Self::Compute => 0 }
     }
     fn is_empty(&self) -> bool { self.len() == 0 }
     fn get(&self, index: usize) -> (u64, u64, Option<PreparedNativeColourTarget>) {
         match self {
             Self::Base(targets) => (targets[index].0, targets[index].1, None),
             Self::Exact(targets) => (targets[index].key.base, targets[index].span, Some(targets[index])),
+            Self::Compute => unreachable!("compute has no attachments"),
         }
     }
 }
@@ -6255,6 +6258,19 @@ pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], sample
     unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true) }
 }
 
+/// Lease the exact read-only sampled and writable storage images of one
+/// compute dispatch. Uses the same view, ownership, overlap and handback
+/// checks as a graphics draw, but has no render attachment.
+/// # Safety
+/// The caller has drained translated work and holds the recording, guest
+/// mapping and presentation exclusions for all resources until native completion
+/// or cancellation. Raw buffer accesses must pass native_buffers_alias_images
+/// in addition to the image ranges validated here. No DCC storage is admitted.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_compute_images_why(samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage]) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false) }
+}
+
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
@@ -6272,7 +6288,12 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let repage = crate::mem::repage_seq();
     let cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_ref().ok_or("cache uninitialized")?;
-    if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
+    if matches!(&targets, NativeColourTargets::Compute) {
+        if depth_request.is_some() || queued.is_some() || (samples.is_empty() && storage_requests.is_empty())
+            || (!samples.is_empty() && c.sampled_export_size == 0) || (!storage_requests.is_empty() && c.storage_export_size == 0) {
+            return Err("invalid compute image request");
+        }
+    } else if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
     // Image-cache uploads outside batch completion must also be finished.
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
         return Err("image uploads pending or batch changed");
@@ -17816,6 +17837,82 @@ mod export_lease_tests {
             unsafe { lease.cancel() }.unwrap();
             assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn compute_mixed_sample_storage_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = base;
+        tex.format = 14;
+        tex.ty = 9;
+        tex.width = 160;
+        tex.height = 90;
+        tex.depth = 1;
+        tex.sw_mode = 27;
+        tex.dst_sel = 0xfac;
+        let output = Tsharp { base: base + 0x100000, format: 29, width: 256, height: 256, ..tex };
+        let input_key = Images::key_of(&tex).unwrap();
+        let output_key = Images::key_of(&output).unwrap();
+        let size = 0x200000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "mixed compute image test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
+        let fill = |t: &Tsharp, color: [f32; 4]| with(|im| {
+            let (_, image, _) = im.view_full(t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+        });
+        fill(&tex, [1.0, 0.0, 0.0, 0.0]);
+        fill(&output, [1.0, 2.0, 0.0, 0.0]);
+        let sample = prepare_native_sample(&tex, None).unwrap();
+        let storage = prepare_native_storage(&output).unwrap();
+        let before = with(|im| (im.map[&input_key].write_gen, im.map[&output_key].write_gen));
+        assert_eq!(unsafe { export_compute_images_why(&[], &[]) }.err(), Some("invalid compute image request"));
+        assert_eq!(unsafe { export_draw_targets_why(&[], std::slice::from_ref(&sample), std::slice::from_ref(&storage), None, None) }.err(), Some("invalid attachment count"));
+        let export = || unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&storage)) }.unwrap();
+        let read = |key| with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1;
+        let input_before = read(input_key);
+        let output_before = read(output_key);
+        assert_eq!(input_before.len(), 160 * 90 * 2);
+        assert!(input_before.chunks_exact(2).all(|p| p == [255, 0]));
+        assert_eq!(output_before.len(), 256 * 256 * 4);
+        assert!(output_before.chunks_exact(4).all(|p| p == [0, 60, 0, 64]));
+        let lease = export();
+        assert!(lease.colors.is_empty() && lease.depth.is_none());
+        assert_eq!(lease.sampled_backings.len(), 1);
+        assert_eq!(lease.storage_backings.len(), 1);
+        assert_ne!(lease.sampled_backings[0].id, lease.storage_backings[0].id);
+        assert!(IMAGES.try_lock().is_none());
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| (im.map[&input_key].write_gen, im.map[&output_key].write_gen)), before);
+        let lease = export();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        // Simulate completion with the ready point; no native dispatch here.
+        lease.native_wrote(ready, point).unwrap();
+        let after = with(|im| (im.map[&input_key].write_gen, im.map[&output_key].write_gen));
+        assert_eq!(after.0, before.0);
+        assert!(after.1 > before.1);
+        assert_eq!(read(input_key), input_before);
+        assert_eq!(read(output_key), output_before);
+        // A real distinct cache image at the sampled guest base is never a
+        // writable resource of the same native compute lease.
+        let alias = Tsharp { base, ..output };
+        fill(&alias, [0.0; 4]);
+        let alias = prepare_native_storage(&alias).unwrap();
+        assert!(unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&alias)) }.is_err());
     }
 
     #[test]
