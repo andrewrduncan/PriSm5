@@ -5780,6 +5780,10 @@ pub struct NativeColourAccess<'a> {
 
 #[cfg(target_os = "linux")]
 impl NativeColourAccess<'_> {
+    pub fn layout(&self) -> Result<super::vk::image_export::ColourLayout, String> {
+        native_colour_layout_locked(self.target, self.images)
+    }
+
     pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
         let target = self.target;
         let im = &mut *self.images;
@@ -5927,7 +5931,11 @@ pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) 
 #[cfg(target_os = "linux")]
 pub fn native_colour_layout(target: PreparedNativeColourTarget) -> Result<super::vk::image_export::ColourLayout, String> {
     let guard = native_colour_verify_guard(target)?;
-    let im = guard.as_ref().unwrap();
+    native_colour_layout_locked(target, guard.as_ref().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_layout_locked(target: PreparedNativeColourTarget, im: &Images) -> Result<super::vk::image_export::ColourLayout, String> {
     let img = &im.map[&target.key];
     let backing = native_colour_backing(super::vk::ctx(), im, img, target.dcc.is_some())?;
     native_colour_verify_complete(target, img.span)?;
@@ -16539,17 +16547,39 @@ mod export_lease_tests {
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token metadata").unwrap();
         unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(2);
         let ordinary = prepare_native_colour_target(&surface, span).unwrap();
-        assert!(native_colour_layout(ordinary).is_err());
+        assert_eq!(native_colour_transaction(ordinary, deadline(), |access| access.layout()).err().as_deref(),
+            Some("prepared colour target ownership, layout or backing changed"));
         assert!(prepare_native_dcc_colour_target(&surface, span, meta_span - crate::mem::PAGE).is_err());
         let target = prepare_native_dcc_colour_target(&surface, span, meta_span).unwrap();
         assert_eq!(target.guest_ranges().collect::<Vec<_>>(), [(base, span), (meta, meta_span)]);
         let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
-        assert_eq!(native_colour_layout(target).unwrap(), layout);
-        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
-        let original = native_colour_snapshot(target).unwrap();
+        let original = native_colour_transaction(target, deadline(), |access| {
+            assert_eq!(access.layout()?, layout);
+            access.fill([1.0, 0.5, 0.25, 0.0])?;
+            access.snapshot()
+        }).unwrap();
         assert_eq!(original.len(), 3840 * 2160 * 8);
-        let mut lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        // The real verifier's pre-submit lease takes the mapping lock and
+        // tries the cache. Retry only while no lease/mutation is held.
+        let export = || {
+            let end = deadline();
+            loop {
+                let mapping = crate::mem::mapping_read_for(end.saturating_duration_since(std::time::Instant::now())).unwrap();
+                match unsafe { export_draw_exact_why(target, &[], &[], None, None) } {
+                    Ok(lease) => break (mapping, lease),
+                    Err(reason @ ("image cache busy" | "image upload batch busy" | "image uploads pending or batch changed" | "translated batch not sealed or complete")) => {
+                        drop(mapping);
+                        assert!(std::time::Instant::now() < end, "{reason}");
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    Err(reason) => panic!("{reason}"),
+                }
+            }
+        };
+        let (mapping, mut lease) = export();
         assert_eq!(lease.dcc_meta, Some(meta));
         assert_eq!(lease.dcc_span, meta_span);
         assert!(!lease.admit_dcc_surface(&Surface { meta: meta + crate::mem::PAGE, ..surface }));
@@ -16559,23 +16589,29 @@ mod export_lease_tests {
         assert!(lease.admit_dcc_surface(&surface));
         assert_eq!(lease.dcc_span, meta_span);
         unsafe { lease.cancel() }.unwrap();
+        drop(mapping);
         assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
-        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        let (mapping, lease) = export();
         let ready = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
         // The ready point substitutes for an already completed native write.
         // The independent rig native fixture proves the actual CB state/sampling.
         assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        drop(mapping);
         assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
-        native_colour_fill(target, [0.0; 4]).unwrap();
-        native_colour_restore(target, &original).unwrap();
-        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        native_colour_transaction(target, deadline(), |access| {
+            access.fill([0.0; 4])?;
+            access.restore(&original)?;
+            assert_eq!(access.snapshot()?, original);
+            Ok(())
+        }).unwrap();
         // Restoring the typed data does not resurrect old guest fast-clear hints.
         // The current idle binding can still be leased again on the same token.
-        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        let (mapping, lease) = export();
         assert_eq!(lease.dcc_meta, Some(meta));
         assert_eq!(lease.dcc_span, meta_span);
         unsafe { lease.cancel() }.unwrap();
+        drop(mapping);
         assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
         assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         ::platform::guestmem::repaged(meta + meta_span - crate::mem::PAGE, crate::mem::PAGE);
