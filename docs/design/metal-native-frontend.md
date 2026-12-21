@@ -278,3 +278,44 @@ The local picture check compared three successive gameplay captures per on run w
 capture from each off run. Cache-on to cache-off mean RGB differences were 0.65–2.36
 on a 0–255 scale, comparable to the 1.77 difference between off runs and the variation
 between successive on captures. The sampled frames showed no large image changes.
+
+## Per-draw input census and snapshot-backed stage reuse (2026-12-21)
+
+The Metal census (`DS_GPU_PERDRAW_CENSUS=1`) compares adjacent preparations of the same
+stage on `gpu-gfx` when the address and translation match. It counts user SGPR dwords, scalar
+results by upload slot, and resolved resource descriptors. A changed address can count as
+a changed read range even when the bytes at both addresses are the same. The census excludes
+translation changes, so its descriptor rates describe variation within a specialization.
+The following counts came from one 10-second gameplay window with the existing draw cache.
+
+| Input | Changed / compared | Changed |
+|---|---:|---:|
+| User SGPR dwords | 416,490 / 1,349,397 | 30.9% |
+| Data-only scalar dwords | 55,189 / 7,230,070 | 0.76% |
+| Other scalar dwords | 1,025,902 / 9,599,296 | 10.7% |
+| V# descriptors | 455,794 / 788,727 | 57.8% |
+| T# descriptors | 48,178 / 503,302 | 9.57% |
+| Samplers | 0 / 238,801 | 0% |
+| Stage read ranges or guest words | 276,293 / 457,935 | 60.3% |
+
+The CPU needs resource pointers and descriptors to track hazards and choose the right
+bindings. Typed buffers also specialize on format and destination select. T# descriptors
+select the Metal texture, dimension, numeric class, depth view and, for stores, channel
+order. Sampler words select the Metal sampler. Scalar loads that feed these values or a
+pointer used to find them retain the regular reader. The analysis marks scalar results that
+feed neither descriptors nor pointers as data-only. User words outside those CPU
+dependencies can go straight into the draw's SGPR upload.
+
+`DS_GPU_PERDRAW=1` enables the Metal draw cache and excludes user-data writes from the
+stage epochs. Each cached stage checks its own CPU-dependent user words and guest reads.
+A stage can refresh a trailing run of data-only scalar loads with direct pointer roots
+into the draw's SGPR snapshot while reusing its translation and resolved resources. The
+refreshed ranges still participate in shader-read synchronization. Indirect base-instance
+overrides, ambiguous descriptors and forwarding overlaps use the regular preparation path.
+The switch defaults to off.
+
+This experiment still copies data-only scalar loads on the CPU and uses the existing V#
+binding and snapshot path. It establishes the state and payload split for a later
+GPU-resolved path. The census points to V# resolution as the larger opportunity. The
+current page table maps the live guest bytes, and the renderer has no ownership or
+generation proof that those bytes survive ring reuse until execution.
