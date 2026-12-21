@@ -955,6 +955,61 @@ pub(crate) struct BringupBindings {
     pub exports: u32,
     pub instances: u32,
     pub index: Option<(u64, u32, u32)>,
+    pub indirect: Option<BringupIndirect>,
+}
+
+pub(crate) struct BringupIndirect {
+    pub args: u64,
+    pub locations: guest_gpu::ir::Locations,
+    pub multi: Option<BringupIndirectMulti>,
+}
+
+pub(crate) struct BringupIndirectMulti {
+    pub draw_index: Option<u32>,
+    pub max_count: u32,
+    pub count_address: u64,
+    pub stride: u32,
+}
+
+impl BringupIndirect {
+    fn emit(&self, ib: &mut Ib, index: Option<(u64, u32, u32)>, es_user_words: usize) {
+        use guest_gpu::opcodes::op;
+        let user_reg = |location: u32| {
+            let start = (ES_USER_BASE - 0xb000) / 4;
+            if (start..start + es_user_words as u32).contains(&location) {
+                location
+            } else {
+                if location != 0 {
+                    warn_bringup("ignoring indirect SGPR outside host ES user data".into());
+                }
+                0
+            }
+        };
+        let initiator = if let Some((va, max, size)) = index {
+            let index_type = match size { 1 => 2, 4 => 1, _ => 0 };
+            ib.uconfig_index(0x3090c, 2, index_type);
+            ib.w.extend([super::pkt3(op::INDEX_BASE, 1), va as u32, (va >> 32) as u32]);
+            ib.w.extend([super::pkt3(op::INDEX_BUFFER_SIZE, 0), max]);
+            0
+        } else {
+            2
+        };
+        ib.w.extend([super::pkt3(op::SET_BASE, 2), 1, self.args as u32, (self.args >> 32) as u32]);
+        let vertex = user_reg(self.locations.base_vertex);
+        let instance = user_reg(self.locations.start_instance);
+        if let Some(multi) = &self.multi {
+            let opcode = if index.is_some() { op::DRAW_INDEX_INDIRECT_MULTI } else { op::DRAW_INDIRECT_MULTI };
+            let draw_index = user_reg(multi.draw_index.unwrap_or(0));
+            let control = draw_index | (u32::from(draw_index != 0) << 31)
+                | (u32::from(multi.count_address != 0) << 30);
+            ib.w.extend([super::pkt3(opcode, 8), 0, vertex, instance, control,
+                multi.max_count, multi.count_address as u32, (multi.count_address >> 32) as u32,
+                multi.stride, initiator]);
+        } else {
+            let opcode = if index.is_some() { op::DRAW_INDEX_INDIRECT } else { op::DRAW_INDIRECT };
+            ib.w.extend([super::pkt3(opcode, 3), 0, vertex, instance, initiator]);
+        }
+    }
 }
 
 impl BringupBindings {
@@ -1059,7 +1114,9 @@ fn encode_preallocated_piece_with_depth(
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
         state.emit(&mut ib);
         if let Some(bindings) = bringup {
-            if let Some((va, max, size)) = bindings.index {
+            if let Some(indirect) = &bindings.indirect {
+                indirect.emit(&mut ib, bindings.index, draw.es.user.len());
+            } else if let Some((va, max, size)) = bindings.index {
                 ib.draw_indexed(va, max, draw.template.count, size, bindings.instances);
             } else {
                 ib.draw_auto(draw.template.count, bindings.instances);
@@ -1156,7 +1213,7 @@ mod tests {
         let bindings = BringupBindings {
             colours: [None, Some(target), None, None, None, None, None, None],
             target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
-            instances: 3, index: Some((0x9000_0000, 8, 2)),
+            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None,
         };
         let ctx = PreallocatedPieceContext {
             code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,

@@ -157,6 +157,7 @@ impl NativeBackend {
         let at = work.node.source.address;
         let state = work.state;
         let control = *list.control(state);
+        let mut indirect = None;
         let (count, index) = match draw {
             Draw::Auto { count } => (count, None),
             Draw::Indexed { count, address } => (count, Some((address, control.index_count))),
@@ -164,7 +165,35 @@ impl NativeBackend {
                 let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
                 (count, Some((control.index_base + first as u64 * size as u64, control.index_count.saturating_sub(first))))
             }
+            Draw::Indirect { indexed, offset, locations } if self.gfx.is_gfx12() => {
+                let args = control.draw_indirect_base.checked_add(u64::from(offset)).ok_or("indirect draw base overflow")?;
+                if args & 3 != 0 || !self.queues.vm().gpu_live(args, Draw::record_bytes(indexed)) {
+                    return Err(format!("{at:#x}: indirect draw arguments are outside live VM or unaligned"));
+                }
+                indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: None });
+                (1, indexed.then_some((control.index_base, control.index_count)))
+            }
+            Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride }
+                if self.gfx.is_gfx12() => {
+                if max_count == 0 {
+                    return Err(format!("{at:#x}: empty indirect multi-draw"));
+                }
+                let args = control.draw_indirect_base.checked_add(u64::from(offset)).ok_or("indirect draw base overflow")?;
+                let range = u64::from(stride) * u64::from(max_count - 1) + Draw::record_bytes(indexed);
+                if (args | u64::from(stride)) & 3 != 0 || !self.queues.vm().gpu_live(args, range)
+                    || count_address.is_some_and(|va| va & 3 != 0 || !self.queues.vm().gpu_live(va, 4))
+                {
+                    return Err(format!("{at:#x}: indirect multi-draw arguments are outside live VM or unaligned"));
+                }
+                let multi = gfx12_state::BringupIndirectMulti {
+                    draw_index: draw_index.register(0).map(|(register, _)| register),
+                    max_count, count_address: count_address.unwrap_or(0), stride,
+                };
+                indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: Some(multi) });
+                (1, indexed.then_some((control.index_base, control.index_count)))
+            }
             Draw::Indirect { .. } | Draw::IndirectMulti { .. } => return Err(format!("{at:#x}: indirect draw (not built yet)")),
+
             Draw::MultiAuto | Draw::MultiInstanced => return Err(format!("{at:#x}: multi-draw packet")),
         };
         if count == 0 {
@@ -174,14 +203,18 @@ impl NativeBackend {
         let mut native_index = None;
         if let Some((va, max)) = index {
             let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
-            let bytes = u64::from(max.max(count)) * u64::from(size);
+            let max = if indirect.is_some() { max } else { max.max(count) };
+            let bytes = u64::from(max) * u64::from(size);
+            if indirect.is_some() && bytes == 0 {
+                return Err(format!("{at:#x}: indirect indexed draw has no index range"));
+            }
             if let Some((a, n)) = outside_vm(&[(va, bytes)], |a, n| self.queues.vm().gpu_live(a, n)) {
-                if !self.gfx.is_gfx12() {
+                if !self.gfx.is_gfx12() || indirect.is_some() {
                     return Err(format!("{at:#x}: index buffer {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
                 }
                 gfx12_state::warn_bringup("unbacked index buffer, using auto indices".into());
             } else {
-                native_index = Some((va, max.max(count), size));
+                native_index = Some((va, max, size));
             }
         }
         // The guest's graphics registers at the draw (nonzero only): context, graphics SH (below
@@ -229,7 +262,7 @@ impl NativeBackend {
             if control.num_instances > 1 {
                 gfx12_state::warn_bringup("instanced draw uses bring-up shader ABI".into());
             }
-            let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, access);
+            let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, indirect, access);
             let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
             static LOG_DISPLAY: OnceLock<bool> = OnceLock::new();
             static DISPLAY_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -408,7 +441,8 @@ impl NativeBackend {
 
     /// Submit a best-effort draw with only the attachment backing we can bind.
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
-        instances: u32, index: Option<(u64, u32, u32)>, access: &mut Access) -> Result<Item, String> {
+        instances: u32, index: Option<(u64, u32, u32)>,
+        indirect: Option<gfx12_state::BringupIndirect>, access: &mut Access) -> Result<Item, String> {
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
         let exports = read(0x28714);
         let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
@@ -477,7 +511,13 @@ impl NativeBackend {
             label_va: backing.label.va, first_label,
         };
         let draw = PreallocatedPieceDraw { template: &template, target, es: &es_p, ps: &ps_p, es_bytes: es.bytes, ps_bytes: ps.bytes };
-        let bindings = gfx12_state::BringupBindings { colours, target_mask, shader_mask, exports, instances, index };
+        if indirect.is_some() {
+            // CP reads the records at execution, including records prior GPU work writes.
+            spans.reads = None;
+        }
+        let bindings = gfx12_state::BringupBindings {
+            colours, target_mask, shader_mask, exports, instances, index, indirect,
+        };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
