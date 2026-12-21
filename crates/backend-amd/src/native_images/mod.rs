@@ -93,8 +93,8 @@ impl GuestSurface {
             }
             8 | 9 | 11 | 12 | 13 => {
                 let layers = if kind >= 11 { depth } else { 1 };
-                if first_layer >= layers || (kind == 11 && layers % 6 != 0)
-                    || (layers > 1 && surface::is_xor(sw)) {
+                // (XOR arrays: the slice enters the swizzle pattern, `Layout::offset`.)
+                if first_layer >= layers || (kind == 11 && layers % 6 != 0) {
                     return Err("image layer range");
                 }
                 let planes = surface::layout(sw, elem, width, height, levels, format.block, pipes)
@@ -162,10 +162,14 @@ impl GuestSurface {
         {
             return Err("image copy range or pitch");
         }
+        let mut row = Vec::with_capacity(width as usize);
         for y in 0..height {
+            if let GuestLayout::Planes(planes, _) = &self.layout {
+                planes.row_offsets(mip, layer, y, width, &mut row);
+            }
             for x in 0..width {
                 let offset = match &self.layout {
-                    GuestLayout::Planes(planes, _) => planes.offset(mip, layer, x, y),
+                    GuestLayout::Planes(..) => row[x as usize],
                     GuestLayout::Volume(volume) => volume[mip].offset(x, y, layer),
                 } as usize;
                 if offset.checked_add(element).is_none_or(|end| end > size) {
@@ -182,7 +186,9 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
     use HostImageFormat::*;
     Some(match guest {
         1 => R8Unorm,
+        5 => R8Uint,
         7 => R16Unorm,
+        11 => R16Uint,
         13 => R16Float,
         14 => Rg8Unorm,
         20 => R32Uint,
@@ -204,11 +210,15 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
 /// and array strides. GFX12 uses a 128-byte rendering pitch and different
 /// descriptor fields for the mip window.
 pub struct LinearImagePlan {
+    /// Block-compressed guest texels decoded into the host's plain format on upload.
+    bc: Option<Bc>,
     guest: GuestSurface,
     host: HostImage2d,
     layout: surface::Layout,
     layers: u32,
     array: bool,
+    cube: bool,
+    volume: bool,
     view_words: [u32; 3],
 }
 
@@ -217,28 +227,36 @@ impl LinearImagePlan {
         let [_, w1, _, w3, w4, w5, ..] = texture.words;
         let kind = w3 >> 28;
         let levels = ((w5 >> 4) & 15) + 1;
-        let layers = if kind == 13 { (w4 & 8191) + 1 } else { 1 };
-        if !matches!(kind, 9 | 13) || (kind == 9 && w4 != 0) {
+        let layers = if matches!(kind, 10 | 11 | 13) { (w4 & 8191) + 1 } else { 1 };
+        // 3D: one mip, a stack of linear 2D slices (as the 2D array layout) on gfx11.
+        let volume = kind == 10 && levels == 1 && !gfx.is_gfx12() && w4 >> 13 == 0;
+        // Cubes (and cube arrays) address as 2D arrays of faces.
+        if !(matches!(kind, 9 | 11 | 13) || volume) || (kind == 9 && w4 != 0) {
             return Err("native linear descriptor needs a plain 2D texture");
         }
         let min_lod = (w1 >> 8) & 4095;
-        let format = host_format(texture.format()).ok_or("native linear format")?;
+        let bc = Bc::of(texture.format());
+        let format = match bc {
+            Some(bc) => bc.host_format(texture.format()),
+            None => host_format(texture.format()).ok_or("native linear format")?,
+        };
         let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
         let (width, height) = texture.dimensions();
-        let element_log2 = guest.element_bytes.trailing_zeros();
+        let host_element = bc.map_or(guest.element_bytes, Bc::texel_bytes);
+        let element_log2 = host_element.trailing_zeros();
         let layout = if gfx.is_gfx12() {
             surface::gfx12_linear(element_log2, width, height, levels)
         } else {
             surface::layout(0, element_log2, width, height, levels, false, 0).ok_or("native linear layout")?
         };
-        let row_pitch = u64::from(layout.mips[0].pitch) * guest.element_bytes as u64;
+        let row_pitch = u64::from(layout.mips[0].pitch) * host_element as u64;
         let host = HostImage2d {
             va: 0, size: layout.size(layers), width, height, row_pitch,
             modifier: 0, format, dst_sel: (w3 & 4095) as u16,
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
         let view_words = [w3 & 0x000f_f000, w4, min_lod];
-        Ok(Self { guest, host, layout, layers, array: kind == 13, view_words })
+        Ok(Self { bc, guest, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
@@ -259,8 +277,11 @@ impl LinearImagePlan {
             let levels = (self.layout.mips.len() - 1) as u32;
             descriptor[1] |= levels << 16;
             descriptor[3] |= mip_window;
-            if self.array {
-                descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
+            if self.volume {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (10 << 28);
+                descriptor[4] = self.layers - 1;
+            } else if self.array {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | ((if self.cube { 11 } else { 13 }) << 28);
                 descriptor[4] = array_window & 0x1fff_1fff;
             } else if levels != 0 {
                 descriptor[4] = 0; // Multi-level textures use the default pitch at each mip.
@@ -299,6 +320,9 @@ impl LinearImagePlan {
     }
 
     fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
+        if self.bc.is_some() {
+            return Err("written block-compressed shadow");
+        }
         let host = host.get(..self.size() as usize).ok_or("native image input size")?;
         for layer in 0..self.layers {
             for (level, mip) in self.layout.mips.iter().enumerate() {
@@ -312,6 +336,43 @@ impl LinearImagePlan {
 
     fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
         let host = host.get_mut(..self.size() as usize).ok_or("native image output size")?;
+        if let Some(bc) = self.bc {
+            let texel = bc.texel_bytes();
+            let mut blocks = Vec::new();
+            for layer in 0..self.layers {
+                for (level, mip) in self.layout.mips.iter().enumerate() {
+                    let (bw, bh) = self.guest.extent(level, layer).ok_or("image subresource")?;
+                    let block_pitch = bw as usize * self.guest.element_bytes;
+                    blocks.clear();
+                    blocks.resize(block_pitch * bh as usize, 0);
+                    self.guest.detile_plane(guest, level, layer, &mut blocks, block_pitch)?;
+                    let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
+                    let pitch = mip.pitch as usize * texel;
+                    for by in 0..bh as usize {
+                        for bx in 0..bw as usize {
+                            let at = by * block_pitch + bx * self.guest.element_bytes;
+                            let texels = bc.decode(&blocks[at..at + self.guest.element_bytes]);
+                            for ty in 0..4 {
+                                let y = by * 4 + ty;
+                                if y >= mip.height as usize {
+                                    break;
+                                }
+                                for tx in 0..4 {
+                                    let x = bx * 4 + tx;
+                                    if x >= mip.width as usize {
+                                        break;
+                                    }
+                                    let o = base + y * pitch + x * texel;
+                                    let t = (ty * 4 + tx) * 4;
+                                    host.get_mut(o..o + texel).ok_or("native image output size")?.copy_from_slice(&texels[t..t + texel]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         for layer in 0..self.layers {
             for (level, mip) in self.layout.mips.iter().enumerate() {
                 let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
@@ -320,6 +381,119 @@ impl LinearImagePlan {
             }
         }
         Ok(())
+    }
+}
+
+/// Block-compressed formats decoded on the CPU into a plain host format (shadows only read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bc {
+    Bc1,
+    Bc3,
+    Bc4,
+    Bc5,
+}
+
+impl Bc {
+    fn of(guest: u16) -> Option<Self> {
+        Some(match guest {
+            169 | 170 => Self::Bc1,
+            173 | 174 => Self::Bc3,
+            175 => Self::Bc4,
+            177 => Self::Bc5,
+            _ => return None,
+        })
+    }
+
+    fn host_format(self, guest: u16) -> HostImageFormat {
+        match self {
+            Self::Bc1 | Self::Bc3 if guest & 1 == 0 => HostImageFormat::Rgba8Srgb,
+            Self::Bc1 | Self::Bc3 => HostImageFormat::Rgba8Unorm,
+            Self::Bc4 => HostImageFormat::R8Unorm,
+            Self::Bc5 => HostImageFormat::Rg8Unorm,
+        }
+    }
+
+    fn texel_bytes(self) -> usize {
+        match self {
+            Self::Bc1 | Self::Bc3 => 4,
+            Self::Bc4 => 1,
+            Self::Bc5 => 2,
+        }
+    }
+
+    /// The 16 texels of one block, row-major, 4 bytes each (the host format's bytes first).
+    fn decode(self, block: &[u8]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        match self {
+            Self::Bc1 => bc1(&block[..8], false, &mut out),
+            Self::Bc3 => {
+                bc1(&block[8..16], true, &mut out);
+                let a = bc4(&block[..8]);
+                (0..16).for_each(|i| out[i * 4 + 3] = a[i]);
+            }
+            Self::Bc4 => {
+                let r = bc4(&block[..8]);
+                (0..16).for_each(|i| out[i * 4] = r[i]);
+            }
+            Self::Bc5 => {
+                let (r, g) = (bc4(&block[..8]), bc4(&block[8..16]));
+                (0..16).for_each(|i| {
+                    out[i * 4] = r[i];
+                    out[i * 4 + 1] = g[i];
+                });
+            }
+        }
+        out
+    }
+}
+
+/// One BC4 (unsigned) channel block: two endpoints, 3-bit indices.
+fn bc4(b: &[u8]) -> [u8; 16] {
+    let (r0, r1) = (u32::from(b[0]), u32::from(b[1]));
+    let mut palette = [0u8; 8];
+    palette[0] = r0 as u8;
+    palette[1] = r1 as u8;
+    if r0 > r1 {
+        for i in 1..7u32 {
+            palette[i as usize + 1] = (((7 - i) * r0 + i * r1 + 3) / 7) as u8;
+        }
+    } else {
+        for i in 1..5u32 {
+            palette[i as usize + 1] = (((5 - i) * r0 + i * r1 + 2) / 5) as u8;
+        }
+        palette[6] = 0;
+        palette[7] = 255;
+    }
+    let bits = b[2..8].iter().rev().fold(0u64, |a, &v| a << 8 | u64::from(v));
+    std::array::from_fn(|i| palette[((bits >> (3 * i)) & 7) as usize])
+}
+
+/// One BC1 colour block into RGBA8 (`opaque`: BC2/BC3's colour, always four colours).
+fn bc1(b: &[u8], opaque: bool, out: &mut [u8; 64]) {
+    let (c0, c1) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
+    let rgb = |c: u16| {
+        let (r, g, bl) = (u32::from(c >> 11), u32::from((c >> 5) & 63), u32::from(c & 31));
+        [(r << 3 | r >> 2), (g << 2 | g >> 4), (bl << 3 | bl >> 2)]
+    };
+    let (a, z) = (rgb(c0), rgb(c1));
+    let mut palette = [[0u32, 0, 0, 255]; 4];
+    palette[0] = [a[0], a[1], a[2], 255];
+    palette[1] = [z[0], z[1], z[2], 255];
+    if opaque || c0 > c1 {
+        for k in 0..3 {
+            palette[2][k] = (2 * a[k] + z[k] + 1) / 3;
+            palette[3][k] = (a[k] + 2 * z[k] + 1) / 3;
+        }
+    } else {
+        for k in 0..3 {
+            palette[2][k] = (a[k] + z[k]) / 2;
+        }
+        palette[3] = [0, 0, 0, 0];
+    }
+    let bits = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    for i in 0..16 {
+        let c = palette[((bits >> (2 * i)) & 3) as usize];
+        out[i * 4..i * 4 + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]);
     }
 }
 
@@ -488,5 +662,30 @@ mod tests {
         assert!(GuestSurface::plan(GuestTexture::decode(words), Some(4)).is_ok());
         words[0] |= 1;
         assert!(GuestSurface::plan(GuestTexture::decode(words), Some(4)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bc_tests {
+    use super::*;
+
+    #[test]
+    fn bc4_and_bc1_blocks_decode() {
+        // Texel 0 index 0 (255), texel 1 index 1 (0), texel 2 index 2 (6/7 of 255).
+        let indices: u64 = 0 | 1 << 3 | 2 << 6;
+        let mut b = [255u8, 0, 0, 0, 0, 0, 0, 0];
+        b[2..8].copy_from_slice(&indices.to_le_bytes()[..6]);
+        let r = bc4(&b);
+        assert_eq!(&r[..3], &[255, 0, 219]);
+        // r0 <= r1: six colours plus 0 and 255.
+        let mut b = [10u8, 20, 0, 0, 0, 0, 0, 0];
+        b[2..8].copy_from_slice(&((6u64 | 7 << 3).to_le_bytes()[..6]));
+        assert_eq!(&bc4(&b)[..2], &[0, 255]);
+        // BC1: white and black endpoints, indices 0,1,2,3 in the first row.
+        let mut out = [0u8; 64];
+        bc1(&[0xff, 0xff, 0, 0, 0b1110_0100, 0, 0, 0], false, &mut out);
+        assert_eq!(&out[..16], &[255, 255, 255, 255, 0, 0, 0, 255, 170, 170, 170, 255, 85, 85, 85, 255]);
+        let texels = Bc::Bc5.decode(&[255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&texels[..2], &[255, 0]);
     }
 }

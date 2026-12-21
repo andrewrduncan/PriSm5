@@ -367,6 +367,10 @@ pub struct Layout {
     /// pattern to the whole coordinates (`ComputeOffsetFromSwizzlePattern` with x and y, masked
     /// to the block), so blocks differ by the XOR of those bits. None when no bit does.
     hi: Option<[u64; 20]>,
+    /// The swizzle pattern when some of its in-block address bits take the array slice (the
+    /// _X modes' pipe/bank XOR of slices): addrlib passes the slice to
+    /// `ComputeOffsetFromSwizzlePattern` as z. None when no bit does.
+    z: Option<[u64; 20]>,
 }
 
 fn shift_ceil(v: u32, s: u32) -> u32 {
@@ -471,7 +475,8 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     let xs = (0..bw).map(|x| field_offset(&p, block_log2, 0, x)).collect();
     let ys = (0..bh).map(|y| field_offset(&p, block_log2, 1, y)).collect();
     let hi = p.iter().take(block_log2 as usize).any(|&b| (b & 0xFFFF) as u32 >= bw || ((b >> 16) & 0xFFFF) as u32 >= bh).then_some(p);
-    Some(Layout { block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys, hi })
+    let z = p.iter().take(block_log2 as usize).any(|&b| (b >> 32) & 0xFFFF != 0).then_some(p);
+    Some(Layout { block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys, hi, z })
 }
 
 /// SW_LINEAR (gfx10 addrlib, `Gfx10Lib::HwlComputeSurfaceInfoLinear`): rows of a mip one after
@@ -495,7 +500,7 @@ fn linear(elem_log2: u32, width: u32, height: u32, levels: u32, logical: &dyn Fn
         offset += m.pitch as u64 * m.padded_height as u64 * (1u64 << elem_log2);
     }
     let xs = (0..bw).map(|x| x << elem_log2).collect();
-    Layout { block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0], hi: None }
+    Layout { block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0], hi: None, z: None }
 }
 
 /// GFX12 uses 128-byte row pitch for texture accesses and 256-byte row pitch
@@ -551,12 +556,62 @@ impl Layout {
         let (bx, by) = (x / self.block_w, y / self.block_h);
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
         let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
-        let inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize] ^ self.block_xor(bx, by);
+        let mut inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize] ^ self.block_xor(bx, by);
+        if let Some(p) = &self.z {
+            inner ^= field_offset(p, self.block_log2, 2, slice);
+        }
         base + block + inner as u64
+    }
+
+    /// `offset` for elements `0..width` of row `y` (as `offset(mip, slice, x, y)` for each x),
+    /// with the slice term once and the block XOR once per block.
+    pub fn row_offsets(&self, mip: usize, slice: u32, y: u32, width: u32, out: &mut Vec<u64>) {
+        out.clear();
+        let m = &self.mips[mip];
+        let base = slice as u64 * self.slice_size + m.offset;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let y = y + ty;
+        let by = y / self.block_h;
+        let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
+        let z = self.z.as_ref().map_or(0, |p| field_offset(p, self.block_log2, 2, slice));
+        let yterm = self.ys[(y % self.block_h) as usize] ^ z;
+        let mut cached = (u32::MAX, 0u64);
+        for x in 0..width {
+            let x = x + tx;
+            let bx = x / self.block_w;
+            if cached.0 != bx {
+                let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
+                cached = (bx, base + block + u64::from(yterm ^ self.block_xor(bx, by)));
+            }
+            out.push(cached.1 ^ u64::from(self.xs[(x % self.block_w) as usize]));
+        }
     }
 
     /// Total bytes of `slices` array slices.
     pub fn size(&self, slices: u32) -> u64 {
         self.slice_size * slices.max(1) as u64
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn row_offsets_match_offset() {
+        for &(sw, elem, w, h, levels) in &[(27u32, 2u32, 300u32, 200u32, 5u32), (9, 3, 128, 128, 8), (24, 4, 64, 40, 1), (22, 0, 100, 33, 3), (6, 2, 70, 70, 4)] {
+            let l = layout(sw, elem, w, h, levels, false, 4).unwrap();
+            let mut row = Vec::new();
+            for (mip, m) in l.mips.iter().enumerate() {
+                for slice in [0u32, 1, 5] {
+                    for y in (0..m.height).step_by(7) {
+                        l.row_offsets(mip, slice, y, m.width, &mut row);
+                        for x in 0..m.width {
+                            assert_eq!(row[x as usize], l.offset(mip, slice, x, y), "sw {sw} mip {mip} slice {slice} ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
