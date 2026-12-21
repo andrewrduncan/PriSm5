@@ -67,6 +67,28 @@ const CODE_BLOCK: u64 = 4 << 20;
 /// Tail padding after a placed program (instruction prefetch past the end).
 const CODE_PAD: u64 = 8 << 10;
 
+/// The guest ranges a dispatch reads and writes (ARCH-SPEC §15 (2)), from its buffers'
+/// descriptors and its global bases' constant extents; a set is None when the program reaches
+/// memory through something whose extent is not declared (an image, a raw pointer, a V# only
+/// known in part). The program's descriptors are part of its id, so they are its dispatch's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    pub reads: Option<Vec<(u64, u64)>>,
+    pub writes: Option<Vec<(u64, u64)>>,
+}
+
+impl Access {
+    /// Adds `other`'s ranges (an unknown set stays unknown).
+    pub fn add(&mut self, other: &Access) {
+        for (mine, theirs) in [(&mut self.reads, &other.reads), (&mut self.writes, &other.writes)] {
+            match (mine.as_mut(), theirs) {
+                (Some(m), Some(t)) => m.extend_from_slice(t),
+                _ => *mine = None,
+            }
+        }
+    }
+}
+
 struct PlanInfo {
     words: Arc<[u32]>,
     resources: Vec<rdna::analysis::Resource>,
@@ -75,9 +97,8 @@ struct PlanInfo {
 struct Placed {
     va: u64,
     vgprs: u32,
-    /// The guest ranges the program writes, from its written buffers' descriptors; None when
-    /// it writes through anything else (an image, a raw pointer) or a descriptor is not known.
-    writes: Option<Vec<(u64, u64)>>,
+    /// What the dispatch reads and writes of guest memory.
+    access: Access,
 }
 
 /// Lifted programs in executable memory, by guest program and descriptor snapshot.
@@ -272,6 +293,7 @@ impl NativeBackend {
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         let mut h = Fnv::new();
         h.add(&[code_base as u32, (code_base >> 32) as u32, rsrc1, rsrc2, wave as u32]);
+        let snapshot = descriptors.clone();
         for (i, (r, d)) in resources.iter().zip(descriptors).enumerate() {
             let Some(d) = d else { continue };
             h.add(&[i as u32]);
@@ -287,7 +309,7 @@ impl NativeBackend {
         if let Some(p) = self.code.lock().unwrap().programs.get(&id) {
             return p.clone();
         }
-        let writes = write_set(resources, &buffers);
+        let access = access(resources, &snapshot);
         let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
         let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
         let placed = prepared.and_then(|prepared| {
@@ -311,14 +333,14 @@ impl NativeBackend {
                 return Err(format!("quarantined: {why}"));
             }
             let (lifted, _, _) = self.store.get_or_lift(&key, || self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0))?;
-            self.place(&lifted, writes)
+            self.place(&lifted, access)
         });
         let placed = placed.map(Arc::new);
         self.code.lock().unwrap().programs.insert(id, placed.clone());
         placed
     }
 
-    fn place(&self, lifted: &aco::Lifted, writes: Option<Vec<(u64, u64)>>) -> Result<Placed, String> {
+    fn place(&self, lifted: &aco::Lifted, access: Access) -> Result<Placed, String> {
         let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
         let need = (bytes.len() as u64 + CODE_PAD).next_multiple_of(256);
         if need > CODE_BLOCK {
@@ -333,11 +355,11 @@ impl NativeBackend {
         code.used += need;
         let block = code.blocks.last().unwrap();
         block.write(at, &bytes);
-        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1), writes })
+        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1), access })
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
-    fn translate(&self, lane: sync::QueueId, list: &WorkList) -> Result<Vec<Entry>, String> {
+    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access) -> Result<Vec<Entry>, String> {
         let items: HashMap<u32, u64> = list.items().iter().copied().collect();
         let mut out = Vec::with_capacity(list.work().len());
         for (index, work) in list.work().iter().enumerate() {
@@ -373,6 +395,7 @@ impl NativeBackend {
                 Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
                     let (p, rsrc1, rsrc2, wave, user) = self.dispatch_program(list, index)?;
+                    access.add(&p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
                     out.push(entry(Item::Dispatch(Dispatch {
                         code_va: p.va,
@@ -421,17 +444,24 @@ impl NativeBackend {
         Some((code_base, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2), if initiator & 0x8000 != 0 { 32 } else { 64 }))
     }
 
-    /// Whether dispatch `index` of `list` can run natively, and the guest ranges it writes
-    /// (ARCH-SPEC §15 (2)): Err with the reason when not, Ok(None) when it can but writes
-    /// through something whose extent is not declared.
-    pub fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
-        Ok(self.dispatch_program(list, index)?.0.writes.clone())
+    /// Whether dispatch `index` of `list` can run natively (Err with the reason when not), and
+    /// what it reads and writes.
+    pub fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String> {
+        Ok(self.dispatch_program(list, index)?.0.access.clone())
     }
 
     /// Runs `list` on queue `q`, or says why the native path cannot (nothing submitted then).
     pub fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> {
+        self.try_submit_with(q, list, &mut |_| Ok(()))
+    }
+
+    /// `try_submit`, calling `before` with what the list's dispatches read and write once it is
+    /// translated and before it is submitted: an Err from it refuses the list (nothing submitted).
+    pub fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String> {
         let lane = self.lane(q);
-        let entries = self.translate(lane, list)?;
+        let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+        let entries = self.translate(lane, list, &mut access)?;
+        before(&access)?;
         self.lists.fetch_add(1, Ordering::Relaxed);
         match self.queues.submit(lane, &entries) {
             Ok(t) => Ok(Ticket { queue: q, seq: t.seq }),
@@ -474,25 +504,37 @@ impl NativeBackend {
 
 /// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
 /// written is not a buffer with a known V#, or a range is empty or implausible.
-fn write_set(resources: &[rdna::analysis::Resource], buffers: &[Option<[u32; 4]>]) -> Option<Vec<(u64, u64)>> {
-    let mut out = Vec::new();
-    for (r, b) in resources.iter().zip(buffers) {
-        if !r.written {
-            continue;
-        }
-        let w = match (r.kind, b) {
-            (ResKind::Buffer, Some(w)) => w,
-            _ => return None,
+fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>]) -> Access {
+    let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
+    for (r, d) in resources.iter().zip(descriptors) {
+        // The extent the resource covers; None when it is not declared by its descriptor: an
+        // image, a V# known only at run time or partly, a global base read at a dynamic offset.
+        let extent = match (r.kind, d.as_deref()) {
+            (ResKind::Sampler, _) => continue,
+            (ResKind::Buffer, Some(&[w0, w1, w2, _])) if !r.runtime && !r.open && !r.picked => {
+                let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
+                let stride = ((w1 >> 16) & 0x3fff) as u64;
+                let bytes = if stride == 0 { w2 as u64 } else { stride * w2 as u64 };
+                (base != 0 && bytes != 0 && bytes <= 1 << 32).then_some((base, bytes))
+            }
+            (ResKind::Global, Some(&[lo, hi])) if !r.written => r.extent.map(|n| (lo as u64 | (hi as u64) << 32, n as u64)),
+            _ => None,
         };
-        let base = w[0] as u64 | ((w[1] & 0xffff) as u64) << 32;
-        let stride = ((w[1] >> 16) & 0x3fff) as u64;
-        let bytes = if stride == 0 { w[2] as u64 } else { stride * w[2] as u64 };
-        if base == 0 || bytes == 0 || bytes > 1 << 32 {
-            return None;
+        let reading = r.read || !matches!(r.kind, ResKind::Buffer);
+        for (set, yes) in [(&mut reads, reading), (&mut writes, r.written)] {
+            if yes {
+                match extent {
+                    Some(e) => {
+                        if let Some(v) = set.as_mut() {
+                            v.push(e)
+                        }
+                    }
+                    None => *set = None,
+                }
+            }
         }
-        out.push((base, bytes));
     }
-    Some(out)
+    Access { reads, writes }
 }
 
 /// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
@@ -706,5 +748,59 @@ mod tests {
     fn wait_functions() {
         assert_eq!(cmp(3), Some(Cmp::Equal));
         assert_eq!(cmp(7), None);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use rdna::analysis::{Resource, TableLayout};
+
+    fn res(kind: ResKind, read: bool, written: bool) -> Resource {
+        Resource {
+            kind,
+            dwords: Vec::new(),
+            written,
+            read,
+            formatted: false,
+            atomic: false,
+            table: None,
+            extent: None,
+            layout: TableLayout::default(),
+            dim: 0,
+            runtime: false,
+            open: false,
+            picked: false,
+        }
+    }
+
+    #[test]
+    fn buffers_declare_their_extents() {
+        // A raw buffer of 0x100 bytes at 0x1_2345_6000, read; a strided one (16 x 8) written.
+        let raw = Some(vec![0x2345_6000, 0x1, 0x100, 0]);
+        let strided = Some(vec![0x8000_0000, 0x2 | 16 << 16, 8, 0]);
+        let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None]);
+        assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x100)]));
+        assert_eq!(a.writes, Some(vec![(0x2_8000_0000, 128)]));
+    }
+
+    #[test]
+    fn undeclared_extents_make_the_set_unknown() {
+        let v = Some(vec![0x1000, 0, 0x40, 0]);
+        // An open V# (NUM_RECORDS from earlier GPU work) is not its descriptor's extent.
+        let mut open = res(ResKind::Buffer, false, true);
+        open.open = true;
+        let a = access(&[res(ResKind::Buffer, true, false), open], &[v.clone(), v.clone()]);
+        assert_eq!((a.reads.is_some(), a.writes), (true, None));
+        // A storage image: both unknown. An unreadable descriptor: unknown.
+        let a = access(&[res(ResKind::Image, true, true)], &[Some(vec![0; 8])]);
+        assert_eq!((a.reads, a.writes), (None, None));
+        let a = access(&[res(ResKind::Buffer, true, false)], &[None]);
+        assert_eq!((a.reads, a.writes), (None, Some(Vec::new())));
+        // A global base with a constant extent is a declared read.
+        let mut g = res(ResKind::Global, true, false);
+        g.extent = Some(0x20);
+        let a = access(&[g], &[Some(vec![0x5000, 0x3])]);
+        assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
     }
 }
