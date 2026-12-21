@@ -54,6 +54,15 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
             timeline::end(name, idle, || "idle: no title submission".into());
             b
         };
+        // The graphics CP selects its exclusive title-piece permit at the
+        // draw packet. Other immediate queues are readers for the entire
+        // submission, including prewalk, rewind and work outside packets.
+        #[cfg(target_os = "linux")]
+        let _title_reader = if q.id != GFX && crate::gpu::native_gfx::title_piece_enabled() {
+            let permit = crate::gpu::native_gfx::TITLE_PIECE_GATE.read_recursive();
+            if !crate::gpu::native_gfx::drain_title_piece() { return; }
+            Some(permit)
+        } else { None };
         if let Some(c) = batch.ctl {
             match c {
                 Ctl::Finish => cp.finish(),
