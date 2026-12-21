@@ -129,12 +129,25 @@ struct Lane {
     /// Routing decisions of this queue (its walker's lock only, ARCH-SPEC §15 routing cost).
     decisions: HashMap<(u64, u32, u32, u8), Decision>,
     next: u64,
-    /// The backend and ticket of the last piece submitted.
-    last: Option<(Side, Ticket)>,
-    /// What completes the last piece, when not `last` (Vulkan's receipt for native writes).
-    last_done: Option<(Side, Ticket)>,
-    /// Composite seq -> the list's last piece, oldest first, until done.
-    lists: VecDeque<(u64, Side, Ticket)>,
+    /// The backend of the last piece submitted, and whether it held a barrier.
+    last: Option<(Side, bool)>,
+    /// Each backend's last piece not known complete (by side index): what an edge waits for.
+    tails: [Option<Ticket>; 2],
+    /// What completes the pieces since the last edges (native pieces' receipts in place of
+    /// their tickets): a list is complete when all are.
+    open: Vec<(Side, Ticket)>,
+    /// Composite seq -> what completes the list, oldest first, until done.
+    lists: VecDeque<(u64, Vec<(Side, Ticket)>)>,
+}
+
+/// Whether `op` orders the work before it against the work after it on the GPU (the guest's
+/// barriers and waits): pieces across one are ordered by an edge.
+fn barrier(op: &Op) -> bool {
+    matches!(op, Op::Sync(_) | Op::Wait(_))
+}
+
+fn side_index(s: Side) -> usize {
+    (s == Side::Native) as usize
 }
 
 /// Counters (status line and the M7a speed report).
@@ -152,6 +165,7 @@ struct Counts {
     read_set_unknown: AtomicU64,
     made_current: AtomicU64,
     reported_writes: AtomicU64,
+    edges_skipped: AtomicU64,
     gpu_wrote_missing: AtomicU64,
     late_refusals: AtomicU64,
 }
@@ -160,6 +174,9 @@ pub struct Composite {
     native: &'static dyn Routed,
     vulkan: &'static dyn Backend,
     stages: Stages,
+    /// `DS_COMPOSITE_EDGES=barrier`: an edge only where a barrier or completion item needs one;
+    /// otherwise (the default) at every change of backend.
+    edges_all: bool,
     caps: Caps,
     lanes: Mutex<HashMap<QueueId, Arc<Mutex<Lane>>>>,
     counts: Counts,
@@ -175,7 +192,7 @@ impl Composite {
     pub fn new(native: &'static dyn Routed, vulkan: &'static dyn Backend, stages: Stages) -> Self {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
-        Self { native, vulkan, stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
+        Self { native, vulkan, stages, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -408,11 +425,11 @@ impl Composite {
         }
     }
 
-    /// The entry of a Composite ticket; None once it is known done (or never was).
-    fn find(&self, t: Ticket) -> Option<(Side, Ticket)> {
+    /// What completes a Composite ticket; None once it is known done (or never was).
+    fn find(&self, t: Ticket) -> Option<Vec<(Side, Ticket)>> {
         let lane = self.lanes.lock().get(&t.queue).cloned()?;
         let lane = lane.lock();
-        lane.lists.iter().find(|e| e.0 >= t.seq).map(|e| (e.1, e.2))
+        lane.lists.iter().find(|e| e.0 >= t.seq).map(|e| e.1.clone())
     }
 }
 
@@ -481,52 +498,71 @@ impl Backend for Composite {
         let whole = pieces.len() == 1;
         let mut list = Some(list);
         for (side, range) in pieces {
-            if let Some((prev, t)) = lane.last {
+            let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
+            let holds_barrier = piece.work().iter().any(|w| barrier(&w.node.op));
+            // The edge: the other backend's work before this piece completes first, when a
+            // barrier lies between them or this piece reports completion items (which reach the
+            // front end in queue order). Without one the guest lets the two overlap.
+            if let Some((prev, prev_barrier)) = lane.last {
                 if prev != side {
-                    self.edge(prev, t);
+                    let other = side_index(prev);
+                    let needed = self.edges_all || prev_barrier || holds_barrier || !piece.items().is_empty();
+                    match lane.tails[other] {
+                        Some(t) if needed => {
+                            self.edge(prev, t);
+                            lane.tails[other] = None;
+                            // (Complete now: that backend's pieces; receipts complete on their own.)
+                            lane.open.retain(|e| !(e.0 == prev && e.1.queue == t.queue));
+                        }
+                        Some(_) => {
+                            self.counts.edges_skipped.fetch_add(1, Relaxed);
+                        }
+                        None => {}
+                    }
                 }
             }
-            let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
-            let t = match side {
-                Side::Vulkan => self.vulkan.submit(q, piece),
+            let (side, t, done) = match side {
+                Side::Vulkan => {
+                    let t = self.vulkan.submit(q, piece);
+                    (Side::Vulkan, t, (Side::Vulkan, t))
+                }
                 Side::Native => match self.submit_native(q, &piece) {
-                    Ok((t, receipt)) => {
-                        self.counts.pieces[1].fetch_add(1, Relaxed);
-                        lane.last = Some((Side::Native, t));
-                        lane.last_done = receipt.map(|r| (Side::Vulkan, r));
-                        continue;
-                    }
+                    Ok((t, receipt)) => (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r))),
                     Err(e) => {
-                        // (Admitted, then refused in translation: it runs on Vulkan.)
+                        // (Admitted, then refused in translation: it runs on Vulkan, after the
+                        // native work before it.)
                         self.counts.late_refusals.fetch_add(1, Relaxed);
                         self.first_refusal.lock().get_or_insert(e);
-                        if let Some((Side::Native, t)) = lane.last {
+                        if let Some(t) = lane.tails[1].take() {
                             self.edge(Side::Native, t);
                         }
-                        lane.last = None;
-                        self.counts.pieces[0].fetch_add(1, Relaxed);
                         let t = self.vulkan.submit(q, piece);
-                        lane.last = Some((Side::Vulkan, t));
-                        lane.last_done = None;
-                        continue;
+                        (Side::Vulkan, t, (Side::Vulkan, t))
                     }
                 },
             };
-            self.counts.pieces[(side == Side::Native) as usize].fetch_add(1, Relaxed);
-            lane.last = Some((side, t));
-            lane.last_done = None;
+            self.counts.pieces[side_index(side)].fetch_add(1, Relaxed);
+            lane.tails[side_index(side)] = Some(t);
+            lane.last = Some((side, holds_barrier));
+            lane.open.push(done);
         }
-        // Done lists leave the map.
-        while lane.lists.front().is_some_and(|&(_, s, t)| self.inner_done(s, t)) {
+        // Done lists leave the map; so do completed open pieces.
+        while lane.lists.front().is_some_and(|e| e.1.iter().all(|&(s, t)| self.inner_done(s, t))) {
             lane.lists.pop_front();
         }
+        let open: Vec<(Side, Ticket)> = std::mem::take(&mut lane.open).into_iter().filter(|&(s, t)| !self.inner_done(s, t)).collect();
+        // (Only each backend's (and receipt queue's) latest is needed: each completes in order.)
+        let mut latest: Vec<(Side, Ticket)> = Vec::new();
+        for (s, t) in open {
+            match latest.iter_mut().find(|e| e.0 == s && e.1.queue == t.queue) {
+                Some(e) => e.1 = if t.seq > e.1.seq { t } else { e.1 },
+                None => latest.push((s, t)),
+            }
+        }
+        lane.open = latest.clone();
         lane.next += 1;
         let seq = lane.next;
-        // (A receipt of an earlier piece of this list completes no later than the last piece:
-        // the edge before a Vulkan piece after native waited for the native piece, and the
-        // receipt's invalidation is what Vulkan's own submission waits for.)
-        let (side, t) = lane.last_done.or(lane.last).expect("a piece was submitted");
-        lane.lists.push_back((seq, side, t));
+        lane.lists.push_back((seq, latest));
         Ticket { queue: q, seq }
     }
 
@@ -540,7 +576,7 @@ impl Backend for Composite {
         let mut set = self.vulkan.pending_writer(range).unwrap_or_default();
         if self.native.pending_writer(range).is_some() {
             for (q, lane) in self.lanes.lock().iter() {
-                if let Some(&(seq, Side::Native, _)) = lane.lock().lists.iter().rev().find(|e| e.1 == Side::Native) {
+                if let Some(&(seq, _)) = lane.lock().lists.iter().rev().find(|e| e.1.iter().any(|x| x.0 == Side::Native)) {
                     set.insert(Ticket { queue: *q, seq });
                 }
             }
@@ -557,18 +593,25 @@ impl Backend for Composite {
         if t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt() {
             return self.vulkan.done(t);
         }
-        self.find(t).is_none_or(|(s, inner)| self.inner_done(s, inner))
+        self.find(t).is_none_or(|v| v.iter().all(|&(s, inner)| self.inner_done(s, inner)))
     }
 
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
         if t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt() {
             return self.vulkan.wait(t, timeout);
         }
-        match self.find(t) {
-            None => WaitResult::Complete,
-            Some((Side::Vulkan, inner)) => self.vulkan.wait(inner, timeout),
-            Some((Side::Native, inner)) => self.native.wait(inner, timeout),
+        let until = Instant::now() + timeout;
+        for (s, inner) in self.find(t).unwrap_or_default() {
+            let left = until.saturating_duration_since(Instant::now());
+            let r = match s {
+                Side::Vulkan => self.vulkan.wait(inner, left),
+                Side::Native => self.native.wait(inner, left),
+            };
+            if r != WaitResult::Complete {
+                return r;
+            }
         }
+        WaitResult::Complete
     }
 
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult {
@@ -592,7 +635,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -602,6 +645,7 @@ impl Backend for Composite {
             n(&c.vulkan_dispatches),
             n(&c.cpu_waits),
             n(&c.cpu_wait_us),
+            n(&c.edges_skipped),
             n(&c.made_current),
             n(&c.reported_writes),
             n(&c.refused),
@@ -746,6 +790,28 @@ mod tests {
         let mut s = String::new();
         c.table(&mut s);
         assert!(s.contains("        2 dispatches    1 programs  refused"), "{s}");
+    }
+
+    #[test]
+    fn barrier_mode_skips_edges_without_barriers_or_items() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |i| i == 0);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let mut c = Composite::new(native, vulkan, Stages::Compute);
+        c.edges_all = false;
+        let t = c.submit(QueueId(0), list());
+        // The Vulkan piece (no barrier, no items) overlaps the native one: no wait.
+        assert_eq!(*EVENTS.lock(), ["vulkan current 0x4000", "native submit 2 nodes 1 items", "vulkan submit 2 nodes 0 items"]);
+        // The list is complete when both pieces are.
+        vulkan.done_upto.store(1, Relaxed);
+        assert!(!c.done(t));
+        native.done_upto.store(1, Relaxed);
+        assert!(c.done(t));
+        // The next list's native piece reports an item: it waits for the Vulkan piece.
+        EVENTS.lock().clear();
+        c.submit(QueueId(0), list());
+        assert_eq!(EVENTS.lock()[0], "vulkan wait 1");
+        assert_eq!(c.counts.edges_skipped.load(Relaxed), 2);
     }
 
     #[test]
