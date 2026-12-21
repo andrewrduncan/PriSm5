@@ -1179,6 +1179,16 @@ fn check_done(m: &Mirror, sh: &mut Shadow, seq: u64, n: u64, count: u32) -> Resu
     Ok(())
 }
 
+/// The guest span of the draw's single colour target (CB_COLORn_INFO, ATTRIB2, ATTRIB3), as
+/// the replacement exports it.
+pub fn colour_span(d: &DrawIn) -> Option<u64> {
+    let &[(i, info, attrib2, ..)] = d.targets.as_slice() else { return None };
+    let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0 + 4 * i).map_or(0, |r| r.1);
+    let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1);
+    let b = bpp((info >> 2) & 0x1f)?;
+    Some(crate::gpu::tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false)?.size(1))
+}
+
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     use crate::gpu::{hal, images, tiling};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1239,10 +1249,13 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let depth_request = depth_request(d, &mapping)?;
     // The colour target, every sampled view and the depth target in one lease.
     let tp1 = Instant::now();
+    // The exact attachment the translated lookup selected (prepared before the seal), else
+    // the image at the base, which fails when several cached images start there.
     let lease = unsafe {
-        match d.queued {
-            Some(point) => images::export_draw_with_storage_queued_why(base, span, &d.samples, &d.storage, depth_request, point),
-            None => images::export_draw_with_storage_why(base, span, &d.samples, &d.storage, depth_request),
+        match (d.colour_target, d.queued) {
+            (Some(t), q) if t.guest_range().0 == base => images::export_draw_exact_why(t, &d.samples, &d.storage, depth_request, q),
+            (_, Some(point)) => images::export_draw_with_storage_queued_why(base, span, &d.samples, &d.storage, depth_request, point),
+            (_, None) => images::export_draw_with_storage_why(base, span, &d.samples, &d.storage, depth_request),
         }
     }.map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {

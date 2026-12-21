@@ -8253,6 +8253,11 @@ impl Cp {
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
+                    // The exact image the translated lookup selected: the export then need not
+                    // choose among images sharing the base (MEM's exact single-target lease).
+                    if let Some(span) = crate::native_vm::gfx_shadow::colour_span(&d) {
+                        d.colour_target = super::images::prepare_native_colour_target(&s, span).ok();
+                    }
                     // A fast clear pending on the target's metadata: resolve it as the
                     // translated draw would (an image clear), submit that, and look again.
                     if !d.meta_idle && s.meta != 0 && e.native_ok() {
