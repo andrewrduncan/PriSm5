@@ -309,14 +309,22 @@ const STOCK_DRAW_REGS: &[(u32, u32)] = &[
     (0x30998, 0x00000002), // VGT_GS_OUT_PRIM_TYPE
 ];
 
-/// Host target layout for the initial GFX12 linear RGBA16F path. The guest
-/// descriptor's tiling and metadata do not describe this native backing.
-/// The caller must prove the linear backing uses width*8 bytes per row.
+/// Host target layout for the proved GFX12 RGBA16F class. The caller
+/// verifies the backing identity, format, allocation and layout before emission.
 #[derive(Clone, Copy, Debug)]
-pub struct LinearColor {
+pub enum ColorLayout {
+    /// Tight width*8-byte rows.
+    Linear,
+    /// Dedicated RADV optimal OPAQUE_FD SW_64KB allocation (stock 1920x540).
+    Optimal64Kb,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColorTarget {
     pub va: u64,
     pub width: u32,
     pub height: u32,
+    pub layout: ColorLayout,
 }
 
 fn scissor(regs: &BTreeMap<u32, u32>, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
@@ -368,10 +376,20 @@ fn allowed_lost(a: u32, lost: u32) -> bool {
     matches!((a, lost), (0x28814, 0x0100_0000) | (0x28830, 0x20))
 }
 
-fn validate_guest(guest: &BTreeMap<u32, u32>, target: LinearColor, count: u32) -> Result<(), String> {
+fn validate_guest(guest: &BTreeMap<u32, u32>, target: ColorTarget, count: u32) -> Result<(), String> {
     let r = |a| guest.get(&a).copied().unwrap_or(0);
-    if count == 0 || count > 128 || count % 3 != 0 || r(0x30908) != 4 {
-        return Err("GFX12 requires a direct triangle list within the preallocated subgroup".into());
+    if matches!(target.layout, ColorLayout::Optimal64Kb)
+        && ((target.width, target.height) != (1920, 540) || target.va & 0xffff != 0)
+    {
+        return Err("GFX12 optimal color extent or address outside the proved class".into());
+    }
+    let primitive = r(0x30908);
+    let list = primitive == 4 && count != 0 && count <= 128 && count % 3 == 0;
+    // Stock gfx1201 captured the identical rectangle as a four-vertex strip:
+    // only VGT_PRIMITIVE_TYPE and the draw packet's vertex count differ.
+    let strip = primitive == 6 && count == 4;
+    if !list && !strip {
+        return Err("GFX12 requires a direct triangle list or calibrated four-vertex strip".into());
     }
     // The GFX10.3 passthrough, wave64 and original subgroup settings of the
     // proved vertex-only form. Other stages and preallocation are separate proofs.
@@ -398,7 +416,7 @@ fn validate_guest(guest: &BTreeMap<u32, u32>, target: LinearColor, count: u32) -
         || (dims >> 14 & 0x3fff) + 1 != target.width
         || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
     {
-        return Err("GFX12 linear color target is outside the proved one-layer RGBA16F class".into());
+        return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
     }
     if r(0x286d8) != 1 || r(0x286cc) != 2 || r(0x286d0) != 2
         || r(0x286d4) != 1 || r(0x286c4) != 0 || r(0x2881c) != 0
@@ -435,7 +453,7 @@ fn validate_guest(guest: &BTreeMap<u32, u32>, target: LinearColor, count: u32) -
 /// The caller must additionally prove the draw is non-indexed, unpredicated,
 /// uses one instance and only the vertex ID, and has no shader memory writes.
 pub fn preallocated_state(
-    guest: &[(u32, u32)], target: LinearColor, es: &Program, ps: &Program,
+    guest: &[(u32, u32)], target: ColorTarget, es: &Program, ps: &Program,
     es_bytes: u32, ps_bytes: u32, count: u32,
 ) -> Result<State, String> {
     // Retain the existing guest-state admission rules for unknown registers
@@ -460,7 +478,7 @@ pub fn preallocated_state(
         }
         match regmap::fields_gfx12(a, v) {
             Ok(Some(w)) if w.lost == 0 || allowed_lost(a, w.lost) => {
-                let dynamic = matches!(a, 0x2843c..=0x28450 | 0x282d0 | 0x282d4 | 0x28be8..=0x28bf4 | 0x28810);
+                let dynamic = matches!(a, 0x2843c..=0x28450 | 0x282d0 | 0x282d4 | 0x28be8..=0x28bf4 | 0x28810 | 0x30908);
                 if dynamic || state.regs.get(&w.addr) == Some(&w.value) {
                     state.set(w.addr, &[w.value]);
                 } else if STOCK_PREAMBLE_REGS.iter().any(|&(addr, value)| addr == w.addr && value == w.value) {
@@ -506,9 +524,14 @@ pub fn preallocated_state(
     state.set(0x28810, &[r(0x28810) | 1 << 24]);
 
     // GFX12 CB layout moves bases, dimensions, info and removes separate
-    // DCC/CMASK addresses. This is an uncompressed linear host shadow.
-    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, 0x1000_0004]);
-    state.set(0x28c78, &[pair(target.height - 1, target.width - 1), 1 << 24]);
+    // DCC/CMASK addresses. FDCC_CONTROL and ATTRIB3 are the only two stock
+    // draw-state words that differ between the calibrated host layouts.
+    let (fdcc, attrib3) = match target.layout {
+        ColorLayout::Linear => (0x1000_0004, 0x0100_0000),
+        ColorLayout::Optimal64Kb => (0x1000_0044, 0x0101_8000),
+    };
+    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, fdcc]);
+    state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
     state.set(0x28e40, &[(target.va >> 40) as u32 & 0xff]);
     state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
@@ -536,10 +559,17 @@ mod tests {
     #[test]
     fn captured_rgba16f_preallocated_state() {
         let guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
-        let target = LinearColor { va: 0xffff_8001_0020_0000, width: 1920, height: 540 };
+        let target = ColorTarget { va: 0xffff_8001_0020_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
         let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
         let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
         let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 6).unwrap();
+        let optimal = ColorTarget { layout: ColorLayout::Optimal64Kb, ..target };
+        let optimal_state = preallocated_state(&guest, optimal, &es, &ps, 280, 412, 6).unwrap();
+        let mut optimal_expected = state.regs.clone();
+        optimal_expected.insert(0x28c70, 0x1000_0044);
+        optimal_expected.insert(0x28c7c, 0x0101_8000);
+        assert_eq!(optimal_state.regs, optimal_expected);
+        assert!(preallocated_state(&guest, ColorTarget { va: optimal.va + 256, ..optimal }, &es, &ps, 280, 412, 6).is_err());
         assert_eq!(state.regs[&0x28a98], 0x0400_0000);
         assert_eq!(state.regs[&0x3096c], 0xa001_0080);
         assert_eq!(state.regs[&0x28c78], 0x077f_021b);
@@ -557,6 +587,14 @@ mod tests {
         assert_eq!(state.regs[&0x28184], 0x021c_0780);
         assert!(!state.regs.contains_key(&0x28034)); // depth read base, not screen scissor
         assert!(preallocated_state(&guest, target, &es, &ps, 280, 412, 129).is_err());
+        let mut strip = guest.clone();
+        strip.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let strip_state = preallocated_state(&strip, target, &es, &ps, 280, 412, 4).unwrap();
+        assert_eq!(strip_state.regs[&0x30908], 6);
+        let mut expected = state.regs.clone();
+        expected.insert(0x30908, 6);
+        assert_eq!(strip_state.regs, expected);
+        assert!(preallocated_state(&strip, target, &es, &ps, 280, 412, 6).is_err());
 
         let mut viewport = guest.clone();
         viewport.retain(|&(addr, _)| !matches!(addr, 0x28440 | 0x28250));

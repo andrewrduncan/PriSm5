@@ -468,7 +468,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             };
             let depth = if crate::native_vm::gfx_shadow::gfx12_active() { super::exec::draw::depth_surface(cp).is_some() } else { depth && depth_target.is_none() };
             let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
-            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear, queued: None };
+            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear, queued: None, colour_target: None };
             drop(g);
             // No colour target, no depth or stencil test or clear, and neither stage stores: the
             // translated draw returns without drawing (exec::draw "no writable attachments").

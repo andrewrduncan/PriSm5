@@ -11,6 +11,7 @@
 //! run.
 
 use super::*;
+use crate::gpu::images;
 use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES, GFX12_RING_BYTES};
 use backend_amd::pm4::reemit::{self, ColorTarget, Program, State};
 use backend_amd::pm4::Ib;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 mod gfx12_verify;
 
 /// One stage's inputs, as the census read them at the draw.
+#[derive(Clone)]
 pub struct StageIn {
     pub words: Arc<Vec<u32>>,
     pub launch: GraphicsLaunch,
@@ -81,6 +83,35 @@ pub struct DrawIn {
     /// Set by the caller when it submitted the translated batch without waiting: the
     /// handoff waits on this point (`images::export_draw_queued`).
     pub queued: Option<u64>,
+    /// GFX12 (main): the exact colour target the typed verifier prepared.
+    pub colour_target: Option<images::PreparedNativeColourTarget>,
+}
+
+/// A copy without the prepared sampled and storage views (preparations are not duplicable):
+/// a cloned host-table draw fails the "views not prepared" check instead of replacing.
+impl Clone for DrawIn {
+    fn clone(&self) -> Self {
+        DrawIn {
+            regs: self.regs.clone(),
+            es: self.es.clone(),
+            ps: self.ps.clone(),
+            targets: self.targets.clone(),
+            depth: self.depth.clone(),
+            depth_target: self.depth_target.clone(),
+            count: self.count.clone(),
+            instances: self.instances.clone(),
+            index: self.index.clone(),
+            dcc_meta: self.dcc_meta.clone(),
+            meta_idle: self.meta_idle.clone(),
+            samples: Vec::new(),
+            sample_slots: Vec::new(),
+            storage: Vec::new(),
+            storage_slots: Vec::new(),
+            depth_clear: self.depth_clear.clone(),
+            queued: self.queued.clone(),
+            colour_target: self.colour_target.clone(),
+        }
+    }
 }
 
 struct Shadow {
@@ -272,9 +303,18 @@ pub fn verify_pending() -> bool {
 
 /// After the translated draw ran and its batch completed: re-export the image, copy it, hand
 /// it back, and compare with the native result.
-pub fn verify_after() {
+/// Whether the caller must run the guest's draw again (GFX12: the sentinel comparison put the
+/// original colour image back).
+pub fn verify_after() -> bool {
+    if gfx12_verify::verify_after() {
+        return true;
+    }
+    verify_after_gfx11();
+    false
+}
+
+fn verify_after_gfx11() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    gfx12_verify::verify_after();
     let Some(v) = PENDING_VERIFY.lock().take() else { return };
     let Some(Some(m)) = MIRROR.get() else { return };
     let r = (|| -> Result<String, String> {
@@ -608,6 +648,11 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 
+/// Exact target preparation for the typed GFX12 verifier.
+pub fn gfx12_prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
+    gfx12_verify::prepare_colour_target(d, surface)
+}
+
 pub fn gfx12_active() -> bool {
     matches!(MIRROR.get(), Some(Some(m)) if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()))
 }
@@ -628,6 +673,10 @@ pub fn replace_wanted() -> bool {
 /// runs): depth or stencil, a colour view, a target without a current exported image, or one
 /// whose size, mips, layers or modifier the native target cannot take.
 pub fn replace(d: DrawIn) -> bool {
+    replace_with_expected_backing(d, None)
+}
+
+fn replace_with_expected_backing(d: DrawIn, expected_backing: Option<u64>) -> bool {
     let Some(Some(m)) = MIRROR.get() else {
         tally("no native VM mirror");
         return false;
@@ -637,20 +686,32 @@ pub fn replace(d: DrawIn) -> bool {
         return false;
     }
     let t0 = Instant::now();
-    // GFX12 (main e289089a): only the synchronized colour verifier, which leaves the
-    // translated draw to run (and fails closed into a lost device).
-    if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()) {
-        return match gfx12_verify::run(m, &d) {
-            Ok(note) => {
+    // GFX12 (main): the typed colour verifier, which either leaves the translated draw to
+    // run next (verify pending) or replaces the certified draw; failures close into a lost
+    // device. An expected backing is the verifier's own replay, GFX12 only.
+    let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
+    if expected_backing.is_some() && !gfx12 {
+        return false;
+    }
+    if gfx12 {
+        return match gfx12_verify::run(m, &d, expected_backing) {
+            Ok(note) if verify_pending() => {
                 crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
                 tally("GFX12 verify run");
                 false
+            }
+            Ok(note) => {
+                let n = REPLACED.fetch_add(1, Relaxed) + 1;
+                tally_native();
+                crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
+                true
             }
             Err(e) => {
                 tally(e.split(" (").next().unwrap_or(&e));
                 crate::info!("native gfx replace: translated instead: {e}");
                 if e.starts_with("STOP") {
                     STOPPED.store(true, Relaxed);
+                    crate::gpu::exec::lose_device();
                 }
                 crate::gpu::exec::DEVICE_LOST.load(Relaxed)
             }
@@ -687,6 +748,7 @@ pub fn replace(d: DrawIn) -> bool {
             }
             if stop {
                 STOPPED.store(true, Relaxed);
+                if gfx12 { crate::gpu::exec::lose_device(); }
             }
             // An abandoned post-submit lease marks the device lost. Never
             // execute the same draw on Vulkan after uncertain native writes.
@@ -873,8 +935,8 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             if c.extent != [w, h, 1] || c.mips != 1 || c.layers != 1 || c.vk_format != hal::vulkan::format(format) {
                 return Err(format!("target {i} {base:#x}: exported view does not match guest {w}x{h} {format:?}"));
             }
-            let host_attrib3 = reemit::attrib3_from_modifier(c.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", c.backing.modifier))?;
-            if c.backing.modifier == 0 && c.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+            let host_attrib3 = c.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", c.backing.colour_layout))?;
+            if c.backing.modifier() == Some(0) && c.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
                 return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", c.backing.row_pitch));
             }
             let buf = backend_amd::queue::ImportedBuf::import(&m.dev, c.backing.fd.as_raw_fd())?;
@@ -1020,8 +1082,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         {
             return Err(format!("target {i}: exported view does not match guest {w}x{h} {format:?}"));
         }
-        let host_attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
-        if lease.backing.modifier == 0 && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+        let host_attrib3 = lease.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", lease.backing.colour_layout))?;
+        if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
             return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
         }
         let buf = backend_amd::queue::ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
@@ -1053,7 +1115,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(e);
         }
     };
-    let note = format!("{} {}x{}, target {i} {base:#x} modifier {:#x} attrib3 {host_attrib3:#x}, {} sampled views", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier, d.samples.len());
+    let note = format!("{} {}x{}, target {i} {base:#x} modifier {:?} attrib3 {host_attrib3:#x}, {} sampled views", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier(), d.samples.len());
     // Verify: save the image ahead of the draw (CP_SYNC holds the draw until the copy is done).
     let plane = (lease.backing.offset, buf.size - lease.backing.offset);
     let verify = verify_n() > 0 && {

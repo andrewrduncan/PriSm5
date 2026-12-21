@@ -8130,6 +8130,10 @@ impl Cp {
                         }
                         let Ok(t) = super::images::target(&s) else { return false };
                         e.claim_meta(t.key, s.meta, s.clear);
+                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
+                            crate::info!("native gfx12 exact colour target refused: {why}");
+                            return false;
+                        }
                         return crate::native_vm::gfx_shadow::replace(d);
                     }
                     // Host image table: the exact sampled views, prepared through the translated
@@ -8274,7 +8278,11 @@ impl Cp {
                             if let Some(e) = self.exec.as_mut() {
                                 e.flush();
                             }
-                            crate::native_vm::gfx_shadow::verify_after();
+                            if crate::native_vm::gfx_shadow::verify_after() {
+                                // The sentinel comparison restored the original colour image.
+                                // Complete the guest's real translated draw before continuing.
+                                self.draw(a);
+                            }
                         }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.

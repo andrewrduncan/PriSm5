@@ -955,7 +955,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && d.format == super::Format::R16G16B16A16_SFLOAT
-        && matches!((d.width, d.height), (1280, 720) | (2560, 1440))
+        && matches!((d.width, d.height), (1280, 720) | (1280, 1440) | (2560, 1440))
         && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
@@ -964,8 +964,9 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     #[cfg(target_os = "linux")]
     if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views
-        && d.format == super::Format::R8G8B8A8_SRGB
-        && matches!((d.width, d.height, d.depth_or_layers, d.levels), (2048, 2048, 1, 12) | (4096, 4096, 5, 1))
+        && matches!((d.format, d.width, d.height, d.depth_or_layers, d.levels),
+            (super::Format::R8G8B8A8_SRGB, 2048, 2048, 1, 12) | (super::Format::R8G8B8A8_SRGB, 4096, 4096, 5, 1)
+            | (super::Format::R8G8B8A8_UNORM, 1024, 1024, 1, 11))
         && d.usage.contains(super::ImageUsage::SAMPLED) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
@@ -1021,6 +1022,15 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             || purpose == super::GuestImageUse::Storage && d.format == super::Format::R8G8_UNORM && d.usage.contains(super::ImageUsage::STORAGE)
                 && (c.gfx11_image_export || c.sampled_export_gfx12 && d.width == 160 && d.height == 90 && d.levels == 1))
         && d.usage.contains(super::ImageUsage::SAMPLED) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && crate::gpu::vk::image_export::gfx12_optimal_colour_enabled() && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT && (d.width, d.height) == (1920, 540)
+        && d.usage.contains(super::ImageUsage::COLOR_TARGET | super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }

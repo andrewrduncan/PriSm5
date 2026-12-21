@@ -21720,7 +21720,7 @@ impl Exec {
                     return;
                 }
             }
-            super::images::with(|im| im.depth_copied_back(&copy));
+            super::images::with(|im| im.depth_copied_back(&copy, &feed));
             self.copy_depth_planes(&[copy], true);
         }
     }
