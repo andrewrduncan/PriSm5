@@ -9786,6 +9786,10 @@ pub(crate) mod tests {
         let b = translate(&code, &plan, &spec).unwrap();
         assert!(a.warnings.is_empty() && b.warnings.is_empty(), "{:?} {:?}", a.warnings, b.warnings);
         assert_eq!(a.bindings.len(), b.bindings.len());
+        // Static UNORM loads must not use approximate floating-point division.
+        let module = rspirv::dr::load_words(&a.spirv).unwrap();
+        assert!(!module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions)
+            .any(|i| i.class.opcode == spirv::Op::FDiv));
         // OpVariable (59) in Private (6): the table, only with FORMAT_RT.
         let private = |w: &[u32]| {
             let mut i = 5;
