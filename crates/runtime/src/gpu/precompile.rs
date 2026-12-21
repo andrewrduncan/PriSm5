@@ -324,16 +324,24 @@ fn live_jobs() -> Vec<(u32, Job)> {
 /// The key specs of a learned graphics recipe's stages (the programs at `vs_addr` / `ps_addr`,
 /// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
-    let v = &r.vs_seen;
-    let vs = Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? };
+    use rdna::translate::Stage;
+    let vs = gfx_stage_spec(&r.vs_seen, Stage::Vertex, vs_addr)?;
     let ps = match &r.ps_seen {
-        Some(p) if r.ps != 0 => Some(Spec {
-            learn: p.learn,
-            ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), p.lod_measure)
-        }),
+        Some(p) if r.ps != 0 => gfx_stage_spec(p, Stage::Fragment, ps_addr),
         _ => None,
     };
     Some((vs, ps))
+}
+
+fn gfx_stage_spec(s: &StageSeen, stage: rdna::translate::Stage, addr: u64) -> Option<Spec> {
+    use rdna::translate::Stage;
+    let spec = match stage {
+        Stage::Vertex => super::shaders::vertex_spec(addr, s.user_sgprs, s.wave64, s.base_instance, s.resources.clone(), s.pos_xform)?,
+        Stage::Fragment => super::shaders::pixel_spec(addr, s.user_sgprs, s.wave64, s.ps_input_addr, s.ps_inputs.clone(), s.mrt,
+            s.early_tests, s.early_ok, s.depth_side, s.resources.clone(), s.lod_measure),
+        Stage::Compute => return None,
+    };
+    Some(Spec { learn: s.learn, ..spec })
 }
 
 /// A program's compute pipelines of the last sessions made and kept, from its kept code and
@@ -651,15 +659,50 @@ pub(crate) fn exact_flush() {
     }
 }
 
-/// Recent distinct exact specs recorded for this code, newest first.
-pub(super) fn translation_ahead_specs(hash: u64) -> Vec<Spec> {
+/// Recorded specializations for just the referenced stage. Graphics recipes
+/// differ in fixed-function state as well, so deduplicate their stage inputs
+/// before constructing specs with the current device and translation options.
+pub(super) fn translation_ahead_specs(hash: u64, stage: rdna::translate::Stage) -> Vec<Spec> {
+    use rdna::translate::Stage;
     load();
     if !translation_ahead_known(hash) {
         return Vec::new();
     }
-    let keys = AHEAD_EXACT.lock().as_ref().and_then(|m| m.get(&hash).copied()).unwrap_or_default();
-    let exact = EXACT.lock();
-    keys.into_iter().flatten().filter_map(|sh| exact.as_ref()?.get(&(hash, sh)).cloned()).collect()
+    if stage == Stage::Compute {
+        let keys = AHEAD_EXACT.lock().as_ref().and_then(|m| m.get(&hash).copied()).unwrap_or_default();
+        let exact = EXACT.lock();
+        return keys.into_iter().flatten().filter_map(|sh| exact.as_ref()?.get(&(hash, sh)).cloned()).collect();
+    }
+    if !super::hal::ready() {
+        return Vec::new();
+    }
+    gfx_learned(|g| ahead_gfx_stages(g, hash, stage))
+        .iter().filter_map(|seen| gfx_stage_spec(seen, stage, 0)).collect()
+}
+
+fn ahead_gfx_stages(g: &GfxLearned, hash: u64, stage: rdna::translate::Stage) -> Vec<StageSeen> {
+    use rdna::translate::Stage;
+    // Limit the search even when one stage is shared by many pipeline states.
+    const MAX_RECIPES: usize = 64;
+    let mut stages = Vec::new();
+    let Some(indices) = g.by_hash.get(&hash) else { return stages };
+    for &i in indices.iter().rev().take(MAX_RECIPES) {
+        let recipe = &g.recipes[i].1;
+        let seen = match stage {
+            Stage::Vertex if recipe.vs == hash => Some(&recipe.vs_seen),
+            Stage::Fragment if recipe.ps == hash => recipe.ps_seen.as_ref(),
+            _ => None,
+        };
+        if let Some(seen) = seen {
+            if !stages.contains(seen) {
+                stages.push(seen.clone());
+                if stages.len() == AHEAD_EXACT_HISTORY {
+                    break;
+                }
+            }
+        }
+    }
+    stages
 }
 
 pub(super) fn translation_ahead_recorded(hash: u64, spec: u64) -> bool {
@@ -2248,6 +2291,20 @@ mod tests {
         let line = format_gfx(&r);
         let back = parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap();
         assert!(back == r);
+        let mut learned = GfxLearned::default();
+        add_recipe(&mut learned, 0, back);
+        let mut different_state = r.clone();
+        different_state.state.rect = false;
+        add_recipe(&mut learned, 1, different_state);
+        let mut different_fragment = r.clone();
+        different_fragment.vs = r.ps; // The same hash can be used as both stages.
+        different_fragment.ps_seen.as_mut().unwrap().early_tests = false;
+        add_recipe(&mut learned, 2, different_fragment.clone());
+        use rdna::translate::Stage;
+        let vertex = ahead_gfx_stages(&learned, r.ps, Stage::Vertex);
+        assert!(vertex == vec![different_fragment.vs_seen]);
+        let fragment = ahead_gfx_stages(&learned, r.ps, Stage::Fragment);
+        assert!(fragment == vec![different_fragment.ps_seen.unwrap(), r.ps_seen.clone().unwrap()]);
         let mut nops = r.clone();
         nops.ps = 0;
         nops.ps_seen = None;

@@ -1,4 +1,4 @@
-//! Bounded compute translation from exact specs learned on previous uses.
+//! Bounded translation from shader stage specs recorded on previous uses.
 //!
 //! A register or object gives a program address, not the descriptor-derived
 //! specialization. Only owned code and a recorded exact spec reach the translator.
@@ -7,6 +7,7 @@
 use super::shaders::{self, Translated};
 use crate::mem;
 use parking_lot::Mutex;
+use rdna::translate::{Spec, Stage};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +16,12 @@ use std::time::{Duration, Instant};
 const MAX_REFERENCES: usize = 8192;
 const MAX_PENDING: usize = 8;
 const MAX_CODE_WORDS: usize = 64 * 1024;
-const MIN_CODE_WORDS: usize = 4096;
+const MIN_COMPUTE_WORDS: usize = 4096;
+const MIN_GRAPHICS_WORDS: usize = 1024;
 const MAX_READY_BYTES: usize = 32 << 20;
 const MAX_READY: usize = 16;
+const MAX_GRAPHICS_BYTES: usize = 8 << 20;
+const MAX_GRAPHICS_READY: usize = 4;
 const RETRY: Duration = Duration::from_secs(2);
 const MAX_AGE: Duration = Duration::from_secs(30);
 
@@ -34,6 +38,21 @@ pub(super) fn mode() -> u8 {
     })
 }
 
+pub(super) fn graphics() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    mode() != 0 && *ENABLED.get_or_init(|| std::env::var("DS_TRANSLATE_AHEAD_GFX").ok().as_deref() == Some("1"))
+}
+
+pub(super) fn enabled(stage: Stage) -> bool {
+    if stage == Stage::Compute { mode() != 0 } else { graphics() }
+}
+
+fn min_words(stage: Stage) -> usize {
+    if stage == Stage::Compute { MIN_COMPUTE_WORDS } else { MIN_GRAPHICS_WORDS }
+}
+
+type Program = (u64, Stage);
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Source {
     Object,
@@ -45,6 +64,7 @@ pub(crate) enum Source {
 #[derive(Clone, Copy)]
 struct Candidate {
     addr: u64,
+    stage: Stage,
     registration: Option<u64>,
     repage: u64,
     since: Instant,
@@ -74,18 +94,18 @@ struct Ready {
 
 #[derive(Default)]
 struct State {
-    references: HashMap<u64, Reference>,
+    references: HashMap<Program, Reference>,
     pending: VecDeque<Job>,
     running: bool,
     ready: VecDeque<Ready>,
     bytes: usize,
     high_bytes: usize,
-    seen_code: std::collections::HashSet<u64>,
+    seen_code: std::collections::HashSet<Program>,
     seen_spec: std::collections::HashSet<Key>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static COUNTS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 const OBJECT: usize = 0;
 const PGM: usize = 1;
 const QUEUED: usize = 2;
@@ -105,30 +125,33 @@ const DECODED: usize = 15;
 const RECORDED_SPEC: usize = 16;
 const OVERLAP_NS: usize = 17;
 const INELIGIBLE: usize = 18;
+const GRAPHICS_MADE: usize = 19;
+const GRAPHICS_USED: usize = 20;
+const GRAPHICS_MISS: usize = 21;
 
 fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
 }
 
-pub(crate) fn reference(addr: u64, source: Source) {
-    enqueue(addr, source, None);
+pub(crate) fn reference(addr: u64, stage: Stage, source: Source) {
+    enqueue(addr, stage, source, None);
 }
 
-/// The normal compute preparation already owns this decoded program. It can
+/// The normal preparation already owns this decoded program. It can
 /// warm other recorded variants without taking a new guest memory snapshot,
 /// including code originally uploaded into mutable mappings.
-pub(super) fn decoded(addr: u64, hash: u64, insts: &Arc<Vec<rdna::Inst>>) {
+pub(super) fn decoded(addr: u64, stage: Stage, hash: u64, insts: &Arc<Vec<rdna::Inst>>) {
     const MAX_OWNED_INSTS: usize = (2 << 20) / std::mem::size_of::<rdna::Inst>();
-    let mode = mode();
-    if mode == 0 || !(MIN_CODE_WORDS / 2..=MAX_OWNED_INSTS).contains(&insts.len()) {
+    if !(min_words(stage) / 2..=MAX_OWNED_INSTS).contains(&insts.len()) {
         return;
     }
-    enqueue(addr, Source::Decoded, Some((hash, insts)));
+    enqueue(addr, stage, Source::Decoded, Some((hash, insts)));
 }
 
 #[derive(Clone, Copy)]
 struct Recent {
     addr: u64,
+    stage: Stage,
     registrations: u64,
     repage: u64,
     source: Source,
@@ -140,9 +163,9 @@ thread_local! {
     static RECENT: std::cell::RefCell<[Option<Recent>; 64]> = const { std::cell::RefCell::new([None; 64]) };
 }
 
-fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)>) {
+fn enqueue(addr: u64, stage: Stage, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)>) {
     let mode = mode();
-    if mode == 0 || addr & 0xff != 0 || !super::cp::valid(addr, 4) {
+    if !enabled(stage) || addr & 0xff != 0 || !super::cp::valid(addr, 4) {
         return;
     }
     let registrations = crate::hle::libs::agc::shader_registrations();
@@ -151,23 +174,24 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
     let owned_hash = owned.map(|(hash, _)| hash);
     let index = (((addr >> 8) ^ (addr >> 17)) & 63) as usize;
     if RECENT.with(|m| m.borrow()[index].is_some_and(|r| {
-        r.addr == addr && r.registrations == registrations && r.repage == repage
+        r.addr == addr && r.stage == stage && r.registrations == registrations && r.repage == repage
             && r.source >= source && r.owned == owned_hash && now.duration_since(r.when) < RETRY
     })) {
         return;
     }
     let registration = crate::hle::libs::agc::shader_registration(addr);
     let Some(mut g) = STATE.try_lock() else { return };
-    RECENT.with(|m| m.borrow_mut()[index] = Some(Recent { addr, registrations, repage, source, owned: owned_hash, when: now }));
-    let c = Candidate { addr, registration, repage, since: now };
+    RECENT.with(|m| m.borrow_mut()[index] = Some(Recent { addr, stage, registrations, repage, source, owned: owned_hash, when: now }));
+    let c = Candidate { addr, stage, registration, repage, since: now };
+    let program = (addr, stage);
     let wake = {
         let s = g.get_or_insert_with(State::default);
-        if s.references.len() == MAX_REFERENCES && !s.references.contains_key(&addr) {
+        if s.references.len() == MAX_REFERENCES && !s.references.contains_key(&program) {
             if let Some(old) = s.references.keys().next().copied() {
                 s.references.remove(&old);
             }
         }
-        let r = s.references.entry(addr).or_insert(Reference { first: c, last: None, checked: false, owned_hash: None });
+        let r = s.references.entry(program).or_insert(Reference { first: c, last: None, checked: false, owned_hash: None });
         if r.first.registration != registration || r.first.repage != repage && mem::repaged_since(addr, addr + 4, r.first.repage) {
             *r = Reference { first: c, last: None, checked: false, owned_hash: None };
         }
@@ -177,7 +201,7 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
             }
             r.owned_hash = Some(hash);
             if s.seen_code.len() < MAX_REFERENCES {
-                s.seen_code.insert(hash);
+                s.seen_code.insert((hash, stage));
             }
         } else if r.checked || r.owned_hash.is_some() || r.last.is_some_and(|(prior, t)| prior >= source && (mode == 1 || now.duration_since(t) < RETRY)) {
             return;
@@ -187,16 +211,16 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
         if mode < 2 {
             return;
         }
-        if let Some(i) = s.pending.iter().position(|queued| queued.candidate.addr == addr) {
+        if let Some(i) = s.pending.iter().position(|queued| (queued.candidate.addr, queued.candidate.stage) == program) {
             s.pending.remove(i);
         } else if s.pending.len() == MAX_PENDING {
-            if source == Source::Object {
+            if source == Source::Object || stage != Stage::Compute {
                 add(DROPPED, 1);
                 return;
             }
             if let Some(dropped) = s.pending.pop_back() {
                 if let Some((hash, _)) = dropped.owned {
-                    if let Some(prior) = s.references.get_mut(&dropped.candidate.addr) {
+                    if let Some(prior) = s.references.get_mut(&(dropped.candidate.addr, dropped.candidate.stage)) {
                         if prior.owned_hash == Some(hash) {
                             prior.owned_hash = None;
                         }
@@ -206,9 +230,10 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
             add(DROPPED, 1);
         }
         let job = Job { candidate: c, owned: owned.map(|(hash, insts)| (hash, insts.clone())) };
-        match source {
-            Source::Object => s.pending.push_back(job),
-            Source::Registers | Source::Scan | Source::Decoded => s.pending.push_front(job),
+        if stage != Stage::Compute || source == Source::Object {
+            s.pending.push_back(job);
+        } else {
+            s.pending.push_front(job);
         }
         add(QUEUED, 1);
         if s.running {
@@ -285,14 +310,14 @@ pub(super) fn run() {
             let Some(last) = insts.last() else { return };
             let n = (last.pc / 4 + u32::from(last.len)) as usize;
             let Some(code) = words.get(..n) else { return };
-            if n < MIN_CODE_WORDS {
+            if n < min_words(c.stage) {
                 return;
             }
             (shaders::hash_words(code), Arc::new(insts))
         }
     };
     let bytes = insts.last().map_or(0, |i| (u64::from(i.pc) / 4 + u64::from(i.len)) * 4);
-    let specs = super::precompile::translation_ahead_specs(hash);
+    let specs = super::precompile::translation_ahead_specs(hash, c.stage);
     if specs.is_empty() {
         add(UNKNOWN, 1);
         return;
@@ -310,6 +335,9 @@ pub(super) fn run() {
         }
         if shaders::translate_ahead(c.addr, hash, &insts, spec, c.since, || still_current(c, bytes)).is_some() {
             add(MADE, 1);
+            if c.stage != Stage::Compute {
+                add(GRAPHICS_MADE, 1);
+            }
         }
     }
     add(WORK_NS, t.elapsed().as_nanos() as u64);
@@ -321,7 +349,7 @@ fn still_current(c: Candidate, bytes: u64) -> bool {
 }
 
 fn mark_checked(c: Candidate) {
-    if let Some(r) = STATE.lock().as_mut().and_then(|s| s.references.get_mut(&c.addr)) {
+    if let Some(r) = STATE.lock().as_mut().and_then(|s| s.references.get_mut(&(c.addr, c.stage))) {
         if r.first.registration == c.registration && r.first.repage <= c.repage {
             r.checked = true;
         }
@@ -349,7 +377,7 @@ fn snapshot(c: Candidate) -> Snapshot {
     let Some(mapping) = mem::try_mapping_read() else { return Snapshot::Busy };
     let Some(vma) = mapping.find(c.addr) else { return Snapshot::Busy };
     let n = bound.min((vma.end() - c.addr) as usize);
-    if !eligible(vma, n)
+    if !eligible(vma, n, c.stage)
         || mapping.phys_run(c.addr, n as u64).is_some() && !mapping.has_unique_section_backing(c.addr, n as u64)
     {
         return Snapshot::Ineligible;
@@ -372,15 +400,50 @@ fn snapshot(c: Candidate) -> Snapshot {
     Snapshot::Words(words)
 }
 
-fn eligible(vma: &mem::Vma, bytes: usize) -> bool {
-    bytes >= MIN_CODE_WORDS * 4
+fn eligible(vma: &mem::Vma, bytes: usize, stage: Stage) -> bool {
+    bytes >= min_words(stage) * 4
         && vma.kind == mem::VmaKind::Module
         && vma.prot & mem::PROT_CPU_READ != 0
         && vma.prot & (mem::PROT_CPU_WRITE | mem::PROT_GPU_WRITE) == 0
 }
 
 impl State {
-    fn take_exact(&mut self, key: Key, spec: &rdna::translate::Spec) -> Option<Ready> {
+    fn push_ready(&mut self, entry: Ready) {
+        let bytes = entry.tr.spirv_len().saturating_mul(4);
+        let graphics = entry.tr.spec.stage != Stage::Compute;
+        if bytes > if graphics { MAX_GRAPHICS_BYTES } else { MAX_READY_BYTES } {
+            add(DROPPED, 1);
+            return;
+        }
+        loop {
+            let over_total = self.bytes > MAX_READY_BYTES - bytes || self.ready.len() >= MAX_READY;
+            let index = if graphics {
+                let mut graphic = self.ready.iter().enumerate().filter(|(_, r)| r.tr.spec.stage != Stage::Compute);
+                let first = graphic.next();
+                let (count, size) = first.into_iter().chain(graphic).fold((0, 0), |(n, size), (_, r)| (n + 1, size + r.tr.spirv_len() * 4));
+                if !over_total && count < MAX_GRAPHICS_READY && size <= MAX_GRAPHICS_BYTES - bytes {
+                    break;
+                }
+                // A graphics hint must not displace a compute result.
+                first.map(|(i, _)| i)
+            } else if over_total {
+                Some(0)
+            } else {
+                break;
+            };
+            let Some(old) = index.and_then(|i| self.ready.remove(i)) else {
+                add(DROPPED, 1);
+                return;
+            };
+            self.bytes -= old.tr.spirv_len() * 4;
+            add(EVICTED, 1);
+        }
+        self.ready.push_back(entry);
+        self.bytes += bytes;
+        self.high_bytes = self.high_bytes.max(self.bytes);
+    }
+
+    fn take_exact(&mut self, key: Key, spec: &Spec) -> Option<Ready> {
         let index = self.ready.iter().position(|r| r.key == key && r.tr.spec == *spec)?;
         let entry = self.ready.remove(index)?;
         self.bytes -= entry.tr.spirv_len() * 4;
@@ -393,37 +456,35 @@ pub(super) fn ready(key: Key) -> bool {
 }
 
 pub(super) fn publish(key: Key, tr: Arc<Translated>, cost: Duration, since: Instant) {
-    let bytes = tr.spirv_len().saturating_mul(4);
-    if bytes > MAX_READY_BYTES {
-        add(DROPPED, 1);
-        return;
-    }
     let mut g = STATE.lock();
-    let s = g.get_or_insert_with(State::default);
-    while s.bytes > MAX_READY_BYTES - bytes || s.ready.len() >= MAX_READY {
-        let old = s.ready.pop_front().expect("bytes belong to ready entries");
-        s.bytes -= old.tr.spirv_len() * 4;
-        add(EVICTED, 1);
-    }
-    s.ready.push_back(Ready { key, tr, cost, since, finished: Instant::now() });
-    s.bytes += bytes;
-    s.high_bytes = s.high_bytes.max(s.bytes);
+    g.get_or_insert_with(State::default).push_ready(Ready { key, tr, cost, since, finished: Instant::now() });
 }
 
 /// The caller has computed the actual live plan and spec. Consume only an
 /// exact match and remember the overlap between the reference and main use.
-pub(super) fn take(key: Key, spec: &rdna::translate::Spec, requested: Instant) -> Option<Arc<Translated>> {
+pub(super) fn take(key: Key, spec: &Spec, requested: Instant) -> Option<Arc<Translated>> {
     let entry = {
         let mut g = STATE.lock();
         g.as_mut()?.take_exact(key, spec)?
     };
     add(USED, 1);
+    if spec.stage != Stage::Compute {
+        add(GRAPHICS_USED, 1);
+    }
     let overlap = entry.cost.saturating_sub(entry.finished.saturating_duration_since(requested));
     add(OVERLAP_NS, overlap.as_nanos() as u64);
     let lead = requested.saturating_duration_since(entry.since);
-    crate::info!("translation ahead: exact compute key {:016x}/{:016x} used, candidate lead {} ms, worker emission {} ms, overlapped {} ms", key.0, key.1,
+    crate::info!("translation ahead: exact {} key {:016x}/{:016x} used, candidate lead {} ms, worker emission {} ms, overlapped {} ms", stage_name(spec.stage), key.0, key.1,
         lead.as_millis(), entry.cost.as_millis(), overlap.as_millis());
     Some(entry.tr)
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Compute => "compute",
+        Stage::Vertex => "vertex",
+        Stage::Fragment => "fragment",
+    }
 }
 
 pub(super) fn note_wait(wait: Duration) {
@@ -431,7 +492,7 @@ pub(super) fn note_wait(wait: Duration) {
 }
 
 /// Record only actual live emission (after a store miss), once per key.
-pub(super) fn live_miss(addr: u64, key: Key, code: u64, started: Instant) {
+pub(super) fn live_miss(addr: u64, stage: Stage, key: Key, code: u64, started: Instant) {
     if mode() == 0 {
         return;
     }
@@ -445,20 +506,25 @@ pub(super) fn live_miss(addr: u64, key: Key, code: u64, started: Instant) {
         if !s.seen_spec.insert(key) {
             return;
         }
-        let known = !s.seen_code.insert(code);
-        (known, s.references.get(&addr).map(|r| r.first))
+        let known = !s.seen_code.insert((code, stage));
+        (known, s.references.get(&(addr, stage)).map(|r| r.first))
     };
     let lead = first.and_then(|r| still_current(r, 4).then(|| started.checked_duration_since(r.since)).flatten())
         .map(|d| d.as_millis());
     let cost = started.elapsed();
-    // Loaded exact K specs are evidence of known code even on its first use here.
-    let recorded = super::precompile::translation_ahead_recorded(code, key.1);
     let known = known || super::precompile::translation_ahead_known(code);
-    let class = if recorded { RECORDED_SPEC } else if known { NEW_SPEC } else { NEW_CODE };
-    add(class, 1);
+    let description = if stage == Stage::Compute {
+        let recorded = super::precompile::translation_ahead_recorded(code, key.1);
+        let class = if recorded { RECORDED_SPEC } else if known { NEW_SPEC } else { NEW_CODE };
+        add(class, 1);
+        match class { RECORDED_SPEC => "recorded exact spec", NEW_SPEC => "known code, new spec", _ => "new code" }
+    } else {
+        add(GRAPHICS_MISS, 1);
+        if known { "known graphics code" } else { "new graphics code" }
+    };
     if cost >= Duration::from_millis(50) {
-        crate::info!("translation ahead: live compute {addr:#x} key {:016x}/{:016x}, {} ms; {}, first reference lead {lead:?} ms",
-            key.0, key.1, cost.as_millis(), match class { RECORDED_SPEC => "recorded exact spec", NEW_SPEC => "known code, new spec", _ => "new code" });
+        crate::info!("translation ahead: live {} {addr:#x} key {:016x}/{:016x}, {} ms; {description}, first reference lead {lead:?} ms",
+            stage_name(stage), key.0, key.1, cost.as_millis());
     }
 }
 
@@ -468,8 +534,8 @@ pub(super) fn status() -> String {
     }
     let n = COUNTS.each_ref().map(|x| x.load(Ordering::Relaxed));
     let (ready, bytes, high) = STATE.lock().as_ref().map_or((0, 0, 0), |s| (s.ready.len(), s.bytes, s.high_bytes));
-    format!("    translation ahead: object {} PGM {} scan {} decoded {}, queued {}, dropped {}, stale/busy {}, ineligible {}, snapshots {}, no exact specs {}, made {}, used {}, evicted {}, ready {ready}/{bytes} B (peak {high} B), live new code {} new spec {} recorded spec {}, worker {:.1} ms, live flight wait {:.1} ms, overlapped emission {:.1} ms\n",
-        n[OBJECT], n[PGM], n[SCAN], n[DECODED], n[QUEUED], n[DROPPED], n[STALE], n[INELIGIBLE], n[SNAPSHOTS], n[UNKNOWN], n[MADE], n[USED], n[EVICTED], n[NEW_CODE], n[NEW_SPEC], n[RECORDED_SPEC], n[WORK_NS] as f64 / 1e6, n[WAIT_NS] as f64 / 1e6, n[OVERLAP_NS] as f64 / 1e6)
+    format!("    translation ahead: object {} PGM {} scan {} decoded {}, queued {}, dropped {}, stale/busy {}, ineligible {}, snapshots {}, no exact specs {}, made {}, used {}, evicted {}, ready {ready}/{bytes} B (peak {high} B), live new code {} new spec {} recorded spec {}, worker {:.1} ms, live flight wait {:.1} ms, overlapped emission {:.1} ms, graphics made {} used {} live misses {}\n",
+        n[OBJECT], n[PGM], n[SCAN], n[DECODED], n[QUEUED], n[DROPPED], n[STALE], n[INELIGIBLE], n[SNAPSHOTS], n[UNKNOWN], n[MADE], n[USED], n[EVICTED], n[NEW_CODE], n[NEW_SPEC], n[RECORDED_SPEC], n[WORK_NS] as f64 / 1e6, n[WAIT_NS] as f64 / 1e6, n[OVERLAP_NS] as f64 / 1e6, n[GRAPHICS_MADE], n[GRAPHICS_USED], n[GRAPHICS_MISS])
 }
 
 #[cfg(test)]
@@ -479,20 +545,51 @@ mod tests {
     #[test]
     fn translation_ahead_only_accepts_readonly_module_code() {
         let mut vma = mem::Vma {
-            start: mem::GUEST_BASE, size: (MIN_CODE_WORDS * 4) as u64,
+            start: mem::GUEST_BASE, size: (MIN_COMPUTE_WORDS * 4) as u64,
             kind: mem::VmaKind::Module, prot: mem::PROT_CPU_READ,
             phys: 0, mtype: 0, name: String::new(), slots: 0, off: 0, born: 0,
         };
         let bytes = vma.size as usize;
-        assert!(eligible(&vma, bytes));
-        assert!(!eligible(&vma, bytes - 4));
+        assert!(eligible(&vma, bytes, Stage::Compute));
+        assert!(!eligible(&vma, bytes - 4, Stage::Compute));
         for flag in [mem::PROT_CPU_WRITE, mem::PROT_GPU_WRITE] {
             vma.prot = mem::PROT_CPU_READ | flag;
-            assert!(!eligible(&vma, bytes));
+            assert!(!eligible(&vma, bytes, Stage::Compute));
         }
         vma.prot = mem::PROT_CPU_READ;
         vma.kind = mem::VmaKind::Direct;
-        assert!(!eligible(&vma, bytes));
+        assert!(!eligible(&vma, bytes, Stage::Compute));
+    }
+
+    #[test]
+    fn translation_ahead_graphics_respects_the_compute_ready_budget() {
+        let code = [0xbf81_0000]; // s_endpgm
+        let hash = shaders::hash_words(&code);
+        let compute = Spec::compute([32, 1, 1]);
+        let fragment = Spec { stage: Stage::Fragment, ..compute.clone() };
+        let compute = Arc::new(shaders::translate_code_unkept(&code, hash, compute).unwrap());
+        let fragment = Arc::new(shaders::translate_code_unkept(&code, hash, fragment).unwrap());
+        let ready = |i, tr| Ready {
+            key: (hash, i),
+            tr,
+            cost: Duration::ZERO,
+            since: Instant::now(),
+            finished: Instant::now(),
+        };
+        let mut s = State::default();
+        for i in 0..MAX_READY {
+            s.push_ready(ready(i as u64, compute.clone()));
+        }
+        s.push_ready(ready(100, fragment.clone()));
+        assert_eq!(s.ready.len(), MAX_READY);
+        assert!(s.ready.iter().all(|r| r.tr.spec.stage == Stage::Compute));
+        s.take_exact((hash, 0), &compute.spec).unwrap();
+        s.push_ready(ready(100, fragment.clone()));
+        s.push_ready(ready(101, fragment.clone()));
+        assert_eq!(s.ready.len(), MAX_READY);
+        assert!(s.take_exact((hash, 100), &fragment.spec).is_none());
+        assert!(s.take_exact((hash, 101), &compute.spec).is_none());
+        assert!(s.take_exact((hash, 101), &fragment.spec).is_some());
     }
 
     #[test]

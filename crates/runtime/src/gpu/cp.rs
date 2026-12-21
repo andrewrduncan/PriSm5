@@ -6138,6 +6138,12 @@ impl Cp {
                     }
                     let view = ScanRegs { sh: &st.sh, ctx: &st.ctx };
                     let ps = super::shaders::ps_addr_run(&view);
+                    if super::translation_ahead::graphics() {
+                        use super::translation_ahead::{self, Source};
+                        use rdna::translate::Stage;
+                        translation_ahead::reference(super::shaders::ngg_addr_of(&view), Stage::Vertex, Source::Scan);
+                        translation_ahead::reference(ps, Stage::Fragment, Source::Scan);
+                    }
                     command = Some([
                         Some(super::shaders::StageRegs::capture(super::shaders::StageKind::Vertex, &view)),
                         (ps != 0).then(|| super::shaders::StageRegs::capture(super::shaders::StageKind::Pixel, &view)),
@@ -6155,7 +6161,7 @@ impl Cp {
                     if super::translation_ahead::mode() != 0 {
                         let addr = ((st.sh.get(0x20C).copied().unwrap_or(0) as u64)
                             | ((st.sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
-                        super::translation_ahead::reference(addr, super::translation_ahead::Source::Scan);
+                        super::translation_ahead::reference(addr, rdna::translate::Stage::Compute, super::translation_ahead::Source::Scan);
                     }
                     if super::tune::batch_cs() && groups > 0 && groups <= super::exec::BATCH_SMALL {
                         let a = ((st.sh.get(0x20C).copied().unwrap_or(0) as u64) | ((st.sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
@@ -8593,18 +8599,38 @@ impl Cp {
         for i in 0..values.count {
             self.set_reg(space, first + i, p(values.word(i)));
         }
-        if space == Space::Sh && first <= 0x20C && first.saturating_add(values.count) > 0x20D {
-            self.translation_ahead_pgm();
+        if space == Space::Sh {
+            use rdna::translate::Stage;
+            let has_pair = |lo| first <= lo && first.saturating_add(values.count) > lo + 1;
+            if has_pair(0x20C) {
+                self.translation_ahead_pgm(Stage::Compute);
+            }
+            let ps = has_pair(super::shaders::PS_PGM_LO);
+            let vs = has_pair(super::shaders::ES_PGM_LO);
+            if (ps || vs) && super::translation_ahead::graphics() {
+                if ps {
+                    self.translation_ahead_pgm(Stage::Fragment);
+                }
+                if vs {
+                    self.translation_ahead_pgm(Stage::Vertex);
+                }
+            }
         }
     }
 
-    fn translation_ahead_pgm(&self) {
+    fn translation_ahead_pgm(&self, stage: rdna::translate::Stage) {
         use super::translation_ahead::{self, Source};
-        if translation_ahead::mode() != 0 {
-            let addr = ((self.reg(Space::Sh, 0x20C) as u64)
-                | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
-            translation_ahead::reference(addr, Source::Registers);
+        use rdna::translate::Stage;
+        if !translation_ahead::enabled(stage) {
+            return;
         }
+        let addr = match stage {
+            Stage::Compute => ((self.reg(Space::Sh, 0x20C) as u64)
+                | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8,
+            Stage::Fragment => super::shaders::ps_addr(self),
+            Stage::Vertex => super::shaders::ngg_addr(self),
+        };
+        translation_ahead::reference(addr, stage, Source::Registers);
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
@@ -8629,17 +8655,35 @@ impl Cp {
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
         }
+        use rdna::translate::Stage;
+        let graphics = space == Space::Sh && super::translation_ahead::graphics();
         let mut program_halves = 0;
+        let mut pixel_halves = 0;
+        let mut vertex_halves = 0;
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
             let index = o & 0xFFFF;
             self.set_reg(space, index, v);
             if matches!(index, 0x20C | 0x20D) {
                 program_halves |= 1 << (index - 0x20C);
+            } else if graphics {
+                let ps = super::shaders::PS_PGM_LO;
+                let vs = super::shaders::ES_PGM_LO;
+                if (ps..=ps + 1).contains(&index) {
+                    pixel_halves |= 1 << (index - ps);
+                } else if (vs..=vs + 1).contains(&index) {
+                    vertex_halves |= 1 << (index - vs);
+                }
             }
         }
         if space == Space::Sh && program_halves == 3 {
-            self.translation_ahead_pgm();
+            self.translation_ahead_pgm(Stage::Compute);
+        }
+        if pixel_halves == 3 {
+            self.translation_ahead_pgm(Stage::Fragment);
+        }
+        if vertex_halves == 3 {
+            self.translation_ahead_pgm(Stage::Vertex);
         }
         // `DS_TRACE_LOAD_LATER=1` (diagnosis): pairs loaded into compute user data, re-read
         // later: whether a writer the read did not wait for wrote them after it.

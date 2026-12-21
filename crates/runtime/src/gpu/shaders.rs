@@ -3243,7 +3243,7 @@ pub fn prep_parts_line() -> String {
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
-        return prepare_compute_r2(cp, wave64).inspect(note_decoded_compute);
+        return prepare_compute_r2(cp, wave64).inspect(note_decoded_stage);
     }
     prep_warm(|| prepare_compute(cp, wave64));
     prep_lap_begin(if prep_laps_on() && PREP_INDIRECT.with(|c| c.get()) { 3 } else { 2 });
@@ -3259,12 +3259,12 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
-    r.inspect(note_decoded_compute)
+    r.inspect(note_decoded_stage)
 }
 
-fn note_decoded_compute(p: &Prepared) {
-    if super::translation_ahead::mode() != 0 && !FMT_SCANNED.with(|c| c.get()) {
-        super::translation_ahead::decoded(p.addr, p.code_hash, &p.insts.0);
+fn note_decoded_stage(p: &Prepared) {
+    if super::translation_ahead::enabled(p.stage) && !p.tr.spec.ngg_mesh && !FMT_SCANNED.with(|c| c.get()) {
+        super::translation_ahead::decoded(p.addr, p.stage, p.code_hash, &p.insts.0);
     }
 }
 
@@ -3951,7 +3951,7 @@ fn user_count(rsrc2: u32) -> u16 {
 }
 
 /// Pixel-shader registers (SH dword indices) and context registers (byte addresses).
-const PS_PGM_LO: u32 = 0x08;
+pub(super) const PS_PGM_LO: u32 = 0x08;
 const PS_RSRC2: u32 = 0x0B;
 const PS_USER_DATA: u32 = 0x0C;
 const SPI_PS_INPUT_CNTL_0: u32 = 0x28644;
@@ -4088,7 +4088,7 @@ fn mrtz_census() -> bool {
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
-        return prepare_ps_r2(cp);
+        return prepare_ps_r2(cp).inspect(note_decoded_stage);
     }
     prep_warm(|| prepare_ps(cp));
     prep_lap_begin(1);
@@ -4139,7 +4139,7 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
-    r
+    r.inspect(note_decoded_stage)
 }
 
 /// The pixel stage's registers its specialization depends on (`ps_spec`), in
@@ -4586,7 +4586,7 @@ pub const PS_BINDING_BASE: u32 = 128;
 
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
-const ES_PGM_LO: u32 = 0xC8;
+pub(super) const ES_PGM_LO: u32 = 0xC8;
 const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
@@ -4596,7 +4596,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
-            return prepare_ngg_r2(cp);
+            return prepare_ngg_r2(cp).inspect(note_decoded_stage);
         }
     }
     prep_warm(|| prepare_ngg(cp));
@@ -4614,7 +4614,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
-    r
+    r.inspect(note_decoded_stage)
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template
@@ -6415,7 +6415,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         None => {
             let o = translate::translate(insts, plan, spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", spec.stage))?;
             if let Some(code) = live_code {
-                super::translation_ahead::live_miss(addr, (plan_key, spec_hash), code, t0);
+                super::translation_ahead::live_miss(addr, spec.stage, (plan_key, spec_hash), code, t0);
             }
             super::trcache::store(plan_key, spec_hash, &o);
             o
@@ -8191,7 +8191,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                     }
                 }
-                let live_code = (spec.stage == Stage::Compute && !FMT_SCANNED.with(|c| c.get()) && super::translation_ahead::mode() != 0).then_some(code_hash);
+                let live_code = (!spec.ngg_mesh && !FMT_SCANNED.with(|c| c.get()) && super::translation_ahead::enabled(spec.stage)).then_some(code_hash);
                 let t = translate_kept_for_use(addr, &insts, &plan, plan_key, spec_hash, spec, key_spec.clone().unwrap_or_else(|| spec.clone()), live_code)?;
                 LOCAL_TRANSLATIONS.with(|c| c.borrow_mut().insert((plan_key, spec_hash), t.clone()));
                 t
