@@ -718,6 +718,7 @@ fn init_prebuild_profile(mode: &str) -> Result<(), String> {
 pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
 
+    super::pcache::background_process();
     super::trcache::open_for_pipeline_prebuild(&shaders.join("translations"))?;
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
     init_prebuild_profile("pipeline prebuild")?;
