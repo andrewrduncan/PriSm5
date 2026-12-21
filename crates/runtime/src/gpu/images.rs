@@ -1811,7 +1811,11 @@ static READBACK: Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = Mutex::
 /// stalled the whole game for up to 2.1 s once system memory was fragmented (GTA VI after 4
 /// minutes, 2026-12-19): the kernel gathers large pages while every submission waits for it.
 fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::Buffer, hal::Memory, usize, u64)>>, hal::Buffer, *mut u8), String> {
-    let mut g = READBACK.lock();
+    readback_mode(size, false)
+}
+
+fn readback_mode(size: u64, no_wait: bool) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::Buffer, hal::Memory, usize, u64)>>, hal::Buffer, *mut u8), String> {
+    let mut g = if no_wait { READBACK.try_lock().ok_or("image readback busy")? } else { READBACK.lock() };
     if g.as_ref().is_none_or(|r| r.3 < size) {
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         if let Some((b, m, ..)) = g.replace((buf, mem, ptr as usize, size)) {
@@ -4596,9 +4600,22 @@ pub fn flush_uploads() {
         return;
     }
     let mut g = BATCHED.lock();
+    flush_uploads_locked(&mut g);
+}
+
+fn flush_uploads_locked(g: &mut Option<Batched>) {
     let Some(b) = g.as_mut() else { return };
     b.submit_open();
     b.reap(u64::MAX);
+}
+
+/// The typed verifier holds cache and mapping exclusion. If another upload
+/// owns this lock, the caller must release its pair before waiting/retrying.
+#[cfg(target_os = "linux")]
+fn try_flush_uploads() -> Result<(), &'static str> {
+    let mut g = BATCHED.try_lock().ok_or("image upload batch busy")?;
+    flush_uploads_locked(&mut g);
+    Ok(())
 }
 
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
@@ -5685,7 +5702,7 @@ pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<
     let im = guard.as_mut().unwrap();
     let span = im.map[&target.key].span;
     let key = target.key;
-    let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
+    let bytes = im.read_back_slice_mode(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1, true)?;
     native_colour_verify_complete(target, span)?;
     Ok(bytes)
 }
@@ -5700,9 +5717,10 @@ pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -
     let key = target.key;
     let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
     if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+    try_flush_uploads()?;
     let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
     unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
-    im.one_shot(|cmd| {
+    im.one_shot_after_flush(None, |cmd| {
         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
         let region = hal::BufferImageCopy::default()
@@ -5723,8 +5741,9 @@ pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) 
     let mut guard = native_colour_verify_guard(target)?;
     let im = guard.as_mut().unwrap();
     let span = im.map[&target.key].span;
+    try_flush_uploads()?;
     let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
-    im.one_shot(|cmd| {
+    im.one_shot_after_flush(None, |cmd| {
         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
         hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
@@ -6471,7 +6490,11 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
-    flush_uploads();
+    if c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) {
+        try_flush_uploads()?;
+    } else {
+        flush_uploads();
+    }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
     super::vk::image_export::set_active(true);
@@ -9415,10 +9438,15 @@ impl Images {
     /// value) when given.
     #[track_caller]
     fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
-        let at = std::panic::Location::caller();
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
+        self.one_shot_after_flush(wait, f);
+    }
+
+    #[track_caller]
+    fn one_shot_after_flush(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+        let at = std::panic::Location::caller();
         unsafe {
             hal::begin(self.cmd, true).ok();
             stamp(self.cmd, self.qp, 0);
@@ -14266,6 +14294,11 @@ impl Images {
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
     fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+        self.read_back_slice_mode(image, format, aspect, width, height, level, layer, depth, layers, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_back_slice_mode(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32, no_wait: bool) -> Result<Vec<u8>, String> {
         let bpp = if aspect == hal::Aspects::STENCIL {
             1
         } else if aspect == hal::Aspects::DEPTH {
@@ -14274,8 +14307,12 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
-        let (_held, buf, ptr) = readback(size)?;
-        self.one_shot(|cmd| {
+        let (_held, buf, ptr) = readback_mode(size, no_wait)?;
+        #[cfg(target_os = "linux")]
+        if no_wait { try_flush_uploads()?; } else { flush_uploads(); }
+        #[cfg(not(target_os = "linux"))]
+        flush_uploads();
+        self.one_shot_after_flush(None, |cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
