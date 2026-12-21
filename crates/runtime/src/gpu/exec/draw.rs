@@ -346,7 +346,12 @@ impl DrawStageCache {
     }
 
     fn matches(&self, p: &Prepared) -> bool {
-        self.prepared.as_ref().is_some_and(|(_, cached, _)| std::sync::Arc::ptr_eq(&cached.found, &p.found))
+        if shaders::gpu_perdraw() && !p.tr.out.bindings.iter().any(|b| matches!(b.kind,
+            BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+        )) {
+            return false;
+        }
+        self.prepared.as_ref().is_some_and(|(_, cached, _)| same_draw_resources(&cached.found, p))
     }
 
     fn clear(&mut self) {
@@ -354,6 +359,14 @@ impl DrawStageCache {
         self.prepared = None;
         self.images.clear();
     }
+}
+
+/// Refreshing scalar snapshots can replace the read record while keeping
+/// the same translation and resource descriptors.
+#[cfg(gpu_metal)]
+fn same_draw_resources(cached: &std::sync::Arc<shaders::Found>, p: &Prepared) -> bool {
+    std::sync::Arc::ptr_eq(cached, &p.found) ||
+        shaders::gpu_perdraw() && std::sync::Arc::ptr_eq(&cached.tr, &p.tr) && cached.resources == p.resources
 }
 
 /// Only sampled bindings from the existing view memo qualify. Its frame and
@@ -381,7 +394,7 @@ impl DrawImageCache {
     }
 
     pub(super) fn reuse(&self, gens: [u64; 6], p: &Prepared, bound: &mut Bound) -> bool {
-        let hit = self.key.as_ref().is_some_and(|(old, found)| *old == gens && std::sync::Arc::ptr_eq(found, &p.found));
+        let hit = self.key.as_ref().is_some_and(|(old, found)| *old == gens && same_draw_resources(found, p));
         if crate::gpu::cpu_profile::active() {
             CACHE_IMAGES[0].fetch_add(1, Ordering::Relaxed);
             if hit {
