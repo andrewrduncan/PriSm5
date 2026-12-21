@@ -5,6 +5,7 @@
 
 use super::{common_subset_with_image_uses, linear_image_uses, listing, listing_decoder_id, plain_sampler_uses, plain_vsharp_uses, NativeGfx, Opts, Refusal, Stats};
 use crate::{analysis, Inst};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ComputeLaunch {
@@ -19,7 +20,7 @@ pub struct ComputeLaunch {
 /// Hold the original code, execution mode, and analysis together so snapshots
 /// cannot accidentally be applied to a different program's plan.
 pub struct ComputePlan<'a> {
-    words: &'a [u32],
+    words: Cow<'a, [u32]>,
     code: Vec<Inst>,
     launch: ComputeLaunch,
     plan: analysis::Plan,
@@ -27,10 +28,14 @@ pub struct ComputePlan<'a> {
 
 impl<'a> ComputePlan<'a> {
     pub fn new(words: &'a [u32], launch: ComputeLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Borrowed(words), launch)
+    }
+
+    fn from_words(words: Cow<'a, [u32]>, launch: ComputeLaunch) -> Result<Self, Refusal> {
         if !matches!(launch.wave, 32 | 64) || launch.rsrc2 & 1 != 0 || (launch.rsrc2 >> 11) & 3 == 3 {
             return Err(Refusal("unsupported compute entry ABI".into()));
         }
-        let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+        let code = crate::decode_words(&words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
         if code.iter().any(crate::pcflow::is_pc_op) {
             return Err(Refusal("native linked call preparation requires a linked-set proof".into()));
         }
@@ -41,6 +46,20 @@ impl<'a> ComputePlan<'a> {
 
     pub fn resources(&self) -> &analysis::Plan {
         &self.plan
+    }
+
+    /// Exact original code used by this plan, for validation against a current
+    /// guest-code snapshot before using the cached analysis.
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+}
+
+impl ComputePlan<'static> {
+    /// Retain the code and its analysis in a runtime program cache, without
+    /// borrowing a temporary guest snapshot or analyzing again on each hit.
+    pub fn from_owned(words: Vec<u32>, launch: ComputeLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Owned(words), launch)
     }
 }
 
@@ -175,7 +194,7 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
     let user = (launch.rsrc2 >> 1) & 31;
     let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
     let reserved = (1u128 << (user + system)) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
+    prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
 }
 
 /// Graphics preparation uses the same descriptor proof and common rewrite as
@@ -516,7 +535,7 @@ pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: Descr
     };
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
     let reserved = (1u128 << 32) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
     annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
     let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
     Ok(PreparedComputeHostImages { prepared, table_user_sgpr: slot, host_rsrc2, table_slots })
@@ -719,6 +738,26 @@ fn normalize_sample_a(words: &mut [u32]) -> Result<u32, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_compute_plan_preserves_code_and_class() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 8, wave: 64, host: NativeGfx::Gfx11 };
+        let borrowed = ComputePlan::new(&words, launch).unwrap();
+        let owned = ComputePlan::from_owned(words.clone(), launch).unwrap();
+        assert_eq!(owned.words(), words);
+        let buffers = [Some(crate::conformance::raw_buffer(0x1000, 64))];
+        let proof = || DescriptorSnapshots { buffers: &buffers, ..Default::default() };
+        assert_eq!(descriptor_class(&borrowed, &proof()).unwrap(), descriptor_class(&owned, &proof()).unwrap());
+        let a = prepare(&borrowed, Descriptors::Guest(proof())).unwrap();
+        let b = prepare(&owned, Descriptors::Guest(proof())).unwrap();
+        assert_eq!(a.common_words, b.common_words);
+        assert_eq!(a.listing, b.listing);
+    }
 
     #[test]
     fn descriptor_class_rechecks_admission_and_reuses_dynamic_buffer_addresses() {

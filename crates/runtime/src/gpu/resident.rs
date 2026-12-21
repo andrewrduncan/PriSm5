@@ -4615,6 +4615,29 @@ fn dirty_sites_line() -> String {
 ", parts.join("; "))
 }
 
+/// A non-waiting check for the GPU-protected or GPU-dirty pages that would
+/// require `release_range` before a CPU read. The caller must exclude new
+/// GPU writers and mapping changes between this check and the read.
+pub fn gpu_protected_or_dirty(base: u64, len: u64) -> bool {
+    if !mirror_mode() || len == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(len) else { return true; };
+    let lo = (base & !(PAGE - 1)).max(MIRROR_BASE);
+    let hi = end.min(MIRROR_END);
+    let mut page = lo;
+    while page < hi {
+        if let Some(c) = chunk(page, false) {
+            let i = idx(page);
+            if is_gprot(c, i) || is_dirty(c, i) {
+                return true;
+            }
+        }
+        page += PAGE;
+    }
+    false
+}
+
 /// Releases the GPU-dirty pages of [base, base+len) (before kernel-mode
 /// I/O, host writes and protection changes there).
 pub fn release_range(base: u64, len: u64) {
