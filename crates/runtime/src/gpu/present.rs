@@ -43,11 +43,11 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
     if super::exec::enabled() {
         use super::images::RenderedImage;
         let size = registered_size();
-        if let Some(RenderedImage { image, format, width, height, backing, native_generation }) = super::images::with(|im| im.rendered_at(buffer, size)) {
+        if let Some(RenderedImage { image, format, width, height, backing, native_generation, guest_work_serial }) = super::images::with(|im| im.rendered_at(buffer, size)) {
             static LAST: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
             let id = hal::AsRaw::as_raw(image);
             if super::flipvk::log_every() {
-                crate::info!("flipvk present: buffer {buffer:#x}, image {id:#x}, backing {backing:?}, native generation {native_generation:?}");
+                crate::info!("flipvk present: buffer {buffer:#x}, image {id:#x}, backing {backing:?}, native generation {native_generation:?}, guest work serial {guest_work_serial}");
             }
             let changed = {
                 let mut last = LAST.lock();
@@ -108,11 +108,11 @@ pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> O
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
     }
     super::images::with(|im| {
-        let super::images::RenderedImage { image, format, width, height, backing, native_generation } =
+        let super::images::RenderedImage { image, format, width, height, backing, native_generation, guest_work_serial } =
             im.rendered_at(buffer, registered_size()).ok_or("nothing was rendered to the buffer")?;
         if super::flipvk::log_every() {
             let id = hal::AsRaw::as_raw(image);
-            crate::info!("flipvk screenshot: buffer {buffer:#x}, image {id:#x}, backing {backing:?}, native generation {native_generation:?}");
+            crate::info!("flipvk screenshot: buffer {buffer:#x}, image {id:#x}, backing {backing:?}, native generation {native_generation:?}, guest work serial {guest_work_serial}");
         }
         let raw = im.read_back(image, format, width, height)?;
         Ok(DisplayReadback { raw, format, width, height })

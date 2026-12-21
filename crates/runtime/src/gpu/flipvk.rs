@@ -53,6 +53,21 @@ const HAL_KINDS: [&str; 6] = ["dispatch", "draw", "copy", "fill", "clear", "mark
 const MODULES: [&str; 11] = ["exec", "draw", "images", "fe2", "pagetable", "resident", "zk", "upmerge", "gdeflate", "uiscale", "other"];
 const OTHER: usize = MODULES.len() - 1;
 static HAL_COUNTS: [[AtomicU64; HAL_KINDS.len()]; MODULES.len()] = [const { [const { AtomicU64::new(0) }; HAL_KINDS.len()] }; MODULES.len()];
+/// Total counted guest commands during the opt-in provenance trace.
+static GUEST_WORK_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn guest_work_serial() -> u64 {
+    GUEST_WORK_SERIAL.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn count_leaf(module: usize, kind: Hal) {
+    if log_every() {
+        GUEST_WORK_SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    HAL_COUNTS[module][kind as usize].fetch_add(1, Relaxed);
+}
+
 /// The files counted as `other`, named once each.
 static OTHER_FILES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
@@ -71,7 +86,7 @@ pub fn hal(kind: Hal) {
     }
     let file = std::panic::Location::caller().file();
     let m = module_of(file);
-    HAL_COUNTS[m][kind as usize].fetch_add(1, Relaxed);
+    count_leaf(m, kind);
     if m == OTHER {
         let mut o = OTHER_FILES.lock();
         if !o.contains(&file) && o.len() < 32 {
@@ -84,7 +99,7 @@ pub fn hal(kind: Hal) {
 /// Guest work recorded straight through ash, not `hal::Cmd` (`module` one of `MODULES`).
 pub fn raw(module: &str, kind: Hal) {
     let m = MODULES.iter().position(|x| *x == module).unwrap_or(OTHER);
-    HAL_COUNTS[m][kind as usize].fetch_add(1, Relaxed);
+    count_leaf(m, kind);
 }
 
 fn hal_snapshot() -> [[u64; HAL_KINDS.len()]; MODULES.len()] {

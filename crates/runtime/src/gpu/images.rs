@@ -3294,6 +3294,7 @@ pub(super) struct RenderedImage {
     pub height: u32,
     pub backing: Option<u64>,
     pub native_generation: Option<u64>,
+    pub guest_work_serial: u64,
 }
 
 /// An image's use stamp: the frame of its last lookup, memoized lookups
@@ -9034,7 +9035,8 @@ fn mark_native_written(im: &mut Images, key: ImageKey, id: u64, ordered_storage_
     image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     if super::flipvk::log_every() {
         let generation = image.used.stamp_native_generation();
-        crate::info!("flipvk native generation: buffer {:#x}, backing {id}, generation {generation}", key.base);
+        let serial = super::flipvk::guest_work_serial();
+        crate::info!("flipvk native generation: buffer {:#x}, backing {id}, generation {generation}, guest work serial {serial}", key.base);
     }
     im.gpu_bases.insert(key.base);
     im.index_owned(key);
@@ -16785,6 +16787,7 @@ impl Images {
                     height: i.key.height,
                     backing: i.mem.export_id(),
                     native_generation: i.used.native_generation(),
+                    guest_work_serial: super::flipvk::guest_work_serial(),
                 })
             })
     }
