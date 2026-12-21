@@ -6,7 +6,7 @@
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
 use super::*;
-use crate::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11};
 use crate::pm4::reemit;
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
@@ -124,7 +124,7 @@ impl NativeBackend {
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| format!("{at:#x}: PS: {e}"))?;
-        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, ATTR_RING_BYTES, false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
+        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
         let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
@@ -136,7 +136,7 @@ impl NativeBackend {
         let (mut es_user, es_rsrc1, mut es_rsrc2) = stage_user(ES);
         if let Some(r) = es.1.ring {
             es_user.resize(r.user_sgpr as usize, 0);
-            let mut d = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+            let mut d = attr_ring_descriptor(ring.va, attr_ring_bytes(self.dev.info.num_se) as u32);
             d[1] |= (r.param_exports * 16) << 16;
             es_user.extend_from_slice(&d);
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
