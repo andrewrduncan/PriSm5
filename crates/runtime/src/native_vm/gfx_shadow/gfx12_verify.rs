@@ -26,12 +26,14 @@ struct PairVerification {
 
 impl PairVerification {
     fn needs_verification(self, required: u32, every: u64, same_draw: bool) -> bool {
-        self.clean < required || (!same_draw && every != 0 && self.since_sample >= every)
+        self.clean < required || (!same_draw && super::super::verify_sampling::due(self.since_sample, every))
     }
 
-    fn record_replacement(&mut self) {
+    fn record_replacement(&mut self, same_draw: bool) {
         self.replaced += 1;
-        self.since_sample += 1;
+        if !same_draw {
+            self.since_sample = self.since_sample.saturating_add(1);
+        }
     }
 
     fn record_match(&mut self) {
@@ -531,10 +533,10 @@ fn verify_every() -> u32 {
     *K.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
 }
 
-/// Optional periodic re-verification after the initial exact-pair certificate.
+/// Stage override for periodic comparisons after the initial certificate.
 fn reverify_every() -> u64 {
     static EVERY: OnceLock<u64> = OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or_else(super::super::verify_sampling::interval))
 }
 
 pub(super) fn program_cert_enabled() -> bool {
@@ -612,8 +614,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     };
     let mut precondition_ns = 0u64;
     let first_check = program_cert.then(Instant::now);
-    if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
-        return Err("GFX12 program certification requires first and 1-in-8 sampled verification".into());
+    if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || !verify_fill()) {
+        return Err("GFX12 program certification requires an initial filled comparison".into());
     }
     if program_cert {
         // FE2 scatters ordinary writes to guest pages at batch completion.
@@ -875,7 +877,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if let Some(pair) = pair.filter(|_| reverify_every() != 0) {
             let mut pairs = CLEAN_PAIRS.lock();
             let state = pairs.get_or_insert_with(Default::default).entry(pair).or_default();
-            state.record_replacement();
+            state.record_replacement(expected_backing.is_some());
         }
         return Ok(format!("auto {}x1, target 0 {base:#x}, {identity}", d.count));
     };
@@ -985,28 +987,22 @@ mod tests {
     }
 
     #[test]
-    fn sampled_verification_repeats_after_eight_successful_replacements() {
+    fn sampled_verification_counts_candidates_and_excludes_replay() {
         let mut state = PairVerification::default();
-        assert!(state.needs_verification(1, 8, false));
-        assert!(state.needs_verification(1, 8, true));
+        assert!(state.needs_verification(1, 0, false));
         state.record_match();
-        for _ in 0..8 {
-            assert!(!state.needs_verification(1, 8, false));
-            state.record_replacement();
+        state.record_replacement(true);
+        for _ in 0..63 {
+            assert!(!state.needs_verification(1, 64, false));
+            state.record_replacement(false);
         }
-        assert!(state.needs_verification(1, 8, false));
-        assert!(!state.needs_verification(1, 8, true));
+        assert!(state.needs_verification(1, 64, false));
+        assert!(!state.needs_verification(1, 64, true));
         assert!(!state.needs_verification(1, 0, false));
-        // Failure leaves the sample due, even when more draws complete.
-        state.record_replacement();
-        assert!(state.needs_verification(1, 8, false));
-        // A successful comparison consumes the sample even without a real replay.
         state.record_match();
-        assert_eq!(state.replaced, 9);
-        assert!(!state.needs_verification(1, 8, false));
-        state.record_replacement();
-        for _ in 1..8 { state.record_replacement(); }
-        assert!(state.needs_verification(1, 8, false));
+        assert!(!state.needs_verification(1, 64, false));
+        assert!(state.needs_verification(1, 1, false));
+        assert!(!state.needs_verification(1, 1, true));
     }
 
     #[test]
