@@ -116,6 +116,25 @@ impl NativeHost for Host {
         })
     }
 
+    fn program_matches(&self, code_base: u64, expected: &[u32]) -> bool {
+        if code_base % 4 != 0 || expected.is_empty() {
+            return false;
+        }
+        let bytes = expected.len() as u64 * 4;
+        let size = crate::hle::libs::agc::shader_code_size(code_base).map(|s| s as u64 & !3);
+        let exact_extent = match size {
+            Some(n) => n == bytes && n <= 16 * PROGRAM_MAX,
+            None => bytes <= PROGRAM_MAX && expected.last() == Some(&ENDPGM)
+                && !expected[..expected.len() - 1].contains(&ENDPGM),
+        };
+        exact_extent && guarded(|table| {
+            Some(covered(table, code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
+                // SAFETY: the exact extent is CPU-readable under this mapping guard.
+                unsafe { std::ptr::read_volatile((code_base + 4 * i as u64) as *const u32) == word }
+            }))
+        }).unwrap_or(false)
+    }
+
     fn present(&self, flip: &FlipItem) -> PresentResult {
         // The display buffer is in guest memory in the guest's tiling; showing it needs a detile
         // the native path does not have yet. A black frame of the registered size keeps the

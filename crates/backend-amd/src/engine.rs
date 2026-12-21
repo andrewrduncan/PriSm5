@@ -45,6 +45,10 @@ pub trait NativeHost: Send + Sync {
     }
     /// The guest program at `code_base`, to its end.
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>>;
+    /// Exact current code identity; hosts may avoid an allocation on a match.
+    fn program_matches(&self, code_base: u64, expected: &[u32]) -> bool {
+        self.program(code_base).is_some_and(|words| words.as_ref() == expected)
+    }
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
     fn present(&self, flip: &FlipItem) -> PresentResult;
     fn budget(&self) -> MemBudget;
@@ -94,8 +98,9 @@ impl Access {
 }
 
 struct PlanInfo {
+    id: u64,
     words: Arc<[u32]>,
-    resources: Vec<rdna::analysis::Resource>,
+    plan: Result<ComputePlan<'static>, String>,
 }
 
 struct Placed {
@@ -105,14 +110,19 @@ struct Placed {
     access: Access,
 }
 
-/// Lifted programs in executable memory, by guest program and descriptor snapshot.
+/// Lifted programs in executable memory, by exact guest code/launch and descriptor rewrite class.
 #[derive(Default)]
 struct Code {
     blocks: Vec<GpuBuf>,
     used: u64,
-    programs: HashMap<u64, Result<Arc<Placed>, String>>,
-    /// Programs' words and resources by (code base, RSRC1, RSRC2, wave): the analysis is done once.
-    plans: HashMap<(u64, u32, u32, u8), Result<Arc<PlanInfo>, String>>,
+    // Exact class vectors, keyed by the analysis's unique code/launch identity.
+    // Only the executable placement is cached; Access belongs to each dispatch.
+    programs: HashMap<(u64, Vec<u32>), Result<(u64, u32), String>>,
+    /// The latest analysis at each guest launch, reused only after exact code comparison.
+    plans: HashMap<(u64, u32, u32, u8), Arc<PlanInfo>>,
+    next_plan: u64,
+    class_hits: u64,
+    class_us: u64,
     /// Placed host code by its bytes' hash: programs that differ only in what their descriptors
     /// say (not in their code) share one copy.
     placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
@@ -277,67 +287,80 @@ impl NativeBackend {
         self.queues.submitted()
     }
 
+    fn plan(&self, launch: ComputeLaunch) -> Result<Arc<PlanInfo>, String> {
+        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+        let cached = self.code.lock().unwrap().plans.get(&key).cloned();
+        if let Some(info) = cached {
+            if self.host.program_matches(launch.code_base, &info.words) {
+                return Ok(info);
+            }
+        }
+        let words = self.host.program(launch.code_base)
+            .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
+        let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
+        let mut code = self.code.lock().unwrap();
+        // Another queue may have analyzed this exact launch while we read it.
+        if let Some(info) = code.plans.get(&key).filter(|info| info.words == words) {
+            return Ok(info.clone());
+        }
+        let id = code.next_plan;
+        code.next_plan = id.checked_add(1).expect("native plan id exhausted");
+        let info = Arc::new(PlanInfo { id, words, plan });
+        code.plans.insert(key, info.clone());
+        Ok(info)
+    }
+
     /// The host program for the dispatch, placed in executable memory.
     fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32]) -> Result<Arc<Placed>, String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let info = {
-            let cached = self.code.lock().unwrap().plans.get(&(code_base, rsrc1, rsrc2, wave)).cloned();
-            match cached {
-                Some(i) => i?,
-                None => {
-                    let info = self
-                        .host
-                        .program(code_base)
-                        .ok_or_else(|| format!("compute program at {code_base:#x} is not readable"))
-                        .and_then(|words| {
-                            let resources = ComputePlan::new(&words, launch).map_err(|e| e.0)?.resources().resources.clone();
-                            Ok(Arc::new(PlanInfo { words, resources }))
-                        });
-                    self.code.lock().unwrap().plans.insert((code_base, rsrc1, rsrc2, wave), info.clone());
-                    info?
-                }
-            }
-        };
-        let words = &info.words;
-        let resources = &info.resources;
-        // Descriptor snapshots from the dispatch's user data and guest memory, now (one lock).
+        let info = self.plan(launch)?;
+        let plan = info.plan.as_ref().map_err(Clone::clone)?;
+        let resources = &plan.resources().resources;
+        // Read the current descriptors even when code and rewrite class match.
         let mut descriptors: Vec<Option<Vec<u32>>> = Vec::with_capacity(resources.len());
         self.host.read_with(&mut |read| {
             descriptors.extend(resources.iter().map(|r| r.dwords.iter().map(|p| word(read, p, user, code_base)).collect::<Option<Vec<u32>>>()));
         });
+        let access = access(resources, &descriptors);
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        let mut h = Fnv::new();
-        h.add(&[code_base as u32, (code_base >> 32) as u32, rsrc1, rsrc2, wave as u32]);
-        let snapshot = descriptors.clone();
-        for (i, (r, d)) in resources.iter().zip(descriptors).enumerate() {
+        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
-            h.add(&[i as u32]);
-            h.add(&d);
             match r.kind {
-                ResKind::Buffer => buffers[i] = d.try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.try_into().ok(),
-                ResKind::Image => images[i] = d.try_into().ok(),
+                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
+                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
+                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
                 _ => {}
             }
         }
-        let id = h.0;
-        if let Some(p) = self.code.lock().unwrap().programs.get(&id) {
-            return p.clone();
+        let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        let t_class = Instant::now();
+        let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
+        let elapsed = t_class.elapsed().as_micros() as u64;
+        let key = (info.id, class?);
+        {
+            let mut code = self.code.lock().unwrap();
+            code.class_us += elapsed;
+            if let Some(placed) = code.programs.get(&key).cloned() {
+                code.class_hits += 1;
+                let (va, vgprs) = placed?;
+                return Ok(Arc::new(Placed { va, vgprs, access }));
+            }
         }
-        let t_new = std::time::Instant::now();
-        let access = access(resources, &snapshot);
-        let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
-        let t_prep = std::time::Instant::now();
-        let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
+        let t_new = Instant::now();
+        let t_prep = Instant::now();
+        let prepared = reenc::prepare(plan, Descriptors::Guest(snapshot)).map_err(|e| e.0);
         self.code.lock().unwrap().stats[5] += t_prep.elapsed().as_micros() as u64;
-        let placed = prepared.and_then(|prepared| self.place_compute_program(words, launch, prepared, access));
-        let placed = placed.map(Arc::new);
-        let mut c = self.code.lock().unwrap();
-        c.stats[4] += t_new.elapsed().as_micros() as u64;
-        c.programs.insert(id, placed.clone());
-        drop(c);
-        placed
+        let placed = prepared.and_then(|prepared| {
+            self.place_compute_program(plan.words(), launch, prepared, Access::default())
+                .map(|p| (p.va, p.vgprs))
+        });
+        let mut code = self.code.lock().unwrap();
+        code.stats[4] += t_new.elapsed().as_micros() as u64;
+        code.programs.insert(key, placed.clone());
+        drop(code);
+        let (va, vgprs) = placed?;
+        Ok(Arc::new(Placed { va, vgprs, access }))
     }
 
     fn place(&self, lifted: &aco::Lifted, access: Access) -> Result<Placed, String> {
@@ -767,12 +790,14 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            "native: {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
             refused,
             (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10,
+            code.class_hits,
+            code.class_us / 1000,
             code.stats[0],
             code.stats[4] / 1000,
             code.stats[5] / 1000,
