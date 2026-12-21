@@ -549,12 +549,13 @@ fn host_image_table_offsets(code: &[Inst], plan: &analysis::Plan, resources: &[b
     for i in code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
         let name = i.base_name().unwrap_or("");
         if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store")) {
-            return Err(Refusal(format!("{:#x}: host table image instruction is not admitted", i.pc)));
+            return Err(Refusal(format!("{:#x}: host table image instruction is not admitted ({name})", i.pc)));
         }
         let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
         let resource = plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
         if resource.kind != analysis::ResKind::Image || resource.runtime || resource.open || resource.picked || !resources.get(index).copied().unwrap_or(false) {
-            return Err(Refusal(format!("{:#x}: host image view is unproved", i.pc)));
+            return Err(Refusal(format!("{:#x}: host image view is unproved ({:?} runtime {} open {} picked {} listed {})", i.pc,
+                resource.kind, resource.runtime, resource.open, resource.picked, resources.get(index).copied().unwrap_or(false))));
         }
         if resource.written && !writable_resources.get(index).copied().unwrap_or(false) {
             return Err(Refusal(format!("{:#x}: writable host image view is unproved", i.pc)));
