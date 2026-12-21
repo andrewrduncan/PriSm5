@@ -5839,6 +5839,11 @@ fn gfx11_volume_guest_view(t: &Tsharp, key: ImageKey) -> bool {
         && actual.ty == 10 && actual.sw_mode == 9 && actual.min_lod == 0
         && actual.base_level == 0 && actual.last_level == 0 && actual.max_mip == 0 && actual.base_array == 0
         && actual.dst_sel == t.dst_sel && actual.sw_mode == t.sw_mode
+        // Reject unqualified guest descriptor fields as well as decoded ones.
+        && actual.raw[2] & 0xf000_3000 == 0
+        && actual.raw[3] & 0x0e00_0000 == 0
+        && actual.raw[4] & 0xe000_e000 == 0
+        && actual.raw[5] & !0xf0 == 0x0070_0000
         && actual.raw[6] & (1 << 21) == 0 && actual.metadata().is_none()
 }
 
@@ -5913,6 +5918,20 @@ fn note_r32_float_mip_shapes(keys: &[ImageKey]) {
     for key in keys {
         if seen.insert((key.format, key.width, key.height, key.levels)) {
             crate::info!("image export: R32 float mip chain admitted: {:?} {}x{} levels {} (first of this shape)", key.format, key.width, key.height, key.levels);
+        }
+    }
+}
+
+/// Record successful opt-in leases once per physical class and allocation shape.
+#[cfg(target_os = "linux")]
+fn note_generic_sample_shapes(keys: &[(&'static str, ImageKey)]) {
+    if keys.is_empty() { return; }
+    static SEEN: Mutex<Option<std::collections::HashSet<(&'static str, hal::Format, u32, u32, u32, u32)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock();
+    let seen = seen.get_or_insert_with(Default::default);
+    for (class, key) in keys {
+        if seen.insert((*class, key.format, key.width, key.height, key.layers, key.levels)) {
+            crate::info!("image export: {class} admitted: {:?} {}x{} layers/depth {} levels {} (first of this shape)", key.format, key.width, key.height, key.layers, key.levels);
         }
     }
 }
@@ -7154,6 +7173,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let mut sampled = Vec::new();
     let mut ids = HashMap::default();
     let mut r32_mip_shapes = Vec::new();
+    let mut generic_sample_shapes = Vec::new();
     for sample in samples {
         // Re-run the same dry lookup under the cache guard immediately before
         // admission. A token prepared before a repair is never a pure hit.
@@ -7440,6 +7460,20 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                     .ok_or("sample modifier actual descriptor layout")?);
             }
         }
+        use backend_amd::program::graphics::{Gfx11SampledTiling, Gfx12Sampled2dTiling, QualifiedRadvSampledLayout, RadvSampledDimension};
+        let shape_class = match qualified_layout {
+            Some(QualifiedRadvSampledLayout::Gfx11 { dimension: RadvSampledDimension::D3 { .. }, .. })
+                if gfx11_rgba16f_volume_key(sample.key) => Some("GFX11 RGBA16F volume"),
+            Some(QualifiedRadvSampledLayout::Gfx11 { dimension: RadvSampledDimension::D2Array { .. }, .. })
+                if sample.key.format == hal::Format::R8G8B8A8_SRGB => Some("GFX11 whole sRGB array"),
+            Some(QualifiedRadvSampledLayout::Gfx12Depth { .. }) => Some("GFX12 D32S8 depth"),
+            Some(QualifiedRadvSampledLayout::Gfx11 { tiling: Gfx11SampledTiling::Linear { .. }, .. })
+                if sample.key.format == hal::Format::R16G16B16A16_SFLOAT => Some("GFX11 linear RGBA16F colour"),
+            Some(QualifiedRadvSampledLayout::Gfx12 { tiling: Gfx12Sampled2dTiling::Linear { .. }, .. })
+                if sample.key.format == hal::Format::R16G16B16A16_SFLOAT => Some("GFX12 linear RGBA16F colour"),
+            _ => None,
+        };
+        if let Some(class) = shape_class { generic_sample_shapes.push((class, sample.key)); }
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor, qualified_layout });
     }
@@ -7550,6 +7584,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
     }
     note_r32_float_mip_shapes(&r32_mip_shapes);
+    note_generic_sample_shapes(&generic_sample_shapes);
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
 }
 
@@ -17182,6 +17217,22 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 #[cfg(all(test, target_os = "linux"))]
 mod export_lease_tests {
     use super::*;
+
+    #[test]
+    fn volume_guest_view_rejects_unqualified_descriptor_fields() {
+        let t = Tsharp::decode(&[0x0100_0000, 0x0470_0000, 0x001d_c035, 0xa090_0fac, 71, 0x0070_0000, 0, 0]);
+        let key = Images::key_of(&t).unwrap();
+        assert!(gfx11_volume_guest_view(&t, key));
+        for (word, mask) in [(2, 0xf000_3000u32), (3, 0x0e00_0000), (4, 0xe000_e000), (5, !0xf0u32)] {
+            for bit in 0..32 {
+                if mask & (1 << bit) != 0 {
+                    let mut changed = t;
+                    changed.raw[word] ^= 1 << bit;
+                    assert!(!gfx11_volume_guest_view(&changed, key), "word {word} bit {bit}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn unordered_native_writes_prevent_overlap_admission() {
