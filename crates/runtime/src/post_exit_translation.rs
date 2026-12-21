@@ -35,6 +35,7 @@ fn coordinator(cache: &Path) -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         .filter(|path| path.is_absolute()
             && path.metadata().is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() }))
+        .and_then(|path| crate::platform::files::output_path(&path, &[]).ok())
         .unwrap_or_else(|| cache.to_owned())
 }
 
