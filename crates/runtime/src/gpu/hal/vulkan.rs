@@ -964,8 +964,9 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     #[cfg(target_os = "linux")]
     if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views
-        && d.format == super::Format::R8G8B8A8_SRGB
-        && matches!((d.width, d.height, d.depth_or_layers, d.levels), (2048, 2048, 1, 12) | (4096, 4096, 5, 1))
+        && matches!((d.format, d.width, d.height, d.depth_or_layers, d.levels),
+            (super::Format::R8G8B8A8_SRGB, 2048, 2048, 1, 12) | (super::Format::R8G8B8A8_SRGB, 4096, 4096, 5, 1)
+            | (super::Format::R8G8B8A8_UNORM, 1024, 1024, 1, 11))
         && d.usage.contains(super::ImageUsage::SAMPLED) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);

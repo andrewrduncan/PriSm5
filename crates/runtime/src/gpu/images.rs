@@ -16028,6 +16028,35 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1, DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_rgba8_mip_chain() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x030f1000, 0xc3800000, 0x80ffc0ff, 0x909a0fac, 0, 0x000000a0, 0, 0]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        assert_eq!((tex.width, tex.height, tex.last_level, tex.max_mip), (1024, 1024, 10, 10));
+        let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title RGBA8 mip test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+        let lease = (0..8).find_map(|_| {
+            let sample = prepare_native_sample(&tex, None);
+            with(|im| im.one_shot(|_| {}));
+            unsafe { export_draw(target, crate::mem::PAGE, &[sample?]) }
+        }).expect("RGBA8 full mip chain");
+        let backing = &lease.sampled_backings[0];
+        assert!(backing.modifier.is_none());
+        eprintln!("title RGBA8 mip chain descriptor {:02x?}, allocation {:02x?}, size {} align {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, backing.size, backing.alignment);
+        unsafe { lease.cancel() }.unwrap();
+        let key = Images::key_of(&tex).unwrap();
+        for mip in 0..=10 {
+            let (_, bytes) = with(|im| im.diagnostic_read(key, mip, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), (1024usize >> mip).pow(2) * 4);
+            assert!(bytes.iter().all(|&byte| byte == 0x80), "mip {mip}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn sampled_rgba16f_gpu_storage_outputs() {
         crate::mem::reserve_guest_range().unwrap();
