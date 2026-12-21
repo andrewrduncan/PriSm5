@@ -378,8 +378,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         if lease.extent[0] != w || lease.extent[1] != h || lease.mips != 1 || lease.layers != 1 {
             return Err(format!("target {i}: image {:?} x{} mips x{} layers, guest {w}x{h}", lease.extent, lease.mips, lease.layers));
         }
-        let attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
-        if lease.backing.modifier == 0 && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+        let attrib3 = lease.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", lease.backing.colour_layout))?;
+        if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
             return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
         }
         Ok(attrib3)
