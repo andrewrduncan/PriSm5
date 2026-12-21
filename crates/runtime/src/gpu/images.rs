@@ -7248,7 +7248,40 @@ impl DrawTargetsExport {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[must_use]
+pub struct QueuedDrawTargetsHandback {
+    group: DetachedDrawTargetsExport,
+    acquire: super::vk::image_export::PendingAcquire,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl QueuedDrawTargetsHandback {
+    pub fn ready(&self) -> Result<bool, String> {
+        self.acquire.ready(super::vk::ctx())
+    }
+
+    /// Image completion worker only. Wait outside IMAGES and the native queue
+    /// lock, then update the cache and release the reservation atomically.
+    pub fn finish(self) -> Result<(), String> {
+        let Self { mut group, acquire } = self;
+        let c = super::vk::ctx();
+        acquire.finish(c)?;
+        if let Some(release) = group.data.pending_release.take() { release.finish(c)?; }
+        let mut cache = IMAGES.lock();
+        group.data.complete(cache.as_mut().ok_or("image cache absent")?, true)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 impl DetachedDrawTargetsExport {
+    /// Enqueue the ownership acquire on Vulkan against this native queue's
+    /// persistent completion timeline. The native owner has submitted the
+    /// write and will signal `point`; the reservation remains until finish.
+    pub fn queue_handback(self, timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>, point: u64) -> Result<QueuedDrawTargetsHandback, String> {
+        let acquire = timeline.acquire(super::vk::ctx(), &self.data.ranges, point)?;
+        Ok(QueuedDrawTargetsHandback { group: self, acquire })
+    }
+
     pub fn native_wrote(mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
         self.data.acquire(syncobj, point)?;
         let mut cache = IMAGES.lock();
@@ -18878,6 +18911,49 @@ mod export_lease_tests {
         let group = unsafe { export_draw_targets_why(&targets, &[], &[], None, None).unwrap().detach().ok().unwrap() };
         std::thread::spawn(move || unsafe { group.cancel() }).join().unwrap().unwrap();
         assert!(!native_image_ranges_conflict(&targets));
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn queued_group_handback_reuses_completion_timeline() {
+        use ash::vk;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let c = super::super::vk::ctx();
+        let a = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let b = Surface { base: 0x8200_0000, ..a };
+        with(|im| { im.target(&a).unwrap(); im.target(&b).unwrap(); });
+        let span = 0x0100_0000;
+        let group_a = unsafe { export_draw_targets_why(&[(a.base, span)], &[], &[], None, None).unwrap().detach().ok().unwrap() };
+        let group_b = unsafe { export_draw_targets_why(&[(b.base, span)], &[], &[], None, None).unwrap().detach().ok().unwrap() };
+        // One stable timeline stands in for a native queue's syncobj. Both
+        // handbacks are queued before either point signals, with no native GPU
+        // submission in this stock-only transfer/retirement fixture.
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+        let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+        let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+        let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+        let pending_a = group_a.queue_handback(&timeline, 1).unwrap();
+        let pending_b = group_b.queue_handback(&timeline, 2).unwrap();
+        // The returned receipt owns a reference to the imported semaphore.
+        drop(timeline);
+        assert!(!pending_a.ready().unwrap() && !pending_b.ready().unwrap());
+        assert!(IMAGES.try_lock().is_some());
+        assert!(native_image_ranges_conflict(&[(a.base, span)]));
+        assert!(native_image_ranges_conflict(&[(b.base, span)]));
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+        std::thread::spawn(move || pending_a.finish()).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&[(a.base, span)]));
+        assert!(native_image_ranges_conflict(&[(b.base, span)]));
+        assert!(!pending_b.ready().unwrap());
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(2)) }.unwrap();
+        std::thread::spawn(move || pending_b.finish()).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&[(b.base, span)]));
+        unsafe { c.device.destroy_semaphore(sem, None); }
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
