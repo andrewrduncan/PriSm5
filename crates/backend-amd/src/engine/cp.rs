@@ -246,9 +246,15 @@ fn memory_item<'a>(
             }
             if dma.from_register() || dma.source() == 2 {
                 let value = if dma.source() == 2 { dma.from as u32 } else { register(dma.from)? };
-                // Immediate fills write whole words. A fixed destination keeps
-                // only the final word, which has the same value as every earlier word.
-                let fill_bytes = if dma.to_fixed() { 4 } else { bytes & !3 };
+                // Register copies write at least one word for any nonzero size.
+                // Immediate fills write whole words unless the destination is fixed.
+                let fill_bytes = if dma.to_fixed() {
+                    4
+                } else if dma.source() == 2 {
+                    bytes & !3
+                } else {
+                    (bytes & !3).max(4)
+                };
                 if fill_bytes == 0 {
                     return Ok(None);
                 }
@@ -263,13 +269,22 @@ fn memory_item<'a>(
                 if words == 0 {
                     return Ok(None);
                 }
-                let source = if dma.from_fixed() {
+                let mut source = if dma.from_fixed() {
                     dma.from
                 } else {
                     dma.from.checked_add((words - 1) * 4).ok_or("CP DMA fixed-destination source overflows")?
                 };
                 check_range(source, 4, 4)?;
                 check_range(dma.to, 4, 4)?;
+                if source == dma.to {
+                    if dma.from_fixed() || words == 1 {
+                        return Ok(None);
+                    }
+                    // The penultimate iteration already overwrote the final source
+                    // word. The final iteration reads that newly written value.
+                    source -= 4;
+                    check_range(source, 4, 4)?;
+                }
                 return Ok(Some(Item::CopyData { src: source, dst: dma.to, wide: false }));
             }
             check_range(dma.from, bytes, 1)?;
