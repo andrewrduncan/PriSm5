@@ -99,7 +99,7 @@ impl NativeBackend {
             }
         };
         for image in flush {
-            self.write_back(&image);
+            self.write_back(&image, if every_flip { "flip" } else { "evicted" });
         }
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
@@ -203,6 +203,12 @@ impl NativeBackend {
                 }
                 None => {
                     let image = self.shadow(words, written)?;
+                    if written && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+                        static SEEN: Mutex<Option<std::collections::HashSet<[u32; 8]>>> = Mutex::new(None);
+                        if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(words) {
+                            eprintln!("native written shadow: T# {words:08x?}");
+                        }
+                    }
                     table[slot] = image.descriptor();
                     keeps.push(Keep::Image(image, written));
                 }
@@ -228,7 +234,13 @@ impl NativeBackend {
     }
 
     /// Retile a written shadow into the guest's bytes.
-    fn write_back(&self, image: &NativeImage) {
+    fn write_back(&self, image: &NativeImage, why: &str) {
+        if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                eprintln!("native write-back {:#x}..{:#x}: {why}", image.guest_range().start, image.guest_range().end);
+            }
+        }
         let t0 = Instant::now();
         let range = image.guest_range();
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
@@ -292,7 +304,7 @@ impl NativeBackend {
             hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
         };
         for image in others {
-            self.write_back(&image);
+            self.write_back(&image, "overlapping view");
         }
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
@@ -359,7 +371,7 @@ impl NativeBackend {
                 }
             }
             for old in displaced {
-                self.write_back(&old);
+                self.write_back(&old, "displaced at its base");
             }
         }
         self.table.lock().unwrap().retiring.extend(left);
