@@ -5287,9 +5287,9 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
     prepare_native_storage_inner(t, None)
 }
 
-/// Prepare the captured gfx1201 DCC RG32_UINT image with its complete guest metadata span.
+/// Prepare a calibrated DCC storage image with its complete guest metadata span.
 /// The caller must obtain mapping exclusion and verify pending metadata writes are idle before
-/// using export_compute_storage_with_dcc. No guest metadata is read or modified here.
+/// using an explicit DCC storage export. No guest metadata is read or modified here.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_storage_with_dcc(t: &Tsharp, metadata_span: u64) -> Option<PreparedNativeStorage> {
     let base = t.metadata()?;
@@ -5311,15 +5311,20 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) if c.gfx11_image_export => hal::ViewDim::D2Array,
         (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) if c.gfx11_image_export => hal::ViewDim::D2,
+        (9, hal::Format::R16G16B16A16_SFLOAT, 1) if c.gfx11_image_export && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         (9, hal::Format::R32G32_UINT, 1) if c.sampled_export_gfx12 && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         _ => return None,
     };
     if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
     let span = guest_size(t)?;
     if let Some(meta) = dcc {
-        // The original title T# is tiled and its metadata follows the full data allocation.
-        if !c.sampled_export_gfx12 || t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560
-            || key.base.checked_add(span) != Some(meta.base) { return None; }
+        // Both captured T# classes use tiled data and the explicit full metadata
+        // envelope. Gfx12 RG32 metadata follows the allocation; the captured gfx11
+        // half-float metadata is a distinct allocation elsewhere in guest memory.
+        if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || native_overlap(key.base, span, meta.base, meta.span) { return None; }
+        if c.sampled_export_gfx12 {
+            if key.base.checked_add(span) != Some(meta.base) { return None; }
+        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return None; }
     } else if c.sampled_export_gfx12 { return None; }
     let repage = crate::mem::repage_seq();
     with(|im| {
@@ -5368,7 +5373,9 @@ fn native_storage_initial_source(c: &super::vk::Ctx, key: ImageKey) -> bool {
 #[cfg(target_os = "linux")]
 fn native_storage_current(c: &super::vk::Ctx, img: &Image) -> bool {
     let k = img.key;
-    (c.gfx11_image_export && matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1))
+    (c.gfx11_image_export && (matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1))
+        || k.format == hal::Format::R16G16B16A16_SFLOAT && (k.width, k.height, k.layers) == (2560, 1440, 1)
+            && img.write_gen != 0 && img.mip_gens == [img.write_gen])
         || c.sampled_export_gfx12 && k.format == hal::Format::R32G32_UINT && k.width == 2560 && k.height == 1440 && k.layers == 1)
         && !k.ty3d && !k.cube && k.levels == 1
         && ((img.gpu_written && img.source.is_none()) || (!img.gpu_written && native_storage_initial_source(c, k) && img.source.is_some()))
@@ -6041,7 +6048,7 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false)? };
     Ok(single_colour_export(group))
 }
 
@@ -6051,7 +6058,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
 /// Same requirements as `export_draw`, for the prepared target and other ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false)? };
     Ok(single_colour_export(group))
 }
 
@@ -6071,7 +6078,7 @@ fn single_colour_export(mut group: DrawTargetsExport) -> Export {
 /// initially supports only non-DCC color targets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false) }
 }
 
 /// Exact-key counterpart of `export_draw_targets_why`.
@@ -6079,11 +6086,22 @@ pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[Prepare
 /// Same routing and mapping requirements, including all prepared target ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false) }
+}
+
+/// Grouped gfx11 draw including explicitly prepared DCC storage metadata.
+/// # Safety
+/// In addition to the normal attachment lease requirements, the caller must
+/// hold mapping exclusion for every storage request's full data and metadata
+/// ranges and ensure earlier metadata writes are idle.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export) { return Err("DCC graphics storage class"); }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -6412,7 +6430,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         .chain(sampled.iter().map(|s| (s.key.base, s.span)))
         .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
         .collect::<Vec<_>>();
-    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, false).ok_or("storage admission")?;
+    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, allow_dcc_storage).ok_or("storage admission")?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
         if !c.gfx11_image_export { return Err("depth export disabled"); }
         let depth_key = im.by_base.get(&request.depth_base).ok_or("depth base missing")?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
@@ -6547,6 +6565,12 @@ fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[P
         if c.sampled_export_gfx12 {
             let address = gfx12_rg32_storage_address(&descriptor)?;
             if tex.mem.export_alignment() < 65536 || address % tex.mem.export_alignment() != 0 || tex.mem.bytes() != 30_146_560 { return None; }
+        } else if request.key.format == hal::Format::R16G16B16A16_SFLOAT {
+            let address = super::vk::image_export::descriptor_address(&descriptor)?;
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
+            if dcc.is_none() || (words[1] & !0xff) != 0xc3900000
+                || words[2..] != [0x0167c27f, 0x91b00fac, 0, 0x00400000, 0, 0]
+                || tex.mem.bytes() != 30_146_560 || tex.mem.export_alignment() < 65536 || address % tex.mem.export_alignment() != 0 { return None; }
         } else {
             super::vk::image_export::descriptor_address(&descriptor)?;
         }
@@ -17744,6 +17768,62 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
         assert!(!super::super::vk::image_export::active());
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn gfx1151_rgba16f_separate_dcc_storage_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x03815000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0003ac42]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let meta = tex.base + 0x0400_0000;
+        tex.raw[6] = (tex.raw[6] & 0x00ff_ffff) | (((meta >> 8) as u32 & 255) << 24);
+        tex.raw[7] = (meta >> 16) as u32;
+        assert_eq!(tex.metadata(), Some(meta));
+        assert_eq!(guest_size(&tex), Some(30_146_560));
+        let span = guest_size(&tex).unwrap();
+        let meta_span = 0x20000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage data").unwrap();
+        crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage metadata").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize); std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        let key = Images::key_of(&tex).unwrap();
+        with(|im| {
+            im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), key);
+        });
+        assert!(prepare_native_storage(&tex).is_none());
+        assert!(prepare_native_storage_with_dcc(&tex, meta_span / 2).is_none());
+        let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
+        assert_eq!(request.guest_ranges().collect::<Vec<_>>(), [(tex.base, span), (meta, meta_span)]);
+        let requests = [request];
+        let targets = [(target, 393_216)];
+        assert!(unsafe { export_draw_targets_why(&targets, &[], &requests, None, None) }.is_err());
+        let before = with(|im| im.map[&key].write_gen);
+        let lease = unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.unwrap();
+        assert_eq!(lease.storage_backings[0].size, 30_146_560);
+        assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[0].allocation_descriptor);
+        eprintln!("native half storage descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
+        let lease = unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        // The ready point stands in for an already completed native write; the
+        // independent native storage shader fixture proves the typed GPU store.
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| im.map[&key].write_gen) > before);
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        with(|im| {
+            let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            assert_ne!(im.surface_image(&sibling).unwrap(), key);
+        });
+        assert!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.is_err());
     }
 
     #[test]
