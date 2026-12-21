@@ -3243,7 +3243,7 @@ pub fn prep_parts_line() -> String {
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
     if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
-        return prepare_compute_r2(cp, wave64);
+        return prepare_compute_r2(cp, wave64).inspect(note_decoded_compute);
     }
     prep_warm(|| prepare_compute(cp, wave64));
     prep_lap_begin(if prep_laps_on() && PREP_INDIRECT.with(|c| c.get()) { 3 } else { 2 });
@@ -3259,7 +3259,13 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
-    r
+    r.inspect(note_decoded_compute)
+}
+
+fn note_decoded_compute(p: &Prepared) {
+    if super::translation_ahead::mode() != 0 && !FMT_SCANNED.with(|c| c.get()) {
+        super::translation_ahead::decoded(p.addr, p.code_hash, &p.insts.0);
+    }
 }
 
 /// `DS_R2_CHECK=1` (diagnosis): R2's templates checked at every hit against
@@ -5988,6 +5994,7 @@ struct Flight {
     done: Mutex<bool>,
     cv: parking_lot::Condvar,
     owner: Option<isize>,
+    ahead: bool,
 }
 
 type Flights = Mutex<Option<HashMap<(u64, u64), Arc<Flight>>>>;
@@ -6005,29 +6012,35 @@ impl Drop for Landing<'_> {
     }
 }
 
+fn enter_flight(flights: &Flights, key: (u64, u64), ahead: bool) -> (bool, Arc<Flight>) {
+    let mut g = flights.lock();
+    match g.get_or_insert_with(HashMap::new).entry(key) {
+        std::collections::hash_map::Entry::Occupied(f) => (false, f.get().clone()),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), ahead });
+            (true, v.insert(f).clone())
+        }
+    }
+}
+
 /// `have` if it finds one, else `make`; of threads that come for one `key` at a time, the first
 /// makes it and the others wait for it. Whoever waited longer than `patience`, or finds nothing
 /// after it, makes its own: the wait can cost time, never a deadlock.
 fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Duration, have: impl Fn() -> Option<T>, make: impl FnOnce() -> T) -> T {
-    let (mine, flight) = {
-        let mut g = flights.lock();
-        match g.get_or_insert_with(HashMap::new).entry(key) {
-            std::collections::hash_map::Entry::Occupied(f) => (false, f.get().clone()),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread() });
-                (true, v.insert(f).clone())
-            }
-        }
-    };
+    let (mine, flight) = enter_flight(flights, key, false);
     let _landing = if mine {
         Some(Landing(flights, key, flight))
     } else {
         if let Some(h) = flight.owner {
             super::precompile::boost(h);
         }
-        let until = std::time::Instant::now() + patience;
+        let start = std::time::Instant::now();
+        let until = start + patience;
         let mut done = flight.done.lock();
         while !*done && !flight.cv.wait_until(&mut done, until).timed_out() {}
+        if flight.ahead {
+            super::translation_ahead::note_wait(start.elapsed());
+        }
         None
     };
     // (The first one too: another may have landed just before it looked.)
@@ -6075,30 +6088,103 @@ mod flight_tests {
 /// same program and spec: the recording threads and the compile workers came for one program at
 /// once and each translated it (12 of the 82 slow ones of a new track's first lap, 2026-12-17).
 fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
-    static FLIGHTS: Flights = Mutex::new(None);
+    translate_kept_for_use(addr, insts, plan, plan_key, spec_hash, spec, key_spec, None)
+}
+
+static TRANSLATION_FLIGHTS: Flights = Mutex::new(None);
+
+fn translate_kept_for_use(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec, live_code: Option<u64>) -> Result<Arc<Translated>, String> {
     /// Why a translation failed: it goes by the program and its spec alone, so it fails again. Made
     /// anew at every draw, one unsupported vertex program took the graphics thread 0.5-1 s of each
     /// frame (Wolverine, 2026-12-17).
     static FAILED: Mutex<Option<HashMap<(u64, u64), Arc<str>>>> = Mutex::new(None);
     let key = (plan_key, spec_hash);
+    let requested = (super::translation_ahead::mode() == 2).then(std::time::Instant::now);
     once_at_a_time(
-        &FLIGHTS,
+        &TRANSLATION_FLIGHTS,
         key,
         std::time::Duration::from_secs(2),
         || {
             if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Some(Ok(t));
             }
+            if let Some(requested) = requested {
+                if let Some(t) = super::translation_ahead::take(key, &key_spec, requested) {
+                    note_shapes(plan_key, insts, plan, spec);
+                    let mut g = TRANSLATIONS.lock();
+                    return Some(Ok(g.get_or_insert_with(HashMap::new).entry(key).or_insert(t).clone()));
+                }
+            }
             FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
         },
         || {
-            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+            translate_now(addr, insts, plan, plan_key, spec_hash, spec, &key_spec, live_code).inspect_err(|e| {
                 // (Saved to be looked at: what it draws is missing.)
                 let _ = super::capture::save_program(addr);
                 FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
             })
         },
     )
+}
+
+/// Speculative translation uses the live flight key but only publishes successful
+/// output to the bounded ready cache. The live path owns failures and bindings.
+pub(super) fn translate_ahead(addr: u64, code: u64, insts: &[rdna::Inst], key_spec: Spec, since: std::time::Instant, current: impl FnOnce() -> bool) -> Option<()> {
+    if data_waiter(code) || key_spec.code_base != 0 || super::trcache::translator_switch().is_some() {
+        return None;
+    }
+    let plan_key = code ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ plan_mode(code);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key_spec.hash(&mut h);
+    let spec_hash = h.finish();
+    let key = (plan_key, spec_hash);
+    if super::trcache::written(plan_key, spec_hash) == Some(true) || super::translation_ahead::ready(key) {
+        return None;
+    }
+    let (mine, flight) = enter_flight(&TRANSLATION_FLIGHTS, key, true);
+    if !mine {
+        return None;
+    }
+    let _landing = Landing(&TRANSLATION_FLIGHTS, key, flight);
+    if TRANSLATIONS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
+        return None;
+    }
+    let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(insts, key_spec.user_sgprs, key_spec.user_base,
+        salted(plan_key, code, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
+    if refused(&plan).is_some() {
+        return None;
+    }
+    let mut spec = key_spec.clone();
+    spec.code_base = addr;
+    let emission = std::time::Instant::now();
+    let out = translate::translate(insts, &plan, &spec).ok()?;
+    let cost = emission.elapsed();
+    // Mode or key changes leave this result unusable at the live dispatch.
+    if !current() || key_for_spec(code, &key_spec) != plan_key ^ spec_hash.rotate_left(1) {
+        return None;
+    }
+    if super::trcache::room_for_ahead() {
+        super::trcache::store(plan_key, spec_hash, &out);
+    }
+    super::translation_ahead::publish(key, Arc::new(translated(insts, out, &plan, plan_key, spec_hash, key_spec)), cost, since);
+    Some(())
+}
+
+#[test]
+fn translation_ahead_emits_exactly_and_discards_stale_code() {
+    let code = [0xbf81_0000]; // s_endpgm
+    let hash = hash_words(&code);
+    let spec = Spec::compute([32, 1, 1]);
+    let insts = rdna::decode_program(&code).unwrap();
+    let expected = translate_code_unkept(&code, hash, spec.clone()).unwrap();
+    let key = kept_key(&expected);
+    let t = std::time::Instant::now();
+    let addr = crate::mem::GUEST_BASE;
+    assert!(translate_ahead(addr, hash, &insts, spec.clone(), t, || false).is_none());
+    assert!(!super::translation_ahead::ready(key));
+    assert!(translate_ahead(addr, hash, &insts, spec.clone(), t, || true).is_some());
+    let got = super::translation_ahead::take(key, &spec, std::time::Instant::now()).unwrap();
+    assert_eq!(got.spirv(), expected.spirv());
 }
 
 /// The shape a texture slot is declared with: dimension and number class.
@@ -6223,7 +6309,7 @@ fn a_slot_without_a_texture_keeps_its_shape() {
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
-fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: &Spec, live_code: Option<u64>) -> Result<Arc<Translated>, String> {
     note_shapes(plan_key, insts, plan, spec);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
@@ -6242,6 +6328,9 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         }
         None => {
             let o = translate::translate(insts, plan, spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", spec.stage))?;
+            if let Some(code) = live_code {
+                super::translation_ahead::live_miss(addr, (plan_key, spec_hash), code, t0.elapsed());
+            }
             super::trcache::store(plan_key, spec_hash, &o);
             o
         }
@@ -6271,7 +6360,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         static SEEN: Mutex<Option<HashMap<u64, Vec<Spec>>>> = Mutex::new(None);
         let mut g = SEEN.lock();
         let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
-        if let Some(d) = before.iter().map(|b| super::exec::spec_diff(b, &key_spec)).min_by_key(|d| d.len()) {
+        if let Some(d) = before.iter().map(|b| super::exec::spec_diff(b, key_spec)).min_by_key(|d| d.len()) {
             crate::info!("translate stats: {:?} shader {addr:#x}: spec {} ({d})", spec.stage, before.len() + 1);
         }
         before.push(key_spec.clone());
@@ -6326,7 +6415,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         crate::warn!("{:?} shader {addr:#x} (flip {}): resource {r} is bound as {dim:?}, its instructions address DIM {inst}: {:?}", spec.stage, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), key_spec.resources);
     }
     pc_census(addr, spec.stage, &insts);
-    let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec));
+    let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec.clone()));
     TRANSLATIONS.lock().get_or_insert_with(HashMap::new).insert((plan_key, spec_hash), t.clone());
     Ok(t)
 }
@@ -8016,7 +8105,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                     }
                 }
-                let t = translate_kept(addr, &insts, &plan, plan_key, spec_hash, spec, key_spec.clone().unwrap_or_else(|| spec.clone()))?;
+                let live_code = (spec.stage == Stage::Compute && !FMT_SCANNED.with(|c| c.get()) && super::translation_ahead::mode() != 0).then_some(code_hash);
+                let t = translate_kept_for_use(addr, &insts, &plan, plan_key, spec_hash, spec, key_spec.clone().unwrap_or_else(|| spec.clone()), live_code)?;
                 LOCAL_TRANSLATIONS.with(|c| c.borrow_mut().insert((plan_key, spec_hash), t.clone()));
                 t
             }

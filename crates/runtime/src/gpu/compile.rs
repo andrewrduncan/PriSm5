@@ -37,6 +37,7 @@ use std::sync::Arc;
 /// A stage to prepare from scanned registers, one prepared already, or a
 /// program's batched form to prepare and make (`submit_batched`).
 enum Job {
+    TranslationAhead,
     Regs(Arc<Slot>),
     Prepared(Box<Prepared>),
     Batched(Arc<Slot>),
@@ -126,7 +127,10 @@ pub fn at_waits() -> bool {
 }
 
 fn ensure_workers() {
-    let want = super::tune::compile_ahead().min(16) as usize;
+    ensure_worker_count(super::tune::compile_ahead().min(16) as usize);
+}
+
+fn ensure_worker_count(want: usize) {
     while WORKERS.load(Ordering::Acquire) < want {
         let n = WORKERS.fetch_add(1, Ordering::AcqRel);
         if n >= want {
@@ -152,6 +156,16 @@ fn ensure_workers() {
     }
 }
 
+pub(super) fn submit_translation_ahead() {
+    ensure_worker_count(1);
+    if WORKERS.load(Ordering::Acquire) == 0 {
+        super::translation_ahead::worker_unavailable();
+        return;
+    }
+    POOL.jobs.lock().push_back(Job::TranslationAhead);
+    POOL.cv.notify_one();
+}
+
 fn worker() {
     loop {
         let job = {
@@ -165,6 +179,7 @@ fn worker() {
         };
         // A panic must not end the worker (its jobs would wait forever).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+            Job::TranslationAhead => super::translation_ahead::run(),
             Job::Regs(slot) => run(&slot),
             Job::Prepared(p) => {
                 compile(&p);

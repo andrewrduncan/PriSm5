@@ -582,6 +582,11 @@ pub fn wait_backlog(n: u64) {
     }
 }
 
+/// A speculative worker must yield to pending writes from actual uses.
+pub(super) fn room_for_ahead() -> bool {
+    PENDING.load(Ordering::Acquire) < 4
+}
+
 /// Whether the store's file of this translation is written (None: the store is off).
 pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
     path(plan_key, spec_hash).map(|p| p.exists())

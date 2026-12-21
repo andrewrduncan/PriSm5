@@ -6152,6 +6152,11 @@ impl Cp {
                         Dispatch::Indirect { initiator, .. } => (initiator, 0),
                     };
                     wave64 = initiator & (1 << 15) == 0;
+                    if super::translation_ahead::mode() != 0 {
+                        let addr = ((st.sh.get(0x20C).copied().unwrap_or(0) as u64)
+                            | ((st.sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
+                        super::translation_ahead::reference(addr, super::translation_ahead::Source::Scan);
+                    }
                     if super::tune::batch_cs() && groups > 0 && groups <= super::exec::BATCH_SMALL {
                         let a = ((st.sh.get(0x20C).copied().unwrap_or(0) as u64) | ((st.sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
                         streak = if streak.0 == a { (a, streak.1 + 1) } else { (a, 1) };
@@ -8588,6 +8593,18 @@ impl Cp {
         for i in 0..values.count {
             self.set_reg(space, first + i, p(values.word(i)));
         }
+        if space == Space::Sh && first <= 0x20D && first.saturating_add(values.count) > 0x20C {
+            self.translation_ahead_pgm();
+        }
+    }
+
+    fn translation_ahead_pgm(&self) {
+        use super::translation_ahead::{self, Source};
+        if translation_ahead::mode() != 0 {
+            let addr = ((self.reg(Space::Sh, 0x20C) as u64)
+                | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+            translation_ahead::reference(addr, Source::Registers);
+        }
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
@@ -8612,9 +8629,15 @@ impl Cp {
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
         }
+        let mut program_written = false;
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-            self.set_reg(space, o & 0xFFFF, v);
+            let index = o & 0xFFFF;
+            self.set_reg(space, index, v);
+            program_written |= matches!(index, 0x20C | 0x20D);
+        }
+        if space == Space::Sh && program_written {
+            self.translation_ahead_pgm();
         }
         // `DS_TRACE_LOAD_LATER=1` (diagnosis): pairs loaded into compute user data, re-read
         // later: whether a writer the read did not wait for wrote them after it.

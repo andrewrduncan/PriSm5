@@ -419,6 +419,7 @@ fn load() {
         let mut m: HashMap<u64, (u32, Vec<Seen>)> = HashMap::new();
         let mut g = GfxLearned::default();
         let mut exact: HashMap<(u64, u64), Spec> = HashMap::new();
+        let mut ahead_exact = HashMap::new();
         // (Read as text even with bytes that are not: a write cut by a power loss; such lines are
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
@@ -441,6 +442,9 @@ fn load() {
                             let got = spec_hash_of(&spec);
                             if got != sh {
                                 EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            if super::translation_ahead::mode() != 0 {
+                                note_ahead_spec(&mut ahead_exact, h, got);
                             }
                             if exact.insert((h, got), spec).is_none() {
                                 EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -476,6 +480,7 @@ fn load() {
         *GFX.lock() = Some(g);
         *CODES.lock() = Some(codes);
         *EXACT.lock() = Some(exact);
+        *AHEAD_EXACT.lock() = Some(ahead_exact);
     });
 }
 
@@ -483,6 +488,16 @@ fn load() {
 /// hash, spec hash): the store's `K` lines. [loaded, kept this session, loaded under another hash,
 /// lines not read (cut short, damaged, unknown words), lines of other preparation rules].
 static EXACT: Mutex<Option<HashMap<(u64, u64), Spec>>> = Mutex::new(None);
+
+type AheadExact = HashMap<u64, [Option<u64>; 2]>;
+static AHEAD_EXACT: Mutex<Option<AheadExact>> = Mutex::new(None);
+
+fn note_ahead_spec(m: &mut AheadExact, code: u64, spec: u64) {
+    let entry = m.entry(code).or_default();
+    if entry[0] != Some(spec) {
+        *entry = [Some(spec), entry[0]];
+    }
+}
 pub(crate) static EXACT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// FNV-1a over `b` (a `K` line's checksum).
@@ -563,6 +578,9 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
         }
         m.insert((h, sh), tr.spec.clone());
     }
+    if super::translation_ahead::mode() != 0 {
+        note_ahead_spec(AHEAD_EXACT.lock().get_or_insert_with(Default::default), h, sh);
+    }
     EXACT_JOBS.lock().push_back((addr, h, sh, tr.spec.clone()));
     if !EXACT_WRITER.swap(true, Ordering::Relaxed) {
         let _ = std::thread::Builder::new().name("exact-specs".into()).spawn(exact_writer);
@@ -630,6 +648,25 @@ pub(crate) fn exact_flush() {
     if !jobs.is_empty() {
         exact_write(jobs);
     }
+}
+
+/// The last two distinct exact specs recorded for this code.
+pub(super) fn translation_ahead_specs(hash: u64) -> Vec<Spec> {
+    load();
+    if !translation_ahead_known(hash) {
+        return Vec::new();
+    }
+    let keys = AHEAD_EXACT.lock().as_ref().and_then(|m| m.get(&hash).copied()).unwrap_or_default();
+    let exact = EXACT.lock();
+    keys.into_iter().flatten().filter_map(|sh| exact.as_ref()?.get(&(hash, sh)).cloned()).collect()
+}
+
+pub(super) fn translation_ahead_recorded(hash: u64, spec: u64) -> bool {
+    EXACT.lock().as_ref().is_some_and(|m| m.contains_key(&(hash, spec)))
+}
+
+pub(super) fn translation_ahead_known(hash: u64) -> bool {
+    CODES.lock().as_ref().is_some_and(|m| m.contains_key(&hash))
 }
 
 /// The exact key specs sessions made whose program's code is kept (`--precompile-all`'s list).

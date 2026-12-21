@@ -28778,6 +28778,7 @@ pub fn status() -> String {
         + &super::lodstats::status()
         + &super::ahead::status()
         + &super::compile::status()
+        + &super::translation_ahead::status()
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()

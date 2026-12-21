@@ -511,6 +511,9 @@ sysv! {
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }
+                    if stage == 0 {
+                        crate::platform::graphics::compute_program_visible(addr);
+                    }
                     if stage == 0 && crate::platform::graphics::precompile() > 0 {
                         // The registers a compute dispatch takes from it
                         // (`gpu::precompile`).

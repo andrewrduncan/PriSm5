@@ -3116,6 +3116,7 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
 pub mod pcache;
 pub mod reconv;
 pub mod trcache;
+pub(crate) mod translation_ahead;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
