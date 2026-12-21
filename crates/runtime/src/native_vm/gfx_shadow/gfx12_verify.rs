@@ -96,7 +96,11 @@ fn direct_buffer_class(stage: &StageIn, expected: &[(u32, u32, u32)]) -> Result<
 }
 
 pub(super) fn program_cert_candidate(d: &DrawIn) -> bool {
-    program_cert_enabled() && matches!(d.targets.as_slice(), [(0, 0x0004_0730, 0x01df_c21b, _, 0)])
+    program_cert_enabled() && program_class(d)
+}
+
+fn program_class(d: &DrawIn) -> bool {
+    matches!(d.targets.as_slice(), [(0, 0x0004_0730, 0x01df_c21b, _, 0)])
         && !d.depth && d.index.is_none() && d.instances == 1 && matches!(d.count, 4 | 6)
         && d.es.launch.rsrc1 == 0x622c_0082 && d.es.launch.rsrc2 == 0x0003_0010
         && d.ps.launch.rsrc1 == 0x022c_0001 && d.ps.launch.rsrc2 == 8 && d.es.launch.wave == 64 && d.ps.launch.wave == 64
@@ -157,15 +161,22 @@ fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColou
     for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
         let v = crate::gpu::desc::Vsharp::decode(raw);
         let size = v.extent();
-        let end = v.base.checked_add(size).ok_or("GFX12 descriptor range overflow")?;
-        if size == 0 || v.base == 0 || (v.base < target_end && base < end)
-            || !mapping.find(v.base).is_some_and(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
+        let end = disjoint_program_read(v.base, size, base, target_end)?;
+        if !mapping.find(v.base).is_some_and(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
             || mapping.phys_run(v.base, size).is_none() {
             return Err("GFX12 program descriptor range is unmapped or overlaps colour target".into());
         }
         reads.push((v.base, size));
     }
     Ok(reads)
+}
+
+fn disjoint_program_read(base: u64, size: u64, target_base: u64, target_end: u64) -> Result<u64, String> {
+    let end = base.checked_add(size).ok_or("GFX12 descriptor range overflow")?;
+    if base == 0 || size == 0 || (base < target_end && target_base < end) {
+        return Err("GFX12 program descriptor is empty or overlaps colour target".into());
+    }
+    Ok(end)
 }
 
 fn note_skipped(why: &str) {
@@ -823,9 +834,30 @@ mod tests {
         es.user[0] ^= 1;
         assert!(direct_buffer_class(&es, &expected).is_err());
         es.user[0] ^= 1;
+        es.user[1] ^= 1 << 16;
+        es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[1] ^= 1 << 16;
+        es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
+        es.user[3] ^= 1 << 23;
+        es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[3] ^= 1 << 23;
+        es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
         es.user[2] = 5;
         es.buffers[0].as_mut().unwrap()[2] = 5;
         assert!(direct_buffer_class(&es, &expected).is_err());
+    }
+
+    #[test]
+    fn program_certificate_rejects_invalid_and_overlapping_buffer_ranges() {
+        assert_eq!(disjoint_program_read(0x1000, 0x1000, 0x2000, 0x3000).unwrap(), 0x2000);
+        assert_eq!(disjoint_program_read(0x3000, 64, 0x2000, 0x3000).unwrap(), 0x3040);
+        assert!(disjoint_program_read(0x1fff, 2, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0x2fff, 2, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0, 64, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0x1000, 0, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(u64::MAX - 4, 8, 0x2000, 0x3000).is_err());
     }
 
     #[test]
