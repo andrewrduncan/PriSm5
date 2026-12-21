@@ -17908,6 +17908,12 @@ mod export_lease_tests {
             crate::mem::MEM.lock().map(surface.base, span.next_multiple_of(crate::mem::PAGE), crate::mem::VmaKind::Internal,
                 prot, 0, 0, "Composite piece image fixture").unwrap();
         }
+        let raw_read = (base + 0x0080_0000, crate::mem::PAGE);
+        let raw_write = (base + 0x0090_0000, crate::mem::PAGE);
+        for (base, size) in [raw_read, raw_write] {
+            crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal,
+                prot, 0, 0, "piece raw mapping ticket fixture").unwrap();
+        }
         with(|im| {
             im.target(&a).unwrap();
             im.target(&b).unwrap();
@@ -17929,9 +17935,9 @@ mod export_lease_tests {
         let second = prepare_native_colour_target_dry(&b, span).unwrap();
         let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
         let draw_a = NativePieceDrawImages { colors: std::slice::from_ref(&first), samples: &[], storage: &[],
-            depth: None, reads: &[], writes: &[] };
+            depth: None, reads: std::slice::from_ref(&raw_read), writes: &[] };
         let draw_b = NativePieceDrawImages { colors: std::slice::from_ref(&second), samples: std::slice::from_ref(&sample),
-            storage: &[], depth: None, reads: &[], writes: &[] };
+            storage: &[], depth: None, reads: &[], writes: std::slice::from_ref(&raw_write) };
         let point = super::super::exec::next_seq().saturating_sub(1);
         let repage = crate::mem::repage_seq();
         let mapping = crate::mem::try_mapping_read().unwrap();
@@ -17942,6 +17948,7 @@ mod export_lease_tests {
         assert_eq!(plan.ranges.len(), 2);
         assert_eq!(plan.footprint.keys.len(), 2);
         assert_eq!(plan.written.len(), 2);
+        assert_eq!(plan.raw_mapping_ranges, [raw_read, raw_write]);
         assert_eq!(plan.draws[0].colors[0].backing.id, plan.draws[1].sampled_backings[0].id);
         assert_ne!(plan.draws[0].colors[0].backing.id, plan.draws[1].colors[0].backing.id);
         assert!(!super::super::vk::image_export::active());
@@ -17980,11 +17987,15 @@ mod export_lease_tests {
         assert!(IMAGES.try_lock().is_some());
         assert_eq!(pending_image_mapping_tickets(a.base, span).tickets(), &[ticket]);
         assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(raw_read.0, raw_read.1).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(raw_write.0, raw_write.1).tickets(), &[ticket]);
         assert!(native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
         unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
         std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
         assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
         assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(raw_read.0, raw_read.1).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(raw_write.0, raw_write.1).tickets().is_empty());
         assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
         assert!(!super::super::vk::image_export::active());
         assert_eq!(snapshot(), original);
