@@ -576,7 +576,9 @@ pub struct Spec {
     /// its instructions' SGPRs hold when they run and the guest page table:
     /// base, stride and range from the V# (as `Vsharp::extent` and
     /// `index_limit`), bytes outside the range read 0; its info block and
-    /// address entry are unused.
+    /// address entry are unused with `addresses`. Without it, the per-resource
+    /// address entry holds a draw-time V# snapshot and only these buffers use
+    /// physical addresses.
     pub gpu_res: u64,
     /// GPU-resolved buffers (`gpu_res`) read one buffer that holds
     /// [PT_BASE, PT_END) at guest offsets (front end 2's mirror) instead of
@@ -4871,7 +4873,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.gpu_res != 0) && !spec.addresses {
+    if (spec.gpu_loads != 0 || spec.pt_linear && spec.gpu_res != 0) && !spec.addresses {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
@@ -4891,12 +4893,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
     let guest_access = guest_access(code, plan);
-    if spec.addresses || guest_access {
+    let physical = spec.addresses || spec.gpu_res != 0 || guest_access;
+    if physical {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses || guest_access { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if physical { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -5215,7 +5218,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
     let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
     tr.decorate_binding(sd, bnd);
-    if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+    if !ubo && (spec.addresses || spec.gpu_res != 0 || spec.sgpr_ubo != 0) {
         // Read-only: its loads need not wait for device-pointer stores.
         tr.b.decorate(sd, Decoration::NonWritable, []);
     }
@@ -5284,7 +5287,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.buffer_res.insert(v, i);
                 tr.buffers.insert(i, v);
             }
-            (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
+            (ResKind::Buffer | ResKind::Global, _) if spec.addresses || tr.spec.gpu_res.checked_shr(i as u32).unwrap_or(0) & 1 != 0 => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
                 tr.bindings.push(Binding { binding: u32::MAX, kind: BindingKind::Address(i) });
@@ -5703,7 +5706,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
-    if spec.addresses {
+    if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
     } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && fixed_addresses().is_none() {
         mem::preload_table(&mut tr)?;
