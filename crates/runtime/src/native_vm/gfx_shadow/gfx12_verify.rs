@@ -325,8 +325,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed, {identity}");
     // A zero-change comparison cannot certify that the shader wrote pixels.
     let clean_pair = if changed > 0 { pair } else { None };
-    let replay_original = replacement && verify_fill();
-    let replacement_draw = (replay_original && clean_pair.is_some()).then(|| d.clone());
+    let replay_original = verify_fill();
+    let replacement_draw = (replacement && replay_original && clean_pair.is_some()).then(|| d.clone());
     *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original, replacement_draw });
     Ok(note)
 }
