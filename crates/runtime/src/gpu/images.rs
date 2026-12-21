@@ -2907,6 +2907,23 @@ impl<K: Copy + PartialEq> SpanIndex<K> {
         }
     }
 
+    /// First overlapping entry accepted by the caller. Each size class bounds
+    /// how far before the query a candidate can begin.
+    fn find_overlap(&self, b: u64, n: u64, mut accepts: impl FnMut(K) -> bool) -> Option<K> {
+        let end = b.saturating_add(n);
+        for (class, entries) in self.by_size.iter().enumerate() {
+            if entries.is_empty() { continue; }
+            let max_span = (1u64 << class).saturating_mul(2);
+            let start = b.saturating_sub(max_span);
+            for (&base, candidates) in entries.range(start..end) {
+                for &(span, key) in candidates {
+                    if b < base.saturating_add(span) && accepts(key) { return Some(key); }
+                }
+            }
+        }
+        None
+    }
+
     /// Those [b, b+n) covers whole, unless it is much larger (over twice the span and 64 KiB).
     pub fn covered(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
         let end = b.saturating_add(n);
@@ -3031,7 +3048,29 @@ mod span_index_tests {
             want.sort_unstable();
             got.sort_unstable();
             assert_eq!(got, want, "{b:#x}+{n:#x}");
+            // The raw-buffer refusal uses the original full scan's interval
+            // test, with a current ownership predicate for reads only.
+            for gpu_only in [false, true] {
+                let accepts = |k: u32| !gpu_only || k % 2 == 0;
+                let expected = all.iter().any(|&(a, s, k)| a < end && b < a.saturating_add(s) && accepts(k));
+                assert_eq!(index.find_overlap(b, n, accepts).is_some(), expected, "{b:#x}+{n:#x}, gpu_only={gpu_only}");
+            }
         }
+    }
+
+    #[test]
+    fn overlap_at_zero_and_saturating_end() {
+        let mut index = SpanIndex::default();
+        index.insert(0, 16, 1);
+        index.insert(u64::MAX - 15, 32, 2);
+        index.insert(1, u64::MAX, 3);
+        assert_eq!(index.find_overlap(16, 1, |k| k == 1), None);
+        assert_eq!(index.find_overlap(15, 1, |k| k == 1), Some(1));
+        assert_eq!(index.find_overlap(u64::MAX - 1, 2, |k| k == 2), Some(2));
+        assert_eq!(index.find_overlap(u64::MAX, 1, |_| true), None);
+        assert_eq!(index.find_overlap(1 << 63, 1, |k| k == 3), Some(3));
+        index.remove(1, &3);
+        assert_eq!(index.find_overlap(1 << 63, 1, |_| true), None);
     }
 }
 
@@ -5057,6 +5096,9 @@ pub struct Images {
     never_placed: std::collections::HashSet<ImageKey>,
     /// The keys of `map` by base address (`alias` lookups).
     by_base: HashMap<u64, Vec<ImageKey>>,
+    // Lazily allocated by the native compute raw-buffer alias query. Normal
+    // translated image use does not pay for a second span index.
+    native_buffer_spans: Option<SpanIndex<ImageKey>>,
     /// Addresses with a GPU-written image (render targets, storage images,
     /// stencil planes).
     gpu_bases: GpuBases,
@@ -5284,14 +5326,22 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
 /// bytes); a read must not touch a GPU-written one (guest memory may be stale under it).
 #[cfg(target_os = "linux")]
 pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
-    let hit = |r: &[(u64, u64)], b: u64, n: u64| r.iter().any(|&(a, m)| a < b.saturating_add(n) && b < a.saturating_add(m));
+    if writes.is_empty() && reads.is_empty() { return None; }
     with(|im| {
-        for i in im.map.values() {
-            let (b, n) = (i.key.base, i.span.max(i.bytes));
-            if hit(writes, b, n) {
-                return Some(if i.gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
+        let index = im.native_buffer_spans.get_or_insert_with(|| {
+            let mut index = SpanIndex::default();
+            for i in im.map.values() {
+                index.insert(i.key.base, i.span.max(i.bytes), i.key);
             }
-            if i.gpu_written && hit(reads, b, n) {
+            index
+        });
+        for &(base, span) in writes {
+            if let Some(key) = index.find_overlap(base, span, |_| true) {
+                return Some(if im.map[&key].gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
+            }
+        }
+        for &(base, span) in reads {
+            if index.find_overlap(base, span, |key| im.map[&key].gpu_written).is_some() {
                 return Some("read of a GPU-written image");
             }
         }
@@ -9259,7 +9309,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -12602,6 +12652,9 @@ impl Images {
         if let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, is_block(t.format)) {
             img.span = lay.size(k.layers);
             img.layout = Some(*t);
+            if let Some(index) = self.native_buffer_spans.as_mut() {
+                index.insert(k.base, img.span.max(img.bytes), k);
+            }
             self.index_owned(k);
         }
     }
@@ -13935,6 +13988,9 @@ impl Images {
         }
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        if let Some(index) = self.native_buffer_spans.as_mut() {
+            index.insert(key.base, img.span.max(img.bytes), key);
+        }
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
@@ -13953,6 +14009,9 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        if let Some(index) = self.native_buffer_spans.as_mut() {
+            index.remove(key.base, key);
+        }
         self.placed.remove(key);
         self.copied.remove(key);
         self.rewritten.remove(key);
