@@ -5906,6 +5906,92 @@ fn gfx11_r32_float_mips_current(img: &Image) -> bool {
         && img.mem.offset == 0 && img.mem.slab().is_none()
 }
 
+/// Qualified views of one current backing. The caller must still reserve the
+/// entire mapped image and keep the cache identity valid through handback.
+#[cfg(target_os = "linux")]
+pub(crate) struct R32ComputeMipBinding {
+    pub key: ImageKey,
+    pub image: hal::Image,
+    pub backing: super::vk::image_export::SampledBacking,
+    pub allocation_descriptor: Vec<u8>,
+    pub descriptors: [Vec<u8>; 2],
+    pub layouts: [backend_amd::program::graphics::QualifiedRadvSampledLayout; 2],
+    pub guest_span: u64,
+    pub generation: u64,
+    pub repage: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_r32_compute_mip_binding(
+    read: &Tsharp, write: &Tsharp, mapping: &crate::mem::MappingRead,
+) -> Result<R32ComputeMipBinding, &'static str> {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::graphics::{Gfx11SampledTiling, HostImageFormat, QualifiedRadvSampledLayout,
+        RadvSampledDimension, RadvSampledLayout, validate_qualified_radv_sampled_view};
+
+    let plain_level = |t: &Tsharp| t.ty == 9 && t.sw_mode == 9 && t.max_mip != 0
+        && t.base_level == t.last_level && t.last_level <= t.max_mip
+        && t.base_array == 0 && t.min_lod == 0 && t.metadata().is_none() && !reserved_texture(t);
+    if !plain_level(read) || !plain_level(write) || read.base_level == write.base_level {
+        return Err("R32 compute needs distinct plain mip views");
+    }
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    let key = Images::key_of(write).filter(|&key| gfx11_r32_float_mip_class(c, key)).ok_or("unsupported R32 compute mip allocation")?;
+    if Images::key_of(read) != Some(key) || storage_order(key.format, write.dst_sel) != Ok(key.format)
+        || c.compute.is_some() || c.storage_export_size == 0 || super::vk::image_export::active() {
+        return Err("R32 compute mip views cannot share an exportable allocation");
+    }
+
+    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = cache.as_mut().ok_or("image cache absent")?;
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let dim = Some(hal::ViewDim::D2);
+    let (read_view, read_image, _) = im.dry_sample_lookup(read, frame, dim)?;
+    let (write_view, write_image, _) = im.dry_storage_lookup(write, frame, dim).map_err(|_| "R32 compute storage view is not a dry hit")?;
+    let image = im.map.get(&key).ok_or("R32 compute image absent")?;
+    if image.image != read_image || image.image != write_image || !gfx11_r32_float_mips_current(image)
+        || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key)
+        || im.meta_now.get(&key).is_some_and(|&(base, _)| base != 0)
+        || im.meta_of.values().any(|&(owner, _)| owner == key) {
+        return Err("R32 compute backing is not current");
+    }
+    let guest_span = guest_size(read).ok_or("R32 compute read span unproved")?
+        .max(guest_size(write).ok_or("R32 compute write span unproved")?).max(image.native_overlap_span());
+    if guest_span == 0 || mapping.phys_run(key.base, guest_span).is_none() {
+        return Err("R32 compute image backing not fully mapped");
+    }
+
+    let allocation_view = hal::ViewDesc {
+        format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+        range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: key.levels, base_layer: 0, layers: 1 },
+        usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+    };
+    let canonical_view = hal::B::create_view(image.image, &allocation_view).map_err(|_| "R32 compute canonical view")?;
+    let allocation_descriptor = super::vk::image_export::sampled_descriptor(c, canonical_view);
+    hal::B::destroy_view(canonical_view);
+    let allocation_descriptor = allocation_descriptor.ok_or("R32 compute canonical descriptor")?;
+    let descriptors = [
+        super::vk::image_export::sampled_descriptor(c, read_view).ok_or("R32 compute sampled descriptor")?,
+        super::vk::image_export::storage_descriptor(c, write_view).ok_or("R32 compute writable descriptor")?,
+    ];
+    let backing = super::vk::image_export::sampled_backing(c, image.mem).ok_or("R32 compute opaque backing")?;
+    let layout = |base_level, dst_sel| QualifiedRadvSampledLayout::Gfx11 {
+        layout: RadvSampledLayout { format: HostImageFormat::R32Float, width: key.width, height: key.height,
+            levels: key.levels, base_level, level_count: 1, dst_sel },
+        dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB,
+    };
+    let layouts = [
+        layout(read.base_level, gfx11_host_dst_sel(std::array::from_fn(|i| ((read.dst_sel >> (3 * i)) & 7) as u8), 1)),
+        layout(write.base_level, gfx11_host_dst_sel([4, 5, 6, 7], 1)),
+    ];
+    for (descriptor, layout) in descriptors.iter().zip(layouts) {
+        validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, descriptor, &allocation_descriptor,
+            backing.size, backing.alignment, layout).ok_or("R32 compute mip descriptor layout unqualified")?;
+    }
+    Ok(R32ComputeMipBinding { key, image: image.image, backing, allocation_descriptor, descriptors, layouts,
+        guest_span, generation: image.write_gen, repage: crate::mem::repage_seq() })
+}
+
 /// Logs each distinct R32 float mip-chain shape (format, extent, levels)
 /// once, when a native sample lease holding it is handed out. Only the opt-in
 /// generic class reaches this, so the default path pays nothing.
@@ -19503,6 +19589,36 @@ mod export_lease_tests {
                 va: 0xffff8000_01000000, size: backing.size, alignment: backing.alignment,
             }, expected).is_some());
             unsafe { lease.cancel() }.unwrap();
+            let guest_mip = |level: u32| {
+                let mut words = t.raw;
+                words[3] = (words[3] & !0x01ff_f000) | (9 << 20) | (level << 16) | (level << 12);
+                Tsharp::decode(&words)
+            };
+            let read = guest_mip(2);
+            let write = guest_mip(3);
+            with(|im| {
+                im.view_full(&read, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                im.view_full(&write, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            });
+            flush_uploads();
+            let (image, id, generation) = with(|im| {
+                let img = &im.map[&key];
+                (img.image, img.mem.export_id().unwrap(), img.write_gen)
+            });
+            let mapping = crate::mem::try_mapping_read().unwrap();
+            let pair = prepare_r32_compute_mip_binding(&read, &write, &mapping).unwrap();
+            assert_eq!((pair.key, pair.image, pair.backing.id, pair.generation), (key, image, id, generation));
+            assert!(pair.guest_span <= span);
+            assert_eq!(pair.repage, crate::mem::repage_seq());
+            assert_eq!(pair.descriptors.len(), 2);
+            assert!(!pair.allocation_descriptor.is_empty());
+            for (qualified, level) in pair.layouts.iter().zip([2, 3]) {
+                assert!(matches!(qualified, QualifiedRadvSampledLayout::Gfx11 { layout, .. }
+                    if (layout.base_level, layout.level_count) == (level, 1)));
+            }
+            assert_eq!(prepare_r32_compute_mip_binding(&read, &read, &mapping).err(),
+                Some("R32 compute needs distinct plain mip views"));
+            drop(mapping);
             for level in 0..levels {
                 let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
                 assert_eq!(raw.len(), ((width >> level).max(1) * (height >> level).max(1) * 4) as usize);
