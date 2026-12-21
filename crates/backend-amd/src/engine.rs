@@ -172,6 +172,8 @@ pub struct NativeBackend {
     lanes: Mutex<Vec<QueueId>>,
     sink: Arc<SinkAdapter>,
     code: Mutex<Code>,
+    /// Diagnostic: prepare every snapshot to isolate descriptor-class placement reuse.
+    bypass_descriptor_class: bool,
     refused: OnceLock<String>,
     /// What happened to the work in flight at the refusal.
     drained: OnceLock<String>,
@@ -243,6 +245,7 @@ impl NativeBackend {
             lanes: Mutex::new(vec![QueueId(0)]),
             sink,
             code: Mutex::new(Code::default()),
+            bypass_descriptor_class: std::env::var("DS_NATIVE_BYPASS_DESCRIPTOR_CLASS").as_deref() == Ok("1"),
             refused: OnceLock::new(),
             drained: OnceLock::new(),
             lists: AtomicU64::new(0),
@@ -342,7 +345,7 @@ impl NativeBackend {
         {
             let mut code = self.code.lock().unwrap();
             code.class_us += elapsed;
-            if let Some(placed) = code.programs.get(&key).cloned() {
+            if !self.bypass_descriptor_class && let Some(placed) = code.programs.get(&key).cloned() {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
                 return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
