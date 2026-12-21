@@ -114,8 +114,11 @@ struct Code {
     /// say (not in their code) share one copy.
     placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
     /// [new program ids, lifted (store misses), store hits, placements shared, us preparing
-    /// new program ids]
-    stats: [u64; 5],
+    /// new program ids, us of it in reenc::prepare, already placed by store key]
+    stats: [u64; 7],
+    /// Placed code by store key id (the host program a key lifts to), so a new program id
+    /// whose key is known needs no store read: (va, VGPRs).
+    by_key: HashMap<String, (u64, u32)>,
 }
 
 pub struct NativeBackend {
@@ -322,7 +325,9 @@ impl NativeBackend {
         let t_new = std::time::Instant::now();
         let access = access(resources, &snapshot);
         let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
+        let t_prep = std::time::Instant::now();
         let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
+        self.code.lock().unwrap().stats[5] += t_prep.elapsed().as_micros() as u64;
         let placed = prepared.and_then(|prepared| {
             let key = store::Key {
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -343,6 +348,15 @@ impl NativeBackend {
             if let Some(why) = self.store.quarantined(&key) {
                 return Err(format!("quarantined: {why}"));
             }
+            let key_id = key.id();
+            {
+                let mut c = self.code.lock().unwrap();
+                if let Some(&(va, vgprs)) = c.by_key.get(&key_id) {
+                    c.stats[0] += 1;
+                    c.stats[6] += 1;
+                    return Ok(Placed { va, vgprs, access });
+                }
+            }
             let mut lifted_now = false;
             let (lifted, _, _) = self.store.get_or_lift(&key, || {
                 lifted_now = true;
@@ -353,7 +367,9 @@ impl NativeBackend {
                 c.stats[0] += 1;
                 c.stats[if lifted_now { 1 } else { 2 }] += 1;
             }
-            self.place(&lifted, access)
+            let placed = self.place(&lifted, access)?;
+            self.code.lock().unwrap().by_key.insert(key_id, (placed.va, placed.vgprs));
+            Ok(placed)
         });
         let placed = placed.map(Arc::new);
         let mut c = self.code.lock().unwrap();
@@ -790,7 +806,7 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; program ids made {} ({} ms): lifted {}, from the store {}, code shared {}; ",
+            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
@@ -798,6 +814,8 @@ impl Backend for NativeBackend {
             (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10,
             code.stats[0],
             code.stats[4] / 1000,
+            code.stats[5] / 1000,
+            code.stats[6],
             code.stats[1],
             code.stats[2],
             code.stats[3]
