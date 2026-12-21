@@ -15,7 +15,7 @@
 //! The item vocabulary here is the subset of ARCH-SPEC §3.2 the native compute path executes
 //! today, in host terms; it is replaced by `gpu-backend`'s `WorkList` when M5 lands.
 use crate::device::Device;
-use crate::pm4::{Cmp, Dispatch, Ib};
+use crate::pm4::{CacheInvalidate, Cmp, Dispatch, Ib};
 use crate::queue::{self, Engine, Queue, QueueError, QueueHandle};
 use crate::sync::{QueueId, Ticket, TicketSet, MAX_QUEUES};
 use crate::vm::VmManager;
@@ -214,6 +214,13 @@ impl Queues {
     /// Runs `list` on queue `q`; returns the ticket of its last kernel submission (the list's
     /// completion). May block for IB-arena room (back-pressure).
     pub fn submit(&self, q: QueueId, list: &[Entry]) -> Result<Ticket, QueueError> {
+        self.submit_with_initial_cache(q, list, CacheInvalidate::CONSERVATIVE)
+    }
+
+    /// The caller holds the resource/mapping ordering proof for the first
+    /// kernel IB of this list. Later splits and explicit barriers retain
+    /// conservative invalidation until their own scopes are supplied.
+    pub fn submit_with_initial_cache(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate) -> Result<Ticket, QueueError> {
         let s = &self.s;
         let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
         let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
@@ -223,7 +230,8 @@ impl Queues {
             ib.acquire_inv();
             ib
         };
-        let mut ib = fresh(gfx12);
+        let mut ib = Ib::new(gfx12);
+        ib.acquire_cache(cache);
         let mut body = false;
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = Vec::new();

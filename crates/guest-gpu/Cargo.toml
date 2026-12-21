@@ -10,4 +10,5 @@ publish = false
 [dependencies]
 # Added as code moves in (an empty crate's dependencies are warned unused). Intended, per
 # ARCH-SPEC §2 and checked by tools/check-crate-deps.py once present:
-# prism-util = { path = "../prism-util" }
+prism-util = { path = "../prism-util" }
+parking_lot = "0.12"

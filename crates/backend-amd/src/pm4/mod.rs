@@ -3,6 +3,7 @@
 //! compute register sequence is the one E2 ran byte-exact on gfx1151 and gfx1201.
 
 pub mod gfx;
+pub mod gfx12_state;
 pub mod reemit;
 pub mod regmap;
 
@@ -68,15 +69,30 @@ pub struct Dispatch {
     pub initiator: u32,
 }
 
+/// Cache invalidations justified by the caller's memory and queue ordering.
+#[derive(Clone, Copy)]
+pub struct CacheInvalidate {
+    pub instruction: bool,
+    pub scalar: bool,
+    pub vector: bool,
+    pub l2: bool,
+}
+
+impl CacheInvalidate {
+    // Preserve the original conservative acquire for callers without a proof.
+    pub const CONSERVATIVE: Self = Self { instruction: false, scalar: true, vector: true, l2: true };
+}
+
 /// An indirect buffer being built.
 pub struct Ib {
     pub w: Vec<u32>,
     gfx12: bool,
+    pub(crate) gl2_invalidates: u32,
 }
 
 impl Ib {
     pub fn new(gfx12: bool) -> Ib {
-        Ib { w: Vec::with_capacity(256), gfx12 }
+        Ib { w: Vec::with_capacity(256), gfx12, gl2_invalidates: 0 }
     }
 
     pub fn sh(&mut self, reg: u32, vals: &[u32]) {
@@ -89,13 +105,23 @@ impl Ib {
     /// Invalidates K$, V$, GL1 and GL2 (gfx12: no GL1/GLM) before work that reads memory the
     /// CPU or another queue wrote.
     pub fn acquire_inv(&mut self) {
-        if self.gfx12 {
-            let gcr = (1 << 7) | (1 << 8) | (1 << 14); // GLK_INV GLV_INV GL2_INV
-            self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0xff, 0, 0, 0xA, gcr]);
-        } else {
-            let gcr = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 14); // GLM GLK GLV GL1 GL2 _INV
-            self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xA, gcr]);
+        self.acquire_cache(CacheInvalidate::CONSERVATIVE);
+    }
+
+    /// Emit ACQUIRE_MEM with the caller's proved cache scope. Synchronization
+    /// requirements (queue waits and partial flushes) remain separate.
+    pub fn acquire_cache(&mut self, cache: CacheInvalidate) {
+        let mut gcr = u32::from(cache.instruction) // GLI_ALL
+            | (u32::from(cache.scalar) << 7)
+            | (u32::from(cache.vector) << 8)
+            | (u32::from(cache.l2) << 14);
+        if !self.gfx12 {
+            gcr |= u32::from(cache.l2) << 5; // GLM_INV
+            gcr |= u32::from(cache.scalar || cache.vector) << 9; // GL1_INV
         }
+        let size_hi = if self.gfx12 { 0xff } else { 0x00ff_ffff };
+        self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, size_hi, 0, 0, 0xA, gcr]);
+        self.gl2_invalidates += u32::from(cache.l2);
     }
 
     /// RELEASE_MEM at bottom of pipe: writes back GL2 (when `writeback`) and then `value`
@@ -205,6 +231,21 @@ pub const NOP_PAD: u32 = pkt3(NOP, 0x3fff);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_invalidation_scope() {
+        for (gfx12, full, warm) in [(false, 0x43a0, 0x0380), (true, 0x4180, 0x0180)] {
+            let mut ib = Ib::new(gfx12);
+            ib.acquire_inv();
+            assert_eq!(ib.w[7], full);
+            ib.acquire_cache(CacheInvalidate { l2: false, ..CacheInvalidate::CONSERVATIVE });
+            assert_eq!(ib.w[15], warm);
+            assert_eq!(ib.gl2_invalidates, 1);
+            ib.acquire_cache(CacheInvalidate { instruction: true, scalar: false, vector: false, l2: false });
+            assert_eq!(ib.w[23], 1);
+            assert_eq!(ib.gl2_invalidates, 1);
+        }
+    }
 
     #[test]
     fn packets() {

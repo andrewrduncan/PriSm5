@@ -8,9 +8,10 @@ use crate::drm::{self, Bo, Ctx};
 use crate::sync::{QueueId, Ticket, TicketSet};
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// A backend-internal buffer: GTT, VM_ALWAYS_VALID (resident for every submit in the VM, so it
+/// A backend-internal buffer: CPU-visible GTT or VRAM, VM_ALWAYS_VALID (resident for every submit in the VM, so it
 /// needs no BO list entry), CPU-mapped, at a libdrm-allocated high-half VA.
 pub struct GpuBuf {
     dev: Arc<Device>,
@@ -34,14 +35,38 @@ impl GpuBuf {
     /// `uncached`: the GPU reads and writes memory directly (MTYPE_UC), never a stale GL2 line:
     /// for words the CPU writes and the GPU polls.
     pub fn with(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool, uncached: bool) -> Result<GpuBuf, String> {
+        Self::allocate(dev, size, exec, uswc, uncached, drm::DOMAIN_GTT)
+    }
+
+    /// Shader code and descriptor/host tables prefer CPU-visible device-local
+    /// memory on discrete GPUs. APUs keep the shared GTT backing. Polling
+    /// labels and command IBs continue to use the ordinary GTT constructors.
+    pub fn shader_data(dev: &Arc<Device>, size: u64, exec: bool) -> Result<GpuBuf, String> {
+        if dev.info.has_dedicated_vram {
+            match Self::vram_cpu_visible(dev, size, exec) {
+                Ok(buf) => return Ok(buf),
+                Err(e) => eprintln!("native shader allocation: CPU-visible VRAM refused ({e}), using GTT"),
+            }
+        }
+        Self::new(dev, size, exec, false)
+    }
+
+    /// CPU-visible device-local memory for code/table placement on a discrete
+    /// GPU. A caller can fall back to GTT if the allocation or map is refused.
+    pub fn vram_cpu_visible(dev: &Arc<Device>, size: u64, exec: bool) -> Result<GpuBuf, String> {
+        Self::allocate(dev, size, exec, false, false, drm::DOMAIN_VRAM)
+    }
+
+    fn allocate(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool, uncached: bool, heap: u32) -> Result<GpuBuf, String> {
         let f = &dev.drm.f;
         let size = size.next_multiple_of(1 << 16);
         let mut req = drm::BoAllocRequest {
             alloc_size: size,
             phys_alignment: 1 << 16,
-            preferred_heap: drm::DOMAIN_GTT,
+            preferred_heap: heap,
             flags: drm::CREATE_VM_ALWAYS_VALID
                 | drm::CREATE_EXPLICIT_SYNC
+                | if heap == drm::DOMAIN_VRAM { drm::CREATE_CPU_ACCESS_REQUIRED } else { 0 }
                 | if uswc { drm::CREATE_CPU_GTT_USWC } else { 0 }
                 | if uncached { drm::CREATE_UNCACHED } else { 0 },
         };
@@ -284,12 +309,26 @@ pub enum QueueError {
 }
 
 const ARENA: u64 = 4 << 20;
+
+// Count actual accepted native IBs, including explicit mid-IB acquires.
+static GL2_INVALIDATES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn gl2_invalidates() -> u64 {
+    GL2_INVALIDATES.load(Ordering::Relaxed)
+}
+
+pub fn native_submits() -> u64 {
+    NATIVE_SUBMITS.load(Ordering::Relaxed)
+}
+
 /// An IB in the arena, not submitted yet (`Queue::reserve`).
 #[must_use]
 pub struct Reserved {
     at: u64,
     bytes: u64,
     seq: u64,
+    gl2_invalidates: u32,
 }
 
 /// IB sizes and starts are multiples of this many dwords.
@@ -516,7 +555,7 @@ impl Queue {
         let at = self.room(bytes)?;
         // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
         unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
-        Ok(Reserved { at, bytes, seq: self.seq })
+        Ok(Reserved { at, bytes, seq: self.seq, gl2_invalidates: ib.gl2_invalidates })
     }
 
     /// Submits an IB `reserve` placed, after the kernel waits `waits` (syncobj, point), with the
@@ -524,6 +563,7 @@ impl Queue {
     pub fn submit_reserved(&mut self, r: Reserved, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
         assert_eq!(r.seq, self.seq, "another submit came between reserve and submit_reserved");
         let (at, bytes) = (r.at, r.bytes);
+        let gl2_invalidates = r.gl2_invalidates;
         let seq = self.seq + 1;
         let (ip_type, ring) = match self.engine {
             Engine::Gfx => (drm::HW_IP_GFX, 0),
@@ -553,6 +593,8 @@ impl Queue {
             }
             return Err(QueueError::Submit(format!("amdgpu_cs_submit_raw2: {}", drm::errno_text(r))));
         }
+        GL2_INVALIDATES.fetch_add(u64::from(gl2_invalidates), Ordering::Relaxed);
+        NATIVE_SUBMITS.fetch_add(1, Ordering::Relaxed);
         self.seq = seq;
         self.head = at + bytes;
         self.inflight.push_back((at, self.head, seq));

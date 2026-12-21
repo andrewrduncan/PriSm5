@@ -12,7 +12,7 @@
 //! labels and CPU/GPU synchronisation stay ordered as on hardware. Draws are
 //! decoded and counted but not rendered yet.
 
-use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use guest_gpu::opcodes::{DS_MAGIC, op, pop};
 use guest_gpu::pm4::{compare, Framing, Header};
 use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
 use guest_gpu::registers::{Bank, ControlState, Registers};
@@ -673,7 +673,7 @@ impl ChunkState {
 
     /// Whether indexed draws are drawn: 16- and 32-bit indices are, 8-bit ones not.
     fn index_drawn(&self) -> bool {
-        matches!(self.regs.uc.get(crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1))
+        matches!(self.regs.uc.get(guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1))
     }
 
     /// The user SGPRs an indirect draw sets from its record at `a` (readable), and `number`: the
@@ -7229,7 +7229,7 @@ impl Cp {
 
     /// Index size in bytes (VGT_INDEX_TYPE), None for 8-bit indices.
     fn index_size(&self) -> Option<u32> {
-        match self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE) & 3 {
+        match self.reg(Space::Uc, guest_gpu::opcodes::REG_VGT_INDEX_TYPE) & 3 {
             0 => Some(2),
             1 => Some(4),
             _ => None,
@@ -8050,7 +8050,7 @@ impl Cp {
                                 super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), a, w, self.index_base, self.index_count);
                             }
                             if super::capture::capturing() {
-                                let ty = self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE) & 3;
+                                let ty = self.reg(Space::Uc, guest_gpu::opcodes::REG_VGT_INDEX_TYPE) & 3;
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x} index {:#x} type {ty} size {}{}", self.index_base, self.index_count, self.index_range(w[2], w[0])));
                             }
                             let sz = self.index_size();
@@ -8195,7 +8195,7 @@ impl Cp {
                     let what = match draw {
                         Draw::Indexed { count, address } => format!(
                             "DRAW_INDEX_2 count {count} index {address:#x} type {} instances {}",
-                            self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE) & 3,
+                            self.reg(Space::Uc, guest_gpu::opcodes::REG_VGT_INDEX_TYPE) & 3,
                             self.num_instances
                         ),
                         Draw::Auto { count } => format!("DRAW_INDEX_AUTO count {count} instances {}", self.num_instances),
@@ -9784,7 +9784,7 @@ impl Cp {
         match *state {
             State::Set { bank, first, values } => self.set_range(Space::of(bank), first, values, p),
             State::Load { bank, address, pairs } => self.load_pairs(Space::of(bank), address, pairs),
-            State::IndexType(v) => self.set_reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE, v),
+            State::IndexType(v) => self.set_reg(Space::Uc, guest_gpu::opcodes::REG_VGT_INDEX_TYPE, v),
             State::IndexBase(a) => self.index_base = a,
             State::IndexCount(n) => self.index_count = n,
             State::Instances(n) => self.num_instances = n,

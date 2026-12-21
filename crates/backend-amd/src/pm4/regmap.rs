@@ -6,6 +6,7 @@
 //! A guest register the table does not know is an error, never a silent copy.
 
 mod gfx115;
+mod gfx12;
 
 /// What the re-emitter does with one guest register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +24,17 @@ pub enum Map {
 
 /// The map entry for the guest register at byte address `addr`, if the table knows it.
 pub fn lookup(addr: u32) -> Option<Map> {
-    gfx115::MAP.binary_search_by_key(&addr, |&(a, _)| a).ok().map(|i| gfx115::MAP[i].1)
+    lookup_table(gfx115::MAP, addr)
+}
+
+/// Mechanical GFX12 field mapping. The caller must supply the semantic
+/// conversions for changed scissor, NGG and render-target fields.
+pub fn lookup_gfx12(addr: u32) -> Option<Map> {
+    lookup_table(gfx12::MAP, addr)
+}
+
+fn lookup_table(table: &[(u32, Map)], addr: u32) -> Option<Map> {
+    table.binary_search_by_key(&addr, |&(a, _)| a).ok().map(|i| table[i].1)
 }
 
 /// The host register write for guest register `addr` = `value`: `Ok(None)` when it is dropped;
@@ -55,7 +66,17 @@ pub fn convert(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
 
 /// The table's conversion of one guest register, before the semantic overrides of `convert`.
 fn fields(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
-    Ok(match lookup(addr).ok_or(Unknown(addr))? {
+    map_fields(lookup(addr), addr, value)
+}
+
+/// Mechanical GFX12 field conversion, with the lost bits returned to the
+/// semantic re-emitter. No GFX11-specific overrides are applied here.
+pub fn fields_gfx12(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
+    map_fields(lookup_gfx12(addr), addr, value)
+}
+
+fn map_fields(entry: Option<Map>, addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
+    Ok(match entry.ok_or(Unknown(addr))? {
         Map::Copy => Some(Write { addr, value, lost: 0 }),
         Map::Moved(host) => Some(Write { addr: host, value, lost: 0 }),
         Map::Fields { host, moves, lost } => {
