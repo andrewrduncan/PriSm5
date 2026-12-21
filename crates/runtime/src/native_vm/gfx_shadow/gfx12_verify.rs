@@ -291,7 +291,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let optimal = {
         let _mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
         match images::native_colour_layout(target)? {
-        crate::gpu::vk::image_export::ColourLayout::Optimal { attrib3: 0x0101_8000 } => {
+        crate::gpu::vk::image_export::ColourLayout::Optimal { attrib3: 0x0101_8000, fdcc_control: Some(0x1000_0044) } => {
             static ENABLED: OnceLock<bool> = OnceLock::new();
             if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_GFX_GFX12_OPTIMAL").ok().as_deref() == Some("1")) {
                 return Err("GFX12 optimal colour target is disabled".into());
