@@ -13,6 +13,17 @@ impl QueueId {
     /// The legacy Vulkan executor retires a process-wide batch sequence in order. This
     /// conservative completion point covers every queue through that sequence.
     pub const GLOBAL: Self = Self(u32::MAX);
+
+    /// Vulkan's CPU invalidation receipt for a native queue. Guest queue IDs
+    /// occupy the low half; these receipts have an independent completion order.
+    pub fn raw_receipt(queue: Self) -> Self {
+        assert!(queue.0 < 0x7fff_ffff);
+        Self(queue.0 | 0x8000_0000)
+    }
+
+    pub fn is_raw_receipt(self) -> bool {
+        self.0 >= 0x8000_0000 && self != Self::GLOBAL
+    }
 }
 
 /// A completion point on one guest queue. Sequence numbers increase on that queue.
@@ -182,7 +193,10 @@ pub trait Backend: Send + Sync {
     /// Retire host resources when their outstanding work completes, without blocking the guest.
     fn unmapping(&self, ev: &UnmapEvent<'_>);
     fn host_wrote(&self, range: GuestRange);
-    fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
+    /// Publish a native segment's exact raw buffer writes at submit time.
+    /// The source tickets are physical completion points; returned tickets
+    /// include this backend's cache invalidation. Image leases retire separately.
+    fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet;
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);

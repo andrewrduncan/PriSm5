@@ -11192,6 +11192,26 @@ pub fn race_line() -> String {
     out
 }
 
+/// Retire a native segment's raw guest-memory writes. The caller has waited
+/// for the physical GPU ticket and must keep the write receipt pending until
+/// all these effects are visible. Leased image targets are excluded: they
+/// are handed back via the image lease protocol.
+pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
+    let ranges: Vec<_> = writes.iter().collect();
+    if super::images::may_note(&ranges) {
+        super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
+    }
+    for &(base, size) in &ranges {
+        super::track::gpu_written(base, size);
+        super::forward::written(base, size);
+        super::homes::written_in_place(base, size);
+        super::fe2::invalidate(base, size);
+        GPU_PAGES.mark(base, size);
+    }
+    super::precache::invalidate_ranges(writes);
+    super::resident::gpu_wrote(writes);
+}
+
 /// The latest unfinished batch that writes guest [base, base+size) (shader
 /// writes and deferred CP writes), if any.
 pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
