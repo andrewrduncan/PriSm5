@@ -8331,7 +8331,9 @@ impl Cp {
                     let tc5 = std::time::Instant::now();
                     crate::native_vm::gfx_shadow::note_closure([tc1 - tc0, tc2 - tc1, tc3 - tc2, tc4 - tc3, tc5 - tc4]);
                     let queued = d.queued.is_some();
+                    let run_key = (crate::native_vm::gfx_shadow::targets_key(&d), d.queued);
                     let ok = crate::native_vm::gfx_shadow::replace(d);
+                    crate::native_vm::gfx_shadow::note_run(ok, run_key);
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
                     ok
                     })();

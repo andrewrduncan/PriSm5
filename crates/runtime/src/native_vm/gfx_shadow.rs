@@ -170,6 +170,36 @@ fn blank_hex(why: &str) -> String {
 }
 
 /// One non-predicated draw in replace mode; logs the coverage line every 300 flips.
+/// The draw's colour and depth targets, as one key.
+pub fn targets_key(d: &DrawIn) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&d.targets, d.depth_target).hash(&mut h);
+    h.finish()
+}
+
+/// (Measure for batching: runs of replaced draws with the same targets and the same sealed
+/// point, i.e. no translated work recorded between them. Logged with the tally.)
+static RUN: Mutex<((u64, Option<u64>), u64, [u64; 6])> = Mutex::new(((0, None), 0, [0; 6]));
+
+pub fn note_run(ok: bool, key: (u64, Option<u64>)) {
+    let mut g = RUN.lock();
+    let bucket = |n: u64| match n { 0 => None, 1 => Some(0), 2 => Some(1), 3..=4 => Some(2), 5..=8 => Some(3), 9..=16 => Some(4), _ => Some(5) };
+    if ok && g.1 > 0 && g.0 == key && key.1.is_some() {
+        g.1 += 1;
+        return;
+    }
+    if let Some(b) = bucket(g.1) {
+        g.2[b] += g.1;
+    }
+    (g.0, g.1) = (key, ok as u64);
+}
+
+fn run_line() -> String {
+    let h = RUN.lock().2;
+    format!("replaced draws by run length: 1 {}, 2 {}, 3-4 {}, 5-8 {}, 9-16 {}, 17+ {}", h[0], h[1], h[2], h[3], h[4], h[5])
+}
+
 pub fn count_draw() {
     let flip = crate::gpu::capture::flips();
     let mut g = TALLY.lock();
@@ -182,7 +212,7 @@ pub fn count_draw() {
             top.sort_by(|a, b| b.1.cmp(a.1));
             let top: Vec<String> = top.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
             crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%), {} no-op draws both paths skip; refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, t.noop, top.join("; "));
-            crate::info!("native gfx cost (flip {flip}): {}", cost_line());
+            crate::info!("native gfx cost (flip {flip}): {}; {}", cost_line(), run_line());
         }
     }
 }
