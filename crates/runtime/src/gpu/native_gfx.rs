@@ -13,6 +13,24 @@
 //! count as "pending". A draw is fully admitted when its state and both programs are.
 
 use super::cp::{Cp, Space};
+
+/// The register state a draw is admitted from: the live command processor (`Cp`), or a
+/// recorded state (a work list's node, for Composite's graphics pieces, R2 05:38Z).
+pub trait GfxRegs {
+    fn reg(&self, space: Space, index: u32) -> u32;
+    /// The registers of `space` up to the highest index written (every later one is zero),
+    /// at most `cap`.
+    fn regs_written(&self, space: Space, cap: usize) -> &[u32];
+}
+
+impl GfxRegs for Cp {
+    fn reg(&self, space: Space, index: u32) -> u32 {
+        Cp::reg(self, space, index)
+    }
+    fn regs_written(&self, space: Space, cap: usize) -> &[u32] {
+        Cp::regs_written(self, space, cap)
+    }
+}
 use backend_amd::pm4::reemit::State;
 use rdna::analysis::{Prov, Ptr, ResKind};
 use rdna::reenc::{self, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, NativeGfx};
@@ -104,7 +122,7 @@ pub(crate) fn word(p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
 impl Census {
     /// One stage of the draw: `lo` is the SH index of SPI_SHADER_PGM_LO, `rsrc`/`user` of its
     /// RSRC1 and USER_DATA_0. None: prepared.
-    fn program(&mut self, cp: &Cp, stage: GraphicsStage, lo: u32, rsrc: u32, user_at: u32, wave: u8) -> Result<StageIn, String> {
+    fn program(&mut self, cp: &(impl GfxRegs + ?Sized), stage: GraphicsStage, lo: u32, rsrc: u32, user_at: u32, wave: u8) -> Result<StageIn, String> {
         let sh = |i: u32| cp.reg(Space::Sh, i);
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
@@ -295,7 +313,7 @@ static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
 /// One draw (called with the CP state at the draw packet). Replace mode: the draw to run
 /// natively instead of the translated one, if it qualifies.
-pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
+pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
     let flip = super::capture::flips();
     let mut g = CENSUS.lock();
     let c = g.get_or_insert_with(Census::default);
