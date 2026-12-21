@@ -1389,6 +1389,12 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
+/// The window an unbounded pointer (`Resolved::Global` without an extent) reaches, as the
+/// translated path syncs and binds it (native G4b uses the same window).
+pub(crate) fn global_window(base: u64) -> Option<(u64, u64)> {
+    written_view(&Resolved::Global(base, None))
+}
+
 /// The memory a written buffer reaches: (address, bytes). One without a size reaches to the end of
 /// its mapping (at most `UNBOUNDED_MAX`), one past its mapping to that end.
 fn written_view(res: &Resolved) -> Option<(u64, u64)> {
@@ -6661,11 +6667,8 @@ fn note_run_order(seams: &[super::defer::Seams]) {
 /// The last main-queue batch handed to Vulkan (`submit_specs`): the queue
 /// is idle while the batch timeline is there.
 static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static LAST_MAIN_COPY_WAIT: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static LAST_MAIN_CPU_WAIT: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static LAST_NATIVE_HANDOFF_EFFECT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
@@ -6696,6 +6699,25 @@ fn publish_main_submission(last: u64, _copy_wait: u64, _cpu_wait: u64) {
 /// must have no outstanding dependency on CPU effects or a separate copy queue.
 /// The external release also waits explicitly on the submitted main batch timeline.
 #[cfg(target_os = "linux")]
+/// (Diagnosis: the first condition `queued_image_handoff_ready` fails on, counted and logged
+/// at powers of two: 0 device lost, 1 not submitted, 2 CPU effects after the signal, 3 compute
+/// timeline, 4 copies, 5 CPU waits.)
+pub(super) fn note_handoff_not_ready(point: u64) {
+    static N: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    let t = hal::timelines();
+    let copy = LAST_MAIN_COPY_WAIT.load(Ordering::Relaxed);
+    let cpu = LAST_MAIN_CPU_WAIT.load(Ordering::Relaxed);
+    let i = if DEVICE_LOST.load(Ordering::Acquire) { 0 } else if submitted_seq() < point { 1 }
+        else if completed_seq() < LAST_NATIVE_HANDOFF_EFFECT.load(Ordering::Acquire) { 2 }
+        else if t.compute.is_some() { 3 }
+        else if !(copy == 0 || t.copied.is_some_and(|s| hal::timeline_value(s) >= copy)) { 4 } else { 5 };
+    let n = N[i].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() && n >= 16 {
+        let v: Vec<u64> = N.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        crate::info!("native handoff not ready: lost {} unsubmitted {} cpu effects {} compute {} copies {} cpu waits {}", v[0], v[1], v[2], v[3], v[4], v[5]);
+    }
+}
+
 pub(super) fn queued_image_handoff_ready(point: u64) -> bool {
     if DEVICE_LOST.load(Ordering::Acquire) { return false; }
     if completed_seq() >= point { return true; }
@@ -11226,6 +11248,22 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
     INFLIGHT.latest(&r).max(CP_WRITES.latest(&r))
 }
 
+fn track_open_writes() -> bool {
+    #[cfg(target_os = "linux")]
+    if super::native_gfx::title_piece_requested() { return true; }
+    super::tune::race_checks()
+}
+
+/// Pending raw writers include recorded but unsubmitted work during the
+/// serialized title piece arm, before any external image ownership release.
+#[cfg(target_os = "linux")]
+pub(crate) fn title_piece_input_pending(base: u64, size: u64) -> bool {
+    pending_writes(base, size).is_some()
+        || OPEN_WRITES.lock().as_ref().is_some_and(|writers| {
+            writers.values().any(|(_, ranges)| ranges.overlaps(base, size))
+        })
+}
+
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + max;
@@ -11367,6 +11405,9 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     } else {
         drop(sq);
         if let Some(s) = submit(seq) {
+            #[cfg(target_os = "linux")]
+            super::vk::image_export::submitting(|| submit_specs(vec![(seq, s)]));
+            #[cfg(not(target_os = "linux"))]
             submit_specs(vec![(seq, s)]);
         }
         note_submitted(seq);
@@ -11481,6 +11522,9 @@ fn submitter_thread() {
         }
         super::timeline::end("vk submit", prepare_mark, || "prepare submit jobs".into());
         let call_mark = super::timeline::mark();
+        #[cfg(target_os = "linux")]
+        super::vk::image_export::submitting(|| submit_specs(specs));
+        #[cfg(not(target_os = "linux"))]
         submit_specs(specs);
         super::timeline::end("vk submit", call_mark, || "submit specs".into());
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
@@ -18446,6 +18490,8 @@ impl Exec {
         }
         if super::tune::race_checks() {
             note_race_writes(seq, &writes);
+        }
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         st.mark(8);
@@ -18504,7 +18550,7 @@ impl Exec {
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         self.pending.clear();
@@ -21941,6 +21987,39 @@ impl Exec {
         }
     }
 
+    /// Submits the open batch as `flush` does, without waiting for it: the point a queued
+    /// native image handoff waits on (`images::export_draw_queued`). None when this executor
+    /// cannot submit now (deferred, held or stopped work): the caller flushes instead.
+    /// Whether native work may run now, between this executor's batches: not a deferred
+    /// (parallel) recording, a held chunk or a stopped one, where `flush` does not complete
+    /// the earlier work and the commands may be recorded again.
+    pub fn native_ok(&self) -> bool {
+        !self.deferred && !self.held && !self.stopped
+    }
+
+    pub fn seal_for_native(&mut self) -> Option<u64> {
+        if self.deferred || self.held || self.stopped {
+            return None;
+        }
+        self.await_next = true;
+        self.submit_for("native handoff");
+        self.await_next = false;
+        // The submitter thread hands the batch to Vulkan shortly: wait for that (not for the
+        // GPU), so the native work can wait on its point instead of a CPU flush.
+        if self.last_seq == next_seq().saturating_sub(1) && submitted_seq() < self.last_seq {
+            wait_submitted(self.last_seq);
+        }
+        let ok = self.last_seq == next_seq().saturating_sub(1) && submitted_seq() >= self.last_seq;
+        // (Diagnosis: why a seal falls back to a flush.)
+        static WHY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        let i = if ok { 0 } else if self.last_seq != next_seq().saturating_sub(1) { 1 } else { 2 };
+        let n = WHY[i].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            crate::info!("native seal: {} sealed, {} another batch numbered since, {} not yet submitted (last {} next {} submitted {})", WHY[0].load(Ordering::Relaxed), WHY[1].load(Ordering::Relaxed), WHY[2].load(Ordering::Relaxed), self.last_seq, next_seq(), submitted_seq());
+        }
+        ok.then_some(self.last_seq)
+    }
+
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
     pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {
@@ -22964,7 +23043,7 @@ impl Exec {
             self.recent_writes.push_back((a, n, self.noting, l.line()));
         }
         crate::engine::note(crate::engine::C_GPU_WRITE, a, n);
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
@@ -24761,6 +24840,12 @@ impl Exec {
     /// Whether the block at `meta` was filled in this held stretch or in the held work before its
     /// run, with no image known to have it as metadata: an image's use with it waits for the commit.
     /// (Asked at such a use, which stops the stretch: the fill is marked `waited`.)
+    /// Whether `claim_meta` for this metadata would do nothing: no held work and no pending
+    /// fast clear on it (a native replacement of the draw then loses nothing).
+    pub(crate) fn meta_idle(&self, meta: u64) -> bool {
+        meta != 0 && !self.held && !self.stopped && !super::images::pending_meta_hit(meta)
+    }
+
     fn held_filled(&mut self, meta: u64) -> bool {
         if !self.held {
             return false;
@@ -25091,6 +25176,8 @@ impl Exec {
             }
             if super::tune::race_checks() {
                 note_race_writes(seq, &b.writes);
+            }
+            if track_open_writes() {
                 self.clear_open_writes(Some(&b.writes));
             }
             super::precache::invalidate_ranges_except(&b.writes, &b.kept);
@@ -25156,7 +25243,7 @@ impl Exec {
     /// Drops the batches this deferred executor closed (never submitted):
     /// their slots are reset for reuse.
     pub fn discard_closed(&mut self) {
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         for b in std::mem::take(&mut self.closed) {
@@ -28510,7 +28597,7 @@ impl Exec {
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
                 self.forward_ids.extend(super::forward::claimed(p.addr, b, n));
-                if super::tune::race_checks() {
+                if track_open_writes() {
                     self.note_open_write(b, n);
                 }
                 GPU_PAGES.mark(b, n);
