@@ -270,6 +270,18 @@ pub fn select(request: Option<&str>) {
                 n += 1;
             }
         }
+        if crate::mem::env_is("DS_NATIVE_GFX_COMPOSITE_PROBE", "1") {
+            let attach = if stages == Some(super::composite::Stages::Compute) && super::super::native_gfx::replace() {
+                let (dev, vm) = backend.graphics_diagnostic_vm();
+                crate::native_vm::attach_graphics_diagnostic(dev, vm)
+            } else {
+                Err("the combined graphics diagnostic needs compute Composite and graphics replace mode")
+            };
+            if let Err(reason) = attach {
+                crate::error!("native graphics diagnostic: {reason}");
+                std::process::exit(3);
+            }
+        }
         match stages {
             None => super::install(backend),
             Some(stages) => super::install(Box::leak(Box::new(super::composite::Composite::new(backend, super::vulkan(), stages)))),

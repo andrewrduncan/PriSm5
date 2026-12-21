@@ -362,6 +362,11 @@ impl NativeBackend {
         self.queues.vm().mapped(start, size, Some((section(backing), offset)), || sync::TicketSet::EMPTY);
     }
 
+    /// The diagnostic graphics queue uses the same mappings as native compute.
+    pub fn graphics_diagnostic_vm(&self) -> (Arc<Device>, Arc<VmManager>) {
+        (self.dev.clone(), self.queues.vm().clone())
+    }
+
     fn submitted(&self) -> sync::TicketSet {
         self.queues.submitted()
     }

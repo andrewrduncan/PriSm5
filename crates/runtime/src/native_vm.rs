@@ -23,8 +23,9 @@ pub mod gfx_shadow;
 mod verify_sampling;
 
 struct Mirror {
-    vm: VmManager,
+    vm: Arc<VmManager>,
     dev: Arc<Device>,
+    owns_mappings: bool,
 }
 
 static MIRROR: OnceLock<Option<Mirror>> = OnceLock::new();
@@ -167,7 +168,20 @@ fn start() -> Result<Mirror, String> {
     };
     let vm = VmManager::with_residency(dev.clone(), Arc::new(Sections), (GUEST_BASE, GUEST_END), residency, shared_chunk)?;
     crate::info!("native VM mirror: {:?}, DRM client {:?} shared with RADV, guest range {GUEST_BASE:#x}..{GUEST_END:#x} reserved", dev.info.gfx, dev.info.client);
-    Ok(Mirror { vm, dev })
+    Ok(Mirror { vm: Arc::new(vm), dev, owns_mappings: true })
+}
+
+/// Attach the synchronous GFX11.5 replacement probe to native compute's VM.
+/// The backend publishes mappings and retires its queues. The borrowed mirror
+/// never publishes or retires a mapping through the standalone observers.
+pub(crate) fn attach_graphics_diagnostic(dev: Arc<Device>, vm: Arc<VmManager>) -> Result<(), &'static str> {
+    if dev.info.gfx != Some(backend_amd::device::GfxLevel::Gfx11_5) {
+        return Err("the combined graphics diagnostic requires GFX11.5");
+    }
+    MIRROR.set(Some(Mirror { vm, dev, owns_mappings: false }))
+        .map_err(|_| "the standalone VM mirror is already initialized")?;
+    crate::info!("native graphics diagnostic: using the native compute backend's GPU VM");
+    Ok(())
 }
 
 pub(crate) fn selected_device() -> Result<Arc<Device>, String> {
@@ -209,6 +223,7 @@ fn timed(f: impl FnOnce()) {
 
 pub fn mapped(ev: &MapEvent<'_>) {
     let Some(Some(m)) = MIRROR.get() else { return };
+    if !m.owns_mappings { return; }
     let v = ev.mapping;
     let Some((sec, off)) = ev.backing else { return };
     STATS[0].fetch_add(1, Relaxed);
@@ -221,6 +236,7 @@ pub fn mapped(ev: &MapEvent<'_>) {
 
 pub fn unmapping(ev: &MapEvent<'_>) {
     let Some(Some(m)) = MIRROR.get() else { return };
+    if !m.owns_mappings { return; }
     let v = ev.mapping;
     STATS[1].fetch_add(1, Relaxed);
     timed(|| {
