@@ -15868,6 +15868,7 @@ mod export_lease_tests {
         native_colour_fill(target, [1.0, 2.0, 3.0, 4.0]).unwrap();
         let original = native_colour_snapshot(target).unwrap();
         assert!(original.chunks_exact(8).all(|p| p == [0, 60, 0, 64, 0, 66, 0, 68]));
+        assert!(reference != original, "stock draw must change the sentinel");
 
         // The exact previously validated lifted shaders and captured V# inputs.
         let c = super::super::vk::ctx();
@@ -15975,6 +15976,7 @@ mod export_lease_tests {
         let translated_target = im.target(&surface).unwrap();
         assert_eq!(translated_target.key, target.key);
         assert_eq!(translated_target.image, target.image);
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image).view_type(vk::ImageViewType::TYPE_2D)
             .format(formats[0]).subresource_range(range), None) }.unwrap();
@@ -15990,9 +15992,16 @@ mod export_lease_tests {
             vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[after], &[], &[]);
         });
         native_colour_verify_complete(target, im.map[&target.key].span).unwrap();
-        drop(guard);
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
+        assert!(dev.new_fault().is_none());
         unsafe { vkd.destroy_image_view(view, None); vkd.destroy_pipeline(pipe, None); vkd.destroy_pipeline_layout(layout, None); vkd.destroy_shader_module(vs, None); vkd.destroy_shader_module(fs, None); }
+        drop(guard);
         assert_eq!(native_colour_snapshot(target).unwrap(), reference);
+        // Exercise the exact export at the previous failure point, before a
+        // restore can update any target bookkeeping. This lease sends no work.
+        let probe = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(probe.backing.id, target.backing_id());
+        unsafe { probe.cancel() }.unwrap();
         native_colour_restore(target, &original).unwrap();
         let second = draw_native(2);
         assert_eq!(second, first);

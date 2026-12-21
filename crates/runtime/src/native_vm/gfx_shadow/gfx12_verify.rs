@@ -75,6 +75,9 @@ impl TypedScratch {
             if before.len() != size {
                 return Err("GFX12 typed pre-draw snapshot has unexpected texel size".into());
             }
+            if verify_fill() && !before.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 64, 0, 66, 0, 68]) {
+                return Err("GFX12 typed sentinel fill did not produce the expected texels".into());
+            }
             dump(&dir, "before-native.raw", &before)?;
             Ok(before)
         })();
@@ -281,7 +284,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let (es_p, ps_p) = place(sh, d, &es, &ps)?;
     let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
     let (target_base, span) = target.guest_range();
-    if target_base != base || mapping.phys_run(base, span).is_none() {
+    let expected_span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
+    if target_base != base || span < expected_span || mapping.phys_run(base, span).is_none() {
         return Err("guest colour target span is not mapped".into());
     }
     if replacement {
