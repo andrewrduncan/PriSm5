@@ -6199,13 +6199,18 @@ pub(super) fn translate_ahead(addr: u64, code: u64, insts: &[rdna::Inst], key_sp
 fn translation_ahead_emits_exactly_and_discards_stale_code() {
     let code = [0xbf81_0000]; // s_endpgm
     let hash = hash_words(&code);
-    let spec = Spec::compute([32, 1, 1]);
+    let spec = Spec { code_base: 0, ..Spec::compute([32, 1, 1]) };
     let insts = rdna::decode_program(&code).unwrap();
     let expected = translate_code_unkept(&code, hash, spec.clone()).unwrap();
     let key = kept_key(&expected);
     let t = std::time::Instant::now();
     let addr = crate::mem::GUEST_BASE;
-    assert!(translate_ahead(addr, hash, &insts, spec.clone(), t, || false).is_none());
+    let checked = std::cell::Cell::new(false);
+    assert!(translate_ahead(addr, hash, &insts, spec.clone(), t, || {
+        checked.set(true);
+        false
+    }).is_none());
+    assert!(checked.get(), "the stale check must run after emission");
     assert!(!super::translation_ahead::ready(key));
     assert!(translate_ahead(addr, hash, &insts, spec.clone(), t, || true).is_some());
     let got = super::translation_ahead::take(key, &spec, std::time::Instant::now()).unwrap();
@@ -6354,7 +6359,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         None => {
             let o = translate::translate(insts, plan, spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", spec.stage))?;
             if let Some(code) = live_code {
-                super::translation_ahead::live_miss(addr, (plan_key, spec_hash), code, t0.elapsed());
+                super::translation_ahead::live_miss(addr, (plan_key, spec_hash), code, t0);
             }
             super::trcache::store(plan_key, spec_hash, &o);
             o

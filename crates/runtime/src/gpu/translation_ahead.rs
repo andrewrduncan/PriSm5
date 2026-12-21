@@ -123,15 +123,7 @@ pub(super) fn decoded(addr: u64, hash: u64, insts: &Arc<Vec<rdna::Inst>>) {
     if mode == 0 || !(MIN_CODE_WORDS / 2..=MAX_OWNED_INSTS).contains(&insts.len()) {
         return;
     }
-    if let Some(mut g) = STATE.try_lock() {
-        let s = g.get_or_insert_with(State::default);
-        if s.seen_code.len() < MAX_REFERENCES {
-            s.seen_code.insert(hash);
-        }
-    }
-    if mode == 2 {
-        enqueue(addr, Source::Decoded, Some((hash, insts)));
-    }
+    enqueue(addr, Source::Decoded, Some((hash, insts)));
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +176,9 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
                 return;
             }
             r.owned_hash = Some(hash);
+            if s.seen_code.len() < MAX_REFERENCES {
+                s.seen_code.insert(hash);
+            }
         } else if r.checked || r.owned_hash.is_some() || r.last.is_some_and(|(prior, t)| prior >= source && (mode == 1 || now.duration_since(t) < RETRY)) {
             return;
         }
@@ -423,7 +418,7 @@ pub(super) fn note_wait(wait: Duration) {
 }
 
 /// Record only actual live emission (after a store miss), once per key.
-pub(super) fn live_miss(addr: u64, key: Key, code: u64, cost: Duration) {
+pub(super) fn live_miss(addr: u64, key: Key, code: u64, started: Instant) {
     if mode() == 0 {
         return;
     }
@@ -440,7 +435,9 @@ pub(super) fn live_miss(addr: u64, key: Key, code: u64, cost: Duration) {
         let known = !s.seen_code.insert(code);
         (known, s.references.get(&addr).map(|r| r.first))
     };
-    let lead = first.and_then(|r| still_current(r, 4).then(|| r.since.elapsed().as_millis()));
+    let lead = first.and_then(|r| still_current(r, 4).then(|| started.checked_duration_since(r.since)).flatten())
+        .map(|d| d.as_millis());
+    let cost = started.elapsed();
     // Loaded exact K specs are evidence of known code even on its first use here.
     let recorded = super::precompile::translation_ahead_recorded(code, key.1);
     let known = known || super::precompile::translation_ahead_known(code);

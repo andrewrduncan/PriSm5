@@ -8593,7 +8593,7 @@ impl Cp {
         for i in 0..values.count {
             self.set_reg(space, first + i, p(values.word(i)));
         }
-        if space == Space::Sh && first <= 0x20D && first.saturating_add(values.count) > 0x20C {
+        if space == Space::Sh && first <= 0x20C && first.saturating_add(values.count) > 0x20D {
             self.translation_ahead_pgm();
         }
     }
@@ -8629,14 +8629,16 @@ impl Cp {
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
         }
-        let mut program_written = false;
+        let mut program_halves = 0;
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
             let index = o & 0xFFFF;
             self.set_reg(space, index, v);
-            program_written |= matches!(index, 0x20C | 0x20D);
+            if matches!(index, 0x20C | 0x20D) {
+                program_halves |= 1 << (index - 0x20C);
+            }
         }
-        if space == Space::Sh && program_written {
+        if space == Space::Sh && program_halves == 3 {
             self.translation_ahead_pgm();
         }
         // `DS_TRACE_LOAD_LATER=1` (diagnosis): pairs loaded into compute user data, re-read
