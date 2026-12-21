@@ -1059,7 +1059,7 @@ fn build_graphics_checked(
         } else {
             let began = std::time::Instant::now();
             let r = create();
-            if r.is_ok() && began.elapsed().as_millis() >= 200 && super::gfx_replay::active() {
+            if r.is_ok() && super::gfx_replay::wanted(hkey, began.elapsed()) {
                 super::gfx_replay::capture(b, contract());
             }
             r

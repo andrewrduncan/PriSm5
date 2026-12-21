@@ -132,6 +132,7 @@ impl Record {
 struct Recorder {
     dir: PathBuf,
     send: mpsc::SyncSender<(PathBuf, Record)>,
+    targets: Option<Vec<u64>>,
     _exclusive: File,
 }
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
@@ -161,6 +162,18 @@ fn lock_directory(dir: &Path) -> Result<File, String> {
 pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     if std::env::var("DS_CAPTURE_GFX_PREBUILD").as_deref() != Ok("1") {
         return Ok(());
+    }
+    let targets = std::env::var("DS_CAPTURE_GFX_KEYS").ok().map(|text| {
+        text.split(',').map(|item| {
+            let h = item.trim().strip_prefix('g').ok_or("graphics capture keys require a g prefix")?;
+            if h.len() != 16 {
+                return Err("graphics capture keys require 16 hex digits");
+            }
+            u64::from_str_radix(h, 16).map_err(|_| "invalid graphics capture key")
+        }).collect::<Result<Vec<_>, _>>()
+    }).transpose()?;
+    if targets.as_ref().is_some_and(|keys| keys.len() > MAX_FILES) {
+        return Err("too many graphics capture keys".into());
     }
     let dir = directory(shaders)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -205,7 +218,7 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
             BUSY.store(false, Ordering::Release);
         }
     }).map_err(|e| e.to_string())?;
-    RECORDER.set(Recorder { dir, send, _exclusive: exclusive }).map_err(|_| "graphics replay capture already enabled".into())
+    RECORDER.set(Recorder { dir, send, targets, _exclusive: exclusive }).map_err(|_| "graphics replay capture already enabled".into())
 }
 
 pub(super) fn capture(b: &GfxBuild<'_>, contract: Contract) {
@@ -226,8 +239,11 @@ pub(super) fn capture(b: &GfxBuild<'_>, contract: Contract) {
     }
 }
 
-pub(super) fn active() -> bool {
-    RECORDER.get().is_some() && !FULL.load(Ordering::Relaxed)
+pub(super) fn wanted(key: u64, elapsed: Duration) -> bool {
+    RECORDER.get().is_some_and(|recorder| {
+        !FULL.load(Ordering::Relaxed)
+            && recorder.targets.as_ref().map_or(elapsed.as_millis() >= 200, |keys| keys.contains(&key))
+    })
 }
 
 pub(crate) fn flush() {
