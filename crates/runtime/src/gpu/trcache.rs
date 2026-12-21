@@ -394,6 +394,20 @@ pub fn set_dir(base: PathBuf) {
     });
 }
 
+/// An offline fill uses the ordinary store namespace without warming or pruning it.
+#[cfg(unix)]
+pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
+    if std::env::var("DS_TRCACHE").ok().as_deref() == Some("0") {
+        return Err("translation store is disabled by DS_TRCACHE=0".into());
+    }
+    if let Some(switch) = translator_switch() {
+        return Err(format!("translation store is disabled while {switch} is set"));
+    }
+    let dir = base.join(rdna::SOURCE_HASH);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    DIR.set(dir).map_err(|_| "translation store already initialized".into())
+}
+
 /// Reads the store's files ahead into the page cache (`read_ahead`): in GTA VI's first
 /// cutscenes a load took 11.6 ms on average once the title streamed its archive (fb1), against
 /// 1 ms for the first ones; on the rig's disk a store file read cold takes ~6.5 ms even idle.
@@ -611,19 +625,31 @@ fn writer() {
             std::mem::take(&mut *q)
         };
         for (p, bytes) in items {
-            let z = miniz_oxide::deflate::compress_to_vec(&bytes, 1);
-            // (A temporary name first: two threads may make the same one.)
-            let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, &p)).is_ok() {
-                STATS[2].fetch_add(1, Ordering::Relaxed);
-                STATS[3].fetch_add(z.len() as u64, Ordering::Relaxed);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            let _ = write_entry(&p, &bytes);
             PENDING.fetch_sub(1, Ordering::Release);
             super::shaders::release_written();
         }
     }
+}
+
+fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let z = miniz_oxide::deflate::compress_to_vec(bytes, 1);
+    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    let result = std::fs::write(&tmp, &z).and_then(|_| std::fs::rename(&tmp, p));
+    if result.is_ok() {
+        STATS[2].fetch_add(1, Ordering::Relaxed);
+        STATS[3].fetch_add(z.len() as u64, Ordering::Relaxed);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// On return the result is in the same store the live translator reads.
+#[cfg(unix)]
+pub(super) fn store_prebuilt(plan: u64, spec: u64, out: &Output) -> Result<(), String> {
+    let p = path(plan, spec).ok_or("translation store is disabled")?;
+    write_entry(&p, &encode(out, plan, spec)).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Drain queued AND in-flight writes before Linux's process-lifetime workers end.
