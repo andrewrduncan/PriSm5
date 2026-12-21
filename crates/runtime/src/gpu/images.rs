@@ -4618,6 +4618,17 @@ fn try_flush_uploads() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn verifier_io_lock_contention_refuses_without_gpu_work() {
+    let read = READBACK.lock();
+    assert_eq!(readback_mode(16, true).err().as_deref(), Some("image readback busy"));
+    drop(read);
+    let batch = BATCHED.lock();
+    assert_eq!(try_flush_uploads().err(), Some("image upload batch busy"));
+    drop(batch);
+}
+
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
 /// slices, one slice per frame (a change is seen within SLICES frames).
 const SLICES: usize = 8;
