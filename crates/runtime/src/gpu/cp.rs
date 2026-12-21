@@ -10442,6 +10442,12 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                             // A written resource: MEM's storage view instead (leased writable).
                             if d.ps.writable.get(slot).copied().unwrap_or(false) {
                                 let Some(p) = super::images::prepare_native_storage(&t) else {
+                                    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    if n <= 4 || n.is_power_of_two() {
+                                        let why = super::images::prepare_native_storage_dry(&t, None, false).err();
+                                        crate::info!("native gfx replace: storage view refused ({n}x) T# {:#x} {}x{} format {}: dry {:?}", t.base, t.width, t.height, t.format, why);
+                                    }
                                     return crate::native_vm::gfx_shadow::early_view("storage view not prepared", &t);
                                 };
                                 d.storage.push(p);

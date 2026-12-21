@@ -6789,7 +6789,20 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
         || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
         || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
         || (!explicit_dcc && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
-        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) { return Err("target optimal ownership or class"); }
+        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) {
+        // Which condition, for the refusal census (logged once per shape and cause).
+        let why = if !(gfx11 || gfx12) { if img.write_gen == 0 { "target optimal: never written by storage" } else { "target optimal: mip generations differ" } }
+            else if key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1 || key.ty3d || key.cube { "target optimal: shape" }
+            else if img.source.is_some() || !img.gpu_written || img.overwritten { "target optimal: CPU source or overwritten" }
+            else if !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 { "target optimal: partial GPU ownership" }
+            else if !explicit_dcc { "target optimal: metadata present without explicit DCC" }
+            else { "target optimal: explicit DCC class" };
+        static SEEN: Mutex<Option<std::collections::HashSet<(ImageKey, &'static str)>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert((ImageKey { base: 0, ..key }, why)) {
+            crate::info!("image export: {why}: {key:?} write_gen {} mip_gens {:?} meta_now {:?} explicit_dcc {explicit_dcc}", img.write_gen, img.mip_gens, im.meta_now.get(&key));
+        }
+        return Err("target optimal ownership or class");
+    }
     let view_desc = hal::ViewDesc {
         format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
         range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
@@ -7485,6 +7498,20 @@ fn collect_native_draw_images(
             })
         } else { Err("dry lookup not needed") };
         if generic_mips || complete_mip_chain || volume_pure_hit { pure_hit?; }
+        // A refresh or fast clear pending on an overlapping image changes nothing translated
+        // samples when its own dry lookup for this exact T# is an action-free exact hit on the
+        // sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is itself
+        // used, and it stays reserved to the ticket (`sample_owners`). Its ordered or
+        // translated-equivalent proof is still required below.
+        let overlap_actions_ok = other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+            && im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.native_overlap_span())
+                && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)))
+            && im.lookup(&ImageKey { format: sample.view_key.0, ..sample.key }, false) == Some((sample.key, "exact"))
+            && if needs_dry { pure_hit.is_ok() } else {
+                let selected = im.map.get(&sample.key).ok_or("sample missing after prepare")?.image;
+                sample.dry_lookup.is_ok_and(|(t, want)| im.dry_sample_lookup(&t, super::FRAMES.load(Ordering::Relaxed), want)
+                    .is_ok_and(|(view, image, _)| view == sample.view && image == selected))
+            };
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
             if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
@@ -7535,11 +7562,16 @@ fn collect_native_draw_images(
             } else if !same_lookup {
                 Some((other, "translated lookup selects another image"))
             } else {
+                // A refresh or fast clear pending on an overlapping image changes nothing translated
+                // samples when its own dry lookup for this exact T# is an action-free exact hit on
+                // the sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is
+                // itself used, and it stays reserved to the ticket (`sample_owners`). Its ordered
+                // or translated-equivalent proof below is still required.
                 im.map.values().find_map(|image| {
                     if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
-                    let why = if im.refreshing.contains_key(&image.key) {
+                    let why = if im.refreshing.contains_key(&image.key) && !overlap_actions_ok {
                         "overlapping image refresh pending"
-                    } else if im.pending_clears.contains_key(&image.key) {
+                    } else if im.pending_clears.contains_key(&image.key) && !overlap_actions_ok {
                         "overlapping image fast clear pending"
                     } else if image.gpu_written && !native_overlap_ordered(tex, image) && !equivalent_hit(image) {
                         if is_depth(image.key.format) { "overlapping depth image lacks ordered proof" }
@@ -19622,6 +19654,8 @@ mod export_lease_tests {
         assert_eq!(lease.sampled_backings.len(), 1);
         assert_eq!(lease.sampled_backings[0].id, sample.id);
         unsafe { lease.cancel() }.unwrap();
+        // Translated's dry lookup here is not action-free (it would create the view), so the
+        // pending clear on the overlapping array still refuses (R2 09:13).
         with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
         with(|im| { im.pending_clears.remove(&array_key); });
@@ -19683,9 +19717,17 @@ mod export_lease_tests {
         assert_eq!(with(|im| im.dry_sample_lookup(&sample_tex, 0, None)).err(), Some("dry lookup needs fast clear"));
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample pending clear"));
         with(|im| { im.pending_clears.remove(&sample_key); });
+        // R2 09:13: a fast clear pending on the unsequenced sibling does not change translated's
+        // action-free exact hit of the sample, so native admits it, holding the sibling reserved
+        // until the lease ends; the clear stays pending and neither image changes.
         with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
-        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
-        with(|im| { im.pending_clears.remove(&array_key); });
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert!(lease::key_reserved(&array_key) && lease::key_reserved(&sample_key));
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!lease::key_reserved(&array_key));
+        with(|im| { assert!(im.pending_clears.contains_key(&array_key)); im.pending_clears.remove(&array_key); });
+        assert_eq!(with(|im| im.diagnostic_read(array_key, 0, 0, false, false)).unwrap().1, sibling_before);
+        assert_eq!(with(|im| im.diagnostic_read(sample_key, 0, 0, false, false)).unwrap().1, sample_before);
         // A token from a repairing lookup cannot qualify the new route, even
         // if the same allocation is a pure hit by the time it is exported.
         let mut repaired = prepare_native_sample(&sample_tex, None).unwrap();
@@ -19820,8 +19862,13 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         assert_eq!(read_sibling(), sibling_before);
         assert_eq!(with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1, before);
+        // A pending fast clear on the sibling leaves translated's exact dry hit unchanged: admitted,
+        // with the sibling reserved for the lease (R2 09:13).
         with(|im| { merge_clear(&mut im.pending_clears, sibling_key, 0x1234, Some(0), 0); });
-        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert!(lease::key_reserved(&sibling_key));
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(read_sibling(), sibling_before);
         with(|im| { im.pending_clears.remove(&sibling_key); });
     }
 
