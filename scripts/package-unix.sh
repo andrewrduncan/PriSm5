@@ -53,7 +53,7 @@ python="$(command -v python3)"
 
 if [ "$os" = macos ]; then
   ui_target=aarch64-apple-darwin
-  game_target=x86_64-apple-darwin
+  game_target=aarch64-apple-darwin  # native arm64: the title's code runs recompiled (crates/recomp), no Rosetta
   game_features=(--features metal)
 else
   ui_target=x86_64-unknown-linux-gnu

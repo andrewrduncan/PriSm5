@@ -159,7 +159,7 @@ jobs:
           clean: true
       - name: Rust targets
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add aarch64-apple-darwin
           rustc --version
       - name: Signing (a release, with the Mac mini's Developer ID keychain when it has one)
         if: env.IS_TAG == 'true'

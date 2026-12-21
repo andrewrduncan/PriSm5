@@ -32,7 +32,7 @@ def heartbeats(log):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--app', required=True)
-    p.add_argument('--bin', default=str(Path.home() / 'Projects/PriSm5/target-mac-metal/x86_64-apple-darwin/release/prism5'))
+    p.add_argument('--bin', default=str(Path.home() / 'Projects/PriSm5/target/release/prism5'))
     p.add_argument('--home', help='XDG_DATA_HOME for the run (the save lives there)')
     p.add_argument('--pristine', help='a directory rsynced over --home before the launch')
     p.add_argument('--runs', default=str(Path.home() / '.cache/PriSm5/linux-runs'))
