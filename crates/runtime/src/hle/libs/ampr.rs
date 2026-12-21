@@ -1205,7 +1205,10 @@ fn amm_map_current(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direc
     // A direct mapping can replace its destination and map the new physical
     // range under one guard, including both sets of aliases.
     let (runs, pooled) = {
-        let _after = crate::mem::releases_after_the_lock();
+        // A direct replacement commits under this guard. Drop the destination's
+        // alias references during unmap so the commit can reuse its alias slot.
+        // For an allocated replacement, the unmap scope ends before commit.
+        let _after = direct.is_none().then(crate::mem::releases_after_the_lock);
         let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| {
             let owned = owned_intersections(a, va, size);
             amm_mapping_tickets(m, &[(va, size)], owned.map(|(_, phys, len, _)| (phys, len))
@@ -1285,7 +1288,6 @@ fn direct_pieces(m: &mem::MemState, va: u64, size: u64) -> Result<Vec<(u64, u64,
 
 /// Remap moves the pages of `src` to `dst`; an alias (MultiMap) maps them at `dst` too.
 fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool) -> Result<(), i32> {
-    let _after = crate::mem::releases_after_the_lock();
     let (mut m, pieces) = mem::lock_image_mapping_plan(|m| direct_pieces(m, src, size), |m, pieces| {
         let Ok(pieces) = pieces else { return gpu_backend::TicketSet::default(); };
         let owned = owned_intersections(a, dst, size);
@@ -1293,6 +1295,8 @@ fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool)
             .chain(pieces.iter().map(|&(_, phys, len, _)| (phys, len))))
     });
     let pieces = pieces?;
+    // Release the old destination aliases before its new mapping is committed
+    // under this same mapping guard.
     amm_unmap_locked(a, &mut m, dst, size, false)?;
     history::note(if alias { "alias made" } else { "moved to here" }, dst, size, src);
     if !alias {
@@ -1453,6 +1457,32 @@ mod amm_record_tests {
         let mut m = MEM.lock();
         assert!(prt_unbacked(&m, va, PAGE));
         m.unmap_range(va, va + PAGE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "isolated CPU guest mapping fixture; run with DS_SECTIONS=1"]
+    fn direct_replacements_keep_adjacent_amm_aliases_in_one_slot() {
+        mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        let prot = 0x33;
+        let (va, phys) = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, 4 * PAGE, PAGE, mem::TITLE_END).unwrap();
+            let phys = m.dmem_allocate(0, mem::DMEM_SIZE, 4 * PAGE, PAGE, 0).unwrap();
+            for page in [0, 1, 3] {
+                m.map(va + page * PAGE, PAGE, VmaKind::Direct, amm_prot(prot), phys + page * PAGE, 0, "AMM alias test").unwrap();
+            }
+            (va, phys)
+        };
+        let slot = crate::sections::alias_slot_for(va, 2 * PAGE).expect("initial adjacent alias slot");
+        amm_map(&mut a, va, PAGE, 0, prot, Some(phys + 2 * PAGE)).unwrap();
+        assert_eq!(crate::sections::alias_slot_for(va, 2 * PAGE), Some(slot));
+        assert_eq!(MEM.lock().find(va).unwrap().phys, phys + 2 * PAGE);
+        amm_remap(&mut a, va, va + 3 * PAGE, PAGE, prot, true).unwrap();
+        assert_eq!(crate::sections::alias_slot_for(va, 2 * PAGE), Some(slot));
+        assert_eq!(MEM.lock().find(va).unwrap().phys, phys + 3 * PAGE);
     }
 
     /// Fixed records keep their fields in 16 bytes (the highest address APR accepts included).
