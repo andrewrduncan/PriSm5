@@ -1018,6 +1018,40 @@ mod tests {
     }
 
     #[test]
+    fn dcc_layout_consensus_requires_effective_metadata_alignment() {
+        // For a *qualified* zero-swizzle binding, addrlib requires its
+        // metadata address to be aligned to the metadata block. Enumerate
+        // every topology and retain only those consistent with all such
+        // bindings. This fixture does not establish guest provenance.
+        let base_and_size = [
+            (0x3ac3f8000u64, 3840, 2160, 3),
+            (0x3ac422000u64, 2560, 1440, 3),
+            (0x3ac413000u64, 2560, 1440, 2),
+        ];
+        let candidates = |bindings: &[(u64, u32, u32, u32)]| {
+            let mut results = Vec::new();
+            for pipes in 0..=6 {
+                for interleave in 8..=11 {
+                    let layouts: Option<Vec<_>> = bindings.iter().map(|&(base, w, h, bpp)| {
+                        let layout = dcc_r_x_2d_layout(w, h, bpp, true, pipes, interleave)?;
+                        (base % layout.block_bytes == 0).then_some(layout)
+                    }).collect();
+                    if let Some(layouts) = layouts { results.push(layouts); }
+                }
+            }
+            results
+        };
+        let ambiguous = candidates(&base_and_size[..1]);
+        assert!(ambiguous.iter().any(|layouts| layouts != &ambiguous[0]));
+        let agreed = candidates(&base_and_size);
+        assert!(agreed.len() > 1); // no claim of a unique topology
+        assert!(agreed.iter().all(|layouts| layouts == &agreed[0]));
+        assert_eq!(agreed[0].iter().map(|layout| layout.bytes).collect::<Vec<_>>(),
+            [0x48000, 0x1e000, 0xf000]);
+        assert!(candidates(&[(0x3100, 256, 256, 3)]).is_empty());
+    }
+
+    #[test]
     fn dcc_register_and_descriptor_layout_agree() {
         let topology = DccGuestTopology::from_guest_non_rb_plus_addr_config(4).unwrap();
         let cb = |attrib, attrib3, control| dcc_layout_from_color_regs(0x382e50000, 0x3ac3f8000, 0x1004_0730, attrib,
