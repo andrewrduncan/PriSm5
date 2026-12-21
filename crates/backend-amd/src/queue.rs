@@ -433,6 +433,18 @@ pub fn wait_any(dev: &Device, points: &[(u32, u64)], timeout: Duration) -> Resul
     }
 }
 
+/// Poll whether the kernel has a fence at the timeline point an IB will wait
+/// on. A Vulkan queue submit may return before its deferred kernel submit.
+pub fn timeline_point_available(dev: &Device, mut handle: u32, mut point: u64) -> bool {
+    let mut first = 0;
+    // SAFETY: live handle, one element at each pointer, and an immediate absolute deadline.
+    let status = unsafe {
+        (dev.drm.f.amdgpu_cs_syncobj_timeline_wait)(dev.dev, &mut handle, &mut point, 1, monotonic_ns(),
+            drm::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, &mut first)
+    };
+    status == 0
+}
+
 impl Queue {
     pub fn handle(&self) -> QueueHandle {
         QueueHandle { dev: self.dev.clone(), ctx: self.ctx, syncobj: self.syncobj }

@@ -131,6 +131,7 @@ pub const CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL: u32 = 0x09;
 /// `drmSyncobjTimelineWait` flags.
 pub const SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1 << 0;
 pub const SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
+pub const SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE: u32 = 1 << 2;
 
 /// `amdgpu_cs_query_reset_state2` flags.
 pub const CTX_QUERY2_FLAGS_RESET: u64 = 1 << 0;

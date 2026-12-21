@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 /// Vulkan hears of a native piece's writes through `gpu_wrote` (GTAHELP, §15 (3)), and its
 /// receipt completes the piece's list.
 const VULKAN_GPU_WROTE: bool = true;
+const CP_PENDING_EFFECTS: &str = "native CP is still waiting for Vulkan effects";
 
 #[derive(Debug)]
 enum NativePieceError {
@@ -56,6 +57,8 @@ pub trait Routed: Backend {
     fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String>;
     /// Imports another API's timeline fd (kept by the caller) for `after`.
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String>;
+    /// Polls the imported timeline for a fence already installed by the kernel.
+    fn timeline_point_available(&self, _handle: u32, _point: u64) -> bool { false }
     /// Queue `q`'s timeline as an fd (the caller owns it); its tickets' seqs are its points.
     fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String>;
     fn native_image_backend(&self) -> Option<&NativeBackend> { None }
@@ -76,6 +79,9 @@ impl Routed for NativeBackend {
     }
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
         NativeBackend::import_timeline(self, fd)
+    }
+    fn timeline_point_available(&self, handle: u32, point: u64) -> bool {
+        NativeBackend::timeline_point_available(self, handle, point)
     }
     fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
         NativeBackend::timeline_fd(self, q)
@@ -283,6 +289,7 @@ pub struct Composite {
     stages: Stages,
     cp_pieces: bool,
     uniform_fills: bool,
+    cp_published_edge: bool,
     /// `DS_COMPOSITE_EDGES=barrier`: an edge only where a barrier or completion item needs one;
     /// otherwise (the default) at every change of backend.
     edges_all: bool,
@@ -314,7 +321,8 @@ impl Composite {
         let gpu = GpuEdges::open(native);
         let cp_pieces = crate::mem::env_is("DS_NATIVE_CP_PIECES", "1");
         let uniform_fills = cp_pieces && crate::mem::env_is("DS_NATIVE_CP_UNIFORM_FILLS", "1");
-        Self { native, vulkan, stages, gpu, cp_pieces, uniform_fills, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
+        let cp_published_edge = cp_pieces && crate::mem::env_is("DS_NATIVE_CP_PUBLISHED_EDGE", "1");
+        Self { native, vulkan, stages, gpu, cp_pieces, uniform_fills, cp_published_edge, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -568,12 +576,48 @@ impl Composite {
         Ok(())
     }
 
-    fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), NativePieceError> {
+    /// A previously published main-queue point can order the raw CP packet
+    /// once Exec's CPU actions, tracked writes and other queue waits are clear.
+    fn cp_published_wait(&self, ticket: Ticket) -> Option<(u32, u64)> {
+        let gpu = self.gpu.as_ref()?;
+        if !self.cp_published_edge || ticket.queue == QueueId::GLOBAL || ticket.queue.is_raw_receipt()
+            || ticket.queue == crate::gpu::native_gfx::PIECE_RECEIPT_QUEUE
+            || !crate::gpu::vk::try_ctx().is_some_and(|ctx| ctx.image_export)
+            || !crate::gpu::exec::queued_image_handoff_ready(ticket.seq)
+        {
+            return None;
+        }
+        let (handle, point) = gpu.native_wait_on_vulkan(ticket.seq, crate::gpu::exec::submitted_seq())?;
+        self.native.timeline_point_available(handle, point).then_some((handle, point))
+    }
+
+    fn cp_effect_refusal(&self, t: Ticket) -> crate::gpu::flipvk::CpDisposition {
+        use crate::gpu::flipvk::{self, CpDisposition};
+        if !flipvk::cp_refusal_detail() {
+            CpDisposition::PendingVulkanEffects
+        } else if self.gpu.is_none() || t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt()
+            || t.queue == crate::gpu::native_gfx::PIECE_RECEIPT_QUEUE
+            || !crate::gpu::vk::try_ctx().is_some_and(|c| c.image_export)
+        {
+            CpDisposition::VulkanNoGpuEdge
+        } else {
+            crate::gpu::exec::cp_handoff_disposition(t.seq)
+        }
+    }
+
+    fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)], cp_after: Option<Ticket>) -> Result<(Ticket, Option<Ticket>), NativePieceError> {
         // Held from the descriptor snapshot through submission and `gpu_wrote`.
         let _x = self.exclusion.lock();
         if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
             return Err(NativePieceError::Terminal(QueueError::Submit("device already lost".into())));
         }
+        // The first probe ran under the lane lock. Revalidate after excluding
+        // recording on other Composite lanes before passing any wait to AMD.
+        let cp_wait = cp_after.filter(|&t| !self.vulkan.done(t)).map(|t| {
+            if !after.is_empty() { return Err(NativePieceError::Refused(CP_PENDING_EFFECTS.into())); }
+            self.cp_published_wait(t).ok_or_else(|| NativePieceError::Refused(CP_PENDING_EFFECTS.into()))
+        }).transpose()?;
+        let after = cp_wait.as_ref().map_or(after, std::slice::from_ref);
         if !after.is_empty() {
             let main_submitted = crate::gpu::exec::submitted_seq();
             for &(handle, point) in after {
@@ -697,6 +741,11 @@ impl Composite {
                 self.counts.image_alias.fetch_add(1, Relaxed);
                 return Err(format!("raw buffer range aliases an image after making it current: {why}"));
             }
+            if let Some(t) = cp_after.filter(|_| cp_wait.is_some()) {
+                if self.cp_published_wait(t) != cp_wait && !self.vulkan.done(t) {
+                    return Err(CP_PENDING_EFFECTS.into());
+                }
+            }
             let mut registered = union.clone();
             registered.extend_from_slice(&descriptor_reads.borrow());
             registered.sort_unstable();
@@ -760,6 +809,9 @@ impl Composite {
                 return Err(NativePieceError::Terminal(error));
             }
         };
+        if cp_wait.is_some() {
+            self.counts.gpu_edges.fetch_add(1, Relaxed);
+        }
         writes.extend(ordering);
         if let Some(pending) = reservation {
             self.counts.reported_writes.fetch_add(writes.len() as u64, Relaxed);
@@ -1027,21 +1079,13 @@ impl Backend for Composite {
         for Piece { mut side, cp: cp_piece, typed_mip, nodes, .. } in pieces {
             let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(nodes) };
             let mut after: Vec<(u32, u64)> = Vec::new();
-            if let Some(t) = lane.last_vulkan_effects.filter(|&t| cp_piece && !self.vulkan.done(t)) {
+            let pending = lane.last_vulkan_effects.filter(|&t| cp_piece && !self.vulkan.done(t));
+            let cp_after = pending.filter(|&t| !typed_mip && self.cp_published_wait(t).is_some());
+            if let Some(t) = pending.filter(|_| cp_after.is_none()) {
                 // Vulkan's GPU fence can signal before CPU writeback and guest
                 // effects. Keep this piece on Vulkan until those have retired.
                 // An unpublished CPU signal cannot safely enter the native ioctl.
-                use crate::gpu::flipvk::{self, CpDisposition};
-                let reason = if !flipvk::cp_refusal_detail() {
-                    CpDisposition::PendingVulkanEffects
-                } else if self.gpu.is_none() || t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt()
-                    || !crate::gpu::vk::try_ctx().is_some_and(|c| c.image_export)
-                {
-                    CpDisposition::VulkanNoGpuEdge
-                } else {
-                    crate::gpu::exec::cp_handoff_disposition(t.seq)
-                };
-                flipvk::cp_piece(&piece, reason);
+                crate::gpu::flipvk::cp_piece(&piece, self.cp_effect_refusal(t));
                 side = Side::Vulkan;
             }
             let holds_barrier = cp_piece || piece.work().iter().any(|w| barrier(&w.node.op));
@@ -1079,7 +1123,7 @@ impl Backend for Composite {
                     let t = self.submit_vulkan(q, piece);
                     (Side::Vulkan, t, (Side::Vulkan, t))
                 }
-                Side::Native => match if typed_mip { self.submit_native_mip(q, &piece, &after) } else { self.submit_native(q, &piece, &after) } {
+                Side::Native => match if typed_mip { self.submit_native_mip(q, &piece, &after) } else { self.submit_native(q, &piece, &after, cp_after) } {
                     Ok((t, receipt)) => {
                         if cp_piece {
                             crate::gpu::flipvk::cp_piece(&piece, crate::gpu::flipvk::CpDisposition::Native);
@@ -1098,7 +1142,9 @@ impl Backend for Composite {
                         }
                         if cp_piece {
                             use crate::gpu::flipvk::CpDisposition;
-                            let reason = if e.starts_with("raw buffer range aliases an image") {
+                            let reason = if e == CP_PENDING_EFFECTS {
+                                CpDisposition::PendingVulkanEffects
+                            } else if e.starts_with("raw buffer range aliases an image") {
                                 CpDisposition::image_alias(&e)
                             } else if e.starts_with("native access mapping") || e.starts_with("native access contains a physical alias") {
                                 CpDisposition::Mapping
@@ -1428,13 +1474,18 @@ mod tests {
         };
         // A Vulkan-to-native batch edge could already have consumed this
         // lane's Vulkan tail, while its deferred CPU effects are still pending.
+        let pending = Ticket { queue: q, seq: 1 };
         {
             let lane = composite.lane(q);
             let mut lane = lane.lock();
             lane.last = Some((Side::Native, false));
-            lane.last_vulkan_effects = Some(Ticket { queue: q, seq: 1 });
+            lane.last_vulkan_effects = Some(pending);
         }
         composite.submit(q, list());
+        assert_eq!(*EVENTS.lock(), ["vulkan submit 2 nodes 1 items"]);
+        composite.cp_published_edge = true;
+        assert!(matches!(composite.submit_native(q, &list(), &[], Some(pending)),
+            Err(NativePieceError::Refused(reason)) if reason == CP_PENDING_EFFECTS));
         assert_eq!(*EVENTS.lock(), ["vulkan submit 2 nodes 1 items"]);
         vulkan.done_upto.store(1, Relaxed);
         EVENTS.lock().clear();
@@ -1484,7 +1535,7 @@ mod tests {
         assert_eq!(pieces[1].nodes, 1..2);
         assert_eq!(pieces[1].side, Side::Native);
         assert_eq!(pieces[3].side, Side::Vulkan);
-        let result = composite.submit_native(q, &list.slice(1..2), &[]);
+        let result = composite.submit_native(q, &list.slice(1..2), &[], None);
         assert!(matches!(result, Err(NativePieceError::Refused(reason)) if reason.contains("differs from its receipt")));
         assert_eq!(native.next.load(Relaxed), 0);
     }
@@ -1516,7 +1567,7 @@ mod tests {
         for (result, reason) in [(WaitResult::Timeout, "Timeout"), (WaitResult::Failed, "Failed")] {
             *vulkan.wait_result.lock() = result;
             EVENTS.lock().clear();
-            let error = c.submit_native(QueueId(0), &list(), &[]).unwrap_err();
+            let error = c.submit_native(QueueId(0), &list(), &[], None).unwrap_err();
             assert!(matches!(error, NativePieceError::Refused(why) if why.contains(reason)));
             assert_eq!(*EVENTS.lock(), ["vulkan wait 9"]);
         }
@@ -1524,7 +1575,7 @@ mod tests {
         assert_eq!(c.counts.read_wait_failed.load(Relaxed), 1);
         *vulkan.wait_result.lock() = WaitResult::Complete;
         EVENTS.lock().clear();
-        assert!(c.submit_native(QueueId(0), &list(), &[]).is_ok());
+        assert!(c.submit_native(QueueId(0), &list(), &[], None).is_ok());
         assert_eq!(*EVENTS.lock(), ["vulkan wait 9", "vulkan current 0x4000", "vulkan wait 9", "vulkan current 0x2000", "vulkan wait 9", "vulkan current 0x2000", "native submit 4 nodes 1 items"]);
     }
 
@@ -1541,9 +1592,9 @@ mod tests {
         assert_eq!(gpu.native_wait_on_vulkan(9, 10), Some((7, 9)));
 
         let future = crate::gpu::exec::submitted_seq() + 1;
-        let error = composite.submit_native(QueueId(0), &list(), &[(7, future)]).unwrap_err();
+        let error = composite.submit_native(QueueId(0), &list(), &[(7, future)], None).unwrap_err();
         assert!(matches!(error, NativePieceError::Refused(message) if message.contains("unpublished Vulkan GPU wait")));
-        assert!(composite.submit_native(QueueId(0), &list(), &[(8, 0)]).is_err());
+        assert!(composite.submit_native(QueueId(0), &list(), &[(8, 0)], None).is_err());
         assert_eq!(native.next.load(Relaxed), 0);
         assert!(EVENTS.lock().is_empty());
     }
@@ -1562,11 +1613,11 @@ mod tests {
             builder.push(node(Op::Release(release)), &|_| 0).unwrap();
             builder.take(None).0
         };
-        let error = composite.submit_native(QueueId(0), &list(base + 60), &[]).unwrap_err();
+        let error = composite.submit_native(QueueId(0), &list(base + 60), &[], None).unwrap_err();
         assert!(matches!(error, NativePieceError::Refused(reason) if reason.contains("registered shader code")));
         assert!(EVENTS.lock().is_empty());
         assert_eq!(composite.counts.shader_code_write.load(Relaxed), 1);
-        assert!(composite.submit_native(QueueId(0), &list(base + 64), &[]).is_ok());
+        assert!(composite.submit_native(QueueId(0), &list(base + 64), &[], None).is_ok());
         assert_eq!(native.next.load(Relaxed), 1);
     }
 

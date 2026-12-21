@@ -2114,6 +2114,95 @@ fn gfx_cp_after_vulkan_host_effects() {
     unsafe { radv.device.destroy_semaphore(timeline, None) };
 }
 
+#[test]
+#[ignore = "GPU: Vulkan transfer followed by native GFX DMA on the published kernel fence"]
+fn gfx_cp_after_published_vulkan_transfer() {
+    use ash::{ext, khr};
+    use backend_amd::queue::{ImportedBuf, ImportedSyncobj, timeline_point_available};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Instant;
+
+    const BYTES: u64 = 64 << 10;
+    const WORDS: [u32; 2] = [0x1234_5678, 0xa5b6_c7d8];
+    let radv = radv_with(&[ext::external_memory_dma_buf::NAME, khr::external_memory_fd::NAME, khr::external_semaphore_fd::NAME]);
+    let vkd = &radv.device;
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+    let buffer = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(BYTES)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST).push_next(&mut external), None) }.unwrap();
+    let req = unsafe { vkd.get_buffer_memory_requirements(buffer) };
+    let mp = unsafe { radv.instance.get_physical_device_memory_properties(radv.pd) };
+    let memory_type = (0..mp.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0
+        && mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).unwrap();
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+    let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+        .memory_type_index(memory_type).push_next(&mut export).push_next(&mut dedicated), None) }.unwrap();
+    unsafe { vkd.bind_buffer_memory(buffer, memory, 0).unwrap() };
+    let fd = unsafe { khr::external_memory_fd::Device::new(&radv.instance, vkd).get_memory_fd(
+        &vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle)).map(|fd| OwnedFd::from_raw_fd(fd)) }.unwrap();
+    let source = ImportedBuf::import(&dev, fd.as_raw_fd()).unwrap();
+
+    let opaque = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(opaque);
+    let ready = unsafe { vkd.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty).push_next(&mut export), None) }.unwrap();
+    let fd = unsafe { khr::external_semaphore_fd::Device::new(&radv.instance, vkd).get_semaphore_fd(
+        &vk::SemaphoreGetFdInfoKHR::default().semaphore(ready).handle_type(opaque)).map(|fd| OwnedFd::from_raw_fd(fd)) }.unwrap();
+    let point = ImportedSyncobj::import(&dev, fd.as_raw_fd()).unwrap();
+    assert!(!timeline_point_available(&dev, point.handle, 1), "unsubmitted point was available");
+
+    let dest = GpuBuf::new(&dev, BYTES + 4096, false, false).unwrap();
+    dest.write(0, &vec![0; BYTES as usize + 8]);
+    let mut native = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+    let mut commands = ib(&dev);
+    commands.acquire_inv();
+    commands.dma_copy(source.va, dest.va, BYTES);
+    commands.acquire_inv();
+    commands.release(dest.va + BYTES, Some(1), false, true);
+
+    let pool = unsafe { vkd.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(0), None) }.unwrap();
+    let queue = unsafe { vkd.get_device_queue(0, 0) };
+    unsafe {
+        let cbs = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap();
+        let cmd = cbs[0];
+        vkd.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+        for (i, word) in WORDS.into_iter().enumerate() {
+            vkd.cmd_fill_buffer(cmd, buffer, i as u64 * BYTES / 2, BYTES / 2, word);
+        }
+        let release = vk::BufferMemoryBarrier::default().buffer(buffer).size(BYTES)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).src_queue_family_index(0).dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL);
+        vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(), &[], &[release], &[]);
+        vkd.end_command_buffer(cmd).unwrap();
+        let signals = [ready];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&[1]);
+        let submit = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&signals).push_next(&mut timeline);
+        vkd.queue_submit(queue, &[submit], vk::Fence::null()).unwrap();
+    }
+    let start = Instant::now();
+    while !timeline_point_available(&dev, point.handle, 1) {
+        assert!(start.elapsed() < Duration::from_secs(2), "Vulkan fence never became available");
+        std::thread::yield_now();
+    }
+    let ticket = native.submit(&mut commands, &[(point.handle, 1)], source.bo_list()).expect("native GFX DMA");
+    assert!(native.wait(ticket.seq, Duration::from_secs(2)).unwrap(), "native DMA did not retire");
+    assert_eq!(dest.read_u64(BYTES), 1, "native EOP label missing");
+    for i in (0..BYTES).step_by(8) {
+        let word = u64::from(WORDS[(2 * i / BYTES) as usize]);
+        assert_eq!(dest.read_u64(i), word | word << 32, "native read at {i:#x}");
+    }
+    assert!(dev.new_fault().is_none(), "VM fault");
+    unsafe {
+        vkd.destroy_command_pool(pool, None);
+        vkd.destroy_semaphore(ready, None);
+        vkd.destroy_buffer(buffer, None);
+        vkd.free_memory(memory, None);
+    }
+    eprintln!("published Vulkan timeline: native verified {BYTES} bytes and EOP");
+}
+
 /// The appended compute table must not displace guest workgroup IDs. Every
 /// pixel contains its unique 2D index, with the unused allocation tail intact.
 #[test]

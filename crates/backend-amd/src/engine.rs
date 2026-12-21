@@ -652,6 +652,12 @@ impl NativeBackend {
         Ok(h)
     }
 
+    /// Poll an imported timeline before giving it to an IB that must not wait
+    /// for the submitting API to publish the point.
+    pub fn timeline_point_available(&self, handle: u32, point: u64) -> bool {
+        crate::queue::timeline_point_available(&self.dev, handle, point)
+    }
+
     /// Guest queue `q`'s timeline as an fd (its tickets' seqs are its points; the caller owns
     /// and closes the fd): what another API imports to wait on native work GPU-side.
     pub fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
