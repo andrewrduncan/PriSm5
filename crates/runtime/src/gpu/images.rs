@@ -7474,9 +7474,9 @@ fn collect_native_draw_images(
         let complete_mip_chain = native_rgba16f_four_mip_storage_chain(before);
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(sample.key);
         let generic_mips = gfx11_r32_float_mip_class(c, sample.key);
-        let needs_dry = generic_mips || complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
-            && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())
-                && !native_overlap_ordered(before, i) && native_overlap_needs_dry(before, i));
+        // R2 09:13 (§17 (1)): any GPU-owned overlap of a colour sample is decided by translated's
+        // own dry lookup for the exact T#, so it is always run then.
+        let needs_dry = generic_mips || complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none();
         let pure_hit = if needs_dry {
             let selected = before.image;
             sample.dry_lookup.and_then(|(t, want)| {
@@ -7534,6 +7534,12 @@ fn collect_native_draw_images(
                 Some((other, "CPU-sourced sample overlap"))
             } else if !same_lookup {
                 Some((other, "translated lookup selects another image"))
+            } else if direct_hit {
+                // Translated's dry lookup for this exact T# is an action-free exact hit on the
+                // sample's current backing and view: it reads these same bytes whatever the
+                // overlapping images hold or have pending. Every intersecting owner is reserved
+                // to the ticket (`sample_owners`), so none changes underneath.
+                None
             } else {
                 im.map.values().find_map(|image| {
                     if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
