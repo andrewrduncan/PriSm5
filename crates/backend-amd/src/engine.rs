@@ -255,6 +255,16 @@ pub struct NativeBackend {
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
 }
 
+/// Standalone CPU time by node kind (count, total), printed with the skip table.
+static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn time(kind: &'static str, d: Duration) {
+    let mut t = TIMES.lock().unwrap();
+    let e = t.entry(kind).or_insert((0, Duration::ZERO));
+    e.0 += 1;
+    e.1 += d;
+}
+
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
 #[derive(Default)]
 pub struct Skipped {
@@ -282,10 +292,16 @@ impl Skipped {
             let mut s = String::new();
             self.table(&mut s);
             eprintln!("native flip {n}: {s}");
+            let t = TIMES.lock().unwrap();
+            let mut v: Vec<_> = t.iter().collect();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let line: Vec<String> = v.iter().map(|(k, (c, d))| format!("{k} {c} in {:.0} ms ({:.1} ms/flip, {:.0} us each)", d.as_secs_f64() * 1e3, d.as_secs_f64() * 1e3 / n as f64, d.as_secs_f64() * 1e6 / (*c).max(1) as f64)).collect();
+            eprintln!("native flip {n} CPU time: {}", line.join("; "));
         }
     }
 
     fn table(&self, out: &mut String) {
+        // (Skip table; CPU timings print beside it.)
         use std::fmt::Write;
         let flips = self.flips.load(Ordering::Relaxed).max(1);
         let rows = self.rows.lock().unwrap();
@@ -583,7 +599,16 @@ impl NativeBackend {
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
+            let t0 = Instant::now();
             let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            if standalone {
+                let kind = match &work.node.op {
+                    Op::Draw(_) => "draw",
+                    Op::Dispatch(_) => "dispatch",
+                    _ => "other node",
+                };
+                time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
+            }
             if standalone && result.is_ok() {
                 // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
                 let vm = self.queues.vm();
@@ -849,7 +874,10 @@ impl NativeBackend {
             }));
             self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
         } else {
-            self.queues.submit_after(lane, &entries, cache, after)
+            let t0 = Instant::now();
+            let r = self.queues.submit_after(lane, &entries, cache, after);
+            time("queue submit", t0.elapsed());
+            r
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.table_submitted(result.as_ref().ok().copied());
