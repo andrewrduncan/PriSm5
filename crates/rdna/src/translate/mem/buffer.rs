@@ -323,7 +323,12 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
                     let h = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
                     e(tr.b.bitwise_or(u, None, pair[0], h))?
                 } else {
-                    pair[0]
+                    // An odd D16 component count writes only the low half
+                    // of the last VGPR. Hardware preserves its old high half.
+                    let old = tr.vreg(vd + k as u32)?;
+                    let high_mask = tr.u(0xffff0000);
+                    let high = e(tr.b.bitwise_and(u, None, old, high_mask))?;
+                    e(tr.b.bitwise_or(u, None, high, pair[0]))?
                 };
                 tr.set_vreg(vd + k as u32, w)?;
             }

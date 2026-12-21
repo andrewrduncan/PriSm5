@@ -12383,9 +12383,15 @@ pub(crate) mod tests {
         for (n, vd, s) in [
             ("buffer_load_format_d16_xyzw", 4, 0),
             ("buffer_load_format_d16_hi_x", 6, 0),
+            ("buffer_load_format_d16_x", 7, 0),
+            ("buffer_load_format_d16_xy", 8, 0),
+            ("buffer_load_format_d16_xyz", 9, 0),
             ("buffer_store_format_d16_xyzw", 4, 4),
             ("buffer_store_format_d16_x", 6, 4),
             ("buffer_store_format_d16_hi_x", 6, 4),
+            ("buffer_store_dword", 7, 4),
+            ("buffer_store_dword", 8, 4),
+            ("buffer_store_dwordx2", 9, 4),
         ] {
             words.extend(mubuf(op(MUBUF, n), 0, vd, s));
         }
