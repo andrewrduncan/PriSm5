@@ -5550,6 +5550,12 @@ fn native_storage_same_base_sibling(c: &super::vk::Ctx, im: &Images, key: ImageK
         || (key.format, key.width, key.height, key.layers, key.levels, key.ty3d, key.cube)
             != (hal::Format::R16G16B16A16_SFLOAT, 2560, 1440, 1, 1, false, false)
         || !native_storage_metadata_current(im, key, meta, repage) { return None; }
+    let meta_end = meta.base.checked_add(meta.span)?;
+    if im.meta_now.at(meta.base) != [key] || im.meta_reach(meta.base, meta_end, false) != [(meta.base, key, 0)]
+        || im.loose_fills.iter().any(|(&base, fill)| native_overlap(base, fill.len, meta.base, meta.span))
+        || im.pending_clears.values().any(|pending| (meta.base..meta_end).contains(&pending.0))
+        || im.cmask_meta.iter().any(|base| (meta.base..meta_end).contains(base))
+        || im.zero_clears.keys().any(|base| *base != meta.base && (meta.base..meta_end).contains(base)) { return None; }
     let img = im.map.get(&key)?;
     if !native_storage_current(c, img) || img.span > span { return None; }
     let mut overlaps = im.map.values().filter(|i| i.key != key && i.gpu_written
@@ -5559,6 +5565,7 @@ fn native_storage_same_base_sibling(c: &super::vk::Ctx, im: &Images, key: ImageK
     if overlaps.next().is_some() || sibling != (ImageKey { width: 64, height: 64, ..key })
         || other.source.is_some() || other.overwritten || other.mem.memory == img.mem.memory || other.image == img.image
         || other.span.max(other.bytes) > span || im.meta_now.get(&sibling).is_some_and(|v| v.0 != 0)
+        || im.meta_of.values().any(|(owner, _)| *owner == sibling)
         || [key, sibling].iter().any(|k| im.refreshing.contains_key(k) || im.pending_clears.contains_key(k)
             || im.placed.contains_key(k) || im.copied.contains_key(k))
         || im.overwrites_pending(&[key, sibling]) || pending_hit(&[key, sibling])
@@ -19451,6 +19458,17 @@ mod export_lease_tests {
         assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
         let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
         assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
+        let (extra_key, previous_binding) = with(|im| {
+            let extra = im.by_base[&target][0];
+            let previous = im.meta_now.get(&extra).copied();
+            im.meta_now.insert(extra, (meta, 0));
+            (extra, previous)
+        });
+        assert!(prepare_native_storage_with_dcc_sibling(&tex, meta_span).is_none(), "extra metadata reverse owner must refuse");
+        with(|im| {
+            im.meta_now.remove(&extra_key);
+            if let Some(previous) = previous_binding { im.meta_now.insert(extra_key, previous); }
+        });
         let request = prepare_native_storage_with_dcc_sibling(&tex, meta_span).expect("exact dry sibling preparation");
         let requests = std::slice::from_ref(&request);
         for range in [(tex.base, 8), (meta, 8)] {
