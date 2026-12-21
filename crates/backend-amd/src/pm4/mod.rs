@@ -14,6 +14,7 @@ pub const fn pkt3(op: u32, count: u32) -> u32 {
 pub const NOP: u32 = 0x10;
 pub const DISPATCH_DIRECT: u32 = 0x15;
 pub const DISPATCH_INDIRECT: u32 = 0x16;
+pub const SET_BASE: u32 = 0x11;
 pub const WRITE_DATA: u32 = 0x37;
 pub const WAIT_REG_MEM: u32 = 0x3C;
 pub const COPY_DATA: u32 = 0x40;
@@ -199,6 +200,26 @@ impl Ib {
 
     /// The compute state and DISPATCH_DIRECT for one dispatch.
     pub fn dispatch(&mut self, d: &Dispatch) {
+        self.dispatch_state(d);
+        // FORCE_START_AT_000 added; the guest's other bits kept, CS_W32_EN (bit 15) included.
+        self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], d.initiator | 4]);
+    }
+
+    /// A dispatch whose group counts the GPU reads at `args` (three dwords) when it runs
+    /// (`d.groups` unused). `mec`: on a compute ring, which takes the address in the packet;
+    /// the graphics ring takes it as the dispatch-indirect base (radv's two forms).
+    pub fn dispatch_indirect(&mut self, d: &Dispatch, args: u64, mec: bool) {
+        self.dispatch_state(d);
+        if mec {
+            self.w.extend_from_slice(&[pkt3(DISPATCH_INDIRECT, 2) | SHADER_TYPE_CS, args as u32, (args >> 32) as u32, d.initiator | 4]);
+        } else {
+            // SET_BASE, base index 1: the dispatch-indirect base.
+            self.w.extend_from_slice(&[pkt3(SET_BASE, 2) | SHADER_TYPE_CS, 1, args as u32, (args >> 32) as u32]);
+            self.w.extend_from_slice(&[pkt3(DISPATCH_INDIRECT, 1) | SHADER_TYPE_CS, 0, d.initiator | 4]);
+        }
+    }
+
+    fn dispatch_state(&mut self, d: &Dispatch) {
         use reg::*;
         self.sh(COMPUTE_PGM_LO, &[(d.code_va >> 8) as u32, (d.code_va >> 40) as u32]);
         self.sh(COMPUTE_PGM_RSRC1, &[d.rsrc1, d.rsrc2]);
@@ -212,8 +233,6 @@ impl Ib {
         if !d.user.is_empty() {
             self.sh(COMPUTE_USER_DATA_0, &d.user);
         }
-        // FORCE_START_AT_000 added; the guest's other bits kept, CS_W32_EN (bit 15) included.
-        self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], d.initiator | 4]);
     }
 
     /// Pads to a multiple of `align` dwords (the kernel's IB size alignment) with header-only
@@ -231,6 +250,17 @@ pub const NOP_PAD: u32 = pkt3(NOP, 0x3fff);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_dispatch_forms() {
+        let d = Dispatch { code_va: 0x1_0000, rsrc1: 0, rsrc2: 0, rsrc3: 0, threads: [64, 1, 1], groups: [0; 3], tmpring: 0, user: Vec::new(), initiator: 1 };
+        let mut mec = Ib::new(false);
+        mec.dispatch_indirect(&d, 0x12_3456_7890, true);
+        assert_eq!(mec.w[mec.w.len() - 4..], [pkt3(DISPATCH_INDIRECT, 2) | SHADER_TYPE_CS, 0x3456_7890, 0x12, 5]);
+        let mut gfx = Ib::new(false);
+        gfx.dispatch_indirect(&d, 0x12_3456_7890, false);
+        assert_eq!(gfx.w[gfx.w.len() - 7..], [pkt3(SET_BASE, 2) | SHADER_TYPE_CS, 1, 0x3456_7890, 0x12, pkt3(DISPATCH_INDIRECT, 1) | SHADER_TYPE_CS, 0, 5]);
+    }
 
     #[test]
     fn cache_invalidation_scope() {

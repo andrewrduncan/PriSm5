@@ -340,7 +340,12 @@ fn to_component(v: u32, w: u32, num: Num) -> u32 {
         Num::Uint if w < 32 => v.min(mask),
         Num::Sint if w < 32 => (v as i32).clamp(-(1i32 << (w - 1)), (1i32 << (w - 1)) - 1) as u32,
         Num::Uint | Num::Sint => v,
-        Num::Unorm | Num::Srgb | Num::Uscaled => {
+        Num::Unorm => {
+            // Preserve the exact product before conversion to the integer component.
+            let k = ((1u64 << w) - 1) as f64;
+            (f(v).clamp(0.0, 1.0) as f64 * k).round_ties_even() as u32
+        }
+        Num::Srgb | Num::Uscaled => {
             let k = ((1u64 << w) - 1) as f32;
             (f(v).clamp(0.0, 1.0) * k).round_ties_even() as u32
         }
@@ -2710,7 +2715,7 @@ impl<'a, E: Env> Group<'a, E> {
                         for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
                             let h = if float { f32_to_half(f32::from_bits(vals[c])) as u32 } else { vals[c] & 0xFFFF };
                             let r = &mut self.waves[w].v[vd + k / 2][l];
-                            *r = if k % 2 == 0 { h } else { *r & 0xFFFF | h << 16 };
+                            *r = if k % 2 == 0 { *r & 0xFFFF_0000 | h } else { *r & 0xFFFF | h << 16 };
                             k += 1;
                         }
                         continue;
@@ -3188,6 +3193,18 @@ mod volume_tests {
     }
 
     #[test]
+    fn odd_d16_image_load_preserves_upper_half() {
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&[], &mut env, launch());
+        // R32_FLOAT, 1x1x2 volume, identity R component selection.
+        g.waves[0].s[..8].copy_from_slice(&[0, 22 << 20, 0, (10 << 28) | 0x924, 1, 0, 0, 0]);
+        g.waves[0].v[4] = [0xabcd_1234; 64];
+        // One selected channel, D16. The synthetic texel at z=0 is 2.0.
+        g.image(0, &ins(Enc::Mimg, (2 << 3) | (1 << 8), (4 << 8) | (1 << 31)), "image_load").unwrap();
+        assert_eq!(g.waves[0].v[4][0], 0xabcd_4000);
+    }
+
+    #[test]
     fn volume_sampling_interpolates_depth_and_rejects_nan_history() {
         for nan in [false, true] {
             let mut e = Volume { nan };
@@ -3334,6 +3351,17 @@ mod volume_tests {
         }
         drop(g);
         assert_eq!(env.0, [0xff, 0x80, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0x7f, 0xff]);
+    }
+
+    #[test]
+    fn unorm_store_rounds_the_exact_product() {
+        // Captured packed store value is just below the halfway point;
+        // f32 multiplication would round it to 641.5 and then to 642.
+        assert_eq!(to_component(0x3f20_8822, 10, Num::Unorm), 641);
+        assert_eq!(to_component(0x3f20_8823, 10, Num::Unorm), 642);
+        assert_eq!(to_component(0.5f32.to_bits(), 10, Num::Unorm), 512);
+        assert_eq!(to_component(0.5f32.to_bits(), 8, Num::Unorm), 128);
+        assert_eq!(to_component(f32::NAN.to_bits(), 10, Num::Unorm), 0);
     }
 
     /// Formatted-store components: integers saturate to the width, scaled formats store as

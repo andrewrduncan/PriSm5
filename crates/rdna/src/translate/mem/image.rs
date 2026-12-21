@@ -373,17 +373,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 };
                 halves.push(h);
             }
-            for (k, pair) in halves.chunks(2).enumerate() {
-                let v = if pair.len() == 2 {
-                    let k16 = tr.u(16);
-                    let hi = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
-                    e(tr.b.bitwise_or(u, None, pair[0], hi))?
-                } else {
-                    pair[0]
-                };
-                tr.set_vreg(vd + k as u32, v)?;
-            }
-            return Ok(());
+            return set_d16_load_results(tr, vd, &halves);
         }
         let mut k = 0;
         for c in 0..4 {
@@ -455,36 +445,6 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
-            if d16 {
-                // Enabled components packed as 16-bit halves, two per VGPR.
-                let mut halves = Vec::new();
-                for c in 0..4 {
-                    if dmask & (1 << c) == 0 {
-                        continue;
-                    }
-                    let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
-                    let h = match class {
-                        NumClass::Float => crate::translate::alu::f_to_half_sat(tr, x)?,
-                        _ => {
-                            let xu = tr.to_u(x)?;
-                            let m = tr.u(0xFFFF);
-                            e(tr.b.bitwise_and(u, None, xu, m))?
-                        }
-                    };
-                    halves.push(h);
-                }
-                for (k, pair) in halves.chunks(2).enumerate() {
-                    let v = if pair.len() == 2 {
-                        let k16 = tr.u(16);
-                        let hi = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
-                        e(tr.b.bitwise_or(u, None, pair[0], hi))?
-                    } else {
-                        pair[0]
-                    };
-                    tr.set_vreg(vd + k as u32, v)?;
-                }
-                return Ok(());
-            }
             write_result(tr, res)
         }
         "image_store" | "image_store_mip" => {

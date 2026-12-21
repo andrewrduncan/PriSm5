@@ -699,6 +699,10 @@ fn init_inner() -> Result<(), String> {
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
+        // (M7a GPU edges: the batch timeline exported, native timelines imported.)
+        if external_edges() && dev_has(ash::khr::external_semaphore_fd::NAME) && !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_semaphore_fd::NAME) {
+            dexts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+        }
         let has_fse = cfg!(windows) && surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
@@ -1594,7 +1598,13 @@ fn init_inner() -> Result<(), String> {
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("batch timeline semaphore: {e}"))?
+            // (Exportable for the native backend's GPU-side waits, M7a `DS_COMPOSITE_EDGES=gpu`.)
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let mut ci = vk::SemaphoreCreateInfo::default().push_next(&mut tci);
+            if external_edges() {
+                ci = ci.push_next(&mut export);
+            }
+            device.create_semaphore(&ci, None).map_err(|e| format!("batch timeline semaphore: {e}"))?
         };
         let cpu_done = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -3543,6 +3553,8 @@ impl Ctx {
         } else {
             Vec::new()
         };
+        let mut ws = ws;
+        ws.extend(self.external_waits());
         let t0 = std::time::Instant::now();
         let q = self.queue.lock();
         let t1 = std::time::Instant::now();
@@ -3596,6 +3608,7 @@ impl Ctx {
                 if let (Some(s), true) = (cq, b.3 > 0) {
                     w.push(vk::SemaphoreSubmitInfo::default().semaphore(s).value(b.3).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
                 }
+                w.extend(self.external_waits());
                 w
             })
             .collect();
@@ -3675,7 +3688,8 @@ impl Ctx {
     /// Submits command buffers that execute in order (binary semaphores).
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
-        let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
+        let mut ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
+        ws.extend(self.external_waits());
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         ss.extend(self.progress_signal());
@@ -3683,6 +3697,74 @@ impl Ctx {
         let result = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         if result.is_ok() { defer::digest::submitted(0, cmds, !wait.is_empty() || !signal.is_empty()); }
         result
+    }
+}
+
+/// Whether cross-backend edges wait on the GPU (M7a, `DS_COMPOSITE_EDGES=gpu`): the batch
+/// timeline is exported and other APIs' timelines are waited for by main-queue submissions.
+pub fn external_edges() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_COMPOSITE_EDGES").as_deref() == Ok("gpu"))
+}
+
+/// Other APIs' timeline points every main-queue submission waits for until they are signalled
+/// (one entry per timeline, its highest point).
+static EXTERNAL_WAITS: Mutex<Vec<(vk::Semaphore, u64)>> = Mutex::new(Vec::new());
+
+impl Ctx {
+    /// The main queue's batch timeline as an opaque fd (`external_edges` only; the caller owns it).
+    #[cfg(target_os = "linux")]
+    pub fn export_batches_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
+        use std::os::fd::FromRawFd;
+        if !external_edges() {
+            return Err("the batch timeline is not exportable (DS_COMPOSITE_EDGES=gpu)".into());
+        }
+        let ext = ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device);
+        let fd = unsafe { ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(self.batches).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) }.map_err(|e| format!("batch timeline fd: {e}"))?;
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Imports another API's timeline (an opaque fd, consumed) as a timeline semaphore.
+    #[cfg(target_os = "linux")]
+    pub fn import_timeline(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, String> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let sem = unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("imported timeline: {e}"))?;
+        let ext = ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device);
+        let import = vk::ImportSemaphoreFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD).fd(fd.as_raw_fd());
+        if let Err(e) = unsafe { ext.import_semaphore_fd(&import) } {
+            unsafe { self.device.destroy_semaphore(sem, None) };
+            return Err(format!("imported timeline: {e}"));
+        }
+        // (The driver owns the fd now.)
+        let _ = fd.into_raw_fd();
+        Ok(sem)
+    }
+
+    /// Main-queue work submitted from now on starts after `sem` reaches `value`.
+    pub fn wait_before_next(&self, sem: vk::Semaphore, value: u64) {
+        let mut w = EXTERNAL_WAITS.lock();
+        match w.iter_mut().find(|e| e.0 == sem) {
+            Some(e) => e.1 = e.1.max(value),
+            None => w.push((sem, value)),
+        }
+    }
+
+    /// The external waits a main-queue submission needs (those signalled already dropped).
+    fn external_waits(&self) -> Vec<vk::SemaphoreSubmitInfo<'static>> {
+        // (Only Composite's GPU edges add waits: no lock on the default path.)
+        if !external_edges() {
+            return Vec::new();
+        }
+        let mut w = EXTERNAL_WAITS.lock();
+        if w.is_empty() {
+            return Vec::new();
+        }
+        w.retain(|&(s, v)| unsafe { self.device.get_semaphore_counter_value(s) }.map_or(true, |now| now < v));
+        w.iter().map(|&(s, v)| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect()
     }
 }
 

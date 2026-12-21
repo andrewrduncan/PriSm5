@@ -11224,6 +11224,26 @@ pub fn race_line() -> String {
     out
 }
 
+/// Retire a native segment's raw guest-memory writes. The caller has waited
+/// for the physical GPU ticket and must keep the write receipt pending until
+/// all these effects are visible. Leased image targets are excluded: they
+/// are handed back via the image lease protocol.
+pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
+    let ranges: Vec<_> = writes.iter().collect();
+    if super::images::may_note(&ranges) {
+        super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
+    }
+    for &(base, size) in &ranges {
+        super::track::gpu_written(base, size);
+        super::forward::written(base, size);
+        super::homes::written_in_place(base, size);
+        super::fe2::invalidate(base, size);
+        GPU_PAGES.mark(base, size);
+    }
+    super::precache::invalidate_ranges(writes);
+    super::resident::gpu_wrote(writes);
+}
+
 /// The latest unfinished batch that writes guest [base, base+size) (shader
 /// writes and deferred CP writes), if any.
 pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
@@ -11622,6 +11642,20 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
         HOLDS[why].fetch_add(1, Ordering::Relaxed);
         HOLDS[6].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+/// `wait_submitted` for at most `max`: whether batch `seq` was handed to Vulkan.
+pub(crate) fn wait_submitted_for(seq: u64, max: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + max;
+    let mut g = SUBMITTED.lock();
+    while *g < seq {
+        let now = std::time::Instant::now();
+        if now >= until || DEVICE_LOST.load(Ordering::Relaxed) {
+            return false;
+        }
+        SUBMITTED_CV.wait_for(&mut g, until - now);
+    }
+    true
 }
 
 /// Blocks until batch `seq` was submitted to Vulkan.
