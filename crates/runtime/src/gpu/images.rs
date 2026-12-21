@@ -12502,7 +12502,11 @@ impl Images {
                 // or wait on a pending upload. Refuse either, and any layout or
                 // image repair that the translated draw would need before use.
                 let img = &self.map[&k];
-                if storage || refresh || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
+                if refresh || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
+                if storage && how != "exact" { return Err("dry storage lookup needs exact image".into()); }
+                if storage && (self.newer_depth(&k).is_some() || matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !self.depth_feeds.contains(&k.base)) {
+                    return Err("dry storage lookup needs depth bookkeeping".into());
+                }
                 if wait.is_some() { return Err("dry lookup needs upload wait".into()); }
                 if super::exec::image_fixes_pending(&[k]) { return Err("dry lookup needs batch wait".into()); }
                 if img.overwritten || self.overwrites_pending(&[k]) { return Err("dry lookup needs overwrite reload".into()); }
@@ -15371,10 +15375,18 @@ impl Images {
         })
     }
 
+    /// Evaluate ordinary storage selection and its view key without the write
+    /// generation update. The caller may only apply that update after a real
+    /// native write completes. This proof has no live admission caller yet.
+    #[cfg(test)]
+    fn dry_storage_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        self.view_full_lookup(t, true, frame, want, None, false, LookupMode::Dry)
+    }
+
     /// Dry mode follows the same image selection and view-key construction as
     /// the translated full lookup, but only returns an already existing view.
     fn view_full_lookup(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>, mark_storage: bool, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        if mode == LookupMode::Dry && (storage || mark_storage) { return Err("dry lookup is read only".into()); }
+        if mode == LookupMode::Dry && mark_storage { return Err("dry lookup cannot mark storage".into()); }
         if mark_storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
@@ -15472,7 +15484,7 @@ impl Images {
             // A placed view may require unplacing or resolution of block data.
             // The ordinary direct cached hit neither creates a view nor changes
             // the selected backing. No use stamp or cache memo is modified here.
-            if self.placed.contains_key(&key) { return Err("dry lookup needs placed image".into()); }
+            if self.placed.contains_key(&key) || storage && self.copied.contains_key(&key) { return Err("dry lookup needs placed image".into()); }
             let img = &self.map[&key];
             let view = *img.views.get(&vkey).ok_or("dry lookup needs view creation")?;
             return Ok((view, img.image, img.used));
@@ -18560,7 +18572,14 @@ mod export_lease_tests {
         assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
         with(|im| {
             assert_eq!(im.lookup(&key, true), Some((key, "exact")));
-            let (_, selected, _) = im.view_full(&tex, true, 1, Some(hal::ViewDim::D2), None).unwrap();
+            let state = (im.write_seq, im.note_gen, im.pending_change, im.map[&key].write_gen, im.map[&key].views.len(), im.map[&sibling_key].write_gen, im.map[&sibling_key].views.len());
+            let (dry_view, dry, _) = im.dry_storage_lookup(&tex, 1, Some(hal::ViewDim::D2)).unwrap();
+            assert_eq!(dry, im.map[&key].image);
+            assert_eq!(dry_view, request.0.view);
+            assert_eq!(state, (im.write_seq, im.note_gen, im.pending_change, im.map[&key].write_gen, im.map[&key].views.len(), im.map[&sibling_key].write_gen, im.map[&sibling_key].views.len()));
+            let (view, selected, _) = im.view_full(&tex, true, 1, Some(hal::ViewDim::D2), None).unwrap();
+            assert_eq!(dry_view, view);
+            assert_eq!(dry, selected);
             assert_eq!(selected, im.map[&key].image);
             assert_ne!(selected, im.map[&sibling_key].image);
             clear(im, selected, [0.25, 0.5, 1.0, 2.0]);
