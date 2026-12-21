@@ -85,6 +85,32 @@ static PB_LEDGER_DROPPED: AtomicU64 = AtomicU64::new(0);
 static PB_FRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Variants of a key (`variant_name`): [made from one, captured into one].
 static STATS_VARIANT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+// Ahead memory, file reads, and missing/failed reads. Each row is calls, bytes and ns.
+static PB_READS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+fn pb_read(path: &Path) -> std::io::Result<Vec<u8>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_PIPELINE_READ_TIMING").as_deref() == Ok("1")) {
+        return super::trcache::read_file(path);
+    }
+    let began = std::time::Instant::now();
+    let result = super::trcache::read_file_origin(path);
+    let (class, len) = match &result {
+        Ok((bytes, true)) => (0, bytes.len()),
+        Ok((bytes, false)) => (1, bytes.len()),
+        Err(_) => (2, 0),
+    };
+    let wall = began.elapsed();
+    PB_READS[class][0].fetch_add(1, Ordering::Relaxed);
+    PB_READS[class][1].fetch_add(len as u64, Ordering::Relaxed);
+    PB_READS[class][2].fetch_add(wall.as_nanos() as u64, Ordering::Relaxed);
+    if wall.as_millis() >= 10 {
+        crate::info!("pipeline binary read: {} {len} bytes {:.2} ms ({})",
+            path.file_name().unwrap_or_default().to_string_lossy(), wall.as_secs_f64() * 1000.0,
+            ["ahead", "file", "failed"][class]);
+    }
+    result.map(|(bytes, _)| bytes)
+}
 
 /// The file of a pipeline binary made from other code than the one its key's file holds
 /// (`create_with`): `<kind><key>.<fingerprint>.pb`, pruned with the others (`prune` goes by
@@ -112,6 +138,7 @@ pub fn play_counters() -> [u64; 6] {
 /// Machine-readable actual binary reuse, independent of asynchronous scheduling counters.
 #[cfg(unix)]
 pub fn reuse_report() -> serde_json::Value {
+    let reads = PB_READS.each_ref().map(|row| row.each_ref().map(|v| v.load(Ordering::Relaxed)));
     serde_json::json!({"binary_mode":super::vk::try_ctx().is_some_and(|c| c.pbin.is_some()), "binary_hits":PB[0].load(Ordering::Relaxed), "binary_refused":PB[2].load(Ordering::Relaxed),
         "missing":PB_MISSING.load(Ordering::Relaxed), "invalid":PB_INVALID.load(Ordering::Relaxed),
         "old_schema":PB_SCHEMA.load(Ordering::Relaxed), "other_driver":PB_OTHER_KEY.load(Ordering::Relaxed), "other_code":PB_STALE.load(Ordering::Relaxed),
@@ -119,6 +146,7 @@ pub fn reuse_report() -> serde_json::Value {
         "source_create_calls":SOURCE_CALLS.load(Ordering::Relaxed), "source_create_ms":SOURCE_NS.load(Ordering::Relaxed) as f64/1e6,
         "source_create_started":SOURCE_STARTED.load(Ordering::SeqCst), "source_create_active":SOURCE_ACTIVE.load(Ordering::SeqCst),
         "binary_total_ms":PB[1].load(Ordering::Relaxed) as f64/1e6,
+        "binary_reads_calls_bytes_ns": {"ahead":reads[0], "file":reads[1], "failed":reads[2]},
         "cache_create_calls":LAPS[7].load(Ordering::Relaxed), "cache_create_ms":LAPS[2].load(Ordering::Relaxed) as f64/1e6,
         "cache_file_hits":STATS[0].load(Ordering::Relaxed), "cache_files_written":STATS[1].load(Ordering::Relaxed),
         "store":DIR.get(), "identity":IDENTITY.get(), "events":&*PB_EVENTS.lock(),
@@ -1497,7 +1525,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
         let t = std::time::Instant::now();
         let from_variant = |reason: &str| -> Option<Vec<super::vk::pbin::Part>> {
             let v = variant.as_ref()?;
-            let b = super::trcache::read_file(v).ok()?;
+            let b = pb_read(v).ok()?;
             let d = decode_pb(&b, &pb.global, fp);
             if d.is_none() && reason == "other_code_or_contract" {
                 // (Damaged or older than the driver: made again below.)
@@ -1505,7 +1533,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
             }
             d
         };
-        let stored = match super::trcache::read_file(p) {
+        let stored = match pb_read(p) {
             Ok(b) => {
                 let mut decoded = decode_pb(&b, &pb.global, fp);
                 if decoded.is_none() && pb_rejection(&b, &pb.global, fp) == "other_code_or_contract" {

@@ -443,12 +443,16 @@ pub static AHEAD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The bytes of a file the read-ahead holds (given up: a file is used once a session), else
 /// the file read now.
 pub fn read_file(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    read_file_origin(p).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn read_file_origin(p: &std::path::Path) -> std::io::Result<(Vec<u8>, bool)> {
     if let Some(b) = AHEAD.lock().as_mut().and_then(|m| m.remove(p)) {
         AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
         AHEAD_STATS[1].fetch_sub(b.len() as u64, Ordering::Relaxed);
-        return Ok(b);
+        return Ok((b, true));
     }
-    std::fs::read(p)
+    std::fs::read(p).map(|b| (b, false))
 }
 
 /// Reads the files of `dir` with one of the extensions `exts` and holds their bytes until a load
