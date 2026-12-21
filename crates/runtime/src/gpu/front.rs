@@ -133,7 +133,8 @@ impl Host for Guest {
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         self.last = Some(self.backend.submit(self.queue, list));
         if ends_frame {
-            super::FRAMES.fetch_add(1, Ordering::Relaxed);
+            let n = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            super::flipvk::flip(n);
             cp::note_flip_clock();
         }
         None

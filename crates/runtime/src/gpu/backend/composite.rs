@@ -946,7 +946,11 @@ impl Backend for Composite {
                     (Side::Vulkan, t, (Side::Vulkan, t))
                 }
                 Side::Native => match self.submit_native(q, &piece, &after) {
-                    Ok((t, receipt)) => (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r))),
+                    Ok((t, receipt)) => {
+                        // (What ran natively in this flip: `flipvk`.)
+                        crate::gpu::flipvk::native(piece.work().iter().filter(|w| matches!(w.node.op, Op::Dispatch(_))).count() as u64);
+                        (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r)))
+                    }
                     Err(NativePieceError::Terminal(error)) => {
                         crate::error!("Composite native submission failed on {q:?}: {error:?}");
                         return Ticket::global(0);

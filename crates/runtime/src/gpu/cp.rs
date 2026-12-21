@@ -6282,6 +6282,7 @@ impl Cp {
         if !record(e) {
             return false;
         }
+        super::flipvk::DMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.fence_pending = false;
         super::replay::note_cp_write(dst, bytes);
         super::forward::written(dst, bytes);
@@ -9622,6 +9623,7 @@ impl Cp {
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            super::flipvk::flip(n);
             if super::capture::needs_boundary_sync(n) { self.sync(); }
             note_flip_clock();
             super::capture::on_flip(n);
@@ -9658,6 +9660,7 @@ impl Cp {
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            super::flipvk::flip(n);
             note_flip_clock();
             super::capture::on_flip(n);
         }
