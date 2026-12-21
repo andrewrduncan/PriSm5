@@ -11,6 +11,7 @@
 //! run.
 
 use super::*;
+use crate::gpu::images;
 use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES, GFX12_RING_BYTES};
 use backend_amd::pm4::reemit::{self, ColorTarget, Program, State};
 use backend_amd::pm4::Ib;
@@ -52,6 +53,7 @@ pub struct DrawIn {
     pub instances: u32,
     /// Index buffer address, size of one index (bytes), indices the buffer holds.
     pub index: Option<(u64, u32, u32)>,
+    pub colour_target: Option<images::PreparedNativeColourTarget>,
 }
 
 struct Shadow {
@@ -269,7 +271,15 @@ fn place(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Res
 }
 
 fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
-    let mut g = SHADOW.lock();
+    init_shadow_state(m, SHADOW.lock())
+}
+
+fn shadow_state_for(m: &Mirror, timeout: Duration) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
+    let guard = SHADOW.try_lock_for(timeout).ok_or("native graphics state busy")?;
+    init_shadow_state(m, guard)
+}
+
+fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<Shadow>>) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
     if g.is_none() {
         let q = Queue::new(&m.dev, GFX_QUEUE, Engine::Gfx)?;
         let _ = GFX_HANDLE.set(q.handle());
@@ -289,6 +299,15 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 }
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Exact target preparation for the typed GFX12 verifier.
+pub fn gfx12_program_cert_candidate(d: &DrawIn) -> bool {
+    gfx12_verify::program_cert_candidate(d)
+}
+
+pub fn gfx12_prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
+    gfx12_verify::prepare_colour_target(d, surface)
+}
 
 pub fn gfx12_active() -> bool {
     matches!(MIRROR.get(), Some(Some(m)) if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()))
@@ -343,6 +362,7 @@ fn replace_with_expected_backing(d: DrawIn, expected_backing: Option<u64>) -> bo
             }
             if stop {
                 STOPPED.store(true, Relaxed);
+                if gfx12 { crate::gpu::exec::lose_device(); }
             }
             gfx12 && crate::gpu::exec::DEVICE_LOST.load(Relaxed)
         }
@@ -378,8 +398,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         if lease.extent[0] != w || lease.extent[1] != h || lease.mips != 1 || lease.layers != 1 {
             return Err(format!("target {i}: image {:?} x{} mips x{} layers, guest {w}x{h}", lease.extent, lease.mips, lease.layers));
         }
-        let attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
-        if lease.backing.modifier == 0 && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+        let attrib3 = lease.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", lease.backing.colour_layout))?;
+        if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
             return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
         }
         Ok(attrib3)

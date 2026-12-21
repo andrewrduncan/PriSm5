@@ -8059,7 +8059,7 @@ impl Cp {
                 #[cfg(target_os = "linux")]
                 let (replaced, verify_gfx12) = {
                     let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                    if let Some(d) = native {
+                    if let Some(mut d) = native {
                         if crate::native_vm::gfx_shadow::gfx12_active() {
                             let surface = match d.targets.as_slice() {
                                 &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
@@ -8070,10 +8070,18 @@ impl Cp {
                                     e.flush();
                                     if !e.native_gfx12_ok() {
                                         (false, false)
-                                    } else if let Ok(t) = super::images::target(&s) {
-                                        e.claim_meta(t.key, s.meta, s.clear);
-                                        let replaced = crate::native_vm::gfx_shadow::replace(d);
-                                        (replaced, crate::native_vm::gfx_shadow::verify_pending())
+                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
+                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
+                                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                            if n <= 4 || n.is_power_of_two() {
+                                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
+                                            }
+                                            (false, false)
+                                        } else {
+                                            let replaced = crate::native_vm::gfx_shadow::replace(d);
+                                            (replaced, crate::native_vm::gfx_shadow::verify_pending())
+                                        }
                                     } else {
                                         (false, false)
                                     }
