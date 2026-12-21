@@ -600,6 +600,7 @@ fn prepare_fixed(
         state.set(0x28654, &[4]);
         state.set(0x28850, &[0, 0xf, 0x00cc_0000]);
         state.set(0x28c60, &[0; 9]);
+        state.set(0x28e40, &[0; 8]);
         state.set(0x28ec0, &[0; 8]);
         state.set(0x28070, &[r(0x28800), 0]);
     }
