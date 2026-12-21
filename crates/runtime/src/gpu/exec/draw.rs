@@ -212,10 +212,12 @@ pub(super) struct DrawStageCache {
 static CACHE_PREP: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 #[cfg(gpu_metal)]
 static CACHE_IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(gpu_metal)]
+static VSHARP_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg(gpu_metal)]
 pub(in crate::gpu) fn reset_draw_cache_stats() {
-    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES).chain(CENSUS.iter().flatten()) {
+    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES).chain(&VSHARP_BINDINGS).chain(CENSUS.iter().flatten()) {
         counter.store(0, Ordering::Relaxed);
     }
 }
@@ -227,6 +229,11 @@ pub(in crate::gpu) fn draw_cache_line() -> String {
     let mut line = String::new();
     if vs + ps != 0 {
         line = format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}, sampled bindings {image_hits}/{images}\n");
+    }
+    let [vsharp, gpu] = VSHARP_BINDINGS.each_ref().map(|v| v.load(Ordering::Relaxed));
+    if vsharp != 0 {
+        use std::fmt::Write;
+        let _ = writeln!(line, "    Metal V# bindings (gpu-gfx profile window): GPU {gpu}/{vsharp}");
     }
     if census_on() {
         use std::fmt::Write;
@@ -281,6 +288,50 @@ fn census_stage(p: &Prepared, previous: &mut Option<Prepared>) {
         }
     }
     note(6, p.words != old.words || p.reads != old.reads);
+}
+
+#[cfg(gpu_metal)]
+impl Exec {
+    /// Specialize only buffers for which the ordinary Metal binding would
+    /// already read the complete guest range in place.
+    fn resolve_draw_vsharp(&self, p: &mut Prepared) {
+        let spec = &p.tr.spec;
+        if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || spec.write_marks
+            || p.tr.out.guest_reads || !p.unread.is_empty() || !self.resident.is_empty()
+            || super::super::fe2::on() || super::super::resident::enabled()
+            || super::super::tune::homes() || super::super::homes::any()
+            || super::super::tune::race_checks() || !hal::caps().device_addresses
+            || p.tr.vsharp_candidates == 0 || super::snap_prog(p.code_hash)
+        {
+            return;
+        }
+        let mut mask = 0;
+        for (i, resolved) in p.resources.iter().take(64).enumerate() {
+            if p.tr.vsharp_candidates & (1 << i) == 0 {
+                continue;
+            }
+            let Resolved::Buffer(v) = resolved else { continue };
+            if v.add_tid || v.base & 15 != 0 || v.raw[2] != v.num_records || shaders::count_in_doubt(v)
+            {
+                continue;
+            }
+            let Some(size) = v.byte_size() else { continue };
+            if size <= super::CPU_SNAP_BYTES.max(super::super::tune::pre_max())
+                || size & 15 != 0 || size > u32::MAX as u64
+                || v.base < rdna::translate::PT_BASE || v.base + size > rdna::translate::PT_END
+            {
+                continue;
+            }
+            // Whole import: vector loads crossing a guest page boundary
+            // must still land in the same contiguous Metal buffer.
+            if super::span(v.base, size).is_some() {
+                mask |= 1 << i;
+            }
+        }
+        if mask != 0 && super::super::pagetable::address() != 0 {
+            shaders::use_vsharp_translation(p, mask);
+        }
+    }
 }
 
 #[cfg(gpu_metal)]
@@ -3930,6 +3981,13 @@ impl Exec {
         if let Some((lo, hi)) = view_census_range() {
             note_view_census(cp, lo, hi, &vs, ps.as_ref());
         }
+        #[cfg(gpu_metal)]
+        if shaders::gpu_vsharp() && !batched {
+            self.resolve_draw_vsharp(&mut vs);
+            if let Some(p) = &mut ps {
+                self.resolve_draw_vsharp(p);
+            }
+        }
         let t_prep = since(t0);
         // Buffer-delta draws (`tune buffer_delta`, RENDERER.md): a draw right
         // after a full draw of the same programs, images and samplers with
@@ -4470,6 +4528,14 @@ impl Exec {
             if delta.is_some() && gens_hold {
                 self.bind_reuse = Some(k);
                 reused += 1;
+            }
+            #[cfg(gpu_metal)]
+            if crate::gpu::cpu_profile::active() {
+                let count = p.resources.iter().filter(|r| matches!(r, Resolved::Buffer(_))).count();
+                VSHARP_BINDINGS[0].fetch_add(count as u64, Ordering::Relaxed);
+                if shaders::gpu_vsharp() && !p.tr.spec.addresses {
+                    VSHARP_BINDINGS[1].fetch_add(p.tr.spec.gpu_res.count_ones() as u64, Ordering::Relaxed);
+                }
             }
             #[cfg(gpu_metal)]
             let mut b = if stage_keys.is_some() && self.draw_stage_cache[k].matches(p) {

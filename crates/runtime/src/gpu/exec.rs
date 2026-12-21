@@ -25366,6 +25366,20 @@ impl Exec {
                     // 2: in the mirror at guest offsets, its device address in
                     // the resource's address entry, `Spec::pt_linear`).
                     BindingKind::Address(i) if i < 64 && gpu_res & (1u64 << i) != 0 => {
+                        #[cfg(gpu_metal)]
+                        if !spec.addresses {
+                            let Resolved::Buffer(v) = &found.resources[i] else {
+                                return Err("GPU V# binding/resource mismatch".into());
+                            };
+                            let size = v.extent();
+                            let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
+                            p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
+                            let range = (v.base, size);
+                            bound.reads.push(range);
+                            if let Some(s) = CP_WRITES.latest(&[range]) {
+                                self.submit_behind(s);
+                            }
+                        }
                         if found.tr.spec.pt_linear {
                             let m = super::resident::mirror_address();
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;

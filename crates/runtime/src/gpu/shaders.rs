@@ -351,6 +351,8 @@ impl<T> std::ops::Deref for Local<T> {
 pub struct Translated {
     pub program_hash: u64,
     pub binding_facts: super::record_opts::BindingFacts,
+    #[cfg(gpu_metal)]
+    pub vsharp_candidates: u64,
     pub out: Output,
     pub plan: Arc<Plan>,
     /// Cache key (program hash ^ specialization hash).
@@ -1811,6 +1813,7 @@ pub enum Resolved {
 /// threads share their reference counts, so a copy of a preparation
 /// touches only this block's (contended clones cost up to ~100 ns each on
 /// the development machine's Ryzen 9 5900X).
+#[cfg_attr(gpu_metal, derive(Clone))]
 pub struct Found {
     pub insts: Arc<Local<Vec<rdna::Inst>>>,
     pub tr: Arc<Local<Translated>>,
@@ -2170,6 +2173,35 @@ pub(super) fn draw_user_base(kind: StageKind) -> u32 {
 pub(super) fn gpu_perdraw() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_GPU_PERDRAW").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn gpu_vsharp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    gpu_perdraw() && *ON.get_or_init(|| std::env::var("DS_GPU_VSHARP").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn use_vsharp_translation(p: &mut Prepared, mask: u64) -> bool {
+    // Keep alternate translations local to the recording thread, including
+    // failures, so a rejected translation takes the ordinary path on reuse.
+    thread_local! {
+        static VARIANTS: std::cell::RefCell<HashMap<(u64, u64), Option<Arc<Local<Translated>>>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let key = (p.tr.key, mask);
+    let variant = VARIANTS.with_borrow_mut(|variants| variants.entry(key).or_insert_with(|| {
+        let mut spec = p.tr.spec.clone();
+        spec.gpu_res = mask;
+        let (plan_key, spec_hash) = stored_spec_keys(p.code_hash, &spec);
+        let mut live = spec.clone();
+        live.code_base = p.addr;
+        let tr = translate_kept(p.addr, &p.insts, &p.tr.plan, plan_key, spec_hash, &live, spec).ok()?;
+        Some(Arc::new(Local(tr)))
+    }).clone());
+    let Some(tr) = variant else { return false };
+    Arc::make_mut(&mut p.found).tr = tr;
+    true
 }
 
 /// Read live register values and disqualify a preparation if it uses a register
@@ -6627,7 +6659,30 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     if atomic64_fallbacks != [0; 3] {
         note_atomic64_program(program_hash, atomic64_fallbacks);
     }
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+    #[cfg(gpu_metal)]
+    let vsharp_candidates = if gpu_vsharp() && key_spec.stage != Stage::Compute && plan.calls.is_empty() {
+        let mut mask = 0;
+        for (i, r) in plan.resources.iter().take(64).enumerate() {
+            if r.kind == ResKind::Buffer && !r.runtime && !r.written && !r.open && !r.picked && !r.formatted {
+                mask |= 1 << i;
+            }
+        }
+        // Match the translator's raw dword MUBUF path. Typed, scalar,
+        // sub-dword, LDS and TFE instructions retain their usual bindings.
+        for ins in insts {
+            let Some(&(i, _)) = plan.inst_res.get(&ins.pc) else { continue };
+            if i < 64 && mask & (1 << i) != 0
+                && !(ins.enc == rdna::Enc::Mubuf && ins.w0 & (1 << 16) == 0 && ins.w1 & (1 << 23) == 0
+                    && ins.name().is_some_and(|n| n.starts_with("buffer_load_dword")))
+            {
+                mask &= !(1 << i);
+            }
+        }
+        mask
+    } else {
+        0
+    };
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
