@@ -297,10 +297,11 @@ impl NativeBackend {
         // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
         // conversion strips COMPRESSION_EN), so the guest's compression flags and metadata
         // address describe nothing; the shadow reads the plain texels.
-        // (Read-only views: shadowing written compressed views (render targets) costs a retile
-        // per write; those stay skipped until shadows are keyed by storage.)
+        // (Written views too: the shadow is linear and uncompressed, retiled by the CPU; the
+        // in-place guard against compressed writes is untouched.)
+        let _ = written;
         let mut plain = words;
-        if reenc::native_owned() && !written {
+        if reenc::native_owned() {
             plain[6] &= !0xfff0_0000;
             plain[7] = 0;
         }
