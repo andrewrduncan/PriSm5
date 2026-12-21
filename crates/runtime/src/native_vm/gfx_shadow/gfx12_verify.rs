@@ -80,34 +80,116 @@ impl CodePair {
     }
 }
 
-/// The narrowly qualified title pair uses direct user-data V# descriptors. Keep
-/// all non-address bits, including bounds and flags; only the checked base is
-/// relocatable. Never key a certificate on the actual vertex or constant bytes.
-fn direct_buffer_class(stage: &StageIn, expected: &[(u32, u32, u32)]) -> Result<Vec<[u32; 4]>, String> {
-    let buffers: Vec<_> = stage.buffers.iter().flatten().copied().collect();
-    if buffers.len() != expected.len() || stage.buffers.len() != expected.len() || stage.user.len() < expected.len() * 4 {
+/// The current preallocated hardware ABI uses two direct user V#s in the
+/// primitive stage and one in the pixel stage. Prove the descriptors from
+/// the decoded program's provenance rather than a captured shader identity.
+/// No unbounded/global/scalar-pointer/image/scratch memory operations are
+/// admitted by this raw-buffer route. The code identity is exact here and is
+/// rechecked against mapped shader bytes immediately before submission.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DirectPlanKey {
+    words: Arc<Vec<u32>>,
+    code_base: u64,
+    rsrc1: u32,
+    rsrc2: u32,
+    wave: u8,
+    stage: u8,
+}
+
+static DIRECT_PLANS: Mutex<Option<std::collections::HashMap<DirectPlanKey, Vec<usize>>>> = Mutex::new(None);
+
+fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
+    use rdna::analysis::{Prov, ResKind};
+    use rdna::Enc;
+    let key = DirectPlanKey { words: stage.words.clone(), code_base: stage.launch.code_base,
+        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, stage: stage.launch.stage as u8 };
+    if let Some(plan) = DIRECT_PLANS.lock().as_ref().and_then(|cache| cache.get(&key)) {
+        return Ok(plan.clone());
+    }
+    let plan = rdna::reenc::GraphicsPlan::new(&stage.words, stage.launch).map_err(|e| e.0)?;
+    let resources = plan.resources();
+    if plan.user_sgprs() as usize != slots * 4 || resources.resources.len() != slots
+        || !resources.loads.is_empty() || !resources.errors.is_empty() || !resources.calls.is_empty() {
+        return Err("GFX12 certificate requires complete direct-buffer provenance".into());
+    }
+    let mut order = vec![usize::MAX; slots];
+    for (i, resource) in resources.resources.iter().enumerate() {
+        let Some(Prov::User(first)) = resource.dwords.first() else {
+            return Err("GFX12 certificate descriptor is not direct user data".into());
+        };
+        let slot = usize::from(*first) / 4;
+        if *first % 4 != 0 || slot >= slots || order[slot] != usize::MAX
+            || resource.kind != ResKind::Buffer || !resource.read || resource.written || resource.atomic
+            || resource.runtime || resource.picked || resource.open || resource.dwords.len() != 4
+            || resource.dwords.iter().enumerate().any(|(j, p)| p != &Prov::User(*first + j as u16)) {
+            return Err("GFX12 certificate descriptor provenance or use is outside the direct-buffer class".into());
+        }
+        order[slot] = i;
+    }
+    let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
+    if rdna::translate::writes_memory(&code) || code.iter().any(|inst| match inst.enc {
+        Enc::Mubuf | Enc::Mtbuf => !resources.inst_res.contains_key(&inst.pc),
+        Enc::Smem => !inst.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
+            || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Ds => true,
+        _ => false,
+    }) {
+        return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
+    }
+    let mut guard = DIRECT_PLANS.lock();
+    let cache = guard.get_or_insert_with(Default::default);
+    if cache.len() >= 1024 { cache.clear(); }
+    cache.insert(key, order.clone());
+    Ok(order)
+}
+
+/// Retain every non-address descriptor bit and the descriptor's complete
+/// bounded footprint. No vertex/constant contents or title-specific flags
+/// are part of the certificate. The complete read ranges are checked for
+/// current mappings and ownership on every actual draw.
+fn normalize_direct_buffers(stage: &StageIn, order: &[usize]) -> Result<Vec<[u32; 4]>, String> {
+    if stage.buffers.len() != order.len() || stage.user.len() < order.len() * 4 {
         return Err("GFX12 program certificate descriptor count or user layout".into());
     }
-    buffers.iter().zip(expected).enumerate().map(|(i, (raw, &(stride, flags, min_records)))| {
-        if raw[1] & 0xffff_0000 != stride << 16 || raw[3] != flags || raw[2] < min_records
-            || &stage.user[i * 4..i * 4 + 4] != raw.as_slice() {
-            return Err("GFX12 program certificate descriptor class or direct user data".into());
+    order.iter().enumerate().map(|(slot, &i)| {
+        let raw = stage.buffers.get(i).copied().flatten().ok_or("GFX12 certificate descriptor missing")?;
+        let v = crate::gpu::desc::Vsharp::decode(&raw);
+        // No swizzle/add-thread-ID, no unbounded range check, and no raw
+        // descriptor with a nonzero stride. These are hardware V# fields.
+        if &stage.user[slot * 4..slot * 4 + 4] != raw.as_slice()
+            || raw[1] & 0xc000_0000 != 0 || raw[3] & 0xc000_0000 != 0 || v.add_tid
+            || !matches!((v.oob_select, v.stride), (0 | 1, 1..) | (3, 0))
+            || v.base == 0 || v.extent() == 0 || v.base.checked_add(v.extent()).is_none() {
+            return Err("GFX12 certificate descriptor has an unsupported or unbounded extent".into());
         }
         Ok([0, raw[1] & 0xffff_0000, raw[2], raw[3]])
     }).collect()
+}
+
+fn direct_buffer_class(stage: &StageIn, slots: usize) -> Result<Vec<[u32; 4]>, String> {
+    normalize_direct_buffers(stage, &direct_plan(stage, slots)?)
 }
 
 pub(super) fn program_cert_candidate(d: &DrawIn) -> bool {
     program_cert_enabled() && program_class(d)
 }
 
+fn target_dimensions(d: &DrawIn) -> Option<(u32, u32)> {
+    let &[(0, 0x0004_0730, dims, base, 0)] = d.targets.as_slice() else { return None };
+    let width = ((dims >> 14) & 0x3fff) + 1;
+    let height = (dims & 0x3fff) + 1;
+    // Tight single-layer RGBA16F colour rows must meet the host's pitch
+    // alignment. Actual modifier, row pitch and allocation size are checked
+    // against these dimensions when the driver backing is leased.
+    (base != 0 && dims >> 28 == 0 && width % 32 == 0).then_some((width, height))
+}
+
 fn program_class(d: &DrawIn) -> bool {
-    matches!(d.targets.as_slice(), [(0, 0x0004_0730, 0x01df_c21b, _, 0)])
-        && !d.depth && d.index.is_none() && d.instances == 1 && matches!(d.count, 4 | 6)
-        && d.es.launch.rsrc1 == 0x622c_0082 && d.es.launch.rsrc2 == 0x0003_0010
-        && d.ps.launch.rsrc1 == 0x022c_0001 && d.ps.launch.rsrc2 == 8 && d.es.launch.wave == 64 && d.ps.launch.wave == 64
-        && crate::gpu::shaders::hash_words(&d.es.words) == 0xcf3e_c277_e3eb_7581
-        && crate::gpu::shaders::hash_words(&d.ps.words) == 0xf43d_4ec2_d32b_aa7d
+    target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
+        && d.es.color_only && d.ps.color_only
+        && d.es.launch.rsrc1 & !0x3f == 0x622c_0080 && d.es.launch.rsrc2 == 0x0003_0010
+        && d.ps.launch.rsrc1 & !0x3f == 0x022c_0000 && d.ps.launch.rsrc2 == 8
+        && d.es.launch.wave == 64 && d.ps.launch.wave == 64
 }
 
 fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -> Result<CodePair, String> {
@@ -115,8 +197,9 @@ fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -
         || es.attribute_ring != Some(backend_amd::program::AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 }) {
         return Err("GFX12 program pair outside certified shader or target class".into());
     }
-    let es_class = direct_buffer_class(&d.es, &[(12, 0x0004_a3ac, d.count), (4, 0x0003_8fac, d.count)])?;
-    let ps_class = direct_buffer_class(&d.ps, &[(16, 0x0004_dfac, 1)])?;
+    let (width, height) = target_dimensions(d).ok_or("GFX12 certificate target dimensions")?;
+    let es_class = direct_buffer_class(&d.es, 2)?;
+    let ps_class = direct_buffer_class(&d.ps, 1)?;
     let mut es_user: Vec<_> = es_class.iter().flatten().copied().collect();
     let mut ring = attr_ring_descriptor(0, 0xa80000);
     ring[1] |= 16 << 16; // same one-parameter host ring layout as place()
@@ -126,7 +209,7 @@ fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -
         rsrc2: 0x0003_0018, user: es_user.clone() };
     let ps_program = Program { va: 0, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | (ps.vgprs.max(1) - 1) / 4,
         rsrc2: d.ps.launch.rsrc2, user: ps_user.clone() };
-    let state = preallocated_state(&d.regs, ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear },
+    let state = preallocated_state(&d.regs, ColorTarget { va: 0, width, height, layout: ColorLayout::Linear },
         &es_program, &ps_program, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
     let mut key = CodePair::new(d, false);
     key.es_buffers = es_class.into_iter().map(Some).collect();
@@ -159,16 +242,34 @@ fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
 fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColourTarget, mapping: &crate::mem::MappingRead) -> Result<Vec<(u64, u64)>, String> {
     let (base, span) = target.guest_range();
     let target_end = base.checked_add(span).ok_or("GFX12 target span overflow")?;
-    let mut reads = Vec::with_capacity(3);
+    let mut reads = Vec::with_capacity(d.es.buffers.len() + d.ps.buffers.len());
+    let mut physical = Vec::with_capacity(reads.capacity());
     for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
         let v = crate::gpu::desc::Vsharp::decode(raw);
         let size = v.extent();
         let end = disjoint_program_read(v.base, size, base, target_end)?;
-        if !mapping.find(v.base).is_some_and(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
-            || mapping.phys_run(v.base, size).is_none() {
-            return Err("GFX12 program descriptor range is unmapped or overlaps colour target".into());
-        }
+        let region = mapping.find(v.base).filter(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
+            .ok_or("GFX12 program descriptor range is not GPU-readable")?;
+        let runs = mapping.phys_run(v.base, size).ok_or("GFX12 program descriptor backing missing")?;
+        let [(section, offset, len)] = runs.as_slice() else { return Err("GFX12 program descriptor backing fragmented".into()) };
+        physical.push((region.start, *section, *offset, offset.checked_add(*len).ok_or("GFX12 program backing overflow")?));
         reads.push((v.base, size));
+    }
+    // The image cache and pending-writer checks use virtual ranges. Until a
+    // shared physical-alias index supplies those checks, refuse any alternative
+    // VA of the raw-read bytes. This also excludes physical target feedback.
+    // MappingRead keeps the complete scan stable through submission.
+    for region in mapping.all() {
+        if physical.iter().all(|(start, ..)| *start == region.start) { continue; }
+        // No physical section means this VMA cannot be another alias of a
+        // section-backed input. This is the contract of MappingRead::phys_run.
+        let Some(runs) = mapping.phys_run(region.start, region.size) else { continue };
+        for (section, offset, len) in runs {
+            let end = offset.checked_add(len).ok_or("GFX12 alternate backing overflow")?;
+            if physical.iter().any(|&(start, sec, lo, hi)| start != region.start && sec == section && lo < end && offset < hi) {
+                return Err("GFX12 program descriptor has another physical VA alias".into());
+            }
+        }
     }
     Ok(reads)
 }
@@ -398,7 +499,8 @@ pub(super) fn prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -
     let &[(0, info, dims, _, _)] = d.targets.as_slice() else { return Ok(()) };
     let w = (dims >> 14 & 0x3fff) + 1;
     let h = (dims & 0x3fff) + 1;
-    if info != 0x0004_0730 || (w, h) != (1920, 540) { return Ok(()); }
+    if info != 0x0004_0730 || (program_cert_enabled() && !program_cert_candidate(d))
+        || (!program_cert_enabled() && (w, h) != (1920, 540)) { return Ok(()); }
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let bytes = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let span = tiling::layout((attrib3 >> 14) & 31, bytes.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
@@ -414,8 +516,12 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
     let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
+    let primitive_supported = if program_cert_enabled() {
+        primitive == 4 && d.count > 0 && d.count <= 128 && d.count % 3 == 0 || primitive == 6 && d.count == 4
+    } else { matches!((d.count, primitive), (6, 4) | (4, 6)) };
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
-        || !matches!((d.count, primitive), (6, 4) | (4, 6)) || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
+        || !primitive_supported
+        || info != 0x0004_0730 || (!program_cert_enabled() && (w, h) != (1920, 540)) || base == 0
         || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || !d.es.color_only || !d.ps.color_only
     {
@@ -845,30 +951,46 @@ mod tests {
         let original = [[0x1234_0000, 0x000c_0004, 3072, 0x0004_a3ac], [0x1234_0100, 0x0004_0004, 3072, 0x0003_8fac]];
         es.user[..8].copy_from_slice(&original.concat());
         es.buffers = original.into_iter().map(Some).collect();
-        let expected = [(12, 0x0004_a3ac, 6), (4, 0x0003_8fac, 6)];
-        let class = direct_buffer_class(&es, &expected).unwrap();
+        let order = [0, 1];
+        let class = normalize_direct_buffers(&es, &order).unwrap();
         let mut relocated = original;
         relocated[0][0] += 0x1000;
         relocated[1][1] += 1;
         es.user[..8].copy_from_slice(&relocated.concat());
         es.buffers = relocated.into_iter().map(Some).collect();
-        assert_eq!(direct_buffer_class(&es, &expected).unwrap(), class);
+        assert_eq!(normalize_direct_buffers(&es, &order).unwrap(), class);
         es.user[0] ^= 1;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert!(normalize_direct_buffers(&es, &order).is_err());
         es.user[0] ^= 1;
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert_ne!(normalize_direct_buffers(&es, &order).unwrap(), class);
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert!(normalize_direct_buffers(&es, &order).is_err());
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
         es.user[2] = 5;
         es.buffers[0].as_mut().unwrap()[2] = 5;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert_ne!(normalize_direct_buffers(&es, &order).unwrap(), class);
+    }
+
+    #[test]
+    fn direct_buffer_certificate_uses_decoded_descriptor_provenance() {
+        let mut ps = stage(GraphicsStage::Pixel);
+        // s_buffer_load_dword vcc_lo, s[0:3], 0; s_endpgm.
+        ps.words = Arc::new(vec![0xf4201a80, 0xfa000000, 0xbf810000]);
+        ps.launch.rsrc2 = 8;
+        let raw = [0x1200_0000, 0x0010_0004, 1, 0x0004_dfac];
+        ps.user[..4].copy_from_slice(&raw);
+        ps.buffers = vec![Some(raw)];
+        assert_eq!(direct_buffer_class(&ps, 1).unwrap(), vec![[0, 0x0010_0000, 1, 0x0004_dfac]]);
+        // A different program at the same launch address cannot reuse the
+        // descriptor provenance; a scalar-pointer load is unqualified.
+        ps.words = Arc::new(vec![0xf4001a80, 0xfa000000, 0xbf810000]);
+        assert!(direct_buffer_class(&ps, 1).is_err());
     }
 
     #[test]
