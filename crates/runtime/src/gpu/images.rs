@@ -18970,12 +18970,27 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         prepare();
         let c = super::super::vk::ctx();
-        let a = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
-        let b = Surface { base: 0x8200_0000, ..a };
-        with(|im| { im.target(&a).unwrap(); im.target(&b).unwrap(); });
+        let a = Surface { base: crate::mem::GUEST_BASE + 0x0100_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let b = Surface { base: a.base + 0x0200_0000, ..a };
         let span = 0x0100_0000;
-        let group_a = unsafe { export_draw_targets_why(&[(a.base, span)], &[], &[], None, None).unwrap().detach().ok().unwrap() };
-        let group_b = unsafe { export_draw_targets_why(&[(b.base, span)], &[], &[], None, None).unwrap().detach().ok().unwrap() };
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for base in [a.base, b.base] {
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "queued handback mapping ticket fixture").unwrap();
+        }
+        with(|im| { im.target(&a).unwrap(); im.target(&b).unwrap(); });
+        flush_uploads();
+        let ticket_a = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+        let ticket_b = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 2 };
+        let mapping = crate::mem::mapping_read();
+        let mut group_a = unsafe { export_draw_targets_why(&[(a.base, span)], &[], &[], None, None).unwrap() };
+        assert!(group_a.register_mapping_ticket(&mapping, ticket_a));
+        let group_a = unsafe { group_a.detach().ok().unwrap() };
+        let mut group_b = unsafe { export_draw_targets_why(&[(b.base, span)], &[], &[], None, None).unwrap() };
+        assert!(group_b.register_mapping_ticket(&mapping, ticket_b));
+        let group_b = unsafe { group_b.detach().ok().unwrap() };
+        drop(mapping);
+        assert_eq!(pending_image_mapping_tickets(a.base, span).tickets(), &[ticket_a]);
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket_b]);
         // One stable timeline stands in for a native queue's syncobj. Both
         // handbacks are queued before either point signals, with no native GPU
         // submission in this stock-only transfer/retirement fixture.
@@ -18997,10 +19012,13 @@ mod export_lease_tests {
         std::thread::spawn(move || pending_a.finish()).join().unwrap().unwrap();
         assert!(!native_image_ranges_conflict(&[(a.base, span)]));
         assert!(native_image_ranges_conflict(&[(b.base, span)]));
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket_b]);
         assert!(!pending_b.ready().unwrap());
         unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(2)) }.unwrap();
         std::thread::spawn(move || pending_b.finish()).join().unwrap().unwrap();
         assert!(!native_image_ranges_conflict(&[(b.base, span)]));
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
         unsafe { c.device.destroy_semaphore(sem, None); }
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
