@@ -253,6 +253,45 @@ mod manager {
             Ok(f(h))
         }
 
+        /// Validate all named guest ranges and submit under the same GPU VM
+        /// mapping state. Guest map/unmap events may queue concurrently, but
+        /// their kernel operations cannot overtake the CS ioctl. This guards
+        /// addressability; callers still establish CPU snapshot and alias ordering.
+        ///
+        /// The callback only issues the ioctl. It must not wait for fences,
+        /// read guest memory, or call back into this manager.
+        pub fn with_live_bo_list<R>(
+            &self, spans: &[(u64, u64)], publish: impl FnOnce(),
+            submit: impl FnOnce(u32) -> R,
+        ) -> Result<R, String> {
+            let (mut state, events) = if self.worker.is_none() {
+                (self.sh.st.lock().unwrap(), None)
+            } else {
+                loop {
+                    let target = self.sh.ev.lock().unwrap().queued;
+                    drop(self.applied(target));
+                    let events = self.sh.ev.lock().unwrap();
+                    let state = self.sh.st.lock().unwrap();
+                    if state.applied == events.queued {
+                        break (state, Some(events));
+                    }
+                }
+            };
+            if let Some(&(va, len)) = spans.iter().find(|&&(va, len)| !state.t.gpu_live(va, len)) {
+                return Err(format!("native submit range {va:#x}+{len:#x} is not live"));
+            }
+            if self.in_ioctl.load(Ordering::Acquire) == 0 {
+                state.k.free_lists();
+            }
+            let list = state.k.bo_list()?;
+            publish();
+            drop(events);
+            // Keep state locked until the ioctl has captured the mappings and its BO list.
+            let result = submit(list);
+            drop(state);
+            Ok(result)
+        }
+
         /// Select the live BOs of complete Access. The caller keeps guest
         /// map/replace exclusion from its snapshot through all submits that
         /// use the list. Pending VM operations refuse a guarded preflight.
