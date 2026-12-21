@@ -68,6 +68,11 @@ impl HostComputeProgram {
         self.table_slots
     }
 
+    /// The table slots that hold images, in resource order.
+    pub fn image_slots(&self) -> &[usize] {
+        &self.image_slots
+    }
+
     /// Patch the final host dispatch after the caller has populated and
     /// retained its exact table and every image backing until retirement.
     /// The PM4 builder must receive the guest launch registers and user data

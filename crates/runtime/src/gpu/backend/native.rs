@@ -27,6 +27,20 @@ fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R
     f(&table)
 }
 
+/// Whether `[a, a + len)` is all CPU-writable (the table held; `covered` checked).
+fn writable(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
+    let end = a + len;
+    let mut at = a;
+    while at < end {
+        let Some(v) = table.find(at) else { return false };
+        if v.prot & crate::mem::PROT_CPU_WRITE == 0 {
+            return false;
+        }
+        at = v.start + v.size;
+    }
+    true
+}
+
 /// Whether `[a, a + len)` is covered by CPU-readable guest mappings (the table held).
 fn covered(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
     let Some(end) = a.checked_add(len) else { return false };
@@ -56,6 +70,33 @@ impl NativeHost for Host {
             // (Volatile: the GPU or the title may be writing it.)
             covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
         })
+    }
+
+    fn with_guest_bytes(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
+        let mut f = Some(f);
+        guarded(|table| {
+            let ok = len != 0 && covered(table, va, len);
+            // SAFETY: CPU-readable guest mappings (guest VAs are this process's), kept mapped by
+            // the table's lock for the call; the bytes may change under a GPU or title writer.
+            (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts(va as *const u8, len as usize) }));
+            Some(())
+        });
+        if let Some(f) = f {
+            f(None);
+        }
+    }
+
+    fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
+        let mut f = Some(f);
+        guarded(|table| {
+            let ok = len != 0 && covered(table, va, len) && writable(table, va, len);
+            // SAFETY: as above, and CPU-writable.
+            (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts_mut(va as *mut u8, len as usize) }));
+            Some(())
+        });
+        if let Some(f) = f {
+            f(None);
+        }
     }
 
     fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {

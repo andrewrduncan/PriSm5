@@ -283,6 +283,18 @@ impl LinearImagePlan {
         Ok(NativeImage { plan: self, buffer, descriptor, allocation: None })
     }
 
+    fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
+        let host = host.get(..self.size() as usize).ok_or("native image input size")?;
+        for layer in 0..self.layers {
+            for (level, mip) in self.layout.mips.iter().enumerate() {
+                let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
+                let pitch = mip.pitch as usize * self.guest.element_bytes;
+                self.guest.retile_plane(&host[base..], pitch, level, layer, guest)?;
+            }
+        }
+        Ok(())
+    }
+
     fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
         let host = host.get_mut(..self.size() as usize).ok_or("native image output size")?;
         for layer in 0..self.layers {
@@ -307,6 +319,14 @@ impl NativeImage {
     /// The caller keeps the image alive through its last submitted ticket.
     pub fn descriptor(&self) -> [u32; 8] {
         self.descriptor
+    }
+
+    /// Retiles every level and layer of the image's texels (the GPU done with it) into the
+    /// guest's bytes of `guest_range` (standalone overhaul; `write_back` is the proved form).
+    pub fn write_back_all(&self, guest: &mut [u8]) -> Result<(), String> {
+        let mut staging = vec![0u8; self.plan.size() as usize];
+        self.buffer.read(0, &mut staging);
+        self.plan.copy_back(&staging, guest).map_err(str::to_owned)
     }
 
     pub fn guest_range(&self) -> Range<u64> {

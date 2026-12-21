@@ -129,6 +129,13 @@ impl GpuBuf {
         unsafe { std::ptr::read_volatile(self.cpu.add(off as usize) as *const u64) }
     }
 
+    /// Copies bytes the GPU has finished writing.
+    pub fn read(&self, off: u64, out: &mut [u8]) {
+        assert!(off + out.len() as u64 <= self.size);
+        // SAFETY: in bounds; the caller's ticket discipline keeps the GPU off the range.
+        unsafe { std::ptr::copy_nonoverlapping(self.cpu.add(off as usize), out.as_mut_ptr(), out.len()) };
+    }
+
     pub fn write(&self, off: u64, data: &[u8]) {
         assert!(off + data.len() as u64 <= self.size);
         // SAFETY: in bounds; the GPU does not use the range now (the caller's ticket discipline).

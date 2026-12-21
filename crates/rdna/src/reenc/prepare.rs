@@ -534,7 +534,9 @@ pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: Descr
         NativeGfx::Gfx12 => tg_size,
     };
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
-    let reserved = (1u128 << 32) - 1;
+    // The host entry's user SGPRs (with the table pointer) and system SGPRs; the shims may use
+    // any other dead register (ACO picks the table's T# octets after them, from liveness).
+    let reserved = (1u128 << (u32::from(host_user) + system_count)) - 1;
     let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
     annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
     let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
