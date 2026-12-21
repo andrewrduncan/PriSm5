@@ -13334,7 +13334,10 @@ impl Images {
         let Some(img) = self.map.get_mut(&k) else { return };
         if k.ty3d {
             #[cfg(target_os = "linux")]
-            if Self::key_of(t) == Some(k) {
+            // Native backends also need complete guest spans for raw buffer
+            // alias checks when image export itself is disabled.
+            if (super::vk::try_ctx().is_some_and(|c| c.image_export) || super::backend::installed().is_some())
+                && Self::key_of(t) == Some(k) {
                 if let Some(span) = guest_size(t).filter(|&span| span != 0 && k.base.checked_add(span).is_some()) {
                     // Keep the largest exact observed extent: a later T# can
                     // describe the same volume with a larger tiled allocation.
