@@ -239,3 +239,42 @@ Tried, no measurable change (two runs each): user-interactive QoS for the front-
 fat LTO + `target-cpu=apple-m4`; `DS_BATCH_STAMPS=0`. Small per-call costs do not show at
 this noise level: the remaining route is structural (sections 3 and 4: skip preparation and
 binding for repeated draws; GPU-resolved descriptors), with the GPU's ~22 ms next.
+
+## Repeated draw stages on Metal (2026-12-21)
+
+Before the change, consecutive draws shared context registers, programs and primitive type
+69.0% of the time in gameplay. The `DS_LEAN_REPEATS=1 DS_STEP_LAPS=1` census counted
+773,076 of 4,919,133 lean stage preparations (15.7%) with the same user data, guest words
+and translation as the last preparation of their plan on that recording thread. This census
+includes dispatches. It measures a stricter form of repetition than the draw-state counter.
+
+`DS_DRAW_CACHE=1` enables a last-preparation cache for the vertex and pixel stages on Metal.
+Register writes advance each affected stage's epoch. Reuse also requires matching draw
+specialization, shader registrations, configuration, mappings, depth views and guest words.
+An overlapping forwarded copy takes the regular preparation path. The cache starts retaining
+live preparations after a register key repeats. Draws still run the regular shader-read
+synchronization, barriers and pending image work. Sampled image and sampler bindings from the
+view memo can be reused within their frame and generations. Buffer placement, snapshots and SGPR
+uploads are done for each draw so transient data has the right lifetime. The existing
+empty-pixel shortcut stays active. Compute dispatches keep their preparation path, including
+their thread-sized, joined and LOD-measuring variants.
+
+Two runs per arm used the same native arm64 release build and the 720p MetalFX gameplay
+save. Each FPS measurement preceded a separate 10-second `cpu-profile-now` window.
+
+| `DS_DRAW_CACHE` | Gameplay FPS | `gpu-gfx` thread CPU (ms/flip) |
+|---|---:|---:|
+| Off | 35.2 / 35.5 | 21.08 / 21.06 |
+| On | 35.9 / 36.8 | 21.30 / 20.57 |
+
+Across both cache-on profile windows on `gpu-gfx`, 80,371 of 841,623 eligible stage
+preparations hit (9.55%). Vertex hit 2,097 / 497,695 (0.42%), pixel hit 78,274 / 343,928
+(22.76%), and sampled bindings hit 699 / 9,278 eligible probes (7.53%). The empty-pixel
+shortcut is outside these preparation counts. The mean gain of 1.0 fps is within the
+±1.5 fps run noise. Mean thread CPU fell by 0.14 ms/flip, with the on runs straddling
+both off runs. The switch stays off by default.
+
+The local picture check compared three successive gameplay captures per on run with a
+capture from each off run. Cache-on to cache-off mean RGB differences were 0.65–2.36
+on a 0–255 scale, comparable to the 1.77 difference between off runs and the variation
+between successive on captures. The sampled frames showed no large image changes.
