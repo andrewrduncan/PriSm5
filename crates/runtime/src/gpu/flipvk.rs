@@ -19,27 +19,34 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub static DMA: AtomicU64 = AtomicU64::new(0);
 /// Batch ops: fills, CP writes, timestamps (`exec::push_batch`).
 static FILLS: AtomicU64 = AtomicU64::new(0);
-static CP_WRITES: AtomicU64 = AtomicU64::new(0);
+static CP_STORES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static TIMESTAMPS: AtomicU64 = AtomicU64::new(0);
 /// Native items (Composite native pieces and other native paths).
 static NATIVE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// The kinds, in log order.
-const VULKAN_KINDS: usize = 8;
+const VULKAN_KINDS: usize = 12;
 const KINDS: [&str; VULKAN_KINDS + 2] = [
-    "dispatches", "draws", "dma", "fills", "cp_writes", "timestamps", "fast_clears", "copies",
+    "dispatches", "draws", "dma", "fills",
+    "cp_release_writes", "cp_literal_writes", "cp_dma_fills", "cp_dma_copies", "cp_gds_copies",
+    "timestamps", "fast_clears", "copies",
     "native_dispatches", "native_draws",
 ];
 
 fn snapshot() -> [u64; KINDS.len()] {
     use super::exec;
+    let [released, literal, filled, copied, gds] = CP_STORES.each_ref().map(|n| n.load(Relaxed));
     [
         exec::EXECUTED.load(Relaxed),
         exec::draw::DRAWN.load(Relaxed),
         DMA.load(Relaxed),
         FILLS.load(Relaxed),
-        CP_WRITES.load(Relaxed),
+        released,
+        literal,
+        filled,
+        copied,
+        gds,
         TIMESTAMPS.load(Relaxed),
         exec::FAST_CLEARS.load(Relaxed),
         exec::BLOCK_COPIES.load(Relaxed) + exec::BLOCK_TAIL_COPIES.load(Relaxed) + exec::DEPTH_COPIES.load(Relaxed),
@@ -71,11 +78,15 @@ pub(crate) fn log_every() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FLIP_VULKAN_LOG").as_deref() == Ok("1"))
 }
 
-/// A Vulkan batch of guest work was submitted (`exec::push_batch`): its programs and its fills,
-/// CP writes and timestamps.
-pub(in crate::gpu) fn batch(shaders: &[u64], fills: u64, cp_writes: u64, timestamps: u64) {
+/// A Vulkan batch of guest work was submitted (`exec::push_batch`): its programs, fills,
+/// CP stores in their log order, and timestamps.
+pub(in crate::gpu) fn batch(shaders: &[u64], fills: u64, cp_stores: [u64; 5], timestamps: u64) {
     FILLS.fetch_add(fills, Relaxed);
-    CP_WRITES.fetch_add(cp_writes, Relaxed);
+    for (counter, count) in CP_STORES.iter().zip(cp_stores) {
+        if count > 0 {
+            counter.fetch_add(count, Relaxed);
+        }
+    }
     TIMESTAMPS.fetch_add(timestamps, Relaxed);
     if shaders.is_empty() {
         return;
