@@ -5282,7 +5282,14 @@ unsafe impl Send for Images {}
 pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LookupMode { Real, Dry }
+enum LookupMode { Real, Dry, DryCurrentSource }
+
+fn native_cpu_source_current(img: &Image) -> bool {
+    !img.gpu_written && super::track::protected()
+        && img.native_source_gen.is_some_and(|(region, generation)| {
+            img.source == Some(region) && super::track::settled_gen(region) == Some(generation)
+        })
+}
 
 /// Image identity and complete guest footprint captured during pure
 /// admission. The piece's final lease must revalidate it under exclusion.
@@ -5294,6 +5301,7 @@ pub struct NativeImageUse {
     pub generation: u64,
     pub unsequenced: bool,
     pub repage: u64,
+    pub source: Option<(u32, u32)>,
     pub view: hal::ImageView,
     pub subresources: hal::Subresources,
     pub guest_ranges: Vec<(u64, u64)>,
@@ -5342,7 +5350,7 @@ impl PreparedNativeSample {
     pub fn image_use(&self) -> NativeImageUse {
         let (_, _, base_level, levels, base_layer, layers, _, _) = self.view_key;
         NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
-            unsequenced: self.unsequenced, repage: self.repage, view: self.view,
+            unsequenced: self.unsequenced, repage: self.repage, source: self.source, view: self.view,
             subresources: hal::Subresources { aspects: if self.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR },
                 base_level, levels, base_layer, layers },
             guest_ranges: self.guest_ranges().collect(),
@@ -5391,7 +5399,7 @@ fn native_sample_metadata_starts(im: &Images, key: ImageKey, t: &Tsharp) -> [Opt
 
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample_dry(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, NativeImageAdmissionError> {
-    prepare_native_sample_mode(t, want, LookupMode::Dry)
+    prepare_native_sample_mode(t, want, LookupMode::DryCurrentSource)
 }
 
 /// Report the first failed sampled view admission check.
@@ -5428,14 +5436,16 @@ fn prepare_native_sample_mode(t: &Tsharp, want: Option<hal::ViewDim>, mode: Look
         // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
         let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
         let frame = super::FRAMES.load(Ordering::Relaxed);
-        let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written) {
-            im.dry_sample_lookup(t, frame, want)
+        let dry_mode = if mode == LookupMode::DryCurrentSource { mode } else { LookupMode::Dry };
+        let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written
+            || dry_mode == LookupMode::DryCurrentSource && native_cpu_source_current(img)) {
+            im.dry_sample_lookup_mode(t, frame, want, dry_mode)
         } else { Err("dry lookup needs image refresh or upload") };
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(key);
         if volume_pure_hit && (t.raw[1] & !0xff != 0x44700000 || t.raw[2..] != [0x001dc035, 0xa0900fac, 0x47, 0x00700000, 0, 0]) {
             return Err("sample volume guest descriptor class");
         }
-        if mode == LookupMode::Dry || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+        if mode != LookupMode::Real || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
             if let Err(reason) = &dry { return Err(*reason); }
         }
         let (view, image, dry_lookup) = match dry {
@@ -5466,9 +5476,9 @@ fn prepare_native_sample_mode(t: &Tsharp, want: Option<hal::ViewDim>, mode: Look
         };
         let span = span.max(img.span).max(img.volume_guest_span);
         if let Some((region, generation)) = source {
-            if mode == LookupMode::Dry { return Err("sample source needs Vulkan preparation"); }
             if im.refreshing.contains_key(&key) { return Err("sample refreshing"); }
             if img.native_source_gen != source {
+                if mode != LookupMode::Real { return Err("sample source needs Vulkan preparation"); }
                 // The ordinary synchronous first upload arms tracking after reading bytes.
                 // A failed refresh can also consume dirty marks. Prove this generation with a
                 // complete upload while tracking is armed, once per changed source version.
@@ -5610,7 +5620,7 @@ pub fn prepare_native_storage_dry(t: &Tsharp, metadata_span: Option<u64>, siblin
         None if t.metadata().is_none() && !sibling => None,
         None => return Err("storage metadata span unknown".into()),
     };
-    prepare_native_storage_mode(t, dcc, sibling, LookupMode::Dry)
+    prepare_native_storage_mode(t, dcc, sibling, LookupMode::DryCurrentSource)
 }
 
 #[cfg(target_os = "linux")]
@@ -5660,8 +5670,8 @@ fn prepare_native_storage_mode(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibli
                 || t.raw[6] & 0x00ffffff != 0x007b0000 { return None; }
             native_storage_same_base_sibling(c, im, key, span, dcc?, repage)?;
             im.dry_storage_lookup(t, frame, Some(dim)).ok()?
-        } else if mode == LookupMode::Dry {
-            im.dry_storage_lookup(t, frame, Some(dim)).ok()?
+        } else if mode != LookupMode::Real {
+            im.dry_storage_lookup_mode(t, frame, Some(dim), mode).ok()?
         } else {
             im.view_full_mode(t, true, frame, Some(dim), None, false).ok()?
         };
@@ -5675,11 +5685,11 @@ fn prepare_native_storage_mode(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibli
         let source = match img.source {
             None if img.gpu_written => None,
             Some(region) if !img.gpu_written && native_storage_initial_source(c, key) && super::track::protected() => {
-                if mode == LookupMode::Dry { return None; }
                 if im.refreshing.contains_key(&key) { return None; }
                 let generation = super::track::settled_gen(region)?;
                 let source = Some((region, generation));
                 if img.native_source_gen != source {
+                    if mode != LookupMode::Real { return None; }
                     super::track::rearm(region);
                     if super::track::armed_gen(region) != Some(generation) { return None; }
                     let (base, size) = im.upload(image, key, t).ok()?;
@@ -5803,7 +5813,7 @@ fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, 
     let original_image = original.image;
     let depth = native_sample_depth_planes(im, original, span)?;
     let frame = super::FRAMES.load(Ordering::Relaxed);
-    let (view, image, _) = if mode == LookupMode::Dry {
+    let (view, image, _) = if mode != LookupMode::Real {
         im.dry_sample_lookup(t, frame, want).ok()?
     } else {
         im.view_full(t, false, frame, want, None).ok()?
@@ -6076,7 +6086,7 @@ pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequ
         return Err("depth target remapped".into());
     }
     let image_use = NativeImageUse { key, backing_id: img.mem.export_id().ok_or("depth export id")?,
-        generation: img.write_gen, unsequenced: img.unsequenced_write, repage, view: target.view,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, repage, source: None, view: target.view,
         subresources: hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: 1, base_layer: 0, layers: 1 },
         guest_ranges: ranges, metadata: Vec::new() };
     Ok(PreparedNativeDepthTarget { request, image_use, repage })
@@ -6153,7 +6163,7 @@ impl PreparedNativeColourTarget {
     pub fn backing_id(&self) -> u64 { self.id }
     pub fn image_use(&self) -> NativeImageUse {
         NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
-            unsequenced: self.unsequenced, repage: self.repage, view: self.attachment_view,
+            unsequenced: self.unsequenced, repage: self.repage, source: None, view: self.attachment_view,
             subresources: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
             guest_ranges: self.guest_ranges().collect(),
             metadata: self.dcc.iter().map(|dcc| (dcc.meta.base, Some(dcc.meta.span))).collect() }
@@ -6201,7 +6211,7 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
         || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span".into()); }
     let repage = crate::mem::repage_seq();
     let prepare = |im: &mut Images| -> Result<PreparedNativeColourTarget, &'static str> {
-        let dry = if mode == LookupMode::Dry {
+        let dry = if mode != LookupMode::Real {
             Some(im.target_lookup(s, LookupMode::Dry).map_err(|why| match why.as_str() {
                 "dry target lookup needs image creation or alias" => "dry target needs image creation or alias",
                 "dry target lookup needs attachment view creation" => "dry target needs attachment view creation",
@@ -13538,7 +13548,7 @@ impl Images {
         // A texture without its top level (`TOP_OUT`) that the GPU is to write: made again whole
         // below (its top level then uploaded too).
         if storage && top_out(&key) {
-            if mode == LookupMode::Dry { return Err("dry lookup needs whole image".into()); }
+            if mode != LookupMode::Real { return Err("dry lookup needs whole image".into()); }
             self.make_whole(&key, "the GPU writes it");
         }
         let timed = || holds_on().then(std::time::Instant::now);
@@ -13550,12 +13560,13 @@ impl Images {
             }
             let refresh = how == "exact" && !self.map[&k].gpu_written;
             let wait = self.refreshing.get(&k);
-            if mode == LookupMode::Dry {
+            if mode != LookupMode::Real {
                 // The normal exact-hit branch below would refresh a CPU texture
                 // or wait on a pending upload. Refuse either, and any layout or
                 // image repair that the translated draw would need before use.
                 let img = &self.map[&k];
-                if refresh || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
+                let current_source = mode == LookupMode::DryCurrentSource && how == "exact" && native_cpu_source_current(img);
+                if !current_source && (refresh || !img.gpu_written || img.source.is_some()) { return Err("dry lookup needs image refresh or upload".into()); }
                 if storage && how != "exact" { return Err("dry storage lookup needs exact image".into()); }
                 if storage && (self.newer_depth(&k).is_some() || matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !self.depth_feeds.contains(&k.base)) {
                     return Err("dry storage lookup needs depth bookkeeping".into());
@@ -13585,7 +13596,7 @@ impl Images {
             }
             return Ok(k);
         }
-        if mode == LookupMode::Dry { return Err("dry lookup needs image upload".into()); }
+        if mode != LookupMode::Real { return Err("dry lookup needs image upload".into()); }
         // (Parked when cold, `DS_PURGEABLE`: back as it was if the OS kept its memory, then
         // checked against guest memory as any cached texture is at its lookup.)
         if self.unpark(&key) {
@@ -15342,7 +15353,7 @@ impl Images {
 
     fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
-        if mode == LookupMode::Dry {
+        if mode != LookupMode::Real {
             #[cfg(target_os = "linux")]
             if reserved_surface(s) { return Err("dry target conflicts with native image reservation".into()); }
             let (key, existing) = self.existing_surface_key(s);
@@ -16530,7 +16541,13 @@ impl Images {
 
     #[cfg(target_os = "linux")]
     fn dry_sample_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), &'static str> {
-        self.view_full_lookup(t, false, frame, want, None, false, LookupMode::Dry).map_err(|reason| {
+        self.dry_sample_lookup_mode(t, frame, want, LookupMode::Dry)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dry_sample_lookup_mode(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), &'static str> {
+        debug_assert!(mode != LookupMode::Real);
+        self.view_full_lookup(t, false, frame, want, None, false, mode).map_err(|reason| {
             // The runtime refusal histogram uses static strings. The shared
             // real lookup still reports its detailed dynamic error on a miss.
             const REASONS: &[&str] = &[
@@ -16550,13 +16567,19 @@ impl Images {
     /// native write completes.
     #[cfg(any(test, target_os = "linux"))]
     fn dry_storage_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        self.view_full_lookup(t, true, frame, want, None, false, LookupMode::Dry)
+        self.dry_storage_lookup_mode(t, frame, want, LookupMode::Dry)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn dry_storage_lookup_mode(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        debug_assert!(mode != LookupMode::Real);
+        self.view_full_lookup(t, true, frame, want, None, false, mode)
     }
 
     /// Dry mode follows the same image selection and view-key construction as
     /// the translated full lookup, but only returns an already existing view.
     fn view_full_lookup(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>, mark_storage: bool, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        if mode == LookupMode::Dry && mark_storage { return Err("dry lookup cannot mark storage".into()); }
+        if mode != LookupMode::Real && mark_storage { return Err("dry lookup cannot mark storage".into()); }
         if mark_storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
@@ -16584,7 +16607,7 @@ impl Images {
         // looked up again, as that level holds no memory and a least level of detail past a
         // view's last level is not allowed; the review of 2026-12-02.)
         if !storage && t.last_level < dropped(&key) {
-            if mode == LookupMode::Dry { return Err("dry lookup needs dropped image levels".into()); }
+            if mode != LookupMode::Real { return Err("dry lookup needs dropped image levels".into()); }
             self.make_whole(&key, "a view of its dropped levels alone");
             key = self.image_for(t, frame, storage, mode)?;
         }
@@ -16650,7 +16673,7 @@ impl Images {
         // Part of the view key: the same image is bound with other clamps as its mips stream in.)
         let min_lod = if storage { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
-        if mode == LookupMode::Dry {
+        if mode != LookupMode::Real {
             // A placed view may require unplacing or resolution of block data.
             // The ordinary direct cached hit neither creates a view nor changes
             // the selected backing. No use stamp or cache memo is modified here.
@@ -17199,6 +17222,44 @@ mod export_lease_tests {
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
         with(|im| im.surface_image(&surface)).unwrap();
         base
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn composite_dry_reuses_proved_cpu_image() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        t.format = 1;
+        t.ty = 9;
+        t.width = 256;
+        t.height = 128;
+        t.sw_mode = 27;
+        t.dst_sel = 0x204;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "Composite CPU image fixture").unwrap();
+        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x42, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        assert!(prepare_native_sample_dry(&t, None).is_err());
+        // Explicit translated-boundary preparation establishes the source
+        // proof. Admission itself must never repeat this upload.
+        let prepared = (0..6).find_map(|_| {
+            let sample = prepare_native_sample(&t, None);
+            with(|im| im.reap(0, 0));
+            sample
+        }).expect("settled tracked CPU sample");
+        let expected = prepared.source.expect("CPU source proof");
+        let snapshot = || with(|im| (im.uploads, im.reuploads, im.write_seq, im.map[&key].views.len(), im.map[&key].used.get()));
+        let before = snapshot();
+        let dry = prepare_native_sample_dry(&t, None).unwrap();
+        assert_eq!(dry.image_use().source, Some(expected));
+        assert_eq!(dry.image_use().backing_id, prepared.id);
+        assert_eq!(snapshot(), before);
+        super::super::track::gpu_written(t.base, span);
+        assert!(prepare_native_sample_dry(&t, None).is_err(), "announced CPU source change invalidates the proof");
+        assert_eq!(snapshot(), before);
     }
 
     #[test]
@@ -20343,6 +20404,8 @@ mod export_lease_tests {
             let (region, generation) = request.0.source.unwrap();
             assert_eq!(with(|im| im.map[&key].native_source_gen), Some((region, generation)));
             assert!(!with(|im| im.map[&key].gpu_written));
+            let dry = prepare_native_storage_dry(&tex, None, false).unwrap();
+            assert_eq!(dry.image_use().source, Some((region, generation)));
             let lease = unsafe { export_compute_storage(std::slice::from_ref(&request)) };
             if lease.is_none() {
                 eprintln!("initial storage attempt {attempt}: token {generation}, settled {:?}", super::super::track::settled_gen(region));

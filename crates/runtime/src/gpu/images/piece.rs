@@ -28,7 +28,7 @@ fn valid_ranges(ranges: &[(u64, u64)]) -> bool {
 
 fn same_identity(a: &NativeImageUse, b: &NativeImageUse) -> bool {
     a.key == b.key && a.backing_id == b.backing_id && a.generation == b.generation
-        && a.unsequenced == b.unsequenced && a.guest_ranges == b.guest_ranges && a.metadata == b.metadata
+        && a.unsequenced == b.unsequenced && a.source == b.source && a.guest_ranges == b.guest_ranges && a.metadata == b.metadata
 }
 
 impl NativePieceImages {
@@ -140,8 +140,12 @@ impl NativePieceImages {
         for entry in &self.images {
             let first = &entry.uses[0];
             let img = im.map.get(&first.key).ok_or("piece image missing")?;
+            let source_current = match first.source {
+                None => img.gpu_written && img.source.is_none(),
+                Some(source) => img.native_source_gen == Some(source) && super::native_cpu_source_current(img),
+            };
             if img.mem.export_id() != Some(first.backing_id) || img.write_gen != first.generation || img.unsequenced_write != first.unsequenced
-                || !img.gpu_written || img.source.is_some() || img.overwritten || im.refreshing.contains_key(&first.key)
+                || !source_current || img.overwritten || im.refreshing.contains_key(&first.key)
                 || im.pending_clears.contains_key(&first.key) || super::super::exec::image_fixes_pending(&[first.key])
                 || super::lease::image_reserved(img.image) {
                 return Err("piece image identity or ownership changed");
@@ -194,7 +198,7 @@ mod tests {
         NativeImageUse {
             key: ImageKey { base, format: hal::Format::R16G16B16A16_SFLOAT,
                 width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false },
-            backing_id: backing, generation: 3, unsequenced: false, repage: 0,
+            backing_id: backing, generation: 3, unsequenced: false, repage: 0, source: None,
             view: hal::ImageView::default(),
             subresources: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
             guest_ranges: vec![(base, 0x8000)], metadata: vec![],
