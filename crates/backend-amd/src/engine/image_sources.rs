@@ -21,6 +21,7 @@ pub struct ComputeImageSources {
     views: Vec<Option<[u32; 8]>>,
     samplers: Vec<Option<[u32; 4]>>,
     raw_reads: Vec<(u64, u64)>,
+    source_words: Vec<(u64, u32)>,
 }
 
 impl ComputeImageSources {
@@ -69,9 +70,13 @@ impl ComputeImageSources {
         if !host.program_matches(launch.code_base, plan.words()) {
             return Err("compute image program changed".into());
         }
-        let (descriptors, mut raw_reads, scalar_reads) = descriptor_snapshot(
+        let (descriptors, mut raw_reads, scalar_reads, words) = descriptor_snapshot(
             host, &analysis.resources, Some(&scalar_loads), &dispatch.user, launch.code_base, &mut Some(before_read),
         )?;
+        let mut source_words: Vec<_> = words.into_iter()
+            .map(|(address, word)| word.map(|word| (address, word))).collect::<Option<_>>()
+            .ok_or("compute image descriptor source unreadable")?;
+        source_words.sort_unstable();
         raw_reads.extend(scalar_reads.ok_or("compute image scalar read range unresolved")?);
         raw_reads.push((launch.code_base, size));
         raw_reads.sort_unstable();
@@ -93,7 +98,7 @@ impl ComputeImageSources {
         if images.is_empty() {
             return Err("compute image source has no image".into());
         }
-        Ok(Self { images, views, samplers, raw_reads })
+        Ok(Self { images, views, samplers, raw_reads, source_words })
     }
 
     pub fn images(&self) -> &[ComputeImageUse] { &self.images }
@@ -103,6 +108,13 @@ impl ComputeImageSources {
     }
 
     pub fn raw_reads(&self) -> &[(u64, u64)] { &self.raw_reads }
+
+    /// Recheck the T#/S# and every pointer dword used to derive them and the
+    /// scalar payload ranges. The caller supplies a read under final mapping
+    /// exclusion and separately checks code identity and raw GPU currentness.
+    pub fn descriptor_sources_match(&self, mut read: impl FnMut(u64) -> Option<u32>) -> bool {
+        self.source_words.iter().all(|&(address, word)| read(address) == Some(word))
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +182,12 @@ mod tests {
         let proof = ComputeHostImageTableProof { resources: &[true, false, true], writable_resources: &[false, false, true] };
         assert_eq!(prepare_compute_host_images(&plan, sources.descriptors(), proof).unwrap().table_slots, 3);
 
+        assert!(sources.descriptor_sources_match(|address| host.read_u32(address)));
+        host.memory.insert(params, (nested + 32) as u32);
+        assert!(!sources.descriptor_sources_match(|address| host.read_u32(address)));
+        host.memory.insert(params, nested as u32);
         host.memory.remove(&(nested + 0x20));
+        assert!(!sources.descriptor_sources_match(|address| host.read_u32(address)));
         assert!(ComputeImageSources::inspect(&host, &plan, &dispatch, &mut |_, _| Ok(())).is_err());
         host.code = Arc::from([0xbf810000]);
         assert_eq!(ComputeImageSources::inspect(&host, &plan, &dispatch, &mut |_, _| Ok(())).unwrap_err(), "compute image program changed");

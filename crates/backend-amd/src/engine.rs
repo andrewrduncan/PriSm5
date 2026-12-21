@@ -396,7 +396,7 @@ impl NativeBackend {
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
         // Read the current descriptors even when code and rewrite class match.
-        let (descriptors, source_reads, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read)?;
+        let (descriptors, source_reads, scalar_reads, _) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read)?;
         let mut access = access(resources, &descriptors, &info.bounded_buffers);
         let scalar_unknown = scalar_reads.is_none();
         if let Some(scalar) = scalar_reads {
@@ -1019,7 +1019,9 @@ fn descriptor_source_disjoint(va: u64, size: u64, writes: Option<&[(u64, u64)]>,
 }
 
 /// Resolve descriptor provenance and collect the exact source dwords, including pointer loads.
-fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resource], scalar_loads: Option<&[ScalarLoad]>, user: &[u32], code_base: u64, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Vec<Option<Vec<u32>>>, Vec<(u64, u64)>, Option<Vec<(u64, u64)>>), String> {
+type DescriptorSnapshot = (Vec<Option<Vec<u32>>>, Vec<(u64, u64)>, Option<Vec<(u64, u64)>>, HashMap<u64, Option<u32>>);
+
+fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resource], scalar_loads: Option<&[ScalarLoad]>, user: &[u32], code_base: u64, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<DescriptorSnapshot, String> {
     let mut sources = Vec::new();
     let mut values = HashMap::new();
     let mut resolve = |read: &mut dyn FnMut(u64) -> Option<u32>| {
@@ -1075,7 +1077,7 @@ fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resou
         host.read_with(&mut |read| ds = resolve(&mut |va| read(va)));
         ds
     };
-    Ok((descriptors, sources, scalar_reads))
+    Ok((descriptors, sources, scalar_reads, values))
 }
 
 /// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
@@ -1414,7 +1416,7 @@ mod tests {
             host.0.lock().unwrap().insert(va, guest[&va]);
             Ok(())
         };
-        let (descriptors, sources, scalar_reads) = descriptor_snapshot(&host, &[resource.clone()], Some(&[
+        let (descriptors, sources, scalar_reads, values) = descriptor_snapshot(&host, &[resource.clone()], Some(&[
             ScalarLoad { ptr: Ptr::User(0), offset: 0x40, dwords: 4 },
             ScalarLoad { ptr: Ptr::Mem(Shared::new(Ptr::User(0)), 24), offset: 0x20, dwords: 8 },
         ]), &[0x1000, 0], 0, &mut Some(&mut current)).unwrap();
@@ -1422,6 +1424,7 @@ mod tests {
         assert_eq!(descriptors, vec![Some(vec![7, 9, 0x3004, 0])]);
         assert_eq!(sources, vec![(0x1008, 4), (0x100c, 4), (0x2000, 4), (0x2004, 4), (0x1010, 4), (0x1014, 4), (0x1018, 4), (0x101c, 4)]);
         assert_eq!(calls, sources);
+        assert_eq!(values, guest.iter().map(|(&address, &word)| (address, Some(word))).collect());
         host.0.lock().unwrap().clear();
         let mut reject = |va, _| {
             if va == 0x2000 { return Err("GPU-owned image".into()); }
