@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+mod cp;
 mod host_images;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
@@ -235,6 +236,7 @@ pub struct NativeBackend {
     skipped: Skipped,
     /// Native draws (standalone).
     graphics: draw::Gfx,
+    cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
 }
 
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
@@ -360,6 +362,7 @@ impl NativeBackend {
             dispatches: AtomicU64::new(0),
             skipped: Skipped::default(),
             graphics: draw::Gfx::default(),
+            cp_predicates: Mutex::new([cp::Predicate::Off; MAX_QUEUES]),
         })
     }
 
@@ -567,6 +570,9 @@ impl NativeBackend {
     fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>) -> Result<(), String> {
         {
             let at = work.node.source.address;
+            if before_read.is_none() && self.append_cp(lane, list, work, item, out)? {
+                return Ok(());
+            }
             let entry = |item: Item| Entry { item_seq: 0, item };
             match work.node.op {
                 Op::State(_) | Op::Marker(_) | Op::Nop | Op::Sync(GuestSync::PfpSyncMe) => {}
@@ -1141,8 +1147,19 @@ impl Backend for NativeBackend {
             return false;
         }
         let a = cond.at.address;
-        let lo = self.host.read_u32(a);
-        let value = if cond.at.wide { lo.zip(self.host.read_u32(a + 4)).map(|(l, h)| l as u64 | (h as u64) << 32) } else { lo.map(u64::from) };
+        let bytes = if cond.at.wide { 8 } else { 4 };
+        if a.checked_add(bytes).is_none() {
+            return false;
+        }
+        let mut value = None;
+        self.host.read_with(&mut |read| {
+            value = if cond.at.wide {
+                read(a).zip(a.checked_add(4).and_then(read))
+                    .map(|(low, high)| u64::from(low) | (u64::from(high) << 32))
+            } else {
+                read(a).map(u64::from)
+            };
+        });
         value.is_some_and(|v| cond.test.satisfied(v))
     }
 
