@@ -601,9 +601,28 @@ fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lift
     Ok(v)
 }
 
+/// Qualify graphics and compute lifts independently on the same native device
+/// and VM when a combined diagnostic pins different bridge builds.
+fn graphics_bridge() -> Result<&'static aco::Bridge, &'static str> {
+    static GRAPHICS: std::sync::OnceLock<Result<Option<aco::Bridge>, String>> = std::sync::OnceLock::new();
+    match GRAPHICS.get_or_init(|| match std::env::var("DS_NATIVE_GFX_ACO") {
+        Ok(path) => {
+            let bridge = aco::Bridge::load(&path)?;
+            crate::info!("native graphics ACO bridge {} ({path})", bridge.build_id);
+            Ok(Some(bridge))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }) {
+        Ok(Some(bridge)) => Ok(bridge),
+        Ok(None) => aco::bridge(),
+        Err(error) => Err(error),
+    }
+}
+
 fn stage_host_uncached(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lifted, Option<HostAbi>), String> {
     let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
-    let bridge = aco::bridge().map_err(|e| format!("STOP ACO bridge: {e}"))?;
+    let bridge = graphics_bridge().map_err(|e| format!("STOP graphics ACO bridge: {e}"))?;
     let snap = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
     let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
     if s.host_images {
