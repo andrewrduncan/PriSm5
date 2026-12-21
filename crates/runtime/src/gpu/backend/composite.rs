@@ -212,6 +212,7 @@ impl Composite {
                                 Ok(_) => Decision::Writes,
                                 Err(e) => Decision::Refused(self.refusal(key, &e)),
                             };
+                            let d = self.bisect(key, d);
                             lane.decisions.insert(key, d);
                             d
                         }
@@ -306,6 +307,35 @@ impl Composite {
         let receipts = self.vulkan.gpu_wrote(&ranges, self.native.as_backend(), &by);
         // (The receipt is the ticket of Vulkan's that is not the native one.)
         Ok((t, receipts.tickets().iter().copied().find(|r| *r != t)))
+    }
+
+    /// Bisection of wrong output by program (diagnostic): `DS_NATIVE_PROGRAMS=lo..hi` admits only
+    /// the programs admitted in that order (numbered across queues, logged), `DS_NATIVE_WRITES=0`
+    /// only those that write nothing.
+    fn bisect(&self, key: (u64, u32, u32, u8), d: Decision) -> Decision {
+        static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !matches!(d, Decision::Clean | Decision::Writes) {
+            return d;
+        }
+        let range = *RANGE.get_or_init(|| {
+            let v = std::env::var("DS_NATIVE_PROGRAMS").ok()?;
+            let (a, b) = v.split_once("..")?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        });
+        let writes = *WRITES.get_or_init(|| std::env::var("DS_NATIVE_WRITES").as_deref() != Ok("0"));
+        if range.is_none() && writes {
+            return d;
+        }
+        let n = NEXT.fetch_add(1, Relaxed);
+        let inside = range.map_or(true, |(a, b)| (a..b).contains(&n)) && (writes || d == Decision::Clean);
+        crate::info!("native bisect: program {n} {:#x} ({d:?}) {}", key.0, if inside { "native" } else { "held on Vulkan" });
+        if inside {
+            d
+        } else {
+            Decision::Refused(self.refusal(key, "held on Vulkan for bisection"))
+        }
     }
 
     /// Notes a program's refusal in the table (and the log, once a program); its row.
