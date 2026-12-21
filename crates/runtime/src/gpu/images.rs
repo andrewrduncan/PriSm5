@@ -16951,6 +16951,29 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn gfx1201_program_colour_target_requires_unmodified_dry_hit() {
+        prepare();
+        let base = 0x7a50_0000;
+        let span = 8_847_360;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        assert!(prepare_native_colour_program_target(&surface, span).is_err());
+        with(|im| assert!(im.existing_surface_key(&surface).1.is_none()));
+        let ordinary = prepare_native_colour_target(&surface, span).unwrap();
+        let target = prepare_native_colour_program_target(&surface, span).unwrap();
+        assert_eq!(ordinary.id, target.id);
+        let _mapping = crate::mem::try_mapping_read().expect("fixture mapping exclusion");
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        with(|im| { merge_clear(&mut im.pending_clears, target.key, 0x1234, Some(0), 0); });
+        assert!(native_colour_layout(target).is_err());
+        assert!(unsafe { export_draw_exact_why(target, &[], &[], None, None) }.is_err());
+        with(|im| { im.pending_clears.remove(&target.key); });
+        assert!(native_colour_layout(target).is_ok());
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+    }
+
+    #[test]
     #[ignore = "requires gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
     fn gfx1201_optimal_colour_layout_query() {
         prepare();

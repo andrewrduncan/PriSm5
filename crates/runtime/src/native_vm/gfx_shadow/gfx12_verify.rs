@@ -781,6 +781,54 @@ mod tests {
     }
 
     #[test]
+    fn program_certificate_relocates_only_direct_descriptor_addresses() {
+        let mut es = stage(GraphicsStage::Primitive);
+        let original = [[0x1234_0000, 0x000c_0004, 3072, 0x0004_a3ac], [0x1234_0100, 0x0004_0004, 3072, 0x0003_8fac]];
+        es.user[..8].copy_from_slice(&original.concat());
+        es.buffers = original.into_iter().map(Some).collect();
+        let expected = [(12, 0x0004_a3ac, 6), (4, 0x0003_8fac, 6)];
+        let class = direct_buffer_class(&es, &expected).unwrap();
+        let mut relocated = original;
+        relocated[0][0] += 0x1000;
+        relocated[1][1] += 1;
+        es.user[..8].copy_from_slice(&relocated.concat());
+        es.buffers = relocated.into_iter().map(Some).collect();
+        assert_eq!(direct_buffer_class(&es, &expected).unwrap(), class);
+        es.user[0] ^= 1;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[0] ^= 1;
+        es.user[2] = 5;
+        es.buffers[0].as_mut().unwrap()[2] = 5;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+    }
+
+    #[test]
+    fn program_certificate_compares_every_effective_register_except_checked_relocations() {
+        let regs = reemit::parse_regset(include_str!("../../../../backend-amd/tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let es_class = vec![0, 0x000c_0000, 3072, 0x0004_a3ac, 0, 0x0004_0000, 3072, 0x0003_8fac, 0, 0, 0, 0];
+        let ps_class = vec![0, 0x0010_0000, 1, 0x0004_dfac];
+        let target = ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let es = Program { va: 0, rsrc1: 0x622c_0083, rsrc2: 0x0003_0018, user: es_class };
+        let ps = Program { va: 0, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_class };
+        let canonical = preallocated_state(&regs, target, &es, &ps, 280, 412, 6).unwrap();
+        let draw = DrawIn { regs, es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None };
+        let mut key = CodePair::new(&draw, false);
+        key.regs = canonical.regs.iter().map(|(&a, &v)| (a, v)).collect();
+        let mut actual = canonical;
+        for addr in [0x28c60, 0x28e40, 0xb224, 0xb020, 0xb230, 0xb240, 0xb030, 0xb250, 0xb254, 0xb258, 0xb25c] {
+            actual.regs.insert(addr, 0x1234);
+        }
+        for addr in [0xb234, 0xb244, 0xb034] { *actual.regs.get_mut(&addr).unwrap() |= 4; }
+        assert!(check_program_state(&key, &actual).is_ok());
+        *actual.regs.get_mut(&0xb234).unwrap() ^= 1 << 16;
+        assert!(check_program_state(&key, &actual).is_err());
+        *actual.regs.get_mut(&0xb234).unwrap() ^= 1 << 16;
+        *actual.regs.get_mut(&0x28440).unwrap() ^= 1;
+        assert!(check_program_state(&key, &actual).is_err());
+    }
+
+    #[test]
     fn replacement_verification_identity_includes_current_draw_inputs() {
         let mut draw = DrawIn {
             regs: vec![(0x2843c, 0x3f80_0000)],
