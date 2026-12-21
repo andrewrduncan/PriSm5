@@ -93,6 +93,7 @@ struct DirectPlanKey {
     rsrc1: u32,
     rsrc2: u32,
     wave: u8,
+    host: u8,
     stage: u8,
     slots: usize,
 }
@@ -101,7 +102,7 @@ static DIRECT_PLANS: Mutex<Option<std::collections::HashMap<DirectPlanKey, Vec<u
 
 fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     let key = DirectPlanKey { words: stage.words.clone(), code_base: stage.launch.code_base,
-        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, stage: stage.launch.stage as u8, slots };
+        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, host: stage.launch.host as u8, stage: stage.launch.stage as u8, slots };
     if let Some(plan) = DIRECT_PLANS.lock().as_ref().and_then(|cache| cache.get(&key)) {
         return Ok(plan.clone());
     }
@@ -114,6 +115,9 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
     if !direct_memory_class(&code, resources) {
         return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
+    }
+    if code.iter().any(|inst| !fixed_float_mode_instruction(inst.base_name().unwrap_or(""), matches!(stage.launch.stage, GraphicsStage::Pixel))) {
+        return Err("GFX12 certificate instruction requires a different FP mode".into());
     }
     let mut guard = DIRECT_PLANS.lock();
     let cache = guard.get_or_insert_with(Default::default);
@@ -148,13 +152,24 @@ fn direct_resource_order(resources: &rdna::analysis::Plan, slots: usize) -> Resu
 fn direct_memory_class(code: &[rdna::Inst], resources: &rdna::analysis::Plan) -> bool {
     use rdna::Enc;
     !rdna::translate::writes_memory(code) && !code.iter().any(|inst| match inst.enc {
-        Enc::Mubuf => inst.w0 & (1 << 16) != 0 || !resources.inst_res.contains_key(&inst.pc),
-        Enc::Mtbuf => !resources.inst_res.contains_key(&inst.pc),
+        Enc::Mubuf => inst.w0 & (1 << 16) != 0 || !matches!(inst.buf_soffset(), 128 | rdna::OP_NULL) || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Mtbuf => !matches!(inst.buf_soffset(), 128 | rdna::OP_NULL) || !resources.inst_res.contains_key(&inst.pc),
         Enc::Smem => !inst.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
             || !resources.inst_res.contains_key(&inst.pc),
         Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Ds => true,
         _ => false,
     })
+}
+
+// The calibrated PS hardware mode is 0xcc rather than the guest's 0xc0:
+// both agree for f32, but differ in f16/f64 rounding. The explicit RTZ
+// packing instruction has its own rounding mode. All other half/double
+// operations and dynamic MODE writes require another hardware proof.
+fn fixed_float_mode_instruction(name: &str, pixel: bool) -> bool {
+    if matches!(name, "s_round_mode" | "s_denorm_mode" | "s_setreg_b32" | "s_setreg_imm32_b32") {
+        return false;
+    }
+    !pixel || name == "v_cvt_pkrtz_f16_f32" || (!name.contains("f16") && !name.contains("f64") && !name.contains("bf16"))
 }
 
 /// Retain every non-address descriptor bit and the descriptor's complete
@@ -1014,6 +1029,12 @@ mod tests {
         assert!(!direct_memory_class(&[load], &resources));
         resources.inst_res.insert(load.pc, (0, None));
         assert!(direct_memory_class(&[load], &resources));
+        let mut offset = load;
+        offset.w1 = (offset.w1 & 0x00ff_ffff) | (129 << 24);
+        assert!(!direct_memory_class(&[offset], &resources));
+        let mut typed = load;
+        typed.enc = Enc::Mtbuf;
+        assert!(!direct_memory_class(&[typed], &Plan::default()));
         let mut lds = load;
         lds.w0 |= 1 << 16;
         assert!(!direct_memory_class(&[lds], &resources));
@@ -1043,6 +1064,16 @@ mod tests {
         resources.resources[0] = original.clone();
         resources.resources.push(original);
         assert!(direct_resource_order(&resources, 2).is_err());
+    }
+
+    #[test]
+    fn certificate_pixel_rounding_mode_is_fixed() {
+        assert!(fixed_float_mode_instruction("v_add_f32", true));
+        assert!(fixed_float_mode_instruction("v_cvt_pkrtz_f16_f32", true));
+        assert!(!fixed_float_mode_instruction("v_cvt_f16_f32", true));
+        assert!(!fixed_float_mode_instruction("v_add_f64", true));
+        assert!(fixed_float_mode_instruction("v_add_f64", false));
+        assert!(!fixed_float_mode_instruction("s_setreg_b32", false));
     }
 
     #[test]
@@ -1163,6 +1194,10 @@ mod tests {
         let target = ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear };
         let es = Program { va: 0, rsrc1: 0x622c_0083, rsrc2: 0x0003_0018, user: es_class };
         let ps = Program { va: 0, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_class };
+        let too_large_es = Program { rsrc1: (es.rsrc1 & !0x3f) | 4, ..es.clone() };
+        let too_large_ps = Program { rsrc1: (ps.rsrc1 & !0x3f) | 3, ..ps.clone() };
+        assert!(preallocated_state(&regs, target, &too_large_es, &ps, 280, 412, 6).is_err());
+        assert!(preallocated_state(&regs, target, &es, &too_large_ps, 280, 412, 6).is_err());
         let canonical = preallocated_state(&regs, target, &es, &ps, 280, 412, 6).unwrap();
         let draw = DrawIn { regs, es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
             targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None };
