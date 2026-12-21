@@ -5321,7 +5321,8 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
         // Both captured T# classes use tiled data and the explicit full metadata
         // envelope. Gfx12 RG32 metadata follows the allocation; the captured gfx11
         // half-float metadata is a distinct allocation elsewhere in guest memory.
-        if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || native_overlap(key.base, span, meta.base, meta.span) { return None; }
+        if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || key.base.checked_add(span).is_none()
+            || native_overlap(key.base, span, meta.base, meta.span) { return None; }
         if c.sampled_export_gfx12 {
             if key.base.checked_add(span) != Some(meta.base) { return None; }
         } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return None; }
@@ -6096,7 +6097,7 @@ pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarge
 /// ranges and ensure earlier metadata writes are idle.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export) { return Err("DCC graphics storage class"); }
+    if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export && !c.sampled_export_gfx12) { return Err("DCC graphics storage class"); }
     unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true) }
 }
 
@@ -17821,9 +17822,14 @@ mod export_lease_tests {
         assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         with(|im| {
             let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
-            assert_ne!(im.surface_image(&sibling).unwrap(), key);
+            let sibling_key = im.surface_image(&sibling).unwrap();
+            assert_ne!(sibling_key, key);
+            let sibling = &im.map[&sibling_key];
+            assert!(sibling.gpu_written && native_overlap(tex.base, span, sibling_key.base, sibling.span.max(sibling.bytes)));
+            assert!(native_storage_metadata_current(im, key, NativeStorageMeta { base: meta, span: meta_span }, requests[0].0.repage));
+            assert!(native_storage_current(super::super::vk::ctx(), &im.map[&key]));
         });
-        assert!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.is_err());
+        assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.err(), Some("storage admission"));
     }
 
     #[test]
