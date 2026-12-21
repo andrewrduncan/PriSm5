@@ -153,7 +153,16 @@ def decode(data, wave, lib, counts, packed, gfx):
                 raise ValueError(f"invalid instruction at {pc:#x}")
             asm.append(line)
             word0 = struct.unpack_from("<I", data, pc)[0]
-            if word0 >> 26 == 0x33:
+            # GFX1201 interpolation and parameter loads share the top six
+            # encoding bits with VOP3P, but have no packed source selectors.
+            # Require the exact decoded instruction family and instruction
+            # size; their full words still undergo the normal MC round-trip.
+            mnemonic = line.split(None, 1)[0]
+            interpolation = gfx == "gfx1201" and (
+                (word0 >> 24 == 0xce and size == 4 and mnemonic == "ds_param_load")
+                or (word0 >> 24 == 0xcd and size == 8 and mnemonic in ("v_interp_p10_f32", "v_interp_p2_f32"))
+            )
+            if word0 >> 26 == 0x33 and not interpolation:
                 opcode = (word0 >> 16) & 0x7f
                 if size < 8:
                     raise ValueError(f"truncated VOP3P at {pc:#x}")
