@@ -420,7 +420,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).unwrap_or_default();
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -432,9 +432,13 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         if source_relative && src < OP_VGPR0 {
             return Err(Refusal(format!("{:#x}: relative source is not a VGPR", i.pc)));
         }
-        let values = sets.get(&i.pc).filter(|v| !v.is_empty()).ok_or_else(|| Refusal(format!("{:#x}: relative VGPR index set is unproved", i.pc)))?;
+        let proved = sets.get(&i.pc).filter(|v| !v.is_empty());
+        let values: Vec<u32> = match proved {
+            Some(v) => v.iter().copied().collect(),
+            None => unproved_relative_values(i, source_relative, allocation)?,
+        };
         let mut moves = Vec::with_capacity(values.len());
-        for &m0 in values {
+        for m0 in values {
             if m0 >= allocation as u32 {
                 return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
             }
@@ -448,6 +452,24 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         result.insert(i.pc, moves);
     }
     Ok(result)
+}
+
+/// Most arms an unproved relative move may dispatch over.
+const UNPROVED_RELATIVE_ARMS: u32 = 128;
+
+/// An unproved M0: every index that keeps the move inside the guest's allocation, in order, so
+/// `relative_move`'s last (default) arm, taken for any other M0, is the highest in-range register:
+/// an out-of-range index clamps instead of reaching the host's scratch VGPRs above the guest's.
+fn unproved_relative_values(i: &Inst, source_relative: bool, allocation: u16) -> Result<Vec<u32>, Refusal> {
+    let base = if source_relative { (i.src(0) - OP_VGPR0) as u32 } else { i.vdst() as u32 };
+    let room = (allocation as u32).saturating_sub(base);
+    if room == 0 {
+        return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
+    }
+    if room > UNPROVED_RELATIVE_ARMS {
+        return Err(Refusal(format!("{:#x}: relative VGPR index set is unproved ({room} registers in range)", i.pc)));
+    }
+    Ok((0..room).collect())
 }
 
 /// M0 is wave-uniform. Dispatch a proved small set of values via scalar branches
@@ -1413,18 +1435,42 @@ mod tests {
         }
         assert!(common_subset_with(&words, &Opts { guest_vgprs: Some(15), ..opts }).is_err());
 
+        // An unproved index: every in-allocation value gets an arm (no v_movrel left), and the
+        // guest and host agree for each of them.
         let mut unknown = Asm::new();
+        for v in 0..20 {
+            unknown.vop1("v_mov_b32", v, I(v as i32 + 100));
+        }
         unknown.sop1("s_mov_b32", crate::OP_M0, S(0));
         unknown.vop1("v_movrels_b32", 1, V(0));
         unknown.end();
-        assert!(common_subset_with(&unknown.words(), &opts).is_err());
+        let (host_words, stats) = common_subset_with(&unknown.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host_words).unwrap();
+        assert!(host.iter().all(|i| !i.base_name().is_some_and(|n| n.starts_with("v_movrel"))));
+        let guest_unknown = crate::decode_program(&unknown.words()).unwrap();
+        for index in 0..20 {
+            let (_, gv) = run_code(&guest_unknown, 20, 0, vec![index]);
+            let (_, hv) = run_code(&host, 20, 0, vec![index]);
+            assert_eq!(gv[1], hv[1], "index {index}");
+        }
+        // Out of range: clamped to the highest in-range register, never past the allocation.
+        let (_, hv) = run_code(&host, 20, 0, vec![40]);
+        assert_eq!(hv[1][0], 119);
+        // A range wider than the arm cap stays refused.
+        assert!(common_subset_with(&unknown.words(), &Opts { guest_vgprs: Some(200), ..opts }).is_err());
 
         let mut entry_loop = Asm::new();
         entry_loop.vop1("v_movrels_b32", 1, V(0));
         entry_loop.sop1("s_mov_b32", crate::OP_M0, I(2));
         entry_loop.sopp("s_branch", (-3i16) as u16);
         entry_loop.end();
-        assert!(common_subset_with(&entry_loop.words(), &opts).is_err());
+        // M0 is undefined on entry, so {2} is not a proof: the unproved fallback dispatches over
+        // the whole allocation (one arm per register: 20 compares before the default arm).
+        let (host, stats) = common_subset_with(&entry_loop.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host).unwrap();
+        assert_eq!(host.iter().filter(|i| i.base_name() == Some("s_cmp_eq_u32")).count(), 19);
 
         let mut out_of_range = Asm::new();
         out_of_range.sop1("s_mov_b32", crate::OP_M0, I(20));
@@ -1506,7 +1552,11 @@ mod tests {
         let (hs, hv) = run(&host, 32);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+        // Under the wrong wave size the waterfall proof fails: the unproved fallback (every
+        // in-allocation index) still matches the guest.
+        let (host, stats) = common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        assert_eq!(run(&words, 32).1, run(&host, 32).1);
     }
 
     #[test]
@@ -1582,7 +1632,8 @@ mod tests {
         let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+        // Wrong wave size: the proof fails and the unproved fallback is used.
+        assert_eq!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).unwrap().1.relative_moves, 2);
     }
 
     #[test]
