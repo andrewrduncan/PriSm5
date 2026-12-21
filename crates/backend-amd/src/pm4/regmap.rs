@@ -33,8 +33,33 @@ pub fn lookup_gfx12(addr: u32) -> Option<Map> {
     lookup_table(gfx12::MAP, addr)
 }
 
+/// The GFX11.5 table: every known guest register and its mapping.
+pub fn table() -> &'static [(u32, Map)] {
+    gfx115::MAP
+}
+
 fn lookup_table(table: &[(u32, Map)], addr: u32) -> Option<Map> {
     table.binary_search_by_key(&addr, |&(a, _)| a).ok().map(|i| table[i].1)
+}
+
+enum SemanticOverride {
+    ShaderStages,
+    GeControl,
+}
+
+fn semantic_override(addr: u32) -> Option<SemanticOverride> {
+    match addr {
+        0x28b54 => Some(SemanticOverride::ShaderStages),
+        0x3096c => Some(SemanticOverride::GeControl),
+        _ => None,
+    }
+}
+
+/// The legacy converter writes these registers unchanged and loses no fields.
+pub(super) fn plain_copy_addresses() -> impl Iterator<Item = u32> {
+    gfx115::MAP.iter().filter_map(|&(addr, map)| {
+        (map == Map::Copy && semantic_override(addr).is_none()).then_some(addr)
+    })
 }
 
 /// The host register write for guest register `addr` = `value`: `Ok(None)` when it is dropped;
@@ -42,11 +67,11 @@ fn lookup_table(table: &[(u32, Map)], addr: u32) -> Option<Map> {
 /// are returned with the write so the caller can count or refuse them.
 pub fn convert(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
     let w = fields(addr, value)?;
-    Ok(match addr {
+    Ok(match semantic_override(addr) {
         // VGT_SHADER_STAGES_EN: a guest NGG pipeline without GS (PRIMGEN_EN, ES_EN and GS_EN 0) runs
         // its vertex shader as the host's real ES; gfx11 wants MAX_PRIMGRP_IN_WAVE 2 (as RADV sets).
         // DeS draw 8917: guest 0x02002000 -> host 0x02012010 (run byte-exact, 38410313).
-        0x28b54 => w.map(|mut w| {
+        Some(SemanticOverride::ShaderStages) => w.map(|mut w| {
             let primgen = w.value & (1 << 13) != 0;
             if primgen && w.value & (3 << 3 | 1 << 5) == 0 {
                 w.value |= 2 << 3;
@@ -59,8 +84,8 @@ pub fn convert(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
         // GE_CNTL: gfx11 keeps the subgroup sizes and the EOI break in bits 0..19 under new names
         // (PRIMS/VERTS_PER_SUBGRP) and adds PRIM_GRP_SIZE (bits 21..29), 252 for NGG as RADV sets.
         // DeS: guest 0x8040 -> host 0x1f808040.
-        0x3096c => Some(Write { addr, value: (value & 0xf_ffff) | 252 << 21, lost: value & !0xf_ffff }),
-        _ => w,
+        Some(SemanticOverride::GeControl) => Some(Write { addr, value: (value & 0xf_ffff) | 252 << 21, lost: value & !0xf_ffff }),
+        None => w,
     })
 }
 
