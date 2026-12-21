@@ -217,26 +217,42 @@ Writable storage images with supported formats can detile and retile on the
 GPU even for small views. GPU writeback copies changed texels into the guest
 layout. CPU staging handles depth, stencil and formats without a GPU transfer.
 
-`platform::write_watch` is disabled on macOS. Explicit `host_wrote`
-notifications, known CP/image/attachment writes and mapping changes
-invalidate read residency. Synchronized read-only views hash ranges up to
-4 KiB in full and sample 17 evenly spaced 128-byte windows in larger
-ranges. The Vulkan path also samples content when platform write tracking
-is absent. Samples can miss native guest stores or writes through unknown
-shader buffer addresses outside the windows. Device-only preparation
-records the detile in queue order so it can see writes that have not reached
-the CPU. DCC clear snapshots are refreshed on use, and writable images retain
-eager writeback.
+On native macOS arm64, the runtime write watch arms the host pages behind
+staged read-only views. A write fault opens the 16 KiB page and assigns a
+new generation. Protected pages stay readable. Each queue's texture cache
+checks the generations of the selected subresources independently.
+Kernel reads bracket their destination with a host-write guard so the
+kernel can copy into it and the recorder can see the resulting change.
+Mapping changes disarm affected pages. Section-backed ranges with multiple
+writable guest views conservatively upload again. Rosetta also uses eager
+uploads. Set `DS_METAL_CHECK_WRITE_WATCH=1` to compare full content hashes
+on residency hits for diagnosis. Device-only preparation still encodes
+detiles in queue order, and known CP, image and attachment writes
+invalidate read residency. Writes via shader buffer aliases that the
+backend cannot identify remain a separate ownership problem.
 Full lazy GPU ownership still requires ways to make private contents
 visible to arbitrary guest CPU reads and to order views and buffers over
 the same allocation.
 
 Aligned CP memory copies, constant writes and DMA fills are GPU-ordered.
-Timestamp and interrupting release labels use a shared-event signal at the
-packet position. The listener publishes the guest word and signals an event
-that orders subsequent GPU work. The front end wakes on GPU progress and
-polls for direct CPU stores. A recorder wait with no following GPU work can
-retire through its label observer without a command buffer for the wait.
+Timestamp release labels use a shared-event signal at the packet position.
+The listener publishes the guest word and signals an event that orders
+subsequent GPU work. Constant release labels use GPU writes even when their
+packets also retire an interrupt. The front end wakes on GPU progress
+and polls for direct CPU stores. A persistent observer and event per
+queue handle recorder waits. A satisfied wait can keep the command buffer
+open when earlier queued work cannot write its label. Present items
+flush immediately. Interrupt retirement can share a command buffer with
+later lists that are ready to record.
+
+Graphics queue 0 writes Demon's Souls' cross-queue words at
+`0x7041757e00` and `0x7041757e20` with two-dword `WRITE_DATA` packets
+to memory destination 2. The Metal front end checks indirect buffers and
+register loads against its own queue's possible shader writes and every
+queue's explicit CP writes. Cross-queue shader ordering follows the
+guest's synchronization packets. Set `DS_METAL_TRACE_LABEL=7041757e00`
+to log both words, the guest submission, front-end waits, encoding,
+commit, GPU completion and CPU observation.
 
 The immutable region table and its resource list are cached by mapping
 version. Compute and render encoders can bind the regions with one
@@ -249,3 +265,46 @@ label waits by queue and guest address. Status reports command-buffer waits
 by reason, recorder label waits, and the number and time of image content
 checks. Device GPU span times are summed across queues, so overlapping
 command buffers can contribute more than once.
+
+
+### Demon's Souls label measurement
+
+The first `…7e20` wait for value 1 on queue 48, in milliseconds from
+queue 0's guest submission. The GPU blit publishes the word, with CPU
+observation bounding when the waiting front end could see it.
+
+| Event | b571879e with tracing | Updated recorder |
+| --- | ---: | ---: |
+| Queue 0 submission entered the runtime | 0 | 0 |
+| Queue 48 stopped | 22.349 | 42.407 |
+| Queue 0 sealed the producer list | 555.408 | 483.153 |
+| Metal commit | 555.645 | 483.888 |
+| GPU command buffer end | by 555.776 | 483.959 |
+| Queue 48 observed the word | by 555.855 | 485.412 |
+| Queue 48 resumed | 555.855 | 485.704 |
+
+Across the first 40 publications per address, the median queue 48
+stop-to-resume times went from 705 to 581 ms for `…7e00` and from 644
+to 549 ms for `…7e20`. Median commit-to-completion-callback time stayed
+around 0.17 ms. The producer still spends most of its time in the
+front end on preceding memory and label dependencies.
+
+
+On the M4 Max, the 15–45 s logo window measured 1.63 flips/s on the
+baseline and 1.60 with the updates. The 60–95 s movie window measured
+1.29 and 1.43 flips/s, respectively. In that movie window, command
+buffers dropped from 312 to 303 per flip and recorder label wait time
+dropped from 27.8 to 17.3 ms per flip. Image preparation rose from 99
+to 125 ms per flip. Write watching averaged 14,775 faults, 13.8 ms
+inside the fault handler and 20.2 ms in snapshots per movie flip.
+
+The normal startup run completed the PlayStation Studios movie and
+rendered Bluepoint's logo. A separate run using the title's existing
+skip-splash setting passed through Continue Offline and loaded the save.
+The HUD rendered over a black scene. That gameplay run presented 13
+flips over 60 seconds and then stopped progressing with graphics
+queue 0 waiting for `0x721d200230` to become 1. The CPU observed 0.
+During the measurement interval the recorder skipped 832 dispatches
+and 1,262 draws. Those counts include unsupported dynamic image
+descriptor tables and indirect draws, along with depth, stencil,
+and render-target cases.

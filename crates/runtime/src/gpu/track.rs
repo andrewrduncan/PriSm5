@@ -722,6 +722,8 @@ pub struct HostWrite(Option<u64>, u64, u64);
 
 impl Drop for HostWrite {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        crate::platform::write_watch::host_write(self.1, self.2, false);
         super::backend::on_backend!(b => gpu_backend::Backend::host_wrote(b, gpu_backend::GuestRange { start: self.1, size: self.2 }));
         // (A texture first uploaded during the read is marked too: it was not there at its start.)
         let mark = self.2 != 0 && !protected() && super::tune::read_mark_end() && may_have_region(self.1, self.2);

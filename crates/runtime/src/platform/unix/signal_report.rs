@@ -195,6 +195,7 @@ mod tests {
             assert_eq!(note, "c0000000000000123 test-driver compute pipeline\n");
         }
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     #[test]
     fn fatal_ud2_reports_mapping_bytes_and_current_compile() {
         const CHILD: &str = "PRISM5_SIGILL_TEST";

@@ -65,7 +65,18 @@ pub(super) fn metal_label_waits() -> (u64, u64, String) {
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), Instant, u32)>) {
+    if let Some(((stop, _), started, _)) = waiting
+        && queue.0 == 0
+        && backend_metal::metal::label_trace_enabled()
+        && started.elapsed() >= Duration::from_millis(2)
+    {
+        backend_metal::metal::trace_label(started, queue, 0, format_args!(
+            "producer front end spent {:.3} ms at {stop:x?}", started.elapsed().as_secs_f64() * 1000.0));
+    }
     if let Some(((Stop::Wait(wait), _), started, _)) = waiting {
+        if backend_metal::metal::traces_label(wait.at.address) {
+            backend_metal::metal::trace_label(Instant::now(), queue, wait.at.address, format_args!("front end resumed after {wait:?}"));
+        }
         METAL_FRONT_LABEL_WAITS.fetch_add(1, Ordering::Relaxed);
         let ns = started.elapsed().as_nanos() as u64;
         METAL_FRONT_LABEL_NS.fetch_add(ns, Ordering::Relaxed);
@@ -92,6 +103,17 @@ struct Guest {
     backend: &'static dyn Backend,
     last: Option<Ticket>,
     wait_flag: &'static AtomicBool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    submitted_at: std::cell::Cell<Instant>,
+}
+
+impl Guest {
+    fn pending_commands(&self, range: GuestRange) -> Option<gpu_backend::TicketSet> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        return super::backend::metal::command_writers(self.queue, range);
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        self.backend.pending_writer(range)
+    }
 }
 
 struct View<'a>(&'a GuestState<TrackedRegisters>);
@@ -106,8 +128,11 @@ impl super::shaders::RegRead for View<'_> {
 }
 
 impl Host for Guest {
-    fn entering(&self, r: Range) {
-        self.backend.make_current(self.queue, GuestRange { start: r.start, size: r.bytes }, true);
+    fn entering(&self, _r: Range) {
+        // Metal's submitted resources share the guest mapping. Indirect
+        // command buffers already wait for outstanding writes in pending().
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        self.backend.make_current(self.queue, GuestRange { start: _r.start, size: _r.bytes }, true);
     }
     fn readable(&self, r: Range) -> bool {
         cp::guest_readable(r.start, r.bytes)
@@ -118,8 +143,9 @@ impl Host for Guest {
     }
     fn pending(&self, r: Range) -> bool {
         let range = GuestRange { start: r.start, size: r.bytes };
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
         self.backend.make_current(self.queue, range, false);
-        self.backend.pending_writer(range).is_some()
+        self.pending_commands(range).is_some()
     }
     fn shaders_write(&self, _: &WorkList, _: Range) -> bool {
         // (What a shader writes is known only once the backend has read its descriptors.)
@@ -178,6 +204,17 @@ impl Host for Guest {
                 Op::Dispatch(_) => { cp::DISPATCHES.fetch_add(1, Ordering::Relaxed); }
                 _ => {}
             }
+            let address = match work.node.op {
+                Op::Release(r) => r.address,
+                Op::Memory(guest_gpu::ir::Memory::Write { address, .. }) => address,
+                Op::Memory(guest_gpu::ir::Memory::Copy { to, .. }) => to,
+                Op::Memory(guest_gpu::ir::Memory::Dma(d)) => d.to,
+                _ => 0,
+            };
+            if backend_metal::metal::traces_label(address) {
+                backend_metal::metal::trace_label(self.submitted_at.get(), self.queue, address, format_args!("guest submitted {:?}", work.node.op));
+                backend_metal::metal::trace_label(Instant::now(), self.queue, address, format_args!("front end sealed"));
+            }
         }
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         self.last = Some(self.backend.submit(self.queue, list));
@@ -204,13 +241,18 @@ pub struct Front {
 impl Front {
     pub fn new(name: &str, wait_flag: &'static AtomicBool) -> Self {
         let builder = Builder::new(cp::CTX_DWORDS, cp::SH_DWORDS, cp::UC_DWORDS, cp::context_defaults());
-        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag };
+        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            submitted_at: std::cell::Cell::new(Instant::now()),
+        };
         Self { walk: Walk::new(builder, LONGEST), guest }
     }
 
     /// The boundary between title submissions may carry CPU writes, even when the preceding
     /// submission left a queue idle. Announce it before walking its first command buffer.
     pub fn begin_submission(&self, index: u64, submitted_at: Instant) {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        self.guest.submitted_at.set(submitted_at);
         self.guest.backend.begin_submission(self.guest.queue, index, submitted_at);
     }
 
@@ -247,7 +289,14 @@ impl Front {
                 w => {
                     #[cfg(all(target_os = "macos", feature = "metal"))]
                     record_label_wait(self.guest.queue, *w);
-                    *w = Some(((stop, self.guest.last), Instant::now(), 0));
+                    let started = Instant::now();
+                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    if let Stop::Wait(wait) = stop
+                        && backend_metal::metal::traces_label(wait.at.address)
+                    {
+                        backend_metal::metal::trace_label(started, self.guest.queue, wait.at.address, format_args!("front end stopped for {wait:?}"));
+                    }
+                    *w = Some(((stop, self.guest.last), started, 0));
                     said = false;
                     0
                 }
@@ -261,13 +310,18 @@ impl Front {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if let Stop::Wait(wait) = stop
             && super::backend::metal::wait_for_label_progress(|| {
-                self.guest.backend.satisfied(self.guest.queue, &wait)
+                let ready = self.guest.backend.satisfied(self.guest.queue, &wait);
+                if ready && backend_metal::metal::traces_label(wait.at.address) {
+                    backend_metal::metal::trace_label(Instant::now(), self.guest.queue,
+                        wait.at.address, format_args!("observed reference {:#x}", wait.test.reference));
+                }
+                ready
             })
         {
             return;
         }
         if let Stop::Memory(r) = stop {
-            for t in self.guest.backend.pending_writer(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
+            for t in self.guest.pending_commands(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
                 self.guest.backend.wait(*t, Duration::from_millis(100));
             }
         } else if polls < 200 {

@@ -185,8 +185,12 @@ fn gpu_wait_and_completion_label() {
     let interrupt = node(Op::Release(Release {
         event: 0x28, select: (1 << 29) | (2 << 24), address: base + 8, data: 13, context: 5,
     }));
+    let timestamp = node(Op::Release(Release {
+        event: 0x28, select: 3 << 29, address: base + 16, data: 0, context: 0,
+    }));
     let consumer = backend.submit(QueueId(0), list(
-        &[wait_eq(base, 7), label(base + 4, 9), interrupt, label(base + 12, 21)], &[(2, 5)],
+        &[wait_eq(base, 7), label(base + 4, 9), interrupt, timestamp, label(base + 12, 21)],
+        &[(2, 5)],
     ));
     let status = || {
         let mut out = String::new();
@@ -216,10 +220,12 @@ fn gpu_wait_and_completion_label() {
     assert_eq!(consumer_done, WaitResult::Complete);
     assert_eq!(mem.0[1].load(Ordering::Acquire), 9);
     assert_eq!(mem.0[3].load(Ordering::Acquire), 21);
+    assert_eq!(mem.0[4].load(Ordering::Acquire), 42);
+    assert_eq!(mem.0[5].load(Ordering::Acquire), 0);
     assert_eq!(*sink.0.lock().unwrap(), vec![(0, 5)]);
     let counts = status();
     assert!(counts.contains("0 command buffers waited") &&
-        counts.contains("1 completion labels, 1 GPU label waits"), "{counts}");
+        counts.contains("4 GPU CP writes, 1 completion labels, 1 GPU label waits"), "{counts}");
 }
 
 /// The shared RDNA cases through the actual work-list recorder and no-copy mappings.

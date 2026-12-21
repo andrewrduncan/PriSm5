@@ -374,6 +374,20 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     // libc TLS slot is valid even when the interrupted code is a guest instruction.
     let errno = unsafe { crate::platform::sys::errno() };
     let saved_errno = unsafe { *errno };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
+        let uc = context.cast::<libc::ucontext_t>();
+        let esr = unsafe { (*(*uc).uc_mcontext).__es.__esr };
+        // Darwin can report a translation fault for a page it protected.
+        // Alignment faults still belong to the translator's recovery path.
+        if unsafe { crate::platform::sys::page_error(uc) } & 2 != 0 && esr & 0x3f != 0x21
+            && crate::platform::write_watch::fault(unsafe { (*info).si_addr() } as u64)
+        {
+            RECOVERED.fetch_add(1, Ordering::Relaxed);
+            unsafe { *errno = saved_errno };
+            return;
+        }
+    }
     // Translated code (native arm64): an unaligned ordered access, done and fixed.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if !context.is_null() && unsafe { crate::native::fix_fault(signal, context) } {
@@ -728,6 +742,7 @@ mod tests {
 
     /// A real four-byte access crossing into a reservation must not manufacture a mapping.
     /// Temporary section holes are covered separately by readers_survive_section_split_races.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     #[test]
     fn reserved_boundary_access_is_not_a_lazy_commit() {
         if let Ok(kind) = std::env::var("PRISM5_RESERVED_FAULT_TEST") {

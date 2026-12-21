@@ -10,6 +10,7 @@ type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
 #[derive(Default)]
 pub(super) struct Cache {
     textures: HashMap<([u32; 8], u64, u32, bool), (Texture, Option<Texture>)>,
+    views: HashMap<([u32; 8], u32, bool, bool), Arc<(ImageView, Vec<ImagePart>)>>,
     sparse_reads: HashMap<([u32; 8], u32, bool), SparseRead>,
     resident: HashMap<u64, Arc<Resident>>,
     transfers: HashMap<(u64, bool), Arc<GpuUpload>>,
@@ -30,7 +31,8 @@ fn resource_id(texture: &Texture) -> u64 {
 
 struct Resident {
     range: Range<u64>,
-    fingerprint: u64,
+    epoch: Option<u64>,
+    debug_fingerprint: Option<u64>,
     encoded: AtomicBool,
 }
 
@@ -832,6 +834,14 @@ impl Bound {
         uploads
     }
 
+    pub fn needs_upload(&self) -> bool {
+        !self.copies.is_empty() || !self.gpu_uploads.is_empty() || !self.sparse_uploads.is_empty()
+    }
+
+    pub fn needs_download(&self) -> bool {
+        self.needs_cpu_writeback() || self.gpu_uploads.iter().any(|upload| upload.result.is_some())
+    }
+
     pub fn needs_cpu_writeback(&self) -> bool {
         self.copies.iter().any(|copy| copy.written)
     }
@@ -867,13 +877,13 @@ pub(super) struct ImageView {
     size: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ImagePart {
     pub(super) bytes: Range<u64>,
     tail: Option<TailRect>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TailRect {
     swizzle: u32,
     bytes_per_element: usize,
@@ -1174,50 +1184,57 @@ impl Cache {
         });
     }
 
-    /// CPU inspection is only valid on the synchronized preparation path.
-    /// Uninstrumented macOS guest stores are detected by a content sample,
-    /// as on the runtime's Vulkan path. Explicit host writes invalidate the entry.
+    /// Unwatched ranges must prepare again. Watch generations are shared by
+    /// all views of the same page and each queue remembers its own snapshot.
     fn resident_read<'a>(
         &mut self,
+        watch: Option<ImageWriteWatch>,
         id: u64,
         address: u64,
         sources: impl IntoIterator<Item = (u64, usize, Option<(usize, &'a Buffer)>)>,
     ) -> Option<Arc<Resident>> {
-        let started = Instant::now();
+        static DEBUG_HASH: OnceLock<bool> = OnceLock::new();
+        let debug = *DEBUG_HASH.get_or_init(|| std::env::var_os("DS_METAL_CHECK_WRITE_WATCH").is_some());
+        let started = debug.then(Instant::now);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let epoch = watch.map(|watch| (watch.epoch)());
+        let mut newest = epoch.map(|_| 0);
         let mut end = address;
         for (start, size, source) in sources {
-            (start, size, source.is_some()).hash(&mut hash);
             if let Some((offset, buffer)) = source {
-                let data = unsafe {
-                    std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr().add(offset), size)
-                };
-                if size <= 4096 {
+                if let (Some(previous), Some(watch)) = (newest, watch) {
+                    newest = (watch.stamp)(start, size as u64).map(|epoch| previous.max(epoch));
+                }
+                if debug {
+                    let data = unsafe {
+                        std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr().add(offset), size)
+                    };
                     data.hash(&mut hash);
                     self.residency_hash_bytes += size as u64;
-                } else {
-                    const SAMPLE_BYTES: usize = 128;
-                    const INTERVALS: usize = 16;
-                    for i in 0..=INTERVALS {
-                        let offset = (size - SAMPLE_BYTES) * i / INTERVALS;
-                        data[offset..offset + SAMPLE_BYTES].hash(&mut hash);
-                    }
-                    self.residency_hash_bytes += ((INTERVALS + 1) * SAMPLE_BYTES) as u64;
                 }
             }
             end = end.max(start + size as u64);
         }
-        let fingerprint = hash.finish();
-        self.residency_hash_ns += started.elapsed().as_nanos() as u64;
-        if self.resident.get(&id).is_some_and(|old| {
-            old.encoded.load(Ordering::Relaxed) && old.fingerprint == fingerprint
+        let debug_fingerprint = started.map(|started| {
+            self.residency_hash_ns += started.elapsed().as_nanos() as u64;
+            hash.finish()
+        });
+        if let Some(old) = self.resident.get(&id).filter(|old| {
+            old.epoch.zip(newest).is_some_and(|(epoch, newest)| newest <= epoch)
+                && old.encoded.load(Ordering::Relaxed)
         }) {
-            self.residency_hits += 1;
-            return None;
+            if old.debug_fingerprint == debug_fingerprint {
+                self.residency_hits += 1;
+                return None;
+            }
+            eprintln!("Metal texture {address:#x} changed without a write-watch generation change");
         }
         let new = Arc::new(Resident {
             range: address..end,
-            fingerprint,
+            // Take the cutoff before visiting the first page. A store that
+            // races a multi-page snapshot must remain visible to the next one.
+            epoch: newest.and(epoch),
+            debug_fingerprint,
             encoded: AtomicBool::new(false),
         });
         self.resident.insert(id, new.clone());
@@ -1396,9 +1413,22 @@ impl Cache {
                     trace_image(code_base, binding, &t, "single or dual channel",
                         format_args!("sampled={}", binding.sampler.is_some()));
                 }
-                let view = image_view(device, t, binding.dim, binding.written, binding.sampler.is_some())?;
+                let words = texture_words(t);
+                let key = (words, binding.dim, binding.written, binding.sampler.is_some());
+                let geometry = if let Some(geometry) = self.views.get(&key) {
+                    geometry.clone()
+                } else {
+                    let view = image_view(device, t, binding.dim, binding.written, binding.sampler.is_some())?;
+                    let parts = view.subresources();
+                    let geometry = Arc::new((view, parts));
+                    if self.views.len() >= 4096 {
+                        self.views.clear();
+                    }
+                    self.views.insert(key, geometry.clone());
+                    geometry
+                };
+                let (view, subresources) = geometry.as_ref();
                 let class = view.class;
-                let subresources = view.subresources();
                 let backing = regions.find(view.address, view.size);
                 let sparse = backing.is_none()
                     && view.array && view.bytes != 12 && !binding.written && t[6] & (1 << 21) == 0;
@@ -1407,7 +1437,7 @@ impl Cache {
                 }
                 let (texture, copy) = if sparse {
                     let (texture, uploads) = self.sparse_read(
-                        device, regions, (texture_words(t), binding.dim, view.cube), &view, &subresources,
+                        device, regions, (words, binding.dim, view.cube), view, subresources,
                     )?;
                     if !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
                         let id = resource_id(&texture);
@@ -1420,7 +1450,7 @@ impl Cache {
                                 });
                                 (start, size as usize, source)
                             });
-                            if let Some(entry) = self.resident_read(id, view.address, sources) {
+                            if let Some(entry) = self.resident_read(regions.image_write_watch, id, view.address, sources) {
                                 sparse_uploads.push(uploads);
                                 refilled.push(entry);
                             }
@@ -1454,7 +1484,7 @@ impl Cache {
                     } else {
                         None
                     };
-                    let key = (texture_words(t), region.generation, binding.dim, view.cube);
+                    let key = (words, region.generation, binding.dim, view.cube);
                     let (texture, staging) = if let Some(pair) = self.textures.get(&key) {
                         pair.clone()
                     } else {
@@ -1485,14 +1515,14 @@ impl Cache {
                         pair
                     };
                     let ImageView {
-                        bytes, compressed, width, height, first, levels, volume, base_slice, slices, layout, ..
-                    } = view;
+                        bytes, compressed, width, height, first, levels, volume, base_slice, slices, ref layout, ..
+                    } = *view;
                     let copy = staging.map(|staging| CopyImage {
                         texture: texture.clone(),
                         staging,
                         buffer: region.buffer.clone(),
                         offset,
-                        layout,
+                        layout: layout.clone(),
                         first,
                         levels,
                         slices,
@@ -1527,7 +1557,7 @@ impl Cache {
                         "unsupported overlapping private image views in one dispatch".into(),
                     );
                 }
-                ranges.extend(subresources.into_iter().map(|range| (range, texture_id, binding.written, private)));
+                ranges.extend(subresources.iter().cloned().map(|range| (range, texture_id, binding.written, private)));
                 ids[id_base + class * slots + entry] =
                     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) };
                 if let Some(copy) = copy {
@@ -1585,9 +1615,15 @@ impl Cache {
             let id = resource_id(&copy.texture);
             let resident = access == ImageAccess::Host && !copy.written && copy.clear.is_none();
             if resident {
-                let size = copy.layout.slice_size * u64::from(copy.layout.padded_slices(copy.base_slice + copy.slices));
-                let source = [(address, size as usize, Some((copy.offset, &copy.buffer)))];
-                let Some(entry) = self.resident_read(id, address, source) else { continue };
+                let texture_id = copy.texture.gpuResourceID();
+                let source = ranges.iter().filter(|(_, other, _, _)| *other == texture_id)
+                    .map(|(part, _, _, _)| {
+                        let start = part.bytes.start;
+                        let size = (part.bytes.end - start) as usize;
+                        let offset = copy.offset + (start - address) as usize;
+                        (start, size, Some((offset, &copy.buffer)))
+                    });
+                let Some(entry) = self.resident_read(regions.image_write_watch, id, address, source) else { continue };
                 refilled.push(entry);
             } else {
                 self.resident.remove(&id);
@@ -1708,7 +1744,14 @@ fn partially_resident_bc_array_gpu_oracle() {
         }
         Region { size: 256, generation, buffer, retire: None }
     };
-    let mut regions = Regions::default();
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let mut regions = Regions {
+        image_write_watch: Some(ImageWriteWatch {
+            stamp: |_, _| Some(EPOCH.load(Ordering::Relaxed)),
+            epoch: || EPOCH.load(Ordering::Relaxed),
+        }),
+        ..Regions::default()
+    };
     regions.entries.insert(address, region(0xf800, 1));
     let mut cache = Cache::default();
     let mut probe = |regions: &Regions, uploads: u64| {
@@ -1737,6 +1780,7 @@ fn partially_resident_bc_array_gpu_oracle() {
     unsafe {
         regions.entries[&(address + 256)].buffer.contents().cast::<u16>().as_ptr().write(0x001f_u16.to_le());
     }
+    EPOCH.fetch_add(1, Ordering::Relaxed);
     assert_eq!(probe(&regions, 1), [red, [0., 0., 1., 1.]]);
     regions.entries.remove(&(address + 256));
     assert_eq!(probe(&regions, 1), [red, black]);

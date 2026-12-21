@@ -27,7 +27,6 @@ pub trait Gpu: Send + Sync {
         None
     }
     fn host_wrote(&self, _range: GuestRange) {}
-    fn make_current(&self) {}
     fn status(&self, _out: &mut String) {}
     fn shut_down(&self) {}
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
@@ -60,13 +59,18 @@ fn enqueue_retirement(
     recorder: &mut dyn Recorder,
     retirement: &mpsc::SyncSender<Retirement>,
     entry: Retire,
+    flush: bool,
 ) {
     let (ready, done) = mpsc::channel();
     recorder.on_complete(Box::new(move || { let _ = ready.send(()); }));
-    if matches!(entry, Retire::Item(_)) {
+    if flush {
         recorder.flush();
     }
-    let _ = retirement.send((entry, done));
+    if let Err(mpsc::TrySendError::Full(pending)) = retirement.try_send((entry, done)) {
+        // The retire thread can be waiting for the open command buffer.
+        recorder.flush();
+        let _ = retirement.send(pending);
+    }
 
 }
 
@@ -96,17 +100,14 @@ pub struct Queue {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-enum Writes {
-    Shader,
-    Memory(Vec<GuestRange>),
+struct Writes {
+    shaders: bool,
+    memory: Vec<GuestRange>,
 }
 
 impl Writes {
     fn of(list: &WorkList) -> Self {
-        if !list.runs().is_empty() {
-            return Self::Shader;
-        }
-        Self::Memory(list.work().iter().filter_map(|work| {
+        let memory = list.work().iter().filter_map(|work| {
             let (start, size) = match work.node.op {
                 Op::Release(r) => match r.data_kind() {
                     1 => (r.address, 4),
@@ -124,17 +125,15 @@ impl Writes {
                 _ => return None,
             };
             Some(GuestRange { start, size })
-        }).collect())
+        }).collect();
+        Self { shaders: !list.runs().is_empty(), memory }
     }
 
-    fn intersects(&self, range: GuestRange) -> bool {
-        match self {
-            Self::Shader => true,
-            Self::Memory(writes) => writes.iter().any(|write| {
-                write.start < range.start.saturating_add(range.size)
-                    && range.start < write.start.saturating_add(write.size)
-            }),
-        }
+    fn intersects(&self, range: GuestRange, include_shaders: bool) -> bool {
+        (include_shaders && self.shaders) || self.memory.iter().any(|write| {
+            write.start < range.start.saturating_add(range.size)
+                && range.start < write.start.saturating_add(write.size)
+        })
     }
 }
 
@@ -178,7 +177,7 @@ impl Queue {
                             run(id, &shared, &list, &stop, context);
                             let entry = Retire::List(seq);
                             if let Some((recorder, retirement)) = recorder.as_mut().zip(retirement.as_ref()) {
-                                enqueue_retirement(&mut **recorder, retirement, entry);
+                                enqueue_retirement(&mut **recorder, retirement, entry, false);
                             } else {
                                 let Some(queue) = me.upgrade() else { return };
                                 queue.retire(&shared, entry);
@@ -223,7 +222,7 @@ impl Queue {
         let seq = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = send.as_ref() {
             let writes = Writes::of(&list);
-            if !matches!(&writes, Writes::Memory(ranges) if ranges.is_empty()) {
+            if writes.shaders || !writes.memory.is_empty() {
                 self.writers.lock().unwrap().push_back((seq, writes));
             }
             let _ = s.send((seq, list));
@@ -231,9 +230,9 @@ impl Queue {
         Ticket { queue: self.id, seq }
     }
 
-    pub fn pending_writer(&self, range: GuestRange) -> Option<Ticket> {
+    pub fn pending_writer(&self, range: GuestRange, include_shaders: bool) -> Option<Ticket> {
         self.writers.lock().unwrap().iter().rev().find_map(|(seq, writes)| {
-            writes.intersects(range).then_some(Ticket { queue: self.id, seq: *seq })
+            writes.intersects(range, include_shaders).then_some(Ticket { queue: self.id, seq: *seq })
         })
     }
 
@@ -331,7 +330,8 @@ fn run(
             }
             flush(&mut span, k + 1, recording.as_mut().map(|(r, _)| &mut **r));
             if let Some((recorder, retirement)) = recording.as_mut() {
-                enqueue_retirement(&mut ***recorder, retirement, Retire::Item(number));
+                let flip = matches!(w.node.op, Op::Frame(_));
+                enqueue_retirement(&mut ***recorder, retirement, Retire::Item(number), flip);
             } else if let Some(sink) = s.sink.read().unwrap().as_ref() {
                 sink.reached(id, number);
             }

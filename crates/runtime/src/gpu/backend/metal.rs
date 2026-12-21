@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+static BACKEND: std::sync::OnceLock<&'static MetalBackend> = std::sync::OnceLock::new();
 static GPU: std::sync::OnceLock<Arc<MetalGpu>> = std::sync::OnceLock::new();
 static LAYER: AtomicUsize = AtomicUsize::new(0);
 struct Host(String);
@@ -72,6 +73,8 @@ pub fn install(title: &str) -> Result<(), String> {
     };
     let host = Arc::new(Host(title.into()));
     let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir())?);
+    #[cfg(target_arch = "aarch64")]
+    gpu.set_image_write_watch(crate::platform::write_watch::stamp, crate::platform::write_watch::epoch);
     let memory = gpu.clone();
     let backend = Box::leak(Box::new(MetalBackend::with_gpu(
         host,
@@ -79,6 +82,7 @@ pub fn install(title: &str) -> Result<(), String> {
         gpu.name(),
         Box::new(move || memory.memory()),
     )));
+    BACKEND.set(backend).ok();
     GPU.set(gpu).ok();
     let mut message = String::new();
     backend.describe(&mut message);
@@ -147,11 +151,20 @@ pub(in crate::gpu) fn wait_for_label_progress(ready: impl Fn() -> bool) -> bool 
     }
 }
 
+pub(in crate::gpu) fn command_writers(
+    queue: gpu_backend::QueueId,
+    range: gpu_backend::GuestRange,
+) -> Option<gpu_backend::TicketSet> {
+    BACKEND.get()?.command_writers(queue, range)
+}
+
 pub fn log_status(context: &str) {
     if GPU.get().is_some() {
         let mut status = String::new();
         super::active().status(&mut status);
         let (waits, wait_ms, labels) = super::super::front::metal_label_waits();
+        #[cfg(target_arch = "aarch64")]
+        crate::info!("{}", crate::platform::write_watch::status());
         crate::info!("Metal {context}: {} front end label waits {waits} ({wait_ms} ms), most time by queue and address [{labels}];", status.trim_end());
     }
 }

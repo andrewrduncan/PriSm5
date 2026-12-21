@@ -109,10 +109,18 @@ impl MetalBackend {
         self.queues.lock().unwrap().get(&q).cloned()
     }
 
-    fn pending_writers(&self, range: GuestRange) -> Option<TicketSet> {
+    /// The guest command processor sees the effects of its own prior
+    /// shaders, and other queues publish shader results through guest
+    /// synchronization. An unrelated queue's hypothetical shader store
+    /// must not hold the command processor behind a wait it has yet to release.
+    pub fn command_writers(&self, queue: QueueId, range: GuestRange) -> Option<TicketSet> {
+        self.pending_writers(range, Some(queue))
+    }
+
+    fn pending_writers(&self, range: GuestRange, commands: Option<QueueId>) -> Option<TicketSet> {
         let mut set = TicketSet::default();
-        for q in self.queues.lock().unwrap().values() {
-            if let Some(ticket) = q.pending_writer(range) {
+        for (&id, q) in self.queues.lock().unwrap().iter() {
+            if let Some(ticket) = q.pending_writer(range, commands.is_none_or(|queue| queue == id)) {
                 set.insert(ticket);
             }
         }
@@ -184,11 +192,12 @@ impl Backend for MetalBackend {
     }
 
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
-        self.pending_writers(range)
+        self.pending_writers(range, None)
     }
 
     fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {
-        self.shared.gpu.make_current();
+        // Metal uses the guest mapping directly. CPU staging writes retire
+        // with their queue tickets, so pending_writer supplies that ordering.
     }
 
     fn done(&self, t: Ticket) -> bool {

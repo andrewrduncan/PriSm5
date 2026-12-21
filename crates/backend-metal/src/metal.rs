@@ -49,9 +49,16 @@ struct Region {
     retire: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
+#[derive(Clone, Copy)]
+struct ImageWriteWatch {
+    stamp: fn(u64, u64) -> Option<u64>,
+    epoch: fn() -> u64,
+}
+
 #[derive(Default)]
 struct Regions {
     entries: BTreeMap<u64, Region>,
+    image_write_watch: Option<ImageWriteWatch>,
     dcc: HashMap<u64, (metadata::Dcc, [u64; 2])>,
     programs: HashMap<u64, (u64, draw::Program)>,
     fills: BTreeMap<u64, (u64, u64, u32)>,
@@ -272,8 +279,8 @@ struct Fence(Event);
 unsafe impl Send for Fence {}
 
 impl Fence {
-    fn signal(self) {
-        self.0.setSignaledValue(1);
+    fn signal(self, value: u64) {
+        self.0.setSignaledValue(value);
     }
 }
 
@@ -315,6 +322,33 @@ impl Completed {
     }
 }
 
+/// Optional timeline for one label page. Timestamps share the process's monotonic clock.
+fn traced_labels() -> Option<u64> {
+    static PAGE: OnceLock<Option<u64>> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        let value = std::env::var("DS_METAL_TRACE_LABEL").ok()?;
+        u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+    })
+}
+
+pub fn traces_label(address: u64) -> bool {
+    traced_labels().is_some_and(|start| address.wrapping_sub(start) < 64)
+}
+
+pub fn label_trace_enabled() -> bool {
+    traced_labels().is_some()
+}
+
+pub fn trace_label(at: Instant, queue: QueueId, address: u64, detail: std::fmt::Arguments<'_>) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    let ms = at.checked_duration_since(start).map_or_else(
+        || -start.duration_since(at).as_secs_f64() * 1000.0,
+        |d| d.as_secs_f64() * 1000.0,
+    );
+    eprintln!("Metal label {ms:.3} ms q{} {address:#x} {detail}", queue.0);
+}
+
 #[derive(Default)]
 struct LabelProgress {
     generation: Mutex<u64>,
@@ -349,9 +383,11 @@ struct Span<'a> {
     callbacks: Vec<Completion>,
     cb: Option<Command>,
     in_flight: Option<(Command, Arc<Completed>)>,
-    gate: Option<Event>,
+    gate: Option<(Event, u64)>,
     guest_wait: Option<Arc<Completed>>,
     cp_writes: Vec<Range<u64>>,
+    has_shader_writes: bool,
+    traced_writes: Vec<u64>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     bound_regions: Option<Buffer>,
     render: Option<draw::Pass>,
@@ -376,6 +412,8 @@ impl<'a> Span<'a> {
             gate: None,
             guest_wait: None,
             cp_writes: Vec::new(),
+            has_shader_writes: false,
+            traced_writes: Vec::new(),
             encoder: None,
             bound_regions: None,
             render: None,
@@ -388,9 +426,9 @@ impl<'a> Span<'a> {
     fn command_buffer(&mut self) -> &ProtocolObject<dyn MTLCommandBuffer> {
         self.cb.get_or_insert_with(|| {
             let cb = self.queue.commandBuffer().expect("Metal command buffer");
-            if let Some(event) = self.gate.take() {
-                if event.signaledValue() < 1 {
-                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+            if let Some((event, value)) = self.gate.take() {
+                if event.signaledValue() < value {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
                 }
             }
             cb
@@ -427,12 +465,25 @@ impl<'a> Span<'a> {
         self.cp_writes.push(write);
     }
 
+    fn clear_completed_writes(&mut self) {
+        if self.cb.is_none() && self.in_flight.as_ref().is_none_or(|(_, done)| !done.is_pending()) {
+            self.cp_writes.clear();
+            self.has_shader_writes = false;
+        }
+    }
+
+    fn can_observe_label(&mut self, start: u64, bytes: u64) -> bool {
+        self.clear_completed_writes();
+        let end = start.saturating_add(bytes);
+        !self.has_shader_writes
+            && self.guest_wait.as_ref().is_none_or(|done| !done.is_pending())
+            && !self.cp_writes.iter().any(|write| write.start < end && start < write.end)
+    }
+
     fn cpu_program(&mut self, start: u64, end: u64) -> Result<(), String> {
         // The instruction decoder reads guest memory on the CPU. Pending
         // WRITE_DATA and RELEASE_MEM writes may publish instructions there.
-        if self.cb.is_none() && self.in_flight.as_ref().is_none_or(|(_, done)| !done.is_pending()) {
-            self.cp_writes.clear();
-        }
+        self.clear_completed_writes();
         if self.guest_wait.is_some() || self.cp_writes.iter().any(|write| write.start < end && start < write.end) {
             self.finish("program read")?;
         }
@@ -462,9 +513,17 @@ impl<'a> Span<'a> {
         let rendered_colors = self.rendered_colors.clone();
         let colors = std::mem::take(&mut self.pending_colors);
         let images = std::mem::take(&mut self.render_images);
+        let traced = std::mem::take(&mut self.traced_writes);
+        let id = self.id;
+        let commit = Instant::now();
         let handler = block2::RcBlock::new(move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             let buffer = unsafe { buffer.as_ref() };
             let ok = buffer.status() == MTLCommandBufferStatus::Completed;
+            let mut clock = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            if !traced.is_empty() {
+                unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut clock); }
+            }
+            let complete = Instant::now();
             let mut c = counts.lock().unwrap();
             let start = buffer.GPUStartTime();
             let end = buffer.GPUEndTime();
@@ -475,6 +534,19 @@ impl<'a> Span<'a> {
                 record_reason(&mut c.errors, "GPU command buffer".into());
             }
             drop(c);
+            for &address in &traced {
+                trace_label(commit, id, address, format_args!("commit"));
+                let now = clock.tv_sec as f64 + clock.tv_nsec as f64 * 1e-9;
+                if let Some(gpu_end) = std::time::Duration::try_from_secs_f64(now - end).ok()
+                    .filter(|delay| *delay < std::time::Duration::from_secs(1))
+                    .and_then(|delay| complete.checked_sub(delay))
+                    .filter(|end| *end >= commit)
+                {
+                    trace_label(gpu_end, id, address, format_args!("GPU end"));
+                }
+                let gpu_ms = (end - start) * 1000.0;
+                trace_label(complete, id, address, format_args!("completion callback GPU duration {gpu_ms:.3} ms"));
+            }
             // The native encoders retain GPU resources, but samplers in
             // resource-ID tables are referenced only by their numeric IDs.
             if !ok {
@@ -523,6 +595,7 @@ impl<'a> Span<'a> {
         }
         if let Some((cb, completed)) = self.in_flight.take() {
             self.cp_writes.clear();
+            self.has_shader_writes = false;
             if completed.is_pending() {
                 let started = Instant::now();
                 cb.waitUntilCompleted();
@@ -694,6 +767,10 @@ impl MetalGpu {
             render_active: Mutex::default(),
             rendered_colors: Arc::default(),
         })
+    }
+
+    pub fn set_image_write_watch(&self, stamp: fn(u64, u64) -> Option<u64>, epoch: fn() -> u64) {
+        self.regions.lock().unwrap().image_write_watch = Some(ImageWriteWatch { stamp, epoch });
     }
 
     pub fn wait_for_label_progress(&self, ready: impl Fn() -> bool) {
@@ -903,7 +980,7 @@ impl MetalGpu {
         let table = regions
             .table(&self.device, &self.profile)
             .ok_or("region table allocation")?;
-        if let Some(images) = &images {
+        if let Some(images) = &images && images.needs_upload() {
             span.end_encoding();
             let uploads = images.blit(span.command_buffer(), false);
             span.gpu_detile_uploads += uploads;
@@ -961,8 +1038,10 @@ impl MetalGpu {
                     }
                 }
             }
-            span.end_encoding();
-            images.blit(span.command_buffer(), true);
+            if images.needs_download() {
+                span.end_encoding();
+                images.blit(span.command_buffer(), true);
+            }
             if images.needs_cpu_writeback() {
                 span.finish("compute image CPU writeback")?;
                 let _timer = Timing::start(&self.profile.transfer_ns);
@@ -1085,13 +1164,6 @@ impl Gpu for MetalGpu {
         for cache in self.images.lock().unwrap().values_mut() {
             cache.invalidate(&range);
         }
-    }
-
-    fn make_current(&self) {
-        // An active image dispatch holds this lock until its private writes
-        // have been copied into guest memory.
-        drop(self.render_active.lock().unwrap());
-        drop(self.images.lock().unwrap());
     }
 
     fn collect_mappings(&self) {

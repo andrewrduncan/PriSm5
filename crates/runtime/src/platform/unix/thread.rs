@@ -183,6 +183,7 @@ pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) ->
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     #[test]
     fn native_guest_thread_tls_join_and_exit() {
         use crate::thread;

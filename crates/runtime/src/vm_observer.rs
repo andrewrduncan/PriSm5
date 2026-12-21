@@ -101,7 +101,10 @@ impl VmObserver for RuntimeVmObserver {
 
     #[track_caller]
     fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
-        crate::gpu::resident::remap_guard_for(base, len)
+        let guard = crate::gpu::resident::remap_guard_for(base, len);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        crate::platform::write_watch::before_remap(base, len);
+        guard
     }
 
     fn settled(&self, base: u64, len: u64) {
@@ -263,6 +266,8 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
         #[cfg(target_os = "linux")]
         crate::native_vm::mapped(&event);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        crate::platform::write_watch::mapped(event.mapping.start, event.mapping.size, event.backing);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::mapped(b, &backend_mapping(event)));
     }
 
@@ -271,12 +276,16 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
         #[cfg(target_os = "linux")]
         crate::native_vm::unmapping(&event);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        crate::platform::write_watch::unmapping(event.mapping.start, event.mapping.size);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::unmapping(b, &gpu_backend::UnmapEvent { mapping: backend_mapping(event) }));
     }
 
     fn unmapped(&self, event: UnmapEvent) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapped(event));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+        crate::platform::write_watch::unmapped();
         crate::gpu::dmempool::unmapped(event.start, event.end);
     }
 

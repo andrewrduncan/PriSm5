@@ -82,7 +82,10 @@ fn wanted() -> bool {
 
 /// Whether pages are armed (front end 2 then arms, and its checks pass armed pages).
 pub fn on() -> bool {
-    wanted() && crate::platform::write_watch::enabled()
+    #[cfg(target_os = "macos")]
+    return false;
+    #[cfg(not(target_os = "macos"))]
+    { wanted() && crate::platform::write_watch::enabled() }
 }
 
 pub fn init() {
