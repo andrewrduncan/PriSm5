@@ -1509,6 +1509,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
 #[cfg(unix)]
 pub(crate) fn store_recorded_gfx(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<bool, String> {
     let (key, hkey, push_mode) = recorded_pipeline_key(vs, ps, state);
+    let _key_guard = crate::gpu::pcache::lock_prebuild_key(hkey);
     if crate::gpu::pcache::crashed_skip('g', hkey) {
         return Ok(false);
     }
