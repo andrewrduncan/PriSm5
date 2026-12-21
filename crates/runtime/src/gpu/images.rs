@@ -5596,7 +5596,7 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
     with(|im| {
         let target = im.target(s).map_err(|_| "target lookup")?;
         let img = im.map.get(&target.key).ok_or("target key missing")?;
-        if target.image != img.image || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
+        if target.image != img.image || s.format != img.key.format || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
         let id = img.mem.export_id().ok_or("target export id")?;
         let span = guest_span.max(img.span).max(crate::mem::PAGE);
         if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
@@ -5615,6 +5615,7 @@ impl NativeColourTargets<'_> {
     fn len(&self) -> usize {
         match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len() }
     }
+    fn is_empty(&self) -> bool { self.len() == 0 }
     fn get(&self, index: usize) -> (u64, u64, Option<PreparedNativeColourTarget>) {
         match self {
             Self::Base(targets) => (targets[index].0, targets[index].1, None),
@@ -5932,7 +5933,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let repage = crate::mem::repage_seq();
     let cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_ref().ok_or("cache uninitialized")?;
-    if targets.len() > 8 || (targets.len() == 0 && depth_request.is_none()) { return Err("invalid attachment count"); }
+    if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
     // Image-cache uploads outside batch completion must also be finished.
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
         return Err("image uploads pending or batch changed");
@@ -5954,6 +5955,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let img = im.map.get(&key).ok_or("target key missing")?;
         if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() { return Err("target ownership or export id"); }
         if let Some(target) = exact {
+            if im.by_base.get(&key.base).is_some_and(|keys| keys.iter().any(|sibling| *sibling != key && (im.refreshing.contains_key(sibling) || im.pending_clears.contains_key(sibling)))) { return Err("target sibling pending refresh/clear"); }
             if img.image != target.image || img.mem.export_id() != Some(target.id)
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
         }
@@ -15587,6 +15589,10 @@ mod export_lease_tests {
         let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
         assert_eq!(lease.generation, request.id);
         unsafe { lease.cancel() }.unwrap();
+        assert!(unsafe { export_draw_targets_exact_why(&[request, request], &[], &[], None, None) }.is_err());
+        with(|im| { merge_clear(&mut im.pending_clears, other_key, 0x1234, Some(0), 0); });
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        with(|im| { im.pending_clears.remove(&other_key); });
         let group = unsafe { export_draw_targets_exact_why(&[request], &[], &[], None, None) }.unwrap();
         assert_eq!(group.colors[0].generation, request.id);
         unsafe { group.cancel() }.unwrap();
