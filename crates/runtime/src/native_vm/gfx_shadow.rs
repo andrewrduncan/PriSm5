@@ -910,16 +910,48 @@ fn depth_request(d: &DrawIn, mapping: &crate::mem::MappingRead) -> Result<Option
 
 /// Host image table: import each sampled backing once and put RADV's relocated view
 /// descriptor in its resource's table slot.
-fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<backend_amd::queue::ImportedBuf>, String> {
+/// Imports of exported Vulkan allocations by export id (ids are never reused), least recently
+/// used dropped past DS_NATIVE_GFX_IMPORT_MIB (default 512) of allocations. An import per draw
+/// cost a dma-buf import, a GPU VA map and a BO list, then their teardown. Every native draw
+/// completes before `replace` returns, so a dropped entry is idle; a cached entry keeps a freed
+/// Vulkan allocation's memory until it is dropped.
+static IMPORTS: Mutex<Option<(std::collections::HashMap<u64, (Arc<backend_amd::queue::ImportedBuf>, u64)>, u64, u64)>> = Mutex::new(None);
+
+fn import_cached(m: &Mirror, id: u64, fd: std::os::fd::RawFd) -> Result<Arc<backend_amd::queue::ImportedBuf>, String> {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let budget = *BUDGET.get_or_init(|| std::env::var("DS_NATIVE_GFX_IMPORT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(512u64)) << 20;
+    if id == 0 || budget == 0 {
+        return Ok(Arc::new(backend_amd::queue::ImportedBuf::import(&m.dev, fd)?));
+    }
+    let mut g = IMPORTS.lock();
+    let (map, bytes, clock) = g.get_or_insert_with(|| (Default::default(), 0, 0));
+    *clock += 1;
+    if let Some((b, used)) = map.get_mut(&id) {
+        *used = *clock;
+        return Ok(b.clone());
+    }
+    let b = Arc::new(backend_amd::queue::ImportedBuf::import(&m.dev, fd)?);
+    *bytes += b.size;
+    map.insert(id, (b.clone(), *clock));
+    while *bytes > budget && map.len() > 1 {
+        let Some((&old, _)) = map.iter().filter(|&(&k, _)| k != id).min_by_key(|(_, v)| v.1) else { break };
+        if let Some((e, _)) = map.remove(&old) {
+            *bytes -= e.size;
+        }
+    }
+    Ok(b)
+}
+
+fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<Arc<backend_amd::queue::ImportedBuf>>, String> {
     use std::os::fd::AsRawFd;
     // Sampled views: import each backing once, relocate RADV's own view descriptor into
     // the import, and put it in the table slot of its resource.
     if views.len() != slots.len() {
         return Err(format!("{} views leased for {} requested", views.len(), slots.len()));
     }
-    let mut sampled: Vec<backend_amd::queue::ImportedBuf> = Vec::with_capacity(backings.len());
+    let mut sampled: Vec<Arc<backend_amd::queue::ImportedBuf>> = Vec::with_capacity(backings.len());
     for b in backings {
-        sampled.push(backend_amd::queue::ImportedBuf::import(&m.dev, b.fd.as_raw_fd())?);
+        sampled.push(import_cached(m, b.id, b.fd.as_raw_fd())?);
     }
     let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
     for (v, &slot) in views.iter().zip(slots) {
@@ -948,7 +980,7 @@ fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu:
 
 /// The leased depth export, imported as the re-emitted depth target: RADV's OPAQUE_FD
 /// image, plain 64KB_Z_X (the BO's own tiling metadata says so), at the guest's size.
-fn depth_import(m: &Mirror, d: &DrawIn, depth: Option<&crate::gpu::images::NativeDepthExport>) -> Result<Option<(reemit::DepthTarget, backend_amd::queue::ImportedBuf)>, String> {
+fn depth_import(m: &Mirror, d: &DrawIn, depth: Option<&crate::gpu::images::NativeDepthExport>) -> Result<Option<(reemit::DepthTarget, Arc<backend_amd::queue::ImportedBuf>)>, String> {
     use std::os::fd::AsRawFd;
     if let Some((_, zw, zh, _, stencil)) = d.depth_target {
         let z = depth.ok_or("depth target not leased")?;
@@ -956,7 +988,7 @@ fn depth_import(m: &Mirror, d: &DrawIn, depth: Option<&crate::gpu::images::Nativ
         if z.vk_format != want || z.extent != [zw, zh] || z.stencil_offset.is_some() != stencil.is_some() {
             return Err(format!("depth export {:?} {:?} stencil {:?} does not match guest {want:?} {zw}x{zh}", z.vk_format, z.extent, z.stencil_offset));
         }
-        let zbuf = backend_amd::queue::ImportedBuf::import(&m.dev, z.backing.fd.as_raw_fd())?;
+        let zbuf = import_cached(m, z.backing.id, z.backing.fd.as_raw_fd())?;
         let (tiling_flags, _) = zbuf.metadata()?;
         let need = (zw as u64).div_ceil(128) * (zh as u64).div_ceil(128) * 65536;
         if tiling_flags & 0x1f != 24 || zbuf.size < need {
@@ -1066,7 +1098,7 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             if c.backing.modifier() == Some(0) && c.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
                 return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", c.backing.row_pitch));
             }
-            let buf = backend_amd::queue::ImportedBuf::import(&m.dev, c.backing.fd.as_raw_fd())?;
+            let buf = import_cached(m, c.backing.id, c.backing.fd.as_raw_fd())?;
             if c.backing.offset >= buf.size || buf.va.checked_add(c.backing.offset).is_none() {
                 return Err("exported colour plane is outside imported allocation".into());
             }
@@ -1289,7 +1321,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
             return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
         }
-        let buf = backend_amd::queue::ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
+        let buf = import_cached(m, lease.backing.id, lease.backing.fd.as_raw_fd())?;
         if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
             return Err("exported colour plane is outside imported allocation".into());
         }
