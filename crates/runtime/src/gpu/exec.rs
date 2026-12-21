@@ -19073,7 +19073,10 @@ impl Exec {
         // A memo hit can bypass FE2's page-level pending-native check.
         // Let the shared import path bind instead, once the caller has proved
         // its native GPU wait and released any dirty mirror contents.
-        if super::backend::pending_raw_write(base, size) {
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
             return None;
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Placement);
@@ -20104,7 +20107,10 @@ impl Exec {
     }
 
     fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
-        if super::backend::pending_raw_write(base, size) {
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
             return None;
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
@@ -20573,11 +20579,6 @@ impl Exec {
     }
 
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
-        // The prologue may run on a queue outside the native-to-Vulkan
-        // dependency. Bind the shared range until that path carries the wait.
-        if super::backend::pending_raw_write(base, size) {
-            return None;
-        }
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place.
         let shares = self.shares_pre && !self.batch_c;
@@ -20618,6 +20619,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // The prologue may run on a queue outside the native-to-Vulkan
+        // dependency. Refuse even alignment padding and memoized copies.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let Some(&(buf, at)) = self.pres.get(&(base, size)) {
             PRE_REUSED.fetch_add(1, Ordering::Relaxed);
             PreClock::set(&mut clk, 1);
