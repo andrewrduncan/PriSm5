@@ -142,6 +142,7 @@ impl Host for Guest {
         if ends_frame {
             let n = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
             super::flipvk::flip(n, flip_ticket);
+            super::capture::note_front_flip();
             cp::note_flip_clock();
         }
         None

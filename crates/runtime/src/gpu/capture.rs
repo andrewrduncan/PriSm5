@@ -119,6 +119,12 @@ pub fn flips() -> u64 {
     FLIPS.load(Ordering::Relaxed)
 }
 
+/// Work-list mode tracks its own recording boundaries. Captures still use
+/// the packet path's `on_flip`, which handles their separate lifecycle.
+pub(super) fn note_front_flip() {
+    FLIPS.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn on_flip(flip: u64) {
     FLIPS.store(flip, Ordering::Relaxed);
     let mut g = ACTIVE.lock();
