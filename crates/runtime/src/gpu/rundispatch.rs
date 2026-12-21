@@ -515,9 +515,10 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let native_e2 = crate::mem::env_is("DS_E2_NATIVE", "1");
     #[cfg(not(target_os = "linux"))]
     let native_e2 = false;
-    // The native queue preserves USE_THREAD_DIMENSIONS and CS_W32_EN from
-    // the captured packet, as the strict native-probe fixtures do.
-    if initiator != 0x41 && !(native_e2 && matches!(initiator, 0x61 | 0x8041 | 0x8061)) {
+    // Both diagnostic paths preserve ordinary wave32/wave64 dispatches.
+    // The native queue also preserves USE_THREAD_DIMENSIONS as the
+    // strict native-probe fixtures do.
+    if !matches!(initiator, 0x41 | 0x8041) && !(native_e2 && matches!(initiator, 0x61 | 0x8061)) {
         return Err(format!("spec: unsupported dispatch initiator {initiator:#x}"));
     }
     if groups.len() != 3 || threads.len() != 3 || user.len() > 16 || groups.contains(&0) || threads.contains(&0) {

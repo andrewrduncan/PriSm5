@@ -376,7 +376,7 @@ fn unpack(fmt: u16, raw: &[u32; 4]) -> Option<([u32; 4], usize)> {
     Some((out, fm.components()))
 }
 
-fn pack(fmt: u16, vals: &[u32; 4]) -> Option<([u32; 4], u32)> {
+fn pack(fmt: u16, vals: &[u32; 4], image_store: bool) -> Option<([u32; 4], u32)> {
     let fm = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0)?;
     let mut raw = [0u32; 4];
     let mut bo = 0u32;
@@ -385,7 +385,13 @@ fn pack(fmt: u16, vals: &[u32; 4]) -> Option<([u32; 4], u32)> {
         if w == 0 {
             break;
         }
-        let x = to_component(vals[c], w, fm.num);
+        // The hardware image store converts f32 to half toward zero.
+        // Keep the formatted-buffer and VALU conversion rules separate.
+        let x = if image_store && w == 16 && matches!(fm.num, Num::Float) {
+            u32::from(f32_to_half_rtz(f(vals[c])))
+        } else {
+            to_component(vals[c], w, fm.num)
+        };
         raw[(bo / 32) as usize] |= x << (bo % 32);
         bo += w;
     }
@@ -1141,6 +1147,9 @@ impl<'a, E: Env> Group<'a, E> {
         if matches!(name, "v_pk_add_i16" | "v_pk_add_u16" | "v_pk_sub_i16" | "v_pk_sub_u16") && bits(ins.w0, 15, 1) == 0 {
             return self.pk_add16(w, ins, name.starts_with("v_pk_sub"));
         }
+        if matches!(name, "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16") {
+            return self.pk_float16(w, ins, name);
+        }
         if !matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
             return Err(format!("{:#x}: {name} (Vop3p) not emulated", ins.pc));
         }
@@ -1177,6 +1186,38 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_fma_mixlo_f16" => (old & 0xFFFF_0000) | f32_to_half(r) as u32,
                 _ => (old & 0xFFFF) | ((f32_to_half(r) as u32) << 16),
             };
+        }
+        Ok(())
+    }
+
+    /// Packed half arithmetic independently selects the two source halves
+    /// and sign modifiers. Round each result once to the destination f16.
+    fn pk_float16(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        let mut v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), ins.src(2)], abs: 0, neg: 0, clamp: bits(ins.w0, 15, 1) != 0, omod: 0, opsel: 0, sdst: VCC as u16, vop3: true, sdwa: None, dpp16: None, dpp8: None, ftz: self.f32_flush() };
+        let select = [bits(ins.w0, 11, 3), bits(ins.w1, 27, 2) | (bits(ins.w0, 14, 1) << 2)];
+        let negate = [bits(ins.w1, 29, 3), bits(ins.w0, 8, 3)];
+        for lane in 0..self.lanes {
+            if !self.lane_writes(w, &v, lane) {
+                continue;
+            }
+            let mut result = 0;
+            for half in 0..2 {
+                v.opsel = select[half];
+                v.neg = negate[half];
+                let a = self.fsrc16(w, ins, &v, 0, lane)? as f64;
+                let b = self.fsrc16(w, ins, &v, 1, lane)? as f64;
+                let value = match name {
+                    "v_pk_add_f16" => a + b,
+                    "v_pk_mul_f16" => a * b,
+                    "v_pk_min_f16" => a.min(b),
+                    "v_pk_max_f16" => a.max(b),
+                    "v_pk_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, lane)? as f64,
+                    _ => unreachable!(),
+                };
+                let value = if v.clamp { if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) } } else { value };
+                result |= u32::from(f64_to_half(value)) << (half * 16);
+            }
+            self.waves[w].v[(v.dst & 255) as usize][lane] = result;
         }
         Ok(())
     }
@@ -1782,10 +1823,12 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
                 // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
                 // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
-                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" => {
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" => {
                     let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
-                    let b = self.fsrc16(w, ins, &v, 1, l)? as f64;
+                    let b = if matches!(name, "v_exp_f16" | "v_rcp_f16") { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
                     let x = match name {
+                        "v_exp_f16" => a.exp2(),
+                        "v_rcp_f16" => a.recip(),
                         "v_add_f16" => a + b,
                         "v_sub_f16" => a - b,
                         "v_subrev_f16" => b - a,
@@ -1809,6 +1852,11 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
 
+                "v_pack_b32_f16" => {
+                    let low = (us(0)? >> (16 * (v.opsel & 1))) & 0xffff;
+                    let high = (us(1)? >> (16 * ((v.opsel >> 1) & 1))) & 0xffff;
+                    low | high << 16
+                }
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
@@ -2347,7 +2395,7 @@ impl<'a, E: Env> Group<'a, E> {
                             *x = self.sdata(w, vd + k, l);
                         }
                     }
-                    let (raw, nbytes) = pack(fmt, &vals).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
+                    let (raw, nbytes) = pack(fmt, &vals, false).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
                     let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).take(nbytes as usize).collect();
                     self.env.write(a, &bytes);
                 } else {
@@ -2695,7 +2743,7 @@ impl<'a, E: Env> Group<'a, E> {
                     if x >= t.width || y >= t.height {
                         continue;
                     }
-                    let (raw, _) = pack(t.format, &vals).ok_or_else(|| format!("{:#x}: image format {} not emulated", ins.pc, t.format))?;
+                    let (raw, _) = pack(t.format, &vals, true).ok_or_else(|| format!("{:#x}: image format {} not emulated", ins.pc, t.format))?;
                     self.env.store_texel(&tw, x, y, z, t.base_level + mip, raw);
                 }
                 n if n.starts_with("image_gather4") => {
@@ -3074,6 +3122,19 @@ mod volume_tests {
     }
 
     #[test]
+    fn half_image_store_rounds_toward_zero() {
+        // The two values are exactly halfway between adjacent half values.
+        let values = [0x3f003000, 0xbf003000, 0, 0];
+        assert_eq!(pack(29, &values, true).unwrap().0[0], 0xb8013801);
+        assert_eq!(pack(29, &values, false).unwrap().0[0], 0xb8023802);
+        assert_eq!(f32_to_half(f32::from_bits(values[0])), 0x3802);
+        // Subnormal halfway threshold, overflow and infinity.
+        for (bits, expected) in [(0x33000001, 0), (0x47800000, 0x7bff), (0x7f800000, 0x7c00)] {
+            assert_eq!(pack(13, &[bits, 0, 0, 0], true).unwrap().0[0], expected);
+        }
+    }
+
+    #[test]
     fn tg_size_initial_sgpr_contains_wave_count_order_and_first_wave() {
         let mut env = Volume { nan: false };
         for (wave64, size, count) in [(true, 128, 2), (false, 96, 3)] {
@@ -3104,6 +3165,28 @@ mod volume_tests {
             nsa: [0; 12],
         }
     }
+    #[test]
+    fn packed_half_arithmetic_selects_and_negates_independent_sources() {
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].v[0] = [0x4000_3c00; 64]; // 2, 1
+        g.waves[0].v[1] = [0x4400_4200; 64]; // 4, 3
+        let packed = ins(Enc::Vop3p, 2 | (2 << 11) | (2 << 8), 256 | (257 << 9) | (1 << 27) | (1 << 29));
+        for (name, expected) in [
+            ("v_pk_max_f16", 0x4000_4400), // max(2,-3), max(-1,4)
+            ("v_pk_add_f16", 0xbc00_4200), // 2-3, -1+4
+            ("v_pk_mul_f16", 0xc600_c400), // 2*-3, -1*4
+        ] {
+            g.vop3p(0, &packed, name).unwrap();
+            assert_eq!(g.waves[0].v[2][0], expected);
+        }
+        g.waves[0].v[0] = [0x7d01_3c00; 64];
+        g.waves[0].v[1] = [0x8000_4200; 64];
+        let pack = ins(Enc::Vop3, 2 | (3 << 11), 256 | (257 << 9));
+        g.valu(0, &pack, "v_pack_b32_f16").unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0x8000_7d01);
+    }
+
     #[test]
     fn volume_sampling_interpolates_depth_and_rejects_nan_history() {
         for nan in [false, true] {

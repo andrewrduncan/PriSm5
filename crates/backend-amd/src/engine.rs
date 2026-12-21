@@ -326,7 +326,7 @@ impl NativeBackend {
         }
         let mut code = self.code.lock().unwrap();
         if code.blocks.is_empty() || code.used + need > CODE_BLOCK {
-            code.blocks.push(GpuBuf::new(&self.dev, CODE_BLOCK, true, false)?);
+            code.blocks.push(GpuBuf::shader_data(&self.dev, CODE_BLOCK, true)?);
             code.used = 0;
         }
         let at = code.used;

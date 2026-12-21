@@ -2,6 +2,7 @@
 //! version and a self-lift for the host gfx level (DESIGN.md §4.1). Without a usable bridge the
 //! native backend refuses to start (`DS_BACKEND=native`) or `auto` picks Vulkan.
 
+pub use super::{AttributeRing, Lifted};
 use crate::device::GfxLevel;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::OnceLock;
@@ -63,30 +64,11 @@ pub struct Bridge {
     pub path: String,
 }
 
-/// One lifted program.
-#[derive(Clone, Debug)]
-pub struct Lifted {
-    pub code: Vec<u32>,
-    pub vgprs: u32,
-    pub log: String,
-    pub attribute_ring: Option<AttributeRing>,
-}
-
 /// The two hardware graphics stages supported by the post-RA lift.
 #[derive(Clone, Copy, Debug)]
 pub enum GraphicsStage {
     Pixel,
     Primitive { guest_user_sgprs: u8 },
-}
-
-/// Additional user data required by a lifted primitive program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttributeRing {
-    /// Quartet relative to USER_DATA_GS_0, containing a swizzled buffer descriptor.
-    pub user_sgpr: u32,
-    pub host_user_sgprs: u32,
-    /// The descriptor's stride is `param_exports * 16` bytes.
-    pub param_exports: u32,
 }
 
 /// The host gfx number the bridge takes.
@@ -265,6 +247,24 @@ mod tests {
         assert!(!ngg.code.is_empty());
         assert_eq!(ngg.attribute_ring, Some(AttributeRing { user_sgpr: 4, host_user_sgprs: 8, param_exports: 1 }));
         assert!(bridge.lift_graphics(GfxLevel::Gfx11_5, 32, GraphicsStage::Primitive { guest_user_sgprs: 33 }, primitive, 0).is_err());
+    }
+
+    #[test]
+    fn packed_bridge_default_high_selectors_when_present() {
+        let Ok(path) = std::env::var("DS_NATIVE_ACO") else { return };
+        let bridge = Bridge::load(&path).unwrap();
+        let listing = "v_pk_add_f16 v0, v1, v2\nv_pk_add_f16 v3, v1, v2 op_sel_hi:[0,1]\nv_fma_mix_f32 v4, v1, v2, v3\nv_dot2_f32_f16 v5, v1, v2, v3\ns_endpgm\n";
+        for gfx in [GfxLevel::Gfx11_5, GfxLevel::Gfx12] {
+            let lifted = bridge.lift_wave(gfx, 64, listing, None, 0).unwrap();
+            let select = |opcode: u32, destination: u32| {
+                let words = lifted.code.windows(2).find(|w| w[0] & 0xffff00ff == opcode | destination).unwrap();
+                ((words[0] >> 14) & 1) << 2 | ((words[1] >> 27) & 3)
+            };
+            assert_eq!(select(0xcc0f0000, 0) & 3, 3);
+            assert_eq!(select(0xcc0f0000, 3) & 3, 2);
+            assert_eq!(select(0xcc200000, 4), 0);
+            assert_eq!(select(0xcc130000, 5), 7);
+        }
     }
 
     /// Runs where a bridge was built (DS_NATIVE_ACO set): lifts for every admitted level.
