@@ -21,18 +21,22 @@ static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mu
 struct CodePair {
     es: Arc<Vec<u32>>,
     ps: Arc<Vec<u32>>,
-    es_layout: (u32, u32, u8),
-    ps_layout: (u32, u32, u8),
+    es_layout: (u64, u32, u32, u8),
+    ps_layout: (u64, u32, u32, u8),
+    es_buffers: Vec<Option<[u32; 4]>>,
+    ps_buffers: Vec<Option<[u32; 4]>>,
 }
 
 impl CodePair {
     fn new(d: &DrawIn) -> Self {
-        let layout = |s: &StageIn| (s.launch.rsrc1, s.launch.rsrc2, s.launch.wave);
+        let layout = |s: &StageIn| (s.launch.code_base, s.launch.rsrc1, s.launch.rsrc2, s.launch.wave);
         Self {
             es: d.es.words.clone(),
             ps: d.ps.words.clone(),
             es_layout: layout(&d.es),
             ps_layout: layout(&d.ps),
+            es_buffers: d.es.buffers.clone(),
+            ps_buffers: d.ps.buffers.clone(),
         }
     }
 }
