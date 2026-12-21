@@ -193,12 +193,11 @@ fn gfx1201_leased_dependent_piece() {
         let point = exec::next_seq().saturating_sub(1);
         match prepare_native_piece_lease(&requests, &mapping, point) {
             Ok(lease) => break lease,
-            Err("image cache busy") if Instant::now() < deadline => {
-                drop(mapping);
-                std::thread::sleep(Duration::from_micros(100));
-            }
+            Err("image cache busy") if Instant::now() < deadline => {}
             Err(error) => panic!("fixture piece lease: {error}"),
-        }
+        };
+        drop(mapping);
+        std::thread::sleep(Duration::from_micros(100));
     };
     let [first, second] = lease.draws() else {
         unreachable!()
