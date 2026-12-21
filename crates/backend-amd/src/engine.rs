@@ -14,7 +14,7 @@
 use crate::device::{Device, GfxLevel};
 use crate::pm4::{Cmp, Dispatch};
 use crate::program::{aco, store};
-use crate::queue::{Engine, GpuBuf};
+use crate::queue::{Engine, GpuBuf, QueueError};
 use crate::submit::{self, Entry, Item, Queues, When};
 use crate::sync::{self, MAX_QUEUES};
 use crate::vm::kernel::SectionFiles;
@@ -640,16 +640,18 @@ impl NativeBackend {
     /// `try_submit_with`, the list waiting GPU-side for `after`: (handle from
     /// [`Self::import_timeline`], timeline point).
     pub fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
-        self.try_submit_after_inner(q, list, before, after, &mut None)
+        let result = self.try_submit_after_inner(q, list, before, after, &mut None)?;
+        Ok(result.unwrap_or_else(|error| self.refuse(&format!("native submit failed: {error:?}"))))
     }
 
     /// Composite submission: classify the descriptor sources again before the final snapshot.
     /// The caller excludes mapping/writer changes during the reads and through the submission.
-    pub fn try_submit_after_with_descriptor_reads(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
+    /// The outer error precedes publication; the inner error requires terminal handling.
+    pub fn try_submit_after_with_descriptor_reads(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String> {
         self.try_submit_after_inner(q, list, before, after, &mut Some(before_read))
     }
 
-    fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Ticket, String> {
+    fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Result<Ticket, QueueError>, String> {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let entries = self.translate(lane, list, &mut access, before_read)?;
@@ -683,10 +685,7 @@ impl NativeBackend {
             self.queues.submit_after(lane, &entries, cache, after)
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
-        match result {
-            Ok(t) => Ok(Ticket { queue: q, seq: t.seq }),
-            Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
-        }
+        Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
     fn release(&self, out: &mut Vec<Entry>, r: Release, item: Option<u64>, at: u64) -> Result<(), String> {

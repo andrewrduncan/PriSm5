@@ -13,6 +13,7 @@
 //!
 //! Composite's tickets are its own per-queue sequence, one a list, each the last piece's ticket.
 use backend_amd::engine::{Access, DescriptorRead, NativeBackend};
+use backend_amd::queue::QueueError;
 use gpu_backend::*;
 use guest_gpu::ir::{Control, Frame, Memory, Op, Sync as GuestSync};
 use parking_lot::Mutex;
@@ -25,6 +26,12 @@ use std::time::{Duration, Instant};
 /// receipt completes the piece's list.
 const VULKAN_GPU_WROTE: bool = true;
 
+#[derive(Debug)]
+enum NativePieceError {
+    Refused(String),
+    Terminal(QueueError),
+}
+
 /// What Composite needs of the native side beyond the trait.
 pub trait Routed: Backend {
     /// Itself, as the source Vulkan's `gpu_wrote` polls.
@@ -35,10 +42,10 @@ pub trait Routed: Backend {
     /// `descriptor_read(base, len)` is asked before each descriptor source is read and refuses
     /// one that is not CPU-current (it must not wait).
     fn admit_dispatch(&self, list: &WorkList, index: usize, descriptor_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String>;
-    /// Runs the list, or says why not (nothing submitted then); `before` sees what the list
-    /// reads and writes before it is submitted and may refuse it; the list waits GPU-side for
-    /// `after` (imported timeline handle, point).
-    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Ticket, String>;
+    /// The callback can refuse the actual access before publication. An outer error permits
+    /// fallback; an inner queue error means terminal failure because work may have been submitted.
+    /// An accepted list waits GPU-side for `after` (imported timeline handle, point).
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String>;
     /// Imports another API's timeline fd (kept by the caller) for `after`.
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String>;
     /// Queue `q`'s timeline as an fd (the caller owns it); its tickets' seqs are its points.
@@ -55,7 +62,7 @@ impl Routed for NativeBackend {
     fn admit_dispatch(&self, list: &WorkList, index: usize, descriptor_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
         NativeBackend::admit_dispatch_identity_with_descriptor_reads(self, list, index, descriptor_read)
     }
-    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String> {
         NativeBackend::try_submit_after_with_descriptor_reads(self, q, list, before, after, descriptor_read)
     }
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
@@ -448,6 +455,9 @@ impl Composite {
     /// A Vulkan piece, under the cross-lane exclusion.
     fn submit_vulkan(&self, q: QueueId, piece: WorkList) -> Ticket {
         let _x = (self.stages == Stages::Compute).then(|| self.exclusion.lock());
+        if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Ticket::global(0);
+        }
         let t = self.vulkan.submit(q, piece);
         if !t.queue.is_raw_receipt() && t.queue != QueueId::GLOBAL {
             self.vulkan_issued.fetch_max(t.seq, Relaxed);
@@ -455,9 +465,12 @@ impl Composite {
         t
     }
 
-    fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), String> {
+    fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), NativePieceError> {
         // Held from the descriptor snapshot through submission and `gpu_wrote`.
         let _x = self.exclusion.lock();
+        if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(NativePieceError::Terminal(QueueError::Submit("device already lost".into())));
+        }
         // Composite's Vulkan work so far must be published (handed to the kernel), or
         // `pending_writer` would not see what it writes.
         let issued = self.vulkan_issued.load(Relaxed);
@@ -467,7 +480,7 @@ impl Composite {
             self.counts.submit_waits.fetch_add(1, Relaxed);
             self.counts.submit_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
             if !ok {
-                return Err("Composite's Vulkan work is not yet published".into());
+                return Err(NativePieceError::Refused("Composite's Vulkan work is not yet published".into()));
             }
         }
         let ordering = Self::ordering_writes(piece);
@@ -565,10 +578,18 @@ impl Composite {
             Ok(())
         }, after, &mut |b, n| self.descriptor_current(b, n));
         let t = match t {
-            Ok(ticket) => ticket,
+            Ok(Ok(ticket)) => ticket,
             Err(error) => {
                 if let Some(pending) = reservation { pending.cancel(); }
-                return Err(error);
+                return Err(NativePieceError::Refused(error));
+            }
+            Ok(Err(error)) => {
+                // A prior IB may have submitted, or the ioctl may not have
+                // returned its ticket. Keep the mapping receipt pending and
+                // stop before releasing the cross-lane exclusion.
+                crate::gpu::exec::lose_device();
+                drop(reservation);
+                return Err(NativePieceError::Terminal(error));
             }
         };
         writes.extend(ordering);
@@ -798,6 +819,9 @@ impl Backend for Composite {
     }
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
+        if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Ticket::global(0);
+        }
         let lane = self.lane(q);
         let mut lane = lane.lock();
         self.counts.lists.fetch_add(1, Relaxed);
@@ -858,7 +882,14 @@ impl Backend for Composite {
                 }
                 Side::Native => match self.submit_native(q, &piece, &after) {
                     Ok((t, receipt)) => (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r))),
-                    Err(e) => {
+                    Err(NativePieceError::Terminal(error)) => {
+                        crate::error!("Composite native submission failed on {q:?}: {error:?}");
+                        return Ticket::global(0);
+                    }
+                    Err(NativePieceError::Refused(e)) => {
+                        if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ticket::global(0);
+                        }
                         // (Admitted, then refused in translation: it runs on Vulkan, after the
                         // native work before it.)
                         self.counts.late_refusals.fetch_add(1, Relaxed);
@@ -871,6 +902,9 @@ impl Backend for Composite {
                     }
                 },
             };
+            if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+                return Ticket::global(0);
+            }
             self.counts.pieces[side_index(side)].fetch_add(1, Relaxed);
             self.counts.us[1 + (side == Side::Vulkan) as usize].fetch_add(t_piece.elapsed().as_micros() as u64, Relaxed);
             lane.tails[side_index(side)] = Some(t);
@@ -1021,6 +1055,7 @@ mod tests {
         done_upto: AtomicU64,
         pending_write: Mutex<Option<Ticket>>,
         wait_result: Mutex<WaitResult>,
+        fail_after_submit: std::sync::atomic::AtomicBool,
         events: &'static Mutex<Vec<String>>,
         /// Admission by work index: true admits with no writes.
         admits: fn(usize) -> bool,
@@ -1029,7 +1064,7 @@ mod tests {
     impl Fake {
         fn leak(name: &'static str, kind: BackendKind, events: &'static Mutex<Vec<String>>, admits: fn(usize) -> bool) -> &'static Fake {
             let caps = Caps { backend: kind, device: name.into(), gfx_level: None, profile: String::new(), available: true, work_lists: true };
-            Box::leak(Box::new(Fake { name, caps, next: AtomicU64::new(0), done_upto: AtomicU64::new(0), pending_write: Mutex::new(None), wait_result: Mutex::new(WaitResult::Complete), events, admits }))
+            Box::leak(Box::new(Fake { name, caps, next: AtomicU64::new(0), done_upto: AtomicU64::new(0), pending_write: Mutex::new(None), wait_result: Mutex::new(WaitResult::Complete), fail_after_submit: std::sync::atomic::AtomicBool::new(false), events, admits }))
         }
         fn record(&self, q: QueueId, list: &WorkList) -> Ticket {
             let seq = self.next.fetch_add(1, Relaxed) + 1;
@@ -1076,9 +1111,13 @@ mod tests {
         fn admit_dispatch(&self, _: &WorkList, index: usize, _: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
             if (self.admits)(index) { Ok((index as u64, Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })) } else { Err(format!("refused {index}")) }
         }
-        fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)], _: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
+        fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)], _: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String> {
             before(&Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })?;
-            Ok(self.record(q, list))
+            let ticket = self.record(q, list);
+            if self.fail_after_submit.load(Relaxed) {
+                return Ok(Err(QueueError::Submit("ambiguous fake ioctl".into())));
+            }
+            Ok(Ok(ticket))
         }
         fn import_timeline(&self, _: std::os::fd::RawFd) -> Result<u32, String> { Err("fake".into()) }
         fn timeline_fd(&self, _: QueueId) -> Result<std::os::fd::RawFd, String> { Err("fake".into()) }
@@ -1126,6 +1165,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated CPU fixture sets process-wide device loss"]
+    fn uncertain_native_submit_never_replays_the_piece_or_submits_more_work() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |index| index == 0);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let composite = Composite::new(native, vulkan, Stages::Compute);
+        native.fail_after_submit.store(true, Relaxed);
+        assert_eq!(composite.submit(QueueId(0), list()), Ticket::global(0));
+        assert!(crate::gpu::exec::DEVICE_LOST.load(Relaxed));
+        assert_eq!(native.next.load(Relaxed), 1);
+        assert_eq!(vulkan.next.load(Relaxed), 0);
+        assert_eq!(composite.submit(QueueId(0), list()), Ticket::global(0));
+        assert_eq!(native.next.load(Relaxed), 1);
+        assert_eq!(vulkan.next.load(Relaxed), 0);
+    }
+
+    #[test]
     fn pending_vulkan_writer_must_complete_before_native_read() {
         static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
@@ -1136,7 +1192,7 @@ mod tests {
             *vulkan.wait_result.lock() = result;
             EVENTS.lock().clear();
             let error = c.submit_native(QueueId(0), &list(), &[]).unwrap_err();
-            assert!(error.contains(reason));
+            assert!(matches!(error, NativePieceError::Refused(why) if why.contains(reason)));
             assert_eq!(*EVENTS.lock(), ["vulkan wait 9"]);
         }
         assert_eq!(c.counts.read_wait_timeouts.load(Relaxed), 1);
