@@ -124,11 +124,20 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     let formats = view_formats(format);
     let mut modifiers: Vec<_> = entries.iter().filter_map(|p| priority(p.drm_format_modifier, p.drm_format_modifier_plane_count).map(|rank| (rank, p.drm_format_modifier))).collect();
     modifiers.sort_unstable();
+    let tiled_candidates = modifiers.iter().filter(|(rank, _)| *rank == 0).count();
     let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m, &formats)).ok_or("no supported single-plane colour modifier")?;
+    let (image, memory) = create_modifier(c, ci, modifier, &formats)?;
+    if modifier == 0 && LINEAR.load(Relaxed) < 8 {
+        crate::info!("image export: linear colour {}x{} {:?}, usage {:?}, {tiled_candidates} recognized tiled candidates; none exportable for this image and view format list", ci.extent.width, ci.extent.height, ci.format, ci.usage);
+    }
+    Ok((image, memory, modifier))
+}
+
+fn create_modifier(c: &Ctx, ci: &vk::ImageCreateInfo<'_>, modifier: u64, formats: &[vk::Format]) -> Result<(vk::Image, Mem), String> {
     let mods = [modifier];
     let mut drm = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
     let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
     let info = (*ci).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).push_next(&mut drm).push_next(&mut external).push_next(&mut list);
     let image = unsafe { c.device.create_image(&info, None) }.map_err(|e| format!("modifier image: {e}"))?;
     let req = unsafe { c.device.get_image_memory_requirements(image) };
@@ -145,8 +154,21 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
         slab::free(memory);
         return Err(format!("bind export image: {e}"));
     }
-    Ok((image, memory, modifier))
+    Ok((image, memory))
 }
+
+#[cfg(test)]
+pub(in crate::gpu) fn linear_rgba16f_test_image(c: &Ctx) -> Result<(vk::Image, Mem, u64), String> {
+    let ci = vk::ImageCreateInfo::default().flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+        .image_type(vk::ImageType::TYPE_2D).format(vk::Format::R16G16B16A16_SFLOAT)
+        .extent(vk::Extent3D { width: 1920, height: 540, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE);
+    let formats = view_formats(crate::gpu::hal::Format::R16G16B16A16_SFLOAT);
+    if !supported(c, &ci, 0, &formats) { return Err("linear RGBA16F test image not exportable".into()); }
+    let (image, memory) = create_modifier(c, &ci, 0, &formats)?;
+    Ok((image, memory, memory.bytes()))
+}
+
 
 /// Ordinary optimal-tiling sampled images use a dedicated OPAQUE_FD allocation. RADV's
 /// hardware view descriptor, not a guessed pitch or swizzle, describes this backing.
@@ -194,15 +216,34 @@ pub struct SampledBacking {
     pub size: u64,
     pub alignment: u64,
     pub id: u64,
+    /// A single-plane, non-DCC DRM modifier for sampled colour attachments.
+    pub modifier: Option<u64>,
 }
 
 pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
     let id = memory.export_id()?;
-    if memory.export_alignment() < 4096 || !memory.export_alignment().is_power_of_two() { return None; }
+    let minimum_alignment = if c.sampled_export_gfx12 { 256 } else { 4096 };
+    if memory.export_alignment() < minimum_alignment || !memory.export_alignment().is_power_of_two() { return None; }
     let handle = memory.export_handle();
     if handle != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
     let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle)) }.ok()?;
-    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id })
+    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id, modifier: None })
+}
+
+/// A sampled colour attachment is bound at the same allocation base as the
+/// exportable render target; retain the originating non-DCC modifier.
+pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem, width: u32, height: u32) -> Option<SampledBacking> {
+    let alignment = memory.export_alignment();
+    if !(c.gfx11_image_export || c.sampled_export_gfx12 && c.sampled_export_size != 0) || alignment < 256 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
+    let backing = backing(c, image, memory)?;
+    if backing.offset != 0 || priority(backing.modifier, 1).is_none() { return None; }
+    if backing.modifier == 0 {
+        // Calibrated gfx1151/gfx1201 linear RGBA16F class: tight rows and
+        // whole allocation. The native consumer checks the actual T#.
+        if [width, height] != [1920, 540] || backing.row_pitch != u64::from(width) * 8
+            || backing.size != backing.row_pitch.checked_mul(u64::from(height))? { return None; }
+    } else if !c.gfx11_image_export || alignment < 4096 { return None; }
+    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(backing.modifier) })
 }
 
 /// The exact descriptor RADV would sample through this Vulkan view.
@@ -484,7 +525,7 @@ mod tests {
             mutable_format: true,
             block_views: false,
         };
-        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false).unwrap();
+        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false, hal::GuestImageUse::Target).unwrap();
         let exported = backing(c, image, mem).expect("guest colour image was not exportable");
         assert_eq!(exported.size, bytes);
         assert!(exported.row_pitch >= desc.width as u64 * 8);
@@ -511,12 +552,12 @@ mod tests {
         acquire(c, image, ready, 1).unwrap();
         hal::B::destroy_image(image, mem);
         // A recreated image has a different allocation identity even if Vulkan recycles handles.
-        let (image, mem, _) = hal::B::create_guest_image(&desc, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&desc, false, hal::GuestImageUse::Target).unwrap();
         let recreated = backing(c, image, mem).unwrap();
         assert_ne!(recreated.id, exported.id);
         hal::B::destroy_image(image, mem);
         let array = hal::ImageDesc { depth_or_layers: 4, ..desc };
-        let (image, mem, _) = hal::B::create_guest_image(&array, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&array, false, hal::GuestImageUse::Target).unwrap();
         assert_ne!(mem.export_handle(), vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, "array colour export must wait for per-layer proof");
         hal::B::destroy_image(image, mem);
     }

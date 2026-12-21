@@ -1,0 +1,584 @@
+//! GFX12 state conversion for the explicitly proved vertex-only preallocated
+//! NGG form. This path is restricted to direct, single-instance, single-color
+//! draws with one interpolated parameter and no active depth/stencil surface.
+//! The caller supplies the compiler's preallocated vertex-input ABI proof.
+
+use super::{regmap, reemit::{Program, State}};
+use std::collections::BTreeMap;
+
+// Final register values of the exact unchained stock GFX12 RGBA16F
+// interpolation capture. Keep host-only policy/defaults from RADV and
+// overlay explicit guest state for the supported draw.
+const STOCK_PREAMBLE_REGS: &[(u32, u32)] = &[
+    (0x0b018, 0x0000ffff), // SPI_SHADER_PGM_RSRC3_PS
+    (0x0b024, 0x00000080), // SPI_SHADER_PGM_HI_PS
+    (0x0b030, 0x00015000), // SPI_SHADER_USER_DATA_PS_0
+    (0x0b034, 0xffff8001), // SPI_SHADER_USER_DATA_PS_1
+    (0x0b0c0, 0x00000007), // SPI_SHADER_REQ_CTRL_PS
+    (0x0b0c8, 0x00000000), // SPI_SHADER_USER_ACCUM_PS_0
+    (0x0b0cc, 0x00000000), // SPI_SHADER_USER_ACCUM_PS_1
+    (0x0b0d0, 0x00000000), // SPI_SHADER_USER_ACCUM_PS_2
+    (0x0b0d4, 0x00000000), // SPI_SHADER_USER_ACCUM_PS_3
+    (0x0b210, 0x00015000), // SPI_SHADER_PGM_LO_GS
+    (0x0b214, 0xffff8001), // SPI_SHADER_PGM_HI_GS
+    (0x0b218, 0x00000080), // SPI_SHADER_PGM_HI_ES
+    (0x0b21c, 0xfffffdfd), // SPI_SHADER_PGM_RSRC3_GS
+    (0x0b2c8, 0x00000000), // SPI_SHADER_USER_ACCUM_ESGS_0
+    (0x0b2cc, 0x00000000), // SPI_SHADER_USER_ACCUM_ESGS_1
+    (0x0b2d0, 0x00000000), // SPI_SHADER_USER_ACCUM_ESGS_2
+    (0x0b2d4, 0x00000000), // SPI_SHADER_USER_ACCUM_ESGS_3
+    (0x0b410, 0x00015000), // SPI_SHADER_PGM_LO_HS
+    (0x0b414, 0xffff8001), // SPI_SHADER_PGM_HI_HS
+    (0x0b418, 0x00000080), // SPI_SHADER_PGM_HI_LS
+    (0x0b41c, 0xffffffff), // SPI_SHADER_PGM_RSRC3_HS
+    (0x0b4c8, 0x00000000), // SPI_SHADER_USER_ACCUM_LSHS_0
+    (0x0b4cc, 0x00000000), // SPI_SHADER_USER_ACCUM_LSHS_1
+    (0x0b4d0, 0x00000000), // SPI_SHADER_USER_ACCUM_LSHS_2
+    (0x0b4d4, 0x00000000), // SPI_SHADER_USER_ACCUM_LSHS_3
+    (0x0b810, 0x00000000), // COMPUTE_START_X
+    (0x0b814, 0x00000000), // COMPUTE_START_Y
+    (0x0b818, 0x00000000), // COMPUTE_START_Z
+    (0x0b82c, 0x00000000), // COMPUTE_PERFCOUNT_ENABLE
+    (0x0b834, 0x00000080), // COMPUTE_PGM_HI
+    (0x0b838, 0x00000000), // COMPUTE_DISPATCH_PKT_ADDR_LO
+    (0x0b83c, 0x00000000), // COMPUTE_DISPATCH_PKT_ADDR_HI
+    (0x0b858, 0xffffffff), // COMPUTE_DESTINATION_EN_SE0
+    (0x0b85c, 0xffffffff), // COMPUTE_DESTINATION_EN_SE1
+    (0x0b864, 0xffffffff), // COMPUTE_DESTINATION_EN_SE2
+    (0x0b868, 0xffffffff), // COMPUTE_DESTINATION_EN_SE3
+    (0x0b88c, 0x00000000), // COMPUTE_STATIC_THREAD_MGMT_SE8
+    (0x0b890, 0x00000000), // COMPUTE_USER_ACCUM_0
+    (0x0b894, 0x00000000), // COMPUTE_USER_ACCUM_1
+    (0x0b898, 0x00000000), // COMPUTE_USER_ACCUM_2
+    (0x0b89c, 0x00000000), // COMPUTE_USER_ACCUM_3
+    (0x0b8ac, 0x00000000), // COMPUTE_STATIC_THREAD_MGMT_SE4
+    (0x0b8b0, 0x00000000), // COMPUTE_STATIC_THREAD_MGMT_SE5
+    (0x0b8b4, 0x00000000), // COMPUTE_STATIC_THREAD_MGMT_SE6
+    (0x0b8b8, 0x00000000), // COMPUTE_STATIC_THREAD_MGMT_SE7
+    (0x0b8bc, 0x00000040), // COMPUTE_DISPATCH_INTERLEAVE
+    (0x0b9f4, 0x00000000), // COMPUTE_DISPATCH_TUNNEL
+    (0x28000, 0x00000000), // DB_RENDER_CONTROL
+    (0x28040, 0x00000000), // DB_GL1_INTERFACE_CONTROL
+    (0x28048, 0x00000924), // DB_MEM_TEMPORAL
+    (0x28064, 0x00000000), // DB_VIEWPORT_CONTROL
+    (0x28068, 0x00000000), // DB_SPI_VRS_CENTER_LOCATION
+    (0x28080, 0x00000000), // TA_BC_BASE_ADDR
+    (0x28084, 0x00000000), // TA_BC_BASE_ADDR_HI
+    (0x2808c, 0x00000101), // DB_STENCIL_OPVAL
+    (0x280f8, 0x00000000), // SC_MEM_TEMPORAL
+    (0x280fc, 0x00000015), // SC_MEM_SPEC_READ
+    (0x28180, 0x00000000), // PA_SC_SCREEN_SCISSOR_TL
+    (0x28184, 0xffffffff), // PA_SC_SCREEN_SCISSOR_BR
+    (0x28204, 0x00000000), // PA_SC_WINDOW_SCISSOR_TL
+    (0x28230, 0xaaaaaaaa), // PA_SC_EDGERULE
+    (0x28240, 0x00000000), // PA_SC_GENERIC_SCISSOR_TL
+    (0x28244, 0xffffffff), // PA_SC_GENERIC_SCISSOR_BR
+    (0x282d0, 0x00000000), // PA_CL_UCP_0_X
+    (0x282d4, 0x3f800000), // PA_CL_UCP_0_Y
+    (0x282d8, 0x00000000), // PA_CL_UCP_0_Z
+    (0x282dc, 0x3f800000), // PA_CL_UCP_0_W
+    (0x282e0, 0x00000000), // PA_CL_UCP_1_X
+    (0x282e4, 0x3f800000), // PA_CL_UCP_1_Y
+    (0x282e8, 0x00000000), // PA_CL_UCP_1_Z
+    (0x282ec, 0x3f800000), // PA_CL_UCP_1_W
+    (0x282f0, 0x00000000), // PA_CL_UCP_2_X
+    (0x282f4, 0x3f800000), // PA_CL_UCP_2_Y
+    (0x282f8, 0x00000000), // PA_CL_UCP_2_Z
+    (0x282fc, 0x3f800000), // PA_CL_UCP_2_W
+    (0x28300, 0x00000000), // PA_CL_UCP_3_X
+    (0x28304, 0x3f800000), // PA_CL_UCP_3_Y
+    (0x28308, 0x00000000), // PA_CL_UCP_3_Z
+    (0x2830c, 0x3f800000), // PA_CL_UCP_3_W
+    (0x28310, 0x00000000), // PA_CL_UCP_4_X
+    (0x28314, 0x3f800000), // PA_CL_UCP_4_Y
+    (0x28318, 0x00000000), // PA_CL_UCP_4_Z
+    (0x2831c, 0x3f800000), // PA_CL_UCP_4_W
+    (0x28320, 0x00000000), // PA_CL_UCP_5_X
+    (0x28324, 0x3f800000), // PA_CL_UCP_5_Y
+    (0x28328, 0x00000000), // PA_CL_UCP_5_Z
+    (0x2832c, 0x3f800000), // PA_CL_UCP_5_W
+    (0x28330, 0x00000000), // PA_CL_PROG_NEAR_CLIP_Z
+    (0x28334, 0x3f800000), // PA_RATE_CNTL
+    (0x28338, 0x00000000), // register
+    (0x2833c, 0x3f800000), // register
+    (0x28340, 0x00000000), // register
+    (0x28344, 0x3f800000), // register
+    (0x28348, 0x00000000), // register
+    (0x2834c, 0x3f800000), // register
+    (0x28358, 0x00000000), // PA_SC_SCREEN_EXTENT_CONTROL
+    (0x2835c, 0x00000000), // PA_SC_TILE_STEERING_OVERRIDE
+    (0x283e0, 0x00000000), // PA_SC_VRS_INFO
+    (0x28410, 0x00800004), // CB_RMI_GL2_CACHE_CONTROL
+    (0x28644, 0x0000086b), // SPI_INTERP_CONTROL_0
+    (0x286e4, 0x00000004), // SPI_BARYC_SSAA_CNTL
+    (0x28750, 0x000000ff), // SX_PS_DOWNCONVERT_CONTROL
+    (0x287d4, 0x00000000), // PA_CL_POINT_X_RAD
+    (0x287d8, 0x00000000), // PA_CL_POINT_Y_RAD
+    (0x287dc, 0x00000000), // PA_CL_POINT_SIZE
+    (0x287e0, 0x00000000), // PA_CL_POINT_CULL_RAD
+    (0x28814, 0x0000043f), // PA_CL_VTE_CNTL
+    (0x28820, 0x00000000), // PA_CL_NANINF_CNTL
+    (0x28824, 0x00000000), // PA_SU_LINE_STIPPLE_CNTL
+    (0x28828, 0x3f800000), // PA_SU_LINE_STIPPLE_SCALE
+    (0x2882c, 0x00000000), // PA_SU_PRIM_FILTER_CNTL
+    (0x28830, 0x00000041), // PA_SU_SMALL_PRIM_FILTER_CNTL
+    (0x28838, 0x00000078), // PA_CL_NGG_CNTL
+    (0x2883c, 0x00000000), // PA_SU_OVER_RASTERIZATION_CNTL
+    (0x28840, 0x00000002), // PA_STEREO_CNTL
+    (0x28a00, 0x00080008), // PA_SU_POINT_SIZE
+    (0x28a04, 0xffff0000), // PA_SU_POINT_MINMAX
+    (0x28a18, 0x42800000), // VGT_HOS_MAX_TESS_LEVEL
+    (0x28a1c, 0x00000000), // VGT_HOS_MIN_TESS_LEVEL
+    (0x28a50, 0x00000000), // GE_SE_ENHANCE
+    (0x28a70, 0x00000000), // GE_IA_ENHANCE
+    (0x28a80, 0x00000000), // GE_WD_ENHANCE
+    (0x28a9c, 0x00000000), // VGT_REUSE_OFF
+    (0x28aa0, 0x00000000), // VGT_DRAW_PAYLOAD_CNTL
+    (0x28abc, 0x00000000), // DB_HTILE_SURFACE
+    (0x28b50, 0xd8808080), // VGT_TESS_DISTRIBUTION
+    (0x28b98, 0x00000000), // PA_SC_HIS_INFO
+    (0x28bc0, 0x00000000), // PA_SC_HISZ_RENDER_OVERRIDE
+    (0x28be4, 0x0000002d), // PA_SU_VTX_CNTL
+    (0x28c40, 0x00000800), // PA_SC_BINNER_OUTPUT_TIMEOUT_COUNTER
+    (0x28c48, 0x01ff00fe), // PA_SC_BINNER_CNTL_1
+    (0x28c4c, 0x00800000), // PA_SC_BINNER_CNTL_2
+    (0x28c50, 0x00000040), // PA_SC_NGG_MODE_CNTL
+    (0x28c58, 0x00000001), // PA_SC_SHADER_CONTROL
+    (0x28f00, 0x00000024), // CB_MEM0_INFO
+    (0x28f04, 0x00000024), // CB_MEM1_INFO
+    (0x28f08, 0x00000024), // CB_MEM2_INFO
+    (0x28f0c, 0x00000024), // CB_MEM3_INFO
+    (0x28f10, 0x00000024), // CB_MEM4_INFO
+    (0x28f14, 0x00000024), // CB_MEM5_INFO
+    (0x28f18, 0x00000024), // CB_MEM6_INFO
+    (0x28f1c, 0x00000024), // CB_MEM7_INFO
+    (0x30924, 0x00000000), // GE_MIN_VTX_INDX
+    (0x30928, 0x00000000), // GE_INDX_OFFSET
+    (0x3092c, 0x00000004), // GE_MULTI_PRIM_IB_RESET_EN
+    (0x30950, 0x7f9a80e1), // GE_GS_THROTTLE
+    (0x30964, 0xffffffff), // GE_MAX_VTX_INDX
+    (0x30968, 0x00000000), // VGT_INSTANCE_BASE_ID
+    (0x3097c, 0x00000000), // GE_STEREO_CNTL
+    (0x30980, 0x00000000), // GE_USER_VGPR_EN
+    (0x3098c, 0x00000000), // GE_VRS_RATE
+    (0x309a0, 0x80000078), // GE_POS_RING_BASE
+    (0x309a4, 0x00002000), // GE_POS_RING_SIZE
+    (0x309a8, 0x800000b8), // GE_PRIM_RING_BASE
+    (0x309ac, 0x0c6e07fe), // GE_PRIM_RING_SIZE
+    (0x309b4, 0x00000000), // VGT_PRIMITIVEID_RESET
+    (0x30a00, 0x00000000), // PA_SU_LINE_STIPPLE_VALUE
+    (0x30a04, 0x00000000), // PA_SC_LINE_STIPPLE_STATE
+    (0x30e00, 0x00000000), // TA_CS_BC_BASE_ADDR
+    (0x30e04, 0x00000000), // TA_CS_BC_BASE_ADDR_HI
+    (0x31110, 0x12355123), // SPI_GS_THROTTLE_CNTL1
+    (0x31114, 0x0001544d), // SPI_GS_THROTTLE_CNTL2
+    (0x31118, 0x80000020), // SPI_ATTRIBUTE_RING_BASE
+    (0x3111c, 0x00020015), // SPI_ATTRIBUTE_RING_SIZE
+    (0x31128, 0x00008a4d), // SPI_GRP_LAUNCH_GUARANTEE_ENABLE
+    (0x3112c, 0x00401123), // SPI_GRP_LAUNCH_GUARANTEE_CTRL
+];
+
+const STOCK_DRAW_REGS: &[(u32, u32)] = &[
+    (0x0b01c, 0x000307ff), // SPI_SHADER_PGM_RSRC4_PS
+    (0x0b020, 0x00000002), // SPI_SHADER_PGM_LO_PS
+    (0x0b028, 0x000cc002), // SPI_SHADER_PGM_RSRC1_PS
+    (0x0b02c, 0x00000004), // SPI_SHADER_PGM_RSRC2_PS
+    (0x0b0c4, 0x00000800), // SPI_SHADER_GS_OUT_CONFIG_PS
+    (0x0b220, 0x027f0bff), // SPI_SHADER_PGM_RSRC4_GS
+    (0x0b224, 0x00000000), // SPI_SHADER_PGM_LO_ES
+    (0x0b228, 0x000c0002), // SPI_SHADER_PGM_RSRC1_GS
+    (0x0b22c, 0x00000004), // SPI_SHADER_PGM_RSRC2_GS
+    (0x0b230, 0x00000000), // SPI_SHADER_USER_DATA_GS_0
+    (0x0b234, 0x00000000), // SPI_SHADER_USER_DATA_GS_1
+    (0x2800c, 0x00001000), // DB_RENDER_OVERRIDE
+    (0x28010, 0x08000000), // DB_RENDER_OVERRIDE2
+    (0x28018, 0x00000000), // DB_Z_INFO
+    (0x2801c, 0x20000000), // DB_STENCIL_INFO
+    (0x28060, 0x00000000), // DB_COUNT_CONTROL
+    (0x28064, 0x00000001), // DB_VIEWPORT_CONTROL
+    (0x2806c, 0x00000010), // DB_SHADER_CONTROL
+    (0x28070, 0x00700770), // DB_DEPTH_CONTROL
+    (0x28078, 0x00110000), // DB_EQAA
+    (0x2807c, 0x00018700), // DB_ALPHA_TO_MASK
+    (0x28184, 0x021c0780), // PA_SC_SCREEN_SCISSOR_BR
+    (0x28204, 0x00000000), // PA_SC_WINDOW_SCISSOR_TL
+    (0x28208, 0x021b077f), // PA_SC_WINDOW_SCISSOR_BR
+    (0x2820c, 0x0000ffff), // PA_SC_CLIPRECT_RULE
+    (0x28234, 0x0010003c), // PA_SU_HARDWARE_SCREEN_OFFSET
+    (0x28250, 0x00000000), // PA_SC_VPORT_SCISSOR_0_TL
+    (0x28254, 0x021b077f), // PA_SC_VPORT_SCISSOR_0_BR
+    (0x283d0, 0x00000000), // PA_SC_VRS_OVERRIDE_CNTL
+    (0x2842c, 0x42f29f4a), // PA_CL_GB_VERT_CLIP_ADJ
+    (0x28430, 0x3f800000), // PA_CL_GB_VERT_DISC_ADJ
+    (0x28434, 0x42088889), // PA_CL_GB_HORZ_CLIP_ADJ
+    (0x28438, 0x3f800000), // PA_CL_GB_HORZ_DISC_ADJ
+    (0x2843c, 0x44700000), // PA_CL_VPORT_XSCALE
+    (0x28440, 0x44700000), // PA_CL_VPORT_XOFFSET
+    (0x28444, 0x43870000), // PA_CL_VPORT_YSCALE
+    (0x28448, 0x43870000), // PA_CL_VPORT_YOFFSET
+    (0x2844c, 0x3f800000), // PA_CL_VPORT_ZSCALE
+    (0x28450, 0x00000000), // PA_CL_VPORT_ZOFFSET
+    (0x28454, 0x00000000), // PA_SC_VPORT_ZMIN_0
+    (0x28458, 0x3f800000), // PA_SC_VPORT_ZMAX_0
+    (0x28640, 0x00000000), // SPI_PS_IN_CONTROL
+    (0x28648, 0x00000001), // SPI_SHADER_IDX_FORMAT
+    (0x2864c, 0x00000004), // SPI_SHADER_POS_FORMAT
+    (0x28650, 0x00000000), // SPI_SHADER_Z_FORMAT
+    (0x28654, 0x00000004), // SPI_SHADER_COL_FORMAT
+    (0x28658, 0x00000000), // SPI_BARYC_CNTL
+    (0x2865c, 0x00000002), // SPI_PS_INPUT_ENA
+    (0x28660, 0x00000002), // SPI_PS_INPUT_ADDR
+    (0x28664, 0x00000000), // SPI_PS_INPUT_CNTL_0
+    (0x28754, 0x00000001), // SX_PS_DOWNCONVERT
+    (0x28758, 0x00000000), // SX_BLEND_OPT_EPSILON
+    (0x2875c, 0x00000000), // SX_BLEND_OPT_CONTROL
+    (0x28760, 0x06000600), // SX_MRT0_BLEND_OPT
+    (0x28764, 0x06000600), // SX_MRT1_BLEND_OPT
+    (0x28768, 0x06000600), // SX_MRT2_BLEND_OPT
+    (0x2876c, 0x06000600), // SX_MRT3_BLEND_OPT
+    (0x28770, 0x06000600), // SX_MRT4_BLEND_OPT
+    (0x28774, 0x06000600), // SX_MRT5_BLEND_OPT
+    (0x28778, 0x06000600), // SX_MRT6_BLEND_OPT
+    (0x2877c, 0x06000600), // SX_MRT7_BLEND_OPT
+    (0x28780, 0x00000000), // CB_BLEND0_CONTROL
+    (0x28784, 0x00000000), // CB_BLEND1_CONTROL
+    (0x28788, 0x00000000), // CB_BLEND2_CONTROL
+    (0x2878c, 0x00000000), // CB_BLEND3_CONTROL
+    (0x28790, 0x00000000), // CB_BLEND4_CONTROL
+    (0x28794, 0x00000000), // CB_BLEND5_CONTROL
+    (0x28798, 0x00000000), // CB_BLEND6_CONTROL
+    (0x2879c, 0x00000000), // CB_BLEND7_CONTROL
+    (0x287fc, 0x00000080), // GE_MAX_OUTPUT_PER_SUBGROUP
+    (0x28810, 0x01080000), // PA_CL_CLIP_CNTL
+    (0x28818, 0x00000000), // PA_CL_VS_OUT_CNTL
+    (0x2881c, 0x00000240), // PA_SU_SC_MODE_CNTL
+    (0x28848, 0x00000000), // PA_CL_VRS_CNTL
+    (0x28850, 0x0000000f), // CB_TARGET_MASK
+    (0x28854, 0x0000000f), // CB_SHADER_MASK
+    (0x28858, 0x00cc0010), // CB_COLOR_CONTROL
+    (0x28a08, 0x00000008), // PA_SU_LINE_CNTL
+    (0x28a0c, 0x00ff0000), // PA_SC_LINE_STIPPLE
+    (0x28a44, 0x00000002), // PA_SC_LINE_STIPPLE_RESET
+    (0x28a48, 0x00000022), // PA_SC_MODE_CNTL_0
+    (0x28a4c, 0x060201bc), // PA_SC_MODE_CNTL_1
+    (0x28a98, 0x04000000), // VGT_SHADER_STAGES_EN
+    (0x28aa0, 0x00000040), // VGT_DRAW_PAYLOAD_CNTL
+    (0x28b3c, 0x00000004), // VGT_GS_INSTANCE_CNT
+    (0x28b4c, 0x00000001), // GE_NGG_SUBGRP_CNTL
+    (0x28b78, 0x00000000), // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    (0x28b7c, 0x00000000), // PA_SU_POLY_OFFSET_CLAMP
+    (0x28b80, 0x00000000), // PA_SU_POLY_OFFSET_FRONT_SCALE
+    (0x28b84, 0x00000000), // PA_SU_POLY_OFFSET_FRONT_OFFSET
+    (0x28b88, 0x00000000), // PA_SU_POLY_OFFSET_BACK_SCALE
+    (0x28b8c, 0x00000000), // PA_SU_POLY_OFFSET_BACK_OFFSET
+    (0x28b94, 0x00000000), // PA_SC_HIZ_INFO
+    (0x28bbc, 0x00000002), // PA_SC_HISZ_CONTROL
+    (0x28bdc, 0x00000000), // PA_SC_LINE_CNTL
+    (0x28be0, 0x00000000), // PA_SC_AA_CONFIG
+    (0x28bf0, 0x00000000), // PA_SC_CENTROID_PRIORITY_0
+    (0x28bf4, 0x00000000), // PA_SC_CENTROID_PRIORITY_1
+    (0x28bf8, 0x00000000), // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    (0x28c08, 0x00000000), // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    (0x28c18, 0x00000000), // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    (0x28c28, 0x00000000), // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    (0x28c38, 0xffffffff), // PA_SC_AA_MASK_X0Y0_X1Y0
+    (0x28c3c, 0xffffffff), // PA_SC_AA_MASK_X0Y1_X1Y1
+    (0x28c44, 0x19fc0130), // PA_SC_BINNER_CNTL_0
+    (0x28c54, 0x00100000), // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    (0x28c5c, 0x00000000), // PA_SC_SAMPLE_PROPERTIES
+    (0x28c60, 0x01002000), // CB_COLOR0_BASE
+    (0x28c64, 0x00000000), // CB_COLOR0_VIEW
+    (0x28c68, 0x00000000), // CB_COLOR0_VIEW2
+    (0x28c6c, 0x00000000), // CB_COLOR0_ATTRIB
+    (0x28c70, 0x10000004), // CB_COLOR0_FDCC_CONTROL
+    (0x28c78, 0x077f021b), // CB_COLOR0_ATTRIB2
+    (0x28c7c, 0x01000000), // CB_COLOR0_ATTRIB3
+    (0x28e40, 0x00000080), // CB_COLOR0_BASE_EXT
+    (0x28ec0, 0x0006070c), // CB_COLOR0_INFO
+    (0x28ec4, 0x00000000), // CB_COLOR1_INFO
+    (0x28ec8, 0x00000000), // CB_COLOR2_INFO
+    (0x28ecc, 0x00000000), // CB_COLOR3_INFO
+    (0x28ed0, 0x00000000), // CB_COLOR4_INFO
+    (0x28ed4, 0x00000000), // CB_COLOR5_INFO
+    (0x28ed8, 0x00000000), // CB_COLOR6_INFO
+    (0x28edc, 0x00000000), // CB_COLOR7_INFO
+    (0x30908, 0x00000004), // VGT_PRIMITIVE_TYPE
+    (0x3096c, 0xa0010080), // GE_CNTL
+    (0x30988, 0x00000000), // VGT_PRIMITIVEID_EN
+    (0x3098c, 0x00000000), // GE_VRS_RATE
+    (0x30998, 0x00000002), // VGT_GS_OUT_PRIM_TYPE
+];
+
+/// Host target layout for the initial GFX12 linear RGBA16F path. The guest
+/// descriptor's tiling and metadata do not describe this native backing.
+/// The caller must prove the linear backing uses width*8 bytes per row.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearColor {
+    pub va: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn scissor(regs: &BTreeMap<u32, u32>, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
+    let r = |a| regs.get(&a).copied().unwrap_or(0);
+    if r(0x28200) != 0 {
+        return Err("GFX12 window offset is unproved".into());
+    }
+    let mut lo = [0, 0];
+    let mut hi = [width, height];
+    // Guest rectangles use exclusive BR, and the guest TL disable bit is
+    // separate from its coordinate. The GFX12 window/vport BR is inclusive.
+    for (tl, br) in [(0x28030, 0x28034), (0x28204, 0x28208), (0x28240, 0x28244), (0x28250, 0x28254)] {
+        let tl = r(tl);
+        let br = r(br);
+        lo[0] = lo[0].max(tl & 0x7fff);
+        lo[1] = lo[1].max((tl >> 16) & 0x7fff);
+        hi[0] = hi[0].min(br & 0x7fff);
+        hi[1] = hi[1].min((br >> 16) & 0x7fff);
+    }
+    if lo[0] >= hi[0] || lo[1] >= hi[1] {
+        return Err("GFX12 empty scissor".into());
+    }
+    Ok((lo, hi))
+}
+
+fn pair(x: u32, y: u32) -> u32 {
+    x | y << 16
+}
+
+fn host_owned(a: u32) -> bool {
+    matches!(a,
+        0xb000..=0xbfff | 0x28c60..=0x28efc |
+        0x28000 | 0x28004 | 0x28008 | 0x28014 | 0x2801c | 0x28038 |
+        0x28040..=0x28078 | 0x28430 | 0x28434 | 0x28800 | 0x28abc |
+        0x28210..=0x2822c | 0x2836c | 0x2840c | 0x28454..=0x285bc |
+        0x282d8..=0x2834c | 0x28b50 | 0x28b78 |
+        0x28830 | 0x28840 | 0x28a48 | 0x28a4c | 0x28b70 | 0x28c44 | 0x28c48 | 0x28c4c | 0x28c50 |
+        0x28b6c | 0x28b7c | 0x28b80..=0x28b8c |
+        0x28644..=0x286c0 | 0x286d4 | 0x286e0 | 0x28814 |
+        0x28030 | 0x28034 | 0x28204 | 0x28208 | 0x28240..=0x282cc |
+        0x28234 | 0x28238 | 0x2823c | 0x28424 | 0x286c4 | 0x286d8 |
+        0x28780..=0x2879c | 0x28a44 | 0x28aac | 0x28a98 | 0x28b54 |
+        0x28b90 | 0x287fc | 0x28b4c | 0x3096c)
+}
+
+fn allowed_lost(a: u32, lost: u32) -> bool {
+    // KEEP_TOGETHER_ENABLE and the guest small-primitive-filter hint have
+    // no counterpart. The admitted draw does not depend on those hints.
+    matches!((a, lost), (0x28814, 0x0100_0000) | (0x28830, 0x20))
+}
+
+fn validate_guest(guest: &BTreeMap<u32, u32>, target: LinearColor, count: u32) -> Result<(), String> {
+    let r = |a| guest.get(&a).copied().unwrap_or(0);
+    let primitive = r(0x30908);
+    let list = primitive == 4 && count != 0 && count <= 128 && count % 3 == 0;
+    // Stock gfx1201 captured the identical rectangle as a four-vertex strip:
+    // only VGT_PRIMITIVE_TYPE and the draw packet's vertex count differ.
+    let strip = primitive == 6 && count == 4;
+    if !list && !strip {
+        return Err("GFX12 requires a direct triangle list or calibrated four-vertex strip".into());
+    }
+    // The GFX10.3 passthrough, wave64 and original subgroup settings of the
+    // proved vertex-only form. Other stages and preallocation are separate proofs.
+    if r(0x28b54) != 0x0200_2000 || r(0x3096c) != 0x8040
+        || r(0x28a44) != 0x1002_0040 || r(0x28b4c) != 1
+        || r(0x28a98) != 0 || r(0x28b90) != 0
+    {
+        return Err("GFX12 guest NGG state is outside the preallocated vertex-only form".into());
+    }
+    if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
+        return Err("GFX12 depth/stencil surface or clear".into());
+    }
+    if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
+        || r(0x28808) != 0x00cc_0010 || r(0x28780) & (1 << 30) != 0
+        || r(0x2880c) != 0x10
+    {
+        return Err("GFX12 requires an unblended full RGBA16F export".into());
+    }
+    let cb = r(0x28c70);
+    let dims = r(0x28ec0);
+    if cb != 0x0004_0730 || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
+        || r(0x28ee0) >> 24 & 3 != 1
+        || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
+        || (dims >> 14 & 0x3fff) + 1 != target.width
+        || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
+    {
+        return Err("GFX12 linear color target is outside the proved one-layer RGBA16F class".into());
+    }
+    if r(0x286d8) != 1 || r(0x286cc) != 2 || r(0x286d0) != 2
+        || r(0x286d4) != 1 || r(0x286c4) != 0 || r(0x2881c) != 0
+        || r(0x28644) != 0 || r(0x286e0) != 0x0100_0000
+    {
+        return Err("GFX12 requires one perspective-center interpolated parameter".into());
+    }
+    // No MSAA or user clip planes; the guest's near/far clip enables remain
+    // in the converted register. Fill triangles only, no culling or offset.
+    if r(0x28be0) != 0 || r(0x28810) & !((1 << 19) | (1 << 26) | (1 << 27)) != 0
+        || r(0x28810) & (1 << 19) == 0
+        || r(0x28708) != 1 || r(0x2870c) != 4
+        || r(0x28b70) & 1 != 0 || r(0x28c4c) & !0x6000 != 0
+        || r(0x28830) & !0x20 != 1 || r(0x28840) & !0x0400_0000 != 0
+        || r(0x28a48) != 2 || r(0x28a4c) != 0x0602_0000
+        || r(0x28814) & !0x0100_0248 != 0
+        || r(0x28814) & 0x240 != 0x240 || r(0x2820c) != 0xffff
+    {
+        return Err("GFX12 raster state is outside the proved fill-triangle class".into());
+    }
+    let viewport = [r(0x2843c), r(0x28440), r(0x28444), r(0x28448), r(0x2844c), r(0x28450)].map(f32::from_bits);
+    if viewport.iter().any(|v| !v.is_finite()) || viewport[0] == 0.0 || viewport[2] == 0.0
+        || [0x28be8, 0x28bec, 0x28bf0, 0x28bf4].iter().any(|&a| {
+            let v = f32::from_bits(r(a));
+            !v.is_finite() || v <= 0.0
+        })
+    {
+        return Err("GFX12 invalid viewport or guard band".into());
+    }
+    Ok(())
+}
+
+/// Convert the narrow GFX12 state; no graphics work is submitted here.
+/// The caller must additionally prove the draw is non-indexed, unpredicated,
+/// uses one instance and only the vertex ID, and has no shader memory writes.
+pub fn preallocated_state(
+    guest: &[(u32, u32)], target: LinearColor, es: &Program, ps: &Program,
+    es_bytes: u32, ps_bytes: u32, count: u32,
+) -> Result<State, String> {
+    // Retain the existing guest-state admission rules for unknown registers
+    // and active unsupported guest features before converting to GFX12.
+    let (legacy, report) = State::from_guest(guest.iter().copied());
+    report.admit(&legacy)?;
+    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
+    validate_guest(&guest, target, count)?;
+    if es.user.len() != 12 || ps.user.len() != 4 || (es.rsrc1 & 0x3f) > 3 || (ps.rsrc1 & 0x3f) > 2 || ps.rsrc2 & !0x3e != 0
+        || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
+        || es.va & 0xff != 0 || ps.va & 0xff != 0
+        || es.va >> 40 != ps.va >> 40
+    {
+        return Err("GFX12 shader allocation or user data outside validated class".into());
+    }
+    let mut state = State::default();
+    state.regs.extend(STOCK_DRAW_REGS.iter().copied());
+    let r = |a| guest.get(&a).copied().unwrap_or(0);
+    for (&a, &v) in &guest {
+        if host_owned(a) || v == 0 {
+            continue;
+        }
+        match regmap::fields_gfx12(a, v) {
+            Ok(Some(w)) if w.lost == 0 || allowed_lost(a, w.lost) => {
+                let dynamic = matches!(a, 0x2843c..=0x28450 | 0x282d0 | 0x282d4 | 0x28be8..=0x28bf4 | 0x28810 | 0x30908);
+                if dynamic || state.regs.get(&w.addr) == Some(&w.value) {
+                    state.set(w.addr, &[w.value]);
+                } else if STOCK_PREAMBLE_REGS.iter().any(|&(addr, value)| addr == w.addr && value == w.value) {
+                    // The exact context preamble supplies this invariant.
+                } else {
+                    return Err(format!("GFX12 unmapped stock state at {a:#x} -> {:#x} = {:#x}", w.addr, w.value));
+                }
+            },
+            Ok(None) => return Err(format!("GFX12 unproved dropped register {a:#x} = {v:#x}")),
+            Ok(Some(w)) => return Err(format!("GFX12 unproved lost register bits {a:#x} = {:#x}", w.lost)),
+            Err(_) if matches!(a, 0x283ac | 0x283b0) => (),
+            Err(_) => return Err(format!("GFX12 unknown guest register {a:#x} = {v:#x}")),
+        }
+    }
+    let (lo, hi) = scissor(&guest, target.width, target.height)?;
+    let tl = pair(lo[0], lo[1]);
+    let br = pair(hi[0] - 1, hi[1] - 1);
+    state.set(0x28180, &[0, pair(target.width, target.height)]);
+    state.set(0x28204, &[tl, br]);
+    state.set(0x28250, &[tl, br]);
+    state.set(0x28234, &[r(0x28234) & 0x01ff_01ff]);
+    // Write all viewport/guard-band words, including guest zeros; the
+    // stock baseline must not supply a missing dynamic offset.
+    state.set(0x2843c, &[r(0x2843c), r(0x28440), r(0x28444), r(0x28448), r(0x2844c), r(0x28450), r(0x282d0), r(0x282d4)]);
+    state.set(0x2842c, &[r(0x28be8), r(0x28bec), r(0x28bf0), r(0x28bf4)]);
+    state.set(0x28850, &[0xf]); // CB_TARGET_MASK
+    state.set(0x28854, &[0xf]); // CB_SHADER_MASK
+
+    // The stock preallocated NGG state (same draw limit and vertex ABI as the
+    // fixture), with one interpolant and no primitive-ID payload.
+    state.set(0x28a98, &[0x0400_0000]);
+    state.set(0x3096c, &[0xa001_0080]);
+    state.set(0x287fc, &[128]);
+    state.set(0x28b4c, &[1]);
+    state.set(0x28aa0, &[0x40]);
+    state.set(0x28b3c, &[4]);
+    state.set(0xb0c4, &[0x800]);
+    state.set(0x28640, &[0]);
+    state.set(0x28644, &[0x86b]); // stock controls, no flat or point-sprite input
+    state.set(0x28658, &[0]); // no front-face input in the admitted PS
+    state.set(0x28664, &[0]);
+    state.set(0x2881c, &[0x240]); // fill triangles, no culling or depth bias
+    state.set(0x28810, &[r(0x28810) | 1 << 24]);
+
+    // GFX12 CB layout moves bases, dimensions, info and removes separate
+    // DCC/CMASK addresses. This is an uncompressed linear host shadow.
+    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, 0x1000_0004]);
+    state.set(0x28c78, &[pair(target.height - 1, target.width - 1), 1 << 24]);
+    state.set(0x28e40, &[(target.va >> 40) as u32 & 0xff]);
+    state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
+    state.set(0x28780, &[0; 8]);
+    state.set(0x28018, &[0, 0x2000_0000]);
+    state.set(0x28010, &[0x0800_0000]);
+    state.set(0x28060, &[0]);
+    state.set(0x28070, &[0x0070_0770]);
+
+    let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
+    state.set(0xb224, &[(es.va >> 8) as u32]);
+    state.set(0xb228, &[0x000c_0003, 12 << 1]);
+    state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
+    state.set(0xb230, &es.user);
+    state.set(0xb020, &[(ps.va >> 8) as u32]);
+    state.set(0xb028, &[0x000c_c002, 4 << 1]);
+    state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
+    state.set(0xb030, &ps.user);
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_rgba16f_preallocated_state() {
+        let guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = LinearColor { va: 0xffff_8001_0020_0000, width: 1920, height: 540 };
+        let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 6).unwrap();
+        assert_eq!(state.regs[&0x28a98], 0x0400_0000);
+        assert_eq!(state.regs[&0x3096c], 0xa001_0080);
+        assert_eq!(state.regs[&0x28c78], 0x077f_021b);
+        assert_eq!(state.regs[&0x28208], 0x021b_077f);
+        assert_eq!(state.regs[&0xb220], 0x027f_0bff);
+        assert_eq!(state.regs[&0xb01c], 0x0005_07ff);
+        if let Ok(path) = std::env::var("GFX12_STATE_DUMP") {
+            let mut ib = super::super::Ib::new(true);
+            super::super::gfx::preamble_gfx12(&mut ib, es.va, 0xffff_8001_0001_5000, 0xffff_8000_0020_0000);
+            state.emit(&mut ib);
+            ib.draw_auto(6, 1);
+            super::super::gfx::flush_cb_gfx12(&mut ib);
+            std::fs::write(path, ib.w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        }
+        assert_eq!(state.regs[&0x28184], 0x021c_0780);
+        assert!(!state.regs.contains_key(&0x28034)); // depth read base, not screen scissor
+        assert!(preallocated_state(&guest, target, &es, &ps, 280, 412, 129).is_err());
+        let mut strip = guest.clone();
+        strip.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let strip_state = preallocated_state(&strip, target, &es, &ps, 280, 412, 4).unwrap();
+        assert_eq!(strip_state.regs[&0x30908], 6);
+        let mut expected = state.regs.clone();
+        expected.insert(0x30908, 6);
+        assert_eq!(strip_state.regs, expected);
+        assert!(preallocated_state(&strip, target, &es, &ps, 280, 412, 6).is_err());
+
+        let mut viewport = guest.clone();
+        viewport.retain(|&(addr, _)| !matches!(addr, 0x28440 | 0x28250));
+        viewport.push((0x28250, 0x8000_0002));
+        let changed = preallocated_state(&viewport, target, &es, &ps, 280, 412, 6).unwrap();
+        assert_eq!(changed.regs[&0x28440], 0); // guest offset absent means zero
+        assert_eq!(changed.regs[&0x28204], 2);
+        assert_eq!(changed.regs[&0x28250], 2);
+        viewport.push((0x28000, 1));
+        assert!(preallocated_state(&viewport, target, &es, &ps, 280, 412, 6).is_err());
+    }
+}

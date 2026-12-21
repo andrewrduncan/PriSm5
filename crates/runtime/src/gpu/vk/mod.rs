@@ -81,7 +81,11 @@ pub struct Ctx {
     #[cfg(target_os = "linux")]
     pub sampled_export_size: usize,
     #[cfg(target_os = "linux")]
+    pub sampled_export_gfx12: bool,
+    #[cfg(target_os = "linux")]
     pub storage_export_size: usize,
+    #[cfg(target_os = "linux")]
+    pub gfx11_image_export: bool,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -1238,7 +1242,9 @@ fn init_inner() -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let mut descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         #[cfg(target_os = "linux")]
-        let (sampled_export_size, storage_export_size) = if image_export && props.device_id == 0x1586 && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
+        let sampled_export_gfx12 = props.vendor_id == 0x1002 && props.device_id == 0x7550;
+        #[cfg(target_os = "linux")]
+        let (sampled_export_size, storage_export_size) = if image_export && props.vendor_id == 0x1002 && (props.device_id == 0x1586 || sampled_export_gfx12) && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
             instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_export_features));
             let mut dp = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
             instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dp));
@@ -1620,7 +1626,11 @@ fn init_inner() -> Result<(), String> {
             #[cfg(target_os = "linux")]
             sampled_export_size,
             #[cfg(target_os = "linux")]
+            sampled_export_gfx12,
+            #[cfg(target_os = "linux")]
             storage_export_size,
+            #[cfg(target_os = "linux")]
+            gfx11_image_export: sampled_export_size != 0 && props.vendor_id == 0x1002 && props.device_id == 0x1586,
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {

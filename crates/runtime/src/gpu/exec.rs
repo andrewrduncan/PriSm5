@@ -21816,6 +21816,11 @@ impl Exec {
         wait_done(self.last_seq);
     }
 
+    /// Synchronized native diagnostics must run on the immediate executor.
+    pub fn native_gfx12_ok(&self) -> bool {
+        !self.deferred && !self.held && !self.stopped
+    }
+
     /// Submits recorded work and waits for all of this queue's GPU work and
     /// deferred effects.
     #[track_caller]

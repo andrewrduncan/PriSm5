@@ -1464,6 +1464,10 @@ version = "0.1.0"
 [[package]]
 name = "guest-gpu"
 version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "prism-util",
+]
 
 [[package]]
 name = "guillotiere"
@@ -2687,6 +2691,7 @@ dependencies = [
  "openh264",
  "parking_lot",
  "platform",
+ "prism-util",
  "ps5pkg",
  "rdna",
  "recomp",

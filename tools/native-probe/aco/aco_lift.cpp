@@ -706,6 +706,18 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    if (code.empty() || std::none_of(code.begin(), code.end(), [](const Line& line) { return line.mn == "s_endpgm"; }))
       die("listing lacks a program end");
 
+   // Preserve an explicit compute table header while constructing the guest
+   // entry prologue. The table setup is inserted first, so shifted ordinary
+   // system inputs are restored before that prologue uses guest numbering.
+   Line compute_image_header;
+   const bool compute_image_table = !code.empty() && code.front().mn == "native_cs_image_table";
+   if (compute_image_table) {
+      compute_image_header = std::move(code.front());
+      code.erase(code.begin());
+      if (!in.compute_abi || in.stage != LiftStage::Compute)
+         die("compute host image table requires guest compute entry ABI");
+   }
+
    /* Guest compute entry ABI. Workgroup IDs are ordinary SGPRs until gfx12,
     * where X comes from TTMP9 and Y/Z are packed in TTMP7. gfx11+ supplies
     * local IDs packed in v0. Keep the original entry label on the guest code
@@ -790,6 +802,106 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          emit("v_and_b32", {"v0", "0x3ff", "v0"});
       }
       code.insert(code.begin(), prologue.begin(), prologue.end());
+   }
+
+   if (compute_image_table)
+      code.insert(code.begin(), std::move(compute_image_header));
+
+   // An explicit host image table supplies native T#s at draw/dispatch
+   // time. Its appended user pointer shifts ordinary system inputs. Save
+   // the pointer and restore their guest numbering
+   // before executing the original shader. Decorated MIMG instructions load
+   // the selected descriptor into a never-used scalar register group.
+   if (!code.empty() && (code.front().mn == "native_ps_image_table" || code.front().mn == "native_cs_image_table")) {
+      const Line& header = code.front();
+      int64_t guest_user, system_count;
+      if (gfx < GFX11 || !header.labels.empty() || header.ops.size() != 2 || !header.mods.empty() ||
+          !parse_int(header.ops[0], &guest_user) || !parse_int(header.ops[1], &system_count) || guest_user < 0 || guest_user > 30)
+         die("invalid host image table ABI");
+      if (compute_image_table) {
+         unsigned expected_system = !!(compute_rsrc2 & (1 << 10));
+         if (gfx < GFX12)
+            expected_system += __builtin_popcount((compute_rsrc2 >> 7) & 7);
+         if (guest_user != ((compute_rsrc2 >> 1) & 31) || system_count != expected_system)
+            die("compute host image table system inputs disagree with guest RSRC2");
+      } else if (in.stage != LiftStage::Pixel || system_count < 1 || system_count > 8) {
+         die("invalid pixel host image table ABI");
+      }
+      unsigned slot = ((unsigned)guest_user + 1) & ~1u;
+      unsigned host_user = slot + 2;
+      if (host_user > (compute_image_table ? 16u : 32u)) die("host image table exceeds user SGPR allocation");
+      auto regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
+      auto unused = [&](unsigned count, unsigned align) {
+         for (unsigned s = 32; s + count <= regs.used_s.size(); s += align) {
+            if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+count, [](bool used){return used;})) {
+               std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+count, true);
+               return s;
+            }
+         }
+         return (unsigned)regs.used_s.size();
+      };
+      unsigned limit = regs.used_s.size();
+      bool has_interp = std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_",0)==0; });
+      unsigned descriptor = unused(8, 4);
+      unsigned pointer = descriptor == limit ? limit : unused(2, 2);
+      unsigned interp_save = has_interp && pointer != limit ? unused(2, 2) : limit;
+      if (pointer == limit || (has_interp && interp_save == limit)) {
+         // A persistent pointer must still be globally unused. Only the
+         // descriptor may borrow registers dead at an individual MIMG.
+         regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
+         descriptor = limit;
+         pointer = unused(2, 2);
+         if (pointer == limit) die("host image table requires unused scalar pointer registers");
+         if (has_interp) {
+            interp_save = unused(2, 2);
+            if (interp_save == limit) die("host image table requires unused interpolation save registers");
+         }
+      }
+      auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
+      auto range = [](unsigned s, unsigned count) { return "s[" + std::to_string(s) + ":" + std::to_string(s+count-1) + "]"; };
+      std::string table = range(pointer, 2);
+      std::vector<Line> lowered;
+      lowered.push_back(Line{{}, "s_mov_b64", {table, range(slot,2)}, {}});
+      for (unsigned i = 0; i < (unsigned)system_count; ++i)
+         lowered.push_back(Line{{}, "s_mov_b32", {sgpr((unsigned)guest_user+i), sgpr(host_user+i)}, {}});
+      unsigned loads = 0;
+      for (size_t i = 1; i < code.size(); ++i) {
+         Line line = code[i];
+         if (line.mn.rfind("image_", 0) == 0) {
+            auto mod = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_table:",0)==0; });
+            int64_t offset;
+            if (line.mn.rfind("image_bvh",0)==0 || line.ops.size()<3 || mod==line.mods.end() ||
+                !parse_int(mod->substr(17), &offset) || offset<0 || offset>0xfffff || offset%32)
+               die("missing or invalid host image table offset");
+            line.mods.erase(mod);
+            auto scratch = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_scratch:",0)==0; });
+            int64_t octets = 0;
+            if (scratch != line.mods.end()) {
+               if (!parse_int(scratch->substr(19), &octets) || octets < 0 || octets > UINT32_MAX)
+                  die("invalid host image scratch mask");
+               line.mods.erase(scratch);
+            }
+            unsigned local = descriptor;
+            if (local == limit) {
+               for (unsigned s = 32; s + 8 <= limit; s += 4) {
+                  if (!(octets & (1u << (s / 4)))) continue;
+                  if (s < pointer + 2 && pointer < s + 8) continue;
+                  if (s < interp_save + 2 && interp_save < s + 8) continue;
+                  local = s;
+                  break;
+               }
+               if (local == limit) die("host image table has no dead scalar descriptor octet");
+            }
+            std::string resource = range(local, 8);
+            lowered.push_back(Line{std::move(line.labels), "s_load_dwordx8", {resource, table, std::to_string(offset)}, {}});
+            line.labels.clear();
+            line.ops[2] = resource;
+            ++loads;
+         }
+         lowered.push_back(std::move(line));
+      }
+      if (!loads) die("host image table has no image loads");
+      code = std::move(lowered);
    }
 
    // GFX11+ interpolation loads one vertex parameter per lane. Expand
@@ -954,18 +1066,35 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             skip_params = &line;
             continue;
          }
-         if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
+         if (!line.labels.empty())
+            die("attribute export tail contains control flow or EXEC changes");
+         // Captured NGG tails also finish read-only scalar/global loads and
+         // their waits between position and parameter exports. These cannot
+         // change EXEC. Scalar mask operations may define VCC or SCC, whose
+         // values are unaffected by moving a position export. Restrict the
+         // scalar destinations to ordinary SGPRs and VCC; never accept EXEC,
+         // M0, trap registers, or an unrecognized scalar operation.
+         if (line.mn == "s_waitcnt" || line.mn == "s_waitcnt_vscnt" || line.mn == "s_nop")
+            continue;
+         bool scalar_load = line.mn.rfind("s_load_dword", 0) == 0 ||
+                            line.mn.rfind("s_buffer_load_dword", 0) == 0;
+         bool scalar_mask = line.mn == "s_and_b64";
+         bool global_load = line.mn.rfind("global_load_", 0) == 0;
+         bool valu = line.mn.rfind("v_", 0) == 0 && line.mn.rfind("v_cmpx", 0) != 0;
+         if (!(scalar_load || scalar_mask || global_load || valu) || line.ops.empty())
             die("attribute export tail contains control flow or EXEC changes");
          RegTok def;
          if (!parse_reg(line.ops[0], &def))
             die("attribute export tail has an unproved definition");
          if (!def.vgpr) {
-            // Non-X VALU compares only set the named scalar condition mask.
-            // They do not change EXEC or any position VGPR.
-            if (line.mn.rfind("v_cmp", 0) != 0 || def.reg == exec)
+            bool scalar_condition = valu && line.mn.rfind("v_cmp", 0) == 0;
+            if (!(scalar_condition || scalar_load || scalar_mask) ||
+                def.reg.reg() + def.dwords > vcc.reg() + 2)
                die("attribute export tail has an unproved scalar definition");
             continue;
          }
+         if (scalar_load || scalar_mask || def.reg.reg() + def.dwords > 512)
+            die("attribute export tail has an unproved vector definition");
          for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
             if (position_regs[i]) overwritten_position_regs[i] = true;
       }
@@ -1594,6 +1723,13 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             }
          }
          bool valu = in->isVALU();
+         /* LLVM omits op_sel_hi on packed ALU when every high result
+          * source selects the high half. ACO's zero-initialized field
+          * otherwise selects the low half a second time. Mixed FMA
+          * opcodes have different defaults; leave those unchanged.
+          * The explicit modifier parsing below overrides these defaults. */
+         if (in->isVOP3P() && (l.mn.rfind("v_pk_", 0) == 0 || l.mn.rfind("v_dot", 0) == 0))
+            in->valu().opsel_hi = BITFIELD_MASK(std::min(no, 3u));
          /* LLVM omits the old destination on read-modify-write ALU forms (e.g.
           * v_fmac, v_writelane, s_bitset). Use ACO's own tied-definition metadata
           * so its hazard passes see the dependency on the previous register value. */

@@ -5,7 +5,9 @@ Mesa encodes unused VOP3/VOP3P sources as inline zero. LLVM's RDNA4 decoder
 may reject that encoding, and its assembler emits reserved fields as zero.
 Canonicalize only metadata-proved unused sources and their packed selectors in
 a private validation copy, then require exact MC reassembly of the whole copy.
-The input executable is never changed.
+The input executable is never changed. With --source-listing, also assemble
+the prepared guest VOP3P instructions independently and compare their used
+high-half selectors in instruction order.
 """
 
 import argparse
@@ -29,12 +31,14 @@ def opcode_counts(mesa_path, gfx):
     fmt = module.Format
     counts = collections.defaultdict(set)
     packed = collections.defaultdict(set)
+    packed_names = set()
     promotion = {fmt.VOP1: 0x180, fmt.VOP2: 0x100, fmt.VOPC: 0, fmt.VOP3: 0}
     for instr in module.instructions.values():
         opcode = instr.op.gfx12 if gfx == 'gfx1201' else instr.op.gfx11
         if opcode < 0:
             continue
         if instr.format == fmt.VOP3P:
+            packed_names.add(instr.name)
             packed[opcode].add(len(instr.operands))
             continue
         if instr.format not in promotion:
@@ -46,7 +50,9 @@ def opcode_counts(mesa_path, gfx):
         elif instr.name == "v_swap_b16":
             num_operands = 1
         counts[opcode].add(num_operands)
-    return counts, packed
+    if gfx == "gfx1201":
+        packed_names.update(("v_pk_min_num_f16", "v_pk_max_num_f16"))
+    return counts, packed, packed_names
 
 
 def load_llvm(path):
@@ -110,6 +116,7 @@ def decode(data, wave, lib, counts, packed, gfx):
     pc = 0
     normalized = 0
     asm = []
+    selectors = []
     try:
         while pc < len(data):
             ptr = C.cast(C.byref(buf, pc), C.POINTER(C.c_uint8))
@@ -145,10 +152,45 @@ def decode(data, wave, lib, counts, packed, gfx):
             if line.startswith((".long", "<unknown>")):
                 raise ValueError(f"invalid instruction at {pc:#x}")
             asm.append(line)
+            word0 = struct.unpack_from("<I", data, pc)[0]
+            if word0 >> 26 == 0x33:
+                opcode = (word0 >> 16) & 0x7f
+                if size < 8:
+                    raise ValueError(f"truncated VOP3P at {pc:#x}")
+                word1 = struct.unpack_from("<I", data, pc + 4)[0]
+                possible_counts = packed.get(opcode, set())
+                if len(possible_counts) != 1:
+                    raise ValueError(f"unknown VOP3P source count at {pc:#x}")
+                mask = (1 << min(3, next(iter(possible_counts)))) - 1
+                high = (((word0 >> 14) & 1) << 2) | ((word1 >> 27) & 3)
+                selectors.append((opcode, high & mask))
             pc += size
-        return asm, bytes(buf), normalized
+        return asm, bytes(buf), normalized, selectors
     finally:
         lib.LLVMDisasmDispose(ctx)
+
+
+def assemble(args, directory, lines):
+    folder = pathlib.Path(directory)
+    source = folder / "program.s"
+    obj = folder / "program.o"
+    raw = folder / "program.bin"
+    source.write_text(".text\n" + "\n".join(lines) + "\n")
+    attr = f"+wavefrontsize{args.wave},-wavefrontsize{96 - args.wave}"
+    wrapper = [args.tool_wrapper] if args.tool_wrapper else []
+    env = dict(os.environ, NT_DIR=directory)
+    result = subprocess.run(
+        wrapper + [args.llvm_mc, "-triple=amdgcn", f"-mcpu={args.gfx}", f"-mattr={attr}",
+                   "-filetype=obj", str(source), "-o", str(obj)],
+        env=env, capture_output=True, text=True, timeout=60
+    )
+    if result.returncode:
+        raise ValueError(result.stderr[:1500])
+    subprocess.run(
+        wrapper + [args.llvm_objcopy, "-O", "binary", "--only-section=.text", str(obj), str(raw)],
+        env=env, capture_output=True, check=True, timeout=60
+    )
+    return raw.read_bytes()
 
 
 def validate(args):
@@ -156,29 +198,10 @@ def validate(args):
     if not data or len(data) % 4:
         raise ValueError("host binary must contain complete instruction dwords")
     lib = load_llvm(args.llvm_lib)
-    counts, packed = opcode_counts(args.mesa_opcodes, args.gfx)
-    asm, canonical, normalized = decode(data, args.wave, lib, counts, packed, args.gfx)
-    attr = f"+wavefrontsize{args.wave},-wavefrontsize{96 - args.wave}"
-    wrapper = [args.tool_wrapper] if args.tool_wrapper else []
+    counts, packed, packed_names = opcode_counts(args.mesa_opcodes, args.gfx)
+    asm, canonical, normalized, selectors = decode(data, args.wave, lib, counts, packed, args.gfx)
     with tempfile.TemporaryDirectory(prefix="host-isa-", dir=args.binary.parent) as directory:
-        folder = pathlib.Path(directory)
-        source = folder / "program.s"
-        obj = folder / "program.o"
-        raw = folder / "program.bin"
-        source.write_text(".text\n" + "\n".join(asm) + "\n")
-        env = dict(os.environ, NT_DIR=directory)
-        result = subprocess.run(
-            wrapper + [args.llvm_mc, "-triple=amdgcn", f"-mcpu={args.gfx}", f"-mattr={attr}",
-                       "-filetype=obj", str(source), "-o", str(obj)],
-            env=env, capture_output=True, text=True, timeout=60
-        )
-        if result.returncode:
-            raise ValueError(result.stderr[:1500])
-        subprocess.run(
-            wrapper + [args.llvm_objcopy, "-O", "binary", "--only-section=.text", str(obj), str(raw)],
-            env=env, capture_output=True, check=True, timeout=60
-        )
-        assembled = raw.read_bytes()
+        assembled = assemble(args, directory, asm)
         # LLVM may assemble an unused source using the original inline-zero
         # encoding even though its decoder only accepts the reserved-zero
         # form. Accept differences solely in metadata-proved dead bits.
@@ -186,7 +209,21 @@ def validate(args):
             offset = next((i for i, (a, c, o) in enumerate(zip(assembled, canonical, data)) if (a ^ c) & ~(o ^ c)),
                           min(len(assembled), len(canonical)))
             raise ValueError(f"reassembly differs at {offset:#x}, bytes {len(assembled)} vs {len(canonical)}")
-    return len(asm), len(data), normalized
+        if args.source_listing:
+            source_lines = [
+                line.strip() for line in args.source_listing.read_text().splitlines()
+                if line.strip() and line.strip().split()[0] in packed_names
+            ]
+            if len(source_lines) != len(selectors):
+                raise ValueError(f"VOP3P count differs: source {len(source_lines)}, host {len(selectors)}")
+            if source_lines:
+                expected_code = assemble(args, directory, source_lines)
+                _, _, _, expected = decode(expected_code, args.wave, lib, counts, packed, args.gfx)
+                for index, (guest, host) in enumerate(zip(expected, selectors, strict=True)):
+                    if guest != host:
+                        raise ValueError(f"VOP3P source {index + 1}: {source_lines[index]}: "
+                                         f"LLVM opcode/high {guest}, host {host}")
+    return len(asm), len(data), normalized, len(selectors)
 
 
 def main():
@@ -196,17 +233,21 @@ def main():
     parser.add_argument("--wave", type=int, choices=(32, 64), required=True)
     parser.add_argument("--mesa-opcodes", type=pathlib.Path, required=True,
                         help="aco_opcodes.py from the exact Mesa source used to assemble this binary")
+    parser.add_argument("--source-listing", type=pathlib.Path,
+                        help="Prepared guest listing before ACO lift; compare every VOP3P used high selector against LLVM MC")
     parser.add_argument("--llvm-lib", default="libLLVM.so.21.1")
     parser.add_argument("--llvm-mc", default="llvm-mc")
     parser.add_argument("--llvm-objcopy", default="llvm-objcopy")
     parser.add_argument("--tool-wrapper", help="Optional executable prefix, e.g. a build container wrapper")
     args = parser.parse_args()
     try:
-        count, size, normalized = validate(args)
+        count, size, normalized, selectors = validate(args)
     except Exception as error:
         print(f"{args.binary.name}: REFUSED: {error}", file=sys.stderr)
         return 1
     print(f"{args.binary.name}: PASS {count} instructions, {size} bytes, {normalized} unused-field normalizations")
+    if args.source_listing:
+        print(f"PASS {selectors} VOP3P source selector comparisons")
     return 0
 
 
