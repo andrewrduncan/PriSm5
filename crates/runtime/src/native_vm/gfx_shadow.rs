@@ -1786,7 +1786,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         let bytes = lease.backing.size.min(buf.size).saturating_sub(plane.0);
         // A single plain packed 10-bit colour plane. Leave all other shapes
         // and non-exportable layouts on the normal draw path.
-        if format == hal::Format::A2B10G10R10_UNORM_PACK32
+        if format == crate::gpu::hal::Format::A2B10G10R10_UNORM_PACK32
             && lease.backing.modifier().is_some()
             && bytes != 0 && bytes <= 64 << 20 && (bytes | plane.0) & 3 == 0
         {
