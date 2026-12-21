@@ -131,6 +131,14 @@ impl Planes {
         self.at.get(&base)?.iter().find(|p| p.key == key && p.stencil == stencil)?.slice.checked_mul(u64::from(key.layers))
     }
 
+    /// Include stencil planes of still-cached images even after a newer
+    /// owner binds the same guest address.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stencil_ranges(&self) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
+        self.at.iter().flat_map(|(&base, planes)| planes.iter().filter(|p| p.stencil).map(move |p|
+            (base, p.slice.checked_mul(u64::from(p.key.layers)))))
+    }
+
     /// The clears a fill of [base, base + len) with `word` makes: every whole layer of every
     /// plane in it.
     pub fn fills(&self, base: u64, len: u64, word: u32) -> Vec<PlaneFill> {
@@ -192,6 +200,20 @@ mod tests {
         let f = p.fills(0x100_0000 + (3 << 20), 9 << 20, ONE);
         assert!(!f[0].whole_depth());
         assert_eq!(f.iter().map(|f| (f.base_layer, f.layers)).collect::<Vec<_>>(), [(1, 2)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stencil_ranges_keep_a_larger_earlier_owner() {
+        let mut p = Planes::default();
+        let old = key(0x100_0000, 4);
+        let new = key(0x200_0000, 1);
+        let stencil = 0x300_0000;
+        assert!(p.bind(stencil, old, true, S));
+        assert!(p.bind(stencil, new, true, S));
+        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, Some(4 << 20)), (stencil, Some(1 << 20))]);
+        p.drop_image(&new);
+        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, Some(4 << 20))]);
     }
 
     #[test]

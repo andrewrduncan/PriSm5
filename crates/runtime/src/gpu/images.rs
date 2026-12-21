@@ -6278,9 +6278,11 @@ fn compute_mip_auxiliary_overlap(im: &Images, mapping: &crate::mem::MappingRead,
     let ranges = || planes.iter().chain(raw).copied();
     let hit = |base, size| ranges().any(|(a, n)| native_overlap(base, size, a, n));
     let unknown = |base| ranges().any(|(a, n)| unbounded_metadata_overlap(mapping, base, a, n));
-    im.stencil_of.iter().any(|(&base, &owner)| {
-        im.planes.span(base, owner, true).filter(|&size| size != 0)
+    im.planes.stencil_ranges().any(|(base, size)| {
+        size.filter(|&size| size != 0 && base.checked_add(size).is_some())
             .map_or_else(|| unknown(base), |size| hit(base, size))
+    }) || im.stencil_of.iter().any(|(&base, &owner)| {
+        im.planes.span(base, owner, true).is_none_or(|size| size == 0) && unknown(base)
     }) || im.meta_now.of.iter().map(|(&owner, &(base, _))| (base, owner))
         .chain(im.meta_of.iter().map(|(&base, &(owner, _))| (base, owner)))
         .any(|(base, owner)| base != 0 && {
