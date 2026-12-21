@@ -5902,7 +5902,7 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result
         return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
     }
     let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
-    let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && (key.width, key.height) == (1920, 540);
+    let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && matches!((key.width, key.height), (1920, 540) | (3840, 2160));
     if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
         || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
         || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
@@ -16104,7 +16104,7 @@ mod export_lease_tests {
         let base = 0x7a20_0000;
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
         let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
-        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000 };
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
         assert_eq!(native_colour_layout(target).unwrap(), layout);
         native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
         let original = native_colour_snapshot(target).unwrap();
@@ -16430,6 +16430,30 @@ mod export_lease_tests {
         assert_eq!(sibling_state(), before_state, "translated lookup uploaded the unchanged sibling again");
         assert!(!super::super::vk::image_export::active());
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_optimal_colour_4k_layout_query() {
+        prepare();
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 66_846_720).unwrap();
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 3840 * 2160 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, layout);
+        assert_eq!(lease.backing.id, target.backing_id());
+        assert_eq!(lease.backing.size, 66_846_720);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        let dcc = Surface { meta: surface.base + 0x0800_0000, ..surface };
+        let dcc_target = prepare_native_colour_target(&dcc, 66_846_720).unwrap();
+        assert!(native_colour_layout(dcc_target).is_err());
+        assert!(unsafe { export_draw_exact_why(dcc_target, &[], &[], None, None) }.is_err());
     }
 
     #[test]
@@ -17185,7 +17209,7 @@ mod export_lease_tests {
         let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
         assert_eq!(with(|im| im.target(&surface)).unwrap().image, image);
         let lease = unsafe { export_draw_why(base, span, &[]) }.unwrap();
-        assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000 });
+        assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
         assert_eq!(lease.backing.modifier(), None);
         assert_eq!(lease.backing.colour_attrib3(), Some(0x0106c000));
         assert_eq!(lease.backing.size, 7_864_320);
