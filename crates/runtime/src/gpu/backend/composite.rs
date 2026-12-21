@@ -490,11 +490,8 @@ impl Composite {
                 // that (short), not for the batch to complete.
                 let t0 = Instant::now();
                 let mut submitted = crate::gpu::exec::submitted_seq() >= t.seq;
-                while !submitted && t0.elapsed() < Duration::from_millis(50) {
-                    std::thread::sleep(Duration::from_micros(20));
-                    submitted = crate::gpu::exec::submitted_seq() >= t.seq;
-                }
-                if t0.elapsed() > Duration::from_micros(1) {
+                if !submitted {
+                    submitted = crate::gpu::exec::wait_submitted_for(t.seq, Duration::from_millis(50));
                     self.counts.submit_waits.fetch_add(1, Relaxed);
                     self.counts.submit_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
                 }
