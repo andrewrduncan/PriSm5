@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 mod e2_prepare;
 pub mod gfx_shadow;
 pub mod cs_native;
+mod verify_sampling;
 
 struct Mirror {
     vm: VmManager,
