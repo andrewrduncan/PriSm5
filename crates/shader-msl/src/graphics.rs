@@ -37,10 +37,8 @@ pub struct GraphicsMsl {
     pub source: String,
     pub mesh_images: Vec<ImageBinding>,
     pub fragment_images: Vec<ImageBinding>,
-}
-
-fn uniform_scalar(reg: u16) -> bool {
-    reg < 102 || reg == 125 || (128..=255).contains(&reg) && !matches!(reg, 251 | 252 | 253)
+    /// Wave64 pixel instructions whose wave observation is limited to a SIMD group.
+    pub approximate_wave_operations: usize,
 }
 
 pub fn translate_graphics(
@@ -58,113 +56,6 @@ pub fn translate_graphics(
     }
     let gs = rdna::decode_program(gs).map_err(|e| feature(&e.0))?;
     let ps = rdna::decode_program(ps).map_err(|e| feature(&e.0))?;
-    // Metal fragment work has no threadgroup shared memory. A straight-line
-    // lane-local wave64 PS can execute as independent SIMD groups, since its
-    // only observable results belong to its individual fragments. Any shader
-    // observing wave-wide scalar masks, lane IDs or cross-lane data needs a
-    // different lowering.
-    if spec.ps_wave64 {
-        // VCC can be allocated as ordinary scalar storage. Track only
-        // uniform values established by scalar loads. A vector instruction
-        // may replace them with a wave mask, so invalidate conservatively.
-        let mut uniform_vcc = [false; 2];
-        for i in &ps {
-            let name = i.base_name().unwrap_or("");
-            let lane_local = match i.enc {
-                Enc::Sopp => matches!(
-                    name,
-                    "s_endpgm"
-                        | "s_endpgm_saved"
-                        | "s_waitcnt"
-                        | "s_inst_prefetch"
-                        | "s_nop"
-                        | "s_clause"
-                        | "s_code_end"
-                ),
-                Enc::Sop1 => {
-                    (i.sdst() < 100 || (name == "s_mov_b32" && i.sdst() == 124))
-                        && (uniform_scalar(i.ssrc0())
-                            || (name == "s_mov_b32"
-                                && matches!(i.ssrc0(), 106..=107)
-                                && uniform_vcc[(i.ssrc0() - 106) as usize])
-                            || (name == "s_mov_b64"
-                                && i.ssrc0() == 106
-                                && uniform_vcc.iter().all(|&v| v)))
-                }
-                Enc::Sop2 => {
-                    i.sdst() < 100 && uniform_scalar(i.ssrc0()) && uniform_scalar(i.ssrc1())
-                }
-                Enc::Sopc => uniform_scalar(i.ssrc0()) && uniform_scalar(i.ssrc1()),
-                Enc::Sopk => i.sdst() < 100,
-                Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => {
-                    ![
-                        "lane",
-                        "mbcnt",
-                        "ballot",
-                        "permlane",
-                        "readfirst",
-                        "cndmask",
-                    ]
-                    .iter()
-                    .any(|s| name.contains(s))
-                        && match i.ext {
-                            Ext::None => true,
-                            Ext::Dpp16(d) => (d >> 8) & 511 <= 255,
-                            _ => false,
-                        }
-                        && (0..match i.enc {
-                            Enc::Vop1 => 1,
-                            Enc::Vop2 | Enc::Vopc => 2,
-                            _ => 3,
-                        })
-                            .all(|k| !matches!(i.src(k), 106 | 107 | 126 | 127 | 251 | 252 | 253))
-                }
-                Enc::Exp | Enc::Vintrp => true,
-                Enc::Mubuf | Enc::Mtbuf => i.buf_srsrc() < 100 && uniform_scalar(i.buf_soffset()),
-                Enc::Mimg => i.mimg_srsrc() < 96 && i.mimg_ssamp() < 100,
-                Enc::Smem => {
-                    let count = match name.rsplit_once("dword").map(|(_, s)| s) {
-                        Some("") => 1,
-                        Some("x2") => 2,
-                        Some("x4") => 4,
-                        Some("x8") => 8,
-                        Some("x16") => 16,
-                        _ => 0,
-                    };
-                    let dest = i.sdst();
-                    let ordinary = count != 0 && dest + count <= 102;
-                    let vcc = count != 0 && dest >= 106 && dest + count <= 108;
-                    if (i.smem_sbase() < 100
-                        || (i.smem_sbase() == 106 && uniform_vcc.iter().all(|&v| v)))
-                        && uniform_scalar(i.smem_soffset())
-                        && (ordinary || vcc)
-                    {
-                        if vcc {
-                            for reg in dest..dest + count {
-                                uniform_vcc[(reg - 106) as usize] = true;
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if matches!(
-                i.enc,
-                Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
-            ) {
-                uniform_vcc.fill(false);
-            }
-            if !lane_local {
-                return Err(Unsupported {
-                    feature: format!("wave64 pixel shader: {name}"),
-                    pc: Some(i.pc),
-                });
-            }
-        }
-    }
     if spec.color_formats.iter().any(|&format| format > 9) {
         return Err(feature("reserved color export format"));
     }
@@ -174,6 +65,7 @@ pub fn translate_graphics(
     let mut linear = [false; 32];
     let mut perspective = [false; 32];
     let mut linear_pcs = Vec::new();
+    let mut vertex_channels = std::collections::BTreeSet::new();
     // Track direct moves of the input barycentrics. Different input slots can
     // refer to the same PARAM; identify interpolation by input slot and PC.
     let mut origin = [None; 256];
@@ -199,10 +91,10 @@ pub fn translate_graphics(
                 let attr = i.intrp_attr() as usize;
                 let input = *spec.ps_inputs.get(attr).ok_or_else(|| unsupported(i))?;
                 let flat = input & 1024 != 0;
-                if name.contains("mov") && input & 32 == 0 && (!flat || i.intrp_vsrc() & 3 != 2) {
-                    return Err(feature("per-vertex interpolation MOV"));
+                if name.contains("mov") && input & 32 == 0 {
+                    vertex_channels.insert((attr, i.intrp_chan()));
                 }
-                if !flat && input & 32 == 0 {
+                if !name.contains("mov") && !flat && input & 32 == 0 {
                     let is_linear = match origin[i.intrp_vsrc() as usize] {
                         Some(4..=6) => true,
                         Some(0..=2) => false,
@@ -247,6 +139,9 @@ pub fn translate_graphics(
     }
     let mixed: [bool; 32] = std::array::from_fn(|i| linear[i] && perspective[i]);
     let mut source = String::from(PRELUDE);
+    if buffer_format::needed(&gs) || buffer_format::needed(&ps) {
+        buffer_format::declare(&mut source);
+    }
     let mesh_images = image::bindings_with_base(&gs, spec.gs_user_sgprs, 8)?;
     let fragment_images = image::bindings_with_base(&ps, spec.ps_user_sgprs, 0)?;
     image::declare_named(&mut source, &mesh_images, "MeshImages");
@@ -288,9 +183,19 @@ pub fn translate_graphics(
     } else if spec.ps_input_addr & 0x70 != 0 {
         source.push_str("float3 bary_l [[barycentric_coord, center_no_perspective]];\n");
     }
+    for &(attr, chan) in &vertex_channels {
+        writeln!(
+            source,
+            "float3 pv{attr}_{chan} [[user(pv{attr}_{chan}), flat]];"
+        )
+        .unwrap();
+    }
     source.push_str("};\nstruct Primitive { ");
     if mixed_bary {
         source.push_str("float3 clip_w [[user(locn64)]];");
+    }
+    for &(attr, chan) in &vertex_channels {
+        writeln!(source, "float3 pv{attr}_{chan} [[user(pv{attr}_{chan})]];").unwrap();
     }
     source.push_str(" };\nstruct Pixel {\n");
     for (i, &format) in spec.color_formats.iter().enumerate() {
@@ -312,6 +217,7 @@ pub fn translate_graphics(
         return Err(feature("NGG subgroup size"));
     }
 
+    let register_start = source.len();
     source.push_str(r#"
 struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex; };
 [[mesh]] void rdna_mesh(mesh<Vertex, Primitive, MESH_THREADS, MESH_THREADS, topology::triangle> out,
@@ -347,7 +253,10 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
  threadgroup atomic_uint alloc;
  if(tid==0) atomic_store_explicit(&alloc,0u,memory_order_relaxed);
 "#);
-    writeln!(source, "for(uint j=0;j<{};j++) s[8+j]=user[j]; threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=MESH_THREADS) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);",spec.gs_user_sgprs,spec.gs_lds_bytes.max(4),spec.gs_lds_bytes.max(4)).unwrap();
+    for j in 0..spec.gs_user_sgprs {
+        writeln!(source, "s[{}]=user[{j}];", 8 + j).unwrap();
+    }
+    writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=MESH_THREADS) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);",spec.gs_lds_bytes.max(4),spec.gs_lds_bytes.max(4)).unwrap();
     let allocation = gs
         .iter()
         .any(|i| i.base_name() == Some("s_sendmsg") && i.simm16() & 15 == 9);
@@ -402,21 +311,36 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
     if mixed_bary {
         source.push_str("threadgroup float vertex_w[MESH_THREADS]; vertex_w[tid]=vert.position.w; threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     }
+    for &(attr, chan) in &vertex_channels {
+        writeln!(source, "threadgroup float values{attr}_{chan}[MESH_THREADS]; values{attr}_{chan}[tid]=vert.a{attr}[{chan}];").unwrap();
+    }
+    if !vertex_channels.is_empty() {
+        source.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    }
     source.push_str("if(tid<nv) out.set_vertex(tid,vert); if(tid==0) out.set_primitive_count(np); if(tid<np) { uint3 ix=uint3(prim&511,(prim>>10)&511,(prim>>20)&511); if((prim>>31)||any(ix>=nv)) ix=uint3(0); for(uint k=0;k<3;k++) out.set_index(tid*3+k,ix[k]);");
-    if mixed_bary {
-        source.push_str("Primitive p; p.clip_w=float3(vertex_w[ix.x],vertex_w[ix.y],vertex_w[ix.z]); out.set_primitive(tid,p);");
+    if mixed_bary || !vertex_channels.is_empty() {
+        source.push_str("Primitive p; ");
+        if mixed_bary {
+            source.push_str("p.clip_w=float3(vertex_w[ix.x],vertex_w[ix.y],vertex_w[ix.z]);");
+        }
+        for &(attr, chan) in &vertex_channels {
+            writeln!(source, "p.pv{attr}_{chan}=float3(values{attr}_{chan}[ix.x],values{attr}_{chan}[ix.y],values{attr}_{chan}[ix.z]);").unwrap();
+        }
+        source.push_str("out.set_primitive(tid,p);");
     }
     source.push_str("} }\n");
+    registers::lower(&mut source, register_start);
     if !ps.is_empty() {
+        let register_start = source.len();
         let has_output = spec.depth_export || spec.color_formats.iter().any(|&f| f != 0);
         let result = if has_output { "Pixel" } else { "void" };
         source.push_str("fragment PIXEL_RESULT rdna_fragment(FragmentIn input [[stage_in]], bool front [[front_facing]], constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], FRAGMENT_IMAGES uint lane [[thread_index_in_simdgroup]]) { uint s[128]={0}, v[256]={0}; bool scc=false; bool enabled=true; s[126]=ballot(true); Pixel pixel={};\n");
-        writeln!(
-            source,
-            "for(uint j=0;j<{};j++) s[j]=user[j];",
-            spec.ps_user_sgprs
-        )
-        .unwrap();
+        if spec.ps_wave64 {
+            source.push_str("s[126]=1u<<lane;\n");
+        }
+        for j in 0..spec.ps_user_sgprs {
+            writeln!(source, "s[{j}]=user[{j}];").unwrap();
+        }
         if mixed_bary {
             source.push_str("float3 linear_bary=input.bary_p*input.clip_w; linear_bary/=dot(linear_bary,float3(1.0f));\n");
         }
@@ -495,6 +419,7 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
         } else {
             "return; }\n"
         });
+        registers::lower(&mut source, register_start);
         source = source.replace("PIXEL_RESULT", result);
     } else {
         source.push_str("fragment void rdna_fragment() {}\n");
@@ -522,6 +447,11 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
         source,
         mesh_images,
         fragment_images,
+        approximate_wave_operations: if spec.ps_wave64 {
+            ps.iter().filter(|i| approximate_wave_operation(i)).count()
+        } else {
+            0
+        },
     })
 }
 
@@ -535,19 +465,8 @@ fn emit_program(
     linear_pcs: &[u32],
 ) -> Result<(), Unsupported> {
     let shared_pc = mesh && spec.mesh_threads > if spec.gs_wave64 { 64 } else { 32 };
-    if shared_pc {
-        source.push_str("threadgroup uint wave_pcs[MESH_THREADS/MESH_WAVE]; uint pc=0; while(true) { if(lane==0) wave_pcs[tid/MESH_WAVE]=pc; threadgroup_barrier(mem_flags::mem_threadgroup); uint step=~0u; for(uint j=0;j<MESH_THREADS/MESH_WAVE;j++) step=min(step,wave_pcs[j]); threadgroup_barrier(mem_flags::mem_threadgroup); if(step==~0u) break; enabled=pc==step; switch(step) {\n");
-    } else {
-        source.push_str("uint pc=0; while(pc!=~0u) { switch(pc) {\n");
-    }
+    let mut bodies = Vec::new();
     for i in program {
-        writeln!(
-            source,
-            "case {}: {{ if(enabled) pc={}u;",
-            i.pc,
-            i.pc + 4 * i.len as u32
-        )
-        .unwrap();
         let name = i.base_name().unwrap_or("");
         let mut body = match i.enc {
             Enc::Exp => export(i, spec, mesh, mixed)?,
@@ -562,6 +481,20 @@ fn emit_program(
                     } else {
                         "0.0f".into()
                     }
+                } else if name == "v_interp_mov_f32" {
+                    let vals = format!("input.pv{attr}_{chan}");
+                    match i.intrp_vsrc() & 3 {
+                        2 => format!("{vals}.x"),
+                        sel if sel < 2 => {
+                            let component = if sel == 0 { "y" } else { "z" };
+                            if input & 1024 != 0 {
+                                format!("{vals}.{component}")
+                            } else {
+                                format!("({vals}.{component}-{vals}.x)")
+                            }
+                        }
+                        _ => return Err(unsupported(i)),
+                    }
                 } else if mixed[attr] && linear_pcs.contains(&i.pc) {
                     format!("input.al{attr}[{chan}]")
                 } else {
@@ -575,18 +508,102 @@ fn emit_program(
                     .into()
             }
             Enc::Sopp if !mesh && name == "s_barrier" => return Err(unsupported(i)),
+            Enc::Ds
+                if !mesh
+                    && name == "ds_swizzle_b32"
+                    && !i.ds_gds()
+                    && i.ds_offset1() & 0xc0 == 0x80 =>
+            {
+                let offset = i.ds_offset0();
+                let src = i.ds_addr();
+                let dst = i.vdst();
+                format!(
+                    "uint from=({offset}u>>(2u*(lane&3u)))&3u; uint value=quad_shuffle(v[{src}],ushort(from)); uint source_active=quad_shuffle(uint((s[126]>>lane)&1u),ushort(from)); if({ACTIVE})v[{dst}]=source_active?value:0u;"
+                )
+            }
             Enc::Ds if !mesh => return Err(unsupported(i)),
             Enc::Scratch => return Err(unsupported(i)),
-            Enc::Mimg => image::emit_stage(
-                i,
-                images
-                    .iter()
-                    .position(|b| b.pc == i.pc)
-                    .ok_or_else(|| unsupported(i))?,
-                !mesh,
-            )?,
+            Enc::Mimg => {
+                let index = images.iter().position(|b| b.pc == i.pc).unwrap_or(0);
+                image::emit_stage(
+                    i,
+                    index,
+                    !mesh,
+                    images.get(index).is_some_and(|b| b.dynamic()),
+                )?
+            }
             _ => instruction(i, spec.gs_lds_bytes.max(4), mesh && spec.gs_wave64, false)?,
         };
+        if !mesh && spec.ps_wave64 {
+            // Keep the invocation's physical bit of EXEC and compare masks.
+            // Votes cover the native SIMD group, with the other wave half absent.
+            body = body.replace("ballot(", "lane_mask(lane,");
+            // Wave64 compare/carry results overwrite both words even though the
+            // lane-local representation has no bit in the upper half.
+            let mask_dest = if name.starts_with("v_cmp_") {
+                Some(if i.enc == Enc::Vop3 {
+                    i.vdst()
+                } else {
+                    i.sdwa_sdst().unwrap_or(106)
+                })
+            } else if matches!(
+                name,
+                "v_add_co_u32"
+                    | "v_sub_co_u32"
+                    | "v_subrev_co_u32"
+                    | "v_addc_co_u32"
+                    | "v_subb_co_u32"
+                    | "v_subbrev_co_u32"
+            ) {
+                Some(if i.enc == Enc::Vop3 {
+                    i.vop3_sdst()
+                } else {
+                    106
+                })
+            } else {
+                None
+            };
+            if let Some(d) = mask_dest.filter(|&d| d < 127 && d != 125 && d + 1 != 125) {
+                writeln!(body, "s[{}]=0u;", d + 1).unwrap();
+            }
+
+            for reg in [106, 126] {
+                let pair = format!("(s[{reg}]|s[{}])", reg + 1);
+                let own = format!("simd_any((s[{reg}]&(1u<<lane))!=0)");
+                body = body
+                    .replace(&format!("{pair}==0"), &format!("!{own}"))
+                    .replace(&format!("{pair}!=0"), &own);
+            }
+            if name == "v_readfirstlane_b32" {
+                body = body.replace(
+                    "s[126]?ctz(s[126]):s[127]?32u+ctz(s[127]):0u",
+                    "ctz(ballot((s[126]&(1u<<lane))!=0)|0x80000000u)",
+                );
+            }
+            if matches!(name, "s_wqm_b32" | "s_wqm_b64") {
+                body = body.replace("whole_quad_mask(a)", "lane_mask(lane, quad_shuffle(uint((a>>lane)&1u),0)||quad_shuffle(uint((a>>lane)&1u),1)||quad_shuffle(uint((a>>lane)&1u),2)||quad_shuffle(uint((a>>lane)&1u),3))")
+                    .replace("scc=r!=0;", "scc=simd_any(r!=0);");
+            }
+            if name.contains("_saveexec_") {
+                body = body.replace("scc=next!=0;", "scc=simd_any((uint(next)&(1u<<lane))!=0);");
+            }
+            if i.enc == Enc::Sop2 || i.enc == Enc::Sop1 {
+                if matches!(i.sdst(), 106 | 126) {
+                    body = body.replace("scc=r!=0;", "scc=simd_any((uint(r)&(1u<<lane))!=0);");
+                }
+            }
+            if matches!(i.ext, Ext::Dpp16(ext) if (ext>>8)&511<=255) {
+                body = body.replace(
+                    "((s[126+from/32]>>(from%32))&1u)",
+                    "quad_shuffle(uint((s[126]>>lane)&1u),ushort(from&3u))",
+                );
+            } else if matches!(i.ext, Ext::Dpp16(_)) || name.contains("permlane") {
+                body = body.replace(
+                    "((s[126+from/32]>>(from%32))&1u)",
+                    "simd_shuffle(uint((s[126]>>lane)&1u),ushort(from))",
+                );
+            }
+        }
         if !mesh && matches!(i.ext,Ext::Dpp16(ext) if (ext>>8)&511<=255) {
             body = body
                 .replace("simd_shuffle(", "quad_shuffle(")
@@ -599,13 +616,32 @@ fn emit_program(
             || body.contains("wave_read(")
             || body.contains("threadgroup_barrier(");
         if shared_pc && !collective {
-            writeln!(source, "if(enabled) {{ {body} }}").unwrap();
-        } else {
-            source.push_str(&body);
+            body = format!("if(enabled) {{ {body} }}");
         }
-        source.push_str("\nbreak; }\n");
+        bodies.push(body);
     }
-    source.push_str("default: if(enabled) pc=~0u; break; } }\n");
+    source.push_str(registers::PROGRAM);
+    let shared = shared_pc.then_some(("MESH_WAVE", "MESH_THREADS/MESH_WAVE"));
+    if shared_pc {
+        source.push_str("threadgroup uint wave_pcs[MESH_THREADS/MESH_WAVE];\n");
+    }
+    if !flow::structured(source, program, &bodies, shared) {
+        if shared_pc {
+            source.push_str("uint pc=0; while(true) { if(lane==0) wave_pcs[tid/MESH_WAVE]=pc; threadgroup_barrier(mem_flags::mem_threadgroup); uint step=~0u; for(uint j=0;j<MESH_THREADS/MESH_WAVE;j++) step=min(step,wave_pcs[j]); threadgroup_barrier(mem_flags::mem_threadgroup); if(step==~0u) break; enabled=pc==step; switch(step) {\n");
+        } else {
+            source.push_str("uint pc=0; while(pc!=~0u) { switch(pc) {\n");
+        }
+        for (i, body) in program.iter().zip(&bodies) {
+            writeln!(
+                source,
+                "case {}: {{ if(enabled) pc={}u; {body} break; }}",
+                i.pc,
+                i.pc + 4 * i.len as u32
+            )
+            .unwrap();
+        }
+        source.push_str("default: if(enabled) pc=~0u; break; } }\n");
+    }
     Ok(())
 }
 
@@ -703,4 +739,37 @@ fn export(
         }
     }
     Ok(body)
+}
+
+fn approximate_wave_operation(i: &Inst) -> bool {
+    let name = i.base_name().unwrap_or("");
+    let zero_flag = |op| matches!(op, 251 | 252);
+    let reads_zero_flag = match i.enc {
+        Enc::Sop1 => zero_flag(i.ssrc0()),
+        Enc::Sop2 | Enc::Sopc => zero_flag(i.ssrc0()) || zero_flag(i.ssrc1()),
+        Enc::Vop1 => zero_flag(i.src(0)),
+        Enc::Vop2 | Enc::Vopc => zero_flag(i.src(0)) || zero_flag(i.src(1)),
+        Enc::Vop3 | Enc::Vop3p => (0..3).any(|k| zero_flag(i.src(k))),
+        Enc::Smem => zero_flag(i.smem_soffset()),
+        Enc::Mubuf | Enc::Mtbuf => zero_flag(i.buf_soffset()),
+        _ => false,
+    };
+    reads_zero_flag
+        || name.starts_with("s_wqm_")
+        || name.contains("cbranch_exec")
+        || name.contains("cbranch_vcc")
+        || name.contains("saveexec")
+        || name.contains("readlane")
+        || name.contains("readfirstlane")
+        || name.contains("writelane")
+        || name.contains("mbcnt")
+        || name.contains("permlane")
+        || name.contains("bcnt")
+        || name.contains("ff1")
+        || name.contains("ff0")
+        || name.contains("flbit")
+        || matches!(i.ext, Ext::Dpp16(ext) if (ext>>8)&511>255)
+        || matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc)
+            && name.ends_with("64")
+            && !matches!(name, "s_mov_b64" | "s_cmov_b64")
 }

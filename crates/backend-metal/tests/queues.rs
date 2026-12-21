@@ -310,6 +310,7 @@ fn image_oracle() {
         image: u64,
         bytes: usize,
         layout: tiling::Layout,
+        slices: u32,
     }
     impl Env for Memory {
         fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
@@ -328,12 +329,12 @@ fn image_oracle() {
         }
         fn texel(&mut self, _: &[u32; 8], x: u32, y: u32, z: u32, level: u32) -> Option<[u32; 4]> {
             let mip = self.layout.mips.get(level as usize)?;
-            if x >= mip.width || y >= mip.height || z != 0 {
+            if x >= mip.width || y >= mip.height || z >= self.slices {
                 return None;
             }
             let mut raw = [0u8; 16];
             self.read(
-                self.image + self.layout.offset(level as usize, 0, x, y),
+                self.image + self.layout.offset(level as usize, z, x, y),
                 &mut raw[..self.bytes],
             );
             Some(std::array::from_fn(|k| {
@@ -341,7 +342,7 @@ fn image_oracle() {
             }))
         }
         fn store_texel(&mut self, _: &[u32; 8], x: u32, y: u32, z: u32, level: u32, raw: [u32; 4]) {
-            if z == 0
+            if z < self.slices
                 && self
                     .layout
                     .mips
@@ -350,7 +351,7 @@ fn image_oracle() {
             {
                 let raw: Vec<_> = raw.into_iter().flat_map(u32::to_le_bytes).collect();
                 self.write(
-                    self.image + self.layout.offset(level as usize, 0, x, y),
+                    self.image + self.layout.offset(level as usize, z, x, y),
                     &raw[..self.bytes],
                 );
             }
@@ -434,8 +435,31 @@ fn image_oracle() {
         (74, false, 0x408, 0, 0, 2, 3), // RGB32 store to nonzero base level
         (22, true, 0x827, 5, 1, 2, 3),  // view of base level 1, max mip 2
     ]);
+    cases.extend([
+        (22, false, 0x1027, 0, 0, 2, 1),
+        (22, true, 0x1027, 0, 1, 2, 1),
+        (20, false, 0x1000, 0, 0, 2, 1),
+        (20, true, 0x2000, 5, 0, 2, 1),
+        (22, false, 0x2027, 0, 0, 2, 1),
+        (20, false, 0x3000, 0, 0, 2, 1),
+    ]);
+    cases.extend([(22, false, 0xe, 0, 0, 2, 2), (22, true, 0xe, 0, 0, 2, 1)]);
+    cases.push((20, true, 0x4200, 0, 0, 2, 1));
+    cases.push((22, false, 0x5027, 0, 0, 2, 1));
+    cases.push((20, false, 0x6000, 0, 0, 2, 1));
+    cases.push((22, false, 0x7022, 0, 0, 2, 2));
     let count = cases.len();
     for (format, table, op, swizzle, filter, address, levels) in cases {
+        let (dim, ty, slices) = match op >> 12 {
+            1 => (2, 10, 2),
+            2 => (5, 13, 2),
+            3 => (3, 11, 6),
+            5 => (3, 11, 12),
+            6 => (0, 8, 1),
+            7 => (5, 13, 2),
+            _ => (1, 9, 1),
+        };
+        let dynamic_table = op >> 12 == 4;
         let d16 = op & 0x100 != 0;
         let buffer_table = op & 0x200 != 0;
         let base_level = u32::from(op & 0xc00 != 0);
@@ -452,7 +476,9 @@ fn image_oracle() {
         let output = base + 524288;
         let descriptor = base + 786432;
         let bytes = rdna::format::gfx10(format).unwrap().bytes() as usize;
-        let (width, height) = if swizzle != 0 && levels == 1 {
+        let (width, height) = if dim == 0 {
+            (2, 1)
+        } else if swizzle != 0 && levels == 1 {
             (129u32, 65u32)
         } else if levels == 3 {
             (4, 4)
@@ -475,19 +501,20 @@ fn image_oracle() {
             image,
             bytes,
             layout,
+            slices,
         };
         let t = [
             (image >> 8) as u32,
             ((image >> 40) as u32) | (u32::from(format) << 20) | (((width - 1) & 3) << 30),
             ((width - 1) >> 2) | ((height - 1) << 14),
-            (9 << 28) | 0xfac | (swizzle << 20) | (last_level << 16) | (base_level << 12),
-            0,
+            (ty << 28) | 0xfac | (swizzle << 20) | (last_level << 16) | (base_level << 12),
+            slices - 1,
             (levels - 1) << 4,
             0,
             0,
         ];
         let sampler = [
-            address | (address << 3) | ((filter & 8) << 12),
+            address | (address << 3) | (address << 6) | ((filter & 8) << 12),
             if filter & 32 != 0 {
                 0xfff100
             } else if filter & 64 != 0 {
@@ -504,10 +531,24 @@ fn image_oracle() {
         let r = if table { 16 } else { 0 };
         if table {
             if buffer_table {
-                user[..4].copy_from_slice(&rdna::conformance::raw_buffer(descriptor, 96));
+                user[..4].copy_from_slice(&rdna::conformance::raw_buffer(
+                    descriptor,
+                    if dynamic_table { 64 } else { 96 },
+                ));
             } else {
                 user[0] = descriptor as u32;
                 user[1] = (descriptor >> 32) as u32;
+            }
+            if dynamic_table {
+                let mut other = t;
+                other[3] &= !7;
+                mem.write(
+                    descriptor,
+                    &other
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                );
             }
             mem.write(
                 descriptor + 32,
@@ -526,8 +567,13 @@ fn image_oracle() {
         user[8..12].copy_from_slice(&sampler);
         user[12..16].copy_from_slice(&rdna::conformance::raw_buffer(output, 32));
         let mut a = Asm::new();
+        if dynamic_table {
+            user[8] = 32;
+        }
         if table {
-            if buffer_table {
+            if dynamic_table {
+                a.raw(&[0xf42c0400, 8 << 25]);
+            } else if buffer_table {
                 a.raw(&[0xf42c0400, 0xfa000020, 0xf4280600, 0xfa000040]);
             } else {
                 a.raw(&[0xf40c0400, 0xfa000020, 0xf4080600, 0xfa000040]);
@@ -536,7 +582,9 @@ fn image_oracle() {
         a.vop1(
             "v_mov_b32",
             1,
-            if sample {
+            if dim == 3 && sample {
+                L(1.25f32.to_bits())
+            } else if sample {
                 L((-0.125f32).to_bits())
             } else {
                 L(x)
@@ -545,12 +593,24 @@ fn image_oracle() {
         a.vop1(
             "v_mov_b32",
             2,
-            if sample { L(0.5f32.to_bits()) } else { L(y) },
+            if dim == 3 && sample {
+                L(1.25f32.to_bits())
+            } else if sample {
+                L(0.5f32.to_bits())
+            } else {
+                L(y)
+            },
         );
         a.vop1(
             "v_mov_b32",
             3,
-            if mip && sample {
+            if dim == 3 && sample {
+                L(0.0f32.to_bits())
+            } else if dim == 2 && sample {
+                L(0.75f32.to_bits())
+            } else if dim == 5 && sample {
+                L(1.0f32.to_bits())
+            } else if mip && sample {
                 L((if filter & 4 != 0 { 0.5f32 } else { 1f32 }).to_bits())
             } else {
                 I(1)
@@ -565,10 +625,24 @@ fn image_oracle() {
                 );
             }
         }
+        if op == 0x22 {
+            // Four derivatives followed by XY and array slice.
+            a.vop1("v_mov_b32", 20, L(1.0f32.to_bits()));
+            for r in 21..24 {
+                a.vop1("v_mov_b32", r, I(0));
+            }
+            for r in 24..26 {
+                a.vop1("v_mov_b32", r, L(0.25f32.to_bits()));
+            }
+            a.vop1("v_mov_b32", 26, L(1.0f32.to_bits()));
+        }
         let sr = if table { 6 } else { 2 };
         a.raw(&[
-            0xf0000f08 | (op << 18),
-            ((r / 4) << 16) | (sr << 21) | 0x0501 | ((d16 as u32) << 31),
+            0xf0000f00 | (dim << 3) | (op << 18),
+            ((r / 4) << 16)
+                | (sr << 21)
+                | (if op == 0x22 { 0x0514 } else { 0x0501 })
+                | ((d16 as u32) << 31),
         ]);
         a.vop1("v_mov_b32", 4, I(0));
         a.mubuf("buffer_store_dwordx4", 5, 4, 12, I(0), 0, true, false);
@@ -578,15 +652,23 @@ fn image_oracle() {
             a.vop1(
                 "v_mov_b32",
                 1,
-                if sample {
+                if dim == 3 && sample {
+                    L(1.25f32.to_bits())
+                } else if sample {
                     L(0.75f32.to_bits())
                 } else {
                     L(width)
                 },
             );
+            if dim == 3 && sample {
+                a.vop1("v_mov_b32", 3, L(8.0f32.to_bits()));
+            }
             a.raw(&[
-                0xf0000f08 | (op << 18),
-                ((r / 4) << 16) | (sr << 21) | 0x0901 | ((d16 as u32) << 31),
+                0xf0000f00 | (dim << 3) | (op << 18),
+                ((r / 4) << 16)
+                    | (sr << 21)
+                    | (if op == 0x22 { 0x0914 } else { 0x0901 })
+                    | ((d16 as u32) << 31),
             ]);
             a.mubuf("buffer_store_dwordx4", 9, 4, 12, I(0), 16, true, false);
         }
@@ -600,30 +682,33 @@ fn image_oracle() {
                 .collect::<Vec<_>>(),
         );
         for level in 0..levels {
-            let m = mem.layout.mips[level as usize].clone();
-            for y in 0..m.height {
-                for x in 0..m.width {
-                    let at = image + mem.layout.offset(level as usize, 0, x, y);
-                    let fm = rdna::format::gfx10(format).unwrap();
-                    let mut raw = Vec::new();
-                    for c in 0..fm.components() {
-                        let value = if sample {
-                            match fm.bits[c] {
-                                8 => (x + y + level + c as u32) * 32,
-                                16 if fm.num == rdna::format::Num::Float => {
-                                    u32::from(rdna::emu::f32_to_half(
-                                        (x + y + level + c as u32) as f32 * 0.125,
-                                    ))
+            for slice in 0..slices {
+                let m = mem.layout.mips[level as usize].clone();
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let at = image + mem.layout.offset(level as usize, slice, x, y);
+                        let fm = rdna::format::gfx10(format).unwrap();
+                        let mut raw = Vec::new();
+                        for c in 0..fm.components() {
+                            let value = if sample {
+                                match fm.bits[c] {
+                                    8 => (x + y + level + slice + c as u32) * 32,
+                                    16 if fm.num == rdna::format::Num::Float => {
+                                        u32::from(rdna::emu::f32_to_half(
+                                            (x + y + level + slice + c as u32) as f32 * 0.125,
+                                        ))
+                                    }
+                                    16 => (x + y + level + slice + c as u32) * 8192,
+                                    _ => ((x + y + level + slice + c as u32) as f32 * 0.125)
+                                        .to_bits(),
                                 }
-                                16 => (x + y + level + c as u32) * 8192,
-                                _ => ((x + y + level + c as u32) as f32 * 0.125).to_bits(),
-                            }
-                        } else {
-                            0x3f803880u32.wrapping_add(c as u32 + x + y * width)
-                        };
-                        raw.extend_from_slice(&value.to_le_bytes()[..fm.bits[c] as usize / 8]);
+                            } else {
+                                0x3f803880u32.wrapping_add(c as u32 + x + y * width + slice * 16)
+                            };
+                            raw.extend_from_slice(&value.to_le_bytes()[..fm.bits[c] as usize / 8]);
+                        }
+                        mem.write(at, &raw);
                     }
-                    mem.write(at, &raw);
                 }
             }
         }
@@ -632,27 +717,48 @@ fn image_oracle() {
         }
         backend.host_wrote(GuestRange {
             start: image,
-            size: mem.layout.slice_size,
+            size: mem.layout.slice_size * u64::from(slices),
         });
-        let inst = rdna::decode_program(&code).unwrap();
-        Group::new(
-            &inst,
-            &mut mem,
-            Launch {
-                wave64: false,
-                local_size: [1, 1, 1],
-                rsrc2: 32,
-                user: user.clone(),
-                group: [0; 3],
-                threads: [0; 3],
-                lds_bytes: 0,
-                code_base: base,
-                float_mode: 0xc0,
-                probe: None,
-            },
-        )
-        .run(1000)
-        .unwrap();
+        if op == 0x22 {
+            let expected = [0.25f32, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0];
+            mem.write(
+                output,
+                &expected
+                    .into_iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+        } else if dim == 3 && sample {
+            // Face +X at normalized (0.25,0.25), first cube then second cube.
+            let expected = [0.0f32, 0.0, 0.0, 1.0, 0.75, 0.0, 0.0, 1.0];
+            mem.write(
+                output,
+                &expected
+                    .into_iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            let inst = rdna::decode_program(&code).unwrap();
+            Group::new(
+                &inst,
+                &mut mem,
+                Launch {
+                    wave64: false,
+                    local_size: [1, 1, 1],
+                    rsrc2: 32,
+                    user: user.clone(),
+                    group: [0; 3],
+                    threads: [0; 3],
+                    lds_bytes: 0,
+                    code_base: base,
+                    float_mode: 0xc0,
+                    probe: None,
+                },
+            )
+            .run(1000)
+            .unwrap();
+        }
         let mut b = Builder::new(SIZES[0], SIZES[1], SIZES[2], &[]);
         let mut set = |addr: u32, words: &[u32]| {
             b.push(
@@ -760,7 +866,7 @@ fn image_oracle() {
             QueueId(0),
             GuestRange {
                 start: image,
-                size: mem.layout.slice_size,
+                size: mem.layout.slice_size * u64::from(slices),
             },
             false,
         );
@@ -795,8 +901,8 @@ fn image_oracle() {
         }
         let at = (image - base) as usize;
         assert!(
-            actual[at..at + mem.layout.slice_size as usize]
-                == mem.data[at..at + mem.layout.slice_size as usize],
+            actual[at..at + mem.layout.slice_size as usize * slices as usize]
+                == mem.data[at..at + mem.layout.slice_size as usize * slices as usize],
             "image writeback format {format} op {op} swizzle {swizzle} {status}"
         );
     }
@@ -845,6 +951,9 @@ fn mesh_triangle() {
         "solid",
         "wave64",
         "ps_wave64",
+        "ps_wave64_masks",
+        "ps_wave64_wqm",
+        "ps_wave64_kill",
         "subgroup",
         "lds",
         "screen",
@@ -855,6 +964,8 @@ fn mesh_triangle() {
         "mixed_same",
         "bary",
         "flat",
+        "per_vertex",
+        "per_vertex_flat",
         "strip16",
         "strip32",
         "offset16",
@@ -877,6 +988,8 @@ fn mesh_triangle() {
         "kill",
         "position",
         "derivative",
+        "derivative_wave64",
+        "quad_swizzle_wave64",
         "compressed",
         "mask",
         "boundary",
@@ -929,7 +1042,13 @@ fn draw_scenario(scenario: &str) {
     backend.mapped(&mapping);
     let interpolation = matches!(
         scenario,
-        "linear" | "perspective" | "mixed" | "mixed_same" | "flat"
+        "linear"
+            | "perspective"
+            | "mixed"
+            | "mixed_same"
+            | "flat"
+            | "per_vertex"
+            | "per_vertex_flat"
     );
     let strip = matches!(scenario, "strip16" | "strip32" | "offset16");
     let mut gs = Asm::new();
@@ -965,7 +1084,10 @@ fn draw_scenario(scenario: &str) {
     gs.end();
     let gs = gs.words();
     let mut ps = Asm::new();
-    if matches!(scenario, "position" | "derivative") {
+    if matches!(
+        scenario,
+        "position" | "derivative" | "derivative_wave64" | "quad_swizzle_wave64"
+    ) {
         ps.vop1("v_mov_b32", 16, V(0));
         if scenario == "position" {
             for k in 1..4 {
@@ -973,8 +1095,12 @@ fn draw_scenario(scenario: &str) {
             }
         } else {
             // Quad permutation (1,0,3,2) exchanges the horizontal neighbors.
-            ps.vop1("v_mov_b32", 17, Code(250));
-            ps.raw(&[0xff04b100]);
+            if scenario == "quad_swizzle_wave64" {
+                ps.ds("ds_swizzle_b32", 17, 0, 0, 0, 0x80b1);
+            } else {
+                ps.vop1("v_mov_b32", 17, Code(250));
+                ps.raw(&[0xff04b100]);
+            }
             ps.vop2("v_sub_f32", 16, V(16), 17);
             ps.vop2("v_and_b32", 16, L(0x7fffffff), 16);
         }
@@ -1029,14 +1155,39 @@ fn draw_scenario(scenario: &str) {
             ps.vop1("v_mov_b32", k, V(5 + k));
         }
     }
+    if matches!(scenario, "per_vertex" | "per_vertex_flat") {
+        ps.raw(&[0xc8020000, 0xc8060001, 0xc80a0002]);
+    }
     if scenario == "position" {
         ps.vop2("v_mul_f32", 0, L((1.0f32 / 64.).to_bits()), 16);
         ps.vop1("v_mov_b32", 1, V(17));
         ps.vop1("v_mov_b32", 2, V(18));
         ps.vop1("v_cvt_f32_u32", 3, V(19));
     }
-    if scenario == "derivative" {
+    if matches!(
+        scenario,
+        "derivative" | "derivative_wave64" | "quad_swizzle_wave64"
+    ) {
         ps.vop1("v_mov_b32", 0, V(16));
+    }
+    if matches!(scenario, "ps_wave64_masks" | "ps_wave64_kill") {
+        // Compare, save EXEC, conditionally write, restore EXEC, and select by VCC.
+        ps.sop1("s_mov_b32",107,L(1.0f32.to_bits()));
+        ps.vopc("v_cmp_eq_f32", S(0), 0);
+        ps.vop1("v_mov_b32",1,S(107));
+        ps.sop1("s_and_saveexec_b64", 8, S(106));
+        ps.sopp("s_cbranch_execz", 1);
+        ps.vop1("v_mov_b32", 0, I(0));
+        ps.sop1("s_mov_b64", 126, S(8));
+        ps.vop2("v_cndmask_b32", 0, I(0), 3);
+        if scenario == "ps_wave64_kill" {
+            ps.sop1("s_mov_b64", 126, I(0));
+        }
+    }
+    if scenario == "ps_wave64_wqm" {
+        ps.sop1("s_mov_b32", 126, L(0x11111111));
+        ps.sop1("s_wqm_b64", 126, S(126));
+        ps.vop1("v_mov_b32", 0, S(0));
     }
     if scenario == "kill" {
         ps.sop1("s_mov_b32", 126, I(0));
@@ -1209,7 +1360,12 @@ fn draw_scenario(scenario: &str) {
     set(&mut b, Bank::Shader, 0xc, &color.map(f32::to_bits));
     if scenario == "ps_wave64" {
         set(&mut b, Bank::Shader, 0xb, &[12]);
-        set(&mut b, Bank::Shader, 0x10, &[image as u32, (image >> 32) as u32]);
+        set(
+            &mut b,
+            Bank::Shader,
+            0x10,
+            &[image as u32, (image >> 32) as u32],
+        );
     }
     if matches!(scenario, "image" | "sample") {
         set(&mut b, Bank::Shader, 0xb, &[24]);
@@ -1253,12 +1409,23 @@ fn draw_scenario(scenario: &str) {
     c(
         &mut b,
         0x286d8,
-        (if scenario == "ps_wave64" { 0 } else { 1 << 15 })
-            | if scenario == "mixed" {
-                2
-            } else {
-                u32::from(interpolation)
-            },
+        (if matches!(
+            scenario,
+            "ps_wave64"
+                | "ps_wave64_masks"
+                | "ps_wave64_kill"
+                | "ps_wave64_wqm"
+                | "derivative_wave64"
+                | "quad_swizzle_wave64"
+        ) {
+            0
+        } else {
+            1 << 15
+        }) | if scenario == "mixed" {
+            2
+        } else {
+            u32::from(interpolation)
+        },
     );
     if interpolation || scenario == "bary" {
         c(
@@ -1286,13 +1453,20 @@ fn draw_scenario(scenario: &str) {
         c(
             &mut b,
             0x28644,
-            if scenario == "flat" { 1 << 10 } else { 0 },
+            if matches!(scenario, "flat" | "per_vertex_flat") {
+                1 << 10
+            } else {
+                0
+            },
         );
         if scenario == "mixed" {
             c(&mut b, 0x28648, 0);
         }
     }
-    if matches!(scenario, "position" | "derivative") {
+    if matches!(
+        scenario,
+        "position" | "derivative" | "derivative_wave64" | "quad_swizzle_wave64"
+    ) {
         let mask = if scenario == "position" {
             (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14)
         } else {
@@ -1599,7 +1773,7 @@ fn draw_scenario(scenario: &str) {
             };
             let inside = inside
                 && scenario != "cull"
-                && scenario != "kill"
+                && !matches!(scenario, "kill" | "ps_wave64_kill")
                 && (scenario != "mrt_extent" || y < 32)
                 && (scenario != "scissor" || (x >= 24 && x < 40 && y >= 20 && y < 40));
             let expected = if scenario == "mask" {
@@ -1617,6 +1791,8 @@ fn draw_scenario(scenario: &str) {
                 0xff000000
                     | ((i * 0.5 / (1. - i * 0.5) * 255.).round() as u32)
                     | ((i * 255.).round() as u32) << 8
+            } else if matches!(scenario, "per_vertex" | "per_vertex_flat") {
+                0xff00ff80
             } else if interpolation {
                 let i = (x as f32 + 0.5 - 16.) / 32.;
                 let j = (y as f32 + 0.5 - 16.) / 32.;

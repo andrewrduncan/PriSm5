@@ -148,6 +148,10 @@ struct Stats {
     counts: BTreeMap<(&'static str, &'static str), usize>,
     causes: BTreeMap<String, usize>,
     details: BTreeMap<String, usize>,
+    source_bytes: BTreeMap<&'static str, Vec<usize>>,
+    dispatchers: BTreeMap<&'static str, usize>,
+    approximate_wave_operations: BTreeMap<&'static str, usize>,
+    compiled_times: BTreeMap<&'static str, Vec<Duration>>,
     times: Vec<(Duration, Duration, &'static str, usize)>,
 }
 impl Stats {
@@ -175,13 +179,51 @@ impl Stats {
                 kind
             }
         };
+        if kind == "compiled" {
+            self.compiled_times.entry(stage).or_default().push(c);
+            if stage != "graphics pair" {
+                self.compiled_times.entry("programs").or_default().push(c);
+            }
+            println!("COMPILED_TIME\t{stage}\t{}", c.as_nanos());
+        }
         *self.counts.entry((stage, kind)).or_default() += 1;
         self.times.push((t, c, stage, event));
         if self.times.len() % 100 == 0 {
             println!("progress: {} uses", self.times.len());
         }
     }
+    fn note_source(&mut self, stage: &'static str, source: &str) {
+        if std::env::var_os("MSL_CAPTURE_WORKER").is_some()
+            && std::env::var_os("MSL_CAPTURE_TRANSLATE_ONLY").is_some()
+        {
+            println!("worker source bytes {stage}: {}", source.len());
+        }
+        self.source_bytes
+            .entry(stage)
+            .or_default()
+            .push(source.len());
+        if source.contains("switch(pc)") || source.contains("switch(step)") {
+            *self.dispatchers.entry(stage).or_default() += 1;
+        }
+    }
     fn note(&mut self, error: Option<&shader_msl::Unsupported>, code: &[u32]) {
+        if std::env::var_os("MSL_CAPTURE_WORKER").is_some() {
+            if let Ok(instructions) = rdna::decode_program(code) {
+                let mut counts = BTreeMap::new();
+                for i in &instructions {
+                    *counts
+                        .entry(i.base_name().unwrap_or("unknown"))
+                        .or_insert(0usize) += 1;
+                }
+                let mut counts = counts.into_iter().collect::<Vec<_>>();
+                counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                println!(
+                    "worker instruction counts: {} total, {:?}",
+                    instructions.len(),
+                    &counts[..counts.len().min(20)]
+                );
+            }
+        }
         let Some(error) = error else { return };
         let Some(pc) = error.pc else { return };
         let Ok(instructions) = rdna::decode_program(code) else {
@@ -217,12 +259,46 @@ impl Stats {
                 matches!(i.sdst(), 106..=107),
                 matches!(i.sdst(), 126..=127)
             )
+        } else if i.enc == rdna::Enc::Mimg {
+            format!(
+                "{} dim={} a16={} d16={} tfe/lwe={}",
+                error.feature,
+                i.mimg_dim(),
+                i.mimg_a16(),
+                i.mimg_d16(),
+                i.mimg_tfe_lwe()
+            )
         } else {
             format!("{} extension={ext}", error.feature)
         };
         *self.details.entry(detail).or_default() += 1;
     }
     fn print(&mut self) {
+        for (stage, sizes) in &mut self.source_bytes {
+            sizes.sort_unstable();
+            let n = sizes.len();
+            println!(
+                "MSL source bytes {stage}: n={n} median={} p90={} max={} dispatchers={}",
+                sizes[(n - 1) / 2],
+                sizes[(n * 9).div_ceil(10) - 1],
+                sizes[n - 1],
+                self.dispatchers.get(stage).copied().unwrap_or(0)
+            );
+        }
+        for (stage, times) in &mut self.compiled_times {
+            times.sort_unstable();
+            let n = times.len();
+            println!(
+                "compile distribution {stage}: n={n} median={:?} p90={:?} max={:?}",
+                times[(n - 1) / 2],
+                times[(n * 9).div_ceil(10) - 1],
+                times[n - 1]
+            );
+        }
+        println!(
+            "approximate wave operations: {:?}",
+            self.approximate_wave_operations
+        );
         println!("stage/outcome: {:?}", self.counts);
         let mut totals = BTreeMap::new();
         for (&(stage, kind), &n) in &self.counts {
@@ -338,6 +414,9 @@ fn des_capture() {
                         let start = Instant::now();
                         let source = shader_msl::translate_dispatch(&program.words, &launch);
                         let t = start.elapsed();
+                        if let Ok(s) = &source {
+                            stats.note_source("compute", &s.source);
+                        }
                         if translate_only {
                             stats.note(source.as_ref().err(), &program.words);
                         }
@@ -561,6 +640,11 @@ fn des_capture() {
                                 &probe.shader,
                             );
                             let t = start.elapsed();
+                            if let Ok(s) = &source {
+                                stats.note_source(stage, &s.source);
+                                *stats.approximate_wave_operations.entry(stage).or_default() +=
+                                    s.approximate_wave_operations;
+                            }
                             if translate_only {
                                 stats.note(
                                     source.as_ref().err(),
@@ -618,6 +702,13 @@ fn des_capture() {
                             &key.shader,
                         );
                         let t = start.elapsed();
+                        if let Ok(s) = &source {
+                            stats.note_source("graphics pair", &s.source);
+                            *stats
+                                .approximate_wave_operations
+                                .entry("graphics pair")
+                                .or_default() += s.approximate_wave_operations;
+                        }
                         let start = Instant::now();
                         let mut compile_elapsed = None;
                         let result = source

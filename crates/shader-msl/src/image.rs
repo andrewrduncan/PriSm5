@@ -5,12 +5,29 @@ use rdna::analysis::{self, Prov, ResKind, TableLayout};
 #[derive(Clone, Debug)]
 pub struct ImageBinding {
     pub pc: u32,
+    pub dim: u32,
     pub texture: Vec<Prov>,
-    /// A statically selected entry in a descriptor V# (if the analysis reports a table).
+    /// Descriptor V# layout when the instruction selects a table entry.
     pub table: Option<TableLayout>,
     pub sampler: Option<Vec<Prov>>,
     pub written: bool,
     pub unnormalized: bool,
+}
+
+impl ImageBinding {
+    pub fn dynamic(&self) -> bool {
+        self.table.is_some_and(|t| t.count != Some(1))
+    }
+    pub fn texture_slots(&self) -> usize {
+        if self.dynamic() {
+            rdna::translate::IMAGE_TABLE_LEN as usize
+        } else {
+            1
+        }
+    }
+    pub fn argument_slots(&self) -> usize {
+        3 * self.texture_slots() + 2 + usize::from(self.dynamic())
+    }
 }
 
 pub(super) fn bindings(program: &[Inst], user: u16) -> Result<Vec<ImageBinding>, Unsupported> {
@@ -27,16 +44,15 @@ pub(super) fn bindings_with_base(
     }
     let plan = analysis::analyze(program, user, base);
     let mut bindings = Vec::new();
-    for i in program.iter().filter(|i| i.enc == Enc::Mimg) {
+    for i in program
+        .iter()
+        .filter(|i| i.enc == Enc::Mimg && i.base_name() != Some("image_get_resinfo"))
+    {
         let (texture, sampler) = *plan.inst_res.get(&i.pc).ok_or_else(|| unsupported(i))?;
         let resource = &plan.resources[texture];
         let table = match resource.kind {
             ResKind::Image => None,
-            ResKind::ImageTable
-                if resource.layout.count == Some(1) && resource.dwords.len() == 4 =>
-            {
-                Some(resource.layout)
-            }
+            ResKind::ImageTable if resource.dwords.len() == 4 => Some(resource.layout),
             _ => {
                 return Err(Unsupported {
                     feature: "dynamic image descriptor table".into(),
@@ -52,6 +68,7 @@ pub(super) fn bindings_with_base(
         }
         bindings.push(ImageBinding {
             pc: i.pc,
+            dim: i.mimg_dim(),
             texture: resource.dwords.clone(),
             table,
             sampler: sampler.map(|s| plan.resources[s].dwords.clone()),
@@ -76,13 +93,21 @@ pub(super) fn declare_named(source: &mut String, bindings: &[ImageBinding], name
         return;
     }
     writeln!(source, "struct {name} {{").unwrap();
+    let mut base = 0;
     for (index, binding) in bindings.iter().enumerate() {
+        let slots = binding.texture_slots();
         let access = if binding.written {
             "write"
         } else if binding.sampler.is_some() {
             "sample"
         } else {
             "read"
+        };
+        let shape = match binding.dim {
+            2 => "texture3d",
+            3 if binding.sampler.is_some() => "texturecube_array",
+            3 | 4 | 5 => "texture2d_array",
+            _ => "texture2d",
         };
         for (class, ty) in ["float", "uint", "int"].iter().enumerate() {
             // Integer textures cannot be sampled with filtering.
@@ -91,37 +116,83 @@ pub(super) fn declare_named(source: &mut String, bindings: &[ImageBinding], name
             } else {
                 access
             };
-            writeln!(
-                source,
-                "texture2d<{ty}, access::{a}> t{index}_{class} [[id({})]];",
-                index * 5 + class
-            )
-            .unwrap();
+            if binding.dynamic() {
+                writeln!(
+                    source,
+                    "array<{shape}<{ty},access::{a}>,{slots}> t{index}_{class} [[id({})]];",
+                    base + class * slots
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    source,
+                    "{shape}<{ty},access::{a}> t{index}_{class} [[id({})]];",
+                    base + class
+                )
+                .unwrap();
+            }
         }
         writeln!(
             source,
             "sampler mag{index} [[id({})]]; sampler min{index} [[id({})]];",
-            index * 5 + 3,
-            index * 5 + 4
+            base + 3 * slots,
+            base + 3 * slots + 1
         )
         .unwrap();
+        if binding.dynamic() {
+            writeln!(
+                source,
+                "constant uint* desc{index} [[id({})]];",
+                base + 3 * slots + 2
+            )
+            .unwrap();
+        }
+        base += binding.argument_slots();
     }
     source.push_str("};\n");
 }
 
-pub(super) fn emit(i: &Inst, index: usize) -> Result<String, Unsupported> {
-    emit_stage(i, index, false)
+pub(super) fn emit(i: &Inst, index: usize, dynamic: bool) -> Result<String, Unsupported> {
+    emit_stage(i, index, false, dynamic)
 }
 
-pub(super) fn emit_stage(i: &Inst, index: usize, fragment: bool) -> Result<String, Unsupported> {
+pub(super) fn emit_stage(
+    i: &Inst,
+    index: usize,
+    fragment: bool,
+    dynamic: bool,
+) -> Result<String, Unsupported> {
     let name = i.base_name().ok_or_else(|| unsupported(i))?;
-    let sample = matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz");
+    if name == "image_get_resinfo" && !i.mimg_a16() && !i.mimg_d16() && i.mimg_tfe_lwe() == 0 {
+        let r = i.mimg_srsrc();
+        let d = i.vdst();
+        let a = i.w1 & 255;
+        let mut out = format!(
+            "if(enabled && ((s[126+lane/32]>>(lane%32))&1u)) {{ uint mip=v[{a}]; uint4 info=uint4(max(1u,(((s[{}]>>30)|((s[{}]&4095u)<<2))+1u)>>min(mip,31u)),max(1u,(((s[{}]>>14)&16383u)+1u)>>min(mip,31u)),(s[{}]&8191u)+1u,((s[{}]>>16)&15u)-((s[{}]>>12)&15u)+1u);",
+            r + 1,
+            r + 2,
+            r + 2,
+            r + 4,
+            r + 3,
+            r + 3
+        );
+        for (k, c) in (0..4).filter(|c| i.mimg_dmask() >> c & 1 != 0).enumerate() {
+            write!(out, "v[{}]=info[{c}];", d + k as u16).unwrap();
+        }
+        out.push('}');
+        return Ok(out);
+    }
+    let sample = matches!(
+        name,
+        "image_sample" | "image_sample_l" | "image_sample_lz" | "image_sample_d"
+    );
     let store = matches!(name, "image_store" | "image_store_mip");
     if !(sample || store || matches!(name, "image_load" | "image_load_mip"))
-        || i.mimg_dim() != 1
+        || i.mimg_dim() > 5
         || i.mimg_a16()
         || i.mimg_tfe_lwe() != 0
         || (sample && i.mimg_d16())
+        || (name == "image_sample_d" && i.mimg_dim() == 3)
     {
         return Err(unsupported(i));
     }
@@ -133,6 +204,13 @@ pub(super) fn emit_stage(i: &Inst, index: usize, fragment: bool) -> Result<Strin
             base + k
         }
     };
+    let dim = i.mimg_dim();
+    let coords = match dim {
+        0 => 1,
+        1 | 4 => 2,
+        _ => 3,
+    };
+    let array = matches!(dim, 4 | 5) || dim == 3 && !sample;
     let r = i.mimg_srsrc();
     let d = i.vdst();
     let mut out = format!(
@@ -141,44 +219,142 @@ pub(super) fn emit_stage(i: &Inst, index: usize, fragment: bool) -> Result<Strin
         r + 3
     );
     out.push_str("switch(fmt){case 20:case 62:case 72:case 75:cls=1;break;case 21:case 63:case 73:case 76:cls=2;break;default:break;} uint4 raw=uint4(0); bool valid=false;");
+    let subscript = if dynamic { "[slot]" } else { "" };
+    if dynamic {
+        write!(
+            out,
+            "constant uint* desc=images.desc{index}; uint slot=0; for(;slot<desc[0];slot++) {{ if("
+        )
+        .unwrap();
+        for k in 0..8 {
+            if k != 0 {
+                out.push_str("&&");
+            }
+            write!(out, "desc[1+slot*8+{k}]==s[{}]", r + k).unwrap();
+        }
+        out.push_str(") break; } if(slot<desc[0]) {");
+    }
     let mip = if name.ends_with("_mip") {
-        format!("v[{}]", ar(2))
+        format!("v[{}]", ar(coords))
     } else {
         "0u".into()
     };
     if sample {
         let sr = i.mimg_ssamp();
-        let lod = if name.ends_with("_l") {
-            format!("as_type<float>(v[{}])", ar(2))
-        } else if fragment && name == "image_sample" {
-            let tex = format!("images.t{index}_0");
-            // Derivatives of texel-space coordinates for implicit fragment LOD.
-            let uv = format!(
-                "float2(as_type<float>(v[{}]),as_type<float>(v[{}]))",
-                ar(0),
-                ar(1)
-            );
+        let gdims = match dim {
+            0 | 4 => 1,
+            2 => 3,
+            _ => 2,
+        };
+        let gradient = name == "image_sample_d";
+        let coord_base = if gradient { 2 * gdims } else { 0 };
+        let raw_f = |k| format!("as_type<float>(v[{}])", ar(k));
+        let f = |k| raw_f(coord_base + k);
+        let tex = format!("images.t{index}_0{subscript}");
+        let (coord_type, uv, size_expr) = match dim {
+            2 => (
+                "float3",
+                format!("float3({},{},{})", f(0), f(1), f(2)),
+                format!("float3({tex}.get_width(MIP),{tex}.get_height(MIP),{tex}.get_depth(MIP))"),
+            ),
+            3 => (
+                "float3",
+                format!(
+                    "cube_direction({},{},fmod(round({}),8.0f))",
+                    f(0),
+                    f(1),
+                    f(2)
+                ),
+                "float3(1.0f)".into(),
+            ),
+            0 | 4 => (
+                "float2",
+                format!("float2({},0.5f)", f(0)),
+                format!("float2({tex}.get_width(MIP),1.0f)"),
+            ),
+            _ => (
+                "float2",
+                format!("float2({},{})", f(0), f(1)),
+                format!("float2({tex}.get_width(MIP),{tex}.get_height(MIP))"),
+            ),
+        };
+        let layer = if dim == 3 {
+            format!(",uint(max(0.0f,floor(round({})/8.0f)))", f(2))
+        } else if array {
+            format!(",uint(max(0.0f,round({})))", f(coords - 1))
+        } else {
+            String::new()
+        };
+        let layer = if layer.is_empty() {
+            layer
+        } else {
+            write!(
+                out,
+                "uint layer_index={}; if(layer_index<{tex}.get_array_size()){{",
+                &layer[1..]
+            )
+            .unwrap();
+            ",layer_index".into()
+        };
+        let size = |m: &str| size_expr.replace("MIP", m);
+        let lod = if gradient {
+            let direction = |start| {
+                let mut args = (start..start + gdims).map(raw_f).collect::<Vec<_>>();
+                if gdims == 1 {
+                    args.push("0.0f".into());
+                }
+                format!("{coord_type}({})", args.join(","))
+            };
             let scale = format!(
-                "({}||(s[{sr}]&(1u<<15))?float2(1.0f):float2({tex}.get_width(0),{tex}.get_height(0)))",
-                i.mimg_unorm()
+                "({}||(s[{sr}]&(1u<<15))?{coord_type}(1.0f):{})",
+                i.mimg_unorm(),
+                size("0")
+            );
+            format!(
+                "log2(max(length({}*{scale}),length({}*{scale})))",
+                direction(0),
+                direction(gdims)
+            )
+        } else if name.ends_with("_l") {
+            f(coords)
+        } else if fragment && name == "image_sample" {
+            let scale = format!(
+                "({}||(s[{sr}]&(1u<<15))?{coord_type}(1.0f):{})",
+                i.mimg_unorm(),
+                size("0")
             );
             format!("log2(max(length(dfdx({uv})*{scale}),length(dfdy({uv})*{scale})))")
         } else {
             "0.0f".into()
         };
-        let tex = format!("images.t{index}_0");
-        // Gfx10 picks the minification filter from the clamped LOD even when
-        // the mip filter is disabled. Perform mip selection explicitly so
-        // unnormalized coordinates also work independently at each level.
-        write!(out, "valid=true; uint sampler0=s[{sr}], sampler1=s[{}], sampler2=s[{}]; float lod=clamp(min(max({lod},float(sampler1&4095u)/256.0f),float((sampler1>>12)&4095u)/256.0f),0.0f,float({tex}.get_num_mip_levels()-1)); uint mf=(sampler2>>26)&3u; uint m0=mf==0?0u:mf==2?uint(floor(lod)):uint(floor(lod+0.5f)); uint m1=min(m0+1,{tex}.get_num_mip_levels()-1); float weight=mf==2?fract(lod):0.0f; float2 uv=float2(as_type<float>(v[{}]),as_type<float>(v[{}])); bool unnorm={}||(sampler0&(1u<<15)); float2 uv0=unnorm?uv/float2({tex}.get_width(m0),{tex}.get_height(m0)):uv; float4 val=lod>0.0f?{tex}.sample(images.min{index},uv0,level(float(m0))):{tex}.sample(images.mag{index},uv0,level(float(m0))); if(weight!=0.0f){{float2 uv1=unnorm?uv/float2({tex}.get_width(m1),{tex}.get_height(m1)):uv; float4 second=lod>0.0f?{tex}.sample(images.min{index},uv1,level(float(m1))):{tex}.sample(images.mag{index},uv1,level(float(m1))); val=val*(1.0f-weight)+second*weight;}} raw=as_type<uint4>(val);",sr+1,sr+2,ar(0),ar(1),i.mimg_unorm()).unwrap();
+        write!(out,"valid=true; uint sampler0=s[{sr}], sampler1=s[{}], sampler2=s[{}]; float lod=clamp(min(max({lod},float(sampler1&4095u)/256.0f),float((sampler1>>12)&4095u)/256.0f),0.0f,float({tex}.get_num_mip_levels()-1)); uint mf=(sampler2>>26)&3u; uint m0=mf==0?0u:mf==2?uint(floor(lod)):uint(floor(lod+0.5f)); uint m1=min(m0+1,{tex}.get_num_mip_levels()-1); float weight=mf==2?fract(lod):0.0f; {coord_type} uv={uv}; bool unnorm={}||(sampler0&(1u<<15)); {coord_type} uv0=unnorm?uv/{}:uv; float4 val=lod>0.0f?{tex}.sample(images.min{index},uv0{layer},level(float(m0))):{tex}.sample(images.mag{index},uv0{layer},level(float(m0))); if(weight!=0.0f){{{coord_type} uv1=unnorm?uv/{}:uv; float4 second=lod>0.0f?{tex}.sample(images.min{index},uv1{layer},level(float(m1))):{tex}.sample(images.mag{index},uv1{layer},level(float(m1))); val=val*(1.0f-weight)+second*weight;}} raw=as_type<uint4>(val);",sr+1,sr+2,i.mimg_unorm(),size("m0"),size("m1")).unwrap();
+        if !layer.is_empty() {
+            out.push('}');
+        }
     } else {
-        write!(
-            out,
-            "uint2 xy=uint2(v[{}],v[{}]); uint mip={mip};",
-            ar(0),
-            ar(1)
-        )
-        .unwrap();
+        let y = if matches!(dim, 0 | 4) {
+            "0u".into()
+        } else {
+            format!("v[{}]", ar(1))
+        };
+        let z = if coords == 3 {
+            format!("v[{}]", ar(2))
+        } else if dim == 4 {
+            format!("v[{}]", ar(1))
+        } else {
+            "0u".into()
+        };
+        if dim == 2 {
+            write!(out, "uint3 xy=uint3(v[{}],{y},{z}); uint mip={mip};", ar(0)).unwrap();
+        } else {
+            write!(
+                out,
+                "uint2 xy=uint2(v[{}],{y}); uint slice={z}; uint mip={mip};",
+                ar(0)
+            )
+            .unwrap();
+        }
+        let layer = if array { ",slice" } else { "" };
         if store {
             for (k, c) in (0..4).filter(|c| i.mimg_dmask() >> c & 1 != 0).enumerate() {
                 let val = if i.mimg_d16() {
@@ -194,15 +370,29 @@ pub(super) fn emit_stage(i: &Inst, index: usize, fragment: bool) -> Result<Strin
             out.push_str("if(fmt==13u||fmt==29u||fmt==71u) for(uint c=0;c<4;c++){float x=as_type<float>(raw[c]); ushort h=as_type<ushort>(half(x)); if(isfinite(x)&&abs(float(as_type<half>(h)))>abs(x)) h--; raw[c]=as_type<uint>(float(as_type<half>(h)));}");
         }
         for (class, ty) in ["float4", "uint4", "int4"].iter().enumerate() {
-            let t = format!("images.t{index}_{class}");
-            write!(out,"if(cls=={class} && mip<{t}.get_num_mip_levels() && xy.x<{t}.get_width(mip) && xy.y<{t}.get_height(mip)){{").unwrap();
-            if store {
-                write!(out, "{t}.write(as_type<{ty}>(raw),xy,mip);").unwrap();
+            let t = format!("images.t{index}_{class}{subscript}");
+            let bound = if dim == 2 {
+                format!("&& xy.z<{t}.get_depth(mip)")
+            } else if array {
+                format!("&& slice<{t}.get_array_size()")
             } else {
-                write!(out, "valid=true;raw=as_type<uint4>({t}.read(xy,mip));").unwrap();
+                String::new()
+            };
+            write!(out,"if(cls=={class} && mip<{t}.get_num_mip_levels() && xy.x<{t}.get_width(mip) && xy.y<{t}.get_height(mip){bound}){{").unwrap();
+            if store {
+                write!(out, "{t}.write(as_type<{ty}>(raw),xy{layer},mip);").unwrap();
+            } else {
+                write!(
+                    out,
+                    "valid=true;raw=as_type<uint4>({t}.read(xy{layer},mip));"
+                )
+                .unwrap();
             }
             out.push_str("}");
         }
+    }
+    if dynamic {
+        out.push('}');
     }
     if !store {
         for (k, c) in (0..4).filter(|c| i.mimg_dmask() >> c & 1 != 0).enumerate() {

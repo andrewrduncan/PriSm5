@@ -343,7 +343,10 @@ fn global_dword_access() {
         lds: 0,
         code: a.words(),
         input: (0..64).map(|x| 0x12340000 + x).collect(),
-        expect: (0..64).map(|x| 0x12340000 + x).collect::<Vec<_>>().repeat(2),
+        expect: (0..64)
+            .map(|x| 0x12340000 + x)
+            .collect::<Vec<_>>()
+            .repeat(2),
         slots: vec![],
     };
     let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
@@ -447,4 +450,356 @@ fn float_class_compare() {
     };
     let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
     assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn capture_arithmetic() {
+    use rdna::asm::{Mods, Src::*};
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop1("v_mov_b32", 2, L(2.0f32.to_bits()));
+    a.vop1("v_mov_b32", 3, L(3.0f32.to_bits()));
+    for (dst, op) in [(8, 0x21), (9, 0x20), (10, 0x2d), (11, 0x2c)] {
+        a.raw(&[(op << 25) | (dst << 17) | (3 << 9) | 258, 4.0f32.to_bits()]);
+    }
+    a.vop1("v_cvt_f32_u32", 12, L(0x80000000));
+    a.vop1("v_cos_f32", 13, I(0));
+    a.vop1("v_sin_f32", 14, L(0.25f32.to_bits()));
+    a.vop1("v_log_f32", 15, L(8.0f32.to_bits()));
+    a.vop3(
+        "v_cvt_pk_u8_f32",
+        16,
+        &[L(42.5f32.to_bits()), I(2), S(0)],
+        Mods::default(),
+    );
+    a.vop1("v_cvt_f32_f16", 17, L(0xabcd3e00));
+    a.sop1("s_mov_b32", 8, L(0x80000001));
+    a.sop2("s_lshl4_add_u32", 9, S(8), I(3));
+    a.vop1("v_mov_b32", 18, S(9));
+    a.sop2("s_cselect_b32", 9, I(1), I(0));
+    a.vop1("v_mov_b32", 19, S(9));
+    for (dst, op) in [
+        (20, "s_lshl1_add_u32"),
+        (21, "s_lshl2_add_u32"),
+        (22, "s_lshl3_add_u32"),
+    ] {
+        a.sop2(op, 9, I(2), I(3));
+        a.vop1("v_mov_b32", dst, S(9));
+    }
+    a.vop1("v_mov_b32", 23, L(0x0000ff00));
+    a.vop1("v_cvt_f32_u32", 23, Code(249));
+    a.raw(&[23 | (6 << 8) | (1 << 16)]);
+    a.vop2("v_lshlrev_b32", 1, I(6), 0);
+    for k in 0..4 {
+        a.mubuf(
+            "buffer_store_dwordx4",
+            8 + 4 * k,
+            1,
+            4,
+            I(0),
+            16 * k,
+            true,
+            false,
+        );
+    }
+    a.end();
+    let expected = [
+        10.0f32.to_bits(),
+        11.0f32.to_bits(),
+        10.0f32.to_bits(),
+        11.0f32.to_bits(),
+        (0x80000000u32 as f32).to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        3.0f32.to_bits(),
+        (INPUT_BASE as u32 & !(255 << 16)) | (42 << 16),
+        1.5f32.to_bits(),
+        19,
+        1,
+        7,
+        11,
+        19,
+        255.0f32.to_bits(),
+    ];
+    let case = Case {
+        name: "capture arithmetic".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: expected.repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn mixed_fma_and_sdwa_conversions() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop1("v_mov_b32", 2, L(0xc0003c00));
+    a.vop1("v_mov_b32", 3, L(3.0f32.to_bits()));
+    a.vop1("v_mov_b32", 4, L(4.0f32.to_bits()));
+    a.vop3p("v_fma_mix_f32", 8, &[V(2), V(3), V(4)], 1, 1, 0, 1);
+    a.vop1("v_mov_b32", 9, L(0xaaaa5555));
+    a.vop3p("v_fma_mixlo_f16", 9, &[V(2), V(3), V(4)], 0, 1, 0, 0);
+    a.vop3p("v_fma_mixhi_f16", 9, &[V(2), V(3), V(4)], 0, 1, 0, 0);
+    a.vop1("v_mov_b32", 10, L(0xdeadbeef));
+    a.vop1("v_cvt_u32_f32", 10, Code(249));
+    a.raw(&[4 | (1 << 8) | (2 << 11) | (6 << 16)]);
+    a.vop1("v_cvt_f32_f16", 11, Code(249));
+    a.raw(&[2 | (6 << 8) | (5 << 16)]);
+    a.vop2("v_lshlrev_b32", 1, I(4), 0);
+    a.mubuf("buffer_store_dwordx4", 8, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "mixed FMA and SDWA conversions".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: [
+            10.0f32.to_bits(),
+            0x47004700,
+            0xdead04ef,
+            (-2.0f32).to_bits(),
+        ]
+        .repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn scalar_relative_addressing() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.sop1("s_mov_b32", 124, I(2));
+    a.sop1("s_movreld_b32", 8, L(0x12345678));
+    a.sop1("s_movrels_b32", 11, S(8));
+    a.vop1("v_mov_b32", 2, S(11));
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.mubuf("buffer_store_dword", 2, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "scalar relative addressing".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: vec![0x12345678; 32],
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert!(msl.source.contains("uint s[128]"));
+    assert!(!msl.source.contains("uint v[256]"));
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn capture_sdwa_and_packed_norm() {
+    use rdna::asm::{Mods, Src::*};
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    for (dst, op, input) in [
+        (8, "v_sqrt_f32", 4.0f32),
+        (9, "v_rcp_f32", 4.0),
+        (10, "v_exp_f32", 3.0),
+        (11, "v_log_f32", 8.0),
+        (12, "v_floor_f32", 2.75),
+    ] {
+        a.vop1("v_mov_b32", 2, L(input.to_bits()));
+        a.vop1(op, dst, Code(249));
+        a.raw(&[2 | (6 << 8) | (6 << 16)]);
+    }
+    a.vop1("v_mov_b32", 2, L(0x0204));
+    a.vop1("v_mov_b32", 3, L(0x0305));
+    a.vop2("v_min_u32", 13, Code(249), 3);
+    a.raw(&[2 | (6 << 8) | (1 << 16) | (1 << 24)]);
+    a.vop2("v_max_u32", 14, Code(249), 3);
+    a.raw(&[2 | (6 << 8) | (1 << 16) | (1 << 24)]);
+    a.vop3(
+        "v_cvt_pknorm_u16_f32",
+        15,
+        &[L(0.5f32.to_bits()), S(8)],
+        Mods::default(),
+    );
+    // s8 is zero until the scalar program writes it.
+    a.vop1("v_cvt_off_f32_i4", 16, I(15));
+    a.sop1("s_mov_b64", 8, L(0x00000101));
+    a.sop1("s_wqm_b64", 10, S(8));
+    a.vop1("v_mov_b32", 17, S(10));
+    a.sop1("s_wqm_b32", 11, S(8));
+    a.vop1("v_mov_b32", 18, S(11));
+    a.vop1("v_mov_b32", 19, I(0));
+    a.vop2("v_lshlrev_b32", 1, I(4), 0);
+    a.vop2("v_lshlrev_b32", 2, I(5), 0);
+    a.vop2("v_add_u32", 1, V(1), 2);
+    for k in 0..3 {
+        a.mubuf(
+            "buffer_store_dwordx4",
+            8 + 4 * k,
+            1,
+            4,
+            I(0),
+            16 * k,
+            true,
+            false,
+        );
+    }
+    a.end();
+    let expect = [
+        2.0f32.to_bits(),
+        0.25f32.to_bits(),
+        8.0f32.to_bits(),
+        3.0f32.to_bits(),
+        2.0f32.to_bits(),
+        2,
+        3,
+        0x8000,
+        (-0.0625f32).to_bits(),
+        0xf0f,
+        0xf0f,
+        0,
+    ];
+    let case = Case {
+        name: "capture SDWA and packed norm".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: expect.repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn structured_nested_loops_and_sparse_registers() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.sop1("s_mov_b32", 8, I(3)); // 0: outer count
+    a.sop1("s_mov_b32", 10, I(0)); // 4: accumulator
+    a.sop1("s_mov_b32", 9, I(2)); // 8: outer header
+    a.sop2("s_add_u32", 10, S(10), I(1)); // 12: inner header
+    a.sop2("s_sub_u32", 9, S(9), I(1));
+    a.sopc("s_cmp_lg_u32", S(9), I(0));
+    a.sopp("s_cbranch_scc1", (-4i16) as u16); // 24 -> 12
+    a.sop2("s_sub_u32", 8, S(8), I(1));
+    a.sopc("s_cmp_lg_u32", S(8), I(0));
+    a.sopp("s_cbranch_scc1", (-8i16) as u16); // 36 -> 8
+    a.vop1("v_mov_b32", 250, S(10));
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.mubuf("buffer_store_dword", 250, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "structured nested loops".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: vec![6; 32],
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert!(msl.source.contains("uint v250=0u"));
+    assert!(!msl.source.contains("uint s0=0u"));
+    assert!(!msl.source.contains("uint s[128]"));
+    assert!(!msl.source.contains("uint v[256]"));
+    assert!(!msl.source.contains("switch(pc)"));
+    assert_eq!(msl.source.matches("do {\n").count(), 2);
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn dynamic_formatted_buffer_load_store() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    for (fmt, d16) in [
+        (5, false),
+        (12, false),
+        (56, false),
+        (64, false),
+        (29, false),
+        (72, false),
+        (56, true),
+        (29, true),
+        (12, true),
+    ] {
+        let mut a = rdna::asm::Asm::new();
+        a.sop2("s_and_b32", 3, S(3), L(!(127 << 12)));
+        a.sop2("s_or_b32", 3, S(3), L(fmt << 12));
+        a.vop2("v_lshlrev_b32", 1, I(4), 0);
+        if d16 {
+            a.mubuf("buffer_load_format_d16_xyzw", 2, 1, 0, I(0), 0, true, false);
+            a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 0, true, false);
+        } else {
+            a.mubuf("buffer_load_format_xyzw", 2, 1, 0, I(0), 0, true, false);
+            a.mubuf("buffer_store_dwordx4", 2, 1, 4, I(0), 0, true, false);
+        }
+        a.sop2("s_and_b32", 7, S(7), L(!(127 << 12)));
+        a.sop2("s_or_b32", 7, S(7), L(fmt << 12));
+        a.mubuf(
+            if d16 {
+                "buffer_store_format_d16_xyzw"
+            } else {
+                "buffer_store_format_xyzw"
+            },
+            2,
+            1,
+            4,
+            I(0),
+            512,
+            true,
+            false,
+        );
+        a.end();
+        let mut case = Case {
+            name: format!("dynamic format {fmt} d16={d16}"),
+            wave64: false,
+            waves: 1,
+            lds: 0,
+            code: a.words(),
+            input: [0x3f003c00, 0x3f800000, 0x40000000, 0x3f000000].repeat(32),
+            expect: vec![UNWRITTEN; 256],
+            slots: vec![],
+        };
+        case.expect = rdna::conformance::run_emu(&case).unwrap();
+        let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+        assert_eq!(
+            run(&dev, &case, &msl).unwrap(),
+            case.expect,
+            "{}",
+            case.name
+        );
+    }
 }

@@ -1,7 +1,10 @@
 //! Compute shader translation for wave32 and wave64 Metal SIMD groups.
 use rdna::{Enc, Ext, Inst};
-mod image;
+mod buffer_format;
+mod flow;
 mod graphics;
+mod image;
+mod registers;
 pub use graphics::{Graphics, GraphicsMsl, translate_graphics};
 pub use image::ImageBinding;
 use std::fmt::{self, Write};
@@ -181,17 +184,25 @@ uint byte_math(uint a,uint b,uint c,uint mode) {
     return mode==0?r:c+(mode==2?r<<16:r);
 }
 uint read_component(constant RegionTable* r,ulong addr,uint bit,uint width) {
-    uint result=0;
-    for(uint k=0;k<width;k++){ulong at=addr+(bit+k)/8;uint x=0;
-        device uchar* p=resolve(r,at,1); if(p)x=*p;
-        result|=((x>>((bit+k)%8))&1u)<<k;
-    }return result;
+    ulong result=0;
+    uint shift=bit%8, bytes=(shift+width+7)/8;
+    for(uint k=0;k<bytes;k++) {
+        device uchar* p=resolve(r,addr+bit/8+k,1);
+        if(p) result|=ulong(*p)<<(8*k);
+    }
+    return uint(result>>shift)&(width==32?~0u:(1u<<width)-1u);
 }
+float3 cube_direction(float s,float t,float face) {
+    float a=(s-1.5f)*2.0f,b=(t-1.5f)*2.0f;
+    switch(int(rint(face))) { case 0:return float3(1,-b,-a); case 1:return float3(-1,-b,a); case 2:return float3(a,1,b); case 3:return float3(a,-1,-b); case 4:return float3(a,-b,1); default:return float3(-a,-b,-1); }
+}
+ulong whole_quad_mask(ulong x) { x=(x|(x>>1)|(x>>2)|(x>>3))&0x1111111111111111ul; return x*15ul; }
+uint lane_mask(uint lane, bool p) { return p ? (1u<<lane) : 0u; }
 uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
 /// Version of the dispatch ABI and generated shader code.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;
 pub const REGION_BUFFER: usize = 3;
@@ -253,6 +264,9 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
     })?;
     let uses_scratch = program.iter().any(|i| i.enc == Enc::Scratch);
     let mut source = String::from(PRELUDE);
+    if buffer_format::needed(&program) {
+        buffer_format::declare(&mut source);
+    }
     let images = image::bindings(&program, user_sgprs)?;
     let image_arg = image::declare(&mut source, &images);
     writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], {image_arg}uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
@@ -264,8 +278,12 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         )
         .unwrap();
     }
+    let register_start = source.len();
     let wave = if wave64 { 64 } else { 32 };
-    writeln!(source, "uint lane=tid%{wave}u; uint s[128]={{0}}, v[256]={{0}}; bool scc=false; bool live=tid<{}u; ulong grid_index=(ulong(group.z)*grid_groups.y*grid_groups.x+ulong(group.y)*grid_groups.x+group.x)*{total}u+tid; v[0]=tid%{sx}u; for(uint j=0;j<{user_sgprs};j++) s[j]=user[j];", sx*sy*sz).unwrap();
+    writeln!(source, "uint lane=tid%{wave}u; uint s[128]={{0}}, v[256]={{0}}; bool scc=false; bool live=tid<{}u; ulong grid_index=(ulong(group.z)*grid_groups.y*grid_groups.x+ulong(group.y)*grid_groups.x+group.x)*{total}u+tid; v[0]=tid%{sx}u;", sx*sy*sz).unwrap();
+    for j in 0..user_sgprs {
+        writeln!(source, "s[{j}]=user[{j}];").unwrap();
+    }
     if (rsrc2 >> 11) & 3 >= 1 {
         writeln!(source, "v[1]=(tid/{sx}u)%{sy}u;").unwrap();
     }
@@ -296,56 +314,55 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
     let dispatcher = program
         .iter()
         .any(|i| i.branch_target().is_some() || rdna::pcflow::is_pc_op(i));
-    // Select one PC for the entire threadgroup. Waves at other PCs participate
-    // in exchanges and barriers, but their guest state and memory writes are gated.
-    if dispatcher && wave64 {
-        source.push_str("uint pc=0; while(true) { if(lane==0) wave_pcs[tid/64]=pc; threadgroup_barrier(mem_flags::mem_threadgroup); uint step=~0u; for(uint j=0;j<group_size.x/64;j++) step=min(step,wave_pcs[j]); threadgroup_barrier(mem_flags::mem_threadgroup); if(step==~0u)return; bool enabled=pc==step; switch(step) {\n");
-    } else if dispatcher {
-        source.push_str("bool enabled=true; uint pc=0; while(true) { switch(pc) {\n");
-    }
-    if !dispatcher {
-        source.push_str("bool enabled=true;\n");
-    }
+    let shared = wave64 && total > 64 && dispatcher;
+    source.push_str("bool enabled=true;\n");
+    let mut bodies = Vec::new();
     for i in &program {
-        if dispatcher {
-            writeln!(source, "case {}: {{", i.pc).unwrap();
-        } else {
-            source.push_str("{\n");
-        }
-        if dispatcher {
-            writeln!(source, "if(enabled) pc={}u;", i.pc + 4 * i.len as u32).unwrap();
-        }
         let body = if i.enc == Enc::Mimg {
-            image::emit(i, images.iter().position(|binding| binding.pc == i.pc).unwrap())?
+            let index = images
+                .iter()
+                .position(|binding| binding.pc == i.pc)
+                .unwrap_or(0);
+            image::emit(i, index, images.get(index).is_some_and(|b| b.dynamic()))?
         } else {
             instruction(i, lds_bytes.max(4), wave64, indirect)?
         };
         let collective = body.contains("wave_ballot(")
             || body.contains("wave_read(")
             || body.contains("threadgroup_barrier(");
-        let body = if wave64 && dispatcher && !collective {
-            if i.base_name().unwrap_or("").starts_with("s_endpgm") {
-                "if(enabled) pc=~0u;".into()
-            } else {
-                format!("if(enabled) {{ {body} }}")
-            }
+        let body = if i.is_endpgm() {
+            "if(enabled) pc=~0u;".into()
+        } else if shared && !collective {
+            format!("if(enabled) {{ {body} }}")
         } else {
             body
         };
         if body.contains("invalid_operand_") {
             return Err(unsupported(i));
         }
-        source.push_str(&body);
-        if dispatcher {
-            source.push_str("\nbreak; }\n");
-        } else {
-            source.push_str("\n}\n");
-        }
+        bodies.push(body);
     }
-    if dispatcher {
+    source.push_str(registers::PROGRAM);
+    let shared_args = shared.then_some(("64", "group_size.x/64"));
+    if !flow::structured(&mut source, &program, &bodies, shared_args) {
+        if shared {
+            source.push_str("uint pc=0; while(true) { if(lane==0) wave_pcs[tid/64]=pc; threadgroup_barrier(mem_flags::mem_threadgroup); uint step=~0u; for(uint j=0;j<group_size.x/64;j++) step=min(step,wave_pcs[j]); threadgroup_barrier(mem_flags::mem_threadgroup); if(step==~0u)return; enabled=pc==step; switch(step) {\n");
+        } else {
+            source.push_str("uint pc=0; while(pc!=~0u) { switch(pc) {\n");
+        }
+        for (i, body) in program.iter().zip(&bodies) {
+            writeln!(
+                source,
+                "case {}: {{ if(enabled) pc={}u; {body} break; }}",
+                i.pc,
+                i.pc + 4 * i.len as u32
+            )
+            .unwrap();
+        }
         source.push_str("default: return; } }\n");
     }
     source.push_str("}\n");
+    registers::lower(&mut source, register_start);
     Ok(Msl {
         source,
         images,
@@ -739,8 +756,15 @@ fn scalar(i: &Inst, n: &str) -> Result<String, Unsupported> {
             } else {
                 match n {
                     "s_mov_b32" | "s_mov_b64" => put("a", ""),
+                    "s_movrels_b32" if i.ssrc0() < 128 => {
+                        put(&format!("s[min({}u+s[124],127u)]", i.ssrc0()), "")
+                    }
+                    "s_movreld_b32" => {
+                        format!("uint dst={d}u+s[124]; if(dst<128u && dst!=125u) s[dst]=a;")
+                    }
                     "s_cmov_b32" | "s_cmov_b64" => format!("if(scc){{{}}}", put("a", "")),
                     "s_not_b32" | "s_not_b64" => put("~a", "r!=0"),
+                    "s_wqm_b32" | "s_wqm_b64" => put("whole_quad_mask(a)", "r!=0"),
                     "s_brev_b32" | "s_brev_b64" => put("reverse_bits(a)", ""),
                     "s_bcnt1_i32_b32" | "s_bcnt1_i32_b64" => put("popcount(a)", "r!=0"),
                     "s_bcnt0_i32_b32" | "s_bcnt0_i32_b64" => put("popcount(~a)", "r!=0"),
@@ -785,6 +809,14 @@ fn scalar(i: &Inst, n: &str) -> Result<String, Unsupported> {
                         "((b>>16)&127u)>=32u ? uint(int(a)>>(b&31u)) : bfe(a,b,b>>16,true)",
                         "r!=0",
                     ),
+                    "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32"
+                    | "s_lshl4_add_u32" => {
+                        let shift = n.as_bytes()[6] - b'0';
+                        put(
+                            &format!("(a<<{shift})+b"),
+                            &format!("((ulong(a)<<{shift})+b)>>32!=0"),
+                        )
+                    }
                     "s_mul_i32" => put("a*b", ""),
                     "s_mul_hi_u32" => put("uint((ulong(a)*b)>>32)", ""),
                     "s_min_u32" => put("min(a,b)", "a<b"),
@@ -906,6 +938,16 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                     | "v_min_f32"
                     | "v_max_f32"
                     | "v_trunc_f32"
+                    | "v_cvt_f32_u32"
+                    | "v_cvt_f32_f16"
+                    | "v_cvt_u32_f32"
+                    | "v_sqrt_f32"
+                    | "v_rcp_f32"
+                    | "v_exp_f32"
+                    | "v_floor_f32"
+                    | "v_min_u32"
+                    | "v_log_f32"
+                    | "v_max_u32"
                     | "v_mov_b32"
                     | "v_cndmask_b32"
                     | "v_lshlrev_b32"
@@ -1022,7 +1064,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                 .map(|k| format!("uint {}={};", ["a", "b", "c"][k], src(k)))
                 .collect::<String>()
     };
-    if !n.starts_with("v_cmp") && n.ends_with("16") && n != "v_sad_u16" {
+    if !n.starts_with("v_cmp") && n.ends_with("16") && n != "v_sad_u16" && n != "v_cvt_f32_f16" {
         if i.ext != Ext::None {
             return Err(unsupported(i));
         }
@@ -1207,7 +1249,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
     ) {
         let expr = match n {
             "v_cvt_i32_f32" => "uint(int(fa))",
-            "v_cvt_u32_f32" => "uint(fa)",
+            "v_cvt_u32_f32" => "fa<=0.0f?0u:fa>=4294967296.0f?~0u:uint(fa)",
             "v_cvt_flr_i32_f32" => "uint(int(floor(fa)))",
             "v_cvt_rpi_i32_f32" => "uint(int(floor(fa+0.5f)))",
             _ => {
@@ -1217,10 +1259,51 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                 ));
             }
         };
+        let value = format!("(isnan(fa)?0u:({expr}))");
+        let value = if let Some(ext) = sdwa {
+            format!(
+                "sdwa_write(v[{d}],{value},{}u,{}u)",
+                (ext >> 8) & 7,
+                (ext >> 11) & 3
+            )
+        } else {
+            value
+        };
         return Ok(format!(
-            "{}{} if({active})v[{d}]=isnan(fa)?0u:{expr};",
+            "{}{} if({active})v[{d}]={value};",
             args(1),
             float_args(1, abs, neg)
+        ));
+    }
+    if n == "v_cvt_pknorm_u16_f32" {
+        return Ok(format!(
+            "{}{} uint lo=isnan(fa)?0u:uint(rint(clamp(fa,0.0f,1.0f)*65535.0f)); uint hi=isnan(fb)?0u:uint(rint(clamp(fb,0.0f,1.0f)*65535.0f)); if({active})v[{d}]=lo|(hi<<16);",
+            args(2),
+            float_args(2, abs, neg)
+        ));
+    }
+    if n == "v_cvt_pk_u8_f32" {
+        return Ok(format!(
+            "{}{} uint sh=(b&3u)*8u; uint q=isnan(fa)?0u:uint(clamp(rint(fa),0.0f,255.0f)); if({active})v[{d}]=(c&~(255u<<sh))|(q<<sh);",
+            args(3),
+            float_args(1, abs, neg)
+        ));
+    }
+    if matches!(
+        n,
+        "v_madak_f32" | "v_madmk_f32" | "v_fmaak_f32" | "v_fmamk_f32"
+    ) {
+        let k = i.lit.ok_or_else(|| unsupported(i))?;
+        let expr = match n {
+            "v_madak_f32" => "ftz(fa*fb)+fk",
+            "v_madmk_f32" => "ftz(fa*fk)+fb",
+            "v_fmaak_f32" => "fma(fa,fb,fk)",
+            _ => "fma(fa,fk,fb)",
+        };
+        return Ok(format!(
+            "{}{} float fk=ftz(as_type<float>({k}u)); if({active})v[{d}]=as_type<uint>(ftz({expr}));",
+            args(2),
+            float_args(2, abs, neg)
         ));
     }
     if n == "v_cvt_pkrtz_f16_f32" {
@@ -1351,6 +1434,10 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         "v_rndne_f32" => (1, "rint(fa)"),
         "v_exp_f32" => (1, "exp2(fa)"),
         "v_log_f32" => (1, "log2(fa)"),
+        "v_sin_f32" => (1, "sin(fa*6.283185307179586f)"),
+        "v_cos_f32" => (1, "cos(fa*6.283185307179586f)"),
+        "v_cvt_f32_f16" => (1, "fa"),
+        "v_cvt_off_f32_i4" => (1, "float(int(a<<28)>>28)*(1.0f/16.0f)"),
         "v_cvt_f32_i32" => (1, "static_cast<float>(int(a))"),
         "v_cvt_f32_u32" => (1, "static_cast<float>(a)"),
         _ => return Err(unsupported(i)),
@@ -1360,7 +1447,8 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
     if v3 && n == "v_cndmask_b32" && wave64 {
         write!(prefix, "c=s[{}+lane/32];", i.src(2)).unwrap();
     }
-    let float_result = n.ends_with("_f32") || n.starts_with("v_cvt_f32_");
+    let float_result =
+        n.ends_with("_f32") || n.starts_with("v_cvt_f32_") || n == "v_cvt_off_f32_i4";
     let write_result = |value: &str| {
         if let Some(ext) = sdwa {
             format!(
@@ -1384,7 +1472,17 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         }
     }
     if float_result {
-        prefix += &float_args(count, abs, neg);
+        if n == "v_cvt_f32_f16" {
+            prefix += "float fa=float(as_type<half>(ushort(a)));";
+            if abs & 1 != 0 {
+                prefix += "fa=fabs(fa);";
+            }
+            if neg & 1 != 0 {
+                prefix += "fa=-fa;";
+            }
+        } else {
+            prefix += &float_args(count, abs, neg);
+        }
         write!(
             prefix,
             "float result=({expr})*{};",
@@ -1425,6 +1523,48 @@ fn float_args(count: usize, abs: u32, neg: u32) -> String {
 }
 
 fn packed(i: &Inst, n: &str) -> Result<String, Unsupported> {
+    if matches!(n, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+        let sel = rdna::bits(i.w0, 11, 3);
+        let half = rdna::bits(i.w1, 27, 2) | (rdna::bits(i.w0, 14, 1) << 2);
+        let abs = rdna::bits(i.w0, 8, 3);
+        let neg = rdna::bits(i.w1, 29, 3);
+        let mut out = String::new();
+        for (k, key) in ["a", "b", "c"].into_iter().enumerate() {
+            let op = i.src(k);
+            let raw = operand(i, op);
+            let value = if (half >> k) & 1 == 0 || (240..=248).contains(&op) {
+                format!("as_type<float>({raw})")
+            } else {
+                format!(
+                    "float(as_type<half>(ushort(({raw})>>{}u)))",
+                    16 * ((sel >> k) & 1)
+                )
+            };
+            writeln!(out, "float {key}={value};").unwrap();
+            if (abs >> k) & 1 != 0 {
+                writeln!(out, "{key}=fabs({key});").unwrap();
+            }
+            if (neg >> k) & 1 != 0 {
+                writeln!(out, "{key}=-{key};").unwrap();
+            }
+        }
+        out.push_str("float r=fma(a,b,c);");
+        if i.vop3_clamp() {
+            out.push_str("r=isnan(r)?0.0f:clamp(r,0.0f,1.0f);");
+        }
+        let d = i.vdst();
+        let result = match n {
+            "v_fma_mix_f32" => "as_type<uint>(r)".into(),
+            "v_fma_mixlo_f16" => format!("(v[{d}]&0xffff0000u)|uint(as_type<ushort>(half(r)))"),
+            _ => format!("(v[{d}]&65535u)|(uint(as_type<ushort>(half(r)))<<16)"),
+        };
+        writeln!(
+            out,
+            "if(enabled && ((s[126+lane/32]>>(lane%32))&1u))v[{d}]={result};"
+        )
+        .unwrap();
+        return Ok(out);
+    }
     let expr = match n {
         "v_pk_fma_f16" => "fma(a,b,c)",
         "v_pk_add_u16" => "a+b",
@@ -1679,16 +1819,15 @@ fn formatted_buffer(i: &Inst, n: &str, r: u16, d: u16) -> Result<String, Unsuppo
     let d16 = n.contains("_d16_");
     let high = n.contains("_d16_hi_");
     let typed = i.enc == Enc::Mtbuf;
-    if typed && !(1..=77).contains(&i.mtbuf_format()) {
+    if !typed {
+        return Ok(buffer_format::emit(load, count as u16, d16, high, r, d));
+    }
+    if !(1..=77).contains(&i.mtbuf_format()) {
         return Err(unsupported(i));
     }
-    let mut out = if typed {
-        format!("switch({}u){{", i.mtbuf_format())
-    } else {
-        format!("switch((s[{}]>>12)&127u){{", r + 3)
-    };
+    let mut out = format!("switch({}u){{", i.mtbuf_format());
     for id in 1..=77 {
-        if typed && id != i.mtbuf_format() as u16 {
+        if id != i.mtbuf_format() as u16 {
             continue;
         }
         let Some(f) = rdna::format::gfx10(id) else {
@@ -1777,15 +1916,7 @@ fn formatted_buffer(i: &Inst, n: &str, r: u16, d: u16) -> Result<String, Unsuppo
         }
         if load {
             for k in 0..count {
-                let value = if typed {
-                    format!("ok?vals[{k}]:0u")
-                } else {
-                    write!(out, "uint sel{k}=(s[{}]>>{})&7u;", r + 3, k * 3).unwrap();
-                    format!(
-                        "sel{k}>=4?vals[sel{k}-4]:sel{k}==1?{}u:0u",
-                        if f.num.is_float() { 0x3f800000 } else { 1 }
-                    )
-                };
+                let value = format!("ok?vals[{k}]:0u");
                 if d16 {
                     let reg = d + (k / 2) as u16;
                     let shift = if high || k % 2 == 1 { 16 } else { 0 };
