@@ -306,7 +306,10 @@ impl NativeBackend {
         // (Not a V#'s base or size, which the shim leaves dynamic: its format, type and stride.)
         let shape: Vec<Vec<u32>> = resources.iter().zip(&descriptors).filter(|(res, _)| res.kind != ResKind::Image)
             .map(|(res, d)| match (res.kind, d.as_deref()) {
-                (ResKind::Buffer, Some(&[_, w1, _, w3])) => vec![w1 >> 16, w3],
+                // (A V#'s base and size stay dynamic: its stride, format and type shape the code.)
+                (ResKind::Buffer | ResKind::ImageTable, Some(&[_, w1, _, w3])) => vec![w1 >> 16, w3],
+                // (A GLOBAL base is read from its SGPR pair at run time, as descriptor_class has it.)
+                (ResKind::Global, Some(_)) => vec![1],
                 (_, d) => d.unwrap_or(&[]).to_vec(),
             }).collect();
         let class = hash_words(shape.iter().map(Vec::as_slice));
