@@ -4,7 +4,7 @@
 //! The caller supplies the compiler's preallocated vertex-input ABI proof.
 
 use super::{regmap, reemit::{Program, State}};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock}};
 
 // Final register values of the exact unchained stock GFX12 RGBA16F
 // interpolation capture. Keep host-only policy/defaults from RADV and
@@ -311,7 +311,7 @@ const STOCK_DRAW_REGS: &[(u32, u32)] = &[
 
 /// Host target layout for the proved GFX12 RGBA16F class. The caller
 /// verifies the backing identity, format, allocation and layout before emission.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorLayout {
     /// Tight width*8-byte rows.
     Linear,
@@ -327,8 +327,7 @@ pub struct ColorTarget {
     pub layout: ColorLayout,
 }
 
-fn scissor(regs: &BTreeMap<u32, u32>, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
-    let r = |a| regs.get(&a).copied().unwrap_or(0);
+fn scissor(r: impl Fn(u32) -> u32, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
     if r(0x28200) != 0 {
         return Err("GFX12 window offset is unproved".into());
     }
@@ -376,8 +375,7 @@ fn allowed_lost(a: u32, lost: u32) -> bool {
     matches!((a, lost), (0x28814, 0x0100_0000) | (0x28830, 0x20))
 }
 
-fn validate_guest(guest: &BTreeMap<u32, u32>, target: ColorTarget, count: u32) -> Result<(), String> {
-    let r = |a| guest.get(&a).copied().unwrap_or(0);
+fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32) -> Result<(), String> {
     if matches!(target.layout, ColorLayout::Optimal64Kb)
         && ((target.width, target.height) != (1920, 540) || target.va & 0xffff != 0)
     {
@@ -456,24 +454,63 @@ pub fn preallocated_state(
     guest: &[(u32, u32)], target: ColorTarget, es: &Program, ps: &Program,
     es_bytes: u32, ps_bytes: u32, count: u32,
 ) -> Result<State, String> {
+    prepare_preallocated_draw(guest, target, count)?.bind(target, es, ps, es_bytes, ps_bytes)
+}
+
+/// Validated fixed-function state for one resolved preallocated draw.
+/// Target extent, layout and guest register proof are held through rebinding.
+#[derive(Clone)]
+pub struct PreallocatedDraw {
+    state: State,
+    target: ColorTarget,
+}
+
+/// Prepare fixed-function state from the actual guest draw. The same
+/// caller-side launch proof required by `preallocated_state` applies.
+pub fn prepare_preallocated_draw(
+    guest: &[(u32, u32)], target: ColorTarget, count: u32,
+) -> Result<PreallocatedDraw, String> {
+    prepare_observing(guest, target, count, |_| {})
+}
+
+fn prepare_observing(
+    guest: &[(u32, u32)], target: ColorTarget, count: u32, on_read: impl Fn(u32),
+) -> Result<PreallocatedDraw, String> {
     // Retain the existing guest-state admission rules for unknown registers
     // and active unsupported guest features before converting to GFX12.
     let (legacy, report) = State::from_guest(guest.iter().copied());
-    report.admit(&legacy)?;
-    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
-    validate_guest(&guest, target, count)?;
-    if es.user.len() != 12 || ps.user.len() != 4 || (es.rsrc1 & 0x3f) > 3 || (ps.rsrc1 & 0x3f) > 2 || ps.rsrc2 & !0x3e != 0
-        || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
-        || es.va & 0xff != 0 || ps.va & 0xff != 0
-        || es.va >> 40 != ps.va >> 40
-    {
-        return Err("GFX12 shader allocation or user data outside validated class".into());
+    for &(addr, ..) in &report.lost {
+        on_read(addr);
     }
+    for &(addr, _) in &report.unknown {
+        on_read(addr);
+    }
+    report.admit_with_reader(|addr| {
+        on_read(addr);
+        legacy.regs.get(&addr).copied().unwrap_or(0)
+    })?;
+    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
+    let fixed = guest.iter().filter_map(|(&addr, &value)| {
+        if host_owned(addr) {
+            return None;
+        }
+        on_read(addr);
+        Some((addr, value))
+    });
+    prepare_fixed(fixed, |addr| {
+        on_read(addr);
+        guest.get(&addr).copied().unwrap_or(0)
+    }, target, count)
+}
+
+fn prepare_fixed(
+    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32,
+) -> Result<PreallocatedDraw, String> {
+    validate_guest(r, target, count)?;
     let mut state = State::default();
     state.regs.extend(STOCK_DRAW_REGS.iter().copied());
-    let r = |a| guest.get(&a).copied().unwrap_or(0);
-    for (&a, &v) in &guest {
-        if host_owned(a) || v == 0 {
+    for (a, v) in fixed {
+        if v == 0 {
             continue;
         }
         match regmap::fields_gfx12(a, v) {
@@ -493,7 +530,7 @@ pub fn preallocated_state(
             Err(_) => return Err(format!("GFX12 unknown guest register {a:#x} = {v:#x}")),
         }
     }
-    let (lo, hi) = scissor(&guest, target.width, target.height)?;
+    let (lo, hi) = scissor(r, target.width, target.height)?;
     let tl = pair(lo[0], lo[1]);
     let br = pair(hi[0] - 1, hi[1] - 1);
     state.set(0x28180, &[0, pair(target.width, target.height)]);
@@ -530,9 +567,8 @@ pub fn preallocated_state(
         ColorLayout::Linear => (0x1000_0004, 0x0100_0000),
         ColorLayout::Optimal64Kb => (0x1000_0044, 0x0101_8000),
     };
-    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, fdcc]);
+    state.set(0x28c60, &[0, 0, 0, 0, fdcc]);
     state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
-    state.set(0x28e40, &[(target.va >> 40) as u32 & 0xff]);
     state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
     state.set(0x28018, &[0, 0x2000_0000]);
@@ -540,21 +576,128 @@ pub fn preallocated_state(
     state.set(0x28060, &[0]);
     state.set(0x28070, &[0x0070_0770]);
 
-    let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
-    state.set(0xb224, &[(es.va >> 8) as u32]);
-    state.set(0xb228, &[0x000c_0003, 12 << 1]);
-    state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
-    state.set(0xb230, &es.user);
-    state.set(0xb020, &[(ps.va >> 8) as u32]);
-    state.set(0xb028, &[0x000c_c002, 4 << 1]);
-    state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
-    state.set(0xb030, &ps.user);
-    Ok(state)
+    Ok(PreallocatedDraw { state, target })
+}
+
+const ES_USER_BASE: u32 = 0xb230;
+const PS_USER_BASE: u32 = 0xb030;
+const ES_USER_WORDS: usize = 12;
+const PS_USER_WORDS: usize = 4;
+const CB0_BASE: u32 = 0x28c60;
+const CB0_BASE_HI: u32 = 0x28e40;
+
+// Candidate exclusions come from the conversion path: host-owned words are
+// skipped by fixed-state emission, and identity copies cannot change the
+// legacy report. Removing every observed read preserves the accepted path
+// even when an omitted word is added or changes in a later draw.
+fn unobserved_host_words(reads: &[u32]) -> Vec<u64> {
+    static UNREAD: OnceLock<Vec<u64>> = OnceLock::new();
+    let mut mask = UNREAD.get_or_init(|| {
+        let mut mask = Vec::new();
+        for addr in regmap::plain_copy_addresses().filter(|&addr| host_owned(addr)) {
+            let index = (addr >> 8) as usize;
+            if mask.len() <= index {
+                mask.resize(index + 1, 0);
+            }
+            mask[index] |= 1 << (addr >> 2 & 63);
+        }
+        mask
+    }).clone();
+    for &addr in reads {
+        if let Some(word) = mask.get_mut((addr >> 8) as usize) {
+            *word &= !(1 << (addr >> 2 & 63));
+        }
+    }
+    mask
+}
+
+fn fixed_words<'a>(guest: &'a [(u32, u32)], ignored: &'a [u64]) -> impl Iterator<Item = (u32, u32)> + 'a {
+    guest.iter().copied().filter(|&(addr, _)| {
+        addr & 3 != 0 || ignored.get((addr >> 8) as usize).is_none_or(|word| *word & (1 << (addr >> 2 & 63)) == 0)
+    })
+}
+
+/// Exact fixed-state comparison for the last validated register class.
+pub struct CachedPreallocatedDraw {
+    count: u32,
+    fixed: Vec<(u32, u32)>,
+    ignored: Vec<u64>,
+    draw: Arc<PreallocatedDraw>,
+}
+
+impl CachedPreallocatedDraw {
+    pub fn prepare(guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Result<Self, String> {
+        let reads = RefCell::new(Vec::new());
+        let draw = prepare_observing(guest, target, count, |addr| reads.borrow_mut().push(addr))?;
+        let ignored = unobserved_host_words(&reads.into_inner());
+        let fixed = fixed_words(guest, &ignored).collect();
+        Ok(Self { count, fixed, ignored, draw: Arc::new(draw) })
+    }
+
+    pub fn prepared(&self) -> Arc<PreallocatedDraw> {
+        self.draw.clone()
+    }
+
+    pub fn reuse(&self, guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Option<Arc<PreallocatedDraw>> {
+        let old = self.draw.target;
+        (self.count == count
+            && (old.width, old.height, old.layout, old.va) == (target.width, target.height, target.layout, target.va)
+            && fixed_words(guest, &self.ignored).eq(self.fixed.iter().copied()))
+            .then(|| self.prepared())
+    }
+}
+
+impl PreallocatedDraw {
+    /// Bind the actual program and colour backing with the validated geometry.
+    pub fn bind(
+        &self, target: ColorTarget, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
+    ) -> Result<State, String> {
+        let alignment = match target.layout {
+            ColorLayout::Linear => 256,
+            ColorLayout::Optimal64Kb => 65536,
+        };
+        if (target.width, target.height, target.layout) != (self.target.width, self.target.height, self.target.layout)
+            || target.va % alignment != 0
+        {
+            return Err("GFX12 colour target changed since fixed-function preparation".into());
+        }
+        let es_vgprs = es.rsrc1 & 0x3f;
+        let ps_vgprs = ps.rsrc1 & 0x3f;
+        if es.user.len() != ES_USER_WORDS || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > 2 || ps.rsrc2 & !0x3e != 0
+            || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
+            || es.va & 0xff != 0 || ps.va & 0xff != 0
+            || es.va >> 40 != ps.va >> 40
+        {
+            return Err("GFX12 shader allocation or user data outside validated class".into());
+        }
+        let mut state = self.state.clone();
+        state.set(CB0_BASE, &[(target.va >> 8) as u32]);
+        state.set(CB0_BASE_HI, &[(target.va >> 40) as u32 & 0xff]);
+        let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
+        state.set(0xb224, &[(es.va >> 8) as u32]);
+        // The host program's VGPR fields are calculated at lift placement. GFX12
+        // RADV leaves the RSRC1.SGPRS field clear and encodes user data in RSRC2.
+        state.set(0xb228, &[0x000c_0000 | es_vgprs, (es.user.len() as u32) << 1]);
+        state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
+        state.set(ES_USER_BASE, &es.user);
+        state.set(0xb020, &[(ps.va >> 8) as u32]);
+        state.set(0xb028, &[0x000c_c000 | ps_vgprs, (ps.user.len() as u32) << 1]);
+        state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
+        state.set(PS_USER_BASE, &ps.user);
+        Ok(state)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unobserved_identity_copies_are_excluded() {
+        let words = [(PS_USER_BASE, 1), (CB0_BASE, 2), (0x3096c, 3), (PS_USER_BASE + 1, 4)];
+        let observed = unobserved_host_words(&[CB0_BASE]);
+        assert_eq!(fixed_words(&words, &observed).collect::<Vec<_>>(), words[1..]);
+    }
 
     #[test]
     fn captured_rgba16f_preallocated_state() {
@@ -563,6 +706,22 @@ mod tests {
         let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
         let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
         let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 6).unwrap();
+        let neutral_target = ColorTarget { va: 0, ..target };
+        let template = prepare_preallocated_draw(&guest, neutral_target, 6).unwrap();
+        let reuse = template.clone().bind(target, &es, &ps, 280, 412).unwrap();
+        assert_eq!(reuse.regs, state.regs);
+        let bad_extent = ColorTarget { width: target.width + 32, ..target };
+        assert!(template.clone().bind(bad_extent, &es, &ps, 280, 412).is_err());
+        assert!(template.bind(ColorTarget { va: target.va + 4, ..target }, &es, &ps, 280, 412).is_err());
+        assert_eq!(state.regs[&0xb228], 0x000c_0003);
+        assert_eq!(state.regs[&0xb028], 0x000c_c001);
+        let smaller_es = Program { rsrc1: 0x622c_0081, ..es.clone() };
+        let larger_ps = Program { rsrc1: 0x022c_0002, ..ps.clone() };
+        let changed = preallocated_state(&guest, target, &smaller_es, &larger_ps, 280, 412, 6).unwrap();
+        let mut expected = state.regs.clone();
+        expected.insert(0xb228, 0x000c_0001);
+        expected.insert(0xb028, 0x000c_c002);
+        assert_eq!(changed.regs, expected);
         // A dynamic smaller attachment must intersect every guest scissor
         // with its actual extent, even when the captured viewport is larger.
         let mut small_guest = guest.clone();

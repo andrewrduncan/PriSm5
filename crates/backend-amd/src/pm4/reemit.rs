@@ -149,8 +149,7 @@ impl StateCache {
     }
 }
 
-fn objprim_id_unused(host: &State) -> bool {
-    let r = |a| host.regs.get(&a).copied().unwrap_or(0);
+fn objprim_id_unused(r: impl Fn(u32) -> u32) -> bool {
     r(0x2881c) & 1 << 26 == 0 && r(0x28a98) & 1 == 0 && r(0x28810) & 0x3f == 0
 }
 
@@ -176,7 +175,11 @@ impl Report {
     /// (Dropped registers are table decisions and need no check here; DB_SHADER_CONTROL's
     /// EXEC_IF_OVERLAPPED, for one, is refused through its lost bits.)
     pub fn admit(&self, host: &State) -> Result<(), String> {
-        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(host));
+        self.admit_with_reader(|addr| host.regs.get(&addr).copied().unwrap_or(0))
+    }
+
+    pub(super) fn admit_with_reader(&self, read: impl Fn(u32) -> u32 + Copy) -> Result<(), String> {
+        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(read));
         if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !droppable(*a)) {
             return Err(format!("unknown guest register {a:#x} = {v:#x}"));
         }
