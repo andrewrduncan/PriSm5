@@ -78,6 +78,10 @@ impl GpuBuf {
         }
         let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
         let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_reservation(size), 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
+        // DS_NATIVE_BUF_LOG=1: each buffer's VA span (to name the buffer a VM fault lands past).
+        if r == 0 && std::env::var("DS_NATIVE_BUF_LOG").as_deref() == Ok("1") {
+            eprintln!("native buf {va:#x}..{:#x} ({size:#x}, exec {exec}) at {}", va + size, std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("backend_amd::") && !l.contains("queue::GpuBuf")).take(3).map(str::trim).collect::<Vec<_>>().join(" < "));
+        }
         if r != 0 {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("amdgpu_va_range_alloc: {}", drm::errno_text(r)));
