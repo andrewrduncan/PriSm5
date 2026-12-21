@@ -3061,6 +3061,9 @@ pub struct Image {
     checked_frame: u64,
     /// Generation of its last binding as a storage image (see `Images::write_seq`).
     write_gen: u64,
+    /// This allocation has also been written through an attachment, copy or guest overwrite.
+    /// Storage binding generations alone cannot order those writes.
+    unsequenced_write: bool,
     /// Block-compressed textures: generation of the block view last copied
     /// in (see `take_block_copies`).
     block_gen: u64,
@@ -5515,6 +5518,26 @@ fn native_sample_colour_current(img: &Image) -> bool {
         && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export || c.sampled_export_gfx12 && k.width == 1920 && k.height == 540)
 }
 
+/// Storage binding generations cannot order a backing that was also written
+/// by an attachment, copy, clear or guest overwrite.
+#[cfg(target_os = "linux")]
+fn native_storage_generation(img: &Image) -> bool {
+    img.gpu_written && !img.overwritten && img.source.is_none() && img.write_gen != 0
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
+        && !is_depth(img.key.format) && !img.unsequenced_write
+}
+
+#[cfg(target_os = "linux")]
+fn native_overlap_ordered(sample: &Image, other: &Image) -> bool {
+    native_storage_generation(sample) && native_storage_generation(other)
+        && sample.image != other.image && sample.write_gen > other.write_gen
+        // A mixed initialized/stored mip chain is safe to sample directly, but
+        // its latest binding does not prove every sampled mip newer than an alias.
+        && sample.mip_gens.len() == sample.key.levels as usize
+        && sample.mip_gens.iter().all(|&generation| generation == sample.write_gen)
+}
+
 #[cfg(target_os = "linux")]
 fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -5901,6 +5924,8 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         ranges.push(super::vk::image_export::ExternalRange::colour(img.image, key.levels, key.layers));
         colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span });
     }
+    let mut older_overlap_count = 0;
+    let mut older_overlap = None;
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
@@ -5926,16 +5951,25 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         if dropped(&sample.key) != 0 { return Err("sample dropped"); }
         if colors.iter().any(|target| overlaps(target.key.base, target.span)) { return Err("sample target guest overlap"); }
         if let Some(other) = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) {
-            // Record only the first few conflicts: guest and host allocation sizes can differ.
-            static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} write gen {} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x} write gen {} overwritten {}",
-                    colors.first().map_or(0, |t| t.key.base), colors.first().map_or(0, |t| t.span), sample.key.base, sample.key.format, sample.key.width, sample.key.height,
-                    sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, tex.write_gen, stencil,
-                    other.key.base, other.key.format, other.key.width, other.key.height, other.key.layers,
-                    other.key.levels, other.span, other.bytes, other.write_gen, other.overwritten);
+            // Storage generations do not order attachment writes. Refuse if either
+            // allocation has ever been bound as an attachment, or if the preceding
+            // batch has unfinished work. The held cache guard excludes live leases.
+            if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
+            if sample.depth.is_some() || sample.source.is_some() || !native_storage_generation(tex)
+                || im.lookup(&requested, false).map(|(key, _)| key) != Some(sample.key)
+                || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
+                    && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
+                        || i.gpu_written && !native_overlap_ordered(tex, i))) {
+                static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.span.max(other.bytes), other.write_gen, other.unsequenced_write);
+                }
+                return Err("sample overlaps another GPU owned image");
             }
-            return Err("sample overlaps another GPU owned image");
+            older_overlap_count += 1;
+            if older_overlap.is_none() {
+                older_overlap = Some((sample.key, tex.write_gen, other.key, other.write_gen));
+            }
         }
         if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) { return Err("sample remapped"); }
         match sample.source {
@@ -6229,6 +6263,14 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
+    if let Some((key, generation, other, other_generation)) = older_overlap {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
+        let total = previous + older_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        }
+    }
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, cache, repage, finished: false }) })
 }
 
@@ -6432,7 +6474,7 @@ impl DrawTargetsExport {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, color.key, color.backing.id)?;
+                mark_native_written(im, color.key, color.backing.id, false)?;
             }
         }
         if let Some(depth) = &data.depth_lease {
@@ -6440,7 +6482,7 @@ impl DrawTargetsExport {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id)?;
+                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
             }
         }
         if written {
@@ -6490,14 +6532,14 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         if depth_changed {
             if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
         } else {
-            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id)?;
+            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id, false)?;
         }
     }
     let storage_changed = complete_native_storage(im, &lease.storage, &lease.storage_backings)?;
     if color_changed {
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
-        mark_native_written(im, lease.key, lease.backing.id)?;
+        mark_native_written(im, lease.key, lease.backing.id, false)?;
         if let Some(meta) = lease.dcc_meta { im.mark_native_dcc_unknown(lease.key, meta); }
     }
     super::vk::image_export::note_native_write();
@@ -6533,7 +6575,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
                 img.native_source_gen = None;
                 im.keep_borrowed(&storage.key);
             }
-            mark_native_written(im, storage.key, backing.id)?;
+            mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
             let generation = im.write_seq;
             let img = im.map.get_mut(&storage.key).unwrap();
@@ -6547,9 +6589,12 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
 }
 
 #[cfg(target_os = "linux")]
-fn mark_native_written(im: &mut Images, key: ImageKey, id: u64) -> Result<(), String> {
+fn mark_native_written(im: &mut Images, key: ImageKey, id: u64, ordered_storage_write: bool) -> Result<(), String> {
     let image = im.map.get_mut(&key).filter(|img| img.mem.export_id() == Some(id)).ok_or("native image allocation no longer current")?;
     if !image.gpu_written || image.overwritten { return Err("native image ownership changed during handoff".into()); }
+    // Attachment writes do not advance the storage sequence, even if an
+    // uncommon caller did not prepare the target through surface_image.
+    if !ordered_storage_write { image.unsequenced_write = true; }
     image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     im.gpu_bases.insert(key.base);
     im.index_owned(key);
@@ -9400,7 +9445,10 @@ impl Images {
     /// mips) with one color value (diagnosis: `fillimg`; experiments with
     /// GPU-written inputs). Returns how many images.
     pub fn fill_at(&mut self, base: u64, value: f32) -> usize {
-        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
+        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            if !is_depth(i.key.format) { i.unsequenced_write = true; }
+            (i.image, i.key)
+        }).collect();
         for (image, k) in &imgs {
             if is_depth(k.format) {
                 continue;
@@ -9553,7 +9601,10 @@ impl Images {
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
     pub fn clear_at(&mut self, base: u64) -> usize {
-        let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
+        let images: Vec<(hal::Image, hal::Format)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            i.unsequenced_write = true;
+            (i.image, i.key.format)
+        }).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| {
                 let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
@@ -10569,6 +10620,7 @@ impl Images {
         });
         if let Some(i) = self.map.get_mut(&into) {
             i.gpu_written = true;
+            i.unsequenced_write = true;
             i.write_gen = i.write_gen.max(prev.write_gen);
         }
         self.gpu_bases.insert(into.base);
@@ -10613,7 +10665,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -10714,6 +10766,7 @@ impl Images {
         }
         let Some(img) = self.map.get_mut(&key).filter(|i| i.span > 0) else { return false };
         img.overwritten = true;
+        img.unsequenced_write = true;
         self.overwritten_keys.insert(key);
         self.marked_only.remove(&key);
         self.pending_change += 1;
@@ -10817,7 +10870,7 @@ impl Images {
             None => {
                 let Ok((image, mem, bytes)) = self.create_texture(key, true) else { return Some(false) };
                 self.to_general(image, key.format);
-                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             }
             Some((k, "exact")) if k == key && dropped(&key) == 0 && !self.refreshing.contains_key(&key) => {
                 let Some(img) = self.map.get_mut(&key).filter(|i| !i.gpu_written && i.gpu_parts.is_empty()) else { return None };
@@ -11045,7 +11098,9 @@ impl Images {
         if PLACED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
         }
-        let Some(dst) = self.map.get(k).map(|i| i.image).filter(|_| keep) else { return };
+        let Some(img) = self.map.get_mut(k).filter(|_| keep) else { return };
+        img.unsequenced_write = true;
+        let dst = img.image;
         self.one_shot(|cmd| {
             let cmd = hal::Cmd::raw(cmd);
             let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -11166,9 +11221,13 @@ impl Images {
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
-    pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+    pub fn depth_copied_back(&mut self, c: &DepthCopy, feed: &ImageKey) {
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
+        }
+        // The copied color feed is written outside its storage-bind generation.
+        if let Some(i) = self.map.get_mut(feed).filter(|i| i.image == c.dst) {
+            i.unsequenced_write = true;
         }
         depth_side_changed(c.key.base);
     }
@@ -11520,6 +11579,7 @@ impl Images {
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 img.overwritten = true;
+                img.unsequenced_write = true;
                 self.overwritten_keys.insert(*k);
                 self.pending_change += 1;
                 self.pending_overwrites += 1;
@@ -11928,7 +11988,7 @@ impl Images {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             NEW_ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -11956,7 +12016,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -12021,7 +12081,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -12135,6 +12195,7 @@ impl Images {
                 let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
                 if !img.overwritten {
                     img.overwritten = true;
+                    img.unsequenced_write = true;
                     self.overwritten_keys.insert(k);
                     self.pending_change += 1;
                     self.pending_overwrites += 1;
@@ -12242,6 +12303,7 @@ impl Images {
             }
             self.unplace(&k, false, "cleared by a fill");
             let Some(img) = self.map.get_mut(&k) else { continue };
+            img.unsequenced_write = true;
             if img.overwritten {
                 img.overwritten = false;
                 self.overwritten_keys.remove(&k);
@@ -13463,7 +13525,7 @@ impl Images {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
             self.to_general_as(image, key.format, first);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
@@ -13495,6 +13557,7 @@ impl Images {
             gpu_images_changed(6);
         }
         img.gpu_written = true;
+        img.unsequenced_write = true;
         self.gpu_bases.insert(k.base);
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
@@ -13626,6 +13689,7 @@ impl Images {
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
+        img.unsequenced_write = true;
         let vkey = (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
         if let Some(&v) = img.views.get(&vkey) {
             return Ok(v);
@@ -15158,7 +15222,7 @@ mod refresh_completion_tests {
         im.refreshing.insert(key, wait.clone());
         im.map.insert(key, Image {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
-            hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
+            hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
             gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
             writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
@@ -15269,6 +15333,32 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 mod export_lease_tests {
     use super::*;
 
+    #[test]
+    fn unordered_native_writes_prevent_overlap_admission() {
+        use ash::vk::Handle;
+        let image = |handle, generation| Image {
+            image: hal::Image::from_raw(handle), key: ImageKey { base: 0, format: hal::Format::R8G8_UNORM, width: 160, height: 90, layers: 1, levels: 1, ty3d: false, cube: false },
+            views: Default::default(), gpu_written: true, source: None, hashes: None, checked_frame: 0,
+            write_gen: generation, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: vec![generation], span: 65536, layout: None, overwritten: false, writer: 0,
+            source_gen: None, native_source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 36864, used: UseStamp::new(0),
+        };
+        let mut sampled = image(1, 10);
+        let mut older = image(2, 9);
+        assert!(native_overlap_ordered(&sampled, &older));
+        assert!(!native_overlap_ordered(&older, &sampled));
+        sampled.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.unsequenced_write = false;
+        older.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        older.unsequenced_write = false;
+        sampled.key.levels = 4;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.key.levels = 1;
+        sampled.image = older.image;
+        assert!(!native_overlap_ordered(&sampled, &older));
+    }
+
     fn prepare() -> u64 {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
@@ -15361,7 +15451,7 @@ mod export_lease_tests {
                 let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
             });
-            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
             im.gpu_bases.insert(k.base);
             im.index_owned(k);
         });
@@ -15701,7 +15791,7 @@ mod export_lease_tests {
         with(|im| {
             let (image, mem, bytes) = super::super::vk::image_export::linear_rgba16f_test_image(super::super::vk::ctx()).unwrap();
             im.to_general(image, key.format);
-            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 3, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 3, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
             im.gpu_bases.insert(key.base);
             im.index_owned(key);
         });
@@ -15826,6 +15916,90 @@ mod export_lease_tests {
             assert_eq!(bytes.len(), width as usize * height as usize * 2);
             assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn overlapping_storage_sample_ownership() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut array = Tsharp::decode(&[0x038c4f00, 0x44700000, 0x001dc035, 0xd1b00fac, 0x47, 0x00700000, 0, 0]);
+        array.base = base;
+        let mut sample_tex = Tsharp::decode(&[0x038d0d00, 0xc0e00000, 0x00164027, 0x91b0022c, 0, 0x00700000, 0, 0]);
+        sample_tex.base = base + 0xbe0000;
+        let span = guest_size(&array).unwrap().next_multiple_of(crate::mem::PAGE);
+        assert_eq!(span, 0x1200000);
+        assert_eq!(guest_size(&sample_tex).unwrap().next_multiple_of(crate::mem::PAGE), 0x10000);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "overlapping storage sample test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        let array_key = Images::key_of(&array).unwrap();
+        let sample_key = Images::key_of(&sample_tex).unwrap();
+        let write_storage = |tex: &Tsharp, dim: hal::ViewDim, layers: u32, color: [f32; 4]| {
+            with(|im| {
+                let (_, image, _) = im.view_full(tex, true, 0, Some(dim), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                let img = &im.map[&Images::key_of(tex).unwrap()];
+                assert!(img.gpu_written && img.source.is_none());
+                assert_eq!(img.mip_gens, [img.write_gen]);
+                img.write_gen
+            })
+        };
+        let first = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 1.0, 0.0, 0.0]);
+        let second = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
+        assert!(second > first);
+        with(|im| {
+            assert_ne!(im.map[&array_key].image, im.map[&sample_key].image);
+            assert!(im.map[&array_key].gpu_written && !im.map[&array_key].overwritten);
+            assert_eq!(im.map[&array_key].span, span);
+        });
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert_eq!(lease.sampled_backings.len(), 1);
+        assert_eq!(lease.sampled_backings[0].id, sample.id);
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.pending_clears.remove(&array_key); });
+        let third = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 0.0, 1.0, 0.0]);
+        assert!(third > second);
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        let (_, bytes) = with(|im| im.diagnostic_read(sample_key, 0, 0, true, false)).unwrap();
+        assert_eq!(bytes.len(), 160 * 90 * 2);
+        assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
+        let fourth = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
+        assert!(fourth > third);
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        // The adjacent captured RG8 producer also overlaps the array, but not the first RG8 image.
+        let second_tex = Tsharp { base: sample_tex.base + 0x10000, ..sample_tex };
+        assert!(write_storage(&second_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]) > fourth);
+        let adjacent = prepare_native_sample(&second_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.fill_at(second_tex.base, 0.25)), 1);
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.err(), Some("sample overlaps another GPU owned image"));
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        // A prior attachment bind is a sticky exclusion even without a cached attachment view.
+        with(|im| {
+            let surface = Surface { base, format: array_key.format, width: array_key.width, height: array_key.height, layers: array_key.layers, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), array_key);
+            assert!(im.map[&array_key].unsequenced_write);
+        });
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
     }
 
     #[test]
