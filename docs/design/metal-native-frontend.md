@@ -358,3 +358,49 @@ scale, compared with 2.27–5.27 between baseline runs. The largest mean differe
 in a 60x45 block was 21.84 across arms and 21.33 across a pair of clean baseline
 runs from the first A/B. The sampled pictures showed comparable variation. These
 captures sample the scene at discrete times. The PNGs were deleted after comparison.
+
+## Metal page-table reads from V# snapshots (round 2)
+
+The round 1 census found that 455,794 of 788,727 V# comparisons changed (57.8%).
+A raw V# contributes a base, stride and range to the generated buffer access. Typed
+buffer operations also depend on format and component selection. The CPU continues
+to use the descriptor's range for import validation and write ordering.
+
+`DS_GPU_VSHARP=1` is opt-in on Metal with `DS_GPU_PERDRAW=1`, which enables the
+draw cache. A selected shader reads the four V# dwords from the draw's SGPR upload,
+decodes the descriptor and looks up the data address through the GPU page table.
+The stage keeps its normal bindings for other resources. The experiment selects
+read-only raw dword loads whose bounded ranges fit within a single import and whose
+normal bindings already read the guest bytes in place. It keeps the existing
+placement path for buffers that may need a data snapshot, copy or shadow.
+
+A draw snapshots the V# itself because a later title write can replace the descriptor
+before the shader executes. The experiment still resolves and checks each descriptor
+on the CPU before choosing a shader variant. It therefore measures replacing the Metal
+buffer binding with a GPU page-table lookup while retaining the existing descriptor
+capture and hazard model. Removing those CPU reads requires a lifetime guarantee for
+the descriptor bytes and the ranges they can name.
+
+Two runs per arm used the 720p MetalFX gameplay save and the same release binary,
+in off/on/on/off order. Both arms enabled `DS_GPU_PERDRAW` and `DS_DRAW_CACHE`.
+Each 45-second FPS window preceded a separate 10-second `cpu-profile-now` window.
+
+| `DS_GPU_VSHARP` | Gameplay FPS | `gpu-gfx` thread CPU (ms/flip) | Draw-stage cache hits | GPU V# bindings |
+|---|---:|---:|---:|---:|
+| Off | 36.6 / 37.0 | 20.55 / 20.28 | 113,788 / 859,706 (13.24%) | 0 / 2,499,987 |
+| On | 36.2 / 36.0 | 20.28 / 20.11 | 111,463 / 856,986 (13.01%) | 161,925 / 2,441,669 (6.63%) |
+
+Binding counts cover resolved draw V# resources on `gpu-gfx` during the profile
+windows. Mean thread CPU fell by 0.22 ms/flip and mean FPS moved from 36.8 to 36.1.
+Shader preparation self time was 2.27–2.33 ms/flip off and 2.24–2.27 on. Resource
+binding was 2.11–2.13 off and 2.07–2.11 on. The differences are small relative to
+run variation and the stage-cache hit rate stayed close to 13%. The experiment
+leaves CPU-side descriptor preparation on the critical path.
+
+The local picture comparison used three gameplay frames per run at 480x270. Across
+arms, mean absolute RGB differences were 1.87–6.63 on a 0–255 scale, compared with
+4.44–7.20 between baseline runs. The largest mean difference in a 60x45 block was
+22.70 across arms and 23.13 between baseline runs. The sampled frames were consistent
+with baseline variation. These still frames cover discrete points in time. The
+reported page-table miss counter stayed at zero in the enabled runs. All twelve
+comparison PNGs were deleted.
