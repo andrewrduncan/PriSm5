@@ -365,7 +365,7 @@ fn inventory(src: &Path, member: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn difftest(a: &[String]) -> Result<(), String> {
     let src = Path::new(&a[0]);
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|p| a.get(p + 1)).cloned();
@@ -414,7 +414,7 @@ fn difftest(a: &[String]) -> Result<(), String> {
 
 /// `recomp fntest <game> [--module M] [--limit N] [--states N] [--seed N] [--only ADDR]`:
 /// whole functions of a module run translated and under x86, compared.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn fntest(a: &[String]) -> Result<(), String> {
     let src = Path::new(&a[0]);
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|p| a.get(p + 1)).cloned();
@@ -441,14 +441,14 @@ fn fntest(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn fntest(_: &[String]) -> Result<(), String> {
-    Err("fntest runs on arm64".into())
+    Err("fntest runs on arm64 macOS".into())
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn difftest(_: &[String]) -> Result<(), String> {
-    Err("difftest runs on arm64".into())
+    Err("difftest runs on arm64 macOS".into())
 }
 
 /// `recomp lift <hex bytes> [rip]`: one instruction's translation, disassembled (all flags live).

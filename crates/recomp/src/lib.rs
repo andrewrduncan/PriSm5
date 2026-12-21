@@ -7,7 +7,9 @@
 
 pub mod a64;
 pub mod cache;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod difftest;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod exec;
 pub mod state;
 pub mod image;
@@ -18,10 +20,13 @@ pub mod interp;
 pub mod inventory;
 pub mod translate;
 pub mod patches;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod rt;
+#[cfg(target_os = "macos")]
 pub mod dirty;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod fntest;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod native;
 
 #[path = "../../runtime/src/ehframe.rs"]

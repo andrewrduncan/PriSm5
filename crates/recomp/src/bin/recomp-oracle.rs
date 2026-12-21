@@ -1,5 +1,5 @@
 //! The x86 side of the instruction tests: an x86-64 process that runs one instruction on a given
-//! state and reports the state after it. Built for x86_64 (on a Mac it runs under Rosetta).
+//! state and reports the state after it. On macOS, the x86_64 binary can run under Rosetta.
 //!
 //! Requests on stdin, one at a time, each led by its kind (a byte):
 //! - 0, an instruction: the instruction (1 length byte, 15 bytes, encoded for [`TEST_RIP`]), a
@@ -22,18 +22,18 @@
 //!
 //! `fs_base` is not applied.
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 fn main() {
-    eprintln!("recomp-oracle runs x86-64 code: build it for an x86_64 target");
+    eprintln!("recomp-oracle uses the macOS x86_64 signal ABI: build it for x86_64-apple-darwin");
     std::process::exit(2);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 fn main() {
     oracle::main();
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod oracle {
     use iced_x86::{BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, MemoryOperand, Register};
     use recomp::state::{Cpu, FN_IMAGE, FN_IMPORT, FN_WINDOW, FN_WINDOW_SIZE, TEST_MEM, TEST_MEM_SIZE, TEST_RIP, off};
