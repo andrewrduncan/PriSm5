@@ -348,6 +348,10 @@ impl NativeBackend {
                 }
             };
         });
+        if result.is_err() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            let mem = GuestTexture::decode(plain).gfx11_data_range();
+            eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
+        }
         let (image, hash) = result?;
         let mut t = self.table.lock().unwrap();
         t.stats[1] += 1;
