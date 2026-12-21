@@ -556,7 +556,25 @@ impl NativeBackend {
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
-            match self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes) {
+            let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
+            let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            if standalone && result.is_ok() {
+                // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
+                let vm = self.queues.vm();
+                let new = |v: &Option<Vec<(u64, u64)>>, m: Option<usize>| v.as_ref().map_or(&[][..], |v| &v[m.unwrap_or(v.len()).min(v.len())..]).to_vec();
+                let mut spans = new(&access.reads, spans_mark.0);
+                spans.extend(new(&access.writes, spans_mark.1));
+                spans.extend(out[mark..].iter().filter_map(|e| item_span(&e.item)));
+                if let Some((a, n)) = outside_vm(&spans, |a, n| vm.gpu_live(a, n)) {
+                    for (v, m) in [(&mut access.reads, spans_mark.0), (&mut access.writes, spans_mark.1)] {
+                        if let (Some(v), Some(m)) = (v.as_mut(), m) {
+                            v.truncate(m);
+                        }
+                    }
+                    result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
+                }
+            }
+            match result {
                 Ok(()) => {}
                 Err(e) if standalone => {
                     out.truncate(mark);
@@ -1058,6 +1076,22 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
     }
 }
 
+/// The guest memory a CP item writes or waits on.
+fn item_span(item: &Item) -> Option<(u64, u64)> {
+    match item {
+        Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
+        Item::LabelWrite { va, wide, .. } => Some((*va, if *wide { 8 } else { 4 })),
+        Item::LabelWait { va, .. } => Some((*va, 4)),
+        Item::Timestamp { va } => Some((*va, 8)),
+        _ => None,
+    }
+}
+
+/// The first span that is not live in the VM (`live`), if any; empty spans are ignored.
+fn outside_vm(spans: &[(u64, u64)], live: impl Fn(u64, u64) -> bool) -> Option<(u64, u64)> {
+    spans.iter().copied().find(|&(a, n)| n != 0 && !live(a, n))
+}
+
 /// For packets nothing models (A24): the opcode or private operation, as a word the skip table keeps
 /// (`skip_class` drops numbers and 0x words), so each gets its own row.
 fn packet_name(op: &Op, opcode: u32) -> String {
@@ -1549,6 +1583,19 @@ mod access_tests {
         assert_ne!(skip_class(&packet_name(&Op::Unknown { private: None }, 0x10)), skip_class(&packet_name(&Op::Unknown { private: None }, 0x11)));
         assert_eq!(packet_name(&Op::Unknown { private: Some(0x2a) }, 0), " (private operation 2ah)");
         assert_eq!(packet_name(&Op::Nop, 0x10), "");
+    }
+
+
+    #[test]
+    fn a_node_touching_memory_outside_the_live_vm_is_found() {
+        let live = |a: u64, n: u64| a >= 0x1000 && a + n <= 0x9000;
+        assert_eq!(outside_vm(&[(0x1000, 0x100), (0x8000, 0x1000)], live), None);
+        assert_eq!(outside_vm(&[(0x1000, 0x100), (0x8f00, 0x200)], live), Some((0x8f00, 0x200)));
+        assert_eq!(outside_vm(&[(0, 4)], live), Some((0, 4)), "a null address");
+        assert_eq!(outside_vm(&[(0, 0)], live), None, "nothing touched");
+        assert_eq!(item_span(&Item::LabelWait { va: 0x2000, reference: 1, mask: !0, cmp: crate::pm4::Cmp::Equal, writer: None }), Some((0x2000, 4)));
+        assert_eq!(item_span(&Item::WriteData { va: 0x2000, data: vec![1, 2, 3] }), Some((0x2000, 12)));
+        assert_eq!(item_span(&Item::Barrier), None);
     }
 
 }
