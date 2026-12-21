@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PROGRAM_CHECK_NS: AtomicU64 = AtomicU64::new(0);
+static PROGRAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
 static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, PairVerification>>> = Mutex::new(None);
 
@@ -54,6 +56,7 @@ struct CodePair {
     targets: Vec<(u32, u32, u32, u64, u32)>,
     count: u32,
     optimal: bool,
+    native_codes: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 impl CodePair {
@@ -72,8 +75,110 @@ impl CodePair {
             targets: d.targets.clone(),
             count: d.count,
             optimal,
+            native_codes: None,
         }
     }
+}
+
+/// The narrowly qualified title pair uses direct user-data V# descriptors. Keep
+/// all non-address bits, including bounds and flags; only the checked base is
+/// relocatable. Never key a certificate on the actual vertex or constant bytes.
+fn direct_buffer_class(stage: &StageIn, expected: &[(u32, u32, u32)]) -> Result<Vec<[u32; 4]>, String> {
+    let buffers: Vec<_> = stage.buffers.iter().flatten().copied().collect();
+    if buffers.len() != expected.len() || stage.buffers.len() != expected.len() || stage.user.len() < expected.len() * 4 {
+        return Err("GFX12 program certificate descriptor count or user layout".into());
+    }
+    buffers.iter().zip(expected).enumerate().map(|(i, (raw, &(stride, flags, min_records)))| {
+        if raw[1] & 0xffff_0000 != stride << 16 || raw[3] != flags || raw[2] < min_records
+            || &stage.user[i * 4..i * 4 + 4] != raw.as_slice() {
+            return Err("GFX12 program certificate descriptor class or direct user data".into());
+        }
+        Ok([0, raw[1] & 0xffff_0000, raw[2], raw[3]])
+    }).collect()
+}
+
+pub(super) fn program_cert_candidate(d: &DrawIn) -> bool {
+    program_cert_enabled() && program_class(d)
+}
+
+fn program_class(d: &DrawIn) -> bool {
+    matches!(d.targets.as_slice(), [(0, 0x0004_0730, 0x01df_c21b, _, 0)])
+        && !d.depth && d.index.is_none() && d.instances == 1 && matches!(d.count, 4 | 6)
+        && d.es.launch.rsrc1 == 0x622c_0082 && d.es.launch.rsrc2 == 0x0003_0010
+        && d.ps.launch.rsrc1 == 0x022c_0001 && d.ps.launch.rsrc2 == 8 && d.es.launch.wave == 64 && d.ps.launch.wave == 64
+        && crate::gpu::shaders::hash_words(&d.es.words) == 0xcf3e_c277_e3eb_7581
+        && crate::gpu::shaders::hash_words(&d.ps.words) == 0xf43d_4ec2_d32b_aa7d
+}
+
+fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -> Result<CodePair, String> {
+    if optimal || !program_cert_candidate(d)
+        || es.attribute_ring != Some(backend_amd::program::AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 }) {
+        return Err("GFX12 program pair outside certified shader or target class".into());
+    }
+    let es_class = direct_buffer_class(&d.es, &[(12, 0x0004_a3ac, d.count), (4, 0x0003_8fac, d.count)])?;
+    let ps_class = direct_buffer_class(&d.ps, &[(16, 0x0004_dfac, 1)])?;
+    let mut es_user: Vec<_> = es_class.iter().flatten().copied().collect();
+    let mut ring = attr_ring_descriptor(0, 0xa80000);
+    ring[1] |= 16 << 16; // same one-parameter host ring layout as place()
+    es_user.extend(ring);
+    let ps_user: Vec<_> = ps_class.iter().flatten().copied().collect();
+    let es_program = Program { va: 0, rsrc1: (d.es.launch.rsrc1 & !0x3f) | (es.vgprs.max(1) - 1) / 4,
+        rsrc2: 0x0003_0018, user: es_user.clone() };
+    let ps_program = Program { va: 0, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | (ps.vgprs.max(1) - 1) / 4,
+        rsrc2: d.ps.launch.rsrc2, user: ps_user.clone() };
+    let state = preallocated_state(&d.regs, ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear },
+        &es_program, &ps_program, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
+    let mut key = CodePair::new(d, false);
+    key.es_buffers = es_class.into_iter().map(Some).collect();
+    key.ps_buffers = ps_class.into_iter().map(Some).collect();
+    key.es_user = es_user;
+    key.ps_user = ps_user;
+    key.regs = state.regs.into_iter().collect();
+    key.targets[0].3 = 0;
+    key.native_codes = Some((es.code.clone(), ps.code.clone()));
+    Ok(key)
+}
+
+/// Recheck the emitted register state, clearing only its validated relocations.
+/// In particular, all descriptor non-address bits and every raster register
+/// must match the state the certificate actually compared.
+fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
+    let mut regs = state.regs.clone();
+    for addr in [0x28c60, 0x28e40, 0xb224, 0xb020, 0xb230, 0xb240, 0xb030, 0xb250] {
+        *regs.get_mut(&addr).ok_or("GFX12 certificate missing relocated register")? = 0;
+    }
+    for addr in [0xb234, 0xb244, 0xb034, 0xb254] {
+        *regs.get_mut(&addr).ok_or("GFX12 certificate missing descriptor address high")? &= 0xffff_0000;
+    }
+    if !regs.iter().map(|(&a, &v)| (a, v)).eq(key.regs.iter().copied()) {
+        return Err("GFX12 effective host state differs from program certificate".into());
+    }
+    Ok(())
+}
+
+fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColourTarget, mapping: &crate::mem::MappingRead) -> Result<Vec<(u64, u64)>, String> {
+    let (base, span) = target.guest_range();
+    let target_end = base.checked_add(span).ok_or("GFX12 target span overflow")?;
+    let mut reads = Vec::with_capacity(3);
+    for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
+        let v = crate::gpu::desc::Vsharp::decode(raw);
+        let size = v.extent();
+        let end = disjoint_program_read(v.base, size, base, target_end)?;
+        if !mapping.find(v.base).is_some_and(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
+            || mapping.phys_run(v.base, size).is_none() {
+            return Err("GFX12 program descriptor range is unmapped or overlaps colour target".into());
+        }
+        reads.push((v.base, size));
+    }
+    Ok(reads)
+}
+
+fn disjoint_program_read(base: u64, size: u64, target_base: u64, target_end: u64) -> Result<u64, String> {
+    let end = base.checked_add(size).ok_or("GFX12 descriptor range overflow")?;
+    if base == 0 || size == 0 || (base < target_end && target_base < end) {
+        return Err("GFX12 program descriptor is empty or overlaps colour target".into());
+    }
+    Ok(end)
 }
 
 fn note_skipped(why: &str) {
@@ -268,6 +373,11 @@ fn reverify_every() -> u64 {
     *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+pub(super) fn program_cert_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_NATIVE_GFX_GFX12_PROGRAM_CERT").ok().as_deref() == Some("1"))
+}
+
 fn verify_fill() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_FILL").ok().as_deref() == Some("1"))
@@ -292,7 +402,8 @@ pub(super) fn prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let bytes = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let span = tiling::layout((attrib3 >> 14) & 31, bytes.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
-    d.colour_target = Some(images::prepare_native_colour_target(surface, span)?);
+    d.colour_target = Some(if program_cert_candidate(d) { images::prepare_native_colour_program_target(surface, span)? }
+        else { images::prepare_native_colour_target(surface, span)? });
     Ok(())
 }
 
@@ -331,7 +442,33 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         _ => return Err("GFX12 target layout outside calibrated class".into()),
         }
     };
-    let pair = replacement.then(|| CodePair::new(d, optimal));
+    let program_cert = program_cert_enabled();
+    let mut precondition_ns = 0u64;
+    let first_check = program_cert.then(Instant::now);
+    if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
+        return Err("GFX12 program certification requires first and 1-in-8 sampled verification".into());
+    }
+    if program_cert {
+        // FE2 scatters ordinary writes to guest pages at batch completion.
+        // Refuse other buffer mirrors and pending writes before acquiring the
+        // mapping or image-cache guards; the sealed lease rechecks completion.
+        if crate::gpu::homes::any() || crate::gpu::resident::mirror_mode() {
+            return Err("GFX12 program certificate requires current guest buffers without homes or resident mirror".into());
+        }
+        for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
+            let v = crate::gpu::desc::Vsharp::decode(raw);
+            let size = v.extent();
+            if size == 0 || v.base.checked_add(size).is_none() || crate::gpu::exec::pending_writes(v.base, size).is_some() {
+                return Err("GFX12 program buffer has pending writes or invalid range".into());
+            }
+        }
+    }
+    if let Some(start) = first_check { precondition_ns += start.elapsed().as_nanos() as u64; }
+    let prepared_programs = if program_cert { Some((stage(m, &d.es, &d.regs)?, stage(m, &d.ps, &d.regs)?)) } else { None };
+    let key_check = program_cert.then(Instant::now);
+    let pair = if let Some((es, ps)) = &prepared_programs { Some(program_pair(d, es, ps, optimal)?) }
+        else { replacement.then(|| CodePair::new(d, optimal)) };
+    if let Some(start) = key_check { precondition_ns += start.elapsed().as_nanos() as u64; }
     let root = if let Some(pair) = &pair {
         // A live replacement is certified by K successful comparisons of
         // this exact draw in this process. A sentinel comparison is followed
@@ -371,8 +508,10 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let identity = format!("ES {} PS {}", stage_identity(&d.es), stage_identity(&d.ps));
     let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
     let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
-    let es = stage(m, &d.es, &d.regs)?;
-    let ps = stage(m, &d.ps, &d.regs)?;
+    let (es, ps) = match prepared_programs {
+        Some(programs) => programs,
+        None => (stage(m, &d.es, &d.regs)?, stage(m, &d.ps, &d.regs)?),
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
     // Each verifier access uses the same deadline and exact prepared token.
     // No lock from that access is held while setting up the native lease.
@@ -400,6 +539,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if target_base != base || span < expected_span || mapping.phys_run(base, span).is_none() {
             return Err("guest colour target span is not mapped".into());
         }
+        let mapping_check = program_cert.then(Instant::now);
+        let program_reads = if program_cert { Some(check_program_buffer_mappings(d, target, &mapping)?) } else { None };
         if replacement {
             // The graphics census caches code by address. A replacement must still
             // use the bytes currently mapped for this draw, before native submission.
@@ -418,9 +559,10 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
                 }
             }
         }
-        Ok((g, es_p, ps_p, mapping))
+        if let Some(start) = mapping_check { precondition_ns += start.elapsed().as_nanos() as u64; }
+        Ok((g, es_p, ps_p, mapping, program_reads))
     })();
-    let (mut g, es_p, ps_p, mapping) = match prepared {
+    let (mut g, es_p, ps_p, mapping, program_reads) = match prepared {
         Ok(v) => v,
         Err(e) => {
             if let Some(typed) = &typed { typed.restore_pre_submit(&e)?; }
@@ -439,6 +581,11 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         }
     };
     let prepared = (|| -> Result<_, String> {
+        if let Some(reads) = &program_reads {
+            let start = Instant::now();
+            lease.program_buffer_reads_current(reads)?;
+            precondition_ns += start.elapsed().as_nanos() as u64;
+        }
         if expected_backing.is_some_and(|id| id != lease.backing.id) {
             return Err("GFX12 same-draw colour backing changed".into());
         }
@@ -468,6 +615,16 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         }
         let state = preallocated_state(&d.regs, ColorTarget { va: buf.va, width: w, height: h, layout },
             &es_p, &ps_p, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
+        if program_cert {
+            let start = Instant::now();
+            check_program_state(pair.as_ref().ok_or("GFX12 program certificate missing")?, &state)?;
+            precondition_ns += start.elapsed().as_nanos() as u64;
+            let total = PROGRAM_CHECK_NS.fetch_add(precondition_ns, Relaxed) + precondition_ns;
+            let checks = PROGRAM_CHECKS.fetch_add(1, Relaxed) + 1;
+            if checks == 1 || checks % 64 == 0 {
+                crate::info!("native gfx program preconditions: {checks} admitted, mean {:.1} us, latest {:.1} us", total as f64 / checks as f64 / 1e3, precondition_ns as f64 / 1e3);
+            }
+        }
         let mut ib = Ib::new(true);
         preamble_gfx12(&mut ib, sh.code.va, sh.code.va + 0x20000, sh.ring.va);
         ib.acquire_cache(backend_amd::pm4::CacheInvalidate {
@@ -680,6 +837,78 @@ mod tests {
         state.record_replacement();
         for _ in 1..8 { state.record_replacement(); }
         assert!(state.needs_verification(1, 8, false));
+    }
+
+    #[test]
+    fn program_certificate_relocates_only_direct_descriptor_addresses() {
+        let mut es = stage(GraphicsStage::Primitive);
+        let original = [[0x1234_0000, 0x000c_0004, 3072, 0x0004_a3ac], [0x1234_0100, 0x0004_0004, 3072, 0x0003_8fac]];
+        es.user[..8].copy_from_slice(&original.concat());
+        es.buffers = original.into_iter().map(Some).collect();
+        let expected = [(12, 0x0004_a3ac, 6), (4, 0x0003_8fac, 6)];
+        let class = direct_buffer_class(&es, &expected).unwrap();
+        let mut relocated = original;
+        relocated[0][0] += 0x1000;
+        relocated[1][1] += 1;
+        es.user[..8].copy_from_slice(&relocated.concat());
+        es.buffers = relocated.into_iter().map(Some).collect();
+        assert_eq!(direct_buffer_class(&es, &expected).unwrap(), class);
+        es.user[0] ^= 1;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[0] ^= 1;
+        es.user[1] ^= 1 << 16;
+        es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[1] ^= 1 << 16;
+        es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
+        es.user[3] ^= 1 << 23;
+        es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+        es.user[3] ^= 1 << 23;
+        es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
+        es.user[2] = 5;
+        es.buffers[0].as_mut().unwrap()[2] = 5;
+        assert!(direct_buffer_class(&es, &expected).is_err());
+    }
+
+    #[test]
+    fn program_certificate_rejects_invalid_and_overlapping_buffer_ranges() {
+        assert_eq!(disjoint_program_read(0x1000, 0x1000, 0x2000, 0x3000).unwrap(), 0x2000);
+        assert_eq!(disjoint_program_read(0x3000, 64, 0x2000, 0x3000).unwrap(), 0x3040);
+        assert!(disjoint_program_read(0x1fff, 2, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0x2fff, 2, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0, 64, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(0x1000, 0, 0x2000, 0x3000).is_err());
+        assert!(disjoint_program_read(u64::MAX - 4, 8, 0x2000, 0x3000).is_err());
+    }
+
+    #[test]
+    fn program_certificate_compares_every_effective_register_except_checked_relocations() {
+        let regs = reemit::parse_regset(include_str!("../../../../backend-amd/tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let mut es_class = vec![0, 0x000c_0000, 3072, 0x0004_a3ac, 0, 0x0004_0000, 3072, 0x0003_8fac];
+        let mut ring = attr_ring_descriptor(0, 0xa80000);
+        ring[1] |= 16 << 16;
+        es_class.extend(ring);
+        let ps_class = vec![0, 0x0010_0000, 1, 0x0004_dfac];
+        let target = ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let es = Program { va: 0, rsrc1: 0x622c_0083, rsrc2: 0x0003_0018, user: es_class };
+        let ps = Program { va: 0, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_class };
+        let canonical = preallocated_state(&regs, target, &es, &ps, 280, 412, 6).unwrap();
+        let draw = DrawIn { regs, es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None };
+        let mut key = CodePair::new(&draw, false);
+        key.regs = canonical.regs.iter().map(|(&a, &v)| (a, v)).collect();
+        let mut actual = canonical;
+        for addr in [0x28c60, 0x28e40, 0xb224, 0xb020, 0xb230, 0xb240, 0xb030, 0xb250] {
+            actual.regs.insert(addr, 0x1234);
+        }
+        for addr in [0xb234, 0xb244, 0xb034, 0xb254] { *actual.regs.get_mut(&addr).unwrap() |= 4; }
+        assert!(check_program_state(&key, &actual).is_ok());
+        *actual.regs.get_mut(&0xb234).unwrap() ^= 1 << 16;
+        assert!(check_program_state(&key, &actual).is_err());
+        *actual.regs.get_mut(&0xb234).unwrap() ^= 1 << 16;
+        *actual.regs.get_mut(&0x28440).unwrap() ^= 1;
+        assert!(check_program_state(&key, &actual).is_err());
     }
 
     #[test]
