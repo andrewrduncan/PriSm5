@@ -5960,7 +5960,24 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
         }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
-        let backing = super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?;
+        let backing = if c.gfx11_image_export && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+            if key.format != hal::Format::R16G16B16A16_SFLOAT || (key.width, key.height) != (1280, 720)
+                || key.ty3d || key.cube || img.source.is_some() || img.write_gen == 0 || img.mip_gens != [img.write_gen]
+                || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
+                || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
+            let view_desc = hal::ViewDesc {
+                format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+                range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+                usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+            };
+            let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
+            let descriptor = super::vk::image_export::sampled_descriptor(c, view);
+            hal::B::destroy_view(view);
+            super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?)
+                .ok_or("target optimal backing export")?
+        } else {
+            super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?
+        };
         // The legacy export may know only the first page. Group callers supply
         // every complete guest span before releasing any attachment.
         let span = img.span.max(guest_span).max(crate::mem::PAGE);
@@ -16220,6 +16237,53 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn storage_origin_rgba16f_colour_backing() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        t.base = base;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage origin colour test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        let key = Images::key_of(&t).unwrap();
+        let image = with(|im| {
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let (_, image, _) = im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            image
+        });
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        assert_eq!(with(|im| im.target(&surface)).unwrap().image, image);
+        let lease = unsafe { export_draw_why(base, span, &[]) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000 });
+        assert_eq!(lease.backing.modifier(), None);
+        assert_eq!(lease.backing.colour_attrib3(), Some(0x0106c000));
+        assert_eq!(lease.backing.size, 7_864_320);
+        assert_eq!((lease.backing.offset, lease.backing.row_pitch, lease.backing.array_pitch), (0, 0, 0));
+        unsafe { lease.cancel() }.unwrap();
+        let (selected, raw) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+        assert_eq!(selected, key);
+        assert_eq!(raw.len(), 1280 * 720 * 8);
+        assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        let dcc = Surface { meta: base + span, ..surface };
+        with(|im| im.target(&dcc)).unwrap();
+        assert_eq!(unsafe { export_draw_why(base, span, &[]) }.err(), Some("target optimal ownership or class"));
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn sampled_rgba16f_halfwidth_gpu_storage_outputs() {
         crate::mem::reserve_guest_range().unwrap();
@@ -16290,7 +16354,7 @@ mod export_lease_tests {
             let key = with(|im| im.surface_image(&surface)).unwrap();
             assert_eq!(with(|im| im.map[&key].mem.export_handle()), ash::vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let lease = unsafe { export(base) }.expect("attachment-first colour backing");
-            eprintln!("attachment-first {format:?} {width}x{height} modifier {:#x}", lease.backing.modifier);
+            eprintln!("attachment-first {format:?} {width}x{height} layout {:?}", lease.backing.colour_layout);
             unsafe { lease.cancel() }.unwrap();
         }
     }
