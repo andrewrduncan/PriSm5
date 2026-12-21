@@ -9523,6 +9523,8 @@ impl Cp {
         let mut next_slot = 0usize;
         let compile_ahead = super::compile::at_waits();
         let mut work = || {
+            #[cfg(target_os = "linux")]
+            let _title_reader = if next_slot < pending.len() { super::native_gfx::title_read() } else { None };
             while next_slot < pending.len() {
                 next_slot += 1;
                 let slot = &pending[next_slot - 1];
@@ -9574,7 +9576,8 @@ impl Cp {
         // (Checked again once the wait has stalled, when one step on may pass too.)
         let waited_from = Instant::now();
         let counter_stalled = std::cell::Cell::new(false);
-        let r = self.poll_until_wake(
+        #[allow(unused_mut)]
+        let mut poll = || self.poll_until_wake(
             at,
             &what,
             || {
@@ -9607,6 +9610,10 @@ impl Cp {
             &mut work,
             (gpu_label && a % if wide { 8 } else { 4 } == 0).then_some((a, wide)),
         );
+        #[cfg(target_os = "linux")]
+        let r = super::native_gfx::poll_title_label(poll);
+        #[cfg(not(target_os = "linux"))]
+        let r = poll();
         if probe {
             super::xwait::wait_end();
         }
@@ -9714,6 +9721,8 @@ impl Cp {
             }
             if !reported && start.elapsed() > Duration::from_secs(3) {
                 reported = true;
+                #[cfg(target_os = "linux")]
+                let _title_reader = super::native_gfx::title_read();
                 let marker = self.markers.last().cloned().unwrap_or_default();
                 let a = self.waiting_on;
                 let detail = if a != 0 {
@@ -9743,6 +9752,8 @@ impl Cp {
                     static LABEL_IMPORTS: AtomicU64 = AtomicU64::new(0);
                     if LABEL_IMPORTS.fetch_add(1, Ordering::Relaxed) < 4 {
                         let _ = std::thread::Builder::new().name("label-imports".into()).spawn(move || {
+                            #[cfg(target_os = "linux")]
+                            let _title_reader = super::native_gfx::title_read();
                             crate::warn!("gpu: the waited label {a:#x}: {}; through its imports: {}; mapping {}", super::exec::import_diag(a), super::exec::import_contents(a), crate::mem::describe_host(a, 8));
                         });
                     }

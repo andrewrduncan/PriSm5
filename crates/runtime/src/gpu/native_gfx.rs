@@ -765,6 +765,64 @@ pub(super) fn title_read() -> Option<parking_lot::RwLockReadGuard<'static, ()>> 
     title_piece_requested().then(|| TITLE_PIECE_GATE.read_recursive())
 }
 
+type TitleReader = parking_lot::RwLockReadGuard<'static, ()>;
+
+thread_local! {
+    static SUBMISSION_READER: std::cell::RefCell<Option<TitleReader>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) struct TitleSubmissionPermit(std::marker::PhantomData<TitleReader>);
+
+/// The competing immediate submission normally holds its reader through
+/// prewalk, recording and rewind. A guest label can need the graphics CP
+/// to advance, so its polling loop may temporarily release the reader.
+pub(super) fn title_submission_read() -> Option<TitleSubmissionPermit> {
+    let reader = title_read()?;
+    SUBMISSION_READER.with(|slot| {
+        assert!(slot.replace(Some(reader)).is_none(), "nested native title recorder");
+    });
+    Some(TitleSubmissionPermit(std::marker::PhantomData))
+}
+
+impl Drop for TitleSubmissionPermit {
+    fn drop(&mut self) {
+        SUBMISSION_READER.with(|slot| drop(slot.take()));
+    }
+}
+
+/// Call only around a guest label poll. Cache work reached from the poll
+/// takes its own reader permit and the original reader is restored before
+/// the caller can update its recorder.
+pub(super) fn poll_title_label<T>(poll: impl FnOnce() -> T) -> T {
+    SUBMISSION_READER.with(|slot| {
+        if let Some(reader) = slot.borrow_mut().as_mut() {
+            parking_lot::RwLockReadGuard::unlocked(reader, poll)
+        } else {
+            poll()
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn title_label_poll_yields_only_the_submission_reader() {
+    let reader = TITLE_PIECE_GATE.read_recursive();
+    SUBMISSION_READER.with(|slot| {
+        assert!(slot.replace(Some(reader)).is_none());
+    });
+    let permit = TitleSubmissionPermit(std::marker::PhantomData);
+    assert!(TITLE_PIECE_GATE.try_write().is_none());
+    poll_title_label(|| {
+        assert!(TITLE_PIECE_GATE.try_write().is_some());
+        let guarded_work = TITLE_PIECE_GATE.read_recursive();
+        assert!(TITLE_PIECE_GATE.try_write().is_none());
+        drop(guarded_work);
+    });
+    assert!(TITLE_PIECE_GATE.try_write().is_none());
+    drop(permit);
+    assert!(TITLE_PIECE_GATE.try_write().is_some());
+}
+
 /// The main graphics CP calls this around the native draw and its sampled
 /// reference. Retire the receipt before returning to translated work, even
 /// if the graphics packet was the last one in an indirect buffer.
