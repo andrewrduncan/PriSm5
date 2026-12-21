@@ -130,6 +130,12 @@ impl NativeBackend {
         }
         let (ps_user, ps_rsrc1, ps_rsrc2) = stage_user(PS);
 
+        // DB_RENDER_CONTROL depth/stencil clear, copy or RESUMMARIZE: a depth-metadata pass. With no
+        // native depth yet it has nothing to do (run with the bits stripped, title draw 13 with its
+        // six leftover colour targets hung the GFX ring).
+        if read(0x28000) & 0x1f != 0 {
+            return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {:#x}; no native depth yet)", read(0x28000) & 0x1f));
+        }
         let (mut s, report) = reemit::State::from_guest(regs.iter().copied());
         // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
         // path proved, and its overlay: colour targets at their guest addresses with the guest
@@ -149,11 +155,6 @@ impl NativeBackend {
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
             }
-        }
-        // Draw 13 of the title (six aliased colour targets) still hangs the GFX ring with depth
-        // and metadata off: multiple-target draws wait until it is understood.
-        if targets.iter().flatten().count() > 1 && std::env::var("DS_NATIVE_DRAW_MRT").as_deref() != Ok("1") {
-            return Err(format!("{at:#x}: multiple colour targets (GFX ring hang under investigation)"));
         }
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
