@@ -2710,7 +2710,7 @@ impl<'a, E: Env> Group<'a, E> {
                         for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
                             let h = if float { f32_to_half(f32::from_bits(vals[c])) as u32 } else { vals[c] & 0xFFFF };
                             let r = &mut self.waves[w].v[vd + k / 2][l];
-                            *r = if k % 2 == 0 { h } else { *r & 0xFFFF | h << 16 };
+                            *r = if k % 2 == 0 { *r & 0xFFFF_0000 | h } else { *r & 0xFFFF | h << 16 };
                             k += 1;
                         }
                         continue;
@@ -3185,6 +3185,18 @@ mod volume_tests {
         let pack = ins(Enc::Vop3, 2 | (3 << 11), 256 | (257 << 9));
         g.valu(0, &pack, "v_pack_b32_f16").unwrap();
         assert_eq!(g.waves[0].v[2][0], 0x8000_7d01);
+    }
+
+    #[test]
+    fn odd_d16_image_load_preserves_upper_half() {
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&[], &mut env, launch());
+        // R32_FLOAT, 1x1x2 volume, identity R component selection.
+        g.waves[0].s[..8].copy_from_slice(&[0, 22 << 20, 0, (10 << 28) | 0x924, 1, 0, 0, 0]);
+        g.waves[0].v[4] = [0xabcd_1234; 64];
+        // One selected channel, D16. The synthetic texel at z=0 is 2.0.
+        g.image(0, &ins(Enc::Mimg, (2 << 3) | (1 << 8), (4 << 8) | (1 << 31)), "image_load").unwrap();
+        assert_eq!(g.waves[0].v[4][0], 0xabcd_4000);
     }
 
     #[test]
