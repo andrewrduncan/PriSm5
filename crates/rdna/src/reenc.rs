@@ -346,7 +346,7 @@ pub fn listing_with(
     let mut listing = String::new();
     for i in code {
         let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown instruction", i.pc)))?;
-        if matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("v_movrel") || i.is_debug_branch() || crate::pcflow::is_pc_op(i) {
+        if matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("v_movrel") || name == "s_trap" || i.is_debug_branch() || crate::pcflow::is_pc_op(i) {
             return Err(Refusal(format!("{:#x}: instruction requires common-stage lowering", i.pc)));
         }
         if targets.contains(&i.pc) {
