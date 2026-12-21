@@ -1931,6 +1931,10 @@ fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::
 }
 
 fn readback_locked(g: &mut Option<(hal::Buffer, hal::Memory, usize, u64)>, size: u64) -> Result<(hal::Buffer, *mut u8), String> {
+    // A failed readback fence can leave the cached buffer in flight.
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("image readback after device loss".into());
+    }
     if g.as_ref().is_none_or(|r| r.3 < size) {
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         if let Some((b, m, ..)) = g.replace((buf, mem, ptr as usize, size)) {
