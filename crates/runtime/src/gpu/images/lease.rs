@@ -103,15 +103,20 @@ impl Registry {
         Some(())
     }
 
-    fn pending_mappings(&self, range: (u64, u64)) -> gpu_backend::TicketSet {
+    fn pending_mappings_for(&self, scope: Option<&[(u64, u64)]>) -> gpu_backend::TicketSet {
         let mut tickets = gpu_backend::TicketSet::default();
-        if range.1 == 0 { return tickets; }
+        let scope = scope.filter(|ranges| ranges.iter().all(|&(base, size)| base.checked_add(size).is_some()));
         for record in &self.mappings {
-            if record.ranges.iter().chain(&record.raw_ranges).any(|&(base, size)| native_overlap(base, size, range.0, range.1)) {
+            if scope.is_none_or(|scope| overlap_ranges(&record.ranges, scope) || overlap_ranges(&record.raw_ranges, scope)) {
                 tickets.insert(record.ticket);
             }
         }
         tickets
+    }
+
+    #[cfg(test)]
+    fn pending_mappings(&self, range: (u64, u64)) -> gpu_backend::TicketSet {
+        self.pending_mappings_for(Some(&[range]))
     }
 
     fn finish_mapping(&mut self, id: u64) -> bool {
@@ -246,8 +251,12 @@ impl Drop for MappingRegistration {
 }
 
 pub(super) fn pending_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
+    pending_mapping_scope(Some(&[(base, size)]))
+}
+
+pub(super) fn pending_mapping_scope(scope: Option<&[(u64, u64)]>) -> gpu_backend::TicketSet {
     if !any() { return gpu_backend::TicketSet::default(); }
-    REGISTRY.lock().pending_mappings((base, size))
+    REGISTRY.lock().pending_mappings_for(scope)
 }
 
 /// Diagnostic footprint for a stalled mapping writer. The registry is a leaf.
@@ -328,6 +337,11 @@ mod tests {
         assert_eq!(registry.pending_mappings((0x80000, 4)).tickets(), &[ticket]);
         assert!(registry.pending_mappings((0x72000, 1)).tickets().is_empty());
         assert!(registry.pending_mappings((0x90000, 0x1000)).tickets().is_empty());
+        assert!(registry.pending_mappings((0x70000, 0)).tickets().is_empty());
+        assert!(registry.pending_mappings_for(Some(&[])).tickets().is_empty());
+        assert_eq!(registry.pending_mappings_for(Some(&[(0x90000, 4), (0x70001, 4)])).tickets(), &[ticket]);
+        assert_eq!(registry.pending_mappings_for(None).tickets(), &[ticket]);
+        assert_eq!(registry.pending_mappings_for(Some(&[(u64::MAX, 2)])).tickets(), &[ticket]);
         assert!(registry.remove(first));
         assert_eq!(registry.pending_mappings((0x70000, 4)).tickets(), &[ticket]);
         assert_eq!(registry.pending_mappings((0x20000, 1)).tickets(), &[ticket]);
@@ -336,6 +350,7 @@ mod tests {
         assert!(registry.finish_mapping(first));
         assert!(registry.pending_mappings((0x20000, 1)).tickets().is_empty());
         assert!(registry.pending_mappings((0x70000, 4)).tickets().is_empty());
+        assert!(registry.pending_mappings_for(None).tickets().is_empty());
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_some());
     }
 

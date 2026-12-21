@@ -6709,6 +6709,14 @@ pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend
     lease::pending_mapping_tickets(base, size)
 }
 
+/// Published image handbacks intersecting the final Vulkan recording scope.
+/// Unknown access waits for all published handbacks. Admission holds the
+/// recorder publication guard until the actual recording is complete.
+#[cfg(target_os = "linux")]
+pub(crate) fn pending_image_recording_tickets(scope: Option<&[(u64, u64)]>) -> gpu_backend::TicketSet {
+    lease::pending_mapping_scope(scope)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn image_mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> { lease::mapping_ticket_ranges(ticket) }
 

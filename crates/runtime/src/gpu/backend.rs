@@ -264,6 +264,10 @@ impl Backend for VulkanBackend {
 
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
         let mut tickets = raw_writes::pending(Some(&[(range.start, range.size)]));
+        #[cfg(target_os = "linux")]
+        for &ticket in super::images::pending_image_recording_tickets(Some(&[(range.start, range.size)])).tickets() {
+            tickets.insert(ticket);
+        }
         if let Some(seq) = exec::pending_writes(range.start, range.size) {
             tickets.insert(Ticket::global(seq));
         }
