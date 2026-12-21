@@ -7610,6 +7610,7 @@ fn collect_native_draw_images(
 /// One native draw's plain image tokens and complete raw access set, as
 /// supplied by Composite after independent draw admission.
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 pub(crate) struct NativePieceDrawImages<'a> {
     pub colors: &'a [PreparedNativeColourTarget],
     pub samples: &'a [PreparedNativeSample],
@@ -17735,8 +17736,45 @@ mod export_lease_tests {
         // must not record a release or require an ownership handback.
         drop(plan);
         drop(guard);
+        let draws = [draw_a, draw_b];
+        let prepared = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        assert_eq!(prepared.draws().len(), 2);
+        assert!(native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        // A failed program/import preflight drops a reservation before external
+        // ownership changes. The same piece can immediately be prepared again.
+        drop(prepared);
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        let mut lease = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        let (_ready, ready_point) = lease.release().unwrap();
+        assert_eq!(ready_point, 1);
+        assert!(IMAGES.try_lock().is_none());
+        let c = super::super::vk::ctx();
+        use ash::vk;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // Test-only stand-in for a native queue's completion. The real Vulkan
+        // release and reacquire execute on that queue, with no native draw.
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+        let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+        let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+        let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+        let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+        let receipt = lease.queue_handback(ticket, &timeline, false).unwrap();
         drop(mapping);
+        assert!(!receipt.ready().unwrap());
+        assert!(IMAGES.try_lock().is_some());
+        assert_eq!(pending_image_mapping_tickets(a.base, span).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket]);
+        assert!(native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+        std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
         assert!(!super::super::vk::image_export::active());
+        drop(timeline);
+        unsafe { c.device.destroy_semaphore(sem, None); }
     }
 
     #[test]
