@@ -5,7 +5,9 @@
 use super::{Access, NativeBackend, Placed, REENC_VERSION};
 use crate::pm4::Dispatch;
 use crate::program::{aco, store};
-use crate::program::graphics::{RadvImageView, relocate_radv_image_view};
+use crate::device::GfxLevel;
+use crate::program::graphics::{Gfx11SampledTiling, HostImageFormat, QualifiedRadvSampledLayout,
+    RadvImageView, RadvSampledDimension, RadvSampledLayout, relocate_qualified_radv_sampled_view, relocate_radv_image_view};
 use crate::queue::{GpuBuf, ImportedBuf, ImportedSyncobj};
 use gpu_backend::{QueueId, Ticket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -25,6 +27,7 @@ pub struct HostComputeProgram {
     table_user_sgpr: u16,
     table_slots: usize,
     image_slots: Vec<usize>,
+    writable_image_slots: Vec<usize>,
 }
 
 /// A currently leased, dedicated, non-DCC OPAQUE_FD image allocation and
@@ -42,6 +45,96 @@ pub struct HostComputeImage<'a> {
 pub struct HostComputeCompletion {
     pub ticket: Ticket,
     pub timeline: OwnedFd,
+}
+
+/// An owned table and imported image ready for a queued R32 mip dispatch.
+pub struct PreparedHostComputeDispatch<'a> {
+    backend: &'a NativeBackend,
+    q: QueueId,
+    lane: crate::sync::QueueId,
+    dispatch: Dispatch,
+    memory: GpuBuf,
+    backing: ImportedBuf,
+    label: u64,
+}
+
+pub enum QueuedHostComputeError {
+    Refused(String),
+    Terminal(String),
+}
+
+/// Retain native resources through the completed ownership acquire.
+pub struct SubmittedHostCompute {
+    ticket: Ticket,
+    label: u64,
+    live: Option<(GpuBuf, ImportedBuf, ImportedSyncobj)>,
+}
+
+impl SubmittedHostCompute {
+    pub fn ticket(&self) -> Ticket { self.ticket }
+
+    /// The caller has completed the acquire at this native ticket.
+    pub fn finish(mut self) -> Result<(), String> {
+        let (memory, _, _) = self.live.as_ref().ok_or("native R32 completion absent")?;
+        if memory.read_u64(self.label) != 1 {
+            return Err("native R32 completion label did not reach memory".into());
+        }
+        drop(self.live.take());
+        Ok(())
+    }
+}
+
+impl Drop for SubmittedHostCompute {
+    fn drop(&mut self) {
+        if let Some(live) = self.live.take() {
+            // A failed handback cannot establish safe GPU retirement.
+            std::mem::forget(live);
+        }
+    }
+}
+
+impl PreparedHostComputeDispatch<'_> {
+    pub fn timeline_fd(&self) -> Result<OwnedFd, String> {
+        // SAFETY: export_fd returns ownership of a new fd.
+        self.backend.queues.export_fd(self.lane).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub fn submit(
+        self, spans: &[(u64, u64)], after: &[(u32, u64)],
+        release: &mut dyn FnMut() -> Result<(OwnedFd, u64), String>,
+    ) -> Result<SubmittedHostCompute, QueuedHostComputeError> {
+        let Self { backend, q, lane, dispatch, memory, backing, label } = self;
+        let mut released = false;
+        let result = backend.queues.submit_queued_image_dispatch(lane, &dispatch, memory.va + label,
+            spans, backing.kms, after, &mut || {
+                let ready = release()?;
+                released = true;
+                Ok(ready)
+            });
+        match result {
+            Ok(Ok((phys, dependency))) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                backend.lists.fetch_add(1, Relaxed);
+                backend.dispatches.fetch_add(1, Relaxed);
+                Ok(SubmittedHostCompute { ticket: Ticket { queue: q, seq: phys.seq },
+                    label, live: Some((memory, backing, dependency)) })
+            }
+            Ok(Err(reason)) => {
+                std::mem::forget((memory, backing));
+                Err(QueuedHostComputeError::Terminal(format!("native R32 mip submit: {reason:?}")))
+            }
+            Err(reason) if released => Err(QueuedHostComputeError::Terminal(reason)),
+            Err(reason) => Err(QueuedHostComputeError::Refused(reason)),
+        }
+    }
+}
+
+fn plain_r32_mip(qualified: QualifiedRadvSampledLayout, written: bool) -> Option<RadvSampledLayout> {
+    let QualifiedRadvSampledLayout::Gfx11 {
+        layout, dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB,
+    } = qualified else { return None };
+    (layout.format == HostImageFormat::R32Float && layout.levels > 1 && layout.level_count == 1
+        && (!written || layout.dst_sel == 0x204)).then_some(layout)
 }
 
 // prepare_compute_host_images has proved every MIMG resource and annotated
@@ -117,6 +210,8 @@ impl NativeBackend {
         let host_rsrc2 = prepared.host_rsrc2;
         let table_slots = prepared.table_slots;
         let image_slots = table_image_slots(plan.resources().resources.iter().map(|r| r.kind), table_slots)?;
+        let writable_image_slots = image_slots.iter().copied()
+            .filter(|&slot| plan.resources().resources[slot].written).collect();
         // The listing carries native_cs_image_table, so ACO relocates the
         // hardware system inputs to their original guest positions before
         // executing the shader. Its lift must still use guest RSRC2.
@@ -127,7 +222,8 @@ impl NativeBackend {
         // deduplicates their code bytes. Placed.access describes only linear
         // routing; it is neither part of the allocation nor used by this API.
         let placed = self.place_compute_program(words, launch, prepared.prepared, Access::default())?;
-        Ok(HostComputeProgram { code_va: placed.va, vgprs: placed.vgprs, launch, host_rsrc2, table_user_sgpr, table_slots, image_slots })
+        Ok(HostComputeProgram { code_va: placed.va, vgprs: placed.vgprs, launch, host_rsrc2, table_user_sgpr,
+            table_slots, image_slots, writable_image_slots })
     }
 
     /// Submit a direct compute dispatch to a drained native lane. The caller
@@ -188,6 +284,51 @@ impl NativeBackend {
         self.lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(HostComputeCompletion { ticket: Ticket { queue: q, seq: ticket.seq }, timeline })
+    }
+
+    /// Prepare a direct dispatch with a proved sampled and writable single
+    /// mip of the same GFX11.5 R32_FLOAT backing. The legacy synchronous
+    /// image path retains its separate writable admission.
+    pub fn prepare_host_compute_dispatch(
+        &self, q: QueueId, program: &HostComputeProgram, mut dispatch: Dispatch, images: &[HostComputeImage<'_>],
+        layouts: [QualifiedRadvSampledLayout; 2],
+    ) -> Result<PreparedHostComputeDispatch<'_>, String> {
+        validate_image_slots(&program.image_slots, images.iter().map(|image| image.slot), 1)?;
+        let [a, b] = images else { return Err("queued R32 compute requires two image views".into()); };
+        let [writer] = program.writable_image_slots.as_slice() else {
+            return Err("queued R32 compute requires one writable image slot".into());
+        };
+        if self.gfx != GfxLevel::Gfx11_5 || a.fd.as_raw_fd() != b.fd.as_raw_fd()
+            || a.size != b.size || a.alignment != b.alignment || a.allocation_descriptor != b.allocation_descriptor
+        {
+            return Err("queued R32 compute views lack one actual GFX11.5 backing".into());
+        }
+        let a_layout = plain_r32_mip(layouts[0], a.slot == *writer).ok_or("first queued R32 mip layout unproved")?;
+        let b_layout = plain_r32_mip(layouts[1], b.slot == *writer).ok_or("second queued R32 mip layout unproved")?;
+        if (a_layout.width, a_layout.height, a_layout.levels) != (b_layout.width, b_layout.height, b_layout.levels)
+            || a_layout.base_level == b_layout.base_level
+        {
+            return Err("queued R32 views do not select distinct mips of one image".into());
+        }
+        let backing = ImportedBuf::import(&self.dev, a.fd.as_raw_fd())?;
+        if backing.size != a.size { return Err("queued R32 mip backing size changed".into()); }
+        let mut table = vec![[0u32; 8]; program.table_slots];
+        for (image, layout) in images.iter().zip(layouts) {
+            table[image.slot] = relocate_qualified_radv_sampled_view(self.gfx, RadvImageView {
+                descriptor: image.descriptor,
+                allocation_descriptor: image.allocation_descriptor,
+                va: backing.va,
+                size: backing.size,
+                alignment: image.alignment,
+            }, layout).ok_or("queued R32 mip view relocation refused")?;
+        }
+        let data: Vec<u8> = table.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        let label = data.len() as u64;
+        let memory = GpuBuf::shader_data(&self.dev, label + 8, false)?;
+        memory.write(0, &data);
+        memory.write(label, &[0; 8]);
+        program.bind_table(&mut dispatch, memory.va, table.len())?;
+        Ok(PreparedHostComputeDispatch { backend: self, q, lane: self.lane(q), dispatch, memory, backing, label })
     }
 
     /// Shared persistent-store lookup and physical placement for both linear
@@ -258,7 +399,8 @@ mod tests {
     #[test]
     fn compute_image_table_binding_preserves_guest_user_data() {
         let launch = ComputeLaunch { code_base: 0x300000000, rsrc1: 0x402c0083, rsrc2: 0x986, wave: 64, host: NativeGfx::Gfx11 };
-        let program = HostComputeProgram { code_va: 0x100000, vgprs: 19, launch, host_rsrc2: 0x98c, table_user_sgpr: 4, table_slots: 2, image_slots: vec![0, 1] };
+        let program = HostComputeProgram { code_va: 0x100000, vgprs: 19, launch, host_rsrc2: 0x98c, table_user_sgpr: 4,
+            table_slots: 2, image_slots: vec![0, 1], writable_image_slots: vec![1] };
         let guest = Dispatch { code_va: launch.code_base, rsrc1: launch.rsrc1, rsrc2: launch.rsrc2, rsrc3: 0, threads: [8,8,1], groups: [20,12,1], tmpring: 0, user: vec![11,22,33], initiator: 0x41 };
         let mut dispatch = guest.clone();
         assert!(program.bind_table(&mut dispatch, 0x1234567800, 1).is_err());
@@ -278,7 +420,8 @@ mod tests {
     #[test]
     fn compute_image_table_wave32_and_invalid_bindings() {
         let launch = ComputeLaunch { code_base: 0x300000000, rsrc1: 0x402c0081, rsrc2: 0x984, wave: 32, host: NativeGfx::Gfx12 };
-        let mut program = HostComputeProgram { code_va: 0x100000, vgprs: 17, launch, host_rsrc2: 0x988, table_user_sgpr: 2, table_slots: 2, image_slots: vec![0, 1] };
+        let mut program = HostComputeProgram { code_va: 0x100000, vgprs: 17, launch, host_rsrc2: 0x988, table_user_sgpr: 2,
+            table_slots: 2, image_slots: vec![0, 1], writable_image_slots: vec![1] };
         let guest = Dispatch { code_va: launch.code_base, rsrc1: launch.rsrc1, rsrc2: launch.rsrc2, rsrc3: 0, threads: [8,8,1], groups: [20,12,1], tmpring: 0, user: vec![11,22], initiator: 0x8041 };
         let mut dispatch = guest.clone();
         assert!(program.bind_table(&mut dispatch, 0, 2).is_err());

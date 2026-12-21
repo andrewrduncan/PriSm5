@@ -21039,7 +21039,41 @@ mod export_lease_tests {
             let saved = with(|im| std::mem::take(&mut im.map.get_mut(&key).unwrap().mip_gens[1]));
             assert_eq!(prepare_r32_compute_mip_binding(&read, &write, &mapping).err(), Some("R32 compute backing is not current"));
             with(|im| im.map.get_mut(&key).unwrap().mip_gens[1] = saved);
+            let before_mips = with(|im| im.map[&key].mip_gens.clone());
+            let point = super::super::exec::next_seq().saturating_sub(1);
+            let pair = prepare_r32_compute_mip_binding(&read, &write, &mapping).unwrap();
+            let mut piece = pair.reserve(&mapping, &[]).unwrap().into_piece(point).unwrap();
+            let (_release, first_point) = piece.release().unwrap();
+            assert_eq!(first_point, 1);
+            let c = super::super::vk::ctx();
+            use ash::vk;
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+            let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+            let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+            let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+            // Distinct physical and receipt points. Simulate the native signal
+            // so only the actual Vulkan reacquire and mip publication run here.
+            let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 7 };
+            let receipt = piece.queue_handback_with_point(ticket, &timeline, 1, true).unwrap();
             drop(mapping);
+            assert!(!receipt.ready().unwrap());
+            assert_eq!(pending_image_mapping_tickets(key.base, span).tickets(), &[ticket]);
+            unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+            std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+            assert!(pending_image_mapping_tickets(key.base, span).tickets().is_empty());
+            with(|im| {
+                let img = &im.map[&key];
+                assert_eq!(img.mem.export_id(), Some(before.1));
+                assert!(img.write_gen > before.2);
+                let mut expected = before_mips;
+                expected[3] = img.write_gen;
+                assert_eq!(img.mip_gens, expected);
+            });
+            drop(timeline);
+            unsafe { c.device.destroy_semaphore(sem, None); }
             for level in 0..levels {
                 let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
                 assert_eq!(raw.len(), ((width >> level).max(1) * (height >> level).max(1) * 4) as usize);

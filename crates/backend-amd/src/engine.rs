@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 mod host_images;
 mod image_sources;
 pub use image_sources::{ComputeImageSources, ComputeImageUse};
-pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
+pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram,
+    PreparedHostComputeDispatch, QueuedHostComputeError, SubmittedHostCompute};
 
 /// Classify a guest code or descriptor source as CPU-current, with no pending
 /// GPU writer or unsynchronized GPU write. Refuse on doubt; this callback must
