@@ -12,7 +12,7 @@
 //! queue order without reordering here.
 //!
 //! Composite's tickets are its own per-queue sequence, one a list, each the last piece's ticket.
-use backend_amd::engine::{Access, NativeBackend};
+use backend_amd::engine::{Access, DescriptorRead, NativeBackend};
 use gpu_backend::*;
 use guest_gpu::ir::{Control, Frame, Memory, Op, Sync as GuestSync};
 use parking_lot::Mutex;
@@ -32,11 +32,13 @@ pub trait Routed: Backend {
     /// Guest launch registers of dispatch `index`, for diagnostics.
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)>;
     /// Fresh admission for this dispatch, including code identity and its actual access.
-    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String>;
+    /// `descriptor_read(base, len)` is asked before each descriptor source is read and refuses
+    /// one that is not CPU-current (it must not wait).
+    fn admit_dispatch(&self, list: &WorkList, index: usize, descriptor_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String>;
     /// Runs the list, or says why not (nothing submitted then); `before` sees what the list
     /// reads and writes before it is submitted and may refuse it; the list waits GPU-side for
     /// `after` (imported timeline handle, point).
-    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String>;
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Ticket, String>;
     /// Imports another API's timeline fd (kept by the caller) for `after`.
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String>;
     /// Queue `q`'s timeline as an fd (the caller owns it); its tickets' seqs are its points.
@@ -50,11 +52,11 @@ impl Routed for NativeBackend {
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         NativeBackend::dispatch_key(list, index)
     }
-    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String> {
-        NativeBackend::admit_dispatch_identity(self, list, index)
+    fn admit_dispatch(&self, list: &WorkList, index: usize, descriptor_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
+        NativeBackend::admit_dispatch_identity_with_descriptor_reads(self, list, index, descriptor_read)
     }
-    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
-        NativeBackend::try_submit_after(self, q, list, before, after)
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], descriptor_read: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
+        NativeBackend::try_submit_after_with_descriptor_reads(self, q, list, before, after, descriptor_read)
     }
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
         NativeBackend::import_timeline(self, fd)
@@ -181,6 +183,9 @@ struct Counts {
     edges_skipped: AtomicU64,
     gpu_edges: AtomicU64,
     submit_waits: AtomicU64,
+    /// Native pieces refused for raw buffer ranges over images; descriptor sources refused.
+    image_alias: AtomicU64,
+    descriptor_refusals: AtomicU64,
     /// CPU waits for Vulkan writes in flight to a native piece's reads.
     read_waits: AtomicU64,
     read_wait_us: AtomicU64,
@@ -293,7 +298,7 @@ impl Composite {
                     // A guest VA alone is not a program identity, and the
                     // same code can use a different descriptor class/access on
                     // its next dispatch. Ask native admission every time.
-                    let decision = match self.native.admit_dispatch(list, i) {
+                    let decision = match self.native.admit_dispatch(list, i, &mut |b, n| self.descriptor_current(b, n)) {
                         Ok((id, access)) => {
                             let d = match access {
                                 Access { reads: None, .. } => Decision::ReadsUnknown,
@@ -372,12 +377,40 @@ impl Composite {
     /// Submits a native piece (ARCH-SPEC §15 (2), (3)): what it reads is made current in guest
     /// memory first; what it writes is reported to Vulkan at once, with its ticket. Returns the
     /// native ticket and, when it wrote, Vulkan's receipt: the piece is complete once that is.
+    /// Whether descriptor source [base, base+len) is CPU-current: no Vulkan or native writer in
+    /// flight, no GPU-dirty or GPU-protected page, no newer copy in a home. Never waits.
+    fn descriptor_current(&self, base: u64, len: u64) -> Result<(), String> {
+        let refuse = |why: &str| {
+            self.counts.descriptor_refusals.fetch_add(1, Relaxed);
+            Err(format!("descriptor source {base:#x}+{len:#x} is not CPU-current: {why}"))
+        };
+        if let Some(pending) = self.vulkan.pending_writer(GuestRange { start: base, size: len }) {
+            if pending.tickets().iter().any(|&t| !self.vulkan.done(t)) {
+                return refuse("a GPU writer is in flight");
+            }
+        }
+        if crate::gpu::resident::gpu_protected_or_dirty(base, len) {
+            return refuse("GPU-dirty or GPU-protected pages");
+        }
+        if crate::gpu::homes::any_stale(&[(base, len)]) {
+            return refuse("a newer copy in a home");
+        }
+        Ok(())
+    }
+
     fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), String> {
         let mut writes = Vec::new();
         let t = self.native.try_submit_after(q, piece, &mut |access| {
             let (Some(reads), Some(w)) = (&access.reads, &access.writes) else {
                 return Err("the piece's descriptors changed: what it reads or writes is not declared".into());
             };
+            // Raw buffer ranges over images Vulkan holds: a write its image copy would not
+            // see, or a read under a GPU-written image whose bytes are not in guest memory.
+            #[cfg(target_os = "linux")]
+            if let Some(why) = crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(w, reads)) {
+                self.counts.image_alias.fetch_add(1, Relaxed);
+                return Err(format!("raw buffer range aliases an image: {why}"));
+            }
             if !w.is_empty() && !VULKAN_GPU_WROTE {
                 return Err("the piece's descriptors changed: it writes, and Vulkan cannot hear of it".into());
             }
@@ -416,7 +449,7 @@ impl Composite {
             self.counts.made_current.fetch_add(reads.len() as u64, Relaxed);
             writes.extend_from_slice(w);
             Ok(())
-        }, after)?;
+        }, after, &mut |b, n| self.descriptor_current(b, n))?;
         writes.extend(Self::ordering_writes(piece));
         if !VULKAN_GPU_WROTE || writes.is_empty() {
             return Ok((t, None));
@@ -788,7 +821,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); waits for Vulkan writes to native reads {} ({} us), timeout {}, failed {}; ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); waits for Vulkan writes to native reads {} ({} us), timeout {}, failed {}; refused for image aliasing {}, descriptor sources not current {}; ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| { let l = l.lock(); l.decisions.len() + l.refusal_rows.len() }).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -806,6 +839,8 @@ impl Backend for Composite {
             n(&c.read_wait_us),
             n(&c.read_wait_timeouts),
             n(&c.read_wait_failed),
+            n(&c.image_alias),
+            n(&c.descriptor_refusals),
             n(&c.us[0]) / 1000,
             n(&c.us[1]) / 1000,
             n(&c.us[2]) / 1000,
@@ -893,10 +928,10 @@ mod tests {
     impl Routed for Fake {
         fn as_backend(&'static self) -> &'static dyn Backend { self }
         fn dispatch_key(&self, _: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> { Some((index as u64, 0, 0, 64)) }
-        fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<(u64, Access), String> {
+        fn admit_dispatch(&self, _: &WorkList, index: usize, _: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
             if (self.admits)(index) { Ok((index as u64, Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })) } else { Err(format!("refused {index}")) }
         }
-        fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)]) -> Result<Ticket, String> {
+        fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)], _: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
             before(&Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })?;
             Ok(self.record(q, list))
         }
