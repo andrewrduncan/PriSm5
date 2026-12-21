@@ -47,8 +47,9 @@ pub enum Hal {
     FILL,
     CLEAR,
     MARKER,
+    UPDATE,
 }
-const HAL_KINDS: [&str; 6] = ["dispatch", "draw", "copy", "fill", "clear", "marker"];
+const HAL_KINDS: [&str; 7] = ["dispatch", "draw", "copy", "fill", "clear", "marker", "update"];
 /// The recording modules, by source file stem; the last is every other.
 const MODULES: [&str; 11] = ["exec", "draw", "images", "fe2", "pagetable", "resident", "zk", "upmerge", "gdeflate", "uiscale", "other"];
 const OTHER: usize = MODULES.len() - 1;
@@ -71,6 +72,15 @@ fn count_leaf(module: usize, kind: Hal) {
 /// The files counted as `other`, named once each.
 static OTHER_FILES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
+/// The exec.rs fill and update call sites in the current recording interval.
+static EXEC_FILL_SITES: Mutex<std::collections::BTreeMap<(u32, bool), u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn trace_exec_fill_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FLIP_VK_EXEC_FILL_SITES").as_deref() == Ok("1"))
+}
+
 fn module_of(file: &str) -> usize {
     let stem = file.rsplit(['/', '\\']).next().unwrap_or(file).trim_end_matches(".rs");
     MODULES[..OTHER].iter().position(|m| *m == stem).unwrap_or(OTHER)
@@ -84,9 +94,14 @@ pub fn hal(kind: Hal) {
         EXCLUDED.fetch_add(1, Relaxed);
         return;
     }
-    let file = std::panic::Location::caller().file();
+    let site = std::panic::Location::caller();
+    let file = site.file();
     let m = module_of(file);
     count_leaf(m, kind);
+    if m == 0 && matches!(kind, Hal::FILL | Hal::UPDATE) && trace_exec_fill_sites() {
+        let update = matches!(kind, Hal::UPDATE);
+        *EXEC_FILL_SITES.lock().entry((site.line(), update)).or_default() += 1;
+    }
     if m == OTHER {
         let mut o = OTHER_FILES.lock();
         if !o.contains(&file) && o.len() < 32 {
@@ -270,6 +285,17 @@ pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
     let total = complete(&h);
     let [native_dispatches, native_draws] = [d[VULKAN_KINDS], d[VULKAN_KINDS + 1]];
     let boundary = s.flips;
+    if trace_exec_fill_sites() {
+        let mut sites = EXEC_FILL_SITES.lock();
+        let used: Vec<_> = sites.iter_mut().filter(|(_, count)| **count != 0).map(|(&(line, update), count)| {
+            let name = if update { "update" } else { "fill" };
+            format!("{line}/{name}/{}", std::mem::take(count))
+        }).collect();
+        drop(sites);
+        if !used.is_empty() {
+            crate::info!("flipvk exec fill sites: boundary {boundary}, line/kind/count {}", used.join(" "));
+        }
+    }
     let line = |what: &str, progs: &mut Vec<(u64, u32)>| {
         format!("flipvk: {what}boundary {boundary}, gpu frame {n}: {total} Vulkan guest commands, complete leaf count, present excluded ({}; {excluded} read-back commands excluded); attribution: {}; Vulkan programs {}", hal_breakdown(&h), breakdown(&d), programs(progs))
     };

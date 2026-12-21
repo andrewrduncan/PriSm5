@@ -38,7 +38,7 @@ impl Cmd {
     #[inline]
     #[track_caller]
     pub fn update_buffer(self, buf: Buffer, offset: u64, data: &[u8]) {
-        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::FILL);
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::UPDATE);
         G::update_buffer(self.0, buf, offset, data)
     }
     #[inline]
