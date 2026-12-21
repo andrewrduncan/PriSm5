@@ -10,6 +10,7 @@ use crate::queue::{GpuBuf, ImportedBuf, ImportedSyncobj};
 use gpu_backend::{QueueId, Ticket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
+use rdna::analysis::ResKind;
 use rdna::reenc::{self, ComputeHostImageTableProof, ComputeLaunch, ComputePlan, DescriptorSnapshots, NativeGfx, Prepared};
 
 /// Executable placement and entry ABI for one proved compute image-table plan.
@@ -41,6 +42,24 @@ pub struct HostComputeImage<'a> {
 pub struct HostComputeCompletion {
     pub ticket: Ticket,
     pub timeline: OwnedFd,
+}
+
+// prepare_compute_host_images has proved every MIMG resource and annotated
+// its exact index*32 offset. Non-image resource slots have no MIMG use.
+fn table_image_slots(kinds: impl Iterator<Item = ResKind>, table_slots: usize) -> Result<Vec<usize>, String> {
+    let slots: Vec<_> = kinds.take(table_slots).enumerate()
+        .filter_map(|(i, kind)| (kind == ResKind::Image).then_some(i)).collect();
+    if slots.last().map(|i| i + 1) != Some(table_slots) {
+        return Err("compute host image-table extent does not match its image resources".into());
+    }
+    Ok(slots)
+}
+
+fn validate_image_slots(expected: &[usize], actual: impl Iterator<Item = usize>, point: u64) -> Result<(), String> {
+    if point == 0 || !expected.iter().copied().eq(actual) {
+        return Err("compute image table has incomplete or misordered leases or release point".into());
+    }
+    Ok(())
 }
 
 impl HostComputeProgram {
@@ -97,9 +116,7 @@ impl NativeBackend {
         let table_user_sgpr = prepared.table_user_sgpr;
         let host_rsrc2 = prepared.host_rsrc2;
         let table_slots = prepared.table_slots;
-        let image_slots = plan.resources().resources.iter().enumerate()
-            .filter_map(|(i, resource)| (i < table_slots && resource.kind == rdna::analysis::ResKind::Image).then_some(i))
-            .collect();
+        let image_slots = table_image_slots(plan.resources().resources.iter().map(|r| r.kind), table_slots)?;
         // The listing carries native_cs_image_table, so ACO relocates the
         // hardware system inputs to their original guest positions before
         // executing the shader. Its lift must still use guest RSRC2.
@@ -116,19 +133,15 @@ impl NativeBackend {
     /// Submit a direct compute dispatch to a drained native lane. The caller
     /// holds mapping exclusion, the exact descriptor/launch snapshot, all image
     /// leases, and resource ordering from the Vulkan release through handback.
-    /// `ready` is that release's opaque timeline fd and point. A refusal leaves
+    /// `ready` is that release's opaque timeline fd and already-completed point.
+    /// A refusal leaves
     /// the lease with the caller; a successful result is safe to hand back.
     /// Once the queue point has been published, any failure stops the run.
     pub fn submit_host_compute_sync(&self, q: QueueId, program: &HostComputeProgram, mut dispatch: Dispatch, images: &[HostComputeImage<'_>], ready: (BorrowedFd<'_>, u64)) -> Result<HostComputeCompletion, String> {
-        if ready.1 == 0 || images.len() != program.image_slots.len() {
-            return Err("compute image table has incomplete leases or release point".into());
-        }
+        validate_image_slots(&program.image_slots, images.iter().map(|image| image.slot), ready.1)?;
         let mut table = vec![[0u32; 8]; program.table_slots];
         let mut imports = Vec::with_capacity(images.len());
         for (&slot, image) in program.image_slots.iter().zip(images) {
-            if image.slot != slot {
-                return Err("compute image table resource indices do not match".into());
-            }
             let backing = ImportedBuf::import(&self.dev, image.fd.as_raw_fd())?;
             if backing.size != image.size {
                 return Err("compute image backing size changed".into());
@@ -158,11 +171,19 @@ impl NativeBackend {
         extra.dedup();
         let ticket = match self.queues.submit_image_dispatch(lane, &dispatch, &extra, &[(wait.handle, ready.1)], memory.va + label)? {
             Ok(ticket) => ticket,
-            Err(e) => self.refuse(&format!("native image compute submit failed: {e:?}")),
+            Err(e) => {
+                // A NativeHost implementation may unwind instead of exiting.
+                // Keep every GPU-referenced local alive on unknown retirement.
+                std::mem::forget((memory, imports, wait));
+                self.refuse(&format!("native image compute submit failed: {e:?}"));
+            }
         };
         match self.queues.wait(ticket, Duration::from_secs(5)) {
-            Ok(true) if self.queues.device_lost().is_none() && memory.read_u64(label) as u32 == 1 => {},
-            result => self.refuse(&format!("native image compute retirement failed: {result:?}")),
+            Ok(true) if self.queues.device_lost().is_none() && memory.read_u64(label) == 1 => {},
+            result => {
+                std::mem::forget((memory, imports, wait));
+                self.refuse(&format!("native image compute retirement failed: {result:?}"));
+            }
         }
         self.lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -220,6 +241,19 @@ impl NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_image_table_sparse_slot_validation() {
+        let kinds = [ResKind::Buffer, ResKind::Image, ResKind::Sampler, ResKind::Image, ResKind::Global];
+        let slots = table_image_slots(kinds.into_iter(), 4).unwrap();
+        assert_eq!(slots, [1, 3]);
+        assert!(table_image_slots(kinds.into_iter(), 3).is_err());
+        assert!(validate_image_slots(&slots, [1, 3].into_iter(), 1).is_ok());
+        assert!(validate_image_slots(&slots, [1, 3].into_iter(), 0).is_err());
+        assert!(validate_image_slots(&slots, [3, 1].into_iter(), 1).is_err());
+        assert!(validate_image_slots(&slots, [1].into_iter(), 1).is_err());
+        assert!(validate_image_slots(&slots, [1, 3, 3].into_iter(), 1).is_err());
+    }
 
     #[test]
     fn compute_image_table_binding_preserves_guest_user_data() {
