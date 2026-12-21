@@ -72,6 +72,11 @@ pub trait NativeHost: Send + Sync {
     fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         f(None)
     }
+    /// A copy of guest bytes `[va, va + len)` with unreadable pages (reserved, not yet
+    /// committed: partly resident streamed textures) as zeros; None if nothing is readable.
+    fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
+        None
+    }
     /// As `with_guest_bytes`, writable (None: not all mapped writable).
     fn with_guest_bytes_mut(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         f(None)

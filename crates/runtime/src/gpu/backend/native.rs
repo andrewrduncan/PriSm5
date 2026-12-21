@@ -86,6 +86,33 @@ impl NativeHost for Host {
         }
     }
 
+    fn copy_guest_bytes_sparse(&self, va: u64, len: u64) -> Option<Vec<u8>> {
+        let end = va.checked_add(len)?;
+        let size = usize::try_from(len).ok()?;
+        guarded(|table| {
+            let mut out = Vec::new();
+            out.try_reserve_exact(size).ok()?;
+            out.resize(size, 0);
+            let (mut at, mut any) = (va, false);
+            while at < end {
+                let Some(v) = table.find(at) else {
+                    // (A hole: on to the next page.)
+                    at = (at | 0xfff) + 1;
+                    continue;
+                };
+                let stop = (v.start + v.size).min(end);
+                if v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0 {
+                    // SAFETY: a CPU-readable guest mapping, kept mapped by the table's lock.
+                    let src = unsafe { std::slice::from_raw_parts(at as *const u8, (stop - at) as usize) };
+                    out[(at - va) as usize..(stop - va) as usize].copy_from_slice(src);
+                    any = true;
+                }
+                at = stop;
+            }
+            any.then_some(out)
+        })
+    }
+
     fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         let mut f = Some(f);
         guarded(|table| {

@@ -332,8 +332,7 @@ impl NativeBackend {
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
         let mut timing = [0u64; 3];
-        self.host.with_guest_bytes(range.start, range.end - range.start, &mut |bytes| {
-            let Some(bytes) = bytes else { return };
+        let mut take = |bytes: &[u8]| {
             let t0 = Instant::now();
             let hash = fast_hash(bytes);
             timing[0] = t0.elapsed().as_micros() as u64;
@@ -347,7 +346,20 @@ impl NativeBackend {
                     r
                 }
             };
+        };
+        let mut contiguous = false;
+        self.host.with_guest_bytes(range.start, range.end - range.start, &mut |bytes| {
+            if let Some(bytes) = bytes {
+                contiguous = true;
+                take(bytes);
+            }
         });
+        // Partly resident (reserved or uncommitted pages inside): those read as zeros.
+        if !contiguous {
+            if let Some(bytes) = self.host.copy_guest_bytes_sparse(range.start, range.end - range.start) {
+                take(&bytes);
+            }
+        }
         if result.is_err() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             let mem = GuestTexture::decode(plain).gfx11_data_range();
             eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
