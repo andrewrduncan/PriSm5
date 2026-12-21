@@ -360,10 +360,14 @@ impl MappingTable {
                 self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
             }
         }
-        // Return virtual ranges of released physical memory for the caller to unmap.
-        self
-            .vmas
-            .values()
+        self.direct_release_ranges(start, len)
+    }
+
+    /// Virtual aliases of a physical range that dmem_release will unmap.
+    /// A caller can use this before changing the table to retire GPU users.
+    pub fn direct_release_ranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        self.vmas.values()
             .filter(|v| v.kind == VmaKind::Direct && v.phys < end && start < v.phys + v.size)
             .map(|v| {
                 let s = v.start + start.saturating_sub(v.phys);

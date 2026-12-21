@@ -444,6 +444,45 @@ fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pen
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lock_image_mapping_write(_ranges: &[(u64, u64)]) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+    Ok(MEM.lock())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn image_mapping_tickets_for(_ranges: &[(u64, u64)]) -> gpu_backend::TicketSet {
+    gpu_backend::TicketSet::default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lock_image_mapping_plan<T>(mut plan: impl FnMut(&MemState) -> T, _pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
+    let guard = MEM.lock();
+    let proposal = plan(&guard);
+    Ok((guard, proposal))
+}
+
+/// Releasing direct memory invalidates every virtual alias of the physical
+/// range, not just its first mapping. Recompute all aliases after a wait and
+/// do not release the physical backing until their image tickets have retired.
+pub(crate) fn release_direct_memory_checked(start: u64, len: u64) -> Result<(), MemError> {
+    #[cfg(target_os = "linux")]
+    let (mut guard, ()) = lock_image_mapping_plan(|_| (), |st, _| {
+        let mut pending = gpu_backend::TicketSet::default();
+        if crate::gpu::images::image_mapping_tickets_active() {
+            for (base, end) in st.direct_release_ranges(start, len) {
+                for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, end - base).tickets() {
+                    pending.insert(ticket);
+                }
+            }
+        }
+        pending
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    let mut guard = MEM.lock();
+    guard.dmem_release(start, len);
+    Ok(())
+}
+
 /// Bounds of the non-reserved guest mapping containing this address, cached by generation.
 pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::vma_bounds(a, &MEM, &VM_OBSERVER)

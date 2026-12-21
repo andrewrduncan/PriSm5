@@ -5832,6 +5832,9 @@ pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend
     lease::pending_mapping_tickets(base, size)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_tickets_active() -> bool { lease::any() }
+
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil
 /// offset, when present, comes from two actual same-image RADV view descriptor addresses.
 /// The native importer must also verify the BO's Z_X/plain depth metadata before submission.
