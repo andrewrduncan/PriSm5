@@ -47,32 +47,75 @@ Test oracle, in order:
 
 ## 3. Recording: work lists to command encoders
 
-- One recorder thread per guest queue, as the front end has one walker per queue; lists from
-  different queues record in parallel.
-- State: a list's nodes carry state versions; the recorder keeps the last pipeline, bindings and
-  render pass and diffs versions by group id (`worklist` guarantees an unchanged group keeps its
-  id), so an unchanged state costs nothing.
-- Render passes: consecutive draws to the same targets stay in one render command encoder; a
-  target change, a compute dispatch that reads a target, or a copy ends it.
-- Waits: a wait on a label written by recorded work becomes an `MTLEvent` wait between command
-  buffers (GPU side), not a CPU stop (mac-requests §5 asks the IR to let the front end walk past
-  them).
-- Resources: guest buffers are `MTLBuffer` views of guest memory; images are textures created
-  per (address, format, size, tiling) and aliased onto guest memory where the layout allows
-  (linear), else kept private and detiled on use.
+The Demon's Souls measurements (metal-native-frontend.md) decide the shape: the GPU does ~10.4 ms
+of work a frame and waits the rest; the CPU's recording is the limit (~2600 draws and ~2000
+dispatches at 6-7 us each, ~26 MB of copies, shader preparation ~25% of a draw). The recorder is
+built so that most of that cost does not exist, rather than made faster.
+
+### 3.1 Guest memory bound directly
+
+- Every guest mapping is a no-copy `MTLBuffer` over the guest's own pages (unified memory). A
+  region table (guest base, size, GPU address), versioned when mappings change, is the only
+  binding a program needs: translated programs resolve guest addresses through it, as the
+  console's programs use guest addresses.
+- No snapshots: the title orders its CPU writes against the GPU with labels, as it must on the
+  console. Mappings are released only once the work submitted before their unmapping is done.
+- Programs read their own buffer descriptors (V#) from registers and memory on the GPU. The CPU
+  touches descriptors only for images and samplers (`MTLTexture`/`MTLSamplerState` by descriptor
+  words, cached; written into a per-draw table of resource ids).
+
+### 3.2 State by group id
+
+A work list's state versions share unchanged register groups by id (`guest_gpu::worklist`). The
+recorder keeps, per encoder, the group ids it last bound; a draw whose groups are unchanged binds
+nothing. Pipelines are cached by (program hashes, the pipeline-relevant register groups' contents
+hash), looked up once per group change, not per draw.
+
+### 3.3 Cached submissions (replay)
+
+A title builds nearly the same frame every frame (Demon's Souls: three gameplay frames nearly
+identical, ~22 submissions each). With 3.1 and 3.2 a draw's Metal commands do not depend on the
+frame's data, only on the list's shape (programs, group ids' contents, draw kinds, targets).
+- A run of draws to the same targets is recorded once into an `MTLIndirectCommandBuffer`,
+  keyed by a hash of its shape; the next frame's run with the same key replays it
+  (`executeCommandsInBuffer`) instead of being re-encoded.
+- Anything the title changes between frames stays in guest memory for the GPU to read (counts and
+  arguments of indirect draws, constants, descriptors), never baked into the cached commands.
+- A key mismatch records normally and replaces the entry; a wrong replay is never chosen.
+- Later: a compute pass that writes the indirect command buffers from the guest's packets on the
+  GPU (a GPU-side command processor), once the CPU form is measured.
+
+### 3.4 Waits and labels on the GPU
+
+Labels a list writes and waits on labels become GPU-side work (tiny writes inside the command
+buffer; `MTLSharedEvent` waits between command buffers), so the CPU does not stop between spans.
+Until then (step 1) the command processor's operations run on the queue's thread (`cp`).
+
+### 3.5 Submissions in parallel
+
+One recording thread per guest submission (Metal 4 command buffers encode on any thread), committed
+in submission order; the state a submission inherits is checked at its turn.
+
+### 3.6 Programs ahead of time
+
+Every program and pipeline a title uses is recorded while it runs; they are translated and
+compiled ahead into `MTLBinaryArchive`s kept per title (the title pack), so a run compiles
+nothing. Builds of the archives by the OS app's shader step at install.
 
 ## 4. Order of work
 
-1. **shader-msl, compute**: ALU, scalar ALU, buffer loads and stores, LDS, branches; the
-   conformance harness. Measure: conformance cases passing.
-2. **backend-metal skeleton**: a `Backend` that takes work lists and completes them (records
-   nothing) with real tickets and events. Testable only once the runtime can choose it
-   (mac-requests §6); until then by a harness that walks captured command buffers with
-   `guest_gpu::walk`.
-3. Compute dispatches recorded (first real work); images and samplers in shader-msl.
-4. Graphics: vertex/pixel (and primitive/mesh) stages, render passes, blending, depth.
-5. Present with MetalFX (from the old `hal_metal::present`/`upscale`).
-6. Demon's Souls to gameplay, then frame rate (metal-native-frontend.md's targets).
+1. **shader-msl, compute**: done 2026-12-20 (rdna conformance 57 of 57 on the M4 Max).
+2. **backend-metal skeleton**: done 2026-12-20 (the trait without drawing: queues, tickets, the
+   command processor's operations, waits, completion items).
+3. **Recorder step 1** (in progress): compute dispatches with guest memory bound directly (3.1);
+   the conformance cases end to end through the backend as work lists.
+4. Images and samplers in shader-msl; the titles' own compute programs against `rdna::emu`.
+5. Graphics: vertex/pixel (and primitive/mesh) stages, render passes, blending, depth; state by
+   group id (3.2).
+6. Present with MetalFX (from `legacy/hal_metal/present`, `upscale`).
+7. Demon's Souls to gameplay (needs mac-requests.md §1, §2, §6), then frame rate: labels and
+   waits on the GPU (3.4), submissions in parallel (3.5), cached submissions (3.3), programs
+   ahead of time (3.6), measured one at a time.
 
-The old `hal_metal` code is a parts bin for 3-5 (formats, MetalFX, present, the argument buffer
+The old `hal_metal` code (`legacy/`) is a parts bin for 4-6 (formats, MetalFX, present, the argument buffer
 layout measurements), not a base.
