@@ -405,7 +405,9 @@ fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32, depth
         if r(0x28040) & 0x200f_000f != 3 || r(0x28044) & 1 == 0
             || r(0x28008) != 0 || r(0x28000) != 0 || r(0x28004) != 0
             || control & !0x76 != 0 || control & 6 != 6
-            || r(0x28238) != 0 || r(0x2880c) != 0x10
+            || r(0x28238) != 0 || r(0x2823c) != 0xf || r(0x28714) != 4
+            || r(0x28710) != 0 || r(0x2880c) != 0x10
+            || r(0x2800c) != 0 || r(0x28010) != 0
         {
             return Err("GFX12 D32S8 depth-only state outside the proved class".into());
         }
@@ -593,7 +595,10 @@ fn prepare_fixed(
     state.set(0x28070, &[0x0070_0770]);
 
     if depth_only {
-        state.set(0x28850, &[0, 0, 0x00cc_0000]);
+        // Keep the calibrated MRT0 export format and shader mask for the
+        // direct PS ABI. Disable target writes independently.
+        state.set(0x28654, &[4]);
+        state.set(0x28850, &[0, 0xf, 0x00cc_0000]);
         state.set(0x28c60, &[0; 9]);
         state.set(0x28ec0, &[0; 8]);
         state.set(0x28070, &[r(0x28800), 0]);
@@ -693,8 +698,10 @@ impl PreallocatedDraw {
             return Err("GFX12 shader allocation or user data outside validated class".into());
         }
         let mut state = self.state.clone();
-        state.set(CB0_BASE, &[(target.va >> 8) as u32]);
-        state.set(CB0_BASE_HI, &[(target.va >> 40) as u32 & 0xff]);
+        if !self.depth_only {
+            state.set(CB0_BASE, &[(target.va >> 8) as u32]);
+            state.set(CB0_BASE_HI, &[(target.va >> 40) as u32 & 0xff]);
+        }
         let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
         state.set(0xb224, &[(es.va >> 8) as u32]);
         // The host program's VGPR fields are calculated at lift placement. GFX12
@@ -741,7 +748,7 @@ impl D32S8Target {
         state.set(0x28028, &base(self.va)); // depth write
         state.set(0x28030, &base(stencil_va)); // stencil read
         state.set(0x28038, &base(stencil_va)); // stencil write
-        state.set(0x28b94, &[0]); // PA_SC_HIZ_INFO
+        state.set(0x28b94, &[0, 0]); // PA_SC_HIZ_INFO, PA_SC_HIS_INFO
         Ok(())
     }
 }
@@ -888,7 +895,7 @@ mod tests {
     fn d32s8_piece_disables_colour_and_flushes_depth_before_the_label() {
         let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
         for (address, value) in [(0x2801c, 0x059f_09ff), (0x28040, 0x183), (0x28044, 0x181),
-            (0x28004, 0), (0x28008, 0), (0x28238, 0), (0x28800, 0x76)]
+            (0x28004, 0), (0x28008, 0), (0x2800c, 0), (0x28010, 0), (0x28238, 0), (0x28800, 0x76)]
         {
             guest.retain(|&(a, _)| a != address);
             guest.push((address, value));
@@ -900,17 +907,30 @@ mod tests {
         let depth = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
         let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
         let template = prepare_observing(&guest, geometry, 6, true, |_| {}).unwrap();
-        assert_eq!(template.state.regs[&0x28850], 0);
-        assert_eq!(template.state.regs[&0x28854], 0);
-        assert_eq!(template.state.regs[&0x28070], 0x76);
+        let mut state = template.bind(geometry, &es, &ps, 280, 412).unwrap();
+        depth.bind(&mut state).unwrap();
+        for (address, value) in [(0x28c60, 0), (0x28c78, 0), (0x28e40, 0), (0x28ec0, 0),
+            (0x28850, 0), (0x28854, 0xf), (0x28858, 0x00cc_0000),
+            (0x28654, 4), (0x28070, 0x76), (0x28b94, 0), (0x28b98, 0)]
+        {
+            assert_eq!(state.regs.get(&address).copied().unwrap_or(0), value);
+        }
         let (ib, label) = encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).unwrap();
         assert_eq!(label, 7);
         let mut end = Ib::new(true);
         flush_d32s8_gfx12(&mut end);
         end.release(ctx.label_va, Some(7), false, false);
         assert!(ib.w.ends_with(&end.w));
-        guest.push((0x28000, 1)); // DB_RENDER_CONTROL DEPTH_CLEAR_ENABLE
-        assert!(encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).is_err());
+        for (address, value) in [(0x28000, 1), (0x28040, 0x2000_0183), (0x28040, 0x1_0183),
+            (0x28040, 0x187), (0x28800, 0x77), (0x28800, 0x7e), (0x28800, 0x72),
+            (0x28004, 1), (0x2880c, 0x11), (0x28238, 0xf), (0x2823c, 0), (0x28714, 0)]
+        {
+            let mut invalid = guest.clone();
+            invalid.retain(|&(a, _)| a != address);
+            invalid.push((address, value));
+            assert!(encode_preallocated_d32s8_piece(ctx, &invalid, 6, &depth, &es, &ps, 280, 412).is_err(),
+                "accepted {address:#x} = {value:#x}");
+        }
     }
 
     #[test]

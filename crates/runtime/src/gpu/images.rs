@@ -6981,16 +6981,22 @@ pub(crate) fn native_d32s8_snapshot(
                             .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                             .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 })
                     }).collect::<Vec<_>>();
-                    im.one_shot_after_flush(None, |cmd| {
+                    im.one_shot_after_flush_checked(None, |cmd| {
                         let cmd = hal::Cmd::raw(cmd);
                         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_WRITE);
                         cmd.barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
                         cmd.copy_buffer_to_image(buffer, image, hal::Layout::General, &regions);
                         let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                         cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-                    });
+                    })?;
+                    // The fence completed. If the submission or fence wait failed,
+                    // terminal teardown owns the staging allocation instead.
                     hal::free_buffer(buffer, memory);
+                    let restored = [read(im, &mut readback, aspects[0])?, read(im, &mut readback, aspects[1])?];
                     current(im)?;
+                    if &restored != original {
+                        return Err("strict GFX12 D32S8 restore did not reproduce both typed planes".into());
+                    }
                 }
                 return Ok(bytes);
             }
@@ -11786,41 +11792,36 @@ impl Images {
 
     #[track_caller]
     fn one_shot_after_flush(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+        if let Err(error) = self.one_shot_after_flush_checked(wait, f)
+            && super::exec::lose_device()
+        {
+            crate::error!("images: upload/transition failed: {error}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
+        }
+    }
+
+    #[track_caller]
+    fn one_shot_after_flush_checked(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
         let at = std::panic::Location::caller();
         unsafe {
-            hal::begin(self.cmd, true).ok();
+            hal::begin(self.cmd, true)?;
             stamp(self.cmd, self.qp, 0);
             f(self.cmd);
             stamp(self.cmd, self.qp, 1);
-            hal::end(self.cmd).ok();
+            hal::end(self.cmd)?;
             super::exec::sent_unstamped();
-            let r = match wait {
+            match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[self.cmd], &[(sem, v, hal::Wait::All)], &[], Some(self.fence)),
                 None => hal::submit(hal::Queue::Main, &[self.cmd], &[], &[], Some(self.fence)),
-            };
-            match r {
-                Ok(()) => {
-                    let t0 = std::time::Instant::now();
-                    let r = hal::wait_fence_done(self.fence, 10_000_000_000);
-                    super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("a texture cache one-shot (upload or transition; images.rs:{})", at.line()));
-                    if r.is_ok() {
-                        note_upload_span(self.qp, || ": texture cache one-shot (upload or transition)".to_string());
-                    }
-                    if let Err(e) = r {
-                        if super::exec::lose_device() {
-                            crate::error!("images: upload/transition failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
-                        }
-                    }
-                }
-                Err(e) => {
-                    if super::exec::lose_device() {
-                        crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
-                    }
-                }
-            }
-            hal::reset_fence(self.fence).ok();
-            hal::reset(self.cmd).ok();
+            }?;
+            let start = std::time::Instant::now();
+            let done = hal::wait_fence_done(self.fence, 10_000_000_000);
+            super::hitch::note_since(super::hitch::Kind::GpuWait, start, || format!("a texture cache one-shot (upload or transition; images.rs:{})", at.line()));
+            done?;
+            note_upload_span(self.qp, || ": texture cache one-shot (upload or transition)".to_string());
+            hal::reset_fence(self.fence)?;
+            hal::reset(self.cmd)?;
         }
+        Ok(())
     }
 
     /// The GPU-written half and full float images holding NaN now (mip 0, every layer or slice;
