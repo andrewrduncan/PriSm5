@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 mod gfx12_verify;
+pub(crate) mod gfx12_piece;
 
 /// One stage's inputs, as the census read them at the draw.
 #[derive(Clone)]
@@ -977,7 +978,10 @@ fn replace_max() -> u64 {
 
 /// Whether replacement draws still run (mirror up, cap not reached, not stopped).
 pub fn replace_wanted() -> bool {
-    !STOPPED.load(Relaxed) && matches!(MIRROR.get(), Some(Some(_))) && REPLACED.load(Relaxed) < replace_max()
+    let count = if crate::gpu::native_gfx::title_piece_enabled() {
+        crate::gpu::native_gfx::title_pieces()
+    } else { REPLACED.load(Relaxed) };
+    !STOPPED.load(Relaxed) && matches!(MIRROR.get(), Some(Some(_))) && count < replace_max()
 }
 
 /// G4b (`DS_NATIVE_GFX=replace`, with `DS_NATIVE_VM=1 DS_IMAGE_EXPORT=1`): the draw runs natively
@@ -1902,6 +1906,7 @@ mod piece_verification_tests {
 ///   - `submit` makes one submission waiting on it.
 /// Nothing waits for completion; the imports stay referenced until the point completed.
 pub(crate) struct PieceIb {
+    access: Option<backend_amd::vm::kernel::AccessBoList>,
     g: parking_lot::MutexGuard<'static, Option<Shadow>>,
     ib: Ib,
     keep: Vec<Arc<backend_amd::queue::ImportedBuf>>,
@@ -1909,7 +1914,9 @@ pub(crate) struct PieceIb {
     verification: Option<Arc<PieceVerification>>,
 }
 
-pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count: Option<&mut u64>) -> Result<PieceIb, String> {
+pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count: Option<&mut u64>,
+    reads: &[(u64, u64)], mapping: &crate::mem::MappingRead,
+) -> Result<PieceIb, String> {
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
     if draws.is_empty() || draws.len() as u64 > PIECE_DRAWS {
         return Err(format!("piece of {} draws (at most {PIECE_DRAWS})", draws.len()));
@@ -1918,10 +1925,10 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count
     if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
         return Err("STOP piece encoder after device loss".into());
     }
-    let sh = g.as_mut().unwrap();
-    if sh.gfx12 {
-        return Err("pieces are GFX11 only".into());
+    if g.as_ref().unwrap().gfx12 {
+        return gfx12_piece::encode(m, g, draws, reads, mapping);
     }
+    let sh = g.as_mut().unwrap();
     if sh.piece_code.is_none() {
         let code = GpuBuf::shader_data(&m.dev, PIECE_CODE * PIECE_DRAWS, true)?;
         // SPI_SHADER_PGM_HI comes from the preamble's code window (the fixed slots' buffer).
@@ -1998,7 +2005,7 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count
     sh.done += 1;
     let n = sh.done as u64;
     ib.release(sh.label.va, Some(n), false, true);
-    Ok(PieceIb { g, ib, keep, used, verification })
+    Ok(PieceIb { g, ib, keep, used, verification, access: None })
 }
 
 pub(crate) struct PieceSubmission {
@@ -2013,13 +2020,17 @@ impl PieceIb {
     pub(crate) fn submit(self, fd: std::os::fd::OwnedFd, point: u64) -> Result<PieceSubmission, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
-    let PieceIb { mut g, mut ib, keep, used, verification } = self;
+    let PieceIb { mut g, mut ib, keep, used, verification, access } = self;
     let sh = g.as_mut().unwrap();
     let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, fd.as_raw_fd())?;
     let waits = [(sync.handle, point)];
     let kms: Vec<u32> = keep.iter().map(|b| b.kms).collect();
-    let submitted = m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l))
-        .map_err(|e| format!("piece bo list: {e}"))?;
+    let submitted = if let Some(access) = access {
+        m.vm.with_prepared_access_bo_list(&access, || {}, |l| sh.q.submit(&mut ib, &waits, l))
+    } else {
+        m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l))
+            .map_err(|e| format!("piece bo list: {e}"))?
+    };
     let t = match submitted {
         Ok(ticket) => ticket,
         Err(error) => {

@@ -436,6 +436,8 @@ pub struct Cp {
     pub(super) held: Option<Box<HeldCp>>,
     /// The graphics queue's command processor (`gpu-gfx`).
     main_gfx: bool,
+    #[cfg(target_os = "linux")]
+    title_piece_permit: bool,
     /// Recording past a parallel run (`tune past_runs`).
     past: Option<Box<Past>>,
     /// Recording past a label wait (`Cp::past_wait_ok`), and whether such a
@@ -3299,6 +3301,8 @@ impl Cp {
             last_wait_epoch: 0,
             held: None,
             main_gfx: name == "gpu-gfx",
+            #[cfg(target_os = "linux")]
+            title_piece_permit: false,
             past: None,
             past_wait: None,
             list_dumps: 0,
@@ -6835,6 +6839,120 @@ impl Cp {
         self.split_if_due();
     }
 
+    /// Bounded title arm using the same ownership and queue receipt as the
+    /// graphics piece API. The packet owns the exclusive recorder permit.
+    #[cfg(target_os = "linux")]
+    fn native_gfx12_title_piece(&mut self, args: super::exec::DrawArgs, d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+        use super::native_gfx::{self, PieceClock, PieceSubmitError};
+        use crate::native_vm::gfx_shadow::{early, tally_native};
+        use std::time::{Duration, Instant};
+        if args.index.is_some() || args.gpu.is_some() || args.base_vertex.is_some()
+            || args.first_instance != 0 || args.base_inst.is_some() || self.in_parallel_run()
+            || super::upscale::framegen::active() || super::replay_guest::active()
+            || super::tune::par() != 0 || super::tune::par_compute() != 0 || super::tune::async_compute() != 0
+        {
+            return early("GFX12 piece unsupported draw arguments or recorder");
+        }
+        if !crate::native_vm::gfx_shadow::replace_wanted() {
+            return early("GFX12 piece stopped or cap reached");
+        }
+        let total = PieceClock::now();
+        let ordinal = native_gfx::title_pieces() + 1;
+        let sample = crate::native_vm::gfx_shadow::gfx12_piece::sample_due(ordinal);
+        let result = (|| -> Result<_, PieceSubmitError> {
+            let prepare = PieceClock::now();
+            let prepared = native_gfx::admit_draw(self, d)
+                .map_err(|why| PieceSubmitError::Refused(format!("GFX12 dry admission: {why:?}")))?;
+            let e = self.exec.as_mut().filter(|e| e.native_ok())
+                .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece requires an immediate executor".into()))?;
+            let point = e.seal_for_native()
+                .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece translated batch not sealed".into()))?;
+            if !super::exec::queued_image_handoff_ready(point) {
+                return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
+            }
+            if sample && !super::exec::wait_done_for(point, Duration::from_millis(300)) {
+                return Err(PieceSubmitError::Refused("GFX12 comparison translated point not retired".into()));
+            }
+            let target = *prepared.colour.first().ok_or_else(|| PieceSubmitError::Refused("GFX12 piece colour missing".into()))?;
+            let snapshot = |target| super::images::native_colour_transaction(
+                target, Instant::now() + Duration::from_secs(2), |access| access.snapshot());
+            let (original, input) = if sample {
+                let original = snapshot(target).map_err(PieceSubmitError::Refused)?;
+                let input = super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
+                    .map_err(PieceSubmitError::Refused)?;
+                (Some(original), Some(input))
+            } else { (None, None) };
+            let admission = prepare.elapsed_us();
+            let submit = PieceClock::now();
+            let ticket = native_gfx::submit_piece(std::slice::from_ref(&prepared), point)?;
+            native_gfx::note_title_piece();
+            let submitted = submit.elapsed_us();
+            let total_native = total.elapsed_us();
+            crate::info!("native gfx12 title piece {ordinal}: admission wall {:.2} us CPU {:.2} us, lease+encode+submit wall {:.2} us CPU {:.2} us, total wall {:.2} us CPU {:.2} us",
+                admission.0, admission.1, submitted.0, submitted.1, total_native.0, total_native.1);
+            if let (Some(original), Some(input)) = (original, input) {
+                if native_gfx::wait_piece_receipt(ticket.seq, Duration::from_secs(2)) != gpu_backend::WaitResult::Complete {
+                    return Err(PieceSubmitError::terminal("GFX12 verifier handback failed".into()));
+                }
+                let native = super::images::native_colour_transaction(
+                    target, Instant::now() + Duration::from_secs(2), |access| {
+                        let native = access.snapshot()?;
+                        access.restore(&original)?;
+                        Ok(native)
+                    }).map_err(PieceSubmitError::terminal)?;
+                let still_current = || super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
+                    .is_ok_and(|current| current == input);
+                if !still_current() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison input changed before Vulkan replay".into()));
+                }
+                let reference = PieceClock::now();
+                self.draw(args);
+                let record = reference.elapsed_us();
+                if self.last_draw != "drawn" {
+                    return Err(PieceSubmitError::terminal(format!("GFX12 reference did not record: {}", self.last_draw)));
+                }
+                let ref_point = self.exec.as_mut().and_then(|e| e.seal_for_native())
+                    .ok_or_else(|| PieceSubmitError::terminal("GFX12 reference batch did not seal".into()))?;
+                if !super::exec::wait_done_for(ref_point, Duration::from_secs(2)) {
+                    return Err(PieceSubmitError::terminal("GFX12 reference batch did not retire".into()));
+                }
+                if !still_current() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison input changed during Vulkan replay".into()));
+                }
+                let vulkan = snapshot(target).map_err(PieceSubmitError::terminal)?;
+                if native.len() != vulkan.len() || native.len() != original.len() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison output length changed".into()));
+                }
+                let differs = native.iter().zip(&vulkan).filter(|(n, v)| n != v).count();
+                let changed = native.iter().zip(&original).filter(|(n, o)| n != o).count();
+                crate::info!("native gfx12 title piece {ordinal} strict: {differs}/{} typed bytes differ, {changed} bytes changed, Vulkan record wall {:.2} us CPU {:.2} us",
+                    vulkan.len(), record.0, record.1);
+                if differs != 0 {
+                    return Err(PieceSubmitError::terminal("GFX12 title piece strict reference mismatch".into()));
+                }
+            } else {
+                tally_native();
+                self.ctx_dirty = true;
+                self.ps_dirty = true;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => true,
+            Err(PieceSubmitError::Refused(why)) => {
+                crate::native_vm::gfx_shadow::tally(&why);
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() { crate::info!("native gfx12 title piece refused ({n}x): {why}"); }
+                false
+            },
+            Err(PieceSubmitError::Terminal(why)) => {
+                crate::error!("native gfx12 title piece STOP: {why}");
+                true
+            }
+        }
+    }
+
     /// Whether a packet leaves the draw state as the last draw had it (a
     /// repeat of that draw stays possible, `tune draw_repeat`): indexed
     /// indirect draws, plain NOPs, and register writes and loads and index
@@ -7798,6 +7916,20 @@ impl Cp {
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
     fn packet(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        #[cfg(target_os = "linux")]
+        let (_title_writer, _title_reader) = if super::native_gfx::title_piece_enabled() {
+            let gate = &super::native_gfx::TITLE_PIECE_GATE;
+            let writer = (self.main_gfx && matches!(node.op, Op::Draw(Draw::Auto { .. })))
+                .then(|| gate.try_write()).flatten();
+            let reader = writer.is_none().then(|| gate.read_recursive());
+            // A previous native draw queued its acquire before returning.
+            // Finish it at the recorder boundary, outside native submission.
+            if !super::native_gfx::drain_title_piece() { return Flow::Stop; }
+            (writer, reader)
+        } else { (None, None) };
+        #[cfg(target_os = "linux")]
+        { self.title_piece_permit = _title_writer.is_some(); }
+
         let opcode = node.opcode();
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
@@ -8133,7 +8265,14 @@ impl Cp {
                     if crate::native_vm::gfx_shadow::backoff_skip(key) {
                         return false;
                     }
-                    let ok = {
+                    let ok = if super::native_gfx::title_piece_enabled() {
+                        // The bounded GFX12 route cannot fall through to the legacy substitute.
+                        match args {
+                            Some(args) if self.title_piece_permit && matches!(draw, Draw::Auto { .. }) =>
+                                self.native_gfx12_title_piece(args, d),
+                            _ => crate::native_vm::gfx_shadow::early("GFX12 piece recorder or direct draw unavailable"),
+                        }
+                    } else {
                         let mut exec = self.exec.take();
                         let ok = native_replace(&*self, &mut exec, d);
                         self.exec = exec;

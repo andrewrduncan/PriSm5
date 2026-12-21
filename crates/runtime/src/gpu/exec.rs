@@ -11251,6 +11251,22 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
     INFLIGHT.latest(&r).max(CP_WRITES.latest(&r))
 }
 
+fn track_open_writes() -> bool {
+    #[cfg(target_os = "linux")]
+    if super::native_gfx::title_piece_enabled() { return true; }
+    super::tune::race_checks()
+}
+
+/// Pending raw writers include recorded but unsubmitted work during the
+/// serialized title piece arm, before any external image ownership release.
+#[cfg(target_os = "linux")]
+pub(crate) fn title_piece_input_pending(base: u64, size: u64) -> bool {
+    pending_writes(base, size).is_some()
+        || OPEN_WRITES.lock().as_ref().is_some_and(|writers| {
+            writers.values().any(|(_, ranges)| ranges.overlaps(base, size))
+        })
+}
+
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + max;
@@ -18477,6 +18493,8 @@ impl Exec {
         }
         if super::tune::race_checks() {
             note_race_writes(seq, &writes);
+        }
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         st.mark(8);
@@ -18535,7 +18553,7 @@ impl Exec {
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         self.pending.clear();
@@ -23008,7 +23026,7 @@ impl Exec {
             self.recent_writes.push_back((a, n, self.noting, l.line()));
         }
         crate::engine::note(crate::engine::C_GPU_WRITE, a, n);
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
@@ -25136,6 +25154,8 @@ impl Exec {
             }
             if super::tune::race_checks() {
                 note_race_writes(seq, &b.writes);
+            }
+            if track_open_writes() {
                 self.clear_open_writes(Some(&b.writes));
             }
             super::precache::invalidate_ranges_except(&b.writes, &b.kept);
@@ -25201,7 +25221,7 @@ impl Exec {
     /// Drops the batches this deferred executor closed (never submitted):
     /// their slots are reset for reuse.
     pub fn discard_closed(&mut self) {
-        if super::tune::race_checks() {
+        if track_open_writes() {
             self.clear_open_writes(None);
         }
         for b in std::mem::take(&mut self.closed) {
@@ -28555,7 +28575,7 @@ impl Exec {
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
                 self.forward_ids.extend(super::forward::claimed(p.addr, b, n));
-                if super::tune::race_checks() {
+                if track_open_writes() {
                     self.note_open_write(b, n);
                 }
                 GPU_PAGES.mark(b, n);

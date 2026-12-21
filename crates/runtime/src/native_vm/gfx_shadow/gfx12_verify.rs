@@ -199,7 +199,7 @@ fn normalize_direct_buffers(stage: &StageIn, order: &[usize], min_records: u32) 
     }).collect()
 }
 
-fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
+pub(super) fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
     normalize_direct_buffers(stage, &direct_plan(stage, slots)?, min_records)
 }
 
@@ -235,7 +235,7 @@ fn supported_primitive(d: &DrawIn) -> bool {
     matches!((d.count, primitive), (6, 4) | (4, 6))
 }
 
-fn program_class(d: &DrawIn) -> bool {
+pub(super) fn program_class(d: &DrawIn) -> bool {
     target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
         && d.es.color_only && d.ps.color_only && supported_primitive(d)
         && supported_launch_mode(d.es.launch.rsrc1, true) && d.es.launch.rsrc2 == 0x0003_0010
@@ -292,7 +292,7 @@ fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
 
 type PhysicalRead = (u64, ::platform::sections::Sec, u64, u64);
 
-fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
+pub(super) fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
     runs: Option<Vec<(::platform::sections::Sec, u64, u64)>>) -> Result<bool, String> {
     let Some(runs) = runs else { return Ok(false) };
     for (section, offset, len) in runs {

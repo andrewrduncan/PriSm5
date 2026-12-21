@@ -710,8 +710,15 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
         }
         None => None,
     };
-    let mut buffer_reads: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
-    buffer_reads.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
+    let buffer_reads = if crate::native_vm::gfx_shadow::gfx12_active() {
+        crate::native_vm::gfx_shadow::gfx12_piece::access(&d)
+            .map_err(|_| Why::Refused("GFX12 piece shader, effects or Access unproved"))?
+    } else {
+        let mut reads: Vec<_> = d.es.buffers.iter().chain(&d.ps.buffers).flatten()
+            .filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+        reads.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
+        reads
+    };
     if images::native_buffers_alias_images(&[], &buffer_reads).is_some() {
         return Err(Why::Refused("buffer read aliases a GPU-written image"));
     }
@@ -724,6 +731,76 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
         return Err(Why::Refused("draw reads an image it writes"));
     }
     Ok(PreparedDraw { draw: d, colour, depth, buffer_reads, image_reads, image_writes })
+}
+
+/// The opt-in title arm excludes other command recorders and presentation
+/// while a draw is submitted or compared. CPUs never wait for this exclusive
+/// permit on admission: a busy draw can use its translated path.
+pub(super) static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+static TITLE_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn title_piece_enabled() -> bool {
+    crate::native_vm::gfx_shadow::piece_mode() && crate::native_vm::gfx_shadow::gfx12_active()
+}
+
+pub(crate) fn title_pieces() -> u64 {
+    TITLE_PIECES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn note_title_piece() {
+    TITLE_PIECES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn drain_title_piece() -> bool {
+    if let Err(why) = finish_piece_handbacks() {
+        crate::error!("native gfx12 title piece handback: {why}");
+        super::exec::lose_device();
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PieceClock(std::time::Instant, u64);
+
+impl PieceClock {
+    fn cpu_ns() -> u64 {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the kernel initializes the supplied value for this thread.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } != 0 {
+            return 0;
+        }
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    }
+
+    pub(crate) fn now() -> Self {
+        Self(std::time::Instant::now(), Self::cpu_ns())
+    }
+
+    pub(crate) fn elapsed_us(self) -> (f64, f64) {
+        (self.0.elapsed().as_secs_f64() * 1e6, Self::cpu_ns().saturating_sub(self.1) as f64 / 1e3)
+    }
+}
+
+/// Capture the exact mapped inputs for the sampled replay. A changed input
+/// invalidates the comparison even when the output happens to match.
+pub(super) fn title_piece_input_snapshot(reads: &[(u64, u64)]) -> Result<Vec<(u64, crate::sections::Sec, u64, Vec<u8>)>, String> {
+    let mapping = crate::mem::mapping_read_for(std::time::Duration::from_millis(100))
+        .ok_or("GFX12 verification mappings busy")?;
+    let total = reads.iter().try_fold(0u64, |n, &(_, size)| n.checked_add(size))
+        .ok_or("GFX12 verification input overflow")?;
+    if total > 16 << 20 { return Err("GFX12 verification input snapshot too large".into()); }
+    reads.iter().map(|&(base, size)| {
+        let end = base.checked_add(size).ok_or("GFX12 verification input overflow")?;
+        if !mapping.find(base).is_some_and(|vma| end <= vma.end() && vma.prot & crate::mem::PROT_CPU_READ != 0) {
+            return Err("GFX12 verification input changed mapping".into());
+        }
+        let runs = mapping.phys_run(base, size).ok_or("GFX12 verification input backing missing")?;
+        let [(section, offset, _)] = runs.as_slice() else { return Err("GFX12 verification input fragmented".into()) };
+        // SAFETY: the live mapping guard and CPU protection check cover the input.
+        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) }.to_vec();
+        Ok((base, *section, *offset, bytes))
+    }).collect()
 }
 
 /// Graphics image handback receipts. The sequence is the shadow queue's
@@ -796,7 +873,7 @@ pub(crate) enum PieceSubmitError {
 }
 
 impl PieceSubmitError {
-    fn terminal(why: String) -> Self {
+    pub(super) fn terminal(why: String) -> Self {
         super::exec::lose_device();
         Self::Terminal(why)
     }
@@ -884,6 +961,7 @@ pub(crate) unsafe fn submit_piece_checked(
 fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&mut u64>) -> Result<SubmittedGraphicsPiece, PieceSubmitError> {
     use super::images::NativePieceDrawImages;
     use crate::native_vm::gfx_shadow::DrawImages;
+    let first = draws.first().ok_or_else(|| PieceSubmitError::before_release("empty graphics piece".into()))?;
     if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
         return Err(PieceSubmitError::Terminal("device lost before native graphics piece".into()));
     }
@@ -902,12 +980,17 @@ fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&
             .map(|(p, plan)| DrawImages::of_plan(plan).map(|im| (&p.draw, im)).ok_or_else(|| "piece draw without exactly one colour target".to_string()))
             .collect::<Result<Vec<_>, String>>()
             .map_err(PieceSubmitError::before_release)?;
-        crate::native_vm::gfx_shadow::encode_piece(&pairs, verify_count).map_err(PieceSubmitError::before_release)?
+        crate::native_vm::gfx_shadow::encode_piece(&pairs, verify_count, &first.buffer_reads, &mapping).map_err(PieceSubmitError::before_release)?
     };
     let (fd, release_point) = lease.release().map_err(PieceSubmitError::before_release)?;
     // Ownership has left Vulkan. Without a provable cancellation and acquire
     // there is no safe translated replay, even if the native submit failed.
+    let submit_clock = PieceClock::now();
     let submitted = ib.submit(fd, release_point).map_err(PieceSubmitError::terminal)?;
+    if title_piece_enabled() {
+        let (wall, cpu) = submit_clock.elapsed_us();
+        crate::info!("native gfx12 title piece CS submit: wall {wall:.2} us, CPU {cpu:.2} us");
+    }
     let ticket = queue_piece_receipt(lease, submitted.point, submitted.timeline, submitted.verification.is_none())
         .map_err(PieceSubmitError::terminal)?;
     drop(mapping);
