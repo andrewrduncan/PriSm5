@@ -436,6 +436,13 @@ pub struct PlaneOffsets {
 }
 
 impl PlaneOffsets {
+    #[cfg(target_os = "macos")]
+    pub fn upload_table(&self) -> Vec<[u64; 2]> {
+        self.columns.iter().chain(&self.rows)
+            .map(|&(block, xor)| [block, u64::from(xor)])
+            .collect()
+    }
+
     pub fn row(&self, y: usize) -> impl Iterator<Item = usize> + '_ {
         let (row, row_xor) = self.rows[y];
         self.columns.iter().map(move |&(column, column_xor)| {

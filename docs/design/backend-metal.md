@@ -168,3 +168,36 @@ boundary. Direct and writable feedback still require explicit alias handling.
 Descriptors that differ only in component selection or minimum LOD share the
 same Metal resource when their other view fields agree. Thick SW_64KB_S 3D
 textures currently support one mip.
+
+Presentation and screenshots use the last completed color attachment's
+packing and swizzle when it matches the display buffer's address, dimensions
+and mapping generation. VideoOut still selects the output color space and
+supplies the source fallback for buffers without a matching draw. Demon's
+Souls registers an 8-bit SDR display and writes packed RGB10A2 in SW_64KB_R_X.
+
+Partially resident read-only texture arrays upload resident mip and slice
+planes into a shared Metal texture and zero-fill missing planes. Later bindings
+compare the guest bytes to reuse unchanged planes and see newly mapped or
+rewritten ones. In Demon's Souls, one resident layer of a 64-layer
+BC1 sRGB array was enough for the Vulkan path, while the recorder's previous
+whole-image mapping requirement refused the dispatch.
+
+The image argument table uses integer textures for R8 and RG8 integer
+descriptors. Integer stores saturate to the channel width, and ordinary
+point-sampled integer textures preserve the integer texel values and T#
+component selection. Bink's R8 integer gathers use four nearest taps. Color
+gather programs have an updated pipeline index key, so the other pipelines
+remain reusable. GPU oracles cover display packing and swizzle, narrow integer
+image operations and partially resident BC arrays.
+
+Writable private views compare the coordinates of mips packed in the same tail
+block when their addressing matches. Disjoint mip rectangles can run together
+while intersecting views still require alias handling. An unbound DCC storage
+view can materialize a uniform inline clear when the metadata extent is unique
+and no other attachment claims the range.
+
+Large staged read-only 2D views can detile directly into a Metal buffer,
+followed by a buffer-to-texture blit in the same command buffer. CPU staging
+reuses exact byte snapshots for a bounded set of smaller views. Metal status
+reports GPU detile uploads and the time spent committing and waiting for
+command buffers alongside device GPU span time.

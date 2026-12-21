@@ -5,8 +5,9 @@
 //! they are reached. A list's ticket is complete when its last node is.
 
 use crate::cp::{self, Cp};
-use gpu_backend::{CompletionSink, QueueId, Ticket, WaitResult, WorkList};
-use guest_gpu::ir::Op;
+use gpu_backend::{CompletionSink, GuestRange, QueueId, Ticket, WaitResult, WorkList};
+use guest_gpu::ir::{Memory, Op};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
@@ -54,9 +55,52 @@ pub struct Queue {
     send: Mutex<Option<mpsc::Sender<(u64, WorkList)>>>,
     submitted: AtomicU64,
     completed: Mutex<u64>,
+    writers: Mutex<VecDeque<(u64, Writes)>>,
     progress: Condvar,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+enum Writes {
+    Shader,
+    Memory(Vec<GuestRange>),
+}
+
+impl Writes {
+    fn of(list: &WorkList) -> Self {
+        if !list.runs().is_empty() {
+            return Self::Shader;
+        }
+        Self::Memory(list.work().iter().filter_map(|work| {
+            let (start, size) = match work.node.op {
+                Op::Release(r) => match r.data_kind() {
+                    1 => (r.address, 4),
+                    2..=4 => (r.address, 8),
+                    5 => (r.address, 4 * ((r.data >> 16) & 0xffff).max(1)),
+                    _ => return None,
+                },
+                Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address, address, data }) if data.count != 0 => {
+                    (address, if fixed_address { 4 } else { 4 * u64::from(data.count) })
+                }
+                Op::Memory(Memory::Copy { destination: 1 | 2 | 5, wide, to, .. }) => (to, if wide { 8 } else { 4 }),
+                Op::Memory(Memory::Dma(d)) if d.destination() != 1 && !d.to_register() && d.bytes() != 0 => {
+                    (d.to, if d.to_fixed() { 4 } else { (d.bytes() / 4).max(1) * 4 })
+                }
+                _ => return None,
+            };
+            Some(GuestRange { start, size })
+        }).collect())
+    }
+
+    fn intersects(&self, range: GuestRange) -> bool {
+        match self {
+            Self::Shader => true,
+            Self::Memory(writes) => writes.iter().any(|write| {
+                write.start < range.start.saturating_add(range.size)
+                    && range.start < write.start.saturating_add(write.size)
+            }),
+        }
+    }
 }
 
 /// The command processor's own nodes, and the GPU's: which ends a span of GPU work.
@@ -68,7 +112,7 @@ impl Queue {
     pub fn start(id: QueueId, shared: Arc<Shared>) -> Arc<Queue> {
         let (send, recv) = mpsc::channel::<(u64, WorkList)>();
         let stop = Arc::new(AtomicBool::new(false));
-        let q = Arc::new(Queue { id, send: Mutex::new(Some(send)), submitted: AtomicU64::new(0), completed: Mutex::new(0), progress: Condvar::new(), stop: stop.clone(), thread: Mutex::new(None) });
+        let q = Arc::new(Queue { id, send: Mutex::new(Some(send)), submitted: AtomicU64::new(0), completed: Mutex::new(0), writers: Mutex::default(), progress: Condvar::new(), stop: stop.clone(), thread: Mutex::new(None) });
         let me = Arc::downgrade(&q);
         let thread = std::thread::Builder::new()
             .name(format!("metal-q{}", id.0))
@@ -78,6 +122,11 @@ impl Queue {
                     let Some(q) = me.upgrade() else { return };
                     shared.gpu.complete_ticket(Ticket { queue: id, seq });
                     *q.completed.lock().unwrap() = seq;
+                    let mut writers = q.writers.lock().unwrap();
+                    if writers.front().is_some_and(|(ticket, _)| *ticket == seq) {
+                        writers.pop_front();
+                    }
+                    drop(writers);
                     shared.gpu.collect_mappings();
                     q.progress.notify_all();
                 }
@@ -91,9 +140,19 @@ impl Queue {
         let send = self.send.lock().unwrap();
         let seq = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = send.as_ref() {
+            let writes = Writes::of(&list);
+            if !matches!(&writes, Writes::Memory(ranges) if ranges.is_empty()) {
+                self.writers.lock().unwrap().push_back((seq, writes));
+            }
             let _ = s.send((seq, list));
         }
         Ticket { queue: self.id, seq }
+    }
+
+    pub fn pending_writer(&self, range: GuestRange) -> Option<Ticket> {
+        self.writers.lock().unwrap().iter().rev().find_map(|(seq, writes)| {
+            writes.intersects(range).then_some(Ticket { queue: self.id, seq: *seq })
+        })
     }
 
     pub fn submitted(&self) -> u64 {

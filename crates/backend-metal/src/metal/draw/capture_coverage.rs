@@ -1120,7 +1120,7 @@ fn capture_admission(
             reasons.insert("MSAA".into());
         }
     }
-    let mut images: Vec<([u32; 8], bool, bool, Vec<Range<u64>>)> = Vec::new();
+    let mut images: Vec<([u32; 8], bool, bool, Vec<image::ImagePart>)> = Vec::new();
     for line in lines.iter().skip(1) {
         if let Some((info, words)) = line.split_once(" T# ").and_then(|(_, l)| l.split_once(" [")) {
             let t: [u32; 8] = words
@@ -1151,13 +1151,13 @@ fn capture_admission(
                     let ranges = view.subresources();
                     let staging = view.needs_staging(device, view.address);
                     if (written || !staging)
-                        && target_ranges.iter().any(|target| ranges.iter().any(|range| overlaps(target, range))) {
+                        && target_ranges.iter().any(|target| ranges.iter().any(|part| overlaps(target, &part.bytes))) {
                         reasons.insert("render target image feedback".into());
                     }
                     let identity = image::texture_words(t);
                     for (old_t, old_written, old_staging, old_ranges) in &images {
                         if *old_t != identity && (written || *old_written) && (staging || *old_staging)
-                            && ranges_overlap(old_ranges, &ranges)
+                            && old_ranges.iter().any(|a| ranges.iter().any(|b| a.overlaps(b)))
                         {
                             reasons.insert("overlapping private image views".into());
                         }
@@ -1180,8 +1180,4 @@ fn capture_admission(
 
 fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
     a.start < b.end && b.start < a.end
-}
-
-fn ranges_overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
-    a.iter().any(|a| b.iter().any(|b| overlaps(a, b)))
 }

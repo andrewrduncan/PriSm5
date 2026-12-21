@@ -115,6 +115,12 @@ struct Compiled {
 type PipelineKey = (Vec<u32>, Launch, u32, bool);
 
 #[derive(Default)]
+struct ComputeEntry {
+    images: OnceLock<Result<Vec<shader_msl::ImageBinding>, String>>,
+    pipeline: OnceLock<Result<Compiled, String>>,
+}
+
+#[derive(Default)]
 struct Counts {
     dispatches: u64,
     draws: u64,
@@ -124,6 +130,9 @@ struct Counts {
     errors: BTreeMap<String, u64>,
     unaligned: u64,
     gpu_ns: u64,
+    command_buffer_wait_ns: u64,
+    command_buffers: u64,
+    gpu_detile_uploads: u64,
 }
 
 // Compiler errors can contain generated source and descriptor failures can contain
@@ -149,11 +158,12 @@ pub struct MetalGpu {
     archive: Option<Mutex<archive::Archive>>,
     queues: Mutex<HashMap<QueueId, CommandQueue>>,
     regions: Mutex<Regions>,
-    pipelines: Mutex<HashMap<PipelineKey, Arc<OnceLock<Result<Compiled, String>>>>>,
+    pipelines: Mutex<HashMap<PipelineKey, Arc<ComputeEntry>>>,
     counts: Mutex<Counts>,
     images: Mutex<image::Cache>,
     graphics: Mutex<draw::Cache>,
     render_active: Mutex<()>,
+    rendered_colors: Mutex<BTreeMap<u64, present::RenderedColor>>,
     events: Mutex<HashMap<QueueId, Retained<ProtocolObject<dyn MTLSharedEvent>>>>,
     presenter: present::Presenter,
 }
@@ -172,24 +182,37 @@ fn size([x, y, z]: [u32; 3]) -> MTLSize {
 
 // Buffer-only dispatches share an encoder. An image dispatch ends the preceding
 // span so its CPU descriptor reads and staging uploads see earlier GPU writes.
-struct Span {
+struct Span<'a> {
     queue: CommandQueue,
+    rendered_colors: &'a Mutex<BTreeMap<u64, present::RenderedColor>>,
+    pending_colors: Vec<(u64, present::RenderedColor)>,
     cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     render: Option<draw::Pass>,
     render_images: Vec<image::Bound>,
     gpu_ns: u64,
+    command_buffer_wait_ns: u64,
+    command_buffers: u64,
+    gpu_detile_uploads: u64,
 }
 
-impl Span {
-    fn new(queue: CommandQueue) -> Self {
+impl<'a> Span<'a> {
+    fn new(
+        queue: CommandQueue,
+        rendered_colors: &'a Mutex<BTreeMap<u64, present::RenderedColor>>,
+    ) -> Self {
         Self {
             queue,
+            rendered_colors,
+            pending_colors: Vec::new(),
             cb: None,
             encoder: None,
             render: None,
             render_images: Vec::new(),
             gpu_ns: 0,
+            command_buffer_wait_ns: 0,
+            command_buffers: 0,
+            gpu_detile_uploads: 0,
         }
     }
 
@@ -225,12 +248,19 @@ impl Span {
     fn finish_buffer(&mut self) -> Result<(), String> {
         self.end_encoding();
         if let Some(cb) = self.cb.take() {
+            let submitted = std::time::Instant::now();
             cb.commit();
             cb.waitUntilCompleted();
+            self.command_buffers += 1;
+            self.command_buffer_wait_ns += submitted.elapsed().as_nanos() as u64;
             self.gpu_ns += ((cb.GPUEndTime() - cb.GPUStartTime()).max(0.0) * 1e9) as u64;
             self.render_images.clear();
             if cb.status() != MTLCommandBufferStatus::Completed {
+                self.pending_colors.clear();
                 return Err(format!("GPU command buffer: {:?}", cb.error()));
+            }
+            if !self.pending_colors.is_empty() {
+                self.rendered_colors.lock().unwrap().extend(self.pending_colors.drain(..));
             }
         }
         Ok(())
@@ -244,7 +274,8 @@ fn archived_compute(
     indirect: bool,
     archive: &mut archive::Archive,
 ) -> Option<Compiled> {
-    let library = archive.indexed_library(device, &(code, launch, indirect))?;
+    let state_key = archive::program_state_key(&(code, launch, indirect), &[code]);
+    let library = archive.indexed_library(device, &state_key)?;
     let function = library.newFunctionWithName(&NSString::from_str("rdna_main"))?;
     let desc = MTLComputePipelineDescriptor::new();
     desc.setComputeFunction(Some(&function));
@@ -337,7 +368,7 @@ fn compile_compute(
     }
     if let Some(a) = archive.as_mut().filter(|_| indexed) {
         a.record(
-            &archive::state_key(&(code, launch, indirect)),
+            &archive::program_state_key(&(code, launch, indirect), &[code]),
             format!(
                 "{key} compute {}.metallib {} launch={launch:?} indirect={indirect}",
                 key, msl.entry
@@ -367,6 +398,7 @@ impl MetalGpu {
             images: Mutex::default(),
             graphics: Mutex::default(),
             render_active: Mutex::default(),
+            rendered_colors: Mutex::default(),
         })
     }
 
@@ -485,7 +517,22 @@ impl MetalGpu {
             .entry(key.clone())
             .or_default()
             .clone();
-        let compiled = cached
+        // A cold shader can take seconds to compile. Known unsupported DCC
+        // layouts can be refused once their descriptors are available.
+        if cached.pipeline.get().is_none() {
+            let bindings = cached.images.get_or_init(|| {
+                shader_msl::dispatch_metadata(&key.0, &launch, indirect)
+                    .map(|(_, images)| images)
+                    .map_err(|e| e.feature)
+            }).as_ref().map_err(Clone::clone)?;
+            if !bindings.is_empty() {
+                span.finish()?;
+                let mut regions = self.regions.lock().unwrap();
+                regions.collect();
+                image::validate_dcc_layouts(bindings, &regions, &user, base)?;
+            }
+        }
+        let compiled = cached.pipeline
             .get_or_init(|| {
                 std::thread::scope(|scope| {
                     scope
@@ -555,7 +602,8 @@ impl MetalGpu {
             None => None,
         };
         if let Some(images) = &images {
-            images.blit(span.command_buffer(), false);
+            let uploads = images.blit(span.command_buffer(), false);
+            span.gpu_detile_uploads += uploads;
         }
         let encoder = span.encoder();
         if let Some(images) = &images {
@@ -655,6 +703,7 @@ impl Gpu for MetalGpu {
                     None,
                 )
         }) else {
+            eprintln!("Metal: mapping allocation failed for {base:#x}+{size:#x} ({:?}, buffer limit {:#x})", mapping.kind, self.device.maxBufferLength());
             *self
                 .counts
                 .lock()
@@ -666,6 +715,9 @@ impl Gpu for MetalGpu {
         };
         let mut regions = self.regions.lock().unwrap();
         regions.collect();
+        self.rendered_colors.lock().unwrap().retain(|&address, _| {
+            address < base || address - base >= size
+        });
         self.images.lock().unwrap().clear_textures();
         if let Some(old) = regions.entries.insert(
             base,
@@ -710,6 +762,9 @@ impl Gpu for MetalGpu {
         regions.collect();
         if before != regions.entries.len() {
             self.images.lock().unwrap().clear_textures();
+            self.rendered_colors.lock().unwrap().retain(|&address, color| {
+                regions.find(address, 1).is_some_and(|(_, region)| region.generation == color.generation)
+            });
         }
     }
 
@@ -725,10 +780,11 @@ impl Gpu for MetalGpu {
         let c = self.counts.lock().unwrap();
         let _ = write!(
             out,
-            "{} dispatches, {} draws, {} skipped dispatches, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms; dispatch skip reasons {:?}; draw skip reasons {:?}; other errors {:?}; ",
+            "{} dispatches, {} draws, {} skipped dispatches, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms, {} command buffers waited {} ms, {} GPU detile uploads; dispatch skip reasons {:?}; draw skip reasons {:?}; other errors {:?}; ",
             c.dispatches, c.draws, c.skipped_dispatches.values().sum::<u64>(),
             c.skipped_draws.values().sum::<u64>(), c.render_passes, c.unaligned,
-            c.gpu_ns / 1_000_000, c.skipped_dispatches, c.skipped_draws, c.errors
+            c.gpu_ns / 1_000_000, c.command_buffers, c.command_buffer_wait_ns / 1_000_000, c.gpu_detile_uploads,
+            c.skipped_dispatches, c.skipped_draws, c.errors
         );
         drop(c);
         if let Some(a) = self.archive.as_ref().and_then(|a| a.try_lock().ok()) {
@@ -750,7 +806,7 @@ impl Gpu for MetalGpu {
                 .iter()
                 .any(|w| matches!(w.node.op, Op::Draw(_)))
                 .then(|| self.render_active.lock().unwrap());
-            let mut span = Span::new(self.queue(queue));
+            let mut span = Span::new(self.queue(queue), &self.rendered_colors);
             for work in &list.work()[nodes] {
                 match work.node.op {
                     Op::Dispatch(dispatch) => {
@@ -775,7 +831,11 @@ impl Gpu for MetalGpu {
             if let Err(reason) = span.finish() {
                 record_reason(&mut self.counts.lock().unwrap().errors, reason);
             }
-            self.counts.lock().unwrap().gpu_ns += span.gpu_ns;
+            let mut counts = self.counts.lock().unwrap();
+            counts.gpu_ns += span.gpu_ns;
+            counts.command_buffers += span.command_buffers;
+            counts.command_buffer_wait_ns += span.command_buffer_wait_ns;
+            counts.gpu_detile_uploads += span.gpu_detile_uploads;
         });
     }
 }

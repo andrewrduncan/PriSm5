@@ -223,7 +223,7 @@ uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
 /// Version of the dispatch ABI and generated shader code.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 14;
 pub const CODE_BASE_BUFFER: usize = 7;
 pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;

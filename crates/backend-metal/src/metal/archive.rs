@@ -19,6 +19,21 @@ pub(super) fn state_key(state: &impl std::fmt::Debug) -> String {
     key_for_version(shader_msl::VERSION, state, "")
 }
 
+/// The integer gather lowering changes only programs containing a color
+/// gather. Keep the indexed pipelines of other shaders reusable.
+pub(super) fn program_state_key(state: &impl std::fmt::Debug, programs: &[&[u32]]) -> String {
+    let color_gather = programs.iter().any(|words| {
+        rdna::decode_words(words).is_ok_and(|program| program.iter().any(|i| {
+            matches!(i.base_name(), Some("image_gather4_lz" | "image_gather4_lz_o"))
+        }))
+    });
+    if color_gather {
+        state_key(&(state, "typed color gather"))
+    } else {
+        state_key(state)
+    }
+}
+
 pub(super) fn key(state: &impl std::fmt::Debug, source: &str) -> String {
     key_for_version(shader_msl::VERSION, state, source)
 }
@@ -181,9 +196,9 @@ impl Archive {
     pub fn indexed_library(
         &self,
         device: &Device,
-        state: &impl std::fmt::Debug,
+        state_key: &str,
     ) -> Option<Library> {
-        let entry = self.index.get(&state_key(state))?;
+        let entry = self.index.get(state_key)?;
         let id = entry.split_whitespace().next().filter(|id| valid_key(id))?;
         device
             .newLibraryWithURL_error(&url(&self.dir.join(format!("{id}.metallib"))))

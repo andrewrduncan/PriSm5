@@ -218,6 +218,22 @@ fn write_plane(
     Ok(())
 }
 
+pub(super) fn dcc_view_addresses(t: [u32; 8]) -> Result<(u64, u64), &'static str> {
+    let address = (u64::from(t[0]) << 8) | (u64::from(t[1] & 255) << 40);
+    let meta = (u64::from(t[6] >> 24) << 8) | (u64::from(t[7]) << 16);
+    if address == 0
+        || address % 65536 != 0
+        || meta == 0
+        || t[3] >> 12 != (9 << 16 | 27 << 8)
+        || t[4] & 0x1fff_1fff != 0
+        || t[5] & 0xf0 != 0
+        || (t[6] >> 15) & 3 != 2
+    {
+        return Err("unsupported DCC image layout");
+    }
+    Ok((address, meta))
+}
+
 impl Regions {
     pub(super) fn resolve_dcc(&mut self, dcc: Dcc, layout: &Layout) -> Result<(), String> {
         let (_, extent) = dcc.extents()?;
@@ -244,11 +260,10 @@ impl Regions {
         &self,
         t: [u32; 8],
         format: MTLPixelFormat,
-        address: u64,
         layout: &Layout,
         written: bool,
     ) -> Result<Option<[u8; 16]>, String> {
-        let meta = (u64::from(t[6] >> 24) << 8) | (u64::from(t[7]) << 16);
+        let (address, meta) = dcc_view_addresses(t)?;
         let width = ((t[1] >> 30) | ((t[2] & 4095) << 2)) + 1;
         let height = ((t[2] >> 14) & 16383) + 1;
         let bytes = rdna::format::gfx10(((t[1] >> 20) & 511) as u16)
@@ -256,16 +271,6 @@ impl Regions {
             .ok_or("unsupported DCC image format")?
             .bytes();
         let pipe_aligned = t[6] >> 19 & 1 != 0;
-        if address == 0
-            || address % 65536 != 0
-            || meta == 0
-            || t[3] >> 12 != (9 << 16 | 27 << 8)
-            || t[4] & 0x1fff_1fff != 0
-            || t[5] & 0xf0 != 0
-            || (t[6] >> 15) & 3 != 2
-        {
-            return Err("unsupported DCC image layout".into());
-        }
         if let Some(&(dcc, generations)) = self.dcc.get(&address) {
             if meta != dcc.meta
                 || format != dcc.format
@@ -301,12 +306,22 @@ impl Regions {
         {
             return dcc.resolve(self, layout, false).map(|()| None);
         }
-        let (_, max) = dcc.extents()?;
+        let (min, max) = dcc.extents()?;
         match dcc.inspect(self, layout, max) {
             Ok((_, 0xff)) => Ok(None),
             // An unbound image with a uniform inline code can be sampled
             // without claiming the metadata or modifying guest memory.
             Ok((_, code @ (0 | 0x40 | 0x80 | 0xc0))) if !written => dcc.clear_texel(code).map(Some),
+            // A storage view can materialize an inline clear when its
+            // metadata extent is known and no other attachment owns it.
+            Ok((_, 0 | 0x40 | 0x80 | 0xc0))
+                if min == max && !self.dcc.values().any(|(other, _)| {
+                    other.data != address
+                        && other.extents().is_ok_and(|(_, end)| overlaps(meta, max, other.meta, end))
+                }) =>
+            {
+                dcc.resolve(self, layout, false).map(|()| None)
+            }
             Ok((_, 0x10 | 0x20)) => Err("DCC image clear registers unavailable".into()),
             _ => Err("DCC image without a color binding or full fill".into()),
         }

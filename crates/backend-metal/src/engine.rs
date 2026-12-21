@@ -107,13 +107,11 @@ impl MetalBackend {
         self.queues.lock().unwrap().get(&q).cloned()
     }
 
-    /// Every queue with work not yet complete, at its last submission.
-    fn outstanding(&self) -> Option<TicketSet> {
+    fn pending_writers(&self, range: GuestRange) -> Option<TicketSet> {
         let mut set = TicketSet::default();
-        for (&id, q) in self.queues.lock().unwrap().iter() {
-            let s = q.submitted();
-            if s > q.completed() {
-                set.insert(Ticket { queue: id, seq: s });
+        for q in self.queues.lock().unwrap().values() {
+            if let Some(ticket) = q.pending_writer(range) {
+                set.insert(ticket);
             }
         }
         (!set.tickets().is_empty()).then_some(set)
@@ -181,9 +179,8 @@ impl Backend for MetalBackend {
         cp::Cp { guest: &*self.shared.guest, gds: &self.shared.gds, counts: &self.shared.counts }.wait_met(cond)
     }
 
-    fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
-        // What the GPU's work writes is not known yet: any work not complete may write it.
-        self.outstanding()
+    fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        self.pending_writers(range)
     }
 
     fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {

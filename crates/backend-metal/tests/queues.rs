@@ -120,6 +120,9 @@ fn a_queue_waits_for_another_queues_label() {
     let tg = b.submit(gfx, list(&[wait_eq(base + 8, 7), label(base + 12, 9)], &[]));
     std::thread::sleep(Duration::from_millis(20));
     assert!(!b.done(tg));
+    assert!(b.pending_writer(GuestRange { start: base + 8, size: 4 }).is_none());
+    let writers = b.pending_writer(GuestRange { start: base + 12, size: 4 }).unwrap();
+    assert_eq!(writers.tickets(), &[tg]);
     assert!(!b.satisfied(gfx, &match wait_eq(base + 8, 7).op { Op::Wait(w) => w, _ => unreachable!() }));
     let tc = b.submit(compute, list(&[dispatch(), label(base + 8, 7)], &[]));
     assert_eq!(b.wait(tc, Duration::from_secs(5)), WaitResult::Complete);
@@ -423,7 +426,7 @@ fn image_oracle() {
     // (format, descriptor table, opcode, swizzle, filter, address mode, mip count)
     let mut cases = Vec::new();
     for format in [
-        20, 21, 22, 62, 63, 64, 72, 73, 74, 75, 76, 77, 1, 14, 56, 7, 23, 65, 13, 29, 71,
+        20, 21, 22, 62, 63, 64, 72, 73, 74, 75, 76, 77, 1, 5, 6, 14, 18, 19, 56, 7, 23, 65, 13, 29, 71,
     ] {
         cases.push((format, false, 0, 0, 0, 2, 1));
         cases.push((format, true, 8, 0, 0, 2, 1));
@@ -440,6 +443,8 @@ fn image_oracle() {
         }
     }
     cases.extend([(20, true, 1, 0, 0, 2, 2), (20, false, 9, 5, 0, 2, 2)]);
+    // A large tiled read exercises the GPU detile and buffer-to-texture blit.
+    cases.push((77, true, 0, 9, 0, 2, 1));
     for format in [22, 1, 14, 56, 7, 23, 65, 13, 29, 71, 64, 74, 77] {
         cases.push((format, true, 0x27, 0, 0, 2, 1));
         cases.push((format, true, 0x27, 0, 1, 0, 1));
@@ -447,6 +452,13 @@ fn image_oracle() {
     for format in [75, 76, 77, 56, 71] {
         cases.push((format, false, 0x100, 0, 0, 2, 1));
         cases.push((format, true, 0x108, 5, 0, 2, 1));
+    }
+    for format in [5, 6, 18, 19] {
+        cases.push((format, false, 8, 0, 0, 2, 1));
+        cases.push((format, true, 0x108, 5, 0, 2, 1));
+        cases.push((format, true, 0x27, 0, 0, 2, 1));
+        cases.push((format, true, 0x47, 0, 0, 2, 1));
+        cases.push((format, true, 0x57, 0, 0, 2, 1));
     }
     // Encode additional sampler configurations in the filter test parameter.
     // Bit 0 selects bilinear XY filtering, 2 selects mip interpolation,
@@ -561,7 +573,8 @@ fn image_oracle() {
             (image >> 8) as u32,
             ((image >> 40) as u32) | (u32::from(format) << 20) | (((width - 1) & 3) << 30),
             ((width - 1) >> 2) | ((height - 1) << 14),
-            (ty << 28) | 0xfac | (swizzle << 20) | (last_level << 16) | (base_level << 12),
+            (ty << 28) | (if format == 18 && matches!(op, 0x47 | 0x57) { 0xfad } else { 0xfac })
+                | (swizzle << 20) | (last_level << 16) | (base_level << 12),
             slices - 1,
             (levels - 1) << 4,
             0,
@@ -681,7 +694,14 @@ fn image_oracle() {
                 a.vop1(
                     "v_mov_b32",
                     v,
-                    L(if d16 { 0x38003800 } else { 0.5003f32.to_bits() }),
+                    L(match (format, d16) {
+                        (5 | 18, true) => 0x012c_0040,
+                        (5 | 18, false) => if v == 5 { 64 } else { 300 },
+                        (6 | 19, true) => 0x0100_0020,
+                        (6 | 19, false) => if v == 5 { -32i32 as u32 } else { -256i32 as u32 },
+                        (_, true) => 0x38003800,
+                        (_, false) => 0.5003f32.to_bits(),
+                    }),
                 );
             }
         }
@@ -829,7 +849,19 @@ fn image_oracle() {
             start: image,
             size: mem.layout.slice_size * u64::from(slices),
         });
-        if op == 0x5f {
+        if matches!(op, 0x47 | 0x57) && matches!(format, 5 | 6 | 18 | 19) {
+            let add = if format == 18 { 32 } else { 0 };
+            let taps = if op == 0x47 {
+                [32u32, 32, 0, 0, 64, 64, 32, 32]
+            } else {
+                [64u32, 64, 32, 32, 32, 64, 32, 0]
+            };
+            mem.write(output, &taps.into_iter().flat_map(|v| (v + add).to_le_bytes()).collect::<Vec<_>>());
+        } else if op == 0x27 && matches!(format, 5 | 6 | 18 | 19) {
+            let dual = matches!(format, 18 | 19);
+            let expected: [u32; 8] = [32, if dual { 64 } else { 0 }, 0, 1, 64, if dual { 96 } else { 0 }, 0, 1];
+            mem.write(output, &expected.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        } else if op == 0x5f {
             // Gather taps in (BL, BR, TR, TL) order; the first gather's
             // +1 X offset clamps both columns to the right edge.
             let expected = [1.0f32, 1., 0., 0., 0., 1., 0., 0.];
@@ -1010,6 +1042,9 @@ fn image_oracle() {
         let mut status = String::new();
         backend.status(&mut status);
         assert!(status.contains("dispatch skip reasons {}; draw skip reasons {}; other errors {}"), "{status}");
+        if (format, op, swizzle) == (77, 0, 9) {
+            assert!(status.contains("1 GPU detile uploads"), "{status}");
+        }
         let o = (output - base) as usize;
         for c in 0..if store { 5 } else { 8 } {
             let got = u32::from_le_bytes(actual[o + c * 4..o + c * 4 + 4].try_into().unwrap());
@@ -1115,6 +1150,7 @@ fn mesh_triangle() {
         "mrt8",
         "uint_target",
         "rgb10a2_target",
+        "tiled_rgb10a2",
         "slice_target",
         "blend",
         "depth",
@@ -1148,6 +1184,7 @@ fn mesh_triangle() {
 
 #[cfg(target_os = "macos")]
 fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
+    use backend_metal::metal::{DisplayFormat, DisplaySurface, MetalGpu};
     use guest_gpu::{
         ir::{Draw, State},
         registers::Bank,
@@ -1171,7 +1208,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         Some((dir, _)) => Arc::new(CacheHost(host, dir.to_owned())),
         None => Arc::new(host),
     };
-    let backend = MetalBackend::open(host).expect("Metal GPU");
+    let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir()).expect("Metal GPU"));
+    let memory = gpu.clone();
+    let backend = MetalBackend::with_gpu(host, gpu.clone(), gpu.name(), Box::new(move || memory.memory()));
     let mapping = MapEvent {
         range: GuestRange {
             start: base,
@@ -1698,7 +1737,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             0x28c70 + 0x3c * i,
             if scenario == "uint_target" {
                 (4 << 2) | (4 << 8)
-            } else if scenario == "rgb10a2_target" {
+            } else if matches!(scenario, "rgb10a2_target" | "tiled_rgb10a2") {
                 9 << 2
             } else {
                 10 << 2
@@ -1719,11 +1758,11 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             0x28ee0 + 4 * i,
             (1 << 24)
                 | u32::from(scenario == "slice_target")
-                | if matches!(scenario, "tiled" | "boundary" | "feedback") {
-                    9 << 14
-                } else {
-                    0
-                },
+                | (match scenario {
+                    "tiled" | "tiled_rgb10a2" => 27,
+                    "boundary" | "feedback" => 9,
+                    _ => 0,
+                } << 14),
         );
     }
     c(
@@ -1944,12 +1983,11 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     } else {
         target
     };
-    let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, 64 * 64) };
     let layout = tiling::layout(
-        if matches!(scenario, "tiled" | "boundary" | "feedback") {
-            9
-        } else {
-            0
+        match scenario {
+            "tiled" | "tiled_rgb10a2" => 27,
+            "boundary" | "feedback" => 9,
+            _ => 0,
         },
         2,
         64,
@@ -1957,6 +1995,18 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         1,
     )
     .unwrap();
+    let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, layout.slice_size as usize / 4) };
+    let presented = matches!(scenario, "tiled" | "tiled_rgb10a2").then(|| {
+        // Both draws advertise a tiled 8-bit display. CB_COLOR supplies
+        // the actual mode 27 layout and the packing of the source bytes.
+        gpu.screenshot(target, DisplaySurface {
+            width: 64,
+            height: 64,
+            swizzle: 10,
+            pitch: 64,
+            format: DisplayFormat::Bgra8Srgb,
+        }).unwrap()
+    });
     // Pixel centers and D3D top-left rule: top/left inclusive, diagonal exclusive.
     // Interpolated unorm channel values allow one LSB for rasterizer precision.
     for y in 0..64 {
@@ -1981,7 +2031,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 0
             } else if scenario == "blend" {
                 0x60008040
-            } else if scenario == "rgb10a2_target" {
+            } else if matches!(scenario, "rgb10a2_target" | "tiled_rgb10a2") {
                 0xc00003ff
             } else if scenario == "uint_target" {
                 1.0f32.to_bits()
@@ -2014,6 +2064,11 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 0xff0000ff
             };
             let got = pixels[(layout.offset(0, 0, x as u32, y as u32) / 4) as usize];
+            if let Some(bytes) = &presented {
+                let offset = (y * 64 + x) * 4;
+                let rgba = if inside { [255, 0, 0, 255] } else { [0; 4] };
+                assert_eq!(bytes[offset..offset + 4], rgba, "presented pixel ({x},{y})");
+            }
             if interpolation || matches!(scenario, "blend" | "bary" | "position") {
                 for shift in [0, 8, 16, 24] {
                     assert!(
@@ -2061,6 +2116,8 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         }
     }
     backend.shut_down();
+    drop(backend);
+    drop(gpu);
     unsafe {
         libc::munmap(ptr, size);
     }

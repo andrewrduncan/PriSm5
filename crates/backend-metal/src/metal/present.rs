@@ -9,8 +9,8 @@ use objc2::{
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceITUR_2100_PQ, kCGColorSpaceSRGB};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-/// The registered guest display format. SDR values are already display encoded;
-/// HDR10 values are PQ BT.2020 and are preserved for the host's HDR drawable.
+/// The guest pixel packing. The registered VideoOut format also selects
+/// whether the drawable uses SDR or PQ BT.2020.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 pub enum DisplayFormat {
@@ -30,6 +30,15 @@ pub struct DisplaySurface {
     /// Registered row pitch in pixels. Zero uses the gfx10 default.
     pub pitch: u32,
     pub format: DisplayFormat,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RenderedColor {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub swizzle: u32,
+    pub format: Option<DisplayFormat>,
 }
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -214,11 +223,23 @@ impl MetalGpu {
     pub fn encode_present(
         &self,
         address: u64,
-        surface: DisplaySurface,
+        mut surface: DisplaySurface,
         target: &ProtocolObject<dyn MTLTexture>,
         after: Ticket,
         metalfx: bool,
     ) -> Result<(Command, bool), String> {
+        let regions = self.regions.lock().unwrap();
+        // The registered VideoOut format sets the output color space. The
+        // matching CB_COLOR attachment describes the actual source bytes.
+        let last_render = self.rendered_colors.lock().unwrap().get(&address).copied();
+        if let Some(color) = last_render.filter(|color| {
+            (color.width, color.height) == (surface.width, surface.height)
+                && regions.find(address, 1).is_some_and(|(_, region)| region.generation == color.generation)
+        }) && let Some(format) = color.format {
+            surface.swizzle = color.swizzle;
+            surface.format = format;
+            surface.pitch = 0;
+        }
         let DisplaySurface {
             width,
             height,
@@ -247,13 +268,9 @@ impl MetalGpu {
         } else {
             layout.slice_size
         };
-        let buffer = {
-            let regions = self.regions.lock().unwrap();
-            let (base, region) = regions
-                .find(address, bytes)
-                .ok_or("unmapped display buffer")?;
-            (region.buffer.clone(), (address - base) as usize)
-        };
+        let (base, region) = regions.find(address, bytes).ok_or("unmapped display buffer")?;
+        let buffer = (region.buffer.clone(), (address - base) as usize);
+        drop(regions);
         let p = &self.presenter;
         let cb = p.queue.commandBuffer().ok_or("present command buffer")?;
         if after.seq != 0 {

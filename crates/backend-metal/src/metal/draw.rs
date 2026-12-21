@@ -144,7 +144,28 @@ impl Dynamic {
 impl Pass {
     pub(super) fn end(self, span: &mut Span) -> Result<(), String> {
         self.encoder.endEncoding();
-        if !self.copies.is_empty() {
+        let colors = self.targets[..8].iter().zip(self.generations).filter_map(|(target, generation)| {
+            let target = target.as_ref()?;
+            use present::DisplayFormat as D;
+            use MTLPixelFormat as P;
+            let format = match (target.format, target.permutation) {
+                (P::RGBA8Unorm, [0, 1, 2, 3]) => Some(D::Rgba8Srgb),
+                (P::BGRA8Unorm, [0, 1, 2, 3]) => Some(D::Bgra8Srgb),
+                (P::RGB10A2Unorm, [0, 1, 2, 3]) => Some(D::A2B10G10R10),
+                (P::RGB10A2Unorm, [2, 1, 0, 3]) => Some(D::A2R10G10B10),
+                _ => None,
+            };
+            Some((target.address, present::RenderedColor {
+                generation: generation?,
+                width: target.width,
+                height: target.height,
+                swizzle: target.swizzle,
+                format,
+            }))
+        });
+        if self.copies.is_empty() {
+            span.pending_colors.extend(colors);
+        } else {
             let blit = span
                 .command_buffer()
                 .blitCommandEncoder()
@@ -159,6 +180,7 @@ impl Pass {
             for mut copy in self.copies {
                 copy.transfer(true);
             }
+            span.rendered_colors.lock().unwrap().extend(colors);
         }
         Ok(())
     }
@@ -540,7 +562,8 @@ fn archived_graphics(
     key: &Key,
     archive: &mut archive::Archive,
 ) -> Option<Compiled> {
-    let library = archive.indexed_library(device, key)?;
+    let state_key = archive::program_state_key(key, &[&key.gs.words, &key.ps.words]);
+    let library = archive.indexed_library(device, &state_key)?;
     let desc = mesh_descriptor(key, &library).ok()?;
     desc.setBinaryArchives(Some(&archive.binaries()));
     let started = std::time::Instant::now();
@@ -619,7 +642,7 @@ fn compile_source(
             .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?,
     };
     if let Some(a) = archive.as_mut().filter(|_| indexed) {
-        a.record(&archive::state_key(key), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} stencil={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.stencil, key.blends, key.masks));
+        a.record(&archive::program_state_key(key, &[&key.gs.words, &key.ps.words]), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} stencil={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.stencil, key.blends, key.masks));
     }
     Ok(Compiled {
         pipeline,
@@ -816,6 +839,17 @@ impl MetalGpu {
         let mut targets = [None; 10];
         let active_colors = ctx(0x28238) & ctx(0x2823c);
         color_targets(&ctx, active_colors, &mut targets)?;
+        if std::env::var_os("DS_METAL_TRACE_TARGETS").is_some() {
+            static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u32, u32, u32)>>> =
+                std::sync::LazyLock::new(Mutex::default);
+            let mut seen = SEEN.lock().unwrap();
+            for t in targets[..8].iter().flatten() {
+                if seen.insert((t.address, t.width, t.height, t.swizzle)) {
+                    eprintln!("Metal target {:#x} {}x{} swizzle={} {:?}",
+                        t.address, t.width, t.height, t.swizzle, t.format);
+                }
+            }
+        }
         if span.render.as_ref().is_none_or(|p| p.targets[..8] != targets[..8]) {
             self.resolve_colors(span, &targets)?;
         }
@@ -1264,7 +1298,8 @@ impl MetalGpu {
                 return Err("render target image feedback".into());
             }
             if split_images {
-                images.blit(span.command_buffer(), false);
+                let uploads = images.blit(span.command_buffer(), false);
+                span.gpu_detile_uploads += uploads;
             }
         }
         let table = regions.table(&self.device).ok_or("region table")?;
