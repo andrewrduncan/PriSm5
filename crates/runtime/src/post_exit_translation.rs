@@ -172,10 +172,17 @@ pub(super) fn spawn() -> Result<bool, String> {
 
 fn wait_for_parent() -> Result<(), String> {
     let fd = libc::STDIN_FILENO;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        return Err("post-exit worker requires an inherited pidfd".into());
+    }
     // Signal zero validates the pidfd on both anon-inode and pidfs kernels.
     let result = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, 0, std::ptr::null::<libc::siginfo_t>(), 0) };
-    if result < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-        return Err(format!("post-exit worker requires an inherited pidfd: {}", io::Error::last_os_error()));
+    if result < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!("post-exit worker requires an inherited pidfd: {err}"));
+        }
     }
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut poll, 1, 5_000) } != 1 || poll.revents & libc::POLLIN == 0 {
