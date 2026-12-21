@@ -11253,7 +11253,7 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
 
 fn track_open_writes() -> bool {
     #[cfg(target_os = "linux")]
-    if super::native_gfx::title_piece_enabled() { return true; }
+    if super::native_gfx::title_piece_requested() { return true; }
     super::tune::race_checks()
 }
 

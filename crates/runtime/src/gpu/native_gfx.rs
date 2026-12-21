@@ -742,7 +742,7 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
 static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static TITLE_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn title_piece_requested() -> bool {
+pub(crate) fn title_piece_requested() -> bool {
     crate::native_vm::gfx_shadow::piece_mode() && !super::front::on()
 }
 
