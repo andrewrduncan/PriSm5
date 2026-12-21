@@ -5212,6 +5212,8 @@ pub struct PreparedNativeSample {
 impl PreparedNativeSample {
     /// Full depth and stencil guest ranges required for the mapping exclusion.
     pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
+    /// The cached image the view belongs to.
+    pub fn key(&self) -> ImageKey { self.key }
 }
 
 /// Resolve the exact guest sampled view before sealing the translated batch. Callers must

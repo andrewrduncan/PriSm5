@@ -8210,6 +8210,12 @@ impl Cp {
                     if !e.native_ok() {
                         return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
                     }
+                    // Sampled images with a pending fast clear: resolved as the translated
+                    // draw would before sampling, inside the batch the export waits for.
+                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).collect();
+                    if !sample_keys.is_empty() {
+                        e.resolve_fast_clears(&sample_keys);
+                    }
                     d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
                     if d.queued.is_none() {
                         e.flush();
