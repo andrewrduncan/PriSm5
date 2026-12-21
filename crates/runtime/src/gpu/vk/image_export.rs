@@ -328,17 +328,30 @@ pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
     Some(Backing { fd, size: memory.bytes(), offset: layout.offset, row_pitch: layout.row_pitch, array_pitch: layout.array_pitch, colour_layout: ColourLayout::DrmModifier(prop.drm_format_modifier), id })
 }
 
-/// The calibrated gfx1151 RGBA16F 1280x720 optimal colour allocation. Unlike a
-/// DRM-modifier image, public subresource row pitches are not available here.
+/// The gfx12 optimal colour route is separately opt-in while the typed verifier is qualified.
+pub fn gfx12_optimal_colour_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_NATIVE_GFX_GFX12_OPTIMAL").ok().as_deref() == Some("1"))
+}
+
+/// The calibrated optimal RGBA16F colour allocations. Unlike a DRM-modifier
+/// image, public subresource row pitches are not available here.
 pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8]) -> Option<Backing> {
-    if !c.gfx11_image_export || memory.bytes() != 7_864_320 || memory.export_alignment() < 65536 { return None; }
-    let address = descriptor_address(descriptor)?;
+    if memory.export_alignment() < 65536 || !matches!(descriptor.len(), 32 | 64) || descriptor[32..].iter().any(|&byte| byte != 0) { return None; }
     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
-    if (words[1] & !0xff) != 0xc3900000 || words[2..] != [0x00b3c13f, 0x91b00fac, 0, 0x00400000, 0, 0]
-        || address % memory.export_alignment() != 0 { return None; }
+    let (address, attrib3) = if c.gfx11_image_export {
+        if memory.bytes() != 7_864_320 || (words[1] & !0xff) != 0xc3900000
+            || words[2..] != [0x00b3c13f, 0x91b00fac, 0, 0x00400000, 0, 0] { return None; }
+        (descriptor_address(descriptor)?, 0x0106c000)
+    } else if c.sampled_export_gfx12 && gfx12_optimal_colour_enabled() {
+        if memory.bytes() != 8_847_360 || (words[1] & !0xff) != 0xc0720000
+            || words[2..] != [0x0086c1df, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
+        ((((u64::from(words[1] & 0xff)) << 32) | u64::from(words[0])) << 8, 0x01018000)
+    } else { return None; };
+    if address == 0 || address % memory.export_alignment() != 0 { return None; }
     let sampled = sampled_backing(c, memory)?;
     Some(Backing { fd: sampled.fd, size: sampled.size, offset: 0, row_pitch: 0, array_pitch: 0,
-        colour_layout: ColourLayout::Optimal { attrib3: 0x0106c000 }, id: sampled.id })
+        colour_layout: ColourLayout::Optimal { attrib3 }, id: sampled.id })
 }
 
 /// All subresources of an image share its allocation and ownership transfer.
