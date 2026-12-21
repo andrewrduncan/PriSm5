@@ -372,6 +372,26 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             } else {
                 None
             };
+            let depth_why: &'static str = if !(depth && depth_target.is_none()) { "" } else if !depth_on { "depth or stencil operation (DS_NATIVE_GFX_DEPTH off)" } else {
+                match super::exec::draw::depth_surface(cp) {
+                    None => "depth or stencil operation (no surface)",
+                    Some(s) if s.format != super::hal::Format::D32_SFLOAT => {
+                        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                        let k = format!("{:?} stencil {:#x} {}x{} layers {} levels {}", s.format, s.stencil_base, s.width, s.height, s.layers, s.levels);
+                        let mut g = SEEN.lock();
+                        if !g.contains(&k) && g.len() < 16 {
+                            crate::info!("native gfx replace: depth surface not D32_SFLOAT: {k} (DB_RENDER_CONTROL {db_render:#x})");
+                            g.push(k);
+                        }
+                        "depth or stencil operation (not D32_SFLOAT)"
+                    }
+                    Some(s) if s.stencil_base != 0 => "depth or stencil operation (stencil plane)",
+                    Some(s) if s.layers != 1 || s.slice != 0 => "depth or stencil operation (layered)",
+                    Some(s) if s.levels != 1 || s.mip != 0 => "depth or stencil operation (mipped)",
+                    Some(_) if db_render & 0x101f != 0 => "depth or stencil operation (clear, copy or decompress)",
+                    Some(_) => "depth or stencil operation (no plane)",
+                }
+            };
             let depth = depth && depth_target.is_none();
             let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), queued: None };
             drop(g);
@@ -380,7 +400,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                 let why = if d.targets.len() != 1 {
                     "colour target count"
                 } else if d.depth {
-                    "depth or stencil operation"
+                    depth_why
                 } else if !d.es.color_only {
                     "ES not colour-only"
                 } else if !d.ps.color_only {

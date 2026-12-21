@@ -623,6 +623,10 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     static DCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let dcc_on = *DCC.get_or_init(|| std::env::var("DS_NATIVE_GFX_DCC").ok().as_deref() == Some("1"));
     let dcc_ok = dcc_on && info & (1 << 28) != 0 && d.dcc_meta != 0 && d.meta_idle;
+    if info & (1 << 28) != 0 && !dcc_ok && base != 0 && view == 0 && attrib2 >> 28 == 0 && attrib3 & 0x1fff == 0 && (attrib3 >> 24) & 3 == 1 && info & (1 << 13) == 0 {
+        let why = if !dcc_on { "DCC target (DS_NATIVE_GFX_DCC off)" } else if d.dcc_meta == 0 { "DCC target without metadata address" } else { "DCC target with pending metadata clear" };
+        return Err(format!("{why} (INFO {info:#x})"));
+    }
     if base == 0 || view != 0 || attrib2 >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || info & (1 << 13) != 0 || (info & (1 << 28) != 0 && !dcc_ok)
     {

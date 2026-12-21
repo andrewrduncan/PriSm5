@@ -8161,6 +8161,22 @@ impl Cp {
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
+                    // A fast clear pending on the target's metadata: resolve it as the
+                    // translated draw would (an image clear), submit that, and look again.
+                    if !d.meta_idle && s.meta != 0 && e.native_ok() {
+                        e.resolve_fast_clears(&[t.key]);
+                        if e.stopped {
+                            return crate::native_vm::gfx_shadow::early("fast clear resolve stopped the executor");
+                        }
+                        match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                            Some(q) => d.queued = Some(q),
+                            None => {
+                                e.flush();
+                                d.queued = None;
+                            }
+                        }
+                        d.meta_idle = e.meta_idle(s.meta);
+                    }
                     // The depth target's own bookkeeping, as the translated draw does it; its
                     // HTILE claim must be idle too (the native draw writes no HTILE).
                     if let Some(z) = depth_surface {
