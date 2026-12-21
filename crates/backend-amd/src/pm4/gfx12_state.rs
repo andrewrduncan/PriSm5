@@ -1010,6 +1010,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bringup_translates_out_of_class_state_without_enabling_fdcc() {
+        let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        guest.retain(|&(addr, _)| addr != 0x28714);
+        guest.push((0x28714, 9));
+        let target = ColorTarget { va: 0x319f00000, width: 3840, height: 2160, layout: ColorLayout::LinearRgb10 };
+        assert!(prepare_preallocated_draw(&guest, target, 4).is_err());
+        let draw = prepare_bringup_draw(&guest, target, 4).unwrap();
+        assert_eq!(draw.state.regs[&0x28654], 9);
+        assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
+        assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
+    }
+
+    #[test]
     fn d32s8_writer_relocates_both_planes() {
         let mut state = State::default();
         let mut target = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
