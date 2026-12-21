@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+mod host_images;
+pub use host_images::HostComputeProgram;
+
 /// What the backend needs from the process it runs in.
 pub trait NativeHost: Send + Sync {
     /// A guest dword (None: not mapped readable).
@@ -328,49 +331,7 @@ impl NativeBackend {
         let t_prep = std::time::Instant::now();
         let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
         self.code.lock().unwrap().stats[5] += t_prep.elapsed().as_micros() as u64;
-        let placed = prepared.and_then(|prepared| {
-            let key = store::Key {
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                code_base,
-                rsrc1,
-                rsrc2,
-                common_words: prepared.common_words,
-                listing: prepared.listing,
-                decoder: prepared.decoder_id.to_owned(),
-                stage: store::Stage::Compute,
-                wave,
-                gfx: aco::gfx_number(self.gfx),
-                reenc: REENC_VERSION,
-                bridge: self.bridge.build_id.clone(),
-                flags: aco::COMPUTE_ABI,
-                extra: Vec::new(),
-            };
-            if let Some(why) = self.store.quarantined(&key) {
-                return Err(format!("quarantined: {why}"));
-            }
-            let key_id = key.id();
-            {
-                let mut c = self.code.lock().unwrap();
-                if let Some(&(va, vgprs)) = c.by_key.get(&key_id) {
-                    c.stats[0] += 1;
-                    c.stats[6] += 1;
-                    return Ok(Placed { va, vgprs, access });
-                }
-            }
-            let mut lifted_now = false;
-            let (lifted, _, _) = self.store.get_or_lift(&key, || {
-                lifted_now = true;
-                self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0)
-            })?;
-            {
-                let mut c = self.code.lock().unwrap();
-                c.stats[0] += 1;
-                c.stats[if lifted_now { 1 } else { 2 }] += 1;
-            }
-            let placed = self.place(&lifted, access)?;
-            self.code.lock().unwrap().by_key.insert(key_id, (placed.va, placed.vgprs));
-            Ok(placed)
-        });
+        let placed = prepared.and_then(|prepared| self.place_compute_program(words, launch, prepared, access));
         let placed = placed.map(Arc::new);
         let mut c = self.code.lock().unwrap();
         c.stats[4] += t_new.elapsed().as_micros() as u64;
