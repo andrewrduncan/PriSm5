@@ -2339,7 +2339,10 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
 fn corpus_workers() -> usize {
     let requested = std::env::var("DS_CORPUS_WORKERS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    #[cfg(target_os = "linux")]
     let memory = available_host_kib();
+    #[cfg(not(target_os = "linux"))]
+    let memory: Option<usize> = None;
     // Leave four GiB available and budget one GiB per translator. Unknown memory means serial.
     let memory_workers = memory.map_or(1, |kb| (kb.saturating_sub(4 << 20) >> 20).max(1));
     requested.min(cpus).min(memory_workers).min(8)

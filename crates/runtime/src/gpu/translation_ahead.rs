@@ -24,7 +24,14 @@ const MAX_AGE: Duration = Duration::from_secs(30);
 /// 0 off, 1 first-reference and actual-use metrics, 2 also translate.
 pub(super) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| std::env::var("DS_TRANSLATE_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2))
+    *MODE.get_or_init(|| {
+        let requested = std::env::var("DS_TRANSLATE_AHEAD").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(2);
+        if requested == 2 && (super::trcache::verify() || std::env::var("DS_TRANSLATE_STATS").ok().as_deref() == Some("2")) {
+            1
+        } else {
+            requested
+        }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,7 +85,7 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const OBJECT: usize = 0;
 const PGM: usize = 1;
 const QUEUED: usize = 2;
@@ -97,6 +104,7 @@ const SCAN: usize = 14;
 const DECODED: usize = 15;
 const RECORDED_SPEC: usize = 16;
 const OVERLAP_NS: usize = 17;
+const INELIGIBLE: usize = 18;
 
 fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
@@ -126,23 +134,49 @@ pub(super) fn decoded(addr: u64, hash: u64, insts: &Arc<Vec<rdna::Inst>>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Recent {
+    addr: u64,
+    registrations: u64,
+    repage: u64,
+    source: Source,
+    owned: Option<u64>,
+    when: Instant,
+}
+
+thread_local! {
+    static RECENT: std::cell::RefCell<[Option<Recent>; 64]> = const { std::cell::RefCell::new([None; 64]) };
+}
+
 fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)>) {
     let mode = mode();
     if mode == 0 || addr & 0xff != 0 || !super::cp::valid(addr, 4) {
         return;
     }
-    let registration = crate::hle::libs::agc::shader_registration(addr);
+    let registrations = crate::hle::libs::agc::shader_registrations();
     let repage = mem::repage_seq();
     let now = Instant::now();
+    let owned_hash = owned.map(|(hash, _)| hash);
+    let index = (((addr >> 8) ^ (addr >> 17)) & 63) as usize;
+    if RECENT.with(|m| m.borrow()[index].is_some_and(|r| {
+        r.addr == addr && r.registrations == registrations && r.repage == repage
+            && r.source >= source && r.owned == owned_hash && now.duration_since(r.when) < RETRY
+    })) {
+        return;
+    }
+    let registration = crate::hle::libs::agc::shader_registration(addr);
+    let Some(mut g) = STATE.try_lock() else { return };
+    RECENT.with(|m| m.borrow_mut()[index] = Some(Recent { addr, registrations, repage, source, owned: owned_hash, when: now }));
     let c = Candidate { addr, registration, repage, since: now };
     let wake = {
-        let Some(mut g) = STATE.try_lock() else { return };
         let s = g.get_or_insert_with(State::default);
         if s.references.len() == MAX_REFERENCES && !s.references.contains_key(&addr) {
-            s.references.clear();
+            if let Some(old) = s.references.keys().next().copied() {
+                s.references.remove(&old);
+            }
         }
         let r = s.references.entry(addr).or_insert(Reference { first: c, last: None, checked: false, owned_hash: None });
-        if r.first.registration != registration || mem::repaged_since(addr, addr + 4, r.first.repage) {
+        if r.first.registration != registration || r.first.repage != repage && mem::repaged_since(addr, addr + 4, r.first.repage) {
             *r = Reference { first: c, last: None, checked: false, owned_hash: None };
         }
         if let Some((hash, _)) = owned {
@@ -189,6 +223,7 @@ fn enqueue(addr: u64, source: Source, owned: Option<(u64, &Arc<Vec<rdna::Inst>>)
             true
         }
     };
+    drop(g);
     if wake {
         super::compile::submit_translation_ahead();
     }
@@ -235,16 +270,22 @@ pub(super) fn run() {
     let (hash, insts) = match owned {
         Some(owned) => owned,
         None => {
-            let Some(words) = snapshot(c) else {
-                add(STALE, 1);
-                return;
-            };
-            add(SNAPSHOTS, 1);
-            if let Some(r) = STATE.lock().as_mut().and_then(|s| s.references.get_mut(&c.addr)) {
-                if r.first.registration == c.registration && r.first.repage <= c.repage {
-                    r.checked = true;
+            let words = match snapshot(c) {
+                Snapshot::Words(words) => {
+                    mark_checked(c);
+                    add(SNAPSHOTS, 1);
+                    words
                 }
-            }
+                Snapshot::Ineligible => {
+                    mark_checked(c);
+                    add(INELIGIBLE, 1);
+                    return;
+                }
+                Snapshot::Busy => {
+                    add(STALE, 1);
+                    return;
+                }
+            };
             let Ok(insts) = rdna::decode_program(&words) else { return };
             let Some(last) = insts.last() else { return };
             let n = (last.pc / 4 + u32::from(last.len)) as usize;
@@ -261,7 +302,10 @@ pub(super) fn run() {
         add(UNKNOWN, 1);
         return;
     }
-    for spec in specs {
+    for (i, spec) in specs.into_iter().enumerate() {
+        if i > 0 && super::compile::foreground_pending() {
+            break;
+        }
         if !still_current(c, bytes) || c.since.elapsed() > MAX_AGE || super::shutting_down() {
             add(STALE, 1);
             break;
@@ -278,36 +322,51 @@ fn still_current(c: Candidate, bytes: u64) -> bool {
         && crate::hle::libs::agc::shader_registration(c.addr) == c.registration
 }
 
-/// Only private read-only module mappings are eligible. The mapping guard
-/// prevents an unmap or protection change during the copy. Direct/flexible
-/// pools can have GPU backing and writable aliases and need an upload receipt
-/// before they can be prefetched. No descriptor or guest pointer goes to emission.
-fn snapshot(c: Candidate) -> Option<Vec<u32>> {
+fn mark_checked(c: Candidate) {
+    if let Some(r) = STATE.lock().as_mut().and_then(|s| s.references.get_mut(&c.addr)) {
+        if r.first.registration == c.registration && r.first.repage <= c.repage {
+            r.checked = true;
+        }
+    }
+}
+
+enum Snapshot {
+    Words(Vec<u32>),
+    Ineligible,
+    Busy,
+}
+
+/// Copy only read-only modules with no writable guest alias. The mapping guard
+/// keeps protection and backing stable. Already decoded code comes from the
+/// normal preparation path and can also describe a mutable mapping.
+fn snapshot(c: Candidate) -> Snapshot {
     let registered = crate::hle::libs::agc::shader_code_size(c.addr);
     let bound = registered.unwrap_or(MAX_CODE_WORDS * 4).min(MAX_CODE_WORDS * 4);
     if crate::hle::libs::agc::shader_registration(c.addr) != c.registration
         || super::exec::pending_writes(c.addr, bound as u64).is_some()
         || super::backend::pending_raw_write(c.addr, bound as u64)
     {
-        return None;
+        return Snapshot::Busy;
     }
-    let mapping = mem::try_mapping_read()?;
-    let vma = mapping.find(c.addr)?;
-    let n = bound.min(usize::try_from(vma.end().checked_sub(c.addr)?).ok()?);
-    if !eligible(vma, n) || mem::repaged_since(c.addr, c.addr + n as u64, c.repage)
+    let Some(mapping) = mem::try_mapping_read() else { return Snapshot::Busy };
+    let Some(vma) = mapping.find(c.addr) else { return Snapshot::Busy };
+    let n = bound.min((vma.end() - c.addr) as usize);
+    if !eligible(vma, n) || vma.slots != 0 && !mapping.has_unique_section_backing(c.addr, n as u64) {
+        return Snapshot::Ineligible;
+    }
+    if mem::repaged_since(c.addr, c.addr + n as u64, c.repage)
         || super::resident::gpu_protected_or_dirty(c.addr, n as u64)
     {
-        return None;
+        return Snapshot::Busy;
     }
-    // SAFETY: program addresses are 256-byte aligned. The entire copy stays
-    // within the immutable host-readable module view held by MappingRead.
-    Some(unsafe { std::slice::from_raw_parts(c.addr as *const u32, n / 4) }.to_vec())
+    // SAFETY: program addresses are aligned. The entire copy is within the
+    // host-readable read-only module view held by MappingRead, with no alias.
+    Snapshot::Words(unsafe { std::slice::from_raw_parts(c.addr as *const u32, n / 4) }.to_vec())
 }
 
 fn eligible(vma: &mem::Vma, bytes: usize) -> bool {
     bytes >= MIN_CODE_WORDS * 4
         && vma.kind == mem::VmaKind::Module
-        && vma.slots == 0
         && vma.prot & mem::PROT_CPU_READ != 0
         && vma.prot & (mem::PROT_CPU_WRITE | mem::PROT_GPU_WRITE) == 0
 }
@@ -399,8 +458,8 @@ pub(super) fn status() -> String {
     }
     let n = COUNTS.each_ref().map(|x| x.load(Ordering::Relaxed));
     let (ready, bytes, high) = STATE.lock().as_ref().map_or((0, 0, 0), |s| (s.ready.len(), s.bytes, s.high_bytes));
-    format!("    translation ahead: object {} PGM {} scan {} decoded {}, queued {}, dropped {}, stale/ineligible {}, snapshots {}, no exact specs {}, made {}, used {}, evicted {}, ready {ready}/{bytes} B (peak {high} B), live new code {} new spec {} recorded spec {}, worker {:.1} ms, live flight wait {:.1} ms, overlapped emission {:.1} ms\n",
-        n[OBJECT], n[PGM], n[SCAN], n[DECODED], n[QUEUED], n[DROPPED], n[STALE], n[SNAPSHOTS], n[UNKNOWN], n[MADE], n[USED], n[EVICTED], n[NEW_CODE], n[NEW_SPEC], n[RECORDED_SPEC], n[WORK_NS] as f64 / 1e6, n[WAIT_NS] as f64 / 1e6, n[OVERLAP_NS] as f64 / 1e6)
+    format!("    translation ahead: object {} PGM {} scan {} decoded {}, queued {}, dropped {}, stale/busy {}, ineligible {}, snapshots {}, no exact specs {}, made {}, used {}, evicted {}, ready {ready}/{bytes} B (peak {high} B), live new code {} new spec {} recorded spec {}, worker {:.1} ms, live flight wait {:.1} ms, overlapped emission {:.1} ms\n",
+        n[OBJECT], n[PGM], n[SCAN], n[DECODED], n[QUEUED], n[DROPPED], n[STALE], n[INELIGIBLE], n[SNAPSHOTS], n[UNKNOWN], n[MADE], n[USED], n[EVICTED], n[NEW_CODE], n[NEW_SPEC], n[RECORDED_SPEC], n[WORK_NS] as f64 / 1e6, n[WAIT_NS] as f64 / 1e6, n[OVERLAP_NS] as f64 / 1e6)
 }
 
 #[cfg(test)]
@@ -408,7 +467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn translation_ahead_only_accepts_private_readonly_module_code() {
+    fn translation_ahead_only_accepts_readonly_module_code() {
         let mut vma = mem::Vma {
             start: mem::GUEST_BASE, size: (MIN_CODE_WORDS * 4) as u64,
             kind: mem::VmaKind::Module, prot: mem::PROT_CPU_READ,
@@ -422,9 +481,6 @@ mod tests {
             assert!(!eligible(&vma, bytes));
         }
         vma.prot = mem::PROT_CPU_READ;
-        vma.slots = 1;
-        assert!(!eligible(&vma, bytes));
-        vma.slots = 0;
         vma.kind = mem::VmaKind::Direct;
         assert!(!eligible(&vma, bytes));
     }

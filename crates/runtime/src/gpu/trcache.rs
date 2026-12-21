@@ -84,7 +84,12 @@ pub fn stored_count() -> u64 {
 }
 
 /// Translations waiting for the `trcache-write` thread: (file, encoded).
-static QUEUE: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+enum PendingOutput {
+    Encoded(Vec<u8>),
+    UsedAhead(u64, u64, std::sync::Arc<super::shaders::Translated>),
+}
+
+static QUEUE: Mutex<Vec<(PathBuf, PendingOutput)>> = Mutex::new(Vec::new());
 static QUEUED: Condvar = Condvar::new();
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -582,11 +587,6 @@ pub fn wait_backlog(n: u64) {
     }
 }
 
-/// A speculative worker must yield to pending writes from actual uses.
-pub(super) fn room_for_ahead() -> bool {
-    PENDING.load(Ordering::Acquire) < 4
-}
-
 /// Whether the store's file of this translation is written (None: the store is off).
 pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
     path(plan_key, spec_hash).map(|p| p.exists())
@@ -596,13 +596,24 @@ pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
     let Some(p) = path(plan_key, spec_hash) else { return };
+    queue_store(p, PendingOutput::Encoded(encode(out, plan_key, spec_hash)));
+}
+
+/// Only an exact result adopted by a real preparation is written. Reuse the
+/// store writer for encoding as well, so the consumer only queues the Arc.
+pub(super) fn store_used_ahead(plan_key: u64, spec_hash: u64, tr: &std::sync::Arc<super::shaders::Translated>) {
+    if let Some(p) = path(plan_key, spec_hash) {
+        queue_store(p, PendingOutput::UsedAhead(plan_key, spec_hash, tr.clone()));
+    }
+}
+
+fn queue_store(p: PathBuf, output: PendingOutput) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(writer);
     });
-    let bytes = encode(out, plan_key, spec_hash);
     PENDING.fetch_add(1, Ordering::Release);
-    QUEUE.lock().push((p, bytes));
+    QUEUE.lock().push((p, output));
     QUEUED.notify_one();
 }
 
@@ -615,7 +626,11 @@ fn writer() {
             }
             std::mem::take(&mut *q)
         };
-        for (p, bytes) in items {
+        for (p, output) in items {
+            let bytes = match output {
+                PendingOutput::Encoded(bytes) => bytes,
+                PendingOutput::UsedAhead(plan, spec, tr) => encode_words(&tr.out, &tr.spirv(), plan, spec),
+            };
             let z = miniz_oxide::deflate::compress_to_vec(&bytes, 1);
             // (A temporary name first: two threads may make the same one.)
             let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
@@ -742,13 +757,17 @@ fn fnv(b: &[u8]) -> u64 {
 
 /// An output as bytes: the keys, every field, then a hash of them.
 fn encode(o: &Output, plan_key: u64, spec_hash: u64) -> Vec<u8> {
-    let mut w = Vec::with_capacity(96 + 4 * o.spirv.len() + 16 * o.bindings.len());
+    encode_words(o, &o.spirv, plan_key, spec_hash)
+}
+
+fn encode_words(o: &Output, spirv: &[u32], plan_key: u64, spec_hash: u64) -> Vec<u8> {
+    let mut w = Vec::with_capacity(96 + 4 * spirv.len() + 16 * o.bindings.len());
     let u32s = |w: &mut Vec<u8>, v: u32| w.extend_from_slice(&v.to_le_bytes());
     w.extend_from_slice(MAGIC);
     w.extend_from_slice(&plan_key.to_le_bytes());
     w.extend_from_slice(&spec_hash.to_le_bytes());
-    u32s(&mut w, o.spirv.len() as u32);
-    for &x in &o.spirv {
+    u32s(&mut w, spirv.len() as u32);
+    for &x in spirv {
         u32s(&mut w, x);
     }
     u32s(&mut w, o.bindings.len() as u32);

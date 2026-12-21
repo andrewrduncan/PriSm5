@@ -5995,6 +5995,7 @@ struct Flight {
     cv: parking_lot::Condvar,
     owner: Option<isize>,
     ahead: bool,
+    live_started: std::sync::atomic::AtomicBool,
 }
 
 type Flights = Mutex<Option<HashMap<(u64, u64), Arc<Flight>>>>;
@@ -6017,7 +6018,7 @@ fn enter_flight(flights: &Flights, key: (u64, u64), ahead: bool) -> (bool, Arc<F
     match g.get_or_insert_with(HashMap::new).entry(key) {
         std::collections::hash_map::Entry::Occupied(f) => (false, f.get().clone()),
         std::collections::hash_map::Entry::Vacant(v) => {
-            let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), ahead });
+            let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), ahead, live_started: Default::default() });
             (true, v.insert(f).clone())
         }
     }
@@ -6035,11 +6036,18 @@ fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Du
             super::precompile::boost(h);
         }
         let start = std::time::Instant::now();
+        let patience = if flight.ahead { patience.min(std::time::Duration::from_millis(5)) } else { patience };
         let until = start + patience;
         let mut done = flight.done.lock();
         while !*done && !flight.cv.wait_until(&mut done, until).timed_out() {}
+        drop(done);
         if flight.ahead {
             super::translation_ahead::note_wait(start.elapsed());
+            let ready = have();
+            if ready.is_none() {
+                flight.live_started.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return ready.unwrap_or_else(make);
         }
         None
     };
@@ -6111,6 +6119,14 @@ fn translate_kept_for_use(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, pla
             if let Some(requested) = requested {
                 if let Some(t) = super::translation_ahead::take(key, &key_spec, requested) {
                     note_shapes(plan_key, insts, plan, spec);
+                    for w in &t.out.warnings {
+                        crate::warn!("{:?} shader {addr:#x}: {w}", spec.stage);
+                    }
+                    if let Some((r, inst, dim)) = odd_image(insts, plan, &key_spec.resources) {
+                        crate::warn!("{:?} shader {addr:#x} (flip {}): resource {r} is bound as {dim:?}, its instructions address DIM {inst}: {:?}", spec.stage, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), key_spec.resources);
+                    }
+                    pc_census(addr, spec.stage, insts);
+                    super::trcache::store_used_ahead(plan_key, spec_hash, &t);
                     let mut g = TRANSLATIONS.lock();
                     return Some(Ok(g.get_or_insert_with(HashMap::new).entry(key).or_insert(t).clone()));
                 }
@@ -6145,13 +6161,14 @@ pub(super) fn translate_ahead(addr: u64, code: u64, insts: &[rdna::Inst], key_sp
     if !mine {
         return None;
     }
-    let _landing = Landing(&TRANSLATION_FLIGHTS, key, flight);
+    let _landing = Landing(&TRANSLATION_FLIGHTS, key, flight.clone());
+    let live_started = || flight.live_started.load(std::sync::atomic::Ordering::Acquire);
     if TRANSLATIONS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
         return None;
     }
     let plan = plan_once(plan_key, || rdna::analysis::analyze_opts(insts, key_spec.user_sgprs, key_spec.user_base,
         salted(plan_key, code, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
-    if refused(&plan).is_some() {
+    if live_started() || refused(&plan).is_some() {
         return None;
     }
     let mut spec = key_spec.clone();
@@ -6160,11 +6177,8 @@ pub(super) fn translate_ahead(addr: u64, code: u64, insts: &[rdna::Inst], key_sp
     let out = translate::translate(insts, &plan, &spec).ok()?;
     let cost = emission.elapsed();
     // Mode or key changes leave this result unusable at the live dispatch.
-    if !current() || key_for_spec(code, &key_spec) != plan_key ^ spec_hash.rotate_left(1) {
+    if live_started() || !current() || key_for_spec(code, &key_spec) != plan_key ^ spec_hash.rotate_left(1) {
         return None;
-    }
-    if super::trcache::room_for_ahead() {
-        super::trcache::store(plan_key, spec_hash, &out);
     }
     super::translation_ahead::publish(key, Arc::new(translated(insts, out, &plan, plan_key, spec_hash, key_spec)), cost, since);
     Some(())

@@ -156,6 +156,10 @@ fn ensure_worker_count(want: usize) {
     }
 }
 
+pub(super) fn foreground_pending() -> bool {
+    POOL.jobs.lock().iter().any(|job| !matches!(job, Job::TranslationAhead))
+}
+
 pub(super) fn submit_translation_ahead() {
     ensure_worker_count(1);
     if WORKERS.load(Ordering::Acquire) == 0 {
