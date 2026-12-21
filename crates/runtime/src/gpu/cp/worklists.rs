@@ -178,6 +178,11 @@ impl Cp {
         self.exec.as_ref().map_or(0, |e| e.last_submitted())
     }
 
+    /// Close open work before the recorder waits for foreign invalidation.
+    pub(in crate::gpu) fn flush_work_queue(&mut self) {
+        self.submit_gpu("native raw invalidation");
+    }
+
     /// Writes the stale parts of guest [a, a+bytes) back from their homes and waits for that.
     pub(in crate::gpu) fn write_back(&mut self, a: u64, bytes: u64) {
         // A different queue may have made the home stale before this queue records its first
