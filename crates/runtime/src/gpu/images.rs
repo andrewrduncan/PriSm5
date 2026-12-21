@@ -6024,6 +6024,20 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
                 let address = check(&desc)?;
                 if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
             }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_UNORM
+                && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1024, 1024, 1, 11, false, false) {
+                let backing = &sampled_backings[index];
+                if tex.gpu_written || sample.source.is_none() || backing.modifier.is_some()
+                    || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 11
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc2aa0080 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 5_636_096 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
                 && (sample.key.width, sample.key.height) != (1280, 720) {
                 let backing = &sampled_backings[index];
