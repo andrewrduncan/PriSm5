@@ -25,6 +25,11 @@ pub(super) struct Gfx {
     probe: OnceLock<Option<GpuBuf>>,
 }
 
+thread_local! {
+    /// DS_NATIVE_DRAW_LOG=display: the current draw's PS resource line.
+    static LAST_PS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// The probe's monitor: issued draws and their descriptions, the probe's CPU address.
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 static RECENT: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
@@ -214,6 +219,22 @@ impl NativeBackend {
             return Err("over DS_NATIVE_DRAW_MAX".into());
         }
 
+        // DS_NATIVE_DRAW_LOG=display: draws into a display buffer, with their PS resources (the
+        // first 64 such draws after 20 s, so a menu's composite shows up).
+        static DISPLAY_LOG: OnceLock<(bool, Instant)> = OnceLock::new();
+        static DISPLAY_LOGGED: AtomicU64 = AtomicU64::new(0);
+        let (display_log, started) = *DISPLAY_LOG.get_or_init(|| (std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"), Instant::now()));
+        if display_log && started.elapsed() > Duration::from_secs(20)
+            && targets.iter().flatten().any(|t| match std::env::var("DS_NATIVE_DRAW_LOG_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                Some(va) => t.va == va,
+                None => self.host.is_display_buffer(t.va),
+            })
+            && DISPLAY_LOGGED.fetch_add(1, Ordering::Relaxed) < 64
+        {
+            let regs: Vec<String> = [0x28c70u32, 0x28c74, 0x28ee0, 0x28780, 0x28784, 0x28788, 0x28714, 0x2823c, 0x28238, 0x28808, 0x28b54, 0x286d8, 0x286cc]
+                .iter().map(|a| format!("{a:x}={:x}/{:x}", read(*a), s.regs.get(a).copied().unwrap_or(0))).collect();
+            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
+        }
         static LOG: OnceLock<bool> = OnceLock::new();
         if *LOG.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1")) {
             let n = self.graphics.draws.load(Ordering::Relaxed);
@@ -313,7 +334,8 @@ impl NativeBackend {
             }
         }
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-        if std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1") {
+        let log_mode = std::env::var("DS_NATIVE_DRAW_LOG").ok();
+        if matches!(log_mode.as_deref(), Some("1" | "display")) {
             let mut line = format!("native stage {stage:?} code {code_base:#x}:");
             for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
                 let base = match (r.kind, d.as_deref()) {
@@ -324,7 +346,11 @@ impl NativeBackend {
                 let head: Vec<String> = base.map(|b| (0..4).map(|k| self.host.read_u32(b + 4 * k).map_or("--".into(), |v| format!("{v:08x}"))).collect()).unwrap_or_default();
                 line += &format!(" [{i} {:?} {:x?} at {base:x?}: {}]", r.kind, d, head.join(" "));
             }
-            eprintln!("{line}");
+            if log_mode.as_deref() == Some("1") {
+                eprintln!("{line}");
+            } else if matches!(stage, GraphicsStage::Pixel) {
+                LAST_PS.with(|l| *l.borrow_mut() = line);
+            }
         }
         let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
             .and_then(|p| {
