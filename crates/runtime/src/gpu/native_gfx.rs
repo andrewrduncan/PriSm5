@@ -54,7 +54,7 @@ struct Census {
     code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
     /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
     /// provenance), or why the plan was refused.
-    resources: HashMap<(u8, u64, u32, u32, u8), Result<std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, String>>,
+    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool), String>>,
     new_this_flip: u32,
     full: u64,
     pending: u64,
@@ -124,13 +124,18 @@ impl Census {
         };
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11, stage };
-        let resources = self
+        let (resources, color_only) = self
             .resources
             .entry((stage as u8, code_base, rsrc1, rsrc2, wave))
             .or_insert_with(|| {
-                GraphicsPlan::new(&words, launch)
-                    .map(|p| std::sync::Arc::new(p.resources().resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()))
-                    .map_err(|e| e.0)
+                let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
+                let resources = &plan.resources().resources;
+                let color_only = !rdna::translate::writes_memory(&rdna::decode_words(&words).map_err(|e| e.0)?)
+                    && resources.iter().all(|resource| {
+                        resource.kind == ResKind::Buffer && !resource.written && !resource.runtime && !resource.picked
+                            && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_)))
+                    });
+                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only))
             })
             .clone()?;
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -146,7 +151,7 @@ impl Census {
             }
         }
         let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
-        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone() };
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only };
         if let Some(v) = self.programs.get(&key) {
             return v.clone().map_or_else(|| Ok(input()), Err);
         }
@@ -292,8 +297,12 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             // A depth or stencil test that can act: a surface (DB_Z_INFO.FORMAT,
             // DB_STENCIL_INFO.FORMAT) and Z_ENABLE or STENCIL_ENABLE. Without a surface the test
             // passes (DeS's draw 8917 enables both with ALWAYS and no depth target).
-            let depth = (ctx(0x28040) & 3 != 0 || ctx(0x28044) & 1 != 0) && ctx(0x28800) & 3 != 0;
-            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index };
+            let depth = if crate::native_vm::gfx_shadow::gfx12_active() {
+                super::exec::draw::depth_surface(cp).is_some()
+            } else {
+                (ctx(0x28040) & 3 != 0 || ctx(0x28044) & 1 != 0) && ctx(0x28800) & 3 != 0
+            };
+            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, colour_target: None };
             drop(g);
             if replace() {
                 return Some(d);

@@ -1812,6 +1812,11 @@ static READBACK: Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = Mutex::
 /// minutes, 2026-12-19): the kernel gathers large pages while every submission waits for it.
 fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::Buffer, hal::Memory, usize, u64)>>, hal::Buffer, *mut u8), String> {
     let mut g = READBACK.lock();
+    let (buf, ptr) = readback_locked(&mut g, size)?;
+    Ok((g, buf, ptr))
+}
+
+fn readback_locked(g: &mut Option<(hal::Buffer, hal::Memory, usize, u64)>, size: u64) -> Result<(hal::Buffer, *mut u8), String> {
     if g.as_ref().is_none_or(|r| r.3 < size) {
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         if let Some((b, m, ..)) = g.replace((buf, mem, ptr as usize, size)) {
@@ -1819,8 +1824,7 @@ fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::
         }
     }
     let r = g.as_ref().ok_or("no read-back buffer")?;
-    let (buf, ptr) = (r.0, r.2 as *mut u8);
-    Ok((g, buf, ptr))
+    Ok((r.0, r.2 as *mut u8))
 }
 
 /// A NaN census asked for by `picture_channel_check` (taken by the flip thread).
@@ -3061,6 +3065,9 @@ pub struct Image {
     checked_frame: u64,
     /// Generation of its last binding as a storage image (see `Images::write_seq`).
     write_gen: u64,
+    /// This allocation has also been written through an attachment, copy or guest overwrite.
+    /// Storage binding generations alone cannot order those writes.
+    unsequenced_write: bool,
     /// Block-compressed textures: generation of the block view last copied
     /// in (see `take_block_copies`).
     block_gen: u64,
@@ -4593,9 +4600,52 @@ pub fn flush_uploads() {
         return;
     }
     let mut g = BATCHED.lock();
+    flush_uploads_locked(&mut g);
+}
+
+fn flush_uploads_locked(g: &mut Option<Batched>) {
     let Some(b) = g.as_mut() else { return };
     b.submit_open();
     b.reap(u64::MAX);
+}
+
+#[cfg(target_os = "linux")]
+fn try_upload_batch_lock() -> Result<parking_lot::MutexGuard<'static, Option<Batched>>, &'static str> {
+    BATCHED.try_lock().ok_or("image upload batch busy")
+}
+
+/// Flush only if the upload lock can be acquired without waiting under the
+/// verifier's other guards. A transaction retries before it mutates an image.
+#[cfg(target_os = "linux")]
+fn try_flush_uploads() -> Result<(), &'static str> {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 { return Ok(()); }
+    let mut g = try_upload_batch_lock()?;
+    // Submit pending upload commands. Reaping unrelated staging allocations
+    // can take the staging pool lock and is left to ordinary cleanup.
+    if let Some(b) = g.as_mut() { b.submit_open(); }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_prepare_uploads(deadline: std::time::Instant) -> Result<(), &'static str> {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 { return Ok(()); }
+    let mut g = BATCHED.try_lock_for(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok_or("image upload batch busy")?;
+    if let Some(b) = g.as_mut() { b.submit_open(); }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn verifier_io_lock_contention_refuses_without_gpu_work() {
+    let read = READBACK.lock();
+    assert!(READBACK.try_lock().is_none());
+    drop(read);
+    let batch = BATCHED.lock();
+    // The same preflight used by a live upload refuses without touching GPU
+    // state, or mutating the global live-upload counter in a CPU test.
+    assert_eq!(try_upload_batch_lock().err(), Some("image upload batch busy"));
+    drop(batch);
 }
 
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
@@ -5168,63 +5218,93 @@ impl PreparedNativeSample {
 /// preserve the T#'s view dimension; nonzero LOD floors and unsupported aliases fail closed.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<PreparedNativeSample> {
+    prepare_native_sample_why(t, want).ok()
+}
+
+/// Report the first failed sampled view admission check.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, &'static str> {
     use std::sync::atomic::Ordering;
-    let c = super::vk::try_ctx()?;
-    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return None; }
-    let key = Images::key_of(t)?;
-    let span = guest_size(t)?;
-    if key.format.is_depth() || span == 0 { return None; }
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return Err("sample export disabled, busy or unsupported type"); }
+    let key = Images::key_of(t).ok_or("sample key")?;
+    let span = guest_size(t).ok_or("sample guest span")?;
+    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span"); }
     let repage = crate::mem::repage_seq();
     with(|im| {
         if let Some((depth_key, "depth of")) = im.lookup(&key, false) {
-            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage);
+            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage).ok_or("depth alias admission");
         }
         let requested = key;
         let key = match im.lookup(&requested, false) {
-            Some((alias, "alias")) if c.gfx11_image_export && title_r8_alias(requested, alias)
+            Some((alias, "alias")) if c.gfx11_image_export && title_uint_unorm_alias(requested, alias)
                 && t.base_level == 0 && t.last_level == 0 && t.min_lod == 0
                 && want.is_none_or(|dim| dim == hal::ViewDim::D2) => alias,
             _ => requested,
         };
-        if key != requested && !im.map.get(&key).is_some_and(|img| img.gpu_written && img.source.is_none()) { return None; }
+        if key != requested && !im.map.get(&key).is_some_and(|img| img.gpu_written && img.source.is_none()) { return Err("sample alias ownership"); }
         // A CPU-sourced texture must already have a settled version before lookup. A first
         // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
         let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
-        let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
-        let img = im.map.get(&key)?;
-        if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return None; }
-        if img.image != image || !native_sample_current_for_view(img, title_r8_alias(requested, key)) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
-        let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k)?;
-        let id = img.mem.export_id()?;
+        let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok().ok_or("sample view lookup")?;
+        let img = im.map.get(&key).ok_or("sample exact key missing")?;
+        if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return Err("sample alias changed"); }
+        if img.image != image { return Err("sample aliased image"); }
+        native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
+        if dropped(&key) != 0 { return Err("sample dropped"); }
+        if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
+        let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
+        let id = img.mem.export_id().ok_or("sample export id")?;
         let source = match img.source {
             Some(region) if !img.gpu_written && super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
-            _ => return None,
+            _ => return Err("sample source generation or ownership"),
         };
         let span = span.max(img.span);
         if let Some((region, generation)) = source {
-            if im.refreshing.contains_key(&key) { return None; }
+            if im.refreshing.contains_key(&key) { return Err("sample refreshing"); }
             if img.native_source_gen != source {
                 // The ordinary synchronous first upload arms tracking after reading bytes.
                 // A failed refresh can also consume dirty marks. Prove this generation with a
                 // complete upload while tracking is armed, once per changed source version.
                 super::track::rearm(region);
-                if super::track::armed_gen(region) != Some(generation) { return None; }
-                let (base, size) = im.upload(image, key, t).ok()?;
-                if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return None; }
-                let img = im.map.get_mut(&key)?;
+                if super::track::armed_gen(region) != Some(generation) { return Err("sample source not armed"); }
+                let (base, size) = im.upload(image, key, t).ok().ok_or("sample upload")?;
+                if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return Err("sample upload span or generation"); }
+                let img = im.map.get_mut(&key).ok_or("sample lost after upload")?;
                 img.native_source_gen = source;
             }
         }
-        Some(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None })
+        Ok(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None })
+    })
+}
+
+/// G4c (NATIVEC): whether a native compute dispatch's raw buffer ranges alias an image the
+/// translated path holds. A write must not touch any cached image (its copy would not see the
+/// bytes); a read must not touch a GPU-written one (guest memory may be stale under it).
+#[cfg(target_os = "linux")]
+pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
+    let hit = |r: &[(u64, u64)], b: u64, n: u64| r.iter().any(|&(a, m)| a < b.saturating_add(n) && b < a.saturating_add(m));
+    with(|im| {
+        for i in im.map.values() {
+            let (b, n) = (i.key.base, i.span.max(i.bytes));
+            if hit(writes, b, n) {
+                return Some(if i.gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
+            }
+            if i.gpu_written && hit(reads, b, n) {
+                return Some("read of a GPU-written image");
+            }
+        }
+        None
     })
 }
 
 #[cfg(target_os = "linux")]
-fn title_r8_alias(requested: ImageKey, actual: ImageKey) -> bool {
-    requested.format == hal::Format::R8_UNORM && actual.format == hal::Format::R8_UINT
-        && requested == (ImageKey { format: hal::Format::R8_UNORM, ..actual })
-        && actual.width == 3840 && actual.height == 2160 && actual.layers == 1 && actual.levels == 1 && !actual.ty3d && !actual.cube
+fn title_uint_unorm_alias(requested: ImageKey, actual: ImageKey) -> bool {
+    matches!((requested.format, actual.format, actual.width, actual.height),
+        (hal::Format::R8_UNORM, hal::Format::R8_UINT, 3840, 2160) | (hal::Format::R8G8_UNORM, hal::Format::R8G8_UINT, 1920, 1080))
+        && requested == (ImageKey { format: requested.format, ..actual })
+        && actual.layers == 1 && actual.levels == 1 && !actual.ty3d && !actual.cube
 }
 
 /// Exact whole mip-0 storage view for a GPU-owned R32_UINT array, gfx11 half-float image,
@@ -5254,9 +5334,9 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
     prepare_native_storage_inner(t, None)
 }
 
-/// Prepare the captured gfx1201 DCC RG32_UINT image with its complete guest metadata span.
+/// Prepare a calibrated DCC storage image with its complete guest metadata span.
 /// The caller must obtain mapping exclusion and verify pending metadata writes are idle before
-/// using export_compute_storage_with_dcc. No guest metadata is read or modified here.
+/// using an explicit DCC storage export. No guest metadata is read or modified here.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_storage_with_dcc(t: &Tsharp, metadata_span: u64) -> Option<PreparedNativeStorage> {
     let base = t.metadata()?;
@@ -5278,15 +5358,21 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) if c.gfx11_image_export => hal::ViewDim::D2Array,
         (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) if c.gfx11_image_export => hal::ViewDim::D2,
+        (9, hal::Format::R16G16B16A16_SFLOAT, 1) if c.gfx11_image_export && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         (9, hal::Format::R32G32_UINT, 1) if c.sampled_export_gfx12 && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         _ => return None,
     };
     if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
     let span = guest_size(t)?;
     if let Some(meta) = dcc {
-        // The original title T# is tiled and its metadata follows the full data allocation.
-        if !c.sampled_export_gfx12 || t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560
-            || key.base.checked_add(span) != Some(meta.base) { return None; }
+        // Both captured T# classes use tiled data and the explicit full metadata
+        // envelope. Gfx12 RG32 metadata follows the allocation; the captured gfx11
+        // half-float metadata is a distinct allocation elsewhere in guest memory.
+        if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || key.base.checked_add(span).is_none()
+            || native_overlap(key.base, span, meta.base, meta.span) { return None; }
+        if c.sampled_export_gfx12 {
+            if key.base.checked_add(span) != Some(meta.base) { return None; }
+        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return None; }
     } else if c.sampled_export_gfx12 { return None; }
     let repage = crate::mem::repage_seq();
     with(|im| {
@@ -5335,7 +5421,9 @@ fn native_storage_initial_source(c: &super::vk::Ctx, key: ImageKey) -> bool {
 #[cfg(target_os = "linux")]
 fn native_storage_current(c: &super::vk::Ctx, img: &Image) -> bool {
     let k = img.key;
-    (c.gfx11_image_export && matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1))
+    (c.gfx11_image_export && (matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1))
+        || k.format == hal::Format::R16G16B16A16_SFLOAT && (k.width, k.height, k.layers) == (2560, 1440, 1)
+            && img.write_gen != 0 && img.mip_gens == [img.write_gen])
         || c.sampled_export_gfx12 && k.format == hal::Format::R32G32_UINT && k.width == 2560 && k.height == 1440 && k.layers == 1)
         && !k.ty3d && !k.cube && k.levels == 1
         && ((img.gpu_written && img.source.is_none()) || (!img.gpu_written && native_storage_initial_source(c, k) && img.source.is_some()))
@@ -5431,31 +5519,53 @@ fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option
 }
 
 #[cfg(target_os = "linux")]
+fn title_rgba8_mip_words(words: &[u32; 8]) -> bool {
+    (words[1] & !0xff) == 0xc2aa0000 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]
+}
+
+#[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     native_sample_current_for_view(img, false)
 }
 
 #[cfg(target_os = "linux")]
-fn native_sample_current_for_view(img: &Image, r8_alias: bool) -> bool {
-    // The new 4K R8_UINT backing is calibrated only for its normalized alias.
-    if img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160
-        && img.key.layers == 1 && img.key.levels == 1 && !img.key.ty3d && !img.key.cube && !r8_alias { return false; }
+fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
+    // These storage backings are calibrated only for their normalized aliases.
+    if matches!((img.key.format, img.key.width, img.key.height),
+        (hal::Format::R8_UINT, 3840, 2160) | (hal::Format::R8G8_UINT, 1920, 1080))
+        && img.key.layers == 1 && img.key.levels == 1 && !img.key.ty3d && !img.key.cube && !uint_unorm_alias { return false; }
     !img.overwritten && (img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img))
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
-        && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none()
+        && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none() && img.write_gen != 0
+            && img.key.format == hal::Format::R16G16B16A16_SFLOAT
+            && (img.key.width, img.key.height, img.key.layers, img.key.levels, img.key.ty3d, img.key.cube) == (1280, 720, 1, 4, false, false)
+            && img.mip_gens == [img.write_gen] && img.layout.is_some() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export)) || (img.gpu_written && img.source.is_none()
             && img.key.levels == 1 && img.key.layers == 1 && !img.key.ty3d && !img.key.cube && img.mip_gens.len() == 1 && img.mip_gens[0] != 0
             && super::vk::try_ctx().is_some_and(|c| {
                 c.gfx11_image_export && (img.key.format == hal::Format::R8G8_UNORM
                     || img.key.format == hal::Format::R16G16B16A16_SFLOAT
-                        && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
+                        && matches!((img.key.width, img.key.height), (1280, 720) | (1280, 1440) | (2560, 1440))
                         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
-                    || r8_alias && img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160
-                    || img.key.format == hal::Format::R32_UINT && img.key.width == 160 && img.key.height == 90)
+                    || uint_unorm_alias && matches!((img.key.format, img.key.width, img.key.height),
+                        (hal::Format::R8_UINT, 3840, 2160) | (hal::Format::R8G8_UINT, 1920, 1080))
+                    || img.key.format == hal::Format::R32_UINT && img.key.width == 160 && img.key.height == 90
+                    || matches!((img.key.format, img.key.width, img.key.height), (hal::Format::R32_UINT | hal::Format::B10G11R11_UFLOAT_PACK32, 1280, 720))
+                        && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
                     || c.sampled_export_gfx12 && (img.key.format == hal::Format::R8G8_UNORM && img.key.width == 160 && img.key.height == 90
                         || img.key.format == hal::Format::R16G16B16A16_SFLOAT
                             && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
                             && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             })))
+}
+
+#[cfg(target_os = "linux")]
+fn native_sample_current_why(img: &Image, uint_unorm_alias: bool) -> Result<(), &'static str> {
+    if img.overwritten { return Err("sample overwritten"); }
+    if !(img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img)) { return Err("sample backing not exportable"); }
+    if !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 { return Err("sample partial GPU ownership"); }
+    if !native_sample_current_for_view(img, uint_unorm_alias) { return Err("sample mip generations or uncalibrated alias"); }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -5465,6 +5575,26 @@ fn native_sample_colour_current(img: &Image) -> bool {
         && img.gpu_written && img.source.is_none() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
         && img.mem.offset == 0 && img.mem.slab().is_none()
         && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export || c.sampled_export_gfx12 && k.width == 1920 && k.height == 540)
+}
+
+/// Storage binding generations cannot order a backing that was also written
+/// by an attachment, copy, clear or guest overwrite.
+#[cfg(target_os = "linux")]
+fn native_storage_generation(img: &Image) -> bool {
+    img.gpu_written && !img.overwritten && img.source.is_none() && img.write_gen != 0
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
+        && !is_depth(img.key.format) && !img.unsequenced_write
+}
+
+#[cfg(target_os = "linux")]
+fn native_overlap_ordered(sample: &Image, other: &Image) -> bool {
+    native_storage_generation(sample) && native_storage_generation(other)
+        && sample.image != other.image && sample.write_gen > other.write_gen
+        // A mixed initialized/stored mip chain is safe to sample directly, but
+        // its latest binding does not prove every sampled mip newer than an alias.
+        && sample.mip_gens.len() == sample.key.levels as usize
+        && sample.mip_gens.iter().all(|&generation| generation == sample.write_gen)
 }
 
 #[cfg(target_os = "linux")]
@@ -5522,6 +5652,415 @@ struct DepthLease {
     request: NativeDepthRequest,
 }
 
+/// The exact color attachment selected by ordinary target lookup before sealing
+/// translated work. The external allocation identity and full guest range must
+/// still match under the later export guard.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct PreparedNativeColourTarget {
+    key: ImageKey,
+    image: hal::Image,
+    id: u64,
+    span: u64,
+    repage: u64,
+    dcc: Option<PreparedNativeColourDcc>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct PreparedNativeColourDcc {
+    meta: NativeStorageMeta,
+    clear: [u32; 2],
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedNativeColourTarget {
+    pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
+    pub fn backing_id(&self) -> u64 { self.id }
+    pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once(self.guest_range()).chain(self.dcc.map(|dcc| (dcc.meta.base, dcc.meta.span)))
+    }
+}
+
+/// Use the translated renderer's exact attachment selection and bookkeeping,
+/// before sealing the batch. Mapping exclusion at external release remains the
+/// caller's responsibility. This preparation performs no native write.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
+    if guest_span == 0 || s.base.checked_add(guest_span).is_none() || s.mip != 0 || s.slice != 0
+        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
+    let repage = crate::mem::repage_seq();
+    with(|im| {
+        let target = im.target(s).map_err(|_| "target lookup")?;
+        let img = im.map.get(&target.key).ok_or("target key missing")?;
+        if target.image != img.image || s.format != img.key.format || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
+        let id = img.mem.export_id().ok_or("target export id")?;
+        let span = guest_span.max(img.span).max(crate::mem::PAGE);
+        if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None })
+    })
+}
+
+/// Prepare the captured 4K gfx12 guest DCC attachment with its separately
+/// allocated metadata span, before sealing the translated batch. The caller
+/// must resolve owed metadata clears and prove meta_idle before using the token,
+/// and hold guest mapping exclusion over both guest_ranges for the transaction.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_dcc_colour_target(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.sampled_export_gfx12 || !super::vk::image_export::gfx12_optimal_colour_enabled()
+        || s.format != hal::Format::R16G16B16A16_SFLOAT || (s.width, s.height) != (3840, 2160)
+        || guest_span != 66_846_720 || s.meta == 0 || s.cmask || metadata_span != 0x48000
+        || s.meta % crate::mem::PAGE != 0 || s.meta.checked_add(metadata_span).is_none()
+        || native_overlap(s.base, guest_span, s.meta, metadata_span) { return Err("unqualified DCC colour target or metadata span"); }
+    let mut target = prepare_native_colour_target(s, guest_span)?;
+    let meta = NativeStorageMeta { base: s.meta, span: metadata_span };
+    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
+    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
+    Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_dcc_current(im: &Images, target: PreparedNativeColourTarget) -> bool {
+    let Some(dcc) = target.dcc else { return false; };
+    native_storage_metadata_current(im, target.key, dcc.meta, target.repage)
+        && im.meta_of.get(&dcc.meta.base) == Some(&(target.key, dcc.clear))
+        && !im.map.values().any(|img| img.gpu_written && native_overlap(img.key.base, img.span.max(img.bytes), dcc.meta.base, dcc.meta.span))
+}
+
+/// Acquire the same cache identity as the prepared attachment, after the caller
+/// has completed translated recording and while no external image lease is live.
+/// The caller holds the route and guest mapping exclusion while this access
+/// runs. The exact prepared token is rechecked after every reacquisition.
+#[cfg(target_os = "linux")]
+fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<parking_lot::MutexGuard<'static, Option<Images>>, String> {
+    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
+    native_colour_validate_locked(target, &guard)?;
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Option<Images>) -> Result<(), String> {
+    use hal::Backend;
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Acquire) || super::vk::image_export::active() {
+        return Err("native colour verification disabled, busy or device lost".into());
+    }
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point { return Err("translated batch not complete".into()); }
+    let im = guard.as_ref().ok_or("cache uninitialized")?;
+    if super::vk::image_export::active() || super::exec::next_seq().saturating_sub(1) != point
+        || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) {
+        return Err("native colour verification has pending work".into());
+    }
+    let img = im.map.get(&target.key).ok_or("prepared colour target missing")?;
+    let key = img.key;
+    if img.image != target.image || img.mem.export_id() != Some(target.id) || !img.gpu_written || img.overwritten || img.source.is_some()
+        || key.format != hal::Format::R16G16B16A16_SFLOAT || key.levels != 1 || key.layers != 1 || key.ty3d || key.cube
+        || (target.dcc.is_some() && !native_colour_dcc_current(im, target))
+        || (target.dcc.is_none() && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
+        || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+        return Err("prepared colour target ownership, layout or backing changed".into());
+    }
+    native_colour_verify_complete(target, img.span)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) -> Result<(), String> {
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) { return Err("device lost during native colour verification".into()); }
+    let end = target.key.base.checked_add(target.span.max(span)).ok_or("target span overflow")?;
+    if crate::mem::repaged_since(target.key.base, end, target.repage)
+        || target.dcc.is_some_and(|dcc| crate::mem::repaged_since(dcc.meta.base, dcc.meta.base + dcc.meta.span, target.repage)) { return Err("prepared colour target or metadata remapped".into()); }
+    Ok(())
+}
+
+/// One typed access to the exact prepared image, under both guest mapping
+/// exclusion and the image-cache lock. No native external lease is live.
+#[cfg(target_os = "linux")]
+pub struct NativeColourAccess<'a> {
+    target: PreparedNativeColourTarget,
+    images: &'a mut Images,
+    // The shared readback lock was acquired and pending uploads were
+    // flushed before the verifier callback.
+    readback: &'a mut Option<(hal::Buffer, hal::Memory, usize, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourAccess<'_> {
+    pub fn layout(&self) -> Result<super::vk::image_export::ColourLayout, String> {
+        native_colour_layout_locked(self.target, self.images)
+    }
+
+    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let bytes = im.read_back_slice_locked(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1, self.readback, false)?;
+        native_colour_verify_complete(target, span)?;
+        Ok(bytes)
+    }
+
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+        if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+        let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+        unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
+        im.one_shot_after_flush(None, |cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+            let region = hal::BufferImageCopy::default()
+                .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        hal::free_buffer(buffer, memory);
+        native_colour_verify_complete(target, span)
+    }
+
+    pub fn fill(&mut self, colour: [f32; 4]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        im.one_shot_after_flush(None, |cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+            hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        native_colour_verify_complete(target, span)
+    }
+}
+
+/// Wait for both locks without waiting for the cache while holding the mapping
+/// table (ordinary image upload may query that table under the cache lock).
+/// Every acquired pair revalidates the exact image and repage sequence.
+#[cfg(target_os = "linux")]
+pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
+    use std::time::Instant;
+    loop {
+        if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("device lost during native colour verification".into());
+        }
+        native_colour_prepare_uploads(deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mapping = crate::mem::mapping_read_for(remaining).ok_or("guest mappings busy")?;
+        if let Some(mut cache) = IMAGES.try_lock() {
+            match native_colour_validate_locked(target, &cache) {
+                Ok(()) => {
+                    let busy = if let Some(mut readback) = READBACK.try_lock() {
+                        match try_flush_uploads() {
+                            Ok(()) => {
+                                // A deferred upload of some other image may
+                                // start later, but the exact target cannot be
+                                // replaced or acquire a new cache upload under
+                                // the held IMAGES and mapping guards.
+                                match native_colour_validate_locked(target, &cache) {
+                                    Ok(()) => {
+                                        // Allocate or grow the typed readback buffer before any
+                                        // callback mutation. Subsequent snapshots reuse it.
+                                        let key = target.key;
+                                        let size = u64::from(key.width).checked_mul(u64::from(key.height))
+                                            .and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+                                        readback_locked(&mut readback, size)?;
+                                        return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback });
+                                    }
+                                    Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") => e,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Err(reason) => reason.into(),
+                        }
+                    } else { "image readback busy".into() };
+                    drop(cache);
+                    drop(mapping);
+                    if Instant::now() >= deadline { return Err(busy); }
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") && Instant::now() < deadline => {
+                    drop(cache);
+                    drop(mapping);
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(mapping);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err("image cache busy".into()); }
+        // Wait for the contending holder without holding any mapping lock.
+        drop(IMAGES.try_lock_for(remaining).ok_or("image cache busy")?);
+    }
+}
+
+/// Read the full prepared RGBA16F target as tightly packed Vulkan texel bytes.
+/// Call with route and mapping exclusion and no outstanding translated work.
+#[cfg(target_os = "linux")]
+pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<u8>, String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.snapshot()
+}
+
+/// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
+#[cfg(target_os = "linux")]
+pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.restore(bytes)
+}
+
+/// Fill the full prepared RGBA16F attachment under caller mapping exclusion.
+#[cfg(target_os = "linux")]
+pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.fill(colour)
+}
+
+/// The exact current colour layout before any verifier mutation or certificate lookup.
+/// This intentionally uses the same backing validation as the actual native export.
+#[cfg(target_os = "linux")]
+pub fn native_colour_layout(target: PreparedNativeColourTarget) -> Result<super::vk::image_export::ColourLayout, String> {
+    let guard = native_colour_verify_guard(target)?;
+    native_colour_layout_locked(target, guard.as_ref().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_layout_locked(target: PreparedNativeColourTarget, im: &Images) -> Result<super::vk::image_export::ColourLayout, String> {
+    let img = &im.map[&target.key];
+    let backing = native_colour_backing(super::vk::ctx(), im, img, target.dcc.is_some())?;
+    native_colour_verify_complete(target, img.span)?;
+    Ok(backing.colour_layout)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_dcc: bool) -> Result<super::vk::image_export::Backing, &'static str> {
+    use hal::Backend;
+    let key = img.key;
+    if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+        if explicit_dcc { return Err("explicit DCC target optimal backing required"); }
+        return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
+    }
+    let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
+    let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && matches!((key.width, key.height), (1920, 540) | (3840, 2160));
+    if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
+        || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
+        || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
+        || (!explicit_dcc && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
+        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) { return Err("target optimal ownership or class"); }
+    let view_desc = hal::ViewDesc {
+        format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+        range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+        usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+    };
+    let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
+    let descriptor = super::vk::image_export::sampled_descriptor(c, view);
+    hal::B::destroy_view(view);
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
+}
+
+#[cfg(target_os = "linux")]
+enum NativeColourTargets<'a> {
+    Base(&'a [(u64, u64)]),
+    Exact(&'a [PreparedNativeColourTarget]),
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourTargets<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn get(&self, index: usize) -> (u64, u64, Option<PreparedNativeColourTarget>) {
+        match self {
+            Self::Base(targets) => (targets[index].0, targets[index].1, None),
+            Self::Exact(targets) => (targets[index].key.base, targets[index].span, Some(targets[index])),
+        }
+    }
+}
+
+/// A color attachment in a guarded native draw with zero or more color targets.
+#[cfg(target_os = "linux")]
+pub struct NativeColourExport {
+    pub backing: super::vk::image_export::Backing,
+    pub vk_format: ash::vk::Format,
+    pub extent: [u32; 3],
+    pub mips: u32,
+    pub layers: u32,
+    pub generation: u64,
+    key: ImageKey,
+    span: u64,
+    dcc: Option<PreparedNativeColourDcc>,
+}
+
+#[cfg(target_os = "linux")]
+pub struct DrawTargetsData {
+    pub colors: Vec<NativeColourExport>,
+    pub ready: (std::os::fd::OwnedFd, u64),
+    pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub sampled_views: Vec<NativeSampledView>,
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
+    pub depth: Option<NativeDepthExport>,
+    storage: Vec<SampledLease>,
+    sampled: Vec<SampledLease>,
+    depth_lease: Option<DepthLease>,
+    pending_release: Option<super::vk::image_export::PendingRelease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    repage: u64,
+    finished: bool,
+}
+
+/// All attachments and shader image views are released in one transaction.
+/// The image-cache guard is retained through the whole handback.
+#[cfg(target_os = "linux")]
+pub struct DrawTargetsExport {
+    data: Option<DrawTargetsData>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::Deref for DrawTargetsExport {
+    type Target = DrawTargetsData;
+    fn deref(&self) -> &Self::Target { self.data.as_ref().unwrap() }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DrawTargetsExport {
+    fn drop(&mut self) {
+        if let Some(data) = &self.data {
+            if !data.finished {
+                crate::error!("image export: abandoned or failed native attachment group handoff");
+                super::exec::lose_device();
+            }
+            super::vk::image_export::set_active(false);
+        }
+    }
+}
+
 /// A native draw image handoff (one colour target and any read-only sampled views). The image cache remains locked until it is returned,
 /// so pressure, refresh and replacement cannot orphan the backing during native work.
 #[cfg(target_os = "linux")]
@@ -5542,6 +6081,7 @@ pub struct Export {
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
     dcc_meta: Option<u64>,
+    dcc_span: u64,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
@@ -5609,6 +6149,14 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
 /// imports until the handback completes. Keep the lease on this thread.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, None) }
 }
 
@@ -5619,6 +6167,14 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
 /// The native side must validate the exported BO's plain depth layout and both plane offsets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_depth` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_depth_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, None) }
 }
 
@@ -5631,6 +6187,14 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
 /// new Vulkan recording or submission may start until cancel/native_wrote completes.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, Some(submitted_point)) }
 }
 
@@ -5641,6 +6205,14 @@ pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[Prep
 /// export_draw_with_depth, including the full guest depth and stencil ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_depth_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_depth_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, Some(submitted_point)) }
 }
 
@@ -5653,6 +6225,14 @@ pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samp
 /// program must use the actual storage descriptors with only proved address relocation.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_storage(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_storage` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, None) }
 }
 
@@ -5662,87 +6242,191 @@ pub unsafe fn export_draw_with_storage(guest_va: u64, guest_span: u64, samples: 
 /// Both export_draw_with_storage and export_draw_queued contracts apply.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_storage_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_storage_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, Some(submitted_point)) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Option<Export> {
+unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false)? };
+    Ok(single_colour_export(group))
+}
+
+/// Exact-key counterpart of the existing guarded single-color handoff. The
+/// returned legacy lease still supports explicit DCC admission.
+/// # Safety
+/// Same requirements as `export_draw`, for the prepared target and other ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false)? };
+    Ok(single_colour_export(group))
+}
+
+#[cfg(target_os = "linux")]
+fn single_colour_export(mut group: DrawTargetsExport) -> Export {
+    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, cache, repage, finished } = group.data.take().unwrap();
+    let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span, dcc } = colors.pop().unwrap();
+    Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: dcc.map(|dcc| dcc.meta.base), dcc_span: dcc.map_or(4, |dcc| dcc.meta.span), pending_release, ranges, cache, key, span, repage, finished }
+}
+
+/// Lease all color and optional depth/stencil attachments plus the prepared images.
+/// An empty color slice is valid only for a depth-only draw. Color order is the
+/// caller's target-slot order; each target must have a complete guest span.
+/// # Safety
+/// The same routing, mapping exclusion and import lifetime requirements as
+/// `export_draw_with_depth_queued` apply, for every attachment. This group path
+/// initially supports only non-DCC color targets.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false) }
+}
+
+/// Exact-key counterpart of `export_draw_targets_why`.
+/// # Safety
+/// Same routing and mapping requirements, including all prepared target ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false) }
+}
+
+/// Grouped gfx11 draw including explicitly prepared DCC storage metadata.
+/// # Safety
+/// In addition to the normal attachment lease requirements, the caller must
+/// hold mapping exclusion for every storage request's full data and metadata
+/// ranges and ensure earlier metadata writes are idle.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export && !c.sampled_export_gfx12) { return Err("DCC graphics storage class"); }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
-    let c = super::vk::try_ctx()?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
-        return None;
+        return Err("target export disabled, busy or device lost");
     }
     let point = super::exec::next_seq().saturating_sub(1);
     match queued {
         Some(submitted) if submitted == point && super::exec::queued_image_handoff_ready(point) => {},
         None if super::exec::completed_seq() >= point => {},
-        _ => return None,
+        _ => return Err("translated batch not sealed or complete"),
     }
     let repage = crate::mem::repage_seq();
-    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
-    let im = cache.as_ref()?;
-    let keys = im.by_base.get(&guest_va)?;
-    if keys.len() != 1 {
-        return None;
-    }
-    let key = keys[0];
-    if key.layers != 1 || key.levels != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
-        return None;
-    }
-    let img = im.map.get(&key)?;
-    if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() {
-        return None;
-    }
+    let cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = cache.as_ref().ok_or("cache uninitialized")?;
+    if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
     // Image-cache uploads outside batch completion must also be finished.
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
-        return None;
+        return Err("image uploads pending or batch changed");
     }
-    let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
-    let image = img.image;
-    // A render target initially has no guest layout. Its first page is known; the
-    // routing owner must exclude remaps of the rest until a full span is available.
-    let span = img.span.max(guest_span).max(crate::mem::PAGE);
-    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
-    img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+    let mut colors: Vec<NativeColourExport> = Vec::with_capacity(targets.len());
+    let mut ranges = Vec::new();
+    for index in 0..targets.len() {
+        let (guest_va, guest_span, exact) = targets.get(index);
+        let key = if let Some(target) = exact {
+            target.key
+        } else {
+            let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
+            if keys.len() != 1 { return Err("target base ambiguous"); }
+            keys[0]
+        };
+        if key.layers != 1 || key.levels != 1 || is_depth(key.format) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+            return Err("target layer/mip or pending refresh/clear");
+        }
+        let img = im.map.get(&key).ok_or("target key missing")?;
+        if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() { return Err("target ownership or export id"); }
+        if let Some(target) = exact {
+            if im.by_base.get(&key.base).is_some_and(|keys| keys.iter().any(|sibling| *sibling != key && (im.refreshing.contains_key(sibling) || im.pending_clears.contains_key(sibling)))) { return Err("target sibling pending refresh/clear"); }
+            if img.image != target.image || img.mem.export_id() != Some(target.id)
+                || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
+        }
+        if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
+        let dcc = exact.and_then(|target| target.dcc);
+        if let Some(target) = exact.filter(|target| target.dcc.is_some()) {
+            if !legacy || targets.len() != 1 || !samples.is_empty() || !storage_requests.is_empty() || depth_request.is_some()
+                || !native_colour_dcc_current(im, target) { return Err("explicit DCC colour ownership or feedback"); }
+        }
+        let backing = native_colour_backing(c, im, img, dcc.is_some())?;
+        // The legacy export may know only the first page. Group callers supply
+        // every complete guest span before releasing any attachment.
+        let span = img.span.max(guest_span).max(crate::mem::PAGE);
+        if crate::mem::repaged_since(key.base, key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped"); }
+        if colors.iter().any(|other| native_overlap(key.base, span, other.key.base, other.span) || other.backing.id == backing.id)
+            || ranges.iter().any(|r: &super::vk::image_export::ExternalRange| r.image == img.image) { return Err("color attachments overlap"); }
+        img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+        ranges.push(super::vk::image_export::ExternalRange::colour(img.image, key.levels, key.layers));
+        colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span, dcc });
+    }
+    let mut older_overlap_count = 0;
+    let mut older_overlap = None;
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
-    let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, key.levels, key.layers)];
     let mut ids = HashMap::default();
     for sample in samples {
-        let tex = im.map.get(&sample.key)?;
+        let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         let sample_span = tex.span.max(sample.span);
         let stencil = sample.depth.map(|d| (d.stencil_base, d.stencil_span));
         let overlaps = |base, span| native_overlap(sample.key.base, sample_span, base, span)
             || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
         if let Some(depth) = sample.depth {
-            if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span)? != depth
-                || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span)?, sample.repage) { return None; }
+            if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
+                || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span).ok_or("sample stencil overflow")?, sample.repage) { return Err("sample depth plane mismatch or remap"); }
         }
+        if tex.mem.export_id() != Some(sample.id) { return Err("sample changed backing"); }
+        if colors.iter().any(|target| sample.id == target.backing.id) { return Err("sample target backing feedback"); }
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
-        let r8_alias = c.gfx11_image_export && title_r8_alias(requested, sample.key);
-        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current_for_view(tex, r8_alias)
-            || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
-            || tex.views.get(&sample.view_key) != Some(&sample.view)
-            || dropped(&sample.key) != 0
-            || overlaps(key.base, span)
-            || im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes)))
-            || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) {
-            return None;
+        let uint_unorm_alias = c.gfx11_image_export && title_uint_unorm_alias(requested, sample.key);
+        native_sample_current_why(tex, uint_unorm_alias)?;
+        if im.refreshing.contains_key(&sample.key) { return Err("sample refreshing"); }
+        if im.pending_clears.contains_key(&sample.key) { return Err("sample pending clear"); }
+        if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
+        if dropped(&sample.key) != 0 { return Err("sample dropped"); }
+        if colors.iter().any(|target| overlaps(target.key.base, target.span)) { return Err("sample target guest overlap"); }
+        if let Some(other) = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) {
+            // Storage generations do not order attachment writes. Refuse if either
+            // allocation has ever been bound as an attachment, or if the preceding
+            // batch has unfinished work. The held cache guard excludes live leases.
+            if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
+            if sample.depth.is_some() || sample.source.is_some() || !native_storage_generation(tex)
+                || im.lookup(&requested, false).map(|(key, _)| key) != Some(sample.key)
+                || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
+                    && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
+                        || i.gpu_written && !native_overlap_ordered(tex, i))) {
+                static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.span.max(other.bytes), other.write_gen, other.unsequenced_write);
+                }
+                return Err("sample overlaps another GPU owned image");
+            }
+            older_overlap_count += 1;
+            if older_overlap.is_none() {
+                older_overlap = Some((sample.key, tex.write_gen, other.key, other.write_gen));
+            }
         }
+        if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) { return Err("sample remapped"); }
         match sample.source {
             Some((region, generation)) if super::track::protected() && tex.source == Some(region) && tex.native_source_gen == sample.source && super::track::settled_gen(region) == Some(generation) => {},
             None if tex.gpu_written && tex.source.is_none() => {},
-            _ => return None,
+            _ => return Err("sample source changed"),
         }
-        let desc = super::vk::image_export::sampled_descriptor(c, sample.view)?;
+        let desc = super::vk::image_export::sampled_descriptor(c, sample.view).ok_or("sample descriptor")?;
         let (index, allocation_descriptor) = match ids.get(&sample.id) {
             Some((i, desc)) => (*i, Vec::<u8>::clone(desc)),
             None => {
                 let backed = if native_sample_colour_current(tex) {
-                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem, tex.key.width, tex.key.height)?
-                } else { super::vk::image_export::sampled_backing(c, tex.mem)? };
+                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem, tex.key.width, tex.key.height).ok_or("sample colour backing")?
+                } else { super::vk::image_export::sampled_backing(c, tex.mem).ok_or("sample opaque backing")? };
                 let key = sample.key;
                 let dim = if key.ty3d { hal::ViewDim::D3 } else if key.layers > 1 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
                 let layers = if key.ty3d { 1 } else { key.layers };
@@ -5751,18 +6435,18 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                     range: hal::Subresources { aspects: if sample.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR }, base_level: 0, levels: key.levels, base_layer: 0, layers },
                     usage: hal::ViewUsage::Sampled, min_lod: 0.0,
                 };
-                let view = hal::B::create_view(tex.image, &base).ok()?;
+                let view = hal::B::create_view(tex.image, &base).ok().ok_or("sample allocation view")?;
                 let base_desc = super::vk::image_export::sampled_descriptor(c, view);
                 hal::B::destroy_view(view);
-                let base_desc = base_desc?;
+                let base_desc = base_desc.ok_or("sample allocation descriptor")?;
                 if sample.depth.is_some() {
                     let depth_bytes = u64::from(key.width.div_ceil(128)) * u64::from(key.height.div_ceil(128)) * (64 << 10);
                     let stencil_bytes = u64::from(key.width.div_ceil(256)) * u64::from(key.height.div_ceil(256)) * (64 << 10);
-                    let address = depth_sample_descriptor_address(c, &base_desc)?;
+                    let address = depth_sample_descriptor_address(c, &base_desc).ok_or("sample allocation address")?;
                     let mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-                    if backed.size != depth_bytes.checked_add(stencil_bytes)? || address % backed.alignment != 0
-                        || (c.sampled_export_gfx12 && (backed.alignment < 65536 || u32::from_le_bytes(base_desc[12..16].try_into().ok()?) & 0xfff != 0x204))
-                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok()?) >> 20) & 31) != mode { return None; }
+                    if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? || address % backed.alignment != 0
+                        || (c.sampled_export_gfx12 && (backed.alignment < 65536 || u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) & 0xfff != 0x204))
+                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) >> 20) & 31) != mode { return Err("sample depth layout"); }
                 }
                 let i = sampled_backings.len();
                 ids.insert(sample.id, (i, base_desc.clone()));
@@ -5777,104 +6461,169 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         if sample.depth.is_some() {
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let expected_mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-            if depth_sample_descriptor_address(c, &desc)? != depth_sample_descriptor_address(c, &allocation_descriptor)?
-                || mode(&desc)? != expected_mode { return None; }
+            if depth_sample_descriptor_address(c, &desc).ok_or("sample descriptor address")? != depth_sample_descriptor_address(c, &allocation_descriptor).ok_or("sample allocation address")?
+                || mode(&desc).ok_or("sample descriptor mode")? != expected_mode { return Err("sample depth mode or address mismatch"); }
         }
         if c.gfx11_image_export && (matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK)
             || matches!(sample.key.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R8G8B8A8_SRGB | hal::Format::R32_UINT) && sampled_backings[index].modifier.is_none()) {
             let backing = &sampled_backings[index];
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
-            let address = super::vk::image_export::descriptor_address(&desc)?;
-            if address != super::vk::image_export::descriptor_address(&allocation_descriptor)? || address % backing.alignment != 0
-                || mode(&desc)? != mode(&allocation_descriptor)? { return None; }
+            let address = super::vk::image_export::descriptor_address(&desc).ok_or("sample descriptor address")?;
+            if address != super::vk::image_export::descriptor_address(&allocation_descriptor).ok_or("sample allocation address")? || address % backing.alignment != 0
+                || mode(&desc).ok_or("sample descriptor mode")? != mode(&allocation_descriptor).ok_or("sample allocation mode")? { return Err("sample backing address or mode mismatch"); }
         }
-        if c.sampled_export_gfx12 && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM) {
-            let backing = &sampled_backings[index];
-            let format = if sample.key.format == hal::Format::R8_UNORM { 1 } else { 14 };
-            let address = gfx12_title_sample_address(&desc, format, false)?;
-            if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
-        }
-        if r8_alias {
-            let backing = &sampled_backings[index];
-            if im.lookup(&requested, false) != Some((sample.key, "alias"))
-                || backing.modifier.is_some() || backing.size != 8_847_360 || backing.alignment < 65536 { return None; }
-            let words = |bytes: &[u8]| -> Option<[u32; 8]> {
-                super::vk::image_export::descriptor_address(bytes)?;
-                Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())))
-            };
-            let view = words(&desc)?;
-            let allocation = words(&allocation_descriptor)?;
-            if view[1] & !0xff != 0xc0100000 || allocation[1] & !0xff != 0xc0500000
-                || view[2..] != [0x021bc3bf, 0x93b00204, 0, 0x00400000, 0, 0]
-                || view[2..] != allocation[2..]
-                || super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
-                || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
-        }
-        if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
-            && !tex.gpu_written && sample.source.is_some()
-            && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
-                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
-                    | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
-                    | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
-            let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
-                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
-                (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
-                (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
-                _ => return None,
-            };
-            let backing = &sampled_backings[index];
-            let check = |bytes: &[u8]| {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-                let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-                let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-                ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
-            };
-            let address = check(&desc)?;
-            if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
-        }
-        if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none() {
-            let backing = &sampled_backings[index];
-            let class = |bytes: &[u8]| -> Option<u64> {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                (words[1] & !0xff == 0xc1400000 && words[2..] == [0x00164027, 0x93600204, 0, 0x00400000, 0, 0]).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
-        // The captured five-layer sRGB allocation was proven only with the
-        // full array view (the native shader selects layer 2 itself).
-        if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
-            && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
-            if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
-                || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
-            let backing = &sampled_backings[index];
-            let class = |bytes: &[u8]| -> Option<u64> {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
-                || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
-        if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
-            && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
-            && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0
-            && matches!((sample.key.width, sample.key.height), (1280, 720) | (2560, 1440)) {
-            let backing = &sampled_backings[index];
-            let (extent, size) = if sample.key.width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
-            let class = |bytes: &[u8]| -> Option<u64> {
-                if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                if words[1] & !0xff != 0xc0720000 || words[2..] != [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
-                let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
-                (address != 0).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.size != size || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
+        (|| -> Option<()> {
+            if c.sampled_export_gfx12 && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM) {
+                let backing = &sampled_backings[index];
+                let format = if sample.key.format == hal::Format::R8_UNORM { 1 } else { 14 };
+                let address = gfx12_title_sample_address(&desc, format, false)?;
+                if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
+            }
+            if uint_unorm_alias {
+                let backing = &sampled_backings[index];
+                let (sample_format, allocation_format, extent, layout, size) = match sample.key.format {
+                    hal::Format::R8_UINT => (0xc0100000, 0xc0500000, 0x021bc3bf, 0x93b00204, 8_847_360),
+                    hal::Format::R8G8_UINT => (0xc0e00000, 0xc1200000, 0x010dc1df, 0x91b0022c, 4_718_592),
+                    _ => return None,
+                };
+                if im.lookup(&requested, false) != Some((sample.key, "alias"))
+                    || backing.modifier.is_some() || backing.size != size || backing.alignment < 65536 { return None; }
+                let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+                    super::vk::image_export::descriptor_address(bytes)?;
+                    Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())))
+                };
+                let view = words(&desc)?;
+                let allocation = words(&allocation_descriptor)?;
+                if view[1] & !0xff != sample_format || allocation[1] & !0xff != allocation_format
+                    || view[2..] != [extent, layout, 0, 0x00400000, 0, 0]
+                    || view[2..] != allocation[2..]
+                    || super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
+                    || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
+            }
+            if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
+                && !tex.gpu_written && sample.source.is_some()
+                && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
+                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
+                        | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
+                        | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
+                let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
+                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
+                    (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
+                    (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
+                    _ => return None,
+                };
+                let backing = &sampled_backings[index];
+                let check = |bytes: &[u8]| {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                    let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                    let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+                    ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
+                };
+                let address = check(&desc)?;
+                if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_UNORM
+                && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1024, 1024, 1, 11, false, false) {
+                let backing = &sampled_backings[index];
+                if tex.gpu_written || sample.source.is_none() || backing.modifier.is_some()
+                    || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 11
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    title_rgba8_mip_words(&words).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 5_636_096 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
+                && (sample.key.width, sample.key.height) != (1280, 720) {
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc1400000 && words[2..] == [0x00164027, 0x93600204, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && matches!(sample.key.format, hal::Format::R32_UINT | hal::Format::B10G11R11_UFLOAT_PACK32)
+                && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    let (format, layout) = if sample.key.format == hal::Format::R32_UINT { (20, 0x93b00000) } else { (30, 0x91b00000) };
+                    (words[1] & !0xff == 0xc0000000 | (format << 20)
+                        && words[2] == 0x00b3c13f && words[3] & !0xfff == layout
+                        && words[4..] == [0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                let swizzle = if sample.key.format == hal::Format::R32_UINT { 0x204 } else { 0x3ac };
+                if u32::from_le_bytes(desc[12..16].try_into().ok()?) & 0xfff != swizzle
+                    || backing.size != 3_932_160 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R16G16B16A16_SFLOAT
+                && sample.key.width == 1280 && sample.key.height == 1440 && sampled_backings[index].modifier.is_none()
+                && tex.gpu_written && tex.source.is_none() && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0 {
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc3900000 && words[2..] == [0x0167c13f, 0x91b00fac, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 15_073_280 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            // The captured five-layer sRGB allocation was proven only with the
+            // full array view (the native shader selects layer 2 itself).
+            if c.gfx11_image_export && sample.key.format == hal::Format::R16G16B16A16_SFLOAT
+                && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1280, 720, 1, 4, false, false) {
+                let backing = &sampled_backings[index];
+                if !tex.gpu_written || sample.source.is_some() || backing.modifier.is_some()
+                    || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 4
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    ((words[1] & !0xff) == 0xc3930000 && words[2..] == [0x00b3c13f, 0x91b30fac, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 10_682_368 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
+                && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
+                if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
+                    || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
+                && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
+                && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0
+                && matches!((sample.key.width, sample.key.height), (1280, 720) | (2560, 1440)) {
+                let backing = &sampled_backings[index];
+                let (extent, size) = if sample.key.width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    if words[1] & !0xff != 0xc0720000 || words[2..] != [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
+                    let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
+                    (address != 0).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != size || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            Some(())
+        })().ok_or("sample calibrated descriptor or backing layout")?;
         if let Some(modifier) = sampled_backings[index].modifier {
             let expected_mode = ((modifier >> 8) & 31) as u32;
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
@@ -5882,42 +6631,42 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 if modifier != 0 { return None; }
                 gfx12_title_sample_address(bytes, 57, true)
             } else { super::vk::image_export::descriptor_address(bytes) };
-            let address = address_of(&desc)?;
-            if address != address_of(&allocation_descriptor)?
-                || address % sampled_backings[index].alignment != 0 || mode(&desc)? != expected_mode || mode(&allocation_descriptor)? != expected_mode { return None; }
+            let address = address_of(&desc).ok_or("sample descriptor address")?;
+            if address != address_of(&allocation_descriptor).ok_or("sample allocation address")?
+                || address % sampled_backings[index].alignment != 0 || mode(&desc).ok_or("sample descriptor mode")? != expected_mode || mode(&allocation_descriptor).ok_or("sample allocation mode")? != expected_mode { return Err("sample modifier descriptor mismatch"); }
         }
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
-    let occupied = std::iter::once((key.base, span))
+    let occupied = colors.iter().map(|target| (target.key.base, target.span))
         .chain(sampled.iter().map(|s| (s.key.base, s.span)))
         .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
         .collect::<Vec<_>>();
-    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, false)?;
+    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, allow_dcc_storage).ok_or("storage admission")?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
-        if !c.gfx11_image_export { return None; }
-        let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
-        if depth_key.len() != 1 || request.depth_span == 0 { return None; }
+        if !c.gfx11_image_export { return Err("depth export disabled"); }
+        let depth_key = im.by_base.get(&request.depth_base).ok_or("depth base missing")?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
+        if depth_key.len() != 1 || request.depth_span == 0 { return Err("depth ambiguous or empty"); }
         let dk = depth_key[0];
-        let img = im.map.get(&dk)?;
+        let img = im.map.get(&dk).ok_or("depth missing")?;
         if !img.gpu_written || img.overwritten || dk.layers != 1 || dk.levels != 1 || dk.ty3d
             || !matches!(dk.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
             || img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
             || img.mem.offset != 0 || img.mem.slab().is_some()
-            || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return None; }
-        request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false)?);
+            || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return Err("depth ownership or layout"); }
+        request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false).ok_or("depth plane missing")?);
         let stencil = has_stencil(dk.format);
-        if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return None; }
-        if stencil { request.stencil_span = request.stencil_span.max(im.planes.span(request.stencil_base, dk, true)?); }
-        if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span)?, repage)
-            || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span)?, repage)) { return None; }
+        if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return Err("stencil plane mismatch"); }
+        if stencil { request.stencil_span = request.stencil_span.max(im.planes.span(request.stencil_base, dk, true).ok_or("stencil plane missing")?); }
+        if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span).ok_or("depth span overflow")?, repage)
+            || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span).ok_or("stencil span overflow")?, repage)) { return Err("depth or stencil remapped"); }
         let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
-            || overlaps(key.base, span)
+            || colors.iter().any(|target| overlaps(target.key.base, target.span))
             || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
-            || ranges.iter().any(|r| r.image == img.image) { return None; }
-        let backed = super::vk::image_export::sampled_backing(c, img.mem)?;
+            || ranges.iter().any(|r| r.image == img.image) { return Err("depth attachment overlap"); }
+        let backed = super::vk::image_export::sampled_backing(c, img.mem).ok_or("depth backing export")?;
         let descriptor = |aspect| {
             let desc = hal::ViewDesc { format: dk.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A], range: hal::Subresources { aspects: aspect, base_level: 0, levels: 1, base_layer: 0, layers: 1 }, usage: hal::ViewUsage::Sampled, min_lod: 0.0 };
             let view = hal::B::create_view(img.image, &desc).ok()?;
@@ -5925,23 +6674,23 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             hal::B::destroy_view(view);
             bytes
         };
-        let depth_desc = descriptor(hal::Aspects::DEPTH)?;
+        let depth_desc = descriptor(hal::Aspects::DEPTH).ok_or("depth descriptor")?;
         // create_opaque binds the dedicated image allocation at zero; the consumer
         // independently admits only the proven plain Z_X BO layout.
-        let depth_addr = super::vk::image_export::descriptor_address(&depth_desc)?;
+        let depth_addr = super::vk::image_export::descriptor_address(&depth_desc).ok_or("depth descriptor address")?;
         let z_x = |bytes: &[u8]| ((u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 0x1f) == 24;
-        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return None; }
+        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return Err("depth descriptor layout"); }
         // Gfx11 64 KiB Z_X block geometry. A plain exported depth image has precisely
         // these tiles and no room for HTILE. The imported BO metadata is checked again
         // by the consumer, which owns the native DB state.
         let tile_bytes = |width, height| u64::from(dk.width.div_ceil(width)) * u64::from(dk.height.div_ceil(height)) * (64 << 10);
         let depth_bytes = if dk.format == hal::Format::D16_UNORM { tile_bytes(256, 128) } else { tile_bytes(128, 128) };
         let stencil_bytes = if stencil { tile_bytes(256, 256) } else { 0 };
-        if backed.size != depth_bytes.checked_add(stencil_bytes)? { return None; }
+        if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? { return Err("depth backing size"); }
         let (stencil_desc, stencil_offset) = if stencil {
-            let bytes = descriptor(hal::Aspects::STENCIL)?;
-            let offset = super::vk::image_export::descriptor_address(&bytes)?.checked_sub(depth_addr)?;
-            if offset != depth_bytes || !z_x(&bytes) { return None; }
+            let bytes = descriptor(hal::Aspects::STENCIL).ok_or("stencil descriptor")?;
+            let offset = super::vk::image_export::descriptor_address(&bytes).ok_or("stencil descriptor address")?.checked_sub(depth_addr).ok_or("stencil offset underflow")?;
+            if offset != depth_bytes || !z_x(&bytes) { return Err("stencil descriptor layout"); }
             (Some(bytes), Some(offset))
         } else { (None, None) };
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
@@ -5952,9 +6701,10 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
-    flush_uploads();
-    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
-    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return None; }
+    if c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
+    else { flush_uploads(); }
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
+    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
@@ -5967,11 +6717,19 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         Err(e) => {
             super::vk::image_export::set_active(false);
             crate::warn!("image export: release failed: {e}");
-            return None;
+            return Err("image release failed");
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
+    if let Some((key, generation, other, other_generation)) = older_overlap {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
+        let total = previous + older_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        }
+    }
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, cache, repage, finished: false }) })
 }
 
 #[cfg(target_os = "linux")]
@@ -6020,6 +6778,12 @@ fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[P
         if c.sampled_export_gfx12 {
             let address = gfx12_rg32_storage_address(&descriptor)?;
             if tex.mem.export_alignment() < 65536 || address % tex.mem.export_alignment() != 0 || tex.mem.bytes() != 30_146_560 { return None; }
+        } else if request.key.format == hal::Format::R16G16B16A16_SFLOAT {
+            let address = super::vk::image_export::descriptor_address(&descriptor)?;
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
+            if dcc.is_none() || (words[1] & !0xff) != 0xc3900000
+                || words[2..] != [0x0167c27f, 0x91b00fac, 0, 0x00400000, 0, 0]
+                || tex.mem.bytes() != 30_146_560 || tex.mem.export_alignment() < 65536 || address % tex.mem.export_alignment() != 0 { return None; }
         } else {
             super::vk::image_export::descriptor_address(&descriptor)?;
         }
@@ -6148,6 +6912,59 @@ impl ComputeExport {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl DrawTargetsExport {
+    /// Return ownership after native submission. A remapped output makes the
+    /// whole submitted draw unusable; translated replay could double its writes.
+    pub fn native_wrote(self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        self.finish(syncobj, point, true)
+    }
+
+    /// Cancel before native submission, keeping unchanged cached image contents.
+    pub unsafe fn cancel(self) -> Result<(), String> {
+        let ready = self.ready.0.try_clone().map_err(|e| e.to_string())?;
+        let point = self.ready.1;
+        self.finish(ready, point, false)
+    }
+
+    fn finish(mut self, syncobj: std::os::fd::OwnedFd, point: u64, written: bool) -> Result<(), String> {
+        let data = self.data.as_mut().ok_or("image group absent")?;
+        acquire_draw_images(&data.ranges, &mut data.pending_release, syncobj, point)?;
+        let im = data.cache.as_mut().ok_or("image cache absent")?;
+        discard_remapped_native_samples(im, &data.sampled);
+        let mut changed = false;
+        for color in &data.colors {
+            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), data.repage) {
+                changed = true;
+                if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
+            } else if written {
+                mark_native_written(im, color.key, color.backing.id, false)?;
+            }
+        }
+        if let Some(depth) = &data.depth_lease {
+            if native_depth_mapping_changed(&depth.request, data.repage) {
+                changed = true;
+                if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
+            } else if written {
+                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
+            }
+        }
+        if written {
+            changed |= complete_native_storage(im, &data.storage, &data.storage_backings)?;
+            super::vk::image_export::note_native_write();
+            if changed { return Err("native attachment group lost a guest mapping".into()); }
+        } else {
+            for storage in &data.storage {
+                if storage_mapping_changed(storage) {
+                    if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+                }
+            }
+        }
+        data.finished = true;
+        Ok(())
+    }
+}
+
 /// Outcome of a completed native write. In either case the external acquire is finished.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6163,7 +6980,7 @@ pub enum NativeWriteOutcome {
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
     lease.discard_remapped_samples();
-    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(4), lease.repage)) {
+    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(lease.dcc_span), lease.repage)) {
         if let Some(im) = lease.cache.as_mut() { im.mark_native_dcc_unknown(lease.key, meta); }
         // The colour write already landed; do not permit a translated replay into it.
         return Err("native DCC metadata mapping changed during handoff".into());
@@ -6179,14 +6996,14 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         if depth_changed {
             if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
         } else {
-            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id)?;
+            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id, false)?;
         }
     }
     let storage_changed = complete_native_storage(im, &lease.storage, &lease.storage_backings)?;
     if color_changed {
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
-        mark_native_written(im, lease.key, lease.backing.id)?;
+        mark_native_written(im, lease.key, lease.backing.id, false)?;
         if let Some(meta) = lease.dcc_meta { im.mark_native_dcc_unknown(lease.key, meta); }
     }
     super::vk::image_export::note_native_write();
@@ -6202,7 +7019,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
 #[cfg(target_os = "linux")]
 fn storage_mapping_changed(storage: &SampledLease) -> bool {
     crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage)
-        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base + m.span, storage.repage))
+        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base.saturating_add(m.span), storage.repage))
 }
 
 #[cfg(target_os = "linux")]
@@ -6222,7 +7039,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
                 img.native_source_gen = None;
                 im.keep_borrowed(&storage.key);
             }
-            mark_native_written(im, storage.key, backing.id)?;
+            mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
             let generation = im.write_seq;
             let img = im.map.get_mut(&storage.key).unwrap();
@@ -6236,15 +7053,46 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
 }
 
 #[cfg(target_os = "linux")]
-fn mark_native_written(im: &mut Images, key: ImageKey, id: u64) -> Result<(), String> {
+fn mark_native_written(im: &mut Images, key: ImageKey, id: u64, ordered_storage_write: bool) -> Result<(), String> {
     let image = im.map.get_mut(&key).filter(|img| img.mem.export_id() == Some(id)).ok_or("native image allocation no longer current")?;
     if !image.gpu_written || image.overwritten { return Err("native image ownership changed during handoff".into()); }
+    // Attachment writes do not advance the storage sequence, even if an
+    // uncommon caller did not prepare the target through surface_image.
+    if !ordered_storage_write { image.unsequenced_write = true; }
     image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     im.gpu_bases.insert(key.base);
     im.index_owned(key);
     LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     gpu_images_changed(6);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_draw_images(ranges: &[super::vk::image_export::ExternalRange], pending_release: &mut Option<super::vk::image_export::PendingRelease>, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
+    let c = super::vk::ctx();
+    super::vk::image_export::acquire_many(c, ranges, syncobj, point)?;
+    if let Some(release) = pending_release.take() { release.finish(c)?; }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_depth_mapping_changed(r: &NativeDepthRequest, repage: u64) -> bool {
+    crate::mem::repaged_since(r.depth_base, r.depth_base.saturating_add(r.depth_span), repage)
+        || (r.stencil_base != 0 && crate::mem::repaged_since(r.stencil_base, r.stencil_base.saturating_add(r.stencil_span), repage))
+}
+
+#[cfg(target_os = "linux")]
+fn discard_remapped_native_samples(im: &mut Images, sampled: &[SampledLease]) {
+    let mut retired = Vec::new();
+    for sample in sampled {
+        if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage)
+            || sample.depth.is_some_and(|d| crate::mem::repaged_since(d.stencil_base, d.stencil_base.saturating_add(d.stencil_span), sample.repage)) {
+            if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
+        }
+    }
+    super::exec::bury_images(retired);
 }
 
 #[cfg(target_os = "linux")]
@@ -6256,7 +7104,15 @@ impl Export {
     /// The caller's pre-held mapping exclusion must cover the entire guest metadata
     /// allocation, since this cache knows its first metadata word, not the full DCC span.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
-        self.dcc_meta = None;
+        // The explicit token already validated a complete metadata allocation.
+        // A redundant legacy admission must not discard that span on refusal.
+        let explicit = self.dcc_meta.is_some() && self.dcc_span > 4;
+        if explicit && self.dcc_meta != Some(s.meta) { return false; }
+        let span = if explicit { self.dcc_span } else { 4 };
+        if !explicit {
+            self.dcc_meta = None;
+            self.dcc_span = 4;
+        }
         let Some(im) = self.cache.as_ref() else { return false };
         let key = self.key;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -6269,20 +7125,16 @@ impl Export {
             || im.pending_clears.iter().any(|(k, v)| *k == key || v.0 == s.meta)
             || im.loose_fills.contains_key(&s.meta)
             || im.zero_clears.get(&s.meta).is_some_and(|c| clear_owed(c, s.base, false, s.clear, frame))
-            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(4), self.repage) {
+            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(span), self.repage) {
             return false;
         }
         self.dcc_meta = Some(s.meta);
+        self.dcc_span = span;
         true
     }
 
     fn acquire(&mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
-        let c = super::vk::ctx();
-        super::vk::image_export::acquire_many(c, &self.ranges, syncobj, point)?;
-        if let Some(release) = self.pending_release.take() { release.finish(c)?; }
-        Ok(())
+        acquire_draw_images(&self.ranges, &mut self.pending_release, syncobj, point)
     }
 
     fn mapping_changed(&self) -> bool {
@@ -6290,26 +7142,13 @@ impl Export {
     }
 
     fn depth_mapping_changed(&self) -> bool {
-        self.depth_lease.as_ref().is_some_and(|d| {
-            let r = d.request;
-            crate::mem::repaged_since(r.depth_base, r.depth_base.saturating_add(r.depth_span), self.repage)
-                || (r.stencil_base != 0 && crate::mem::repaged_since(r.stencil_base, r.stencil_base.saturating_add(r.stencil_span), self.repage))
-        })
+        self.depth_lease.as_ref().is_some_and(|d| native_depth_mapping_changed(&d.request, self.repage))
     }
 
     /// A read-only native use never makes the sampled images GPU-written. Retire a sampled
     /// copy if its guest pages changed during the handoff, independently of the colour target.
     fn discard_remapped_samples(&mut self) {
-        if let Some(im) = self.cache.as_mut() {
-            let mut retired = Vec::new();
-            for sample in &self.sampled {
-                if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage)
-                    || sample.depth.is_some_and(|d| crate::mem::repaged_since(d.stencil_base, d.stencil_base.saturating_add(d.stencil_span), sample.repage)) {
-                    if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
-                }
-            }
-            super::exec::bury_images(retired);
-        }
+        if let Some(im) = self.cache.as_mut() { discard_remapped_native_samples(im, &self.sampled); }
     }
 
     /// Native completion and the Vulkan acquire's own fence have already passed. The old
@@ -8822,10 +9661,15 @@ impl Images {
     /// value) when given.
     #[track_caller]
     fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
-        let at = std::panic::Location::caller();
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
+        self.one_shot_after_flush(wait, f);
+    }
+
+    #[track_caller]
+    fn one_shot_after_flush(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+        let at = std::panic::Location::caller();
         unsafe {
             hal::begin(self.cmd, true).ok();
             stamp(self.cmd, self.qp, 0);
@@ -9079,7 +9923,10 @@ impl Images {
     /// mips) with one color value (diagnosis: `fillimg`; experiments with
     /// GPU-written inputs). Returns how many images.
     pub fn fill_at(&mut self, base: u64, value: f32) -> usize {
-        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
+        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            if !is_depth(i.key.format) { i.unsequenced_write = true; }
+            (i.image, i.key)
+        }).collect();
         for (image, k) in &imgs {
             if is_depth(k.format) {
                 continue;
@@ -9232,7 +10079,10 @@ impl Images {
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
     pub fn clear_at(&mut self, base: u64) -> usize {
-        let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
+        let images: Vec<(hal::Image, hal::Format)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            i.unsequenced_write = true;
+            (i.image, i.key.format)
+        }).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| {
                 let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
@@ -10248,6 +11098,7 @@ impl Images {
         });
         if let Some(i) = self.map.get_mut(&into) {
             i.gpu_written = true;
+            i.unsequenced_write = true;
             i.write_gen = i.write_gen.max(prev.write_gen);
         }
         self.gpu_bases.insert(into.base);
@@ -10292,7 +11143,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -10393,6 +11244,7 @@ impl Images {
         }
         let Some(img) = self.map.get_mut(&key).filter(|i| i.span > 0) else { return false };
         img.overwritten = true;
+        img.unsequenced_write = true;
         self.overwritten_keys.insert(key);
         self.marked_only.remove(&key);
         self.pending_change += 1;
@@ -10496,7 +11348,7 @@ impl Images {
             None => {
                 let Ok((image, mem, bytes)) = self.create_texture(key, true) else { return Some(false) };
                 self.to_general(image, key.format);
-                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             }
             Some((k, "exact")) if k == key && dropped(&key) == 0 && !self.refreshing.contains_key(&key) => {
                 let Some(img) = self.map.get_mut(&key).filter(|i| !i.gpu_written && i.gpu_parts.is_empty()) else { return None };
@@ -10724,7 +11576,9 @@ impl Images {
         if PLACED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
         }
-        let Some(dst) = self.map.get(k).map(|i| i.image).filter(|_| keep) else { return };
+        let Some(img) = self.map.get_mut(k).filter(|_| keep) else { return };
+        img.unsequenced_write = true;
+        let dst = img.image;
         self.one_shot(|cmd| {
             let cmd = hal::Cmd::raw(cmd);
             let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -10845,9 +11699,13 @@ impl Images {
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
-    pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+    pub fn depth_copied_back(&mut self, c: &DepthCopy, feed: &ImageKey) {
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
+        }
+        // The copied color feed is written outside its storage-bind generation.
+        if let Some(i) = self.map.get_mut(feed).filter(|i| i.image == c.dst) {
+            i.unsequenced_write = true;
         }
         depth_side_changed(c.key.base);
     }
@@ -11199,6 +12057,7 @@ impl Images {
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 img.overwritten = true;
+                img.unsequenced_write = true;
                 self.overwritten_keys.insert(*k);
                 self.pending_change += 1;
                 self.pending_overwrites += 1;
@@ -11607,7 +12466,7 @@ impl Images {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             NEW_ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -11635,7 +12494,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -11700,7 +12559,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -11814,6 +12673,7 @@ impl Images {
                 let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
                 if !img.overwritten {
                     img.overwritten = true;
+                    img.unsequenced_write = true;
                     self.overwritten_keys.insert(k);
                     self.pending_change += 1;
                     self.pending_overwrites += 1;
@@ -11921,6 +12781,7 @@ impl Images {
             }
             self.unplace(&k, false, "cleared by a fill");
             let Some(img) = self.map.get_mut(&k) else { continue };
+            img.unsequenced_write = true;
             if img.overwritten {
                 img.overwritten = false;
                 self.overwritten_keys.remove(&k);
@@ -13142,7 +14003,7 @@ impl Images {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
             self.to_general_as(image, key.format, first);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
@@ -13174,6 +14035,7 @@ impl Images {
             gpu_images_changed(6);
         }
         img.gpu_written = true;
+        img.unsequenced_write = true;
         self.gpu_bases.insert(k.base);
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
@@ -13305,6 +14167,7 @@ impl Images {
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
+        img.unsequenced_write = true;
         let vkey = (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
         if let Some(&v) = img.views.get(&vkey) {
             return Ok(v);
@@ -13654,6 +14517,12 @@ impl Images {
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
     fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+        let mut readback = READBACK.lock();
+        self.read_back_slice_locked(image, format, aspect, width, height, level, layer, depth, layers, &mut readback, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_back_slice_locked(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32, readback: &mut Option<(hal::Buffer, hal::Memory, usize, u64)>, flush: bool) -> Result<Vec<u8>, String> {
         let bpp = if aspect == hal::Aspects::STENCIL {
             1
         } else if aspect == hal::Aspects::DEPTH {
@@ -13662,8 +14531,9 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
-        let (_held, buf, ptr) = readback(size)?;
-        self.one_shot(|cmd| {
+        let (buf, ptr) = readback_locked(readback, size)?;
+        if flush { flush_uploads(); }
+        self.one_shot_after_flush(None, |cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
@@ -14837,7 +15707,7 @@ mod refresh_completion_tests {
         im.refreshing.insert(key, wait.clone());
         im.map.insert(key, Image {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
-            hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
+            hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
             gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
             writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
@@ -14948,6 +15818,32 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 mod export_lease_tests {
     use super::*;
 
+    #[test]
+    fn unordered_native_writes_prevent_overlap_admission() {
+        use ash::vk::Handle;
+        let image = |handle, generation| Image {
+            image: hal::Image::from_raw(handle), key: ImageKey { base: 0, format: hal::Format::R8G8_UNORM, width: 160, height: 90, layers: 1, levels: 1, ty3d: false, cube: false },
+            views: Default::default(), gpu_written: true, source: None, hashes: None, checked_frame: 0,
+            write_gen: generation, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: vec![generation], span: 65536, layout: None, overwritten: false, writer: 0,
+            source_gen: None, native_source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 36864, used: UseStamp::new(0),
+        };
+        let mut sampled = image(1, 10);
+        let mut older = image(2, 9);
+        assert!(native_overlap_ordered(&sampled, &older));
+        assert!(!native_overlap_ordered(&older, &sampled));
+        sampled.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.unsequenced_write = false;
+        older.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        older.unsequenced_write = false;
+        sampled.key.levels = 4;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.key.levels = 1;
+        sampled.image = older.image;
+        assert!(!native_overlap_ordered(&sampled, &older));
+    }
+
     fn prepare() -> u64 {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
@@ -15040,7 +15936,7 @@ mod export_lease_tests {
                 let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
             });
-            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
             im.gpu_bases.insert(k.base);
             im.index_owned(k);
         });
@@ -15211,6 +16107,610 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn exact_colour_target_survives_ambiguous_base() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let other = Surface { format: hal::Format::R32_SFLOAT, width: 64, height: 64, ..surface };
+        let other_key = with(|im| im.surface_image(&other)).unwrap();
+        let request = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.key, other_key);
+        assert_eq!(with(|im| im.by_base[&base].len()), 2);
+        assert!(unsafe { export_with_span(base, 0x100000) }.is_none());
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.generation, request.id);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(unsafe { export_draw_targets_exact_why(&[request, request], &[], &[], None, None) }.is_err());
+        with(|im| { merge_clear(&mut im.pending_clears, other_key, 0x1234, Some(0), 0); });
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        with(|im| { im.pending_clears.remove(&other_key); });
+        let group = unsafe { export_draw_targets_exact_why(&[request], &[], &[], None, None) }.unwrap();
+        assert_eq!(group.colors[0].generation, request.id);
+        unsafe { group.cancel() }.unwrap();
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&request.key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.id, fresh.id);
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_exact_why(fresh, &[], &[], None, None) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn typed_colour_verification_preserves_optimal_image() {
+        crate::mem::reserve_guest_range().unwrap();
+        let other = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        t.base = base;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "typed optimal colour verifier test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        with(|im| {
+            im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        });
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, span).unwrap();
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1280 * 720 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        native_colour_fill(target, [0.0, 1.0, 0.0, 1.0]).unwrap();
+        let sentinel = native_colour_snapshot(target).unwrap();
+        assert!(sentinel.chunks_exact(8).all(|pixel| pixel == [0, 0, 0, 60, 0, 0, 0, 60]));
+        assert!(native_colour_restore(target, &original[..original.len() - 1]).is_err());
+        assert_eq!(native_colour_snapshot(target).unwrap(), sentinel);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        let lease = unsafe { export(other) }.unwrap();
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0); });
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        with(|im| { im.pending_clears.remove(&key); });
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, span).unwrap();
+        assert_ne!(fresh.id, target.id);
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        ::platform::guestmem::repaged(base, crate::mem::PAGE);
+        assert!(native_colour_snapshot(fresh).is_err());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_optimal_colour_layout_query() {
+        prepare();
+        let base = 0x7a20_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1920 * 540 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, layout);
+        assert_eq!(lease.backing.id, target.backing_id());
+        assert_eq!(lease.backing.modifier(), None);
+        assert_eq!(lease.backing.size, 8_847_360);
+        assert!(native_colour_layout(target).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        native_colour_fill(target, [0.0; 4]).unwrap();
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+    }
+
+    /// Stock Vulkan rendering between two actual native draws on one exact
+    /// cache token, including full typed restores and independent stock bytes.
+    #[test]
+    #[ignore = "GPU: GFX1201 same exact RGBA16F target token; reviewed stock/native inputs; rig lock required"]
+    fn gfx1201_same_token_native_translated_native() {
+        use ash::vk;
+        use backend_amd::device::Device;
+        use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
+            gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}, Ib};
+        use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
+        use backend_amd::sync::{QueueId, TicketSet};
+        use backend_amd::vm::{VmManager, kernel::SectionFiles, table::Section};
+        use std::{os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, sync::Arc, time::Duration};
+
+        struct Inputs(OwnedFd);
+        impl SectionFiles for Inputs {
+            fn fd(&self, sec: Section) -> Option<RawFd> { (sec == Section(0)).then_some(self.0.as_raw_fd()) }
+            fn size(&self, _: Section) -> u64 { 2 << 20 }
+        }
+        let load = |name| std::fs::read(std::env::var(name).expect("pinned fixture file")).unwrap();
+        let es = load("DES8917_ES");
+        let ps = load("DES8917_PS");
+        let reference = load("DES8917_REF");
+        assert_eq!((es.len(), ps.len(), reference.len()), (280, 412, 1920 * 540 * 8));
+        prepare();
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let _mapping = crate::mem::try_mapping_read().expect("fixture mapping exclusion");
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        native_colour_fill(target, [1.0, 2.0, 3.0, 4.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert!(original.chunks_exact(8).all(|p| p == [0, 60, 0, 64, 0, 66, 0, 68]));
+        assert!(reference != original, "stock draw must change the sentinel");
+
+        // The exact previously validated lifted shaders and captured V# inputs.
+        let c = super::super::vk::ctx();
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm)) };
+        let dev = Arc::new(Device::open(drm.render_minor).unwrap());
+        assert_eq!(dev.info.device_id, 0x7550);
+        let fd = unsafe { libc::memfd_create(c"gfx12-token-fixture".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let inputs = Arc::new(Inputs(unsafe { OwnedFd::from_raw_fd(fd) }));
+        assert_eq!(unsafe { libc::ftruncate(fd, 2 << 20) }, 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
+        let vm = VmManager::new(dev.clone(), inputs, (0x3_0000_0000, 0x800_0000_0000)).unwrap();
+        let data = [
+            (0x4c7f642a0u64, 0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+            (0x4c7f642f0, 0, "000000000000000000000000000000000000000000000000"),
+            (0x30ec7ff90, 0x10000, "0000803f000000000000000000000000"),
+        ];
+        vm.mapped(0x4c7f60000, 0x10000, Some((Section(0), 0)), || TicketSet::EMPTY);
+        vm.mapped(0x30ec70000, 0x10000, Some((Section(0), 0x10000)), || TicketSet::EMPTY);
+        for (va, off, hex) in data {
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+            assert_eq!(unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), (off + (va & 0xffff)) as i64) }, bytes.len() as isize);
+        }
+        let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+        code.write(0, &es);
+        code.write(es.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        code.write(0x2000, &ps);
+        code.write(0x2000 + ps.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        let ring = GpuBuf::new(&dev, GFX12_RING_BYTES, false, false).unwrap();
+        let mut ring_desc = attr_ring_descriptor(ring.va, 0xa80000);
+        code.write(0x80a0, &ring_desc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        ring_desc[1] |= 16 << 16;
+        let es_program = Program { va: code.va, rsrc1: 0x622c0083, rsrc2: 0x30018, user: vec![3354804896, 786436, 3072, 304044, 3354804976, 262148, 3072, 233388, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]] };
+        let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c0001, rsrc2: 8, user: vec![247988112, 1048579, 1, 319404] };
+        let mut guest = reemit::parse_regset(include_str!("../../../backend-amd/tests/data/des-2809-regset15.txt"), 15).unwrap();
+        guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+        let label = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+        let mut draw_native = |number: u64| -> Vec<u8> {
+            let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+            let prepared = (|| -> Result<_, String> {
+                if lease.backing.id != target.backing_id() || lease.backing.modifier() != Some(0) || lease.backing.size != reference.len() as u64 || lease.backing.offset != 0 {
+                    return Err("fixture linear colour backing changed".into());
+                }
+                let buffer = ImportedBuf::import(&dev, lease.backing.fd.as_raw_fd())?;
+                let sync = ImportedSyncobj::import(&dev, lease.ready.0.as_raw_fd())?;
+                let state = preallocated_state(&guest, ColorTarget { va: buffer.va, width: 1920, height: 540, layout: ColorLayout::Linear },
+                    &es_program, &ps_program, es.len() as u32, ps.len() as u32, 4)?;
+                Ok((buffer, sync, state))
+            })();
+            let (buffer, sync, state) = match prepared {
+                Ok(value) => value,
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("{error}") }
+            };
+            let mut ib = Ib::new(true);
+            preamble_gfx12(&mut ib, code.va, code.va + 0x8000, ring.va);
+            ib.acquire_inv();
+            state.emit(&mut ib);
+            ib.draw_auto(4, 1);
+            flush_cb_gfx12(&mut ib);
+            ib.release(label.va, Some(number), false, true);
+            let ticket = vm.with_bo_list_plus(&[buffer.kms], || {}, |list| q.submit(&mut ib, &[(sync.handle, lease.ready.1)], list)).unwrap().unwrap();
+            assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap());
+            assert_eq!(label.read_u64(0), number);
+            assert!(dev.new_fault().is_none());
+            let completion = unsafe { OwnedFd::from_raw_fd(q.handle().export_fd().unwrap()) };
+            assert_eq!(native_wrote(lease, completion, ticket.seq).unwrap(), NativeWriteOutcome::Current);
+            native_colour_snapshot(target).unwrap()
+        };
+        let first = draw_native(1);
+        assert_eq!(first, reference);
+        native_colour_restore(target, &original).unwrap();
+
+        // Actual stock Vulkan graphics draw using the reference SPIR-V in
+        // the very same cached image, not a byte upload or a different image.
+        let vkd = &c.device;
+        let shader = |file| unsafe {
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(load(file))).unwrap();
+            vkd.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).unwrap()
+        };
+        let vs = shader("DES8917_STOCK_VERT");
+        let fs = shader("DES8917_STOCK_FRAG");
+        let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main")];
+        let layout = unsafe { vkd.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+        let formats = [vk::Format::R16G16B16A16_SFLOAT];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let viewport = [vk::Viewport { x: 0.0, y: 540.0, width: 1920.0, height: -540.0, min_depth: 0.0, max_depth: 1.0 }];
+        let full = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 1920, height: 540 } };
+        let scissors = [full];
+        let blend = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let pipe = unsafe { vkd.create_graphics_pipelines(vk::PipelineCache::null(), &[vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages).layout(layout).push_next(&mut rendering)
+            .vertex_input_state(&vk::PipelineVertexInputStateCreateInfo::default())
+            .input_assembly_state(&vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP))
+            .viewport_state(&vk::PipelineViewportStateCreateInfo::default().viewports(&viewport).scissors(&scissors))
+            .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0))
+            .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1))
+            .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend))], None) }.unwrap()[0];
+        let mut guard = native_colour_verify_guard(target).unwrap();
+        let im = guard.as_mut().unwrap();
+        // The normal translated attachment lookup must select this very image.
+        // Native verification keeps its original token across that lookup.
+        let translated_target = im.target(&surface).unwrap();
+        assert_eq!(translated_target.key, target.key);
+        assert_eq!(translated_target.image, target.image);
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(formats[0]).subresource_range(range), None) }.unwrap();
+        im.one_shot(|cmd| unsafe {
+            let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[before], &[], &[]);
+            let attachments = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+            vkd.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(full).layer_count(1).color_attachments(&attachments));
+            vkd.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            vkd.cmd_draw(cmd, 4, 1, 0, 0);
+            vkd.cmd_end_rendering(cmd);
+            let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        });
+        native_colour_verify_complete(target, im.map[&target.key].span).unwrap();
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
+        assert!(dev.new_fault().is_none());
+        unsafe { vkd.destroy_image_view(view, None); vkd.destroy_pipeline(pipe, None); vkd.destroy_pipeline_layout(layout, None); vkd.destroy_shader_module(vs, None); vkd.destroy_shader_module(fs, None); }
+        drop(guard);
+        assert_eq!(native_colour_snapshot(target).unwrap(), reference);
+        // Exercise the exact export at the previous failure point, before a
+        // restore can update any target bookkeeping. This lease sends no work.
+        let probe = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(probe.backing.id, target.backing_id());
+        unsafe { probe.cancel() }.unwrap();
+        native_colour_restore(target, &original).unwrap();
+        let second = draw_native(2);
+        assert_eq!(second, first);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        eprintln!("same exact backing {}: two native draws and intervening stock Vulkan draw all {} bytes identical, original restored", target.backing_id(), reference.len());
+    }
+
+    #[test]
+    #[ignore = "requires released native DMA test on gfx1151, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn exact_colour_native_write_preserves_sampled_sibling() {
+        exact_colour_sibling_fixture(true);
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn exact_colour_sibling_preflight() {
+        exact_colour_sibling_fixture(false);
+    }
+
+    fn exact_colour_sibling_fixture(submit_native: bool) {
+        use backend_amd::device::Device;
+        use backend_amd::pm4::Ib;
+        use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
+        use backend_amd::sync::QueueId;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::sync::Arc;
+
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut sibling = Tsharp::decode(&[0x038b3b00, 0xc1600000, 0x00ffc0ff, 0xd1800924, 3, 0x00700000, 0, 0]);
+        sibling.base = base;
+        let span = guest_size(&sibling).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "exact target sibling native write test").unwrap();
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u32, span as usize / 4).fill(0x40000000); }
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target_key = with(|im| im.surface_image(&surface)).unwrap();
+        with(|im| assert_eq!(im.fill_at(base, 0.0), 1));
+        let sibling_key = Images::key_of(&sibling).unwrap();
+        let sibling_image = with(|im| {
+            let (_, image, _) = im.view_full(&sibling, false, 0, Some(hal::ViewDim::D2Array), None).unwrap();
+            im.reap(0, 0);
+            image
+        });
+        let (selected, before) = with(|im| im.diagnostic_read(sibling_key, 0, 0, false, false)).unwrap();
+        assert_eq!(selected, sibling_key);
+        assert_eq!(before.len(), 1024 * 1024 * 4 * 4);
+        assert!(before.chunks_exact(4).all(|word| word == 0x40000000u32.to_le_bytes()));
+        let (_, target_before) = with(|im| im.diagnostic_read(target_key, 0, 0, true, false)).unwrap();
+        assert!(target_before.iter().all(|&byte| byte == 0));
+        let c = super::super::vk::ctx();
+        assert!(c.gfx11_image_export);
+        let mut drm = ash::vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut properties = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut properties) };
+        assert!(drm.has_render != ash::vk::FALSE);
+        let dev = Arc::new(Device::open(drm.render_minor).unwrap());
+        let mut queue = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+        let label = GpuBuf::new(&dev, 4096, false, false).unwrap();
+        label.write(0, &[0; 8]);
+        let request = prepare_native_colour_target(&surface, 7_864_320).unwrap();
+        assert_ne!(request.image, sibling_image);
+        let sibling_state = || with(|im| {
+            let image = &im.map[&sibling_key];
+            assert!(!image.gpu_written && !image.overwritten);
+            assert!(!im.refreshing.contains_key(&sibling_key) && !im.pending_clears.contains_key(&sibling_key));
+            let region = image.source.expect("tracked sibling source");
+            (region, super::super::track::settled_gen(region).expect("settled sibling generation"), im.uploads, im.reuploads)
+        });
+        // Complete all ordinary target bookkeeping and native device preparation
+        // before settling the CPU sibling. Those steps can mark tracking dirty.
+        // Take the baseline under the same guard as the final ordinary refresh.
+        let (settled, before_state) = (1..=8).find_map(|frame| with(|im| {
+            im.reap(usize::MAX, u64::MAX);
+            im.refresh(sibling_key, &sibling, frame).unwrap();
+            im.one_shot(|_| {});
+            let image = &im.map[&sibling_key];
+            let region = image.source?;
+            let generation = super::super::track::settled_gen(region)?;
+            Some((frame, (region, generation, im.uploads, im.reuploads)))
+        })).expect("initial sibling upload did not settle after all target preparation");
+        eprintln!("sibling tracking settled at fixture frame {settled}");
+        assert_eq!(sibling_state(), before_state);
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        // Only the exact calibrated single-plane non-DCC attachment can be filled with a
+        // uniform 32-bit word regardless of its tiling. No guest-memory BO is imported.
+        if lease.backing.modifier() != Some(0x0200000018601b04) || lease.backing.offset != 0 || lease.backing.size != 7_864_320 {
+            unsafe { lease.cancel() }.unwrap();
+            panic!("unexpected native target backing");
+        }
+        let imports = ImportedBuf::import(&dev, lease.backing.fd.as_raw_fd()).and_then(|buffer| {
+            if buffer.size < lease.backing.size { return Err("native target import too small".into()); }
+            let sync = ImportedSyncobj::import(&dev, lease.ready.0.as_raw_fd())?;
+            Ok((buffer, sync))
+        });
+        let (buffer, sync) = match imports {
+            Ok(imports) => imports,
+            Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("{error}"); }
+        };
+        if submit_native {
+            let mut ib = Ib::new(false);
+            ib.acquire_inv();
+            ib.dma_fill(buffer.va, lease.backing.size, 0x3c003c00);
+            ib.release(label.va, Some(1), true, true);
+            let fd = match queue.handle().export_fd() {
+                Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("native completion export {error}"); }
+            };
+            let ticket = match queue.submit(&mut ib, &[(sync.handle, lease.ready.1)], buffer.bo_list()) {
+                Ok(ticket) => ticket,
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("native submission {error:?}"); }
+            };
+            assert_eq!(native_wrote(lease, fd, ticket.seq).unwrap(), NativeWriteOutcome::Current);
+            assert_eq!(label.read_u64(0), 1);
+        } else {
+            unsafe { lease.cancel() }.unwrap();
+        }
+        assert_eq!(sibling_state(), before_state, "native write changed sibling ownership or generation");
+        assert!(dev.new_fault().is_none());
+        let (selected, target_after) = with(|im| im.diagnostic_read(target_key, 0, 0, true, false)).unwrap();
+        assert_eq!(selected, target_key);
+        assert_eq!(target_after.len(), 1280 * 720 * 8);
+        if submit_native {
+            assert!(target_after.chunks_exact(2).all(|word| word == [0, 0x3c]));
+        } else {
+            assert_eq!(target_after, target_before);
+        }
+        let (selected, after) = with(|im| {
+            let (_, image, _) = im.view_full(&sibling, false, settled + 1, Some(hal::ViewDim::D2Array), None).unwrap();
+            assert_eq!(image, sibling_image);
+            im.diagnostic_read(sibling_key, 0, 0, false, false).unwrap()
+        });
+        assert_eq!(selected, sibling_key);
+        assert_eq!(after, before);
+        assert_eq!(sibling_state(), before_state, "translated lookup uploaded the unchanged sibling again");
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_optimal_colour_4k_layout_query() {
+        prepare();
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 66_846_720).unwrap();
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 3840 * 2160 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, layout);
+        assert_eq!(lease.backing.id, target.backing_id());
+        assert_eq!(lease.backing.size, 66_846_720);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        let dcc = Surface { meta: surface.base + 0x0800_0000, ..surface };
+        let dcc_target = prepare_native_colour_target(&dcc, 66_846_720).unwrap();
+        assert!(native_colour_layout(dcc_target).is_err());
+        assert!(unsafe { export_draw_exact_why(dcc_target, &[], &[], None, None) }.is_err());
+    }
+
+    #[test]
+    fn gfx1201_captured_colour_dcc_ranges() {
+        let t = Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        assert_eq!(guest_size(&t), Some(66_846_720));
+        let meta = t.metadata().unwrap();
+        assert_eq!(meta, 0x3ac3f8000);
+        assert_eq!(meta % crate::mem::PAGE, 0);
+        assert_eq!(meta + 0x48000, 0x3ac440000);
+        assert!(!native_overlap(t.base, guest_size(&t).unwrap(), meta, 0x48000));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_exact_dcc_colour_token_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let span = 66_846_720;
+        let meta = base + 0x0800_0000;
+        let meta_span = 0x48000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token data").unwrap();
+        crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token metadata").unwrap();
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let ordinary = prepare_native_colour_target(&surface, span).unwrap();
+        assert_eq!(native_colour_transaction(ordinary, deadline(), |access| access.layout()).err().as_deref(),
+            Some("prepared colour target ownership, layout or backing changed"));
+        assert!(prepare_native_dcc_colour_target(&surface, span, meta_span - crate::mem::PAGE).is_err());
+        let target = prepare_native_dcc_colour_target(&surface, span, meta_span).unwrap();
+        assert_eq!(target.guest_ranges().collect::<Vec<_>>(), [(base, span), (meta, meta_span)]);
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
+        let original = native_colour_transaction(target, deadline(), |access| {
+            assert_eq!(access.layout()?, layout);
+            access.fill([1.0, 0.5, 0.25, 0.0])?;
+            access.snapshot()
+        }).unwrap();
+        assert_eq!(original.len(), 3840 * 2160 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        // The real verifier's pre-submit lease takes the mapping lock and
+        // tries the cache. Retry only while no lease/mutation is held.
+        let export = || {
+            let end = deadline();
+            loop {
+                let mapping = crate::mem::mapping_read_for(end.saturating_duration_since(std::time::Instant::now())).unwrap();
+                match unsafe { export_draw_exact_why(target, &[], &[], None, None) } {
+                    Ok(lease) => break (mapping, lease),
+                    Err(reason @ ("image cache busy" | "image upload batch busy" | "image uploads pending or batch changed" | "translated batch not sealed or complete")) => {
+                        drop(mapping);
+                        assert!(std::time::Instant::now() < end, "{reason}");
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    Err(reason) => panic!("{reason}"),
+                }
+            }
+        };
+        let (mapping, mut lease) = export();
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        assert!(!lease.admit_dcc_surface(&Surface { meta: meta + crate::mem::PAGE, ..surface }));
+        assert!(!lease.admit_dcc_surface(&Surface { cmask: true, ..surface }));
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        assert!(lease.admit_dcc_surface(&surface));
+        assert_eq!(lease.dcc_span, meta_span);
+        unsafe { lease.cancel() }.unwrap();
+        drop(mapping);
+        assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
+        let (mapping, lease) = export();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        // The ready point substitutes for an already completed native write.
+        // The independent rig native fixture proves the actual CB state/sampling.
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        drop(mapping);
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
+        native_colour_transaction(target, deadline(), |access| {
+            access.fill([0.0; 4])?;
+            access.restore(&original)?;
+            assert_eq!(access.snapshot()?, original);
+            Ok(())
+        }).unwrap();
+        // Restoring the typed data does not resurrect old guest fast-clear hints.
+        // The current idle binding can still be leased again on the same token.
+        let (mapping, lease) = export();
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        unsafe { lease.cancel() }.unwrap();
+        drop(mapping);
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        ::platform::guestmem::repaged(meta + meta_span - crate::mem::PAGE, crate::mem::PAGE);
+        assert!(native_colour_layout(target).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        assert!(unsafe { export_draw_exact_why(target, &[], &[], None, None) }.is_err());
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_UPLOAD_BATCH=1; run under GPU lock"]
+    fn guarded_mrt_and_depth_only_handoffs() {
+        prepare();
+        let mut targets = Vec::new();
+        let mut keys = Vec::new();
+        for base in [0x8000_0000, 0x8100_0000] {
+            let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            let key = with(|im| im.surface_image(&surface)).unwrap();
+            keys.push(key);
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = 71;
+            tex.ty = 9;
+            tex.width = 1280;
+            tex.height = 720;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = 0xfac;
+            targets.push((base, guest_size(&tex).unwrap()));
+        }
+        assert!(unsafe { export_draw_targets_why(&[], &[], &[], None, None) }.is_err());
+        assert!(unsafe { export_draw_targets_why(&[targets[0], targets[0]], &[], &[], None, None) }.is_err());
+        assert!(unsafe { export_draw_targets_why(&[(targets[0].0, 0)], &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.colors.len(), 2);
+        assert_ne!(lease.colors[0].generation, lease.colors[1].generation);
+        assert_eq!(lease.colors[0].extent, [1280, 720, 1]);
+        assert!(lease.depth.is_none());
+        assert!(BATCHED.lock().as_ref().is_none_or(|b| b.open.is_none()));
+        assert!(IMAGES.try_lock().is_none());
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.try_lock().is_some());
+        let lease = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| keys.iter().all(|key| im.map[key].gpu_written)));
+        for key in &keys {
+            let (_, bytes) = with(|im| im.diagnostic_read(*key, 0, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), 1280 * 720 * 8);
+            assert!(bytes.iter().all(|&byte| byte == 0));
+        }
+        let surface = Surface { base: 0x8200_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), None], meta: 0, cmask: false, clear: [0; 2] };
+        let depth_key = with(|im| im.surface_image(&surface)).unwrap();
+        let request = NativeDepthRequest { depth_base: surface.base, depth_span: 0x0100_0000, stencil_base: 0, stencil_span: 0 };
+        let lease = unsafe { export_draw_targets_why(&[], &[], &[], Some(request), None) }.unwrap();
+        assert!(lease.colors.is_empty());
+        let depth = lease.depth.as_ref().unwrap();
+        assert_eq!(depth.vk_format, ash::vk::Format::D32_SFLOAT);
+        assert_eq!(depth.extent, [1920, 1080]);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| im.map[&depth_key].gpu_written));
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under GPU lock"]
     fn opaque_depth_planes_share_draw_handoff() {
         let color = prepare();
@@ -15321,7 +16821,7 @@ mod export_lease_tests {
         with(|im| {
             let (image, mem, bytes) = super::super::vk::image_export::linear_rgba16f_test_image(super::super::vk::ctx()).unwrap();
             im.to_general(image, key.format);
-            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 3, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 3, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
             im.gpu_bases.insert(key.base);
             im.index_owned(key);
         });
@@ -15449,6 +16949,146 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn overlapping_storage_sample_ownership() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut array = Tsharp::decode(&[0x038c4f00, 0x44700000, 0x001dc035, 0xd1b00fac, 0x47, 0x00700000, 0, 0]);
+        array.base = base;
+        let mut sample_tex = Tsharp::decode(&[0x038d0d00, 0xc0e00000, 0x00164027, 0x91b0022c, 0, 0x00700000, 0, 0]);
+        sample_tex.base = base + 0xbe0000;
+        let span = guest_size(&array).unwrap().next_multiple_of(crate::mem::PAGE);
+        assert_eq!(span, 0x1200000);
+        assert_eq!(guest_size(&sample_tex).unwrap().next_multiple_of(crate::mem::PAGE), 0x10000);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "overlapping storage sample test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        let array_key = Images::key_of(&array).unwrap();
+        let sample_key = Images::key_of(&sample_tex).unwrap();
+        let write_storage = |tex: &Tsharp, dim: hal::ViewDim, layers: u32, color: [f32; 4]| {
+            with(|im| {
+                let (_, image, _) = im.view_full(tex, true, 0, Some(dim), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                let img = &im.map[&Images::key_of(tex).unwrap()];
+                assert!(img.gpu_written && img.source.is_none());
+                assert_eq!(img.mip_gens, [img.write_gen]);
+                img.write_gen
+            })
+        };
+        let first = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 1.0, 0.0, 0.0]);
+        let second = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
+        assert!(second > first);
+        with(|im| {
+            assert_ne!(im.map[&array_key].image, im.map[&sample_key].image);
+            assert!(im.map[&array_key].gpu_written && !im.map[&array_key].overwritten);
+            assert_eq!(im.map[&array_key].span, span);
+        });
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert_eq!(lease.sampled_backings.len(), 1);
+        assert_eq!(lease.sampled_backings[0].id, sample.id);
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.pending_clears.remove(&array_key); });
+        let third = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 0.0, 1.0, 0.0]);
+        assert!(third > second);
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        let (_, bytes) = with(|im| im.diagnostic_read(sample_key, 0, 0, true, false)).unwrap();
+        assert_eq!(bytes.len(), 160 * 90 * 2);
+        assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
+        let fourth = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
+        assert!(fourth > third);
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        // The adjacent captured RG8 producer also overlaps the array, but not the first RG8 image.
+        let second_tex = Tsharp { base: sample_tex.base + 0x10000, ..sample_tex };
+        assert!(write_storage(&second_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]) > fourth);
+        let adjacent = prepare_native_sample(&second_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.fill_at(second_tex.base, 0.25)), 1);
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.err(), Some("sample overlaps another GPU owned image"));
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        // A prior attachment bind is a sticky exclusion even without a cached attachment view.
+        with(|im| {
+            let surface = Surface { base, format: array_key.format, width: array_key.width, height: array_key.height, layers: array_key.layers, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), array_key);
+            assert!(im.map[&array_key].unsequenced_write);
+        });
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_720_storage_outputs() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        for (i, (format, texture_first)) in [(36, true), (36, false), (20, true), (20, false)].into_iter().enumerate() {
+            let base = crate::mem::GUEST_BASE + 0x0040_0000 + i as u64 * 0x0100_0000;
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = format;
+            tex.ty = 9;
+            tex.width = 1280;
+            tex.height = 720;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = if format == 20 { 0x204 } else { 0x3ac };
+            let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title 720p storage output test").unwrap();
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            let key = Images::key_of(&tex).unwrap();
+            let generation = with(|im| {
+                let first = texture_first.then(|| im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap().1);
+                let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                if let Some(first) = first { assert_eq!(image, first, "storage lookup must keep the texture backing"); }
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    let clear = if format == 20 { hal::ClearColor::Uint([0x9876_5432, 0, 0, 0]) } else { hal::ClearColor::Float([1.0, 1.0, 1.0, 1.0]) };
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, clear, &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                assert!(im.map[&key].gpu_written && im.map[&key].source.is_none());
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+                im.map[&key].write_gen
+            });
+            let sample = prepare_native_sample(&tex, None).unwrap();
+            with(|im| {
+                let raw = super::super::vk::image_export::sampled_descriptor(super::super::vk::ctx(), sample.view).unwrap();
+                eprintln!("720p storage format {format} preview descriptor {:02x?}, allocation bytes {}", raw, im.map[&key].mem.bytes());
+            });
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            assert_eq!(lease.sampled_backings[0].modifier, None);
+            eprintln!("720p storage format {format} view {:02x?} allocation {:02x?} size {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, lease.sampled_backings[0].size);
+            unsafe { lease.cancel() }.unwrap();
+            assert_eq!(with(|im| im.map[&key].write_gen), generation);
+            let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+            let expected = if format == 20 { 0x9876_5432u32 } else { 0x3c0 | (0x3c0 << 11) | (0x1e0 << 22) };
+            assert_eq!(bytes.len(), 1280 * 720 * 4);
+            assert!(bytes.chunks_exact(4).all(|pixel| pixel == expected.to_le_bytes()));
+        }
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn sampled_r32uint_gpu_storage_outputs() {
         crate::mem::reserve_guest_range().unwrap();
@@ -15500,6 +17140,57 @@ mod export_lease_tests {
             assert_eq!(bytes.len(), width as usize * height as usize * 4);
             assert!(bytes.chunks_exact(4).all(|pixel| pixel == 0x9876_5432u32.to_le_bytes()));
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1, DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_rg8_uint_unorm_alias() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = crate::mem::GUEST_BASE + 0x0040_0000;
+        tex.format = 18;
+        tex.ty = 9;
+        tex.width = 1920;
+        tex.height = 1080;
+        tex.depth = 1;
+        tex.sw_mode = 5;
+        tex.dst_sel = 0x22c;
+        let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RG8 alias test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize) };
+        let key = Images::key_of(&tex).unwrap();
+        let generation = with(|im| {
+            let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Uint([128, 64, 0, 0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            im.map[&key].write_gen
+        });
+        assert!(prepare_native_sample(&tex, None).is_none(), "direct uint sample is not the normalized alias");
+        tex.format = 14;
+        let sample = prepare_native_sample(&tex, None).unwrap();
+        assert_eq!(sample.key, key);
+        assert_eq!(sample.view_key.0, hal::Format::R8G8_UNORM);
+        with(|im| {
+            let raw = super::super::vk::image_export::sampled_descriptor(super::super::vk::ctx(), sample.view).unwrap();
+            eprintln!("RG8 alias preview {:02x?}, allocation bytes {}", raw, im.map[&key].mem.bytes());
+        });
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+        assert_eq!(lease.sampled_backings[0].size, 4_718_592);
+        eprintln!("title RG8 alias view {:02x?}, allocation {:02x?}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), generation);
+        let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+        assert_eq!(bytes.len(), 1920 * 1080 * 2);
+        assert!(bytes.chunks_exact(2).all(|p| p == [128, 64]));
     }
 
     #[test]
@@ -15589,6 +17280,45 @@ mod export_lease_tests {
     }
 
     #[test]
+    fn title_rgba8_mip_host_descriptor() {
+        let mut words = [0x01002000, 0xc2aa0080, 0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0];
+        assert!(title_rgba8_mip_words(&words));
+        words[1] = 0xc2aa0001;
+        assert!(title_rgba8_mip_words(&words));
+        words[3] = 0x91b90fac;
+        assert!(!title_rgba8_mip_words(&words));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1, DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_rgba8_mip_chain() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x030f1000, 0xc3800000, 0x80ffc0ff, 0x909a0fac, 0, 0x000000a0, 0, 0]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        assert_eq!((tex.width, tex.height, tex.last_level, tex.max_mip), (1024, 1024, 10, 10));
+        let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title RGBA8 mip test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+        let lease = (0..8).find_map(|_| {
+            let sample = prepare_native_sample(&tex, None);
+            with(|im| im.one_shot(|_| {}));
+            unsafe { export_draw(target, crate::mem::PAGE, &[sample?]) }
+        }).expect("RGBA8 full mip chain");
+        let backing = &lease.sampled_backings[0];
+        assert!(backing.modifier.is_none());
+        eprintln!("title RGBA8 mip chain descriptor {:02x?}, allocation {:02x?}, size {} align {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, backing.size, backing.alignment);
+        unsafe { lease.cancel() }.unwrap();
+        let key = Images::key_of(&tex).unwrap();
+        for mip in 0..=10 {
+            let (_, bytes) = with(|im| im.diagnostic_read(key, mip, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), (1024usize >> mip).pow(2) * 4);
+            assert!(bytes.iter().all(|&byte| byte == 0x80), "mip {mip}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn sampled_rgba16f_gpu_storage_outputs() {
         crate::mem::reserve_guest_range().unwrap();
@@ -15643,6 +17373,164 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn storage_origin_rgba16f_colour_backing() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        t.base = base;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage origin colour test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        let key = Images::key_of(&t).unwrap();
+        let image = with(|im| {
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let (_, image, _) = im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            image
+        });
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        assert_eq!(with(|im| im.target(&surface)).unwrap().image, image);
+        let lease = unsafe { export_draw_why(base, span, &[]) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
+        assert_eq!(lease.backing.modifier(), None);
+        assert_eq!(lease.backing.colour_attrib3(), Some(0x0106c000));
+        assert_eq!(lease.backing.size, 7_864_320);
+        assert_eq!((lease.backing.offset, lease.backing.row_pitch, lease.backing.array_pitch), (0, 0, 0));
+        unsafe { lease.cancel() }.unwrap();
+        let (selected, raw) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+        assert_eq!(selected, key);
+        assert_eq!(raw.len(), 1280 * 720 * 8);
+        assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        let dcc = Surface { meta: base + span, ..surface };
+        with(|im| im.target(&dcc)).unwrap();
+        assert_eq!(unsafe { export_draw_why(base, span, &[]) }.err(), Some("target optimal ownership or class"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_rgba16f_four_mip_storage() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut t = Tsharp::decode(&[0x0394dc00, 0xc4700000, 0x00b3c13f, 0x91b30fac, 0, 0x00700030, 0xb07b0000, 0x0003ac3c]);
+        t.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let meta = t.base + 0x0400_0000;
+        t.raw[6] = (t.raw[6] & 0x00ff_ffff) | (((meta >> 8) as u32 & 255) << 24);
+        t.raw[7] = (meta >> 16) as u32;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F four-mip data").unwrap();
+        crate::mem::MEM.lock().map(meta, 0x20000, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F four-mip metadata").unwrap();
+        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x34, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        with(|im| {
+            let (_, first, _) = im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let (_, image, _) = im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            assert_eq!(first, image);
+            im.reap(0, 0);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            assert!(im.map[&key].gpu_written && im.map[&key].source.is_none());
+            assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+        });
+        let sample = prepare_native_sample(&t, None).unwrap();
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+        let backing = &lease.sampled_backings[0];
+        assert!(backing.modifier.is_none());
+        eprintln!("RGBA16F four-mip descriptor {:02x?}, allocation {:02x?}, size {} align {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, backing.size, backing.alignment);
+        unsafe { lease.cancel() }.unwrap();
+        if let Some(partial) = prepare_native_sample(&Tsharp { base_level: 1, ..t }, None) {
+            assert!(unsafe { export_draw(target, crate::mem::PAGE, &[partial]) }.is_none());
+        }
+        for mip in 0..4 {
+            let (_, raw) = with(|im| im.diagnostic_read(key, mip, 0, false, false)).unwrap();
+            assert_eq!(raw.len(), (1280usize >> mip) * (720usize >> mip) * 8);
+            if mip == 0 {
+                assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+            } else {
+                assert!(raw.iter().all(|&byte| byte == 0x34), "untouched mip {mip}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn sampled_rgba16f_halfwidth_gpu_storage_outputs() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        for (base, width, height) in [(crate::mem::GUEST_BASE + 0x0040_0000, 1280, 1440), (crate::mem::GUEST_BASE + 0x0200_0000, 1280, 1440)] {
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = 71;
+            tex.ty = 9;
+            tex.width = width;
+            tex.height = height;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = 0xfac;
+            let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RGBA16F storage output test").unwrap();
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            let key = Images::key_of(&tex).unwrap();
+            let generation = with(|im| {
+                if base == crate::mem::GUEST_BASE + 0x0040_0000 {
+                    im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                    im.reap(0, 0);
+                }
+                let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                assert!(im.map[&key].gpu_written && im.map[&key].source.is_none());
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+                im.map[&key].write_gen
+            });
+            let sample = prepare_native_sample(&tex, None).unwrap();
+            assert!(sample.source.is_none());
+            with(|im| {
+                let raw = super::super::vk::image_export::sampled_descriptor(super::super::vk::ctx(), sample.view).unwrap();
+                eprintln!("RGBA16F halfwidth preview {:02x?} allocation bytes {}", raw, im.map[&key].mem.bytes());
+            });
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            assert_eq!(lease.sampled_backings[0].modifier, None);
+            eprintln!("sample RGBA16F storage output {width}x{height} descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, lease.sampled_backings[0].size);
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            assert_eq!(with(|im| im.map[&key].write_gen), generation);
+            let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), width as usize * height as usize * 8);
+            assert!(bytes.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        }
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn title_sample_preference_preserves_attachment_first() {
         let _ = prepare();
@@ -15655,7 +17543,7 @@ mod export_lease_tests {
             let key = with(|im| im.surface_image(&surface)).unwrap();
             assert_eq!(with(|im| im.map[&key].mem.export_handle()), ash::vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let lease = unsafe { export(base) }.expect("attachment-first colour backing");
-            eprintln!("attachment-first {format:?} {width}x{height} modifier {:#x}", lease.backing.modifier);
+            eprintln!("attachment-first {format:?} {width}x{height} layout {:?}", lease.backing.colour_layout);
             unsafe { lease.cancel() }.unwrap();
         }
     }
@@ -16236,6 +18124,67 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
         assert!(!super::super::vk::image_export::active());
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn gfx1151_rgba16f_separate_dcc_storage_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x03815000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0003ac42]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let meta = tex.base + 0x0400_0000;
+        tex.raw[6] = (tex.raw[6] & 0x00ff_ffff) | (((meta >> 8) as u32 & 255) << 24);
+        tex.raw[7] = (meta >> 16) as u32;
+        assert_eq!(tex.metadata(), Some(meta));
+        assert_eq!(guest_size(&tex), Some(30_146_560));
+        let span = guest_size(&tex).unwrap();
+        let meta_span = 0x20000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage data").unwrap();
+        crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage metadata").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize); std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        let key = Images::key_of(&tex).unwrap();
+        with(|im| {
+            im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), key);
+        });
+        assert!(prepare_native_storage(&tex).is_none());
+        assert!(prepare_native_storage_with_dcc(&tex, meta_span / 2).is_none());
+        let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
+        assert_eq!(request.guest_ranges().collect::<Vec<_>>(), [(tex.base, span), (meta, meta_span)]);
+        let requests = [request];
+        let targets = [(target, 393_216)];
+        assert!(unsafe { export_draw_targets_why(&targets, &[], &requests, None, None) }.is_err());
+        let before = with(|im| im.map[&key].write_gen);
+        let lease = unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.unwrap();
+        assert_eq!(lease.storage_backings[0].size, 30_146_560);
+        assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[0].allocation_descriptor);
+        eprintln!("native half storage descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
+        let lease = unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        // The ready point stands in for an already completed native write; the
+        // independent native storage shader fixture proves the typed GPU store.
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| im.map[&key].write_gen) > before);
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        with(|im| {
+            let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            let sibling_key = im.surface_image(&sibling).unwrap();
+            assert_ne!(sibling_key, key);
+            let sibling = &im.map[&sibling_key];
+            assert!(sibling.gpu_written && native_overlap(tex.base, span, sibling_key.base, sibling.span.max(sibling.bytes)));
+            assert!(native_storage_metadata_current(im, key, NativeStorageMeta { base: meta, span: meta_span }, requests[0].0.repage));
+            assert!(native_storage_current(super::super::vk::ctx(), &im.map[&key]));
+        });
+        assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], &requests, None, None) }.err(), Some("storage admission"));
     }
 
     #[test]

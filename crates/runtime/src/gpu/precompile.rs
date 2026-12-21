@@ -2231,51 +2231,50 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     load();
     // (A stable digest: the spec's fields as written, FNV-1a.)
     let fnv = |s: &str| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |a, b| (a ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    let tr = |code: &[u32], h: u64, spec: Spec| match super::shaders::translate_code_unkept(code, h, spec) {
-        Ok(t) => format!("{:016x}", super::shaders::hash_words(&t.spirv())),
-        Err(e) => format!("ERR:{}", e.split_whitespace().collect::<Vec<_>>().join("_")),
-    };
     let t0 = std::time::Instant::now();
-    let mut lines: Vec<String> = Vec::new();
+    let workers = corpus_workers();
+    crate::info!("translation corpus: {workers} translation workers (DS_CORPUS_WORKERS)");
+    let mut batch = CorpusBatch::new(workers);
     let hashes: Vec<u64> = learned(|m| m.keys().copied().collect());
     for h in hashes {
         let Some(code) = code_of(h) else {
-            lines.push(format!("c {h:016x} - ERR:no_code"));
+            batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_code")));
             continue;
         };
         let specs = keyed_learned_specs(h, &code);
         if specs.is_empty() {
-            lines.push(format!("c {h:016x} - ERR:no_spec"));
+            batch.push(CorpusJob::Ready(format!("c {h:016x} - ERR:no_spec")));
         }
-        for s in specs {
-            lines.push(format!("c {h:016x} {:016x} {}", fnv(&format!("{s:?}")), tr(&code, h, s)));
+        for spec in specs {
+            batch.push(CorpusJob::Compute { h, digest: fnv(&format!("{spec:?}")), code: code.clone(), spec });
         }
     }
+    let mut lines = batch.finish();
     let n_compute = lines.len();
+    let mut batch = CorpusBatch::new(workers);
     let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|e| e.1.clone()).collect());
     for r in &recipes {
         let recipe_digest = fnv(&format_gfx(r));
         let Some(vs_code) = code_of(r.vs) else {
-            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_code -", r.vs, r.ps));
+            batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_code -", r.vs, r.ps)));
             continue;
         };
         let ps_code = if r.ps == 0 { None } else { code_of(r.ps) };
         if r.ps != 0 && ps_code.is_none() {
-            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} - ERR:no_ps_code", r.vs, r.ps));
+            batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} - ERR:no_ps_code", r.vs, r.ps)));
             continue;
         }
         let Some((vs_spec, ps_spec)) = gfx_specs(r, 0, 0) else {
-            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_spec -", r.vs, r.ps));
+            batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_spec -", r.vs, r.ps)));
             continue;
         };
         let digest = fnv(&format!("{vs_spec:?}|{ps_spec:?}|{:?}", r.state));
-        let vs = tr(&vs_code, r.vs, vs_spec);
-        let ps = match (ps_spec, ps_code) {
-            (Some(s), Some(c)) => tr(&c, r.ps, s),
-            _ => "-".into(),
-        };
-        lines.push(format!("g {:016x} {:016x} {digest:016x} {vs} {ps}", r.vs, r.ps));
+        batch.push(CorpusJob::Graphics {
+            vs: r.vs, ps: r.ps, digest, vs_code, vs_spec,
+            pixel: ps_spec.zip(ps_code),
+        });
     }
+    lines.extend(batch.finish());
     lines.sort_unstable();
     lines.dedup();
     let errors = lines.iter().filter(|l| l.contains("ERR:")).count();
@@ -2297,4 +2296,110 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
         out.display()
     );
     0
+}
+/// The diagnostic defaults to serial until a caller opts into parallel translation. Bound the
+/// number of simultaneous translators by available CPUs, free memory and an eight-worker cap.
+fn corpus_workers() -> usize {
+    let requested = std::env::var("DS_CORPUS_WORKERS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<usize>().ok()
+    });
+    // Leave four GiB available and budget one GiB per translator. Unknown memory means serial.
+    let memory_workers = memory.map_or(1, |kb| (kb.saturating_sub(4 << 20) >> 20).max(1));
+    requested.min(cpus).min(memory_workers).min(8)
+}
+
+enum CorpusJob {
+    Ready(String),
+    Compute { h: u64, digest: u64, code: std::sync::Arc<Vec<u32>>, spec: Spec },
+    Graphics {
+        vs: u64, ps: u64, digest: u64, vs_code: std::sync::Arc<Vec<u32>>, vs_spec: Spec,
+        pixel: Option<(Spec, std::sync::Arc<Vec<u32>>)>,
+    },
+}
+
+impl CorpusJob {
+    fn execute(self) -> String {
+        let tr = |code: &[u32], h: u64, spec: Spec| match super::shaders::translate_code_unkept(code, h, spec) {
+            Ok(t) => format!("{:016x}", super::shaders::hash_words(&t.spirv())),
+            Err(e) => format!("ERR:{}", e.split_whitespace().collect::<Vec<_>>().join("_")),
+        };
+        match self {
+            Self::Ready(line) => line,
+            Self::Compute { h, digest, code, spec } => format!("c {h:016x} {digest:016x} {}", tr(&code, h, spec)),
+            Self::Graphics { vs, ps, digest, vs_code, vs_spec, pixel } => {
+                let v = tr(&vs_code, vs, vs_spec);
+                let p = pixel.map_or_else(|| "-".into(), |(s, c)| tr(&c, ps, s));
+                format!("g {vs:016x} {ps:016x} {digest:016x} {v} {p}")
+            }
+        }
+    }
+}
+
+/// Serial mode translates as each spec is enumerated, preserving the original ordering of
+/// diagnostics and translation. Parallel mode retains only immutable code handles and specs.
+struct CorpusBatch {
+    workers: usize,
+    jobs: Vec<CorpusJob>,
+    lines: Vec<String>,
+}
+
+impl CorpusBatch {
+    fn new(workers: usize) -> Self { Self { workers, jobs: Vec::new(), lines: Vec::new() } }
+    fn push(&mut self, job: CorpusJob) {
+        if self.workers == 1 { self.lines.push(job.execute()); }
+        else { self.jobs.push(job); }
+    }
+    fn finish(self) -> Vec<String> {
+        if self.workers == 1 { self.lines }
+        else { run_corpus_jobs(self.jobs, self.workers) }
+    }
+}
+
+/// Use a short queue lock only to claim the next job. Translation and result collection
+/// are worker-local; the caller sorts and deduplicates the final corpus exactly as before.
+fn run_corpus_jobs(jobs: Vec<CorpusJob>, workers: usize) -> Vec<String> {
+    let workers = workers.min(jobs.len());
+    if workers <= 1 {
+        return jobs.into_iter().map(CorpusJob::execute).collect();
+    }
+    let queue = Mutex::new(jobs.into_iter());
+    let worker = || {
+        let mut lines = Vec::new();
+        loop {
+            let next = queue.lock().next();
+            let Some(job) = next else { return lines; };
+            lines.push(job.execute());
+        }
+    };
+    std::thread::scope(|scope| {
+        let threads = (1..workers).map(|_| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &worker).expect("spawn corpus translation worker")).collect::<Vec<_>>();
+        let mut lines = worker();
+        for thread in threads {
+            lines.extend(thread.join().expect("corpus translation worker panicked"));
+        }
+        lines
+    })
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_corpus_keeps_every_result_for_final_sort_and_dedup() {
+        let run = |workers| {
+            let mut batch = CorpusBatch::new(workers);
+            for i in (0..100).rev() { batch.push(CorpusJob::Ready(format!("c {}", i % 37))); }
+            let mut lines = batch.finish();
+            assert_eq!(lines.len(), 100);
+            lines.sort_unstable();
+            lines.dedup();
+            lines
+        };
+        let serial = run(1);
+        assert_eq!(serial.len(), 37);
+        assert_eq!(run(4), serial);
+    }
 }

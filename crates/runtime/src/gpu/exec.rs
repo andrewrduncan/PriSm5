@@ -21748,7 +21748,7 @@ impl Exec {
                     return;
                 }
             }
-            super::images::with(|im| im.depth_copied_back(&copy));
+            super::images::with(|im| im.depth_copied_back(&copy, &feed));
             self.copy_depth_planes(&[copy], true);
         }
     }
@@ -21848,6 +21848,11 @@ impl Exec {
     /// Blocks until this queue's submitted batches completed (diagnosis).
     pub fn wait_own(&self) {
         wait_done(self.last_seq);
+    }
+
+    /// Synchronized native diagnostics must run on the immediate executor.
+    pub fn native_gfx12_ok(&self) -> bool {
+        !self.deferred && !self.held && !self.stopped
     }
 
     /// Submits recorded work and waits for all of this queue's GPU work and

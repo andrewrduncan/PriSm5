@@ -5,6 +5,7 @@
 
 use super::{common_subset_with_image_uses, linear_image_uses, listing, listing_decoder_id, plain_sampler_uses, plain_vsharp_uses, NativeGfx, Opts, Refusal, Stats};
 use crate::{analysis, Inst};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ComputeLaunch {
@@ -19,7 +20,7 @@ pub struct ComputeLaunch {
 /// Hold the original code, execution mode, and analysis together so snapshots
 /// cannot accidentally be applied to a different program's plan.
 pub struct ComputePlan<'a> {
-    words: &'a [u32],
+    words: Cow<'a, [u32]>,
     code: Vec<Inst>,
     launch: ComputeLaunch,
     plan: analysis::Plan,
@@ -27,10 +28,14 @@ pub struct ComputePlan<'a> {
 
 impl<'a> ComputePlan<'a> {
     pub fn new(words: &'a [u32], launch: ComputeLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Borrowed(words), launch)
+    }
+
+    fn from_words(words: Cow<'a, [u32]>, launch: ComputeLaunch) -> Result<Self, Refusal> {
         if !matches!(launch.wave, 32 | 64) || launch.rsrc2 & 1 != 0 || (launch.rsrc2 >> 11) & 3 == 3 {
             return Err(Refusal("unsupported compute entry ABI".into()));
         }
-        let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+        let code = crate::decode_words(&words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
         if code.iter().any(crate::pcflow::is_pc_op) {
             return Err(Refusal("native linked call preparation requires a linked-set proof".into()));
         }
@@ -41,6 +46,20 @@ impl<'a> ComputePlan<'a> {
 
     pub fn resources(&self) -> &analysis::Plan {
         &self.plan
+    }
+
+    /// Exact original code used by this plan, for validation against a current
+    /// guest-code snapshot before using the cached analysis.
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+}
+
+impl ComputePlan<'static> {
+    /// Retain the code and its analysis in a runtime program cache, without
+    /// borrowing a temporary guest snapshot or analyzing again on each hit.
+    pub fn from_owned(words: Vec<u32>, launch: ComputeLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Owned(words), launch)
     }
 }
 
@@ -175,7 +194,7 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
     let user = (launch.rsrc2 >> 1) & 31;
     let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
     let reserved = (1u128 << (user + system)) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
+    prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
 }
 
 /// Graphics preparation uses the same descriptor proof and common rewrite as
@@ -470,7 +489,7 @@ pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: Descr
     };
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
     let reserved = (1u128 << 32) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
     annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
     let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
     Ok(PreparedComputeHostImages { prepared, table_user_sgpr: slot, host_rsrc2, table_slots })
@@ -536,6 +555,79 @@ fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, heade
     Ok(())
 }
 
+/// Descriptor-dependent proof results consumed by the common rewrite. Keep
+/// this in one place: a cache-class hit must pass exactly the same layout,
+/// provenance and format checks as a fresh preparation.
+struct DescriptorUses {
+    buffers: Vec<super::VsharpUse>,
+    samplers: Vec<super::SamplerUse>,
+    images: Vec<super::TsharpUse>,
+}
+
+fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnapshots<'_>, host: NativeGfx, host_images: bool) -> Result<DescriptorUses, Refusal> {
+    if !plan.errors.is_empty() {
+        return Err(Refusal(format!("resource analysis: {}", plan.errors.join("; "))));
+    }
+    let mut buffers = plain_vsharp_uses(code, plan, proof.buffers)?;
+    for i in code {
+        let name = i.base_name().unwrap_or("");
+        if name.starts_with("s_buffer_") {
+            buffers.extend(scalar_buffer_use(host, plan, i, proof)?);
+        }
+        if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
+            return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
+        }
+    }
+    Ok(DescriptorUses {
+        buffers,
+        samplers: plain_sampler_uses(code, plan, proof.samplers, host, proof.same_border_palette)?,
+        images: if host_images { Vec::new() } else { linear_image_uses(code, plan, proof.images, host)? },
+    })
+}
+
+/// The descriptor-dependent rewrite class for ordinary guest-backed compute.
+/// A successful equal class for the same exact code and launch yields the same
+/// input to the common rewrite and therefore the same prepared instructions.
+/// This runs the actual descriptor admission predicates, including alignment,
+/// format and layout checks, without rewriting or disassembling the program.
+/// It does not establish runtime memory ownership or byte ranges: the caller
+/// must still validate and recompute those from the current snapshots on a hit.
+/// Use exact class equality together with code identity, launch, host and
+/// decoder/bridge identity. This class is exclusively for `prepare` with
+/// `Descriptors::Guest`; its reserved registers are derived from the launch
+/// and sample-A normalization is off. Do not share it with graphics,
+/// host-patched, or host-image-table preparation modes.
+pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
+    let host = program.launch.host;
+    let uses = descriptor_uses(&program.code, &program.plan, proof, host, false)?;
+    let mut class = Vec::with_capacity(8 + uses.buffers.len() * 3 + uses.samplers.len() * 2 + uses.images.len() * 4);
+    let count = |n: usize| u32::try_from(n).map_err(|_| Refusal("descriptor use count exceeds class encoding".into()));
+    // Encode option presence and the complete per-use rewrite parameters, with
+    // explicit list lengths so different use sequences cannot share a class.
+    class.extend([
+        u32::from(host == NativeGfx::Gfx12),
+        u32::from(proof.dynamic_vsharp_formats),
+        u32::from(proof.dynamic_image_formats),
+        u32::from(proof.same_border_palette),
+        u32::from(proof.bvh_layout_proved),
+        count(uses.buffers.len())?,
+    ]);
+    // Exhaustive destructuring is intentional: adding a rewrite parameter
+    // must force the class encoding to be reviewed at compile time.
+    for super::VsharpUse { pc, guest_format, scalar_byte_stride } in uses.buffers {
+        class.extend([pc, guest_format.map_or(u32::MAX, u32::from), u32::from(scalar_byte_stride)]);
+    }
+    class.push(count(uses.samplers.len())?);
+    for super::SamplerUse { pc, host } in uses.samplers {
+        class.extend([pc, u32::from(host == NativeGfx::Gfx12)]);
+    }
+    class.push(count(uses.images.len())?);
+    for super::TsharpUse { pc, guest_format, host, guest_pitch_bpe } in uses.images {
+        class.extend([pc, u32::from(guest_format), u32::from(host == NativeGfx::Gfx12), guest_pitch_bpe.map_or(u32::MAX, u32::from)]);
+    }
+    Ok(class)
+}
+
 fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base: u64, rsrc1: u32,
                   wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool, host_images: bool) -> Result<Prepared, Refusal> {
     let granule = if wave == 32 { 8 } else { 4 };
@@ -546,32 +638,16 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
         guest_wave: Some(wave),
         ..Opts::default()
     };
-    let (buffers, samplers, images) = match descriptors {
-        Descriptors::HostPatched => (Vec::new(), Vec::new(), Vec::new()),
+    let uses = match descriptors {
+        Descriptors::HostPatched => DescriptorUses { buffers: Vec::new(), samplers: Vec::new(), images: Vec::new() },
         Descriptors::Guest(proof) => {
-            if !plan.errors.is_empty() {
-                return Err(Refusal(format!("resource analysis: {}", plan.errors.join("; "))));
-            }
-            let mut buffers = plain_vsharp_uses(code, plan, proof.buffers)?;
-            for i in code {
-                let name = i.base_name().unwrap_or("");
-                if name.starts_with("s_buffer_") {
-                    buffers.extend(scalar_buffer_use(host, plan, i, &proof)?);
-                }
-                if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
-                    return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
-                }
-            }
+            let uses = descriptor_uses(code, plan, &proof, host, host_images)?;
             opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
             opts.dynamic_image_formats = proof.dynamic_image_formats;
-            (
-                buffers,
-                plain_sampler_uses(code, plan, proof.samplers, host, proof.same_border_palette)?,
-                if host_images { Vec::new() } else { linear_image_uses(code, plan, proof.images, host)? },
-            )
+            uses
         }
     };
-    let (mut common_words, mut stats) = common_subset_with_image_uses(words, &opts, &buffers, &samplers, &images, reserved)?;
+    let (mut common_words, mut stats) = common_subset_with_image_uses(words, &opts, &uses.buffers, &uses.samplers, &uses.images, reserved)?;
     if sample_a_base_ops {
         stats.sample_a_base_ops = normalize_sample_a(&mut common_words)?;
     }
@@ -596,6 +672,117 @@ fn normalize_sample_a(words: &mut [u32]) -> Result<u32, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_compute_plan_preserves_code_and_class() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 8, wave: 64, host: NativeGfx::Gfx11 };
+        let borrowed = ComputePlan::new(&words, launch).unwrap();
+        let owned = ComputePlan::from_owned(words.clone(), launch).unwrap();
+        assert_eq!(owned.words(), words);
+        let buffers = [Some(crate::conformance::raw_buffer(0x1000, 64))];
+        let proof = || DescriptorSnapshots { buffers: &buffers, ..Default::default() };
+        assert_eq!(descriptor_class(&borrowed, &proof()).unwrap(), descriptor_class(&owned, &proof()).unwrap());
+        let a = prepare(&borrowed, Descriptors::Guest(proof())).unwrap();
+        let b = prepare(&owned, Descriptors::Guest(proof())).unwrap();
+        assert_eq!(a.common_words, b.common_words);
+        assert_eq!(a.listing, b.listing);
+    }
+
+    #[test]
+    fn descriptor_class_rechecks_admission_and_reuses_dynamic_buffer_addresses() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11 };
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        let good = vec![Some(crate::conformance::raw_buffer(0x1000, 64)); plan.resources().resources.len()];
+        let mut moved = good.clone();
+        for descriptor in moved.iter_mut().flatten() {
+            descriptor[0] = 0x5000;
+            descriptor[1] = (descriptor[1] & !0xffff) | 0x10;
+            descriptor[2] = 128;
+        }
+        let g = DescriptorSnapshots { buffers: &good, ..Default::default() };
+        let m = DescriptorSnapshots { buffers: &moved, ..Default::default() };
+        let class = descriptor_class(&plan, &g).unwrap();
+        assert_eq!(class, descriptor_class(&plan, &m).unwrap());
+        let first = prepare(&plan, Descriptors::Guest(g)).unwrap();
+        let second = prepare(&plan, Descriptors::Guest(m)).unwrap();
+        assert_eq!(first.common_words, second.common_words);
+        assert_eq!(first.listing, second.listing);
+        assert_ne!(class, descriptor_class(&plan, &DescriptorSnapshots { buffers: &good, dynamic_vsharp_formats: true, ..Default::default() }).unwrap());
+        let mut changed = moved;
+        let input = plan.resources().inst_res[&0].0;
+        let valid = changed[input].unwrap();
+        changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (29 << 12);
+        assert_ne!(class, descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).unwrap());
+        changed[input] = Some(valid);
+        changed[input].as_mut().unwrap()[1] |= 1 << 31;
+        assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+        changed[input] = None;
+        assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn descriptor_class_covers_sampler_layout_and_image_pitch() {
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
+        let program = ComputePlan::new(&words, launch).unwrap();
+        let (image, sampler) = program.resources().inst_res[&0];
+        let sampler = sampler.unwrap();
+        let mut images = vec![None; program.resources().resources.len()];
+        let mut samplers = vec![None; program.resources().resources.len()];
+        let good = [0, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        images[image] = Some(good);
+        samplers[sampler] = Some([0; 4]);
+        let class = |images: &[Option<[u32;8]>], samplers: &[Option<[u32;4]>]| {
+            descriptor_class(&program, &DescriptorSnapshots { images, samplers, ..Default::default() })
+        };
+        let first = class(&images, &samplers).unwrap();
+        let original = prepare(&program, Descriptors::Guest(DescriptorSnapshots { images: &images, samplers: &samplers, ..Default::default() })).unwrap();
+        images[image].as_mut().unwrap()[0] = 0x55550000;
+        samplers[sampler].as_mut().unwrap()[0] = 0x492;
+        assert_eq!(first, class(&images, &samplers).unwrap());
+        let moved = prepare(&program, Descriptors::Guest(DescriptorSnapshots { images: &images, samplers: &samplers, ..Default::default() })).unwrap();
+        assert_eq!(original.common_words, moved.common_words);
+        assert_eq!(original.listing, moved.listing);
+        samplers[sampler].as_mut().unwrap()[2] = 1 << 28;
+        assert!(class(&images, &samplers).is_err());
+        samplers[sampler] = Some([0;4]);
+        images[image].as_mut().unwrap()[3] |= 1 << 20;
+        assert!(class(&images, &samplers).is_err());
+        images[image] = Some(good);
+        let gfx12 = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx12, ..launch }).unwrap();
+        let gfx12_class = |images: &[Option<[u32;8]>]| descriptor_class(&gfx12, &DescriptorSnapshots { images, samplers: &samplers, ..Default::default() });
+        let no_pitch = gfx12_class(&images).unwrap();
+        assert_ne!(first, no_pitch);
+        images[image].as_mut().unwrap()[1] |= 3 << 30;
+        images[image].as_mut().unwrap()[2] = 39 | (1 << 14);
+        assert_ne!(no_pitch, gfx12_class(&images).unwrap());
+    }
+
+    #[test]
+    fn descriptor_class_covers_scalar_buffer_alignment_and_stride() {
+        let words = [0xf4201a80, 0xfa000000, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x1070000000, rsrc1: 0x402c01c3, rsrc2: 8, wave: 64, host: NativeGfx::Gfx12 };
+        let program = ComputePlan::new(&words, launch).unwrap();
+        let class = |buffer: [u32; 4]| descriptor_class(&program, &DescriptorSnapshots { buffers: &[Some(buffer)], ..Default::default() });
+        let dword = class([0x76b1f3c0, 0x00100010, 1, 0x01005204]).unwrap();
+        assert_eq!(dword, class([0x12345000, 0x00200020, 128, 0x01005204]).unwrap());
+        let byte = class([0x76b1f3c0, 0x00010010, 112, 0x01005204]).unwrap();
+        assert_ne!(dword, byte);
+        assert_eq!(byte, class([0x12345000, 0x00010020, 128, 0x01005204]).unwrap());
+        assert!(class([0x76b1f3c0, 0x00010010, 113, 0x01005204]).is_err());
+        assert!(class([0x76b1f3c1, 0x00010010, 112, 0x01005204]).is_err());
+    }
 
     #[test]
     fn sample_a_normalization_changes_only_the_known_extended_opcode() {

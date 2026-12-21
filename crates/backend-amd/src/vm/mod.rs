@@ -202,9 +202,28 @@ mod manager {
         /// driver's images) in the list as well. A list with extras is made for this submit only
         /// and destroyed like a replaced list.
         pub fn with_bo_list_plus<R>(&self, extra: &[u32], publish: impl FnOnce(), f: impl FnOnce(u32) -> R) -> Result<R, String> {
+            self.with_bo_list_plus_mode(extra, publish, f, true)
+        }
+
+        /// Refuse before publication or submission if a mapping event or the
+        /// VM state is busy. For callers holding an external image lease,
+        /// waiting for a mapping worker while holding that lease is unsafe.
+        pub fn try_with_bo_list_plus<R>(&self, extra: &[u32], publish: impl FnOnce(), f: impl FnOnce(u32) -> R) -> Result<R, String> {
+            self.with_bo_list_plus_mode(extra, publish, f, false)
+        }
+
+        fn with_bo_list_plus_mode<R>(&self, extra: &[u32], publish: impl FnOnce(), f: impl FnOnce(u32) -> R, wait: bool) -> Result<R, String> {
             let h = {
                 let mut st = if self.worker.is_none() {
-                    let st = self.sh.st.lock().unwrap();
+                    let st = if wait { self.sh.st.lock().unwrap() } else { self.sh.st.try_lock().map_err(|_| "native VM state busy")? };
+                    publish();
+                    st
+                } else if !wait {
+                    let events = self.sh.ev.try_lock().map_err(|_| "native VM event queue busy")?;
+                    let st = self.sh.st.try_lock().map_err(|_| "native VM state busy")?;
+                    if st.applied < events.queued {
+                        return Err("native VM mapping events pending".into());
+                    }
                     publish();
                     st
                 } else {
