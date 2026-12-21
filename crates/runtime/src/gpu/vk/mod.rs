@@ -3703,6 +3703,9 @@ impl Ctx {
 /// Whether cross-backend edges wait on the GPU (M7a, `DS_COMPOSITE_EDGES=gpu`): the batch
 /// timeline is exported and other APIs' timelines are waited for by main-queue submissions.
 pub fn external_edges() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_COMPOSITE_EDGES").as_deref() == Ok("gpu"))
 }
@@ -3713,6 +3716,7 @@ static EXTERNAL_WAITS: Mutex<Vec<(vk::Semaphore, u64)>> = Mutex::new(Vec::new())
 
 impl Ctx {
     /// The main queue's batch timeline as an opaque fd (`external_edges` only; the caller owns it).
+    #[cfg(target_os = "linux")]
     pub fn export_batches_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
         use std::os::fd::FromRawFd;
         if !external_edges() {
@@ -3724,6 +3728,7 @@ impl Ctx {
     }
 
     /// Imports another API's timeline (an opaque fd, consumed) as a timeline semaphore.
+    #[cfg(target_os = "linux")]
     pub fn import_timeline(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, String> {
         use std::os::fd::{AsRawFd, IntoRawFd};
         let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
