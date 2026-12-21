@@ -218,6 +218,8 @@ pub struct SampledBacking {
     pub id: u64,
     /// A single-plane, non-DCC DRM modifier for sampled colour attachments.
     pub modifier: Option<u64>,
+    /// Driver-reported plane row pitch when a colour modifier backing is used.
+    pub row_pitch: Option<u64>,
 }
 
 pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
@@ -227,7 +229,7 @@ pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
     let handle = memory.export_handle();
     if handle != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
     let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle)) }.ok()?;
-    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id, modifier: None })
+    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id, modifier: None, row_pitch: None })
 }
 
 /// A sampled colour attachment is bound at the same allocation base as the
@@ -239,12 +241,12 @@ pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem, width: u32
     let modifier = backing.modifier()?;
     if backing.offset != 0 || priority(modifier, 1).is_none() { return None; }
     if modifier == 0 {
-        // Calibrated gfx1151/gfx1201 linear RGBA16F class: tight rows and
-        // whole allocation. The native consumer checks the actual T#.
-        if [width, height] != [1920, 540] || backing.row_pitch != u64::from(width) * 8
+        // Qualified linear RGBA16F layout: actual tight rows and the whole
+        // allocation. The native consumer checks the actual T#.
+        if backing.row_pitch != u64::from(width) * 8
             || backing.size != backing.row_pitch.checked_mul(u64::from(height))? { return None; }
     } else if !c.gfx11_image_export || alignment < 4096 { return None; }
-    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(modifier) })
+    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(modifier), row_pitch: Some(backing.row_pitch) })
 }
 
 /// The exact descriptor RADV would sample through this Vulkan view.
