@@ -79,6 +79,11 @@ impl NativeBackend {
             }
         }
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+        if !self.gfx.is_gfx12() {
+            if let Some(why) = target_refusal(&read, |a, n| self.queues.vm().gpu_live(a, n)) {
+                return Err(format!("{at:#x}: {why} (hang guard)"));
+            }
+        }
         let sh = |i: usize| list.register(state, Bank::Shader, i);
         let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
@@ -227,5 +232,82 @@ fn index_size(index_type: u32) -> Result<u32, String> {
         1 => Ok(4),
         2 => Ok(1),
         t => Err(format!("index type {t}")),
+    }
+}
+
+/// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
+fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attachments::ColorRegs {
+    let at = |reg: u32| read(reg + 0x3c * n);
+    crate::native_images::attachments::ColorRegs {
+        base: u64::from(at(0x28c60)) << 8 | u64::from(read(0x28e40 + 4 * n) & 255) << 40,
+        dcc_base: u64::from(at(0x28c94)) << 8 | u64::from(read(0x28ea0 + 4 * n) & 255) << 40,
+        info: at(0x28c70),
+        attrib: at(0x28c74),
+        attrib2: read(0x28ec0 + 4 * n),
+        attrib3: read(0x28ee0 + 4 * n),
+        view: at(0x28c6c),
+        dcc_control: at(0x28c78),
+    }
+}
+
+/// Hang guard D4 for a draw's targets (R2 20:53): every bound colour target (CB_TARGET_MASK and a
+/// format) and the depth/stencil planes use a swizzle mode gfx11 implements (the _S and non-XOR
+/// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
+/// size the target, else its base page.
+fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
+    let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
+    let mask = read(0x28238);
+    for n in 0..8 {
+        let c = color_regs(read, n);
+        if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
+            continue;
+        }
+        let sw = (c.attrib3 >> 14) & 31;
+        if !host(sw) {
+            return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
+        }
+        let spans: Vec<(u64, u64)> = match c.footprints(None) {
+            Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
+            Err(_) => vec![(c.base, 4096)],
+        };
+        if let Some((a, len)) = super::outside_vm(&spans, &live) {
+            return Some(format!("colour target {n} {a:#x}+{len:#x} is outside the live GPU VM"));
+        }
+    }
+    let (z, stencil) = (read(0x28040), read(0x28044));
+    for (plane, info, bound) in [("depth", z, z & 3 != 0), ("stencil", stencil, stencil & 1 != 0)] {
+        let sw = (info >> 4) & 31;
+        if bound && !host(sw) {
+            return Some(format!("{plane} target swizzle mode {sw} is not implemented on gfx11"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
+    }
+
+    #[test]
+    fn a_target_in_a_mode_gfx11_lacks_or_outside_the_vm_is_refused() {
+        let all = |_: u64, _: u64| true;
+        // Target 0 bound, format 10 (8_8_8_8), base 0x1_0000_0000.
+        let bound = |sw: u32| vec![(0x28238, 0xf), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
+        let ok = bound(27);
+        assert_eq!(target_refusal(&regs(&ok), all), None);
+        let standard = bound(9);
+        assert!(target_refusal(&regs(&standard), all).unwrap().contains("swizzle mode 9"));
+        // Masked off, a bad mode doesn't matter.
+        let masked = [(0x28238, 0xf0), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        assert_eq!(target_refusal(&regs(&masked), all), None);
+        // Not live: refused with the address.
+        assert!(target_refusal(&regs(&ok), |_, _| false).unwrap().contains("0x100000000"));
+        // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
+        assert!(target_refusal(&regs(&[(0x28040, 3 | 5 << 4)]), all).unwrap().contains("depth"));
+        assert_eq!(target_refusal(&regs(&[(0x28040, 3 | 24 << 4)]), all), None);
     }
 }

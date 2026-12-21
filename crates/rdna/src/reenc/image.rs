@@ -55,7 +55,7 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// Whether the host implements a gfx10 SW_MODE value as the same mode. gfx11 dropped the
 /// standard (_S) and the non-XOR render/Z forms; it keeps linear, the display (_D) forms and
 /// the XOR render/Z forms (Mesa addrlib gfx11 swizzle mode table). gfx12 renumbers its modes.
-fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
     host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
 }
 
