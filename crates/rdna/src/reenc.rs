@@ -382,6 +382,16 @@ pub fn listing_with(
     Ok(listing)
 }
 
+/// Why the descriptor conversion refuses this resource instruction's form whatever its
+/// descriptor (the native coverage list, `examples/isa_coverage`); `None` when its form is taken.
+pub fn resource_form_refusal(i: &Inst) -> Option<String> {
+    match i.enc {
+        Enc::Mubuf | Enc::Mtbuf => vsharp_user(i).err().map(|e| e.0),
+        Enc::Mimg => image::image_form_refusal(i),
+        _ => None,
+    }
+}
+
 /// Named registers alone do not bound the range of M0-indexed VGPR arrays.
 fn require_direct_vgprs(code: &[Inst]) -> Result<(), Refusal> {
     if let Some(i) = code.iter().find(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel"))) {
@@ -2122,6 +2132,51 @@ mod tests {
             assert_eq!(&sgprs[8..16], &guest);
             assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
             assert_eq!(sgprs[47], 1);
+        }
+    }
+
+    #[test]
+    fn gfx11_image_copy_keeps_array_and_volume_fields() {
+        use crate::asm::Src::{I, L};
+        // A 2D array (TYPE 13) with DEPTH 5 and BASE_ARRAY 2, and a 3D volume (TYPE 10, DEPTH 63).
+        for (ty, word4) in [(13u32, 5 | 2 << 16), (10, 63), (11, 5), (8, 0), (12, 7 | 1 << 16)] {
+            let guest = [0x1234_5678, 0x8000_0012 | (56 << 20), 0x807f_003f, (ty << 28) | 0x0003_2fac, word4, 0x0071_2330, 0x0008_0000, 0x1234];
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host: NativeGfx::Gfx11, guest_pitch_bpe: None };
+            let mut a = Asm::new();
+            for (idx, word) in guest.into_iter().enumerate() {
+                a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+            }
+            a.sopc("s_cmp_lg_u32", I(1), I(0));
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false).unwrap();
+            a.raw(&prefix);
+            a.end();
+            let (sgprs, _) = run(&a.words(), 1);
+            let d = &sgprs[desc as usize..desc as usize + 8];
+            assert_eq!((d[3], d[4]), (guest[3], guest[4]), "type {ty}");
+        }
+    }
+
+    #[test]
+    fn image_dimensions_admitted_by_host() {
+        // image_sample with dim 2D (0x08), 3D (0x10), cube (0x18), 2D array (0x28), 2D MSAA (0x30).
+        for (dim, ty, gfx11, gfx12) in [(1u32, 9u32, true, true), (2, 10, true, false), (3, 11, true, false), (5, 13, true, false), (6, 14, false, false)] {
+            let words = [0xf080_0f00 | dim << 3, 0x0040_0514, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].mimg_dim(), dim);
+            assert_eq!(image::image_form_refusal(&code[0]).is_none(), dim <= 5, "dim {dim}");
+            if dim > 5 {
+                continue;
+            }
+            let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+            let resource = plan.inst_res[&0].0;
+            let mut snapshots = vec![None; plan.resources.len()];
+            let word4 = if ty == 9 { 0 } else { 3 };
+            snapshots[resource] = Some([0, 56 << 20, 0, ty << 28, word4, 0, 0, 0]);
+            assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_ok(), gfx11, "dim {dim} gfx11");
+            assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).is_ok(), gfx12, "dim {dim} gfx12");
+            // Still linear only: a tiled array is refused.
+            snapshots[resource] = Some([0, 56 << 20, 0, ty << 28 | 1 << 20, word4, 0, 0, 0]);
+            assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_err());
         }
     }
 

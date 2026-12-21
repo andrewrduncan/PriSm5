@@ -23,3 +23,5 @@ pub mod queue;
 pub mod submit;
 pub mod sync;
 pub mod vm;
+#[cfg(target_os = "linux")]
+pub mod watchdog;
