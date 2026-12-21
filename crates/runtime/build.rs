@@ -7,6 +7,7 @@ fn main() {
     let mut graphics_contract = std::collections::hash_map::DefaultHasher::new();
     for path in [
         "src/gpu/hal/api_gpu.rs",
+        "src/gpu/hal/gfx_replay.rs",
         "src/gpu/hal/vulkan.rs",
         "src/gpu/hal/vulkan_gpu.rs",
         "src/gpu/exec.rs",
