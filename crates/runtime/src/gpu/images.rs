@@ -5493,8 +5493,7 @@ pub fn native_cp_alias_aux(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Optio
     with(|im| {
         let ranges = || writes.iter().chain(reads).copied();
         if ranges().any(|(base, len)| im.planes.overlaps(base, len))
-            || im.stencil_of.iter().any(|(&at, &key)| {
-                let span = im.planes.span(at, key, true);
+            || im.planes.stencil_ranges().any(|(at, span)| {
                 ranges().any(|range| aux_range_may_overlap(range, at, span))
             })
         {
@@ -12322,7 +12321,7 @@ impl Images {
         });
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
-        self.planes.drop_image(&old);
+        self.planes.replace_image(old, new_key);
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -15389,6 +15388,8 @@ impl Images {
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
+            #[cfg(target_os = "linux")]
+            self.planes.note_stencil_binding(s.stencil_base, k);
             let old = self.stencil_of.insert(s.stencil_base, k);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
