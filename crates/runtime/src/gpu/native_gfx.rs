@@ -134,7 +134,7 @@ impl Census {
                 let code = rdna::decode_words(&words).map_err(|e| e.0)?;
                 let resources = &plan.resources().resources;
                 let fixed = |resource: &rdna::analysis::Resource| !resource.written && !resource.runtime && !resource.picked
-                    && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_)));
+                    && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_) | Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..)));
                 let no_stores = !rdna::translate::writes_memory(&code);
                 let color_only = no_stores && resources.iter().all(|resource| resource.kind == ResKind::Buffer && fixed(resource));
                 // As colour-only, plus read-only images and samplers with fixed descriptors: the
@@ -413,6 +413,14 @@ fn note_refusal(why: &'static str, d: &DrawIn) {
     static SEEN: Mutex<Option<std::collections::HashSet<(&'static str, u64, u64)>>> = Mutex::new(None);
     let key = (why, d.es.launch.code_base, d.ps.launch.code_base);
     if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
-        crate::info!("native gfx replace: refused early: {why} (ES {:#x}, PS {:#x}, {} targets, {}x{})", key.1, key.2, d.targets.len(), d.count, d.instances.max(1));
+        crate::info!("native gfx replace: refused early: {why} (ES {:#x}, PS {:#x}, {} targets, {}x{}; PS colour-only {}, host images {}; ES colour-only {})", key.1, key.2, d.targets.len(), d.count, d.instances.max(1), d.ps.color_only, d.ps.host_images, d.es.color_only);
+        // DS_NATIVE_GFX_DUMP=<dir>: both programs' guest code, once per refusal.
+        if let Ok(dir) = std::env::var("DS_NATIVE_GFX_DUMP") {
+            let _ = std::fs::create_dir_all(&dir);
+            for (stage, w) in [(&d.es, "es"), (&d.ps, "ps")] {
+                let bytes: Vec<u8> = stage.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(format!("{dir}/{w}-{:x}.bin", stage.launch.code_base), bytes);
+            }
+        }
     }
 }

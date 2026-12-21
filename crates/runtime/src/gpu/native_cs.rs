@@ -124,7 +124,7 @@ fn word(p: &Prov, user: &[u32], code_base: u64, reads: &mut Vec<(u64, u64)>) -> 
 const RANGE_MAX: u64 = 256 << 20;
 
 /// A V#'s byte range: base, and num_records bytes (stride 0) or records (stride bytes each).
-fn vsharp_range(v: &[u32; 4]) -> Result<(u64, u64), &'static str> {
+pub fn vsharp_range(v: &[u32; 4]) -> Result<(u64, u64), &'static str> {
     let base = v[0] as u64 | (v[1] as u64 & 0xFFFF) << 32;
     let stride = (v[1] >> 16) & 0x3FFF;
     if v[3] & (1 << 23) != 0 {

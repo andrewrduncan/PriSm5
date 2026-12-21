@@ -8147,6 +8147,15 @@ impl Cp {
                     if d.queued.is_none() {
                         e.flush();
                     }
+                    // The draw's read-only buffers (V# snapshots): video-memory homes go back to
+                    // guest memory first, and none may lie under a GPU-written image.
+                    let buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+                    if !buffer_ranges.is_empty() {
+                        e.sync_for(&buffer_ranges, 3);
+                        if super::images::native_buffers_alias_images(&[], &buffer_ranges).is_some() {
+                            return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
+                        }
+                    }
                     let Some(s) = surface else { return crate::native_vm::gfx_shadow::early("no colour surface") };
                     // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
