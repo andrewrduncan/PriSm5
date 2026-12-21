@@ -105,6 +105,12 @@ struct Guest {
     wait_flag: &'static AtomicBool,
     #[cfg(all(target_os = "macos", feature = "metal"))]
     submitted_at: std::cell::Cell<Instant>,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    submission: std::cell::Cell<u64>,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    wait_reached: std::cell::Cell<Option<Instant>>,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    promises: std::cell::RefCell<gpu_backend::TicketSet>,
 }
 
 impl Guest {
@@ -121,7 +127,19 @@ impl Guest {
 
     fn pending_commands(&self, range: GuestRange) -> Option<gpu_backend::TicketSet> {
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        return super::backend::metal::command_writers(self.queue, range);
+        {
+            let mut promised = self.promises.borrow_mut();
+            let mut pending = super::backend::metal::command_writers(self.queue, range).unwrap_or_default();
+            let mut remaining = gpu_backend::TicketSet::default();
+            for &ticket in promised.tickets() {
+                if self.backend.wait(ticket, Duration::ZERO) == WaitResult::Timeout {
+                    remaining.insert(ticket);
+                    pending.insert(ticket);
+                }
+            }
+            *promised = remaining;
+            return (!pending.tickets().is_empty()).then_some(pending);
+        }
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         self.backend.pending_writer(range)
     }
@@ -187,13 +205,33 @@ impl Host for Guest {
             }
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
+                let reached = self.wait_reached.get().unwrap_or_else(|| {
+                    let reached = Instant::now();
+                    self.wait_reached.set(Some(reached));
+                    super::labelhold::metal_reached(&self.name, w, self.submission.get());
+                    cp::metal_wait_reached(w);
+                    reached
+                });
                 // The preceding work has already been sealed. A known
                 // writer can satisfy the wait in queue order.
-                super::backend::metal::front_end_wait_passes(self.queue, range, w)
+                if super::backend::metal::front_end_wait_passes(self.queue, range, w) {
+                    true
+                } else if let Some(ticket) = super::backend::metal::cross_queue_promise(self.queue, range, w) {
+                    self.promises.borrow_mut().insert(ticket);
+                    true
+                } else {
+                    cp::metal_missed_wait(w, self.submitted_at.get(), reached)
+                }
             }
         } else {
             true
         };
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if passed {
+            self.wait_reached.set(None);
+        } else {
+            super::labelhold::blocked(&self.name, 0, w.at.address);
+        }
         // Guest submitters must be able to submit the work that releases this queue's label.
         self.wait_flag.store(!passed, Ordering::SeqCst);
         passed
@@ -250,7 +288,11 @@ impl Host for Guest {
             }
         }
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
-        self.last = Some(self.backend.submit(self.queue, list));
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        let ticket = self.backend.submit(self.queue, list);
+        self.last = Some(ticket);
         if ends_frame {
             super::FRAMES.fetch_add(1, Ordering::Relaxed);
             cp::note_flip_clock();
@@ -277,6 +319,12 @@ impl Front {
         let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag,
             #[cfg(all(target_os = "macos", feature = "metal"))]
             submitted_at: std::cell::Cell::new(Instant::now()),
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            submission: std::cell::Cell::new(0),
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            wait_reached: std::cell::Cell::new(None),
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            promises: std::cell::RefCell::default(),
         };
         Self { walk: Walk::new(builder, LONGEST), guest }
     }
@@ -285,7 +333,11 @@ impl Front {
     /// submission left a queue idle. Announce it before walking its first command buffer.
     pub fn begin_submission(&self, index: u64, submitted_at: Instant) {
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        self.guest.submitted_at.set(submitted_at);
+        {
+            self.guest.submitted_at.set(submitted_at);
+            self.guest.submission.set(index);
+            self.guest.wait_reached.set(None);
+        }
         self.guest.backend.begin_submission(self.guest.queue, index, submitted_at);
     }
 

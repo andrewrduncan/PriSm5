@@ -68,7 +68,7 @@ pub fn translate_graphics(
     ps: &[u32],
     spec: &Graphics,
 ) -> Result<GraphicsMsl, Unsupported> {
-    translate_graphics_impl(gs, ps, spec, false)
+    translate_graphics_impl(gs, ps, spec, false, false)
 }
 
 pub fn translate_rectangles(
@@ -76,7 +76,34 @@ pub fn translate_rectangles(
     ps: &[u32],
     spec: &Graphics,
 ) -> Result<GraphicsMsl, Unsupported> {
-    translate_graphics_impl(gs, ps, spec, true)
+    translate_graphics_impl(gs, ps, spec, true, false)
+}
+
+/// A vertex route for NGG programs that leave primitive assembly to the pipeline.
+pub fn vertex_route(gs: &[u32], ps: &[u32], spec: &Graphics) -> bool {
+    if spec.ps_input_addr & 7 != 0 && spec.ps_input_addr & 0x70 != 0 {
+        return false;
+    }
+    let (Ok(gs), Ok(ps)) = (rdna::decode_program(gs), rdna::decode_program(ps)) else { return false };
+    !rdna::translate::mesh::makes_primitives(&gs)
+        && !ps.iter().any(|i| i.base_name() == Some("v_interp_mov_f32"))
+        && gs.iter().all(|i| {
+            i.ext == Ext::None
+                && !matches!(i.enc, Enc::Ds | Enc::Scratch | Enc::Vopc)
+                && !matches!(i.base_name(), Some(name) if name.starts_with("v_cmp")
+                    || name.contains("lane") || name.contains("_co_") || name.contains("mbcnt")
+                    || matches!(name, "s_barrier" | "s_sendmsg" | "s_endpgm_saved" | "v_cndmask_b32"))
+                && !(i.enc == Enc::Exp && i.exp_target() == 20)
+        })
+}
+
+pub fn translate_vertices(
+    gs: &[u32], ps: &[u32], spec: &Graphics,
+) -> Result<GraphicsMsl, Unsupported> {
+    if !vertex_route(gs, ps, spec) {
+        return Err(feature("vertex route requires independent vertices"));
+    }
+    translate_graphics_impl(gs, ps, spec, false, true)
 }
 
 fn translate_graphics_impl(
@@ -84,6 +111,7 @@ fn translate_graphics_impl(
     ps: &[u32],
     spec: &Graphics,
     rectangles: bool,
+    vertex: bool,
 ) -> Result<GraphicsMsl, Unsupported> {
     if spec.gs_user_sgprs > 32 || spec.ps_user_sgprs > 32 || spec.gs_lds_bytes > 32768 {
         return Err(feature("graphics register allocation"));
@@ -265,8 +293,37 @@ fn translate_graphics_impl(
     }
 
     let register_start = source.len();
-    source.push_str(r#"
-struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex, first_instance; };
+    source.push_str("struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex, first_instance; };\n");
+    if vertex {
+        source.push_str(r#"
+vertex Vertex rdna_vertex(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]],
+ constant ulong& code_base [[buffer(7)]], MESH_IMAGES constant DrawArgs& draw [[buffer(6)]],
+ uint index [[vertex_id]], uint instance [[instance_id]]) {
+ uint s[128]={0}, v[256]={0}; bool scc=false; bool enabled=true;
+ uint step=draw.topology==6?draw.group_size-2:draw.group_size;
+ uint first=min(index/step,(draw.count-(draw.topology==6?3u:1u))/step)*step;
+ uint tid=index-first, lane=tid%MESH_WAVE;
+ uint n=min(draw.group_size,draw.count-first), np=draw.topology==4?n/3:n-2;
+ uint wave_id=tid/MESH_WAVE, wave_base=wave_id*MESH_WAVE;
+ uint es=min(n-wave_base,uint(MESH_WAVE));
+ uint gs=wave_base<np?min(np-wave_base,uint(MESH_WAVE)):0;
+ s[2]=(n<<12)|(np<<22);
+ s[3]=es|(gs<<8)|(wave_id<<24)|((MESH_THREADS/MESH_WAVE)<<28);
+ s[126]=es>=32u?~0u:(1u<<(es&31u))-1u;
+ s[127]=es>=64u?~0u:es<=32u?0u:(1u<<(es&31u))-1u;
+ uint start=draw.topology==4?tid*3:tid;
+ uint a=start, b=start+1;
+ if(draw.topology==6 && ((first+tid)&1u)) {uint t=a;a=b;b=t;}
+ v[0]=a|(b<<10)|((start+2)<<20); v[2]=tid;
+ if(draw.index_size) {
+  device uchar* p=resolve(regions,draw.index_address+ulong(index)*draw.index_size,draw.index_size);
+  index=0; if(p) for(uint k=0;k<draw.index_size;k++) index|=uint(p[k])<<(k*8);
+ }
+ v[5]=index+draw.base_vertex; v[8]=instance+draw.first_instance;
+ Vertex vert={}; vert.position=float4(0,0,0,1);
+"#);
+    } else {
+        source.push_str(r#"
 [[mesh]] void rdna_mesh(mesh<Vertex, Primitive, MESH_THREADS, MESH_THREADS, topology::triangle> out,
  constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], constant ulong& code_base [[buffer(7)]],
  MESH_IMAGES constant DrawArgs& draw [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
@@ -300,18 +357,21 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
  threadgroup atomic_uint alloc;
  if(tid==0) atomic_store_explicit(&alloc,0u,memory_order_relaxed);
 "#);
+    }
     for j in 0..spec.gs_user_sgprs {
         writeln!(source, "s[{}]=user[{j}];", 8 + j).unwrap();
     }
-    writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=MESH_THREADS) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);",spec.gs_lds_bytes.max(4),spec.gs_lds_bytes.max(4)).unwrap();
+    if !vertex {
+        writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=MESH_THREADS) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);",spec.gs_lds_bytes.max(4),spec.gs_lds_bytes.max(4)).unwrap();
+    }
     let allocation = gs
         .iter()
         .any(|i| i.base_name() == Some("s_sendmsg") && i.simm16() & 15 == 9);
     let primitive_export = gs.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 20);
-    if spec.gs_wave64 {
+    if !vertex && spec.gs_wave64 {
         source.push_str("threadgroup uint exchange[MESH_THREADS];\n");
     }
-    if !allocation && !primitive_export {
+    if !vertex && !allocation && !primitive_export {
         if spec.gs_wave64 {
             source.push_str("ulong input_mask=wave_ballot(tid<n,exchange,tid); s[126]=uint(input_mask); s[127]=uint(input_mask>>32);\n");
         } else {
@@ -323,16 +383,17 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
         &gs,
         spec,
         true,
+        vertex,
         &mesh_images,
         &mixed,
         &linear_pcs,
     )?;
-    if allocation {
+    if !vertex && allocation {
         source.push_str("threadgroup_barrier(mem_flags::mem_threadgroup); uint allocation=atomic_load_explicit(&alloc,memory_order_relaxed); uint nv=allocation&4095u; np=(allocation>>12)&2047u; if(!nv || nv>MESH_THREADS || np>MESH_THREADS) {nv=0;np=0;}\n");
-    } else {
+    } else if !vertex {
         source.push_str("uint nv=n;\n");
     }
-    if !primitive_export {
+    if !vertex && !primitive_export {
         source.push_str("if(tid<np) { uint a=draw.topology==4?tid*3:tid; uint b=a+1; if(draw.topology==6 && ((first+tid)&1)) {uint t=a;a=b;b=t;} prim=a|(b<<10)|((start+2)<<20); }\n");
     }
     if spec.screen_position {
@@ -364,7 +425,9 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
     if !vertex_channels.is_empty() {
         source.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     }
-    if rectangles {
+    if vertex {
+        source.push_str("return vert; }\n");
+    } else if rectangles {
         if mixed_bary || !vertex_channels.is_empty() {
             return Err(feature("rectangle per-vertex interpolation"));
         }
@@ -466,6 +529,7 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
             &ps,
             spec,
             false,
+            false,
             &fragment_images,
             &mixed,
             &linear_pcs,
@@ -525,11 +589,12 @@ fn emit_program(
     program: &[Inst],
     spec: &Graphics,
     mesh: bool,
+    vertex: bool,
     images: &[ImageBinding],
     mixed: &[bool; 32],
     linear_pcs: &[u32],
 ) -> Result<(), Unsupported> {
-    let shared_pc = mesh && spec.mesh_threads > if spec.gs_wave64 { 64 } else { 32 };
+    let shared_pc = mesh && !vertex && spec.mesh_threads > if spec.gs_wave64 { 64 } else { 32 };
     let mut bodies = Vec::new();
     for i in program {
         let name = i.base_name().unwrap_or("");
@@ -597,7 +662,7 @@ fn emit_program(
                     images.get(index).is_some_and(|b| b.dynamic()),
                 )?
             }
-            _ => instruction(i, spec.gs_lds_bytes.max(4), mesh && spec.gs_wave64, false)?,
+            _ => instruction(i, spec.gs_lds_bytes.max(4), mesh && !vertex && spec.gs_wave64, false)?,
         };
         if !mesh && spec.ps_wave64 {
             // Keep the invocation's physical bit of EXEC and compare masks.
@@ -672,6 +737,7 @@ fn emit_program(
         if !mesh && matches!(i.ext,Ext::Dpp16(ext) if (ext>>8)&511<=255) {
             body = body
                 .replace("simd_shuffle(", "quad_shuffle(")
+                .replace("ushort(from&31u)", "ushort(from&3u)")
                 .replace("ushort(from)", "ushort(from&3u)");
         }
         if body.contains("invalid_operand_") {

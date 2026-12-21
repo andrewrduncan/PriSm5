@@ -35,6 +35,10 @@ impl Recorder for MetalRecorder<'_> {
                     self.record_error(reason);
                 }
             }
+            if !has_draw && self.gpu.record_parallel_dispatches(&mut self.span, list, nodes.clone()) {
+                self.gpu.profile.record_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return;
+            }
             let render_lock = Timing::start(&self.gpu.profile.render_lock_ns);
             let _render_guard = has_draw.then(|| self.gpu.render_active.lock().unwrap());
             drop(render_lock);
@@ -103,7 +107,7 @@ impl Recorder for MetalRecorder<'_> {
                 0 => return true,
                 3 | 4 => {
                     let guest_clock = guest.clone();
-                    return self.encode_cpu_label(&**guest, release.address, 2, move || guest_clock.gpu_clock());
+                    return self.encode_cpu_label(guest, release.address, 2, None, move || guest_clock.gpu_clock());
                 }
                 kind @ (1 | 2) => {
                     label = [release.data as u32, (release.data >> 32) as u32];
@@ -140,7 +144,9 @@ impl Recorder for MetalRecorder<'_> {
                 if (0xb000..0xc000).contains(&register) {
                     let index = (register - 0xb000) / 4;
                     self.deferred_values.remove(&index);
-                    if guest.valid(from, 4) && self.span.finish("shader register copy").is_ok() {
+                    let released = guest.valid(from, 4) && self.gpu.images.lock().unwrap()
+                        .give_back(&mut self.span, &(from..from + 4), image::GiveBack::CpuRead).is_ok();
+                    if released && self.span.finish("shader register copy").is_ok() {
                         let value = unsafe { (from as *const u32).read_unaligned() };
                         self.deferred_values.insert(index, value);
                         return true;
@@ -192,9 +198,13 @@ impl Recorder for MetalRecorder<'_> {
         let embedded = address >> 14 == command_page && (address + bytes as u64 - 1) >> 14 == command_page;
         static CPU_LABELS: OnceLock<bool> = OnceLock::new();
         let cpu_labels = *CPU_LABELS.get_or_init(|| std::env::var_os("DS_METAL_CPU_LABELS").is_some());
-        if words.len() <= 2 && (embedded || cpu_labels) {
+        if words.len() <= 2 {
             let value = u64::from(words[0]) | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
-            if self.encode_cpu_label(&**guest, address, words.len(), move || value) {
+            let hold = guest.would_hold_label(self.span.id, address, value, words.len());
+            let eop = matches!(work.node.op, Op::Release(release) if release.raises());
+            if (embedded || cpu_labels || hold)
+                && self.encode_cpu_label(guest, address, words.len(), hold.then_some(eop), move || value)
+            {
                 if embedded {
                     self.gpu.counts.lock().unwrap().embedded_labels += 1;
                 }
@@ -233,6 +243,7 @@ impl Recorder for MetalRecorder<'_> {
                 let Some(buffer) = allocate(words) else { return false };
                 buffer
             };
+            if !self.overwrite_buffer(address, bytes as u64) { return false; }
             // Tracked buffers keep CP writes ordered with shader reads and writes
             // in the previous and next encoder.
             self.span.end_encoding();
@@ -247,6 +258,12 @@ impl Recorder for MetalRecorder<'_> {
                 );
             }
             encoder.endEncoding();
+            if words.len() <= 2 && self.gpu.front_observes_waits.load(Ordering::Acquire) {
+                let guest = guest.clone();
+                let value = u64::from(words[0]) | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
+                let words = words.len();
+                self.span.successful.push(Box::new(move || guest.label_written(address, value, words)));
+            }
             self.note_write(address, bytes as u64);
             self.gpu.counts.lock().unwrap().gpu_cp_writes += 1;
             true
@@ -345,9 +362,10 @@ impl<'a> MetalRecorder<'a> {
 
     fn encode_cpu_label(
         &mut self,
-        guest: &dyn cp::Guest,
+        guest: &Arc<dyn cp::Guest>,
         address: u64,
         words: usize,
+        hold: Option<bool>,
         value: impl FnOnce() -> u64 + Send + 'static,
     ) -> bool {
         let bytes = (words * 4) as u64;
@@ -355,6 +373,7 @@ impl<'a> MetalRecorder<'a> {
             return false;
         }
         autoreleasepool(|_| {
+            if !self.overwrite_buffer(address, bytes) { return false; }
             if self.label_events.is_none() {
                 let (Some(reached), Some(published)) =
                     (self.gpu.device.newSharedEvent(), self.gpu.device.newSharedEvent())
@@ -371,17 +390,29 @@ impl<'a> MetalRecorder<'a> {
             // The queue ticket keeps this guest mapping alive until the
             // listener has published the word and Metal can retire the buffer.
             let id = self.span.id;
+            let guest = guest.clone();
             let write: Completion = Box::new(move || {
                 let value = value();
-                for i in 0..words {
-                    unsafe { std::sync::atomic::AtomicU32::from_ptr((address as *mut u32).add(i)) }
-                        .store((value >> (32 * i)) as u32, Ordering::Release);
+                let history = guest.clone();
+                let publish: Completion = Box::new(move || {
+                    // The publication event and the queue ticket keep the mapping
+                    // alive through the last store, including a held publication.
+                    for i in 0..words {
+                        unsafe { std::sync::atomic::AtomicU32::from_ptr((address as *mut u32).add(i)) }
+                            .store((value >> (32 * i)) as u32, Ordering::Release);
+                    }
+                    if traces_label(address) {
+                        trace_label(Instant::now(), id, address, format_args!("listener published {value:#x}"));
+                    }
+                    history.label_written(address, value, words);
+                    published.0.setSignaledValue(sequence);
+                    progress.notify();
+                });
+                if let Some(eop) = hold {
+                    guest.publish_label(id, address, value, words, eop, publish);
+                } else {
+                    publish();
                 }
-                if traces_label(address) {
-                    trace_label(Instant::now(), id, address, format_args!("listener published {value:#x}"));
-                }
-                published.0.setSignaledValue(sequence);
-                progress.notify();
             });
             let write = Arc::new(Mutex::new(Some(write)));
             let notify = write.clone();
@@ -427,6 +458,14 @@ impl<'a> MetalRecorder<'a> {
                 (source.buffer.clone(), (from - base) as usize,
                     target.buffer.clone(), (to - target_base) as usize)
             };
+            {
+                let mut images = self.gpu.images.lock().unwrap();
+                if images.give_back(&mut self.span, &(from..from + bytes), image::GiveBack::BufferRead).is_err()
+                    || images.give_back(&mut self.span, &(to..to + bytes), image::GiveBack::BufferOverwrite).is_err()
+                {
+                    return false;
+                }
+            }
             self.span.end_encoding();
             let encoder = self.span.command_buffer(GpuPurpose::CommandProcessor).blitCommandEncoder().expect("CP copy encoder");
             unsafe {
@@ -451,6 +490,7 @@ impl<'a> MetalRecorder<'a> {
                 let Some((base, region)) = regions.find(to, bytes) else { return false };
                 (region.buffer.clone(), (to - base) as usize)
             };
+            if !self.overwrite_buffer(to, bytes) { return false; }
             self.span.end_encoding();
             if value == u32::from_le_bytes([value as u8; 4]) {
                 let encoder = self.span.command_buffer(GpuPurpose::CommandProcessor).blitCommandEncoder().expect("CP fill encoder");
@@ -487,6 +527,12 @@ impl<'a> MetalRecorder<'a> {
             self.gpu.counts.lock().unwrap().gpu_cp_writes += 1;
             true
         })
+    }
+
+    fn overwrite_buffer(&mut self, address: u64, bytes: u64) -> bool {
+        self.gpu.images.lock().unwrap().give_back(
+            &mut self.span, &(address..address + bytes), image::GiveBack::BufferOverwrite,
+        ).is_ok()
     }
 
     fn note_write(&mut self, address: u64, bytes: u64) {
@@ -529,16 +575,16 @@ fn cp_effects_stay_ordered_in_one_command_buffer() {
     let buffer = device.newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared).unwrap();
     let words = buffer.contents().cast::<u32>().as_ptr();
     let address = words as u64;
-    let guest = Guest(address..address + 64);
+    let guest: Arc<dyn cp::Guest> = Arc::new(Guest(address..address + 64));
     gpu.regions.lock().unwrap().entries.insert(address, Region {
         size: 64, generation: 1, buffer, retire: None,
     });
     let mut recorder = MetalRecorder::new(&gpu, QueueId(0));
-    assert!(recorder.encode_fill(&guest, address, 16, 0xdead_beef));
-    assert!(recorder.encode_copy(&guest, address, address + 16, 16));
-    let time = cp::Guest::gpu_clock(&guest);
-    assert!(recorder.encode_cpu_label(&guest, address + 32, 2, move || time));
-    assert!(recorder.encode_copy(&guest, address + 32, address + 40, 8));
+    assert!(recorder.encode_fill(&*guest, address, 16, 0xdead_beef));
+    assert!(recorder.encode_copy(&*guest, address, address + 16, 16));
+    let time = guest.gpu_clock();
+    assert!(recorder.encode_cpu_label(&guest, address + 32, 2, None, move || time));
+    assert!(recorder.encode_copy(&*guest, address + 32, address + 40, 8));
     recorder.span.finish("CP GPU oracle").unwrap();
     let result = unsafe { std::slice::from_raw_parts(words, 12) };
     assert_eq!(&result[..8], &[0xdead_beef; 8]);
@@ -546,4 +592,40 @@ fn cp_effects_stay_ordered_in_one_command_buffer() {
     let counts = gpu.counts.lock().unwrap();
     assert_eq!(counts.command_buffers, 1);
     assert_eq!(counts.completion_labels, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn held_label_stays_private_until_publication() {
+    struct HeldGuest {
+        range: Range<u64>,
+        hold: std::sync::mpsc::Sender<Completion>,
+    }
+
+    impl cp::Guest for HeldGuest {
+        fn valid(&self, address: u64, bytes: u64) -> bool {
+            self.range.start <= address && address + bytes <= self.range.end
+        }
+        fn gpu_clock(&self) -> u64 { 0 }
+        fn publish_label(&self, _: QueueId, _: u64, _: u64, _: usize, _: bool, publish: Completion) {
+            self.hold.send(publish).unwrap();
+        }
+    }
+
+    let gpu = MetalGpu::open(None).expect("Metal device");
+    let buffer = gpu.device.newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared).unwrap();
+    let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(buffer.contents().cast::<u32>().as_ptr()) };
+    word.store(0, Ordering::Release);
+    let address = word as *const _ as u64;
+    let (hold, held) = std::sync::mpsc::channel();
+    let guest: Arc<dyn cp::Guest> = Arc::new(HeldGuest { range: address..address + 64, hold });
+    let mut recorder = MetalRecorder::new(&gpu, QueueId(0));
+    assert!(recorder.encode_cpu_label(&guest, address, 1, Some(false), || 11));
+    recorder.flush();
+    let publish = held.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let before = word.load(Ordering::Acquire);
+    publish();
+    recorder.span.finish("test held label").unwrap();
+    assert_eq!(before, 0);
+    assert_eq!(word.load(Ordering::Acquire), 11);
 }

@@ -19,6 +19,20 @@ pub trait Guest: Send + Sync {
     fn valid(&self, address: u64, bytes: u64) -> bool;
     /// The GPU clock (timestamps, clock copies), in its own ticks.
     fn gpu_clock(&self) -> u64;
+    /// A literal CP write became visible, for wait history.
+    #[cfg(target_os = "macos")]
+    fn label_written(&self, _address: u64, _value: u64, _words: usize) {}
+    #[cfg(target_os = "macos")]
+    fn would_hold_label(&self, _queue: gpu_backend::QueueId, _address: u64, _value: u64, _words: usize) -> bool {
+        false
+    }
+    #[cfg(target_os = "macos")]
+    fn publish_label(
+        &self, _queue: gpu_backend::QueueId, _address: u64, _value: u64, _words: usize, _eop: bool,
+        publish: crate::queue::Completion,
+    ) {
+        publish();
+    }
 }
 
 /// Global data share: 64 KiB the queues and shaders share.
@@ -84,6 +98,11 @@ impl<G: Guest + ?Sized> Cp<'_, G> {
         }
         for (i, &w) in words.iter().enumerate() {
             unsafe { wr32(a + 4 * i as u64, w) };
+        }
+        #[cfg(target_os = "macos")]
+        if let [low] | [low, _] = words {
+            let value = u64::from(*low) | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
+            self.guest.label_written(a, value, words.len());
         }
     }
 

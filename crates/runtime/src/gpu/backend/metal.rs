@@ -16,12 +16,25 @@ static BACKEND: std::sync::OnceLock<&'static MetalBackend> = std::sync::OnceLock
 static GPU: std::sync::OnceLock<Arc<MetalGpu>> = std::sync::OnceLock::new();
 static LAYER: AtomicUsize = AtomicUsize::new(0);
 struct Host(String);
+fn queue_name(queue: QueueId) -> String {
+    if queue.0 == 0 { "gpu-gfx".into() } else { format!("gpu-acb{:#x}", queue.0) }
+}
+
 impl Guest for Host {
     fn valid(&self, address: u64, bytes: u64) -> bool {
         super::super::cp::guest_readable(address, bytes)
     }
     fn gpu_clock(&self) -> u64 {
         super::super::cp::gpu_clock()
+    }
+    fn label_written(&self, address: u64, value: u64, words: usize) {
+        super::super::cp::metal_label_written(address, value, words);
+    }
+    fn would_hold_label(&self, queue: QueueId, address: u64, value: u64, words: usize) -> bool {
+        super::super::labelhold::metal_would_hold(&queue_name(queue), address, value, words)
+    }
+    fn publish_label(&self, queue: QueueId, address: u64, value: u64, words: usize, eop: bool, publish: backend_metal::queue::Completion) {
+        super::super::labelhold::metal_write_or_hold(&queue_name(queue), address, value, words, eop.then_some(queue.0), publish);
     }
 }
 impl MetalHost for Host {
@@ -65,7 +78,7 @@ impl MetalHost for Host {
     }
 }
 
-fn read_guest_snapshot(address: u64, bytes: &mut [u8]) -> bool {
+pub(in crate::gpu) fn read_guest_snapshot(address: u64, bytes: &mut [u8]) -> bool {
     // The recorder can hold its region lock across this call, while a
     // mapping event holds the runtime's VM lock. Yield on contention.
     let Some(mappings) = crate::mem::try_mapping_read() else { return false };
@@ -94,6 +107,7 @@ pub fn install(title: &str) -> Result<(), String> {
     let host = Arc::new(Host(title.into()));
     let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir())?);
     gpu.use_front_end_waits();
+    super::super::labelhold::enable_metal();
     gpu.set_guest_reader(read_guest_snapshot);
     #[cfg(target_arch = "aarch64")]
     gpu.set_image_write_watch(crate::platform::write_watch::stamp, crate::platform::write_watch::epoch);
@@ -166,6 +180,16 @@ pub fn flush_archive() {
 
 pub(in crate::gpu) fn front_end_wait_passes(queue: QueueId, range: GuestRange, wait: &guest_gpu::ir::Wait) -> bool {
     BACKEND.get().is_some_and(|backend| backend.front_end_wait_passes(queue, range, wait))
+}
+
+pub(in crate::gpu) fn cross_queue_promise(queue: QueueId, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<gpu_backend::Ticket> {
+    BACKEND.get()?.cross_queue_promise(queue, range, wait)
+}
+
+pub(in crate::gpu) fn submit_after(
+    queue: QueueId, list: gpu_backend::WorkList, dependencies: &gpu_backend::TicketSet,
+) -> gpu_backend::Ticket {
+    BACKEND.get().expect("Metal backend installed").submit_after(queue, list, dependencies)
 }
 
 pub(in crate::gpu) fn wait_for_label_progress() -> bool {

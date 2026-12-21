@@ -250,6 +250,17 @@ impl Archive {
         }
     }
 
+    pub fn vertex(&mut self, desc: &MTLRenderPipelineDescriptor) -> bool {
+        self.misses += 1;
+        if self.binary.addRenderPipelineFunctionsWithDescriptor_error(desc).is_ok() {
+            self.changed();
+            true
+        } else {
+            self.add_errors += 1;
+            false
+        }
+    }
+
     fn changed(&mut self) {
         self.dirty += 1;
         self.compact |= self.dir.join("pipelines.metalarc").is_file();
@@ -279,7 +290,7 @@ impl Archive {
                     fresh
                         .addComputePipelineFunctionsWithDescriptor_error(&desc)
                         .ok()?;
-                } else if kind == "mesh" {
+                } else if matches!(kind, "mesh" | "vertex") {
                     let threads = entry
                         .split_once("mesh_threads: ")?
                         .1
@@ -327,14 +338,17 @@ impl Archive {
                         .try_into()
                         .ok()?;
                     let masks = entry.split_once("masks=")?.1.parse().ok()?;
-                    let desc = draw::descriptor_for_archive(
-                        &library, threads, formats, depth, stencil, blends, masks,
-                    )
-                    .ok()?;
-                    desc.setBinaryArchives(Some(&self.binaries()));
-                    fresh
-                        .addMeshRenderPipelineFunctionsWithDescriptor_error(&desc)
-                        .ok()?;
+                    if kind == "vertex" {
+                        let desc = draw::vertex_descriptor(&library, formats, depth, stencil, blends, masks).ok()?;
+                        desc.setBinaryArchives(Some(&self.binaries()));
+                        fresh.addRenderPipelineFunctionsWithDescriptor_error(&desc).ok()?;
+                    } else {
+                        let desc = draw::descriptor_for_archive(
+                            &library, threads, formats, depth, stencil, blends, masks,
+                        ).ok()?;
+                        desc.setBinaryArchives(Some(&self.binaries()));
+                        fresh.addMeshRenderPipelineFunctionsWithDescriptor_error(&desc).ok()?;
+                    }
                 } else {
                     return None;
                 }

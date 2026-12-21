@@ -7,13 +7,116 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SurfaceKey {
+    pub address: u64,
+    pub generation: u64,
+    pub format: MTLPixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub levels: u32,
+    pub swizzle: u32,
+    pub texture_type: MTLTextureType,
+    pub first_level: usize,
+    pub first_slice: u32,
+}
+
+impl SurfaceKey {
+    fn view(view: &ImageView, generation: u64) -> Self {
+        Self {
+            address: view.address, generation, format: view.format,
+            width: view.width, height: view.height, layers: view.base_slice + view.slices,
+            levels: (view.first + view.levels) as u32, swizzle: view.sw,
+            texture_type: view.texture_type, first_level: view.first, first_slice: view.base_slice,
+        }
+    }
+
+    fn covers(self, view: Self) -> bool {
+        self.address == view.address && self.generation == view.generation
+            && self.width == view.width && self.height == view.height
+            && self.swizzle == view.swizzle && self.layers >= view.layers && self.levels >= view.levels
+            && self.first_level <= view.first_level && self.first_slice <= view.first_slice
+            && (self.texture_type == view.texture_type ||
+                matches!((self.texture_type, view.texture_type), (MTLTextureType::Type2DArray, MTLTextureType::Type2D)))
+    }
+}
+
+#[derive(Clone)]
+struct OwnedPlane {
+    range: Range<u64>,
+    cpu: Option<CopyImage>,
+    gpu: Option<Arc<GpuUpload>>,
+}
+
+impl OwnedPlane {
+    fn contains_subresource(&self, source: SurfaceKey, level: usize, slice: u32) -> bool {
+        if let Some(copy) = &self.cpu {
+            return (copy.first..copy.first + copy.levels).contains(&level)
+                && (copy.base_slice..copy.base_slice + copy.slices).contains(&slice);
+        }
+        self.gpu.as_ref().is_some_and(|copy| copy.planes.iter().any(|plane| {
+            plane.level + source.first_level == level && plane.slice as u32 + source.first_slice == slice
+        }))
+    }
+}
+
+pub(super) struct ClearedPlane {
+    pub range: Range<u64>,
+    pub address: u64,
+    pub level: usize,
+    pub slice: u32,
+    pub texel: [u8; 16],
+}
+
+struct OwnedImage {
+    texture: Texture,
+    planes: Vec<OwnedPlane>,
+    ready: Option<ImageFence>,
+    written_at: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GiveBack {
+    CpuRead,
+    DisplayRead,
+    BufferRead,
+    BufferWrite,
+    BufferOverwrite,
+    IncompatibleView,
+    AttachmentAlias,
+}
+
+impl GiveBack {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CpuRead => "give back: CPU read",
+            Self::DisplayRead => "give back: display layout",
+            Self::BufferRead => "give back: buffer read",
+            Self::BufferWrite | Self::BufferOverwrite => "give back: partial buffer write",
+            Self::IncompatibleView => "give back: incompatible view",
+            Self::AttachmentAlias => "give back: incompatible attachment",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
-    textures: HashMap<([u32; 8], u64, u32, bool), (Texture, Option<Texture>)>,
+    frame: u64,
+    write_generation: u64,
+    depth_views: HashMap<SurfaceKey, (u64, Texture, ImageFence)>,
+    uploaded: HashMap<u64, ImageFence>,
+    pending_attachment_clears: Vec<ClearedPlane>,
+    owned: BTreeMap<u64, HashMap<SurfaceKey, OwnedImage>>,
+    longest_owned_range: u64,
+    aliases: HashMap<(u64, MTLPixelFormat, MTLTextureType, usize, usize, u32, u32), Texture>,
+    textures: HashMap<SurfaceKey, CachedTexture>,
     views: HashMap<([u32; 8], u32, bool, bool), Arc<(ImageView, Vec<ImagePart>)>>,
     sparse_reads: HashMap<([u32; 8], u32, bool), SparseRead>,
     fragmented: HashMap<([u32; 8], u32, bool, bool), FragmentedImage>,
-    resident: HashMap<u64, HashMap<Option<usize>, Arc<Resident>>>,
+    resident: HashMap<(u64, Option<usize>), Arc<Resident>>,
+    resident_by_address: BTreeMap<u64, Vec<(u64, Option<usize>)>>,
+    longest_resident_range: u64,
     transfers: HashMap<(u64, bool), Arc<GpuUpload>>,
     transfer_bytes: usize,
     pub(super) residency_hits: u64,
@@ -28,17 +131,125 @@ pub(super) struct Cache {
     samplers: HashMap<([u32; 4], bool), [Sampler; 2]>,
 }
 
+fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn renderable(format: MTLPixelFormat) -> bool {
+    use MTLPixelFormat as F;
+    matches!(format,
+        F::R8Unorm | F::R8Uint | F::R8Sint | F::R16Unorm | F::R16Float | F::R16Uint | F::R16Sint |
+        F::R32Float | F::R32Uint | F::R32Sint | F::RG8Unorm | F::RG16Float | F::RG32Float |
+        F::RGBA8Unorm | F::RGBA8Unorm_sRGB | F::RGBA8Uint | F::RGBA8Sint |
+        F::BGRA8Unorm | F::BGRA8Unorm_sRGB | F::RGB10A2Unorm | F::RG11B10Float |
+        F::RGBA16Float | F::RGBA16Uint | F::RGBA16Sint | F::RGBA32Float | F::RGBA32Uint | F::RGBA32Sint)
+}
+
+pub(super) fn target_storage(format: MTLPixelFormat) -> bool {
+    use MTLPixelFormat as F;
+    renderable(format) && !matches!(format, F::RGBA8Unorm_sRGB | F::BGRA8Unorm_sRGB)
+}
+
+fn view_formats(a: MTLPixelFormat, b: MTLPixelFormat) -> bool {
+    use MTLPixelFormat as F;
+    a == b || [
+        &[F::RGBA8Unorm, F::RGBA8Unorm_sRGB, F::RGBA8Snorm, F::RGBA8Uint, F::RGBA8Sint][..],
+        &[F::R32Float, F::R32Uint, F::R32Sint],
+        &[F::R16Float, F::R16Unorm, F::R16Snorm, F::R16Uint, F::R16Sint],
+        &[F::R8Unorm, F::R8Snorm, F::R8Uint, F::R8Sint],
+        &[F::BGRA8Unorm, F::BGRA8Unorm_sRGB],
+    ].iter().any(|group| group.contains(&a) && group.contains(&b))
+}
+
 fn resource_id(texture: &Texture) -> u64 {
     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) }
 }
 
-struct Resident {
+#[derive(Clone, Default)]
+pub(super) struct BufferPlan {
+    pub(super) resources: Arc<[rdna::analysis::Resource]>,
+    pub(super) untracked_accesses: bool,
+    pub(super) untracked_writes: bool,
+}
+
+pub(super) fn buffer_resources(code: &[u32], user_sgprs: u16, base: u16) -> BufferPlan {
+    use rdna::{Enc, analysis::ResKind};
+    let Ok(program) = rdna::decode_program(code) else {
+        return BufferPlan { untracked_accesses: true, untracked_writes: true, ..Default::default() };
+    };
+    let mut plan = rdna::analysis::analyze(&program, user_sgprs, base);
+    let mut buffers = BufferPlan::default();
+    for i in &program {
+        if matches!(i.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Global | Enc::Flat)
+            && !plan.inst_res.contains_key(&i.pc)
+        {
+            buffers.untracked_accesses = true;
+            buffers.untracked_writes |= i.base_name().is_none_or(|name| !name.contains("_load"));
+        }
+    }
+    buffers.resources = std::mem::take(&mut plan.resources).into_iter()
+        .filter(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)).collect();
+    buffers
+}
+
+pub(super) struct BufferAccess {
+    pub(super) range: Range<u64>,
+    pub(super) read: bool,
+    pub(super) written: bool,
+    pub(super) sized: bool,
+}
+
+pub(super) fn buffer_ranges(
+    plan: &BufferPlan, regions: &Regions, user: &[u32], code_base: u64,
+) -> Vec<BufferAccess> {
+    use rdna::analysis::ResKind;
+    let mut resolver = Resolver { regions, user, code_base };
+    plan.resources.iter().filter_map(|resource| {
+        let (address, length) = match resource.kind {
+            ResKind::Buffer => {
+                let [lo, hi, records, _] = resolver.resolve(&resource.dwords).ok()?;
+                let address = u64::from(lo) | (u64::from(hi & 0xffff) << 32);
+                let stride = u64::from((hi >> 16) & 0x3fff);
+                (address, u64::from(records) * stride.max(1))
+            }
+            ResKind::Global => {
+                let [lo, hi] = resolver.resolve(&resource.dwords).ok()?;
+                let address = u64::from(lo) | (u64::from(hi) << 32);
+                let length = resource.extent.map(u64::from).or_else(|| {
+                    let (base, region) = regions.find(address, 1)?;
+                    Some(region.size - (address - base))
+                })?;
+                (address, length)
+            }
+            _ => return None,
+        };
+        (address != 0 && length != 0).then_some(BufferAccess {
+            range: address..address.saturating_add(length), read: resource.read, written: resource.written,
+            sized: !resource.runtime && !resource.open
+                && resource.dwords.iter().all(|word| matches!(word,
+                    rdna::analysis::Prov::Const(_) | rdna::analysis::Prov::User(_)))
+                && (resource.kind == ResKind::Buffer || resource.extent.is_some()),
+        })
+    }).collect()
+}
+
+struct CachedTexture {
+    range: Range<u64>,
+    texture: Texture,
+    staging: Option<Texture>,
+}
+
+pub(super) struct Resident {
     range: Range<u64>,
     epoch: Option<u64>,
     debug_fingerprint: Option<u64>,
     consecutive_changes: AtomicU8,
     rearm_after: u8,
     encoded: AtomicBool,
+    hashes: Vec<u64>,
+    borrowed: bool,
+    checked_frame: AtomicU64,
+    cause: &'static str,
 }
 
 struct FragmentedImage {
@@ -374,10 +585,24 @@ pub(super) struct CopyImage {
     pub(super) alpha: u32,
     pub(super) clear: Option<[u8; 16]>,
     pub(super) written: bool,
-    pub(super) initial: Vec<Vec<u8>>,
 }
 
 impl CopyImage {
+    fn fresh_staging(&self, device: &Device) -> Result<Texture, String> {
+        let desc = MTLTextureDescriptor::new();
+        unsafe {
+            desc.setPixelFormat(self.staging.pixelFormat());
+            desc.setWidth(self.staging.width());
+            desc.setHeight(self.staging.height());
+            desc.setDepth(self.staging.depth());
+            desc.setTextureType(self.staging.textureType());
+            desc.setMipmapLevelCount(self.staging.mipmapLevelCount());
+            desc.setArrayLength(self.staging.arrayLength());
+        }
+        desc.setStorageMode(MTLStorageMode::Shared);
+        device.newTextureWithDescriptor(&desc).ok_or_else(|| "image staging allocation".into())
+    }
+
     pub(super) fn gpu_upload(&self, device: &Device, pipeline: &OnceLock<Option<Pipeline>>) -> Option<Arc<GpuUpload>> {
         let base = &self.layout.mips[self.first];
         let bytes = base.width as usize * base.height as usize * self.bytes * self.slices as usize;
@@ -478,15 +703,7 @@ impl CopyImage {
                                     .as_mut_ptr()
                                     .add(y * row + x * metal_bytes);
                                 if download {
-                                    // Preserve unrelated CPU/buffer writes and padding:
-                                    // only a texel changed by the texture is copied back.
-                                    let at = y * row + x * metal_bytes;
-                                    if data[at..at + BYTES]
-                                        != self.initial[level * self.slices as usize + slice as usize]
-                                            [at..at + BYTES]
-                                    {
-                                        std::ptr::copy_nonoverlapping(packed, guest_base.add(guest_offset), BYTES);
-                                    }
+                                    std::ptr::copy_nonoverlapping(packed, guest_base.add(guest_offset), BYTES);
                                 } else {
                                     std::ptr::copy_nonoverlapping(input.add(guest_offset), packed, BYTES);
                                     if BYTES == 12 {
@@ -508,9 +725,6 @@ impl CopyImage {
                             );
                     }
                 }
-                if !download && self.written {
-                    self.initial.push(data);
-                }
             }
         }
     }
@@ -524,19 +738,18 @@ fn layout_pipeline(device: &Device, pipeline: &OnceLock<Option<Pipeline>>) -> Op
                 // Use equal-width types so comparison preserves NaN payloads
                 // and padding and never invokes float conversions.
                 #define TRANSFER(T, equal) { \
-                    device T& before = *reinterpret_cast<device T*>(initial + packed); \
+                    device T& packed_texel = *reinterpret_cast<device T*>(linear + packed); \
                     device T* tile = reinterpret_cast<device T*>(address); \
-                    if (!writeback) { before = address ? *tile : T(0); } \
+                    if (!writeback) { packed_texel = address ? *tile : T(0); } \
                     else if (address) { \
-                        T after = *reinterpret_cast<device const T*>(result + packed); \
+                        T before = *tile, after = packed_texel; \
                         if (!(equal)) *tile = after; \
                     } \
                 }
                 kernel void detile(device uchar* guest [[buffer(0)]],
-                                   device uchar* initial [[buffer(1)]],
+                                   device uchar* linear [[buffer(1)]],
                                    device const ulong2* offsets [[buffer(2)]],
                                    constant uint4& shape [[buffer(3)]],
-                                   device const uchar* result [[buffer(4)]],
                                    constant uint& writeback [[buffer(5)]],
                                    device const ulong* spans [[buffer(6)]],
                                    constant uint& count [[buffer(7)]],
@@ -613,7 +826,7 @@ pub(super) struct GpuUpload {
     texture: Texture,
     offsets: Buffer,
     linear: Buffer,
-    result: Option<Buffer>,
+    written: bool,
     pipeline: Pipeline,
     planes: Vec<TransferPlane>,
     backing: Option<FragmentedBacking>,
@@ -649,25 +862,20 @@ impl GpuUpload {
             )
         }?;
         let linear = device.newBufferWithLength_options(length, MTLResourceOptions::StorageModePrivate)?;
-        let result = if written {
-            Some(device.newBufferWithLength_options(length, MTLResourceOptions::StorageModePrivate)?)
-        } else {
-            None
-        };
         Some(Arc::new(Self {
-            source, offset, texture, offsets, linear, result, pipeline, planes, backing: None,
+            source, offset, texture, offsets, linear, written, pipeline, planes, backing: None,
         }))
     }
 
     pub(super) fn scratch_bytes(&self) -> usize {
-        self.offsets.length() + self.linear.length() + self.result.as_ref().map_or(0, |buffer| buffer.length())
+        self.offsets.length() + self.linear.length()
     }
 
     fn select(self: Arc<Self>, planes: &[usize]) -> Arc<Self> {
         if planes.len() == self.planes.len() {
             return self;
         }
-        debug_assert!(self.result.is_none());
+        debug_assert!(!self.written);
         Arc::new(Self {
             planes: planes.iter().map(|&index| self.planes[index].clone()).collect(),
             ..(*self).clone()
@@ -697,9 +905,6 @@ impl GpuUpload {
                 encoder.setBuffer_offset_atIndex(Some(&self.linear), plane.packed, 1);
                 encoder.setBuffer_offset_atIndex(Some(&self.offsets), plane.offsets, 2);
                 encoder.setBytes_length_atIndex(NonNull::from(&plane.shape).cast(), 16, 3);
-                encoder.setBuffer_offset_atIndex(
-                    Some(self.result.as_ref().unwrap_or(&self.linear)), plane.packed, 4,
-                );
             }
             encoder.dispatchThreads_threadsPerThreadgroup(
                 size([plane.shape[0], plane.shape[1], 1]),
@@ -716,7 +921,7 @@ impl GpuUpload {
                 if writeback {
                     encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                         &self.texture, plane.slice, plane.level, plane.origin, plane.texture_size,
-                        self.result.as_ref().unwrap(), plane.packed, row, bytes,
+                        &self.linear, plane.packed, row, bytes,
                     );
                 } else {
                     encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -840,7 +1045,7 @@ pub(super) fn blit_staged(
     sparse: &[Arc<[SparseUpload]>],
     download: bool,
 ) -> u64 {
-    let transfers = || uploads.iter().filter(|u| !download || u.result.is_some());
+    let transfers = || uploads.iter().filter(|u| !download || u.written);
     let sparse = if download { &[] } else { sparse };
     let count = transfers().count() + sparse.iter().map(|mips| mips.len()).sum::<usize>();
     if count == 0 && !copies.iter().any(|copy| !download || copy.written) {
@@ -917,9 +1122,16 @@ pub(super) struct Bound {
     gpu_uploads: Vec<Arc<GpuUpload>>,
     sparse_uploads: Vec<Arc<[SparseUpload]>>,
     refilled: Vec<Arc<Resident>>,
+    writes: Vec<(SurfaceKey, Range<u64>, Texture, Option<CopyImage>, Option<Arc<GpuUpload>>)>,
+    written_owners: Vec<SurfaceKey>,
     ranges: Vec<(ImagePart, MTLResourceID, bool, bool)>,
 }
 impl Bound {
+    #[cfg(test)]
+    pub(super) fn texture_for_test(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.textures[0].0
+    }
+
     pub fn bind(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         for buffer in &self.descriptors {
             encoder.useResource_usage(ProtocolObject::from_ref(&**buffer), MTLResourceUsage::Read);
@@ -938,12 +1150,7 @@ impl Bound {
             encoder.setBuffer_offset_atIndex(Some(&self.table), 0, shader_msl::IMAGE_BUFFER);
         }
     }
-    pub fn bind_render(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, mesh: bool) {
-        let stages = if mesh {
-            MTLRenderStages::Mesh
-        } else {
-            MTLRenderStages::Fragment
-        };
+    pub fn bind_render(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, stages: MTLRenderStages) {
         for buffer in &self.descriptors {
             encoder.useResource_usage_stages(
                 ProtocolObject::from_ref(&**buffer),
@@ -963,7 +1170,9 @@ impl Bound {
             );
         }
         unsafe {
-            if mesh {
+            if stages == MTLRenderStages::Vertex {
+                encoder.setVertexBuffer_offset_atIndex(Some(&self.table), 0, shader_msl::IMAGE_BUFFER);
+            } else if stages == MTLRenderStages::Mesh {
                 encoder.setMeshBuffer_offset_atIndex(
                     Some(&self.table),
                     0,
@@ -996,8 +1205,8 @@ impl Bound {
         })
     }
 
-    pub fn written_ranges(&self) -> impl Iterator<Item = &Range<u64>> {
-        self.ranges.iter().filter_map(|(part, _, written, _)| written.then_some(&part.bytes))
+    pub fn guest_written_ranges(&self) -> impl Iterator<Item = &Range<u64>> {
+        self.ranges.iter().filter_map(|(part, _, written, private)| (*written && !*private).then_some(&part.bytes))
     }
 
     pub fn invalidate_refills(&self) {
@@ -1016,25 +1225,38 @@ impl Bound {
         uploads
     }
 
+    pub(super) fn store(&mut self, cache: &mut Cache, mut span: Option<&mut Span>) {
+        for (key, range, texture, cpu, gpu) in self.writes.drain(..) {
+            let ready = span.as_deref_mut().map(Span::mark_image_write);
+            cache.own(key, range, texture, cpu, gpu, ready);
+        }
+        for key in self.written_owners.drain(..) {
+            if let Some(image) = cache.owned.get_mut(&key.address).and_then(|surfaces| surfaces.get_mut(&key)) {
+                image.ready = span.as_deref_mut().map(Span::mark_image_write);
+                cache.write_generation += 1;
+                image.written_at = cache.write_generation;
+            }
+        }
+    }
+
+    pub(super) fn count_uploads(&self, counts: &mut Counts) {
+        let mut recorded = 0;
+        for entry in &self.refilled {
+            *counts.image_copies.entry(entry.cause).or_default() += 1;
+            recorded += 1;
+        }
+        let transfers = self.copies.len() + self.gpu_uploads.iter().map(|upload| upload.planes.len()).sum::<usize>()
+            + self.sparse_uploads.iter().map(|uploads| uploads.len()).sum::<usize>();
+        if transfers > recorded {
+            *counts.image_copies.entry("upload: uncached image").or_default() += (transfers - recorded) as u64;
+        }
+    }
+
     pub fn needs_upload(&self) -> bool {
         !self.copies.is_empty() || !self.gpu_uploads.is_empty() || !self.sparse_uploads.is_empty()
     }
 
-    pub fn needs_download(&self) -> bool {
-        self.needs_cpu_writeback() || self.gpu_uploads.iter().any(|upload| upload.result.is_some())
-    }
 
-    pub fn needs_cpu_writeback(&self) -> bool {
-        self.copies.iter().any(|copy| copy.written)
-    }
-
-    pub fn download(mut self) {
-        for c in &mut self.copies {
-            if c.written {
-                c.transfer(true);
-            }
-        }
-    }
 }
 
 pub(super) struct ImageView {
@@ -1357,42 +1579,438 @@ pub(super) fn direct_bindings(bindings: &[shader_msl::ImageBinding]) -> bool {
 }
 
 impl Cache {
-    pub fn clear_textures(&mut self) {
-        self.textures.clear();
-        self.sparse_reads.clear();
-        self.fragmented.clear();
-        self.resident.clear();
-        self.transfers.clear();
-        self.transfer_bytes = 0;
-        self.argument_tables.clear();
-        self.descriptor_tables.0.clear();
-        self.descriptor_buffers.clear();
+    pub(super) fn next_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.uploaded.retain(|_, fence| fence.event.signaledValue() < fence.value);
+    }
+
+    pub(super) fn attachment_load(
+        &mut self, span: &mut Span, regions: &Regions, texture: &Texture,
+        range: &Range<u64>, level: usize, slice: usize,
+    ) -> Option<Arc<Resident>> {
+        let bytes = range.end - range.start;
+        let (base, region) = regions.find(range.start, bytes)?;
+        let backing = ((range.start - base) as usize, &region.buffer);
+        span.clear_completed_writes();
+        let borrowed = span.cp_writes.iter().any(|write| overlaps(write, range));
+        let plane = level * texture.arrayLength() + slice;
+        let id = (resource_id(texture), Some(plane));
+        self.resident_read(regions.image_write_watch, id, range.start,
+            [(range.start, bytes as usize, Some(backing))], borrowed)
+    }
+
+    pub(super) fn attachment_loaded(&mut self, span: &mut Span, texture: &Texture, entry: &Resident) {
+        self.uploaded.insert(resource_id(texture), span.mark_image_write());
+        entry.encoded.store(true, Ordering::Relaxed);
+        *span.counts.lock().unwrap().image_copies.entry("upload: attachment load").or_default() += 1;
+    }
+
+    pub(super) fn encode_uploads(&mut self, span: &mut Span, bound: &Bound) {
+        if !bound.needs_upload() {
+            return;
+        }
+        span.end_encoding();
+        span.gpu_detile_uploads += bound.blit(span.command_buffer(GpuPurpose::Upload), false);
+        let fence = span.mark_image_write();
+        for texture in bound.copies.iter().map(|copy| &copy.texture)
+            .chain(bound.gpu_uploads.iter().map(|copy| &copy.texture))
+            .chain(bound.sparse_uploads.iter().flat_map(|uploads| uploads.iter().map(|upload| &upload.texture)))
+        {
+            self.uploaded.insert(resource_id(texture), fence.clone());
+        }
+        bound.count_uploads(&mut span.counts.lock().unwrap());
+    }
+
+    fn upload_dependency(&self, id: u64) -> Option<&ImageFence> {
+        self.uploaded.get(&id).filter(|fence| fence.event.signaledValue() < fence.value)
+    }
+
+    pub(super) fn wait_for_upload(&self, span: &mut Span, texture: &Texture) -> Result<(), String> {
+        if let Some(fence) = self.upload_dependency(resource_id(texture)) {
+            span.wait_for_image(fence)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_buffers(&mut self, span: &mut Span, accesses: &[BufferAccess]) -> Result<(), String> {
+        for access in accesses {
+            let cause = if access.read { GiveBack::BufferRead } else if access.written {
+                GiveBack::BufferWrite
+            } else {
+                continue;
+            };
+            self.give_back(span, &access.range, cause)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn buffer_writes(&mut self, span: &mut Span, accesses: &[BufferAccess]) {
+        for access in accesses.iter().filter(|access| access.written) {
+            span.cp_write(access.range.clone());
+            self.guest_write(&access.range);
+        }
+    }
+
+    pub(super) fn own(
+        &mut self, key: SurfaceKey, range: Range<u64>, texture: Texture,
+        cpu: Option<CopyImage>, gpu: Option<Arc<GpuUpload>>, ready: Option<ImageFence>,
+    ) {
+        if cpu.is_none() && gpu.is_none() {
+            return;
+        }
+        self.longest_owned_range = self.longest_owned_range.max(range.end - key.address);
+        self.write_generation += 1;
+        let image = self.owned.entry(key.address).or_default().entry(key)
+            .or_insert_with(|| OwnedImage { texture, planes: Vec::new(), ready: None, written_at: 0 });
+        image.ready = ready;
+        image.written_at = self.write_generation;
+        if let Some(plane) = image.planes.iter_mut().find(|plane| {
+            plane.range == range && plane.cpu.as_ref().and_then(|copy| copy.attachment_plane.map(|p| p.level))
+                == cpu.as_ref().and_then(|copy| copy.attachment_plane.map(|p| p.level))
+                && plane.gpu.as_ref().map(|copy| (copy.planes[0].level, copy.planes[0].slice))
+                    == gpu.as_ref().map(|copy| (copy.planes[0].level, copy.planes[0].slice))
+        }) {
+            *plane = OwnedPlane { range, cpu, gpu };
+        } else {
+            image.planes.push(OwnedPlane { range, cpu, gpu });
+        }
+    }
+
+    fn owned_view(&mut self, key: SurfaceKey, view: &ImageView, parts: &[ImagePart], written: bool) -> Option<(Texture, Option<ImageFence>, Option<SurfaceKey>)> {
+        let images = self.owned.get(&key.address)?;
+        let (source, image) = images.iter().filter(|(source, image)| {
+            source.covers(key)
+                && (!written || image.texture.usage().contains(MTLTextureUsage::ShaderWrite))
+                && parts.iter().enumerate().all(|(index, part)| {
+                    let level = view.first + index / view.slices as usize;
+                    let slice = view.base_slice + index as u32 % view.slices;
+                    image.planes.iter().any(|plane| plane.range.start <= part.bytes.start
+                        && plane.range.end >= part.bytes.end && plane.contains_subresource(**source, level, slice))
+                })
+        }).max_by_key(|(source, image)| (source.format == key.format, image.written_at))?;
+        let texture = &image.texture;
+        let written_owner = written.then_some(*source);
+        let first = view.first - source.first_level;
+        let first_slice = view.base_slice - source.first_slice;
+        if texture.pixelFormat() == key.format && texture.textureType() == key.texture_type
+            && first == 0 && first_slice == 0 && texture.mipmapLevelCount() == view.levels
+            && (view.volume || texture.arrayLength() == view.slices as usize)
+        {
+            return Some((texture.clone(), image.ready.clone(), written_owner));
+        }
+        let alias = (resource_id(texture), key.format, key.texture_type, first,
+            view.levels, first_slice, view.slices);
+        if let Some(texture) = self.aliases.get(&alias) {
+            return Some((texture.clone(), image.ready.clone(), written_owner));
+        }
+        if !view_formats(texture.pixelFormat(), key.format) || view.volume {
+            return None;
+        }
+        let result = unsafe {
+            texture.newTextureViewWithPixelFormat_textureType_levels_slices(
+                key.format, key.texture_type, objc2_foundation::NSRange::new(first, view.levels),
+                objc2_foundation::NSRange::new(first_slice as usize, view.slices as usize),
+            )
+        }?;
+        self.aliases.insert(alias, result.clone());
+        Some((result, image.ready.clone(), written_owner))
+    }
+
+    fn depth_view(
+        &mut self, span: Option<&mut Span>, device: &Device, key: SurfaceKey,
+        view: &ImageView, access: ImageAccess,
+    ) -> Result<Option<(Texture, Option<ImageFence>, Option<SurfaceKey>)>, String> {
+        use MTLPixelFormat as F;
+        let source_format = match key.format {
+            F::R32Float => F::Depth32Float,
+            F::R16Unorm => F::Depth16Unorm,
+            _ => return Ok(None),
+        };
+        // A depth image and its color alias have the same sample footprint.
+        // The formats use different Metal aspects, so copy in queue order.
+        if view.texture_type != MTLTextureType::Type2D || view.levels != 1 || view.first != 0 {
+            return Ok(None);
+        }
+        let Some(surfaces) = self.owned.get(&key.address) else { return Ok(None) };
+        let Some(image) = surfaces.iter().filter(|(source, image)| {
+            source.format == source_format && source.generation == key.generation
+                && (source.width, source.height) == (key.width, key.height)
+                && source.texture_type == key.texture_type
+                && image.planes.iter().any(|plane| {
+                    plane.cpu.as_ref().is_some_and(|copy| copy.first == 0)
+                        || plane.gpu.as_ref().is_some_and(|copy| copy.planes.iter().any(|plane| plane.level == 0))
+                })
+        }).map(|(_, image)| image).max_by_key(|image| image.written_at) else { return Ok(None) };
+        if surfaces.get(&key).is_some_and(|color| color.written_at > image.written_at) {
+            return Ok(None);
+        }
+        let version = image.written_at;
+        if let Some((_, texture, ready)) = self.depth_views.get(&key).filter(|(stamp, _, _)| *stamp == version) {
+            return Ok(Some((texture.clone(), Some(ready.clone()), None)));
+        }
+        let Some(span) = span.filter(|_| access != ImageAccess::Linear) else { return Ok(None) };
+        if let Some(ready) = &image.ready {
+            span.wait_for_image(ready)?;
+        }
+        span.end_encoding();
+        let row = (view.width as usize * view.bytes).next_multiple_of(256);
+        let bytes = row * view.height as usize;
+        let scratch = device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModePrivate)
+            .ok_or("depth alias buffer")?;
+        let desc = view.descriptor();
+        desc.setStorageMode(MTLStorageMode::Private);
+        let texture = device.newTextureWithDescriptor(&desc).ok_or("depth alias texture")?;
+        let blit = span.command_buffer(GpuPurpose::ImageAlias).blitCommandEncoder().ok_or("depth alias encoder")?;
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let extent = size([view.width, view.height, 1]);
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &image.texture, 0, 0, origin, extent, &scratch, 0, row, bytes,
+            );
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &scratch, 0, row, bytes, extent, &texture, 0, 0, origin,
+            );
+        }
+        blit.endEncoding();
+        let ready = span.mark_image_write();
+        if self.depth_views.len() >= 128 { self.depth_views.clear(); }
+        self.depth_views.insert(key, (version, texture.clone(), ready.clone()));
+        *span.counts.lock().unwrap().image_copies.entry("alias: depth view").or_default() += 1;
+        Ok(Some((texture, Some(ready), None)))
+    }
+
+    pub(super) fn overlaps_owned(&self, range: &Range<u64>) -> bool {
+        self.owned.range(range.start.saturating_sub(self.longest_owned_range)..range.end).any(|(_, images)| images.values().any(|image| {
+            image.planes.iter().any(|plane| overlaps(&plane.range, range))
+        }))
+    }
+
+    pub(super) fn give_back(&mut self, span: &mut Span, range: &Range<u64>, cause: GiveBack) -> Result<(), String> {
+        if !self.overlaps_owned(range) {
+            return Ok(());
+        }
+        span.end_pass()?;
+        span.end_encoding();
+        let mut cpu = Vec::new();
+        let mut gpu = Vec::new();
+        let mut invalidate = Vec::new();
+        let mut dependencies = Vec::new();
+        self.owned.retain(|_, images| {
+            images.retain(|_, image| {
+                image.planes.retain(|plane| {
+                    if !overlaps(&plane.range, range) {
+                        return true;
+                    }
+                    if !matches!(cause, GiveBack::BufferOverwrite)
+                        || range.start > plane.range.start || range.end < plane.range.end
+                    {
+                        cpu.extend(plane.cpu.clone());
+                        gpu.extend(plane.gpu.clone());
+                        dependencies.extend(image.ready.clone());
+                    }
+                    invalidate.push(plane.range.clone());
+                    false
+                });
+                !image.planes.is_empty()
+            });
+            !images.is_empty()
+        });
+        self.aliases.clear();
+        for dependency in dependencies {
+            span.wait_for_image(&dependency)?;
+        }
+        if !cpu.is_empty() || !gpu.is_empty() {
+            blit_staged(span.command_buffer(GpuPurpose::Writeback), &cpu, &gpu, &[], true);
+        }
+        if !cpu.is_empty() {
+            span.finish_buffer(cause.label())?;
+            for mut copy in cpu.iter().cloned() {
+                copy.transfer(true);
+            }
+        }
+        for range in invalidate {
+            if cpu.is_empty() && !gpu.is_empty() {
+                span.cp_write(range.clone());
+            }
+            self.invalidate(&range);
+        }
+        *span.counts.lock().unwrap().image_copies.entry(cause.label()).or_default() += (cpu.len() + gpu.len()) as u64;
+        Ok(())
+    }
+
+    pub(super) fn display_image(
+        &self, address: u64, generation: u64, width: u32, height: u32, swizzle: u32,
+    ) -> Option<(Texture, Option<ImageFence>, bool)> {
+        use MTLPixelFormat as F;
+        let (key, image) = self.owned.get(&address)?.iter().filter(|(key, image)| {
+            key.generation == generation && (key.width, key.height) == (width, height)
+                && matches!(key.format, F::RGBA8Unorm | F::RGBA8Unorm_sRGB | F::BGRA8Unorm | F::BGRA8Unorm_sRGB | F::RGB10A2Unorm)
+                && key.texture_type == MTLTextureType::Type2D && key.first_level == 0 && image.planes.iter().any(|plane| {
+                    plane.cpu.as_ref().is_some_and(|copy| copy.first == 0)
+                        || plane.gpu.as_ref().is_some_and(|copy| copy.planes.iter().any(|plane| plane.level == 0))
+                })
+        }).max_by_key(|(key, image)| (key.swizzle == swizzle, image.written_at))?;
+        let texture = match key.format {
+            F::RGBA8Unorm_sRGB => image.texture.newTextureViewWithPixelFormat(F::RGBA8Unorm)?,
+            F::BGRA8Unorm_sRGB => image.texture.newTextureViewWithPixelFormat(F::BGRA8Unorm)?,
+            _ => image.texture.clone(),
+        };
+        let native_bgra = texture.pixelFormat() == F::BGRA8Unorm;
+        Some((texture, image.ready.clone(), native_bgra))
+    }
+
+    pub(super) fn render_texture(&self, key: SurfaceKey) -> Option<Texture> {
+        let image = self.textures.get(&key)?;
+        image.texture.usage().contains(MTLTextureUsage::RenderTarget).then(|| image.texture.clone())
+    }
+
+    pub(super) fn owned_attachment(
+        &self, key: SurfaceKey, range: &Range<u64>, level: usize, slice: usize,
+    ) -> Option<(Texture, Option<CopyImage>, Option<Arc<GpuUpload>>, Option<ImageFence>)> {
+        let image = self.owned.get(&key.address)?.get(&key)?;
+        let plane = image.planes.iter().find(|plane| {
+            plane.range == *range && (plane.cpu.as_ref().and_then(|copy| copy.attachment_plane)
+                .is_some_and(|p| (p.level, p.slice) == (level, slice))
+                || plane.gpu.as_ref().is_some_and(|copy| {
+                    copy.planes.len() == 1 && (copy.planes[0].level, copy.planes[0].slice) == (level, slice)
+                }))
+        })?;
+        Some((image.texture.clone(), plane.cpu.clone(), plane.gpu.clone(), image.ready.clone()))
+    }
+
+    pub(super) fn guest_write(&mut self, range: &Range<u64>) {
+        self.invalidate(range);
+        self.pending_attachment_clears.retain(|clear| !overlaps(&clear.range, range));
+        self.depth_views.retain(|key, _| !range.contains(&key.address));
+        if !self.overlaps_owned(range) { return; }
+        self.owned.retain(|_, images| {
+            images.retain(|_, image| {
+                image.planes.retain(|plane| !overlaps(&plane.range, range));
+                !image.planes.is_empty()
+            });
+            !images.is_empty()
+        });
+    }
+
+    pub(super) fn metadata_clears(&mut self, regions: &Regions) {
+        let mut clears = regions.image_clears.borrow_mut();
+        for clear in clears.iter() {
+            self.guest_write(&clear.range);
+        }
+        if self.pending_attachment_clears.len() + clears.len() > 4096 {
+            self.pending_attachment_clears.clear();
+        }
+        self.pending_attachment_clears.append(&mut clears);
+    }
+
+    pub(super) fn take_attachment_clear(&mut self, address: u64, range: &Range<u64>, level: usize, slice: u32) -> Option<[u8; 16]> {
+        let index = self.pending_attachment_clears.iter().position(|clear| {
+            clear.address == address && clear.range == *range && clear.level == level && clear.slice == slice
+        })?;
+        Some(self.pending_attachment_clears.swap_remove(index).texel)
+    }
+
+    pub(super) fn forget_mapping(&mut self, range: &Range<u64>) {
+        self.guest_write(range);
+        let mut evicted = std::collections::HashSet::new();
+        self.textures.retain(|_, image| {
+            let keep = !overlaps(&image.range, range);
+            if !keep { evicted.insert(resource_id(&image.texture)); }
+            keep
+        });
+        self.sparse_reads.retain(|_, image| {
+            let keep = image.sources.iter().flatten().all(|source| !range.contains(&source.0));
+            if !keep { evicted.insert(resource_id(&image.texture)); }
+            keep
+        });
+        self.fragmented.retain(|_, image| {
+            let keep = image.spans.iter().all(|&(start, end, _, _)| !overlaps(&(start..end), range));
+            if !keep { evicted.insert(resource_id(&image.upload.texture)); }
+            keep
+        });
+        self.transfers.retain(|(id, _), transfer| {
+            if evicted.contains(id) {
+                self.transfer_bytes -= transfer.scratch_bytes();
+                false
+            } else {
+                true
+            }
+        });
+        self.aliases.retain(|(id, ..), _| !evicted.contains(id));
     }
 
     pub fn invalidate(&mut self, range: &Range<u64>) {
         self.descriptor_tables.invalidate(range);
-        self.resident.retain(|_, parts| {
-            parts.retain(|_, entry| entry.range.start >= range.end || range.start >= entry.range.end);
-            !parts.is_empty()
-        });
+        let earliest = range.start.saturating_sub(self.longest_resident_range);
+        let dirty: Vec<_> = self.resident_by_address.range(earliest..range.end)
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .filter(|id| overlaps(&self.resident[id].range, range))
+            .collect();
+        for id in dirty {
+            self.remove_residency(id);
+        }
     }
 
-    /// Unwatched ranges must prepare again. Watch generations are shared by
-    /// all views of the same page and each queue remembers its own snapshot.
+    fn remove_residency(&mut self, id: (u64, Option<usize>)) {
+        if let Some(entry) = self.resident.remove(&id)
+            && let Some(ids) = self.resident_by_address.get_mut(&entry.range.start)
+        {
+            ids.retain(|&other| other != id);
+            if ids.is_empty() { self.resident_by_address.remove(&entry.range.start); }
+        }
+    }
+
+    fn remove_texture_residency(&mut self, texture: u64) {
+        let ids: Vec<_> = self.resident.keys().copied().filter(|&(id, _)| id == texture).collect();
+        for id in ids {
+            self.remove_residency(id);
+        }
+    }
+
+    /// Check the watch generation or one slice of the page hashes for each
+    /// selected plane. A changed plane is uploaded as a unit.
     fn resident_read<'a>(
         &mut self,
         watch: Option<ImageWriteWatch>,
         id: (u64, Option<usize>),
         address: u64,
         sources: impl IntoIterator<Item = (u64, usize, Option<(usize, &'a Buffer)>)>,
+        borrowed: bool,
     ) -> Option<Arc<Resident>> {
         static DEBUG_HASH: OnceLock<bool> = OnceLock::new();
         let debug = *DEBUG_HASH.get_or_init(|| std::env::var_os("DS_METAL_CHECK_WRITE_WATCH").is_some());
         let started = debug.then(Instant::now);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        let parts = self.resident.entry(id.0).or_default();
-        let old = parts.get(&id.1);
+        let old = self.resident.get(&id);
+        // A queued GPU fill cannot supply a CPU hash at record time.
+        // Watching that borrowed range lets it keep its ordered upload
+        // through retirement until an actual CPU store is reported.
+        let was_borrowed = old.is_some_and(|entry| entry.borrowed);
+        let watch = watch.filter(|watch| watch.texture_refresh || debug || borrowed || was_borrowed);
+        if watch.is_none() && !borrowed && old.is_some_and(|entry| !entry.hashes.is_empty()
+            && entry.checked_frame.load(Ordering::Relaxed) == self.frame && entry.encoded.load(Ordering::Relaxed))
+        {
+            self.residency_hits += 1;
+            return None;
+        }
+        if borrowed && old.is_some_and(|entry| entry.borrowed
+            && entry.encoded.load(Ordering::Relaxed) && watch.is_none())
+        {
+            self.residency_hits += 1;
+            return None;
+        }
         let rearm_after = old.map_or(0, |entry| entry.rearm_after);
+        let sources: Vec<_> = sources.into_iter().collect();
+        let hash_bytes = std::cell::Cell::new(0);
+        let sample = |index: usize, (buffer, offset, len): (&Buffer, usize, usize)| {
+            hash_bytes.set(hash_bytes.get() + len as u64);
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            let data = unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr().add(offset), len) };
+            data.hash(&mut hash);
+            (index, hash.finish())
+        };
+        let mut pages = Vec::new();
+        let mut hashes = Vec::new();
         let watch = watch.filter(|_| debug || rearm_after == 0);
         let epoch = watch.map(|watch| (watch.epoch)());
         let mut newest = epoch.map(|_| 0);
@@ -1417,6 +2035,9 @@ impl Cache {
                         stamp(&mut newest, pending);
                     }
                 }
+                if !borrowed {
+                    pages.extend((0..size).step_by(4096).map(|page| (buffer, offset + page, (size - page).min(256))));
+                }
                 if debug {
                     let data = unsafe {
                         std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr().add(offset), size)
@@ -1429,6 +2050,37 @@ impl Cache {
         }
         if let Some(pending) = watched_range {
             stamp(&mut newest, pending);
+        }
+        let leaving_borrow = was_borrowed && !borrowed
+            && !debug && !watch.is_some_and(|watch| watch.texture_refresh);
+        let unchanged_borrow = leaving_borrow && old.is_some_and(|entry| {
+            entry.encoded.load(Ordering::Relaxed)
+                && entry.epoch.zip(newest).is_some_and(|(epoch, newest)| newest <= epoch)
+        });
+        if unchanged_borrow {
+            self.residency_hits += 1;
+            return None;
+        }
+        if (newest.is_none() || leaving_borrow) && !borrowed && !pages.is_empty() {
+            let started = Instant::now();
+            if let Some(old) = old.filter(|old| old.hashes.len() == pages.len()
+                && old.encoded.load(Ordering::Relaxed))
+            {
+                let frame = old.checked_frame.swap(self.frame, Ordering::Relaxed);
+                let start = (self.frame as usize) % 8;
+                let unchanged = frame == self.frame || pages.iter().copied().enumerate()
+                    .skip(if pages.len() < 8 { 0 } else { start }).step_by(if pages.len() < 8 { 1 } else { 8 })
+                    .map(|(index, page)| sample(index, page)).all(|(index, hash)| hash == old.hashes[index]);
+                if unchanged {
+                    self.residency_hits += 1;
+                    self.residency_hash_bytes += hash_bytes.get();
+                    self.residency_hash_ns += started.elapsed().as_nanos() as u64;
+                    return None;
+                }
+            }
+            hashes = pages.iter().copied().enumerate().map(|(index, page)| sample(index, page).1).collect();
+            self.residency_hash_bytes += hash_bytes.get();
+            self.residency_hash_ns += started.elapsed().as_nanos() as u64;
         }
         let debug_fingerprint = started.map(|started| {
             self.residency_hash_ns += started.elapsed().as_nanos() as u64;
@@ -1461,8 +2113,17 @@ impl Cache {
             consecutive_changes: AtomicU8::new(changed),
             rearm_after,
             encoded: AtomicBool::new(false),
+            hashes,
+            borrowed,
+            checked_frame: AtomicU64::new(self.frame),
+            cause: if borrowed { "upload: ordered buffer write" }
+                else if old.is_some_and(|entry| entry.borrowed) { "upload: borrowed refresh" }
+                else if old.is_some() { "upload: guest refresh" } else { "upload: first use" },
         });
-        parts.insert(id.1, new.clone());
+        self.remove_residency(id);
+        self.longest_resident_range = self.longest_resident_range.max(new.range.end - new.range.start);
+        self.resident_by_address.entry(new.range.start).or_default().push(id);
+        self.resident.insert(id, new.clone());
         self.residency_refills += 1;
         Some(new)
     }
@@ -1517,6 +2178,7 @@ impl Cache {
         let pipeline = layout_pipeline(device, &self.detile_pipeline)?;
         let desc = view.descriptor();
         desc.setStorageMode(MTLStorageMode::Private);
+        desc.setUsage(desc.usage() | MTLTextureUsage::PixelFormatView);
         let texture = device.newTextureWithDescriptor(&desc)?;
         let mut geometry = TransferGeometry::default();
         for level in 0..view.levels {
@@ -1585,7 +2247,7 @@ impl Cache {
         }
         if let Some(old) = self.sparse_reads.get(&key) {
             let id = resource_id(&old.texture);
-            self.resident.remove(&id);
+            self.remove_texture_residency(id);
         }
         let desc = view.descriptor();
         desc.setUsage(MTLTextureUsage::ShaderRead);
@@ -1642,6 +2304,7 @@ impl Cache {
         Ok((texture, uploads))
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         device: &Device,
@@ -1650,7 +2313,14 @@ impl Cache {
         user: &[u32],
         code_base: u64,
     ) -> Result<Option<Bound>, String> {
-        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Host)
+        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Host, None, &[])
+    }
+
+    pub(super) fn prepare_ordered(
+        &mut self, span: &mut Span, device: &Device, bindings: &[shader_msl::ImageBinding],
+        regions: &Regions, user: &[u32], code_base: u64, feedback: &[Range<u64>],
+    ) -> Result<Option<Bound>, String> {
+        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Host, Some(span), feedback)
     }
 
     /// Try a descriptor set that needs no CPU image transfers. A nonempty set
@@ -1662,12 +2332,15 @@ impl Cache {
         regions: &Regions,
         user: &[u32],
         code_base: u64,
+        span: Option<&mut Span>,
+        feedback: &[Range<u64>],
     ) -> Result<Option<Bound>, String> {
-        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Linear)
+        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Linear, span, feedback)
     }
 
     pub fn prepare_device(
         &mut self,
+        span: &mut Span,
         device: &Device,
         bindings: &[shader_msl::ImageBinding],
         regions: &Regions,
@@ -1677,7 +2350,7 @@ impl Cache {
         if !direct_bindings(bindings) {
             return Ok(None);
         }
-        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Device)
+        self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Device, Some(span), &[])
     }
 
     fn bind_descriptor_words(
@@ -1725,6 +2398,8 @@ impl Cache {
         user: &[u32],
         code_base: u64,
         access: ImageAccess,
+        mut span: Option<&mut Span>,
+        feedback: &[Range<u64>],
     ) -> Result<Option<Bound>, String> {
         if bindings.is_empty() {
             return Ok(None);
@@ -1734,7 +2409,9 @@ impl Cache {
         let mut id_base = 0;
         let mut textures: Vec<(Texture, bool)> = Vec::new();
         let mut samplers = Vec::new();
-        let mut copies: Vec<(u64, bool, CopyImage)> = Vec::new();
+        let mut copies: Vec<(SurfaceKey, bool, CopyImage)> = Vec::new();
+        let mut writes = Vec::new();
+        let mut written_owners = Vec::new();
         let mut gpu_uploads = Vec::new();
         let mut sparse_uploads = Vec::new();
         let mut refilled = Vec::new();
@@ -1792,6 +2469,42 @@ impl Cache {
                         regions.find(start, end - start)
                             .map(|(base, region)| (start - base, start - view.address, region))
                     });
+                let dcc = t[6] & (1 << 21) != 0;
+                let clear = if dcc && backing.is_some() {
+                        if access != ImageAccess::Host {
+                            return Ok(None);
+                        }
+                        let result = regions.resolve_dcc_view(t, view.format, &view.layout, binding.written).inspect_err(|reason| {
+                            if std::env::var_os("DS_METAL_TRACE_IMAGE").is_some() {
+                                trace_image(code_base, binding, &t, reason, format_args!(""));
+                            }
+                        });
+                        self.metadata_clears(regions);
+                        result?
+                    } else {
+                        None
+                    };
+                let surface = SurfaceKey::view(view, backing.map_or(u64::MAX, |(_, _, region)| region.generation));
+                let owner = if clear.is_some() {
+                    None
+                } else {
+                    let depth = if binding.written { None } else {
+                        self.depth_view(span.as_deref_mut(), device, surface, view, access)?
+                    };
+                    depth.or_else(|| self.owned_view(surface, view, subresources, binding.written))
+                };
+                if owner.is_none() && subresources.iter().any(|part| self.overlaps_owned(&part.bytes)) {
+                    if access != ImageAccess::Host { return Ok(None); }
+                    let Some(span) = span.as_deref_mut() else { return Ok(None) };
+                    for part in subresources {
+                        self.give_back(span, &part.bytes, GiveBack::IncompatibleView)?;
+                    }
+                    // A later GPU upload reads the retiled bytes in queue order.
+                    // Host snapshots still require the guest bytes to be ready.
+                    if backing.is_none() && regions.guest_reader.is_some() && !binding.written {
+                        span.finish_buffer("image alias guest snapshot")?;
+                    }
+                }
                 let snapshot = if backing.is_none() && !binding.written {
                     if let Some(read) = regions.guest_reader {
                         if access != ImageAccess::Host {
@@ -1818,7 +2531,6 @@ impl Cache {
                 } else {
                     None
                 };
-                let dcc = t[6] & (1 << 21) != 0;
                 let split_backing = backing.is_none() && snapshot.is_none()
                     && !view.layout.thick() && view.bytes != 12;
                 if split_backing && dcc && access != ImageAccess::Host {
@@ -1835,10 +2547,32 @@ impl Cache {
                 let fragmented = partial && (binding.written || view.volume
                     || subresources.iter().any(incomplete_plane));
                 let sparse = partial && !fragmented;
-                if partial && access == ImageAccess::Linear {
-                    return Ok(None);
-                }
-                let (texture, copy) = if fragmented {
+
+                let from_owner = owner.is_some();
+                let (texture, copy) = if let Some((mut texture, ready, written_owner)) = owner {
+                    written_owners.extend(written_owner);
+                    if let Some(ready) = &ready && ready.event.signaledValue() < ready.value {
+                        let Some(span) = span.as_deref_mut() else { return Ok(None) };
+                        if access == ImageAccess::Linear && span.id != ready.queue { return Ok(None); }
+                        span.wait_for_image(ready)?;
+                    }
+                    if feedback.iter().any(|range| subresources.iter().any(|part| overlaps(range, &part.bytes))) {
+                        if binding.written { return Err("render target image feedback".into()); }
+                        if access == ImageAccess::Linear { return Ok(None); }
+                        let Some(span) = span.as_deref_mut() else { return Ok(None); };
+                        span.end_pass()?;
+                        span.end_encoding();
+                        let desc = view.descriptor();
+                        desc.setStorageMode(MTLStorageMode::Private);
+                        let snapshot = device.newTextureWithDescriptor(&desc).ok_or("feedback snapshot texture")?;
+                        let blit = span.command_buffer(GpuPurpose::ImageAlias).blitCommandEncoder().ok_or("feedback blit encoder")?;
+                        unsafe { blit.copyFromTexture_toTexture(&texture, &snapshot) };
+                        blit.endEncoding();
+                        texture = snapshot;
+                        *span.counts.lock().unwrap().image_copies.entry("alias: render feedback").or_default() += 1;
+                    }
+                    (texture, None)
+                } else if fragmented {
                     let upload = self.fragmented_image(
                         device, regions, (words, binding.dim, view.cube, binding.written), view, subresources,
                     ).ok_or_else(|| {
@@ -1847,6 +2581,12 @@ impl Cache {
                     })?;
                     let texture = upload.texture.clone();
                     if !gpu_uploads.iter().any(|other| Arc::ptr_eq(other, &upload)) {
+                        if access == ImageAccess::Linear { return Ok(None); }
+                        if binding.written {
+                            let lo = subresources.iter().map(|part| part.bytes.start).min().unwrap();
+                            let hi = subresources.iter().map(|part| part.bytes.end).max().unwrap();
+                            writes.push((surface, lo..hi, texture.clone(), None, Some(upload.clone())));
+                        }
                         gpu_uploads.push(upload);
                     }
                     (texture, None)
@@ -1858,7 +2598,7 @@ impl Cache {
                     // including a view whose complete selected range is absent.
                     if !uploads.is_empty() && !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
                         let id = resource_id(&texture);
-                        if access == ImageAccess::Host {
+                        {
                             let sources = subresources.iter().map(|part| {
                                 let start = part.bytes.start;
                                 let size = part.bytes.end - start;
@@ -1867,65 +2607,55 @@ impl Cache {
                                 });
                                 (start, size as usize, source)
                             });
-                            if let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), view.address, sources) {
+                            if let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), view.address, sources, false) {
+                                if access == ImageAccess::Linear { return Ok(None); }
                                 sparse_uploads.push(uploads);
                                 refilled.push(entry);
                             }
-                        } else {
-                            self.resident.remove(&id);
-                            sparse_uploads.push(uploads);
                         }
                     }
                     (texture, None)
                 } else {
-                    let (offset, layout_offset, generation, buffer) = if let Some((offset, layout_offset, region)) = backing {
-                        (offset, layout_offset, region.generation, &region.buffer)
+                    let (offset, layout_offset, buffer) = if let Some((offset, layout_offset, region)) = backing {
+                        (offset, layout_offset, &region.buffer)
                     } else if let Some((layout_offset, buffer)) = &snapshot {
-                        (0, *layout_offset, u64::MAX, buffer)
+                        (0, *layout_offset, buffer)
                     } else {
                         trace_unmapped_image(regions, view, code_base, binding, &t, "unmapped image");
                         return Err("unmapped image".into());
                     };
                     let needs_staging = snapshot.is_some() || layout_offset != 0 || view.needs_staging(device, offset);
                     let offset = offset as usize;
-                    let clear = if t[6] & (1 << 21) != 0 {
-                        if access != ImageAccess::Host {
-                            return Ok(None);
-                        }
-                        regions.resolve_dcc_view(t, view.format, &view.layout, binding.written).inspect_err(|reason| {
-                            if std::env::var_os("DS_METAL_TRACE_IMAGE").is_some() {
-                                trace_image(code_base, binding, &t, reason, format_args!(""));
-                            }
-                        })?
-                    } else {
-                        None
-                    };
-                    let key = (words, generation, binding.dim, view.cube);
-                    let (texture, staging) = if let Some(pair) = self.textures.get(&key) {
-                        pair.clone()
+                    let (texture, staging) = if let Some(cached) = self.textures.get(&surface) {
+                        (cached.texture.clone(), cached.staging.clone())
                     } else {
                         let mip = &view.layout.mips[view.first];
                         let desc = view.descriptor();
                         let row = mip.pitch as usize * view.bytes;
                         let at = offset + mip.offset as usize;
-                        let view = if !needs_staging {
+                        let linear = if !needs_staging {
                             buffer.newTextureWithDescriptor_offset_bytesPerRow(&desc, at, row)
                         } else {
                             None
                         };
-                        let pair = if let Some(view) = view {
-                            (view, None)
+                        let pair = if let Some(linear) = linear {
+                            (linear, None)
                         } else {
                             let staging = device
                                 .newTextureWithDescriptor(&desc)
                                 .ok_or("image staging allocation")?;
                             desc.setStorageMode(MTLStorageMode::Private);
+                            desc.setUsage(desc.usage() | MTLTextureUsage::PixelFormatView
+                                | if renderable(view.format) { MTLTextureUsage::RenderTarget } else { MTLTextureUsage::Unknown });
                             let texture = device
                                 .newTextureWithDescriptor(&desc)
                                 .ok_or("private image allocation")?;
                             (texture, Some(staging))
                         };
-                        self.textures.insert(key, pair.clone());
+                        self.textures.insert(surface, CachedTexture {
+                            range: view.address..view.address + view.size,
+                            texture: pair.0.clone(), staging: pair.1.clone(),
+                        });
                         pair
                     };
                     let ImageView {
@@ -1949,17 +2679,19 @@ impl Cache {
                         alpha: if class == 0 { 1.0f32.to_bits() } else { 1 },
                         written: binding.written,
                         clear,
-                        initial: Vec::new(),
                     });
                     (texture, copy)
                 };
                 // Descriptor extents can cover an entire mip chain even when the
                 // shader accesses a single level. Test the actual selected subresources.
                 let texture_id = texture.gpuResourceID();
-                let private = copy.is_some() || partial;
-                if private && access == ImageAccess::Linear {
-                    return Ok(None);
+                if let Some(fence) = self.upload_dependency(resource_id(&texture)) {
+                    let Some(span) = span.as_deref_mut() else { return Ok(None) };
+                    if access == ImageAccess::Linear && span.id != fence.queue { return Ok(None); }
+                    span.wait_for_image(fence)?;
                 }
+                let private = copy.is_some() || partial || from_owner;
+
                 if ranges.iter().any(|(other, id, written, other_private)| {
                     *id != texture_id
                         && (binding.written || *written)
@@ -1983,7 +2715,7 @@ impl Cache {
                     {
                         old.written |= binding.written;
                     } else {
-                        copies.push((view.address, snapshot.is_some(), copy));
+                        copies.push((surface, snapshot.is_some(), copy));
                     }
                 }
                 if let Some((_, written)) = textures
@@ -2027,9 +2759,25 @@ impl Cache {
             id_base += binding.argument_slots();
         }
         let mut cpu_copies = Vec::new();
-        for (address, snapshot, mut copy) in copies {
+        for (surface, snapshot, mut copy) in copies {
+            let address = surface.address;
             let id = resource_id(&copy.texture);
-            let resident = access == ImageAccess::Host && !snapshot && !copy.written && copy.clear.is_none();
+            let owned_write = copy.written;
+            let write_range = || {
+                let id = copy.texture.gpuResourceID();
+                let mut parts = ranges.iter().filter(|(_, other, _, _)| *other == id);
+                let first = &parts.next().expect("stored image range").0.bytes;
+                parts.fold(first.clone(), |range, (part, ..)| {
+                    range.start.min(part.bytes.start)..range.end.max(part.bytes.end)
+                })
+            };
+            let pending = span.as_deref_mut().is_some_and(|span| {
+                span.clear_completed_writes();
+                let id = copy.texture.gpuResourceID();
+                ranges.iter().any(|(part, other, _, _)| *other == id
+                    && span.cp_writes.iter().any(|write| overlaps(write, &part.bytes)))
+            });
+            let resident = !snapshot && !copy.written && copy.clear.is_none();
             let mut dirty = Vec::new();
             if resident {
                 let texture_id = copy.texture.gpuResourceID();
@@ -2046,7 +2794,7 @@ impl Cache {
                     // binding's range list has the transfer plane order.
                     for (plane, part) in source.take(plane_count).enumerate() {
                         if let Some(entry) = self.resident_read(
-                            regions.image_write_watch, (id, Some(plane)), part.0, [part],
+                            regions.image_write_watch, (id, Some(plane)), part.0, [part], pending,
                         ) {
                             refilled.push(entry);
                             dirty.push(plane);
@@ -2056,11 +2804,14 @@ impl Cache {
                         continue;
                     }
                 } else {
-                    let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), address, source) else { continue };
+                    let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), address, source, pending) else { continue };
                     refilled.push(entry);
                 }
             } else {
-                self.resident.remove(&id);
+                self.remove_texture_residency(id);
+            }
+            if access == ImageAccess::Linear {
+                return Ok(None);
             }
             let transfer_key = (id, copy.written);
             let upload = self.transfers.get(&transfer_key).cloned().or_else(|| {
@@ -2080,11 +2831,25 @@ impl Cache {
             }).filter(|_| copy.clear.is_none());
             if let Some(upload) = upload {
                 let upload = if dirty.is_empty() { upload } else { upload.select(&dirty) };
+                if owned_write {
+                    writes.push((surface, write_range(), copy.texture.clone(), None, Some(upload.clone())));
+                }
                 gpu_uploads.push(upload);
             } else if access == ImageAccess::Device {
                 return Ok(None);
             } else {
+                if pending {
+                    if access != ImageAccess::Host { return Ok(None); }
+                    span.as_deref_mut().unwrap().finish_buffer("CPU texture upload after buffer write")?;
+                }
+                let range = owned_write.then(write_range);
+                if self.upload_dependency(id).is_some() {
+                    copy.staging = copy.fresh_staging(device)?;
+                }
                 copy.transfer(false);
+                if let Some(range) = range {
+                    writes.push((surface, range, copy.texture.clone(), Some(copy.clone()), None));
+                }
                 cpu_copies.push(copy);
             }
         }
@@ -2114,6 +2879,8 @@ impl Cache {
             gpu_uploads,
             sparse_uploads,
             refilled,
+            writes,
+            written_owners,
             ranges,
         }))
     }
@@ -2161,6 +2928,7 @@ fn dynamic_table_reloads_after_write_watch_generation_changes() {
     static VERSION: AtomicU64 = AtomicU64::new(1);
     let mut regions = Regions {
         image_write_watch: Some(ImageWriteWatch {
+            texture_refresh: true,
             stamp: |_, _| Some(VERSION.load(Ordering::Relaxed)),
             epoch: || VERSION.load(Ordering::Relaxed),
         }),
@@ -2265,6 +3033,7 @@ fn refresh_uploads_only_the_dirty_array_layer() {
     }
     let mut regions = Regions {
         image_write_watch: Some(ImageWriteWatch {
+            texture_refresh: true,
             stamp: |address, _| Some(if address < BASE + LAYER_BYTES { 0 } else { EPOCH.load(Ordering::Relaxed) }),
             epoch: || EPOCH.load(Ordering::Relaxed),
         }),
@@ -2354,6 +3123,7 @@ fn partially_resident_bc_array_gpu_oracle() {
     static EPOCH: AtomicU64 = AtomicU64::new(0);
     let mut regions = Regions {
         image_write_watch: Some(ImageWriteWatch {
+            texture_refresh: true,
             stamp: |_, _| Some(EPOCH.load(Ordering::Relaxed)),
             epoch: || EPOCH.load(Ordering::Relaxed),
         }),
@@ -2486,6 +3256,7 @@ fn bc4_sampler_and_dcc_snapshot_gpu_oracle() {
     };
     assert_eq!(probe(&bind_bc4(&mut cache)), got);
     unsafe { regions.entries[&address].buffer.contents().cast::<u8>().as_ptr().write(128) };
+    cache.next_frame();
     assert!((probe(&bind_bc4(&mut cache))[0][0] - 128.0 / 255.0).abs() < 0.002);
     let absent = cache.prepare(&device, std::slice::from_ref(&binding), &Regions::default(), &[], 0)
         .unwrap().unwrap();
@@ -2570,9 +3341,8 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
         ..read.clone()
     };
     let mut cache = Cache::default();
-    let images = cache.prepare(device, &[read.clone(), write], &regions, &[], 0).unwrap().unwrap();
+    let mut images = cache.prepare(device, &[read.clone(), write], &regions, &[], 0).unwrap().unwrap();
     assert_eq!(images.textures.len(), if read_mip == write_mip { 1 } else { 2 });
-    assert!(!images.needs_cpu_writeback());
     let source = NSString::from_str(r#"
         #include <metal_stdlib>
         using namespace metal;
@@ -2596,13 +3366,12 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
     let one = MTLSize { width: 1, height: 1, depth: 1 };
     enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
     enc.endEncoding();
-    images.blit(&cmd, true);
     cmd.commit();
     cmd.waitUntilCompleted();
     assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
-    images.download();
+    images.store(&mut cache, None);
     let offset = layout.offset(write_mip as usize, 0, 1, 0) as usize;
-    assert_eq!(unsafe { guest.contents().cast::<u8>().add(offset).cast::<u32>().as_ptr().read() }, 0x3f80_0005);
+    assert_eq!(unsafe { guest.contents().cast::<u8>().add(offset).cast::<u32>().as_ptr().read() }, 0);
 
     // Binding the just-written mip with a different pixel format reads the
     // new bytes. Unsigned 32-bit and float32 use the same guest layout.
@@ -2638,4 +3407,79 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
     cmd.waitUntilCompleted();
     assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
     assert_eq!(unsafe { output.contents().cast::<u32>().as_ptr().read() }, 0x3f80_0005);
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_texture_refreshes_after_cpu_write() {
+    borrowed_refresh(false);
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_texture_keeps_ordered_upload_until_write_watch_changes() {
+    borrowed_refresh(true);
+}
+
+#[cfg(test)]
+fn borrowed_refresh(watch: bool) {
+    use rdna::analysis::Prov::Const;
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    const ADDRESS: u64 = 0x10000;
+
+    let gpu = MetalGpu::open(None).expect("Metal device");
+    let words = [(ADDRESS >> 8) as u32, (20 << 20) | (3 << 30), 31 | (127 << 14),
+        (9 << 28) | (27 << 20), 0, 0, 0, 0];
+    let binding = shader_msl::ImageBinding {
+        pc: 0, dim: 1, texture: words.into_iter().map(Const).collect(), table: None,
+        table_extent: None, sampler: None, written: false, point_taps: false,
+        depth_compare: false, unnormalized: false,
+    };
+    let image = image_view(&gpu.device, words, 1, false, false).unwrap();
+    let buffer = |bytes| gpu.device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared).unwrap();
+    let guest = buffer(image.size as usize);
+    let output = buffer(256);
+    let mut regions = Regions {
+        image_write_watch: watch.then_some(ImageWriteWatch {
+            texture_refresh: false,
+            stamp: |_, _| Some(GENERATION.load(Ordering::Relaxed)),
+            epoch: || GENERATION.load(Ordering::Relaxed),
+        }),
+        ..Regions::default()
+    };
+    regions.entries.insert(ADDRESS, Region {
+        size: image.size, generation: 1, buffer: guest.clone(), retire: None,
+    });
+    let mut cache = Cache::default();
+    let mut span = Span::new(&gpu, QueueId(0));
+    let fill = span.command_buffer(GpuPurpose::CommandProcessor).blitCommandEncoder().unwrap();
+    fill.fillBuffer_range_value(&guest, objc2_foundation::NSRange::new(0, guest.length()), 0x32);
+    fill.endEncoding();
+    span.cp_write(ADDRESS..ADDRESS + image.size);
+
+    let read = |cache: &mut Cache, span: &mut Span, expected: Option<&str>| {
+        let bound = cache.prepare_device(span, &gpu.device, std::slice::from_ref(&binding), &regions, &[], 0)
+            .unwrap().unwrap();
+        assert_eq!(bound.refilled.first().map(|entry| entry.cause), expected);
+        bound.blit(span.command_buffer(GpuPurpose::Upload), false);
+        let blit = span.command_buffer(GpuPurpose::Draw).blitCommandEncoder().unwrap();
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                bound.texture_for_test(), 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size([1, 1, 1]),
+                &output, 0, 256, 256,
+            );
+        }
+        blit.endEncoding();
+        span.finish("borrowed image probe").unwrap();
+        unsafe { output.contents().cast::<u32>().as_ptr().read() }
+    };
+    assert_eq!(read(&mut cache, &mut span, Some("upload: ordered buffer write")), 0x32323232);
+    let on_retire = (!watch).then_some("upload: borrowed refresh");
+    assert_eq!(read(&mut cache, &mut span, on_retire), 0x32323232);
+    assert_eq!(read(&mut cache, &mut span, None), 0x32323232);
+    unsafe { guest.contents().cast::<u32>().as_ptr().write(0x12345678) };
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..8 { cache.next_frame(); }
+    let cause = if watch { "upload: borrowed refresh" } else { "upload: guest refresh" };
+    assert_eq!(read(&mut cache, &mut span, Some(cause)), 0x12345678);
 }

@@ -1192,3 +1192,47 @@ fn lds_and_signed_pack() {
     let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
     assert_eq!(run(&device, &case, &msl).unwrap(), case.expect);
 }
+
+#[test]
+fn wave_or_reduction_matches_both_simd_halves() {
+    use rdna::asm::{Asm, Mods, Src::*};
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = Asm::new();
+    // Each row contributes a distinct bit. EXEC excludes the last row.
+    a.vop2("v_lshrrev_b32", 1, I(4), 0);
+    a.vop1("v_mov_b32", 2, I(1));
+    a.vop2("v_lshlrev_b32", 1, V(1), 2);
+    a.sop1("s_mov_b32", 127, L(0xffff));
+    a.sop1("s_orn2_saveexec_b64", 20, S(126));
+    a.vop3("v_cndmask_b32", 1, &[I(0), V(1), S(20)], Mods::default());
+    for shift in [1, 2, 4, 8] {
+        let mut row = Asm::new();
+        row.vop2("v_or_b32", 1, V(1), 1);
+        let word = (row.words()[0] & !511) | 250;
+        a.raw(&[word, 0xff01_1001 | (shift << 8)]);
+    }
+    a.vop3("v_permlanex16_b32", 2, &[V(1), I(-1), I(-1)], Mods::default());
+    a.vop2("v_or_b32", 1, V(2), 1);
+    a.sop1("s_mov_b64", 126, S(20));
+    a.vop3("v_readlane_b32", 16, &[V(1), I(31)], Mods::default());
+    a.vop3("v_readlane_b32", 17, &[V(1), I(63)], Mods::default());
+    a.sop2("s_or_b32", 18, S(16), S(17));
+    a.vop1("v_mov_b32", 2, S(18));
+    a.vop2("v_lshlrev_b32", 3, I(2), 0);
+    a.mubuf("buffer_store_dword", 2, 3, 4, I(0), 0, true, false);
+    a.end();
+
+    let case = Case {
+        name: "wave OR across two SIMD groups".into(),
+        wave64: true, waves: 1, lds: 0, code: a.words(), input: vec![],
+        expect: (0..64).map(|i| if i < 48 { 7 } else { UNWRITTEN }).collect(),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert!(msl.source.contains("wave_reduction_"));
+    let got = run(&device, &case, &msl).unwrap();
+    assert_eq!(got, case.expect);
+}

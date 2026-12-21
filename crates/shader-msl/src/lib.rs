@@ -5,7 +5,8 @@ mod flow;
 mod graphics;
 mod image;
 mod registers;
-pub use graphics::{Graphics, GraphicsMsl, graphics_metadata, translate_graphics, translate_rectangles};
+mod wave;
+pub use graphics::{Graphics, GraphicsMsl, graphics_metadata, translate_graphics, translate_rectangles, translate_vertices, vertex_route};
 pub use image::ImageBinding;
 use std::fmt::{self, Write};
 
@@ -74,7 +75,7 @@ struct Region { ulong base; ulong size; device uchar* address; };
 struct RegionTable { ulong count; };
 __attribute__((noinline)) device uchar* resolve(constant RegionTable* r, ulong addr, uint width) {
     constant Region* entries=(constant Region*)(r+1);
-    ulong lo=0, hi=r->count;
+    ulong lo=0, hi=uint(r->count);
     while(lo<hi) {
         ulong mid=lo+(hi-lo)/2;
         if(entries[mid].base<=addr) lo=mid+1; else hi=mid;
@@ -84,13 +85,22 @@ __attribute__((noinline)) device uchar* resolve(constant RegionTable* r, ulong a
     ulong off=addr-e.base;
     return off<=e.size && width<=e.size-off ? e.address+off : nullptr;
 }
+device uchar* resolve_read(constant RegionTable* r, ulong addr, uint width) {
+    constant Region* snapshots=(constant Region*)(r+1)+uint(r->count);
+    for(uint i=0;i<uint(r->count>>32);i++) {
+        constant Region& e=snapshots[i];
+        if(addr>=e.base && addr-e.base<=e.size && width<=e.size-(addr-e.base))
+            return e.address+(addr-e.base);
+    }
+    return resolve(r,addr,width);
+}
 uint load_word(constant RegionTable* r, ulong addr) {
-    device uchar* p=resolve(r,addr,4);
+    device uchar* p=resolve_read(r,addr,4);
     if (!p) return 0;
     return uint(p[0]) | uint(p[1])<<8 | uint(p[2])<<16 | uint(p[3])<<24;
 }
 uint load_ushort(constant RegionTable* r, ulong addr) {
-    device uchar* p=resolve(r,addr,2);
+    device uchar* p=resolve_read(r,addr,2);
     return p?uint(p[0])|(uint(p[1])<<8):0u;
 }
 void store_word(constant RegionTable* r, ulong addr, uint x, uint width) {
@@ -144,6 +154,14 @@ ulong wave_ballot(bool p, threadgroup uint* exchange, uint tid) {
     ulong mask=ulong(exchange[(tid/64)*2])|(ulong(exchange[(tid/64)*2+1])<<32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return mask;
+}
+uint wave_or(uint value, threadgroup uint* exchange, uint tid) {
+    uint half_mask=simd_or(value);
+    if((tid&31u)==0u) exchange[tid/32]=half_mask;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint result=exchange[(tid/64)*2]|exchange[(tid/64)*2+1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
 }
 uint wave_read(uint value, uint from, threadgroup uint* exchange, uint tid) {
     exchange[tid]=value;
@@ -208,7 +226,7 @@ uint read_component(constant RegionTable* r,ulong addr,uint bit,uint width) {
     ulong result=0;
     uint shift=bit%8, bytes=(shift+width+7)/8;
     for(uint k=0;k<bytes;k++) {
-        device uchar* p=resolve(r,addr+bit/8+k,1);
+        device uchar* p=resolve_read(r,addr+bit/8+k,1);
         if(p) result|=ulong(*p)<<(8*k);
     }
     return uint(result>>shift)&(width==32?~0u:(1u<<width)-1u);
@@ -223,7 +241,7 @@ uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
 /// Version of the dispatch ABI and generated shader code.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 pub const CODE_BASE_BUFFER: usize = 7;
 pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;
@@ -352,19 +370,28 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         .unwrap();
     }
     if wave64 {
-        source.push_str("threadgroup uint exchange[1024]; threadgroup uint wave_pcs[16]; ulong initial=wave_ballot(live,exchange,tid); s[126]=uint(initial); s[127]=uint(initial>>32);\n");
-    } else {
-        source.push_str("s[126]=ballot(live);\n");
+        source.push_str("threadgroup uint exchange[1024]; threadgroup uint wave_pcs[16];\n");
     }
-    writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=group_size.x) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);", lds_bytes.max(4), lds_bytes.max(4)).unwrap();
+    // Launch dimensions already give the exact EXEC mask of each initial wave.
+    writeln!(source, "uint wave_start=(tid/{wave}u)*{wave}u; uint lanes=clamp(int({}u)-int(wave_start),0,{wave}); s[126]=lanes>=32u?~0u:(1u<<(lanes&31u))-1u;", sx*sy*sz).unwrap();
+    if wave64 {
+        source.push_str("s[127]=lanes>=64u?~0u:lanes<=32u?0u:(1u<<(lanes&31u))-1u;\n");
+    }
+    if program.iter().any(|i| i.enc == Enc::Ds) {
+        writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=group_size.x) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);", lds_bytes.max(4), lds_bytes.max(4)).unwrap();
+    }
     let dispatcher = program
         .iter()
         .any(|i| i.branch_target().is_some() || rdna::pcflow::is_pc_op(i));
     let shared = wave64 && total > 64 && dispatcher;
     source.push_str("bool enabled=true;\n");
+    let plan = wave::Plan::new(code, &program, wave64);
+    plan.declare(&mut source);
     let mut bodies = Vec::new();
-    for i in &program {
-        let body = if i.enc == Enc::Mimg {
+    for (k, i) in program.iter().enumerate() {
+        let body = if let Some(body) = plan.instruction(k, i) {
+            body
+        } else if i.enc == Enc::Mimg {
             let index = images
                 .iter()
                 .position(|binding| binding.pc == i.pc)
@@ -373,7 +400,8 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         } else {
             instruction(i, lds_bytes.max(4), wave64, indirect)?
         };
-        let collective = body.contains("wave_ballot(")
+        let collective = body.contains("wave_or(")
+            || body.contains("wave_ballot(")
             || body.contains("wave_read(")
             || body.contains("threadgroup_barrier(");
         let body = if i.is_endpgm() {
@@ -1139,11 +1167,8 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         };
         let fetch_inactive = ext >> 18 & 1 != 0;
         let bound = ext >> 19 & 1 != 0;
-        let read = if wave64 {
-            format!("wave_read(v[{}],from,exchange,tid)", ext & 255)
-        } else {
-            format!("simd_shuffle(v[{}],ushort(from))", ext & 255)
-        };
+        // DPP quad and row controls never read another SIMD group.
+        let read = format!("simd_shuffle(v[{}],ushort(from&31u))", ext & 255);
         let mask = if wave64 { 63 } else { 31 };
         write!(dpp_setup,"uint from=({index})&{mask}u; bool valid=({valid}) && ({}||((s[126+from/32]>>(from%32))&1u)); uint shuffled={read}; uint dpp_src=valid?shuffled:0u;",fetch_inactive).unwrap();
         active = format!(
@@ -1201,11 +1226,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         } else {
             "(lane&~15u)"
         };
-        let read = if wave64 {
-            format!("wave_read({},from,exchange,tid)", src(0))
-        } else {
-            format!("simd_shuffle({},ushort(from))", src(0))
-        };
+        let read = format!("simd_shuffle({},ushort(from&31u))", src(0));
         return Ok(format!(
             "uint from={row}|(((lane&8u?{}:{})>>(4*(lane&7u)))&15u); uint result={read}; if({active}) {{ if({}||((s[126+from/32]>>(from%32))&1u)) v[{d}]=result; else if({}) v[{d}]=0u; }}",
             src(2),

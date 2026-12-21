@@ -227,6 +227,12 @@ fn uniform_metadata(ptr: NonNull<u8>, size: u64, pattern: [u8; 8]) -> bool {
         .all(|bytes| bytes == pattern)
 }
 
+fn note_clear(regions: &Regions, range: Range<u64>, address: u64, level: usize, slice: u32, value: &[u8]) {
+    let mut texel = [0; 16];
+    texel[..value.len()].copy_from_slice(value);
+    regions.image_clears.borrow_mut().push(image::ClearedPlane { range, address, level, slice, texel });
+}
+
 fn write_levels(
     regions: &Regions,
     address: u64,
@@ -237,6 +243,7 @@ fn write_levels(
     let ptr = mapped_bytes(regions, address, layout.slice_size).ok_or("unmapped clear destination")?;
     for level in 0..levels {
         write_plane_texels(ptr, 0, layout, level, 0, texel);
+        note_clear(regions, image::plane_range(layout, address, texel.len(), level, 0), address, level, 0, texel);
     }
     Ok(())
 }
@@ -920,10 +927,12 @@ impl Htile {
             .collect::<Result<Vec<_>, _>>()?;
         for (mip, (range, ptr)) in mips.clone().zip(depth_planes.iter().zip(depths)) {
             write_plane_texels(ptr, range.start - depth_base, depth_layout, mip, self.slice, &z[..bytes as usize]);
+            note_clear(regions, range.clone(), depth_base, mip, self.slice, &z[..bytes as usize]);
         }
         if let Some((base, layout)) = stencil {
             for (mip, (range, ptr)) in mips.zip(stencil_planes.iter().zip(stencils)) {
                 write_plane_texels(ptr, range.start - base, layout, mip, self.slice, &[self.stencil_clear]);
+                note_clear(regions, range.clone(), base, mip, self.slice, &[self.stencil_clear]);
             }
         }
         unsafe { meta.as_ptr().write_bytes(0xff, size as usize) };

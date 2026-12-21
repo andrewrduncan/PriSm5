@@ -418,10 +418,10 @@ fn compute_conformance_cached(cache: Option<(&std::path::Path, bool)>) {
             eprintln!("fail {}: {}", case.name, diffs.join("\n"));
         }
         if let Some((_, hit)) = cache {
-            assert_eq!(passed, 1);
             backend.shut_down();
             let mut status = String::new();
             backend.status(&mut status);
+            assert_eq!(passed, 1, "{status}");
             let expected = if hit { "archive hits 1, misses 0, indexed hits 1" } else { "archive hits 0, misses 1" };
             assert!(status.contains(expected), "{status}");
             return;
@@ -2139,6 +2139,11 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         return;
     }
     assert!(status.contains("dispatch skip reasons {}; draw skip reasons {}; other errors {}"), "{scenario}: {status}");
+    if scenario == "solid" {
+        assert!(status.contains("1 vertex-route draws"), "{status}");
+    } else if scenario == "explicit" {
+        assert!(status.contains("0 vertex-route draws"), "{status}");
+    }
     if let Some((_, hit)) = cache {
         let expected = if hit { "archive hits 1, misses 0, indexed hits 1" } else { "archive hits 0, misses 1" };
         assert!(status.contains(expected), "{status}");
@@ -2174,7 +2179,6 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         1,
     )
     .unwrap();
-    let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, layout.slice_size as usize / 4) };
     let presented = matches!(scenario, "tiled" | "tiled_rgb10a2").then(|| {
         // Both draws advertise a tiled 8-bit display. CB_COLOR supplies
         // the actual mode 27 layout and the packing of the source bytes.
@@ -2186,6 +2190,10 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             format: DisplayFormat::Bgra8Srgb,
         }).unwrap()
     });
+    // Reading GPU-owned attachments through their guest addresses requests a
+    // writeback explicitly. Presentation above consumes the Metal texture.
+    backend.make_current(QueueId(0), GuestRange { start: base, size: size as u64 }, false);
+    let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, layout.slice_size as usize / 4) };
     // Pixel centers and D3D top-left rule: top/left inclusive, diagonal exclusive.
     // Interpolated unorm channel values allow one LSB for rasterizer precision.
     for y in 0..64 {
@@ -2318,4 +2326,37 @@ fn compute_archive_work_list() {
     compute_conformance_cached(Some((&dir, false)));
     compute_conformance_cached(Some((&dir, true)));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cross_queue_label_promise_orders_consumer_after_producer() {
+    #[repr(C, align(16384))]
+    struct Mapping([std::sync::atomic::AtomicU32; 4096]);
+
+    let mem = Box::new(Mapping(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0))));
+    let base = mem.0.as_ptr() as u64;
+    let backend = MetalBackend::open(Arc::new(Host(base..base + 16384))).unwrap();
+    backend.mapped(&MapEvent {
+        range: GuestRange { start: base, size: 16384 }, generation: 1, seq: 1,
+        kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
+        section_offset: 0, backing: None, name: "promise labels",
+    });
+    let producer = backend.submit(QueueId(1), list(&[wait_eq(base, 1), label(base + 4, 17)], &[]));
+    let Op::Wait(wait) = wait_eq(base + 4, 17).op else { unreachable!() };
+    let range = GuestRange { start: base + 4, size: 4 };
+    let promise = backend.cross_queue_promise(QueueId(0), range, &wait);
+    let mut dependencies = gpu_backend::TicketSet::default();
+    dependencies.insert(promise.expect("known literal producer"));
+    let consumer = backend.submit_after(QueueId(0), list(&[label(base + 8, 3)], &[]), &dependencies);
+    let held = backend.wait(consumer, Duration::from_millis(30));
+    mem.0[0].store(1, Ordering::Release);
+    let result = backend.wait(consumer, Duration::from_secs(5));
+    backend.shut_down();
+
+    assert_eq!(promise, Some(producer));
+    assert_eq!(held, WaitResult::Timeout);
+    assert_eq!(result, WaitResult::Complete);
+    assert_eq!(mem.0[1].load(Ordering::Acquire), 17);
+    assert_eq!(mem.0[2].load(Ordering::Acquire), 3);
 }

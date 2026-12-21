@@ -78,6 +78,13 @@ kernel void unpack(device const uint* src [[buffer(0)]], constant uint* a [[buff
     }
     out.write(c, p);
 }
+kernel void unpack_owned(texture2d<float, access::read> src [[texture(1)]],
+                         texture2d<float, access::write> out [[texture(0)]],
+                         constant uint& swap_rb [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= out.get_width() || p.y >= out.get_height()) return;
+    float4 c = src.read(p);
+    out.write(swap_rb ? c.bgra : c, p);
+}
 struct V { float4 pos [[position]]; float2 uv; };
 vertex V vs(uint i [[vertex_id]]) {
     float2 p = float2((i << 1) & 2, i & 2);
@@ -93,6 +100,7 @@ pub(super) struct Presenter {
     queue: CommandQueue,
     library: archive::Library,
     unpack: Pipeline,
+    unpack_owned: Pipeline,
     busy: std::sync::atomic::AtomicBool,
     render: Mutex<HashMap<MTLPixelFormat, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     scaler: Mutex<Option<([usize; 4], Option<Retained<AnyObject>>)>>,
@@ -108,16 +116,19 @@ impl Presenter {
                 Some(&compile_options()),
             )
             .map_err(|e| e.localizedDescription().to_string())?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str("unpack"))
-            .ok_or("unpack function")?;
-        let unpack = device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|e| e.localizedDescription().to_string())?;
+        let pipeline = |name: &str| {
+            let function = library.newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| format!("{name} function"))?;
+            device.newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| e.localizedDescription().to_string())
+        };
+        let unpack = pipeline("unpack")?;
+        let unpack_owned = pipeline("unpack_owned")?;
         Ok(Self {
             queue,
             library,
             unpack,
+            unpack_owned,
             busy: Default::default(),
             render: Mutex::default(),
             scaler: Mutex::default(),
@@ -268,8 +279,24 @@ impl MetalGpu {
         } else {
             layout.slice_size
         };
-        let (base, region) = regions.find(address, bytes).ok_or("unmapped display buffer")?;
-        let buffer = (region.buffer.clone(), (address - base) as usize);
+        let (base, region) = regions.find(address, 1).ok_or("unmapped display buffer")?;
+        let mut images = self.images.lock().unwrap();
+        let owned = images.display_image(address, region.generation, width, height, swizzle);
+        let buffer = if owned.is_some() {
+            None
+        } else {
+            if bytes > region.size - (address - base) {
+                return Err("unmapped display buffer".into());
+            }
+            let visible = address..address + bytes;
+            if images.overlaps_owned(&visible) {
+                let mut resolve = Span::new(self, QueueId(u32::MAX));
+                images.give_back(&mut resolve, &visible, image::GiveBack::DisplayRead)?;
+                resolve.finish_buffer("display image materialization")?;
+            }
+            Some((region.buffer.clone(), (address - base) as usize))
+        };
+        drop(images);
         drop(regions);
         let p = &self.presenter;
         let cb = p.queue.commandBuffer().ok_or("present command buffer")?;
@@ -279,35 +306,35 @@ impl MetalGpu {
                 after.seq,
             );
         }
+        if let Some((_, Some(ready), _)) = &owned && ready.event.signaledValue() < ready.value {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ready.event), ready.value);
+        }
         let input = Presenter::texture(&self.device, width as usize, height as usize)
             .ok_or("display texture")?;
         let encoder = cb
             .computeCommandEncoder()
             .ok_or("display compute encoder")?;
-        encoder.setComputePipelineState(&p.unpack);
-        let args = [
-            swizzle,
-            pitch,
-            layout.block_w,
-            layout.block_h,
-            layout.block_log2,
-            format as u32,
-        ];
-        let pattern = crate::tiling::pattern(swizzle, 2).unwrap_or([0; 20]);
-        unsafe {
-            encoder.setBuffer_offset_atIndex(Some(&buffer.0), buffer.1, 0);
-            encoder.setBytes_length_atIndex(
-                NonNull::from(&args).cast(),
-                std::mem::size_of_val(&args),
-                1,
-            );
-            encoder.setBytes_length_atIndex(
-                NonNull::from(&pattern).cast(),
-                std::mem::size_of_val(&pattern),
-                2,
-            );
-            encoder.setTexture_atIndex(Some(&input), 0);
+        if let Some((owned, _, native_bgra)) = owned {
+            encoder.setComputePipelineState(&p.unpack_owned);
+            let swap_rb = u32::from(matches!(format, DisplayFormat::Bgra8Srgb | DisplayFormat::A2R10G10B10) != native_bgra);
+            unsafe {
+                encoder.setTexture_atIndex(Some(&owned), 1);
+                encoder.setBytes_length_atIndex(NonNull::from(&swap_rb).cast(), 4, 1);
+            }
+        } else {
+            encoder.setComputePipelineState(&p.unpack);
+            let (buffer, offset) = buffer.as_ref().ok_or("display source buffer")?;
+            let args = [
+                swizzle, pitch, layout.block_w, layout.block_h, layout.block_log2, format as u32,
+            ];
+            let pattern = crate::tiling::pattern(swizzle, 2).unwrap_or([0; 20]);
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(buffer), *offset, 0);
+                encoder.setBytes_length_atIndex(NonNull::from(&args).cast(), std::mem::size_of_val(&args), 1);
+                encoder.setBytes_length_atIndex(NonNull::from(&pattern).cast(), std::mem::size_of_val(&pattern), 2);
+            }
         }
+        unsafe { encoder.setTexture_atIndex(Some(&input), 0) };
         encoder.dispatchThreads_threadsPerThreadgroup(size([width, height, 1]), size([8, 8, 1]));
         encoder.endEncoding();
         let tw = target.width();
@@ -454,6 +481,11 @@ impl MetalGpu {
         layer: Retained<CAMetalLayer>,
         after: Ticket,
     ) -> PresentResult {
+        // The scene can be presented before the recorder reaches its last
+        // drawing command. Resolve the owned display image after its ticket.
+        if after.seq != 0 && !self.event(after.queue).waitUntilSignaledValue_timeoutMS(after.seq, 30_000) {
+            return PresentResult::Deferred;
+        }
         autoreleasepool(|_| {
             let hdr = matches!(
                 surface.format,

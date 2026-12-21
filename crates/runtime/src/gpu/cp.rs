@@ -1785,6 +1785,63 @@ fn record_label_write(addr: u64, value: u64) {
     push(m.entry(addr).or_default());
 }
 
+// An aligned label address leaves bit zero free. The native path keeps
+// wide history distinct so a dword write cannot establish a qword value.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const METAL_WIDE_HISTORY: u64 = 1;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_label_written(address: u64, value: u64, words: usize) {
+    if address & 3 != 0 {
+        return;
+    }
+    record_label_write(address, value & u64::from(u32::MAX));
+    if words == 2 {
+        record_label_write(address + 4, value >> 32);
+        record_label_write(address | METAL_WIDE_HISTORY, value);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_wait_reached(wait: &guest_gpu::ir::Wait) {
+    note_waited(wait.at.address & !7);
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_missed_wait(wait: &guest_gpu::ir::Wait, since: Instant, reached: Instant) -> bool {
+    if !wait.at.compares_memory() || wait.at.address & 3 != 0 {
+        return false;
+    }
+    let wide = wait.at.wide;
+    let address = wait.at.address | if wide { METAL_WIDE_HISTORY } else { 0 };
+    let guest_gpu::pm4::WaitComparison { function, mask, reference } = wait.test;
+    let stalled = reached.elapsed() >= STALL_ONE_STEP;
+    missed_write(address, wide, function, mask, reference, since)
+        || (stalled && cold_missed(address, wide, function, mask, reference, since))
+        || counter_passed(address, wide, function, mask, reference, stalled)
+}
+
+#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[test]
+fn metal_label_history_keeps_write_width_and_submission_time() {
+    let word = Box::new(0u64);
+    let address = &*word as *const u64 as u64;
+    let started = Instant::now();
+    let mut wait = guest_gpu::ir::Wait {
+        at: guest_gpu::pm4::WaitAddress { control: 0x13, address, wide: true },
+        test: guest_gpu::pm4::WaitComparison { function: 3, reference: 17, mask: u64::MAX },
+    };
+    metal_wait_reached(&wait);
+    metal_label_written(address, 17, 1);
+    assert!(!metal_missed_wait(&wait, started, started));
+    metal_label_written(address, 17, 2);
+    assert!(metal_missed_wait(&wait, started, started));
+    let later = Instant::now();
+    assert!(!metal_missed_wait(&wait, later, later));
+    wait.at.wide = false;
+    assert!(metal_missed_wait(&wait, started, started));
+}
+
 /// Whether a write of a label no queue had waited on, made at or after `since`, satisfies
 /// the comparison (`COLD_WRITES`).
 fn cold_missed(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {

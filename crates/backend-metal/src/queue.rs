@@ -27,6 +27,7 @@ pub trait Gpu: Send + Sync {
         None
     }
     fn host_wrote(&self, _range: GuestRange) {}
+    fn make_current(&self, _queue: QueueId, _range: GuestRange) -> Result<(), String> { Ok(()) }
     fn status(&self, _out: &mut String) {}
     fn shut_down(&self) {}
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
@@ -89,9 +90,11 @@ pub struct Shared {
     pub cp_ns: AtomicU64,
 }
 
+type QueuedList = (u64, WorkList, Vec<(Arc<Queue>, u64)>);
+
 pub struct Queue {
     id: QueueId,
-    send: Mutex<Option<mpsc::Sender<(u64, WorkList)>>>,
+    send: Mutex<Option<mpsc::Sender<QueuedList>>>,
     submitted: AtomicU64,
     completed: Mutex<u64>,
     writers: Mutex<VecDeque<(u64, Writes)>>,
@@ -196,7 +199,7 @@ fn gpu_work(op: &Op) -> bool {
 
 impl Queue {
     pub fn start(id: QueueId, shared: Arc<Shared>) -> Arc<Queue> {
-        let (send, recv) = mpsc::channel::<(u64, WorkList)>();
+        let (send, recv) = mpsc::channel::<QueuedList>();
         let stop = Arc::new(AtomicBool::new(false));
         let q = Arc::new(Queue { id, send: Mutex::new(Some(send)), submitted: AtomicU64::new(0), completed: Mutex::new(0), writers: Mutex::default(), progress: Condvar::new(), stop: stop.clone(), thread: Mutex::new(None) });
         let me = Arc::downgrade(&q);
@@ -224,7 +227,18 @@ impl Queue {
                         // Coalesce lists the front end has already supplied. Bound
                         // the number so a busy producer cannot defer commits.
                         let more = if recorder.is_some() { 15 } else { 0 };
-                        for (seq, list) in std::iter::once(first).chain(recv.try_iter().take(more)) {
+                        for (seq, list, dependencies) in std::iter::once(first).chain(recv.try_iter().take(more)) {
+                            if !dependencies.is_empty() {
+                                // The producer can depend on work preceding this
+                                // wait. Commit it before blocking this queue.
+                                if let Some(recorder) = &mut recorder { recorder.flush(); }
+                                for (producer, sequence) in dependencies {
+                                    while !stop.load(Ordering::Acquire)
+                                        && producer.wait(sequence, Duration::from_millis(10)) == WaitResult::Timeout
+                                    {}
+                                }
+                                if stop.load(Ordering::Acquire) { return; }
+                            }
                             let context = recorder.as_mut().zip(retirement.as_ref());
                             run(id, &shared, &list, &stop, context);
                             let entry = Retire::List(seq);
@@ -270,6 +284,10 @@ impl Queue {
     }
 
     pub fn submit(&self, list: WorkList) -> Ticket {
+        self.submit_after(list, Vec::new())
+    }
+
+    pub(crate) fn submit_after(&self, list: WorkList, dependencies: Vec<(Arc<Queue>, u64)>) -> Ticket {
         let send = self.send.lock().unwrap();
         let seq = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = send.as_ref() {
@@ -277,7 +295,7 @@ impl Queue {
             if writes.shaders || !writes.memory.is_empty() {
                 self.writers.lock().unwrap().push_back((seq, writes));
             }
-            let _ = s.send((seq, list));
+            let _ = s.send((seq, list, dependencies));
         }
         Ticket { queue: self.id, seq }
     }
@@ -295,6 +313,12 @@ impl Queue {
     pub(crate) fn own_label_pass(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<bool> {
         self.writers.lock().unwrap().iter().rev()
             .find_map(|(_, writes)| writes.label_pass(range, wait))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn label_producer(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<(u64, bool)> {
+        self.writers.lock().unwrap().iter().rev()
+            .find_map(|(seq, writes)| writes.label_pass(range, wait).map(|passes| (*seq, passes)))
     }
 
     pub fn submitted(&self) -> u64 {

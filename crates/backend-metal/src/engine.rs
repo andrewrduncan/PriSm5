@@ -73,6 +73,18 @@ impl cp::Guest for AsGuest {
     fn gpu_clock(&self) -> u64 {
         self.0.gpu_clock()
     }
+    #[cfg(target_os = "macos")]
+    fn label_written(&self, address: u64, value: u64, words: usize) {
+        self.0.label_written(address, value, words);
+    }
+    #[cfg(target_os = "macos")]
+    fn would_hold_label(&self, queue: QueueId, address: u64, value: u64, words: usize) -> bool {
+        self.0.would_hold_label(queue, address, value, words)
+    }
+    #[cfg(target_os = "macos")]
+    fn publish_label(&self, queue: QueueId, address: u64, value: u64, words: usize, eop: bool, publish: crate::queue::Completion) {
+        self.0.publish_label(queue, address, value, words, eop, publish);
+    }
 }
 
 impl MetalBackend {
@@ -128,15 +140,7 @@ impl MetalBackend {
     /// The recorder orders later work after the literal's write.
     #[cfg(target_os = "macos")]
     pub fn front_end_wait_passes(&self, queue: QueueId, range: GuestRange, wait: &WaitCond) -> bool {
-        static PROMISES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let promises = *PROMISES.get_or_init(|| std::env::var("DS_METAL_WAIT_PROMISES").as_deref() != Ok("0"));
-        let queued = self.known(queue).and_then(|q| {
-            if promises {
-                q.own_label_pass(range, wait)
-            } else {
-                q.pending_writer(range, true).map(|_| false)
-            }
-        });
+        let queued = self.known(queue).and_then(|q| q.own_label_pass(range, wait));
         if let Some(passed) = queued {
             if passed {
                 self.label_promises.fetch_add(1, Ordering::Relaxed);
@@ -144,6 +148,35 @@ impl MetalBackend {
             return passed;
         }
         self.satisfied(queue, wait)
+    }
+
+    /// A promise from another queue carries a producer ticket to the next
+    /// list. An overlapping unknown writer defeats the proof.
+    #[cfg(target_os = "macos")]
+    pub fn cross_queue_promise(&self, queue: QueueId, range: GuestRange, wait: &WaitCond) -> Option<Ticket> {
+        let queues = self.queues.lock().unwrap();
+        if queues.get(&queue).is_some_and(|q| q.own_label_pass(range, wait).is_some()) {
+            return None;
+        }
+        let mut producer = None;
+        for (&id, other) in queues.iter().filter(|(id, _)| **id != queue) {
+            if let Some((seq, passes)) = other.label_producer(range, wait) {
+                if !passes || producer.is_some() {
+                    return None;
+                }
+                producer = Some(Ticket { queue: id, seq });
+            }
+        }
+        producer
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn submit_after(&self, queue: QueueId, list: WorkList, dependencies: &TicketSet) -> Ticket {
+        let _mappings = self.mappings.lock().unwrap();
+        let dependencies = dependencies.tickets().iter().filter_map(|ticket| {
+            (ticket.queue != queue).then(|| self.known(ticket.queue)).flatten().map(|q| (q, ticket.seq))
+        }).collect();
+        self.queue(queue).submit_after(list, dependencies)
     }
 
     fn pending_writers(&self, range: GuestRange, commands: Option<QueueId>) -> Option<TicketSet> {
@@ -231,9 +264,15 @@ impl Backend for MetalBackend {
         self.pending_writers(range, None)
     }
 
-    fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {
-        // Metal uses the guest mapping directly. CPU staging writes retire
-        // with their queue tickets, so pending_writer supplies that ordering.
+    fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
+        if let Some(writers) = self.pending_writers(range, commands.then_some(q)) {
+            for &ticket in writers.tickets() {
+                while self.wait(ticket, Duration::from_secs(1)) == WaitResult::Timeout {}
+            }
+        }
+        if let Err(reason) = self.shared.gpu.make_current(q, range) {
+            self.host.refuse(&reason);
+        }
     }
 
     fn done(&self, t: Ticket) -> bool {

@@ -933,8 +933,8 @@ The old Metal play build (`mac-recomp-v0`, `~/Projects/PriSm5-metal/target-hs`) 
 31–34 fps on the M4 Max; this backend, rebuilt from first principles, ran 0.4 fps in the same
 place. The first goal is **parity**: the old path's techniques, reworked only as far as the
 Backend trait requires. Restructuring for speed beyond parity (§3) comes after, measured against
-that baseline. Every item: read the source, write down how it works and how it maps here, port,
-measure against the old build at the same spot.
+that baseline. Verify the port offline before launching either build. Compare the two builds
+once at the same gameplay spot after all seven items pass.
 
 The reference is the runtime's GPU layer (shared, Vulkan-shaped, still on main) plus
 `legacy/hal_metal` (the HAL it ran on, on Metal). Its measured profile is in
@@ -961,15 +961,11 @@ selects intersecting mip/layer planes while retaining planes already written by 
 can also be borrowed while a queued buffer write supplies its contents. A later CPU write returns
 that borrowed surface to the guest-backed refresh path.
 
-In `metal/image.rs`, the imported mapping generation identifies the backing, `ImagePart` maps
-each view to guest byte ranges, and each Metal transfer plane already describes one mip/layer
-copy. Cache upload validity at the plane level and select only the planes that intersect dirty
-ranges. Attachment, storage, and presentation paths still need a common owner before eliminating
-the tiled writeback path.
-
-The GPU array regression changes one of two guest layers, selects just that layer for upload,
-and reads both Metal layers back to check the result. The CPU staging fallback still copies its
-whole view. The existing tests for guest-visible writeback have the same expectations.
+The initial changed-plane build keyed backing by mapping generation and used `ImagePart`
+to select the mip and layer transfers that intersected dirty ranges. Attachment, storage,
+and presentation still had separate ownership in that build. Its GPU array regression
+changed one of two guest layers, uploaded that layer, and checked both Metal layers.
+The CPU staging fallback copied its whole view.
 
 The ordinary launch measured 31.6 fps over 65 seconds in gameplay on the reference binary. The
 `8fe21e8b`/`9db31ca1` baseline and the changed-plane build each timed out at 240 seconds before
@@ -988,6 +984,97 @@ changed-plane capture was from startup.
 | Aggregate recorder GPU ms/flip | 171.09 | 168.37 | 24.3 busy ms/flip in the historical gameplay capture |
 | Front-end label waits/flip, all queues | 214.91 | 214.37 | unavailable for the ordinary replay |
 
+The macOS reference uses sampled hashes in `refresh`. It takes the first 256 bytes of each
+4 KiB page, checks one of eight interleaved page sets per frame, and checks the other pages
+when it detects a change. `upload_parts` then selects intersecting mip/layer planes.
+`track.rs` also records announced CPU writes, remaps, and GPU buffer writes. `ranges.rs`
+coalesces ranges for dependency checks. A texture borrowed from a queued buffer writer
+takes the bytes in queue order. The “given back to guest memory” counter in
+`check_borrowed` refers to a change back to guest-backed refresh after a CPU write.
+`GPU_GEN_CAUSES` enumerates image-cache generation changes.
+
+The Metal recorder keeps GPU-written planes in their textures, binds compatible Metal
+views directly, and copies depth aliases on the GPU. Explicit CPU materialization
+(`make_current`), a known buffer access, or an image alias that needs a different tiled
+representation can request the overlapping planes. Render feedback takes a GPU texture
+snapshot. Linear buffer-backed textures already share storage. Guest-backed views
+track refresh by plane. Mapping changes retain unrelated image data.
+
+The splash-skip window matches the 55–90 s per-purpose table above. The first port run
+used write-watch generations for directly mapped textures. The next build kept image
+residency across unrelated mapping changes. The subsequent run also used attachment
+load-action clears and copied depth aliases and render feedback on the GPU.
+
+| Per flip, 55–90 s | Earlier splash-skip baseline | First ownership run | Mapping retention | GPU clear and alias run |
+| --- | ---: | ---: | ---: | ---: |
+| Detile and upload, GPU ms | 121.63 | 30.54 | 8.01 | 7.30 |
+| Retile and writeback, GPU ms | 41.57 | 8.97 | 5.26 | 4.51 |
+| **Copy time, GPU ms** | **163.20** | **39.51** | **13.27** | **11.81** |
+| GPU alias copies, GPU ms | unavailable | unavailable | unavailable | 0.00 |
+| Guest draws, GPU ms | 19.73 | 16.99 | 17.16 | 16.83 |
+| Guest dispatches, GPU ms | 98.94 | 113.14 | 113.32 | 115.19 |
+| Command processor, GPU ms | 1.10 | 1.45 | 1.12 | 1.11 |
+| Flips/s | 1.40 | 2.23 | 2.51 | 2.57 |
+
+| Transfer count per flip, 55–90 s | First ownership run | Mapping retention | GPU clear and alias run |
+| --- | ---: | ---: | ---: |
+| Initial guest-backed plane uploads | 96.67 | 34.73 | 34.70 |
+| Guest-backed plane refreshes | 15.29 | 3.00 | 3.00 |
+| Attachment loads from guest memory | 11.50 | 11.53 | 10.56 |
+| Other image uploads | 479.33 | 138.86 | 139.06 |
+| Give-back for incompatible image views or attachments | 34.31 | 57.41 | 57.38 |
+| Give-back for buffer reads, buffer writes, or CPU reads | 0.00 | 0.00 | 0.00 |
+
+The build using sampled page hashes and cached read-only attachment loads measured
+the following. The 15–40 s interval falls inside the first movie in this replay.
+The second movie started just after 40 s and the Continue menu was visible by 50 s.
+Thus the historical 55–90 s wall-clock window includes different phase mixtures
+across runs.
+
+| Metric | Opening movie, 15–40 s | Historical timing window, 55–90 s |
+| --- | ---: | ---: |
+| Detile and upload, GPU ms/flip | 4.51 | 7.09 |
+| Retile and writeback, GPU ms/flip | 2.35 | 6.37 |
+| **Copy time, GPU ms/flip** | **6.86** | **13.46** |
+| GPU alias copies, GPU ms/flip | 0.00 | 0.00 |
+| Guest draws, GPU ms/flip | 17.48 | 17.02 |
+| Guest dispatches, GPU ms/flip | 35.76 | 116.06 |
+| Command processor, GPU ms/flip | 1.22 | 1.15 |
+| Flips/s | 5.08 | 2.66 |
+| Initial guest-backed plane uploads/flip | 29.93 | 34.41 |
+| Guest-backed refreshes/flip | 0.13 | 0.00 |
+| Attachment loads from guest memory/flip | 6.12 | 10.42 |
+| Other uploads/flip | 45.08 | 137.63 |
+| Give-back for incompatible shader views/flip | 36.94 | 54.91 |
+| Give-back for incompatible attachments/flip | 1.00 | 1.98 |
+| Give-back for buffer reads/flip | 0.22 | 0.00 |
+
+With page hashing and before adding read-only attachment reuse, copies took 7.28 GPU ms/flip
+over 15–40 s and 13.44 GPU ms/flip over 55–90 s. The first ownership run timed out in loading
+fog. Its 210–270 s interval had three flips and 1,031.67 GPU ms of copies per flip.
+The later GPU clear and alias run also showed loading fog. The page-hash replay showed
+legible intro title cards and the Continue menu. The splash skip bypassed the logo sequence.
+A separate ordinary launch showed the PlayStation Studios animation and logo. Over 60–120 s
+it averaged 2.82 flips/s, 5.09 GPU ms/flip of detile and upload, and 4.70 GPU ms/flip of retile
+and writeback. The earlier ordinary run measured 2.07 flips/s and 76.61 combined copy ms/flip
+in that window. The earlier correct screenshots were unavailable for a pixel comparison.
+
+The retained build presented five flips in the 210–270 s loading interval, or 0.083
+flips/s. Detile and retile took 122.60 and 42.00 GPU ms/flip, respectively.
+Both checkpoints showed fog. That interval cannot serve as the courtyard comparison.
+A broader Metal alias lookup that ignored guest tiling for logically matching images
+and admitted more format families took 15.03 GPU ms/flip of copies in the 55–90 s
+window. The retained lookup took 13.46 ms in that window. The broader lookup was removed.
+
+The GPU regressions cover tiled rendering and sampling, unchanged guest backing after
+rendering, explicit materialization, dirty array-layer refresh, view reinterpretation
+after storage writes, and CPU refresh of a borrowed image. `mesh_triangle` explicitly
+materializes guest backing after taking the presentation screenshot. The storage alias
+oracle checks unchanged guest memory and reads the written pixels through the alias.
+The BC4 refresh oracle advances the frame before checking an unannounced CPU write.
+`image_oracle` continues to check the existing shader buffer-read and CPU
+materialization paths.
+
 ### 4. Label publication and wait passes
 
 The reference submits preceding work before a wait and tries the live word, a producer promise,
@@ -1004,12 +1091,12 @@ remain possible intervening writers. Cross-queue promises require a dependency o
 and holding publication requires a separate path from the recorder's existing CPU-label event
 gate, which currently blocks the producer's GPU work until publication.
 
-The implemented pass checks pending work newest first. A plain `RELEASE_MEM` or literal
+The initial pass checked pending work newest first. A plain `RELEASE_MEM` or literal
 `WRITE_DATA` can supply the value if it covers the wait and follows the list's last shader.
 An unknown overlapping writer stops the lookup. Without an own-queue writer, the front end
 still checks the live label and the recorder consumes the latched result. The ordered completion
-items remain on the existing retire path. Queued-wait holds, cross-queue promises and missed-write
-history are pending. `DS_METAL_WAIT_PROMISES=0` selects the original retirement wait for A/B runs.
+items remained on the existing retire path. That measurement predates queued-wait holds,
+cross-queue promises, and missed-write history.
 
 The reference splash-skip run measured 24.3 fps while the local release and runtime test builds
 were finishing. Its subsequent 59-interval timeline measured 25.74 busy GPU ms/flip and 2.36
@@ -1054,26 +1141,86 @@ Verification passed for the macOS release build, the write-watch and revoked-com
 tests, and crate dependencies. The required Metal suites passed 54 tests, including the existing
 label-stall regressions. The local title-capture test remains ignored by the default suite.
 
-### Remaining mappings
+### 2. CPU texture writes
 
-- **2. CPU texture writes.** Without protected tracking, the reference still registers regions
-  for remaps and reported writes. It also hashes the first 256 bytes of interleaved 4 KiB pages,
-  checking one of eight slices per frame. A match failure triggers a full page-sample comparison,
-  then passes changed ranges to `upload_parts`. The Metal cache still obtains texture invalidation
-  from the write watch and explicit range notifications. The sampled fallback is pending.
-- **3. Buffer lifetime.** The reference page table resolves guest addresses to import windows
-  and holds old windows through retirement. `snapshot_as` captures sized read-only inputs such as
-  transient constants before a ring can be reused, with a 64 KiB limit for that case. Metal already
-  imports memory and resolves spans through its region table. Lifetime snapshots are pending.
-- **5. Recording.** `par::Run` hands synchronization-free chunks to workers and collects them
-  in order. `shaders_lean` reuses resource-analysis plans while resolving live guest inputs, and
-  the draw recorder reuses unchanged context. The Metal work-list runs provide chunk boundaries
-  and state IDs. The worker path and preparation memo port are pending.
-- **6. Pipelines and state.** The legacy HAL caches shader and render pipeline objects by their
-  inputs and reuses depth/stencil and sampler state. `render::draw` chooses the vertex route for
-  compatible draws and mesh for native NGG geometry. Metal already caches pipelines, samplers and
-  depth state. Porting the route selection and matching the legacy state setup are pending.
-- **7. Shader cost.** The legacy classifier uses program hashes and known wave dependencies to
-  select per-lane execution for specific programs. The equivalent decision in `shader-msl` would
-  preserve wave64 where lanes exchange data and avoid wave64 emulation on safe programs. The port
-  is pending.
+The old macOS path checks one of eight interleaved sets of 4 KiB pages per frame. It hashes the
+first 256 bytes of each page. The Metal cache checks each image plane on this cadence, checks the
+full set of page samples after a mismatch, and reuploads the affected planes. Announced writes
+and remaps invalidate intersecting entries. Descriptor tables use a write-watch generation to
+cover every byte used in descriptor resolution. A borrowed plane can also use the watch because
+its queued upload starts before CPU page hashes are meaningful. Without a watch, the first
+post-retirement use establishes a new baseline from the guest backing.
+
+### 3. Imported buffers and lifetime snapshots
+
+The region table resolves ordinary shader accesses into the imported guest mappings. Mappings
+are retained through retirement. The recorder copies proven, read-only inputs of at most 64 KiB
+when recording, following the old transient-constant rule. A table for that work maps those reads
+to the snapshot. Stores and atomics still resolve to guest memory. The recorder keeps the copied
+buffer alive through completion and checks for pending writers, unresolved shader writes, and
+indirect descriptors before taking a snapshot.
+
+### 4. Work-list wait passes and held publication
+
+The macOS front end uses the legacy submission scan and hold release rules. Its command scan
+reads a guarded copy of the submitted range. A literal release or short write can hold publication
+for a queued waiter of the matching width. The recorder's publication event preserves the order
+of later GPU accesses and the existing retirement path delivers completion items once the write
+is visible. This event can delay the producer's GPU work while a hold is outstanding. The old
+path can continue recording and executing with some of those writes held.
+
+The front end uses live labels, ordered literal promises, the legacy recent-write histories,
+and the counter pass.
+A cross-queue promise attaches the producer ticket to the consumer's next work list. Its queue
+commits preceding work before waiting for the ticket. Compute consumers wait on their own
+recorder threads. This port uses the producer ticket as the dependency, which can be coarser
+than the old batch-level dependency.
+
+### 5. Parallel recording and reuse
+
+The recorder preflights long, synchronization-free direct compute runs with warm pipelines,
+direct buffer descriptions, and disjoint write footprints. Workers encode separate chunks into
+Metal command buffers and the queue thread submits them in work-list order. Other compute runs
+and graphics runs use the ordered recorder. Parallel recording of graphics runs remains open.
+
+The program memo keys resource analysis by the program bytes and SGPR layout. Each binding
+resolves the current guest operands. The draw pass reuses the pipeline, depth state, user data,
+dynamic state, and stage code bases while their inputs stay equal.
+
+### 6. Pipelines and fixed-function state
+
+The pipeline key includes both programs, the shader specialization, route, attachment formats,
+blends, and write masks. Vertex and mesh descriptors share the fixed-function color setup.
+The cache retains depth and stencil state, samplers, and archive entries. Compatible NGG triangle
+lists that leave primitive assembly to the pipeline use the vertex route. Native primitive
+export, LDS, and inputs requiring per-primitive data keep the mesh route.
+
+### 7. Shader wave operations
+
+The MSL emitter uses the shared RDNA reduction recognizer. It emits a proved OR reduction with
+dead intermediates as a SIMD-group OR and a two-half combine for wave64. DPP and row permutes
+whose sources stay within one SIMD group use native shuffles. The legacy `PER_LANE_PROGRAMS`
+identifiers select scalar spill-slot lowering where its dataflow proof succeeds. The full
+per-lane EXEC mode, the fog program's subgroup-voted branches, and specialization of the
+waterfall loops remain open. The emitter retains whole-wave behavior for the remaining
+collectives.
+
+### Offline regressions and intentional changes
+
+- `mesh_triangle` materializes guest backing after taking the presentation screenshot and
+  checks the vertex route for a simple triangle and the mesh route for explicit primitive export.
+- The storage alias oracle expects unchanged guest backing and checks the pixels through the
+  compatible alias. The BC4 unannounced-write case advances the frame before checking refresh.
+- The borrowed-image oracle checks the sampled fallback after retirement. A separate oracle
+  checks that a watched borrow keeps its ordered upload until the CPU generation changes.
+- GPU regressions cover record-time buffer contents, ordered worker dispatches, held label
+  publication, the cross-queue producer dependency, and a masked OR spanning both SIMD groups.
+  The runtime history test checks write width and submission time.
+
+Offline checks passed for the macOS release build, the release build check without
+default features, all 61 required Metal tests, the write-watch and walker regressions,
+the label history regression, and crate dependencies. The DeS capture harness compiled
+999 of 999 captured pipelines and reopened all 999 from the binary archive.
+
+The gameplay comparison is pending completion of the graphics recorder and per-lane shader work
+described above.

@@ -44,7 +44,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static HOLD: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+static HOLD: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+static METAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn enable_metal() {
+    METAL.store(true, Ordering::Release);
+}
 
 fn probe_on() -> bool {
     *PROBE.get_or_init(|| std::env::var("DS_HOLD_PROBE").ok().as_deref() == Some("1"))
@@ -53,7 +61,10 @@ fn probe_on() -> bool {
 /// `DS_HOLD_WRITES`: 0 off, 1 the rule, 2 the rule without releasing on a block that GPU progress
 /// ends.
 pub fn hold_mode() -> u8 {
-    *HOLD.get_or_init(|| std::env::var("DS_HOLD_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    let default = 0;
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let default = u8::from(METAL.load(Ordering::Acquire));
+    HOLD.get_or_init(|| std::env::var("DS_HOLD_WRITES").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
 }
 
 /// Queued waits are tracked (the probe or the rule).
@@ -72,6 +83,8 @@ struct Queued {
     sub: u64,
     /// The packet's address (`Cp::wait`'s `at`).
     at: u64,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    address: u64,
     func: u32,
     reference: u64,
     mask: u64,
@@ -152,16 +165,38 @@ struct Found {
 
 /// Scans `size` dwords at `addr` (depth: indirect-buffer nesting) for label waits and writes.
 fn scan(addr: u64, size: u32, depth: u8, out: &mut Found) {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let snapshot = if METAL.load(Ordering::Acquire) {
+        // The title can revoke its command mapping while the submit scan is
+        // reading it. Take the same guarded snapshot the Metal walker uses.
+        let mut snapshot = vec![0u32; size as usize];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().cast::<u8>(), snapshot.len() * 4)
+        };
+        if !super::backend::metal::read_guest_snapshot(addr, bytes) {
+            return;
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
+    let read = |i: u64| {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if let Some(snapshot) = &snapshot {
+            return snapshot.get(i as usize).copied();
+        }
+        rd(addr + 4 * i)
+    };
     let mut i = 0u64;
     while i < size as u64 {
         let a = addr + 4 * i;
-        let Some(h) = rd(a) else { return };
+        let Some(h) = read(i) else { return };
         if h >> 30 != 3 {
             i += 1;
             continue;
         }
         let n = ((h >> 16) & 0x3FFF) as u64 + 1;
-        let p = |k: u64| rd(a + 4 * (1 + k)).unwrap_or(0);
+        let p = |k: u64| read(i + 1 + k).unwrap_or(0);
         let a64 = |k: u64| (p(k) as u64) | (p(k + 1) as u64) << 32;
         match (h >> 8) & 0xFF {
             0x3C if (p(0) >> 4) & 3 == 1 => out.waits.push((a64(1) & !3, a, p(0) & 7, p(3) as u64, p(4) as u64, false)),
@@ -220,7 +255,10 @@ pub fn submitted(queue: &str, sub: u64, bufs: &[(u64, u32)]) {
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
     for (label, at, func, reference, mask, wide) in found.waits {
-        st.waits.entry(label & !7).or_default().push(Queued { queue: queue.to_string(), sub, at, func, reference, mask, wide, held: None, cpu: None });
+        st.waits.entry(label & !7).or_default().push(Queued { queue: queue.to_string(), sub, at,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            address: label,
+            func, reference, mask, wide, held: None, cpu: None });
     }
     if hold_mode() == 2 {
         for label in found.writes {
@@ -247,9 +285,38 @@ pub fn would_hold(writer: &str, addr: u64, value: u64) -> bool {
     g.as_ref().is_some_and(|st| !waiters(st, writer, addr, value).is_empty())
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn metal_match(wait: &Queued, address: u64, words: usize) -> bool {
+    wait.address == address && (!wait.wide || words == 2)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_would_hold(writer: &str, address: u64, value: u64, words: usize) -> bool {
+    if hold_mode() == 0 {
+        return false;
+    }
+    STATE.lock().as_ref().and_then(|state| state.waits.get(&(address & !7))).is_some_and(|waits| {
+        waits.iter().any(|wait| wait.queue != writer && metal_match(wait, address, words) && wait.satisfied_by(value))
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_write_or_hold(
+    writer: &str, address: u64, value: u64, words: usize, eop: Option<u32>, perform: Box<dyn FnOnce() + Send>,
+) {
+    write_or_hold_with(writer, address, value, eop, perform, |wait| metal_match(wait, address, words));
+}
+
 /// A label write of `writer` (`value` to `addr`; `eop`: the EOP event source it raises) whose
 /// effects `perform` makes: performed now, or held until its waiters see it.
 pub fn write_or_hold(writer: &str, addr: u64, value: u64, eop: Option<u32>, perform: Box<dyn FnOnce() + Send>) {
+    write_or_hold_with(writer, addr, value, eop, perform, |_| true);
+}
+
+fn write_or_hold_with(
+    writer: &str, addr: u64, value: u64, eop: Option<u32>, perform: Box<dyn FnOnce() + Send>,
+    matches: impl Fn(&Queued) -> bool,
+) {
     if hold_mode() == 0 {
         perform();
         return;
@@ -262,7 +329,13 @@ pub fn write_or_hold(writer: &str, addr: u64, value: u64, eop: Option<u32>, perf
         let st = g.get_or_insert_with(State::default);
         // Writes to one label stay in order: one held before this one is written first.
         let earlier = take_where(st, |h| h.addr == a, "next write");
-        let ws = if polled { Vec::new() } else { waiters(st, writer, a, value) };
+        let ws = if polled {
+            Vec::new()
+        } else {
+            st.waits.get(&a).into_iter().flatten()
+                .filter(|w| w.queue != writer && w.satisfied_by(value) && matches(w))
+                .map(|w| (w.queue.clone(), w.sub, w.at)).collect()
+        };
         if ws.is_empty() {
             earlier.push_back_perform(perform)
         } else {
@@ -361,6 +434,21 @@ fn end(st: &mut State, w: Queued, why: &'static str) {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_reached(queue: &str, wait: &guest_gpu::ir::Wait, sub: u64) {
+    if !on() {
+        return;
+    }
+    let label = wait.at.address;
+    let packet = STATE.lock().as_ref().and_then(|state| {
+        state.waits.get(&(label & !7))?.iter().find(|w| {
+            w.queue == queue && w.sub == sub && w.address == label && w.func == wait.test.function
+                && w.reference == wait.test.reference && w.mask == wait.test.mask && w.wide == wait.at.wide
+        }).map(|w| w.at)
+    });
+    reached(queue, packet.unwrap_or(0), label);
+}
+
 /// `queue`'s command processor reached the wait at packet `at` on `label`: writes held for it
 /// are performed (before it reads the label).
 pub fn reached(queue: &str, at: u64, label: u64) {
@@ -403,7 +491,10 @@ pub fn blocked(queue: &str, at: u64, label: u64) {
         for ws in st.waits.values_mut() {
             for w in ws.iter_mut().filter(|w| w.queue == queue && w.held.is_some() && w.at != at) {
                 // (The wait stays queued; only its hold ends.)
-                gone.push(Queued { queue: w.queue.clone(), sub: w.sub, at: w.at, func: w.func, reference: w.reference, mask: w.mask, wide: w.wide, held: w.held.take(), cpu: w.cpu.take() });
+                gone.push(Queued { queue: w.queue.clone(), sub: w.sub, at: w.at,
+                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    address: w.address,
+                    func: w.func, reference: w.reference, mask: w.mask, wide: w.wide, held: w.held.take(), cpu: w.cpu.take() });
             }
         }
         for w in gone {

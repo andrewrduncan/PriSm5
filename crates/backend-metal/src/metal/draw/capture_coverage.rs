@@ -373,7 +373,7 @@ impl ArchiveJob {
     fn reopen(&self, device: &Device, archive: &mut archive::Archive) -> bool {
         match self {
             Self::Compute(program, launch, _) => {
-                archived_compute(device, &program.words, launch, false, archive).is_some()
+                archived_compute(device, program, launch, false, archive).is_some()
             }
             Self::Graphics(key, _) => archived_graphics(device, key, archive).is_some(),
         }
@@ -382,7 +382,7 @@ impl ArchiveJob {
         match self {
             Self::Compute(program, launch, msl) => compile_compute(
                 device,
-                &program.words,
+                program,
                 launch,
                 false,
                 shader_msl::Msl {
@@ -818,6 +818,7 @@ fn des_capture() {
                             raw_z: vte & (1 << 9) != 0,
                         };
                         let key = Key {
+                            vertex: false,
                             rectangles: false,
                             gs: program_at(&dir, &gs),
                             ps: ps
