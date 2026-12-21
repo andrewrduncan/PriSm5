@@ -176,9 +176,14 @@ pub trait CompletionSink: Send + Sync {
     fn reached(&self, queue: QueueId, item: u64);
 }
 
+/// Decodes whole GDeflate tiles into private host storage.
+pub type GDeflateDecode = fn(&[&[u8]], &mut [u8]) -> std::io::Result<()>;
+
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
+    /// Optional archive accelerator. When absent, APR decodes on the CPU.
+    fn gdeflate_decoder(&self) -> Option<GDeflateDecode> { None }
     fn describe(&self, out: &mut String);
     fn set_sink(&self, sink: Arc<dyn CompletionSink>);
     fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus;

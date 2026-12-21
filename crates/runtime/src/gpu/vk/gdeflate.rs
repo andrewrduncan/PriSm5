@@ -424,9 +424,24 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan async compute queue, DS_GPU_DECODE=1 and DS_IO_DETAIL=1"]
     fn apr_host_archive_uses_gpu() {
-        use dsconfig::zar::{Archive, Source};
         super::super::init().unwrap();
-        let dir = std::env::temp_dir().join(format!("apr-gdeflate-{}", std::process::id()));
+        check_apr_host_archive(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Evo GPU lock, ACO bridge, DS_SECTIONS=1, DS_GPU_DECODE=1 and DS_IO_DETAIL=1"]
+    fn apr_host_archive_uses_cpu_on_native() {
+        super::super::init().unwrap();
+        assert!(enabled(), "Vulkan must offer the opt-in decoder for this test");
+        crate::gpu::backend::native::select(Some("native"));
+        assert!(crate::gpu::backend::native());
+        check_apr_host_archive(false);
+    }
+
+    fn check_apr_host_archive(expect_gpu: bool) {
+        use dsconfig::zar::{Archive, Source};
+        let dir = std::env::temp_dir().join(format!("apr-gdeflate-{}-{expect_gpu}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let src = dir.join("game");
         std::fs::create_dir_all(&src).unwrap();
@@ -442,8 +457,15 @@ mod tests {
         let mut out = vec![0; expected.len()];
         assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, 0).unwrap(), out.len());
         assert_eq!(out, expected);
-        let gpu_bytes: u64 = dsconfig::zar::take_thread_costs().iter().map(|(_, costs)| costs[9]).sum();
-        assert!(gpu_bytes > 0, "no GDeflate GPU output was recorded");
+        let costs = dsconfig::zar::take_thread_costs();
+        let cpu_bytes: u64 = costs.iter().map(|(_, costs)| costs[7]).sum();
+        let gpu_bytes: u64 = costs.iter().map(|(_, costs)| costs[9]).sum();
+        if expect_gpu {
+            assert!(gpu_bytes > 0, "no GDeflate GPU output was recorded");
+        } else {
+            assert!(cpu_bytes > 0, "no GDeflate CPU output was recorded");
+            assert_eq!(gpu_bytes, 0, "native APR dispatched Vulkan decompression");
+        }
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();
     }
