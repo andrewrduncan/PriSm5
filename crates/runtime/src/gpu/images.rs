@@ -6919,6 +6919,88 @@ impl NativeColourAccess<'_> {
     }
 }
 
+/// Read both typed planes of the exact leased depth image. For strict replay,
+/// optionally restore both before releasing the mapping and image-cache guards.
+#[cfg(target_os = "linux")]
+pub(crate) fn native_d32s8_snapshot(
+    target: &PreparedNativeDepthTarget, restore: Option<&[Vec<u8>; 2]>,
+    deadline: std::time::Instant,
+) -> Result<[Vec<u8>; 2], String> {
+    use std::{sync::atomic::Ordering, time::Instant};
+    let key = target.image_use.key;
+    if key.format != hal::Format::D32_SFLOAT_S8_UINT || (key.width, key.height) != (2560, 1440) {
+        return Err("strict GFX12 D32S8 target layout".into());
+    }
+    let point = super::exec::next_seq().saturating_sub(1);
+    let current = |im: &Images| {
+        let img = im.map.get(&key).ok_or("strict D32S8 target missing")?;
+        if super::exec::DEVICE_LOST.load(Ordering::Acquire) || super::vk::image_export::active()
+            || super::exec::completed_seq() < point || super::exec::next_seq().saturating_sub(1) != point
+            || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false))
+            || img.mem.export_id() != Some(target.image_use.backing_id) || !img.gpu_written
+            || img.overwritten || img.source.is_some() || lease::image_reserved(img.image)
+            || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0)
+            || im.refreshing.contains_key(&key) || im.clears_pending(&[key])
+            || native_depth_mapping_changed(&target.request, target.repage)
+        {
+            return Err("strict GFX12 D32S8 target, backing or ownership changed");
+        }
+        Ok(img.image)
+    };
+    loop {
+        native_colour_prepare_uploads(deadline)?;
+        let mapping = crate::mem::mapping_read_for(deadline.saturating_duration_since(Instant::now()))
+            .ok_or("strict D32S8 mappings busy")?;
+        if let Some(mut cache) = IMAGES.try_lock()
+            && let Some(mut readback) = READBACK.try_lock()
+        {
+            let im = cache.as_mut().ok_or("strict D32S8 cache absent")?;
+            let image = current(im)?;
+            if try_flush_uploads().is_ok() {
+                current(im)?;
+                let aspects = [hal::Aspects::DEPTH, hal::Aspects::STENCIL];
+                let read = |im: &mut Images, readback: &mut _, aspect| {
+                    im.read_back_slice_locked(image, key.format, aspect, key.width, key.height,
+                        0, 0, 1, 1, readback, false)
+                };
+                let bytes = [read(im, &mut readback, aspects[0])?, read(im, &mut readback, aspects[1])?];
+                current(im)?;
+                if let Some(original) = restore {
+                    let pixels = key.width as usize * key.height as usize;
+                    if original[0].len() != pixels * 4 || original[1].len() != pixels {
+                        return Err("strict D32S8 snapshot lengths".into());
+                    }
+                    let (buffer, memory, addr) = hal::host_buffer((pixels * 5) as u64, hal::BufUsage::TRANSFER_SRC)?;
+                    // SAFETY: host_buffer returns a writable mapping of exactly this size.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(addr, pixels * 5) };
+                    let (depth, stencil) = dst.split_at_mut(pixels * 4);
+                    depth.copy_from_slice(&original[0]);
+                    stencil.copy_from_slice(&original[1]);
+                    let regions = [0, pixels as u64 * 4].into_iter().zip(aspects).map(|(offset, aspect)| {
+                        hal::BufferImageCopy::default().buffer_offset(offset)
+                            .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 })
+                    }).collect::<Vec<_>>();
+                    im.one_shot_after_flush(None, |cmd| {
+                        let cmd = hal::Cmd::raw(cmd);
+                        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_WRITE);
+                        cmd.barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+                        cmd.copy_buffer_to_image(buffer, image, hal::Layout::General, &regions);
+                        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                    });
+                    hal::free_buffer(buffer, memory);
+                    current(im)?;
+                }
+                return Ok(bytes);
+            }
+        }
+        drop(mapping);
+        if Instant::now() >= deadline { return Err("strict D32S8 snapshot busy".into()); }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+}
+
 /// Wait for both locks without waiting for the cache while holding the mapping
 /// table (ordinary image upload may query that table under the cache lock).
 /// Every acquired pair revalidates the exact image and repage sequence.

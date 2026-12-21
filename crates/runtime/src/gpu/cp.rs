@@ -6860,7 +6860,11 @@ impl Cp {
         }
         let total = PieceClock::now();
         let ordinal = native_gfx::title_pieces() + 1;
-        let sample = crate::native_vm::gfx_shadow::gfx12_piece::sample_due(ordinal);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DEPTH_COMPARED: AtomicBool = AtomicBool::new(false);
+        let depth_only = d.depth_target.is_some();
+        let sample = crate::native_vm::gfx_shadow::gfx12_piece::sample_due(ordinal)
+            || depth_only && !DEPTH_COMPARED.load(Ordering::Relaxed);
         let result = (|| -> Result<_, PieceSubmitError> {
             let prepare = PieceClock::now();
             let prepared = native_gfx::admit_draw(self, d)
@@ -6878,11 +6882,21 @@ impl Cp {
             if !super::exec::queued_image_handoff_ready(point) {
                 return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
             }
-            let target = *prepared.colour.first().ok_or_else(|| PieceSubmitError::Refused("GFX12 piece colour missing".into()))?;
-            let snapshot = |target| super::images::native_colour_transaction(
-                target, Instant::now() + Duration::from_secs(2), |access| access.snapshot());
+            let snapshot = |restore: Option<&[Vec<u8>; 2]>| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if let Some(depth) = prepared.depth.as_ref() {
+                    super::images::native_d32s8_snapshot(depth, restore, deadline)
+                } else {
+                    let target = *prepared.colour.first().ok_or("GFX12 piece colour missing")?;
+                    super::images::native_colour_transaction(target, deadline, |access| {
+                        let bytes = access.snapshot()?;
+                        if let Some(original) = restore { access.restore(&original[0])?; }
+                        Ok([bytes, Vec::new()])
+                    })
+                }
+            };
             let (original, input) = if sample {
-                let original = snapshot(target).map_err(PieceSubmitError::Refused)?;
+                let original = snapshot(None).map_err(PieceSubmitError::Refused)?;
                 let repage = crate::mem::repage_seq();
                 let input = super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
                     .map_err(PieceSubmitError::Refused)?;
@@ -6900,12 +6914,7 @@ impl Cp {
                 if native_gfx::wait_piece_receipt(ticket.seq, Duration::from_secs(2)) != gpu_backend::WaitResult::Complete {
                     return Err(PieceSubmitError::terminal("GFX12 verifier handback failed".into()));
                 }
-                let native = super::images::native_colour_transaction(
-                    target, Instant::now() + Duration::from_secs(2), |access| {
-                        let native = access.snapshot()?;
-                        access.restore(&original)?;
-                        Ok(native)
-                    }).map_err(PieceSubmitError::terminal)?;
+                let native = snapshot(Some(&original)).map_err(PieceSubmitError::terminal)?;
                 let still_current = || super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
                     .is_ok_and(|current| current == input)
                     && prepared.buffer_reads.iter().all(|&(base, size)| {
@@ -6928,16 +6937,25 @@ impl Cp {
                 if !still_current() {
                     return Err(PieceSubmitError::terminal("GFX12 comparison input changed during Vulkan replay".into()));
                 }
-                let vulkan = snapshot(target).map_err(PieceSubmitError::terminal)?;
-                if native.len() != vulkan.len() || native.len() != original.len() {
+                let vulkan = snapshot(None).map_err(PieceSubmitError::terminal)?;
+                if (0..2).any(|i| native[i].len() != vulkan[i].len() || native[i].len() != original[i].len()) {
                     return Err(PieceSubmitError::terminal("GFX12 comparison output length changed".into()));
                 }
-                let differs = native.iter().zip(&vulkan).filter(|(n, v)| n != v).count();
-                let changed = native.iter().zip(&original).filter(|(n, o)| n != o).count();
-                crate::info!("native gfx12 title piece {ordinal} strict: {differs}/{} typed bytes differ, {changed} bytes changed, Vulkan record wall {:.2} us CPU {:.2} us",
-                    vulkan.len(), record.0, record.1);
+                let native_bytes = native.iter().flatten();
+                let differs = native_bytes.clone().zip(vulkan.iter().flatten()).filter(|(n, v)| n != v).count();
+                let changed = native_bytes.zip(original.iter().flatten()).filter(|(n, o)| n != o).count();
+                let bytes = vulkan.iter().map(Vec::len).sum::<usize>();
+                crate::info!("native gfx12 title piece {ordinal} strict: {differs}/{bytes} typed bytes differ, {changed} bytes changed, Vulkan record wall {:.2} us CPU {:.2} us",
+                    record.0, record.1);
                 if differs != 0 {
                     return Err(PieceSubmitError::terminal("GFX12 title piece strict reference mismatch".into()));
+                }
+                if depth_only {
+                    if changed == 0 {
+                        crate::info!("native gfx12 title piece {ordinal}: D32S8 comparison had no writes; still sampling this class");
+                    } else {
+                        DEPTH_COMPARED.store(true, Ordering::Relaxed);
+                    }
                 }
             } else {
                 tally_native();
