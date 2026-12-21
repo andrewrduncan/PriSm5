@@ -185,6 +185,15 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, b
         hash.add(&info.words);
         eprintln!("native plan audit: id {} hash {:016x} words {} base {:#x} rsrc1 {:#x} rsrc2 {:#x} wave {}",
             info.id, hash.0, info.words.len(), launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+        // DS_NATIVE_AUDIT_DIR: each new plan's code words, little-endian, as
+        // <dir>/<base>-<hash>.guest.bin (a refused program's words for offline analysis).
+        if let Some(dir) = std::env::var_os("DS_NATIVE_AUDIT_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{:x}-{:016x}.guest.bin", launch.code_base, hash.0));
+            let bytes: Vec<u8> = info.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)) {
+                eprintln!("native plan audit: id {} not written to {}: {e}", info.id, path.display());
+            }
+        }
     }
     Ok(info)
 }
