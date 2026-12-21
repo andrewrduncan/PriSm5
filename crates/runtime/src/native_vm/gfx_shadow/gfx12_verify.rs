@@ -13,6 +13,29 @@ const FILL: u32 = 0x5a5a_a5a5;
 static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
+static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mutex::new(None);
+
+/// Hash table equality compares the full code words and launch layout, not
+/// just addresses or the displayed code hashes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CodePair {
+    es: Arc<Vec<u32>>,
+    ps: Arc<Vec<u32>>,
+    es_layout: (u32, u32, u8),
+    ps_layout: (u32, u32, u8),
+}
+
+impl CodePair {
+    fn new(d: &DrawIn) -> Self {
+        let layout = |s: &StageIn| (s.launch.rsrc1, s.launch.rsrc2, s.launch.wave);
+        Self {
+            es: d.es.words.clone(),
+            ps: d.ps.words.clone(),
+            es_layout: layout(&d.es),
+            ps_layout: layout(&d.ps),
+        }
+    }
+}
 
 struct Scratch {
     save: GpuBuf,
@@ -29,6 +52,7 @@ struct Verify {
     size: u64,
     scratch: Scratch,
     note: String,
+    clean_pair: Option<CodePair>,
 }
 
 fn verify_n() -> u32 {
@@ -73,7 +97,21 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     {
         return Err("GFX12 draw is outside the proved direct RGBA16F class".into());
     }
-    let root = if verify_n() > 0 {
+    let replacement = replace_enabled();
+    let pair = replacement.then(|| CodePair::new(d));
+    let root = if let Some(pair) = &pair {
+        // A live replacement is certified by K successful comparisons of
+        // this exact shader pair in this process, with the real target data.
+        if verify_n() == 0 || verify_fill() {
+            return Err("GFX12 replacement requires real-data verification first".into());
+        }
+        let clean = CLEAN_PAIRS.lock().as_ref().and_then(|p| p.get(pair)).copied().unwrap_or(0);
+        if clean >= verify_n() {
+            None
+        } else {
+            Some(PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?))
+        }
+    } else if verify_n() > 0 {
         let root = PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?);
         let verify = {
             let mut g = VERIFIED.lock();
@@ -82,15 +120,18 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             let k = verify_every();
             *count % k == 0 && *count / k <= verify_n()
         };
-        if !verify || verify_pending() {
+        if !verify {
             return Err("GFX12 draw is outside the requested verification window".into());
         }
         Some(root)
-    } else if replace_enabled() {
-        None
     } else {
         return Err("GFX12 draw requires guarded verification or replacement".into());
     };
+    if verify_pending() {
+        return Err("GFX12 draw is outside the requested verification window".into());
+    }
+    let stage_identity = |stage: &StageIn| format!("{:#x}/{:016x}", stage.launch.code_base, crate::gpu::shaders::hash_words(&stage.words));
+    let identity = format!("ES {} PS {}", stage_identity(&d.es), stage_identity(&d.ps));
     let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
     let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
@@ -103,7 +144,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     if mapping.phys_run(base, span).is_none() {
         return Err("guest colour target span is not mapped".into());
     }
-    if root.is_none() {
+    if replacement {
         // The graphics census caches code by address. A replacement must still
         // use the bytes currently mapped for this draw, before native submission.
         for stage in [&d.es, &d.ps] {
@@ -249,14 +290,16 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         return Err("STOP colour target remapped during guarded handoff".into());
     }
     let Some(scratch) = scratch else {
-        return Ok(format!("auto 6x1, target 0 {base:#x}"));
+        return Ok(format!("auto 6x1, target 0 {base:#x}, {identity}"));
     };
     let len = size as usize;
     let before = unsafe { std::slice::from_raw_parts(scratch.before_native.cpu, len) };
     let after = unsafe { std::slice::from_raw_parts(scratch.native.cpu, len) };
     let changed = before.iter().zip(after).filter(|(x, y)| x != y).count();
-    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed");
-    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone() });
+    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed, {identity}");
+    // A zero-change comparison cannot certify that the shader wrote pixels.
+    let clean_pair = if changed > 0 { pair } else { None };
+    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair });
     Ok(note)
 }
 
@@ -337,7 +380,15 @@ pub fn verify_after() {
         Ok(detail)
     })();
     match result {
-        Ok(s) => crate::info!("native gfx verify: {s}"),
+        Ok(s) => {
+            if let Some(pair) = v.clean_pair {
+                let mut clean = CLEAN_PAIRS.lock();
+                let count = clean.get_or_insert_with(Default::default).entry(pair).or_insert(0);
+                *count += 1;
+                crate::info!("native gfx verify: shader pair certified {count}/{}", verify_n());
+            }
+            crate::info!("native gfx verify: {s}");
+        }
         Err(e) => {
             STOPPED.store(true, Relaxed);
             // A failed translated verification may leave the diagnostic fill
