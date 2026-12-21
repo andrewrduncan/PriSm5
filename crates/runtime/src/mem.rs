@@ -381,7 +381,7 @@ pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> Result<crate::m
 }
 
 #[cfg(target_os = "linux")]
-fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(10);
