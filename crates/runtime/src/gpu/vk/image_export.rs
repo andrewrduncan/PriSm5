@@ -372,13 +372,23 @@ pub fn gfx12_optimal_colour_enabled() -> bool {
 
 /// The calibrated optimal RGBA16F colour allocations. Unlike a DRM-modifier
 /// image, public subresource row pitches are not available here.
-pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8]) -> Option<Backing> {
+pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8], width: u32, height: u32) -> Option<Backing> {
     if memory.export_alignment() < 65536 || !matches!(descriptor.len(), 32 | 64) || descriptor[32..].iter().any(|&byte| byte != 0) { return None; }
     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
     let (address, attrib3, fdcc_control) = if c.gfx11_image_export {
-        if memory.bytes() != 7_864_320 || (words[1] & !0xff) != 0xc3900000
-            || words[2..] != [0x00b3c13f, 0x91b00fac, 0, 0x00400000, 0, 0] { return None; }
-        (descriptor_address(descriptor)?, 0x0106c000, None)
+        use backend_amd::device::GfxLevel;
+        use backend_amd::program::graphics::{HostImageFormat, RadvSampledLayout, validate_gfx11_radv_optimal_2d_sampled};
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width, height,
+            levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let alignment = memory.export_alignment();
+        let address = validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, descriptor, descriptor,
+            memory.bytes(), alignment, layout)?;
+        // Plain 64 KiB R_X colour blocks contain 128x64 eight-byte texels.
+        // The exact allocation footprint leaves no host auxiliary plane.
+        let bytes = u64::from(width.div_ceil(128)).checked_mul(u64::from(height.div_ceil(64)))?.checked_mul(65536)?;
+        let required = bytes.checked_add(alignment - 1)? & !(alignment - 1);
+        if memory.bytes() != required { return None; }
+        (address, 0x0106c000, None)
     } else if c.sampled_export_gfx12 && gfx12_optimal_colour_enabled() {
         let extent = match memory.bytes() {
             8_847_360 => 0x0086c1df,

@@ -6781,7 +6781,9 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
         if explicit_dcc { return Err("explicit DCC target optimal backing required"); }
         return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
     }
-    let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
+    // Storage-origin colour uses the actual driver SW27 descriptor and
+    // exact block footprint below, with current whole-mip ownership.
+    let gfx11 = c.gfx11_image_export && img.write_gen != 0 && img.mip_gens == [img.write_gen];
     let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && matches!((key.width, key.height), (1920, 540) | (3840, 2160));
     if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
         || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
@@ -6796,7 +6798,7 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
     let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
     let descriptor = super::vk::image_export::sampled_descriptor(c, view);
     hal::B::destroy_view(view);
-    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?, key.width, key.height).ok_or("target optimal backing export")
 }
 
 #[cfg(target_os = "linux")]
@@ -20133,8 +20135,14 @@ mod export_lease_tests {
     fn storage_origin_rgba16f_colour_backing() {
         crate::mem::reserve_guest_range().unwrap();
         prepare();
-        let base = crate::mem::GUEST_BASE + 0x0100_0000;
-        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        for (offset, width, height) in [(0x0100_0000, 1280, 720), (0x0500_0000, 2560, 1440)] {
+            storage_origin_rgba16f_colour_backing_for(crate::mem::GUEST_BASE + offset, width, height);
+        }
+    }
+
+    fn storage_origin_rgba16f_colour_backing_for(base: u64, width: u32, height: u32) {
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, ((width - 1) >> 2) | ((height - 1) << 14),
+            0x91b00fac, 0, 0x00700000, 0, 0]);
         t.base = base;
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
@@ -20163,12 +20171,14 @@ mod export_lease_tests {
         assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
         assert_eq!(lease.backing.modifier(), None);
         assert_eq!(lease.backing.colour_attrib3(), Some(0x0106c000));
-        assert_eq!(lease.backing.size, 7_864_320);
+        let expected_size = u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(64)) * 65536;
+        assert_eq!(lease.backing.size, expected_size);
+        eprintln!("storage-origin optimal colour {width}x{height}: {} bytes", lease.backing.size);
         assert_eq!((lease.backing.offset, lease.backing.row_pitch, lease.backing.array_pitch), (0, 0, 0));
         unsafe { lease.cancel() }.unwrap();
         let (selected, raw) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
         assert_eq!(selected, key);
-        assert_eq!(raw.len(), 1280 * 720 * 8);
+        assert_eq!(raw.len(), width as usize * height as usize * 8);
         assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
         let dcc = Surface { meta: base + span, ..surface };
         with(|im| im.target(&dcc)).unwrap();
