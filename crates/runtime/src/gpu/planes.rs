@@ -88,6 +88,8 @@ pub fn plane_value(stencil: bool, elem_log2: u32, word: u32) -> Option<(f32, u32
 #[derive(Default)]
 pub struct Planes {
     at: BTreeMap<u64, Vec<Plane>>,
+    #[cfg(target_os = "linux")]
+    stencil_bindings: std::collections::HashSet<(u64, ImageKey)>,
     /// The longest plane seen (how far below a range one over it may start).
     max_span: u64,
 }
@@ -96,6 +98,8 @@ impl Planes {
     /// Notes where a plane of `key` lies (at every bind of the surface: cheap when known).
     /// Whether it was not known.
     pub fn bind(&mut self, base: u64, key: ImageKey, stencil: bool, t: PlaneTiling) -> bool {
+        #[cfg(target_os = "linux")]
+        if stencil { self.note_stencil_binding(base, key); }
         let same = |p: &Plane| p.key == key && p.stencil == stencil;
         if self.at.get(&base).is_some_and(|v| v.iter().any(same)) {
             return false;
@@ -118,6 +122,25 @@ impl Planes {
     /// The image is gone.
     pub fn drop_image(&mut self, key: &ImageKey) {
         self.remove(|p| p.key == *key);
+        #[cfg(target_os = "linux")]
+        self.stencil_bindings.retain(|&(_, owner)| owner != *key);
+    }
+
+    /// Old-size fill records cannot be reused for a promoted image. Keep the
+    /// observed addresses as unknown until a new bind establishes the spans.
+    pub(super) fn replace_image(&mut self, old: ImageKey, _new: ImageKey) {
+        self.remove(|p| p.key == old);
+        #[cfg(target_os = "linux")]
+        {
+            let moved: Vec<_> = self.stencil_bindings.iter().filter_map(|&(base, owner)| (owner == old).then_some((base, _new))).collect();
+            self.stencil_bindings.retain(|&(_, owner)| owner != old);
+            self.stencil_bindings.extend(moved);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn note_stencil_binding(&mut self, base: u64, key: ImageKey) {
+        if base != 0 { self.stencil_bindings.insert((base, key)); }
     }
 
     /// Whether fills of the depth plane of `key` are known by `fills`.
@@ -135,8 +158,7 @@ impl Planes {
     /// owner binds the same guest address.
     #[cfg(target_os = "linux")]
     pub(super) fn stencil_ranges(&self) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
-        self.at.iter().flat_map(|(&base, planes)| planes.iter().filter(|p| p.stencil).map(move |p|
-            (base, p.slice.checked_mul(u64::from(p.key.layers)))))
+        self.stencil_bindings.iter().map(|&(base, owner)| (base, self.span(base, owner, true)))
     }
 
     /// The clears a fill of [base, base + len) with `word` makes: every whole layer of every
@@ -211,9 +233,21 @@ mod tests {
         let stencil = 0x300_0000;
         assert!(p.bind(stencil, old, true, S));
         assert!(p.bind(stencil, new, true, S));
-        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, Some(4 << 20)), (stencil, Some(1 << 20))]);
+        let mut ranges: Vec<_> = p.stencil_ranges().collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(stencil, Some(1 << 20)), (stencil, Some(4 << 20))]);
         p.drop_image(&new);
         assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, Some(4 << 20))]);
+        let grown = ImageKey { layers: 5, ..old };
+        p.replace_image(old, grown);
+        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, None)]);
+        assert!(p.bind(stencil, grown, true, S));
+        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, Some(5 << 20))]);
+        p.drop_image(&grown);
+        assert!(!p.bind(stencil, old, true, PlaneTiling { sw: 31, ..S }));
+        assert!(p.bind(stencil, new, true, S));
+        p.drop_image(&new);
+        assert_eq!(p.stencil_ranges().collect::<Vec<_>>(), [(stencil, None)]);
     }
 
     #[test]
