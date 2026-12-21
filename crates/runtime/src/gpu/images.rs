@@ -5884,6 +5884,22 @@ fn gfx11_r32_float_mips_current(img: &Image) -> bool {
         && img.mem.offset == 0 && img.mem.slab().is_none()
 }
 
+/// Logs each distinct R32 float mip-chain shape (format, extent, levels)
+/// once, when a native sample lease holding it is handed out. Only the opt-in
+/// generic class reaches this, so the default path pays nothing.
+#[cfg(target_os = "linux")]
+fn note_r32_float_mip_shapes(keys: &[ImageKey]) {
+    if keys.is_empty() { return; }
+    static SEEN: Mutex<Option<std::collections::HashSet<(hal::Format, u32, u32, u32)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock();
+    let seen = seen.get_or_insert_with(Default::default);
+    for key in keys {
+        if seen.insert((key.format, key.width, key.height, key.levels)) {
+            crate::info!("image export: R32 float mip chain admitted: {:?} {}x{} levels {} (first of this shape)", key.format, key.width, key.height, key.levels);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn native_sample_current_why(img: &Image, uint_unorm_alias: bool) -> Result<(), &'static str> {
     if img.overwritten { return Err("sample overwritten"); }
@@ -6924,6 +6940,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
     let mut ids = HashMap::default();
+    let mut r32_mip_shapes = Vec::new();
     for sample in samples {
         // Re-run the same dry lookup under the cache guard immediately before
         // admission. A token prepared before a repair is never a pure hit.
@@ -7067,6 +7084,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 base_level, level_count, dst_sel };
             validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &desc, &allocation_descriptor,
                 backing.size, backing.alignment, layout).ok_or("sample R32 float actual descriptor layout")?;
+            r32_mip_shapes.push(sample.key);
         }
         if sample.depth.is_some() {
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
@@ -7364,6 +7382,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
     }
+    note_r32_float_mip_shapes(&r32_mip_shapes);
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
 }
 
