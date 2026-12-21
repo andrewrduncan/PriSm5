@@ -19094,7 +19094,7 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         let (selected, raw) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
         assert_eq!(selected, key);
-        assert_eq!(raw.len(), 1280 * 720 * 8);
+        assert_eq!(raw.len(), width as usize * height as usize * 8);
         assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
         let dcc = Surface { meta: base + span, ..surface };
         with(|im| im.target(&dcc)).unwrap();
