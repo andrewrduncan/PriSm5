@@ -226,11 +226,8 @@ pub(super) fn run() {
         add(STALE, 1);
         return;
     }
-    // Match the compile bench's conservative free-memory floor. Leave the
-    // normal renderer alone when a speculative job would compete for memory.
-    use crate::platform::os::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 && memory.ullAvailPhys < 2 << 30 {
+    // Reclaimable page-cache memory is available to the worker on Linux.
+    if super::precompile::available_host_kib().is_some_and(|kib| kib < 2 << 20) {
         add(DROPPED, 1);
         return;
     }
@@ -287,15 +284,19 @@ fn still_current(c: Candidate, bytes: u64) -> bool {
 /// before they can be prefetched. No descriptor or guest pointer goes to emission.
 fn snapshot(c: Candidate) -> Option<Vec<u32>> {
     let registered = crate::hle::libs::agc::shader_code_size(c.addr);
-    if crate::hle::libs::agc::shader_registration(c.addr) != c.registration {
+    let bound = registered.unwrap_or(MAX_CODE_WORDS * 4).min(MAX_CODE_WORDS * 4);
+    if crate::hle::libs::agc::shader_registration(c.addr) != c.registration
+        || super::exec::pending_writes(c.addr, bound as u64).is_some()
+        || super::backend::pending_raw_write(c.addr, bound as u64)
+    {
         return None;
     }
     let mapping = mem::try_mapping_read()?;
     let vma = mapping.find(c.addr)?;
-    let n = registered.unwrap_or(MAX_CODE_WORDS * 4)
-        .min(MAX_CODE_WORDS * 4)
-        .min(usize::try_from(vma.end().checked_sub(c.addr)?).ok()?);
-    if !eligible(vma, n) || mem::repaged_since(c.addr, c.addr + n as u64, c.repage) {
+    let n = bound.min(usize::try_from(vma.end().checked_sub(c.addr)?).ok()?);
+    if !eligible(vma, n) || mem::repaged_since(c.addr, c.addr + n as u64, c.repage)
+        || super::resident::gpu_protected_or_dirty(c.addr, n as u64)
+    {
         return None;
     }
     // SAFETY: program addresses are 256-byte aligned. The entire copy stays
@@ -367,7 +368,7 @@ pub(super) fn live_miss(addr: u64, key: Key, code: u64, cost: Duration) {
     if mode() == 0 {
         return;
     }
-    let (known, lead) = {
+    let (known, first) = {
         let mut g = STATE.lock();
         let s = g.get_or_insert_with(State::default);
         if s.seen_spec.len() == MAX_REFERENCES {
@@ -378,9 +379,9 @@ pub(super) fn live_miss(addr: u64, key: Key, code: u64, cost: Duration) {
             return;
         }
         let known = !s.seen_code.insert(code);
-        let lead = s.references.get(&addr).and_then(|r| still_current(r.first, 4).then(|| r.first.since.elapsed().as_millis()));
-        (known, lead)
+        (known, s.references.get(&addr).map(|r| r.first))
     };
+    let lead = first.and_then(|r| still_current(r, 4).then(|| r.since.elapsed().as_millis()));
     // Loaded exact K specs are evidence of known code even on its first use here.
     let recorded = super::precompile::translation_ahead_recorded(code, key.1);
     let known = known || super::precompile::translation_ahead_known(code);

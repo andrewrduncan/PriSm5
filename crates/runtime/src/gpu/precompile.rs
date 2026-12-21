@@ -2339,12 +2339,23 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
 fn corpus_workers() -> usize {
     let requested = std::env::var("DS_CORPUS_WORKERS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
-        text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<usize>().ok()
-    });
+    let memory = available_host_kib();
     // Leave four GiB available and budget one GiB per translator. Unknown memory means serial.
     let memory_workers = memory.map_or(1, |kb| (kb.saturating_sub(4 << 20) >> 20).max(1));
     requested.min(cpus).min(memory_workers).min(8)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn available_host_kib() -> Option<usize> {
+    std::fs::read_to_string("/proc/meminfo").ok()?.lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn available_host_kib() -> Option<usize> {
+    use crate::platform::os::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some((memory.ullAvailPhys >> 10) as usize)
 }
 
 enum CorpusJob {
