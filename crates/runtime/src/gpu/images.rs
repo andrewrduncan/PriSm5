@@ -5797,11 +5797,6 @@ fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option
 }
 
 #[cfg(target_os = "linux")]
-fn title_rgba8_mip_words(words: &[u32; 8]) -> bool {
-    (words[1] & !0xff) == 0xc2aa0000 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]
-}
-
-#[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     native_sample_current_for_view(img, false)
 }
@@ -5898,6 +5893,43 @@ fn note_r32_float_mip_shapes(keys: &[ImageKey]) {
             crate::info!("image export: R32 float mip chain admitted: {:?} {}x{} levels {} (first of this shape)", key.format, key.width, key.height, key.levels);
         }
     }
+}
+
+/// Match the actual driver view and allocation to a same-format 2D cache
+/// identity. The caller independently qualifies physical layout and currency.
+#[cfg(target_os = "linux")]
+fn gfx11_optimal_2d_sample_layout(
+    sample: &PreparedNativeSample, image: &Image,
+    backing: &super::vk::image_export::SampledBacking,
+    desc: &[u8], allocation: &[u8],
+) -> Option<u64> {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
+    let key = sample.key;
+    let (format, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
+    if format != key.format || dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1
+        || flags != 0 || key.layers != 1 || key.ty3d || key.cube || backing.modifier.is_some()
+        || image.mem.offset != 0 || image.mem.slab().is_some()
+        || image.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
+    let (format, channels) = match format {
+        hal::Format::R32_SFLOAT => (HostImageFormat::R32Float, 1),
+        hal::Format::R32_UINT => (HostImageFormat::R32Uint, 1),
+        hal::Format::R8G8B8A8_UNORM => (HostImageFormat::Rgba8Unorm, 4),
+        hal::Format::R8G8B8A8_SRGB => (HostImageFormat::Rgba8Srgb, 4),
+        hal::Format::R16G16B16A16_SFLOAT => (HostImageFormat::Rgba16Float, 4),
+        _ => return None,
+    };
+    // Vulkan supplies zero for absent colour channels and one for absent A.
+    let dst_sel = swizzle.iter().enumerate().fold(0u16, |bits, (lane, &sel)| {
+        let selector = if sel >= 4 + channels && sel <= 7 {
+            if sel == 7 { 1 } else { 0 }
+        } else { sel };
+        bits | (u16::from(selector) << (lane * 3))
+    });
+    let layout = RadvSampled2dLayout { format, width: key.width, height: key.height, levels: key.levels,
+        base_level, level_count, dst_sel };
+    validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, desc, allocation,
+        backing.size, backing.alignment, layout)
 }
 
 #[cfg(target_os = "linux")]
@@ -7085,23 +7117,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             }
         };
         if generic_mips {
-            use backend_amd::device::GfxLevel;
-            use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
-            let (_, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
-            let backing = &sampled_backings[index];
-            if dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1 || flags != 0 || backing.modifier.is_some() {
-                return Err("sample R32 float view class");
-            }
-            // Vulkan supplies zero for absent G/B channels and one for A.
-            let dst_sel = swizzle.iter().enumerate().fold(0u16, |bits, (lane, &sel)| {
-                let selector = match sel { 5 | 6 => 0, 7 => 1, other => other };
-                bits | (u16::from(selector) << (lane * 3))
-            });
-            let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float,
-                width: sample.key.width, height: sample.key.height, levels: sample.key.levels,
-                base_level, level_count, dst_sel };
-            validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &desc, &allocation_descriptor,
-                backing.size, backing.alignment, layout).ok_or("sample R32 float actual descriptor layout")?;
+            gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
+                .ok_or("sample R32 float actual descriptor layout")?;
             r32_mip_shapes.push(sample.key);
         }
         if sample.depth.is_some() {
@@ -7149,25 +7166,25 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
                 && !tex.gpu_written && sample.source.is_some()
                 && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
-                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
-                        | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
+                    (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
                         | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
-                let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
-                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
-                    (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
-                    (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
-                    _ => return None,
-                };
+                gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
+            }
+            // The small 4KB tiled image needs a separate physical layout rule.
+            if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
+                && !tex.gpu_written && sample.source.is_some()
+                && (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube)
+                    == (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) {
                 let backing = &sampled_backings[index];
                 let check = |bytes: &[u8]| {
                     let address = super::vk::image_export::descriptor_address(bytes)?;
                     let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
                     let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
                     let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-                    ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
+                    ((w1 >> 20) & 0x1ff == 42 && w1 >> 30 == 3 && w2 == 0x0000c000 && (w3 >> 20) & 31 == 22 && w3 >> 28 == 9).then_some(address)
                 };
                 let address = check(&desc)?;
-                if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
+                if backing.size != 4096 || backing.alignment < 4096 || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_UNORM
                 && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1024, 1024, 1, 11, false, false) {
@@ -7175,13 +7192,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if tex.gpu_written || sample.source.is_none() || backing.modifier.is_some()
                     || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 11
                     || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    title_rgba8_mip_words(&words).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.size != 5_636_096 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
                 && (sample.key.width, sample.key.height) != (1280, 720) {
@@ -7191,33 +7202,29 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if backing.size != size || backing.alignment < 4096 || address % backing.alignment != 0
                     || (address, size) != title_r32_2d_layout(&allocation_descriptor, w, h)? { return None; }
             }
-            if c.gfx11_image_export && matches!(sample.key.format, hal::Format::R32_UINT | hal::Format::B10G11R11_UFLOAT_PACK32)
+            if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT
+                && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
+                gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::B10G11R11_UFLOAT_PACK32
                 && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
                 let backing = &sampled_backings[index];
                 let class = |bytes: &[u8]| -> Option<u64> {
                     let address = super::vk::image_export::descriptor_address(bytes)?;
                     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    let (format, layout) = if sample.key.format == hal::Format::R32_UINT { (20, 0x93b00000) } else { (30, 0x91b00000) };
-                    (words[1] & !0xff == 0xc0000000 | (format << 20)
-                        && words[2] == 0x00b3c13f && words[3] & !0xfff == layout
+                    (words[1] & !0xff == 0xc0000000 | (30 << 20)
+                        && words[2] == 0x00b3c13f && words[3] & !0xfff == 0x91b00000
                         && words[4..] == [0, 0x00400000, 0, 0]).then_some(address)
                 };
                 let address = class(&desc)?;
-                let swizzle = if sample.key.format == hal::Format::R32_UINT { 0x204 } else { 0x3ac };
-                if u32::from_le_bytes(desc[12..16].try_into().ok()?) & 0xfff != swizzle
+                if u32::from_le_bytes(desc[12..16].try_into().ok()?) & 0xfff != 0x3ac
                     || backing.size != 3_932_160 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R16G16B16A16_SFLOAT
                 && sample.key.width == 1280 && sample.key.height == 1440 && sampled_backings[index].modifier.is_none()
                 && tex.gpu_written && tex.source.is_none() && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0 {
                 let backing = &sampled_backings[index];
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    (words[1] & !0xff == 0xc3900000 && words[2..] == [0x0167c13f, 0x91b00fac, 0, 0x00400000, 0, 0]).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.size != 15_073_280 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
             if c.gfx11_image_export && native_rgba16f_volume_key(sample.key) {
                 let backing = &sampled_backings[index];
@@ -7240,13 +7247,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if !tex.gpu_written || sample.source.is_some() || backing.modifier.is_some()
                     || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 4
                     || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    ((words[1] & !0xff) == 0xc3930000 && words[2..] == [0x00b3c13f, 0x91b30fac, 0, 0x00400000, 0, 0]).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.size != 10_682_368 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
                 && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
@@ -18953,12 +18954,21 @@ mod export_lease_tests {
 
     #[test]
     fn title_rgba8_mip_host_descriptor() {
+        use backend_amd::device::GfxLevel;
+        use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
+        let layout = RadvSampled2dLayout { format: HostImageFormat::Rgba8Unorm, width: 1024, height: 1024,
+            levels: 11, base_level: 0, level_count: 11, dst_sel: 0xfac };
+        let bytes = |words: [u32; 8]| words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let validate = |view, base| validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &bytes(view), &bytes(base),
+            5_636_096, 65536, layout);
         let mut words = [0x01002000, 0xc2aa0080, 0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0];
-        assert!(title_rgba8_mip_words(&words));
+        assert!(validate(words, words).is_some());
+        let original = words;
         words[1] = 0xc2aa0001;
-        assert!(title_rgba8_mip_words(&words));
+        assert!(validate(words, words).is_some());
+        assert!(validate(words, original).is_none());
         words[3] = 0x91b90fac;
-        assert!(!title_rgba8_mip_words(&words));
+        assert!(validate(words, words).is_none());
     }
 
     #[test]
