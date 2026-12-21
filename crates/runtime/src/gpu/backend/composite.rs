@@ -32,6 +32,14 @@ enum NativePieceError {
     Terminal(QueueError),
 }
 
+struct Piece {
+    side: Side,
+    cp: bool,
+    typed_mip: bool,
+    single: bool,
+    nodes: std::ops::Range<u32>,
+}
+
 /// What Composite needs of the native side beyond the trait.
 pub trait Routed: Backend {
     /// Itself, as the source Vulkan's `gpu_wrote` polls.
@@ -274,6 +282,7 @@ pub struct Composite {
     vulkan: &'static dyn Backend,
     stages: Stages,
     cp_pieces: bool,
+    uniform_fills: bool,
     /// `DS_COMPOSITE_EDGES=barrier`: an edge only where a barrier or completion item needs one;
     /// otherwise (the default) at every change of backend.
     edges_all: bool,
@@ -304,7 +313,8 @@ impl Composite {
         caps.work_lists = true;
         let gpu = GpuEdges::open(native);
         let cp_pieces = crate::mem::env_is("DS_NATIVE_CP_PIECES", "1");
-        Self { native, vulkan, stages, gpu, cp_pieces, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
+        let uniform_fills = cp_pieces && crate::mem::env_is("DS_NATIVE_CP_UNIFORM_FILLS", "1");
+        Self { native, vulkan, stages, gpu, cp_pieces, uniform_fills, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -336,17 +346,47 @@ impl Composite {
                 address & 3 == 0 && data.count != 0 && address.checked_add(u64::from(data.count) * 4).is_some()
             }
             // The raw CP DMA emitter has a hardware witness on the GFX ring.
-            Op::Memory(Memory::Dma(dma)) => q == QueueId(0) && Self::native_cp_dma(dma),
+            Op::Memory(Memory::Dma(dma)) => q == QueueId(0) && Self::native_cp_dma(dma, self.uniform_fills),
             _ => false,
         }
     }
 
-    fn native_cp_dma(dma: guest_gpu::ir::Dma) -> bool {
-        // The translated path remembers uniform clears of metadata even when
-        // the receiving image has never been bound. Raw receipts cannot publish those.
+    fn native_cp_dma(dma: guest_gpu::ir::Dma, uniform_fills: bool) -> bool {
+        if CpDma::from_guest(dma).is_none() {
+            return false;
+        }
         let known_fill = dma.source() == 2
             && crate::gpu::images::uniform_word(&[dma.from as u32]).is_some();
-        !known_fill && CpDma::from_guest(dma).is_some()
+        !known_fill || (uniform_fills && crate::gpu::cp::uniform_dma_meta_word(dma).is_some())
+    }
+
+    fn uniform_fill(&self, op: Op) -> Option<(GuestRange, u32)> {
+        let Op::Memory(Memory::Dma(dma)) = op else { return None };
+        if !self.uniform_fills || CpDma::from_guest(dma).is_none() {
+            return None;
+        }
+        let word = crate::gpu::cp::uniform_dma_meta_word(dma)?;
+        Some((GuestRange { start: dma.to, size: dma.bytes() }, word))
+    }
+
+    fn partition(&self, q: QueueId, list: &WorkList, sides: &[(Side, bool)]) -> Vec<Piece> {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for (i, &(side, typed_mip)) in sides.iter().enumerate() {
+            let op = list.work()[i].node.op;
+            let cp = side == Side::Native && self.native_cp_runs(q, op);
+            // Each typed dispatch and known fill has its own receipt.
+            let single = typed_mip || (cp && self.uniform_fill(op).is_some());
+            match pieces.last_mut() {
+                Some(prior) if prior.side == side && prior.cp == cp && !prior.single && !single => {
+                    prior.nodes.end = i as u32 + 1;
+                }
+                _ => pieces.push(Piece { side, cp, typed_mip, single, nodes: i as u32..i as u32 + 1 }),
+            }
+        }
+        if pieces.is_empty() {
+            pieces.push(Piece { side: Side::Vulkan, cp: false, typed_mip: false, single: false, nodes: 0..0 });
+        }
+        pieces
     }
 
     /// The backend of each work node.
@@ -426,6 +466,7 @@ impl Composite {
                 }
                 // (Flips stay with Vulkan, which presents.)
                 Op::Frame(Frame::Flip { .. }) => Side::Vulkan,
+                op if w.node.predicated() && self.uniform_fill(op).is_some() => Side::Vulkan,
                 op if self.native_cp_runs(lane.queue.unwrap_or(QueueId::GLOBAL), op) => Side::Native,
                 ref op if prev == Side::Native && Self::native_runs(op) => Side::Native,
                 ref op if Self::native_runs(op) => Side::Vulkan,
@@ -559,6 +600,11 @@ impl Composite {
         }
         let ordering = Self::ordering_writes(piece);
         let cp_piece = piece.work().iter().any(|w| self.native_cp_runs(q, w.node.op));
+        let fill = if cp_piece && piece.work().len() == 1 {
+            self.uniform_fill(piece.work()[0].node.op)
+        } else {
+            None
+        };
         let mut writes = Vec::new();
         let descriptor_reads = std::cell::RefCell::new(Vec::new());
         let mut mapping = None;
@@ -571,12 +617,19 @@ impl Composite {
             // Raw buffer ranges over images Vulkan holds: a write its image copy would not
             // see, or a read under a GPU-written image whose bytes are not in guest memory.
             let all_writes: Vec<(u64, u64)> = w.iter().chain(&ordering).copied().collect();
+            if let Some((range, _)) = fill {
+                if !reads.is_empty() || all_writes.as_slice() != [(range.start, range.size)] {
+                    return Err("native DMA fill access differs from its receipt".into());
+                }
+            }
             self.check_shader_code_writes(&all_writes)?;
             let alias = || -> Option<&'static str> {
                 #[cfg(target_os = "linux")]
                 return crate::gpu::vk::try_ctx().and_then(|_| {
                     crate::gpu::images::native_buffers_alias_images(&all_writes, reads)
-                        .or_else(|| cp_piece.then(|| crate::gpu::images::native_cp_alias_aux(&all_writes, reads)).flatten())
+                        .or_else(|| cp_piece.then(|| crate::gpu::images::native_cp_alias_aux(
+                            &all_writes, reads, fill.map(|(r, _)| (r.start, r.size)),
+                        )).flatten())
                 });
                 #[allow(unreachable_code)]
                 None
@@ -594,6 +647,9 @@ impl Composite {
             let union: Vec<(u64, u64)> = reads.iter().chain(&all_writes).copied().filter(|&(_, n)| n != 0).collect();
             // (Unit tests have no guest memory.)
             let live = crate::gpu::vk::try_ctx().is_some();
+            if fill.is_some() && !live {
+                return Err("native uniform fill requires a live raw retirement backend".into());
+            }
             if let Some(&(start, size)) = union.iter().find(|&&(a, n)| live && !crate::gpu::cp::valid(a, n)) {
                 return Err(format!("native range {start:#x}+{size:#x} is not a valid guest range"));
             }
@@ -647,8 +703,10 @@ impl Composite {
             registered.dedup();
             if live && !registered.is_empty() {
                 let raw_writes: Vec<_> = all_writes.iter().map(|&(start, size)| GuestRange { start, size }).collect();
-                let pending = self.vulkan.reserve_gpu_access(q, &raw_writes)
-                    .ok_or("native access reservation unavailable")?;
+                let pending = match fill {
+                    Some((range, word)) => self.vulkan.reserve_gpu_uniform_fill(q, range, word),
+                    None => self.vulkan.reserve_gpu_access(q, &raw_writes),
+                }.ok_or("native access reservation unavailable")?;
                 // Recheck after publication. A registration either precedes
                 // the reservation or waits for it before publishing its code.
                 if let Err(reason) = self.check_shader_code_writes(&all_writes) {
@@ -960,26 +1018,14 @@ impl Backend for Composite {
         let t_route = Instant::now();
         let sides = if self.stages == Stages::None { vec![(Side::Vulkan, false); list.work().len()] } else { self.route(&mut lane, &list) };
         self.counts.us[0].fetch_add(t_route.elapsed().as_micros() as u64, Relaxed);
-        // CP-specific refusals cannot drop an ordinary admitted dispatch.
-        // A typed mip dispatch also needs an isolated piece and receipt.
-        let mut pieces: Vec<(Side, bool, bool, std::ops::Range<u32>)> = Vec::new();
-        for (i, &(side, typed_mip)) in sides.iter().enumerate() {
-            let cp_piece = side == Side::Native && self.native_cp_runs(q, list.work()[i].node.op);
-            match pieces.last_mut() {
-                Some((prior, cp, false, r)) if *prior == side && *cp == cp_piece && !typed_mip => r.end = i as u32 + 1,
-                _ => pieces.push((side, cp_piece, typed_mip, i as u32..i as u32 + 1)),
-            }
-        }
-        if pieces.is_empty() {
-            pieces.push((Side::Vulkan, false, false, 0..0));
-        }
+        let pieces = self.partition(q, &list, &sides);
         if pieces.len() > 1 {
             self.counts.split.fetch_add(1, Relaxed);
         }
         let whole = pieces.len() == 1;
         let mut list = Some(list);
-        for (mut side, cp_piece, typed_mip, range) in pieces {
-            let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
+        for Piece { mut side, cp: cp_piece, typed_mip, nodes, .. } in pieces {
+            let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(nodes) };
             let mut after: Vec<(u32, u64)> = Vec::new();
             if cp_piece && lane.last_vulkan_effects.is_some_and(|t| !self.vulkan.done(t)) {
                 // Vulkan's GPU fence can signal before CPU writeback and guest
@@ -1392,9 +1438,45 @@ mod tests {
     #[test]
     fn cp_dma_preserves_uniform_fills_for_future_metadata_binds() {
         let fill = guest_gpu::ir::Dma { control: 2 << 29, command: 4096, from: 0, to: 0x2000 };
-        assert!(!Composite::native_cp_dma(fill));
-        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x4040_4040, ..fill }));
-        assert!(Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x1234_5678, ..fill }));
+        assert!(!Composite::native_cp_dma(fill, false));
+        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x4040_4040, ..fill }, false));
+        assert!(Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x1234_5678, ..fill }, false));
+        assert!(Composite::native_cp_dma(fill, true));
+        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { control: fill.control | (3 << 20), ..fill }, true));
+        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { command: fill.command | (1 << 29), ..fill }, true));
+        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { command: fill.command | (1 << 27), ..fill }, true));
+    }
+
+    #[test]
+    fn uniform_fill_isolated_and_predicated_fill_stays_on_vulkan() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| false);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let mut composite = Composite::new(native, vulkan, Stages::Compute);
+        composite.cp_pieces = true;
+        composite.uniform_fills = true;
+        let q = QueueId(0);
+        let mut b = Builder::new(64, 1024, 64, &[]);
+        let base = crate::mem::GUEST_BASE;
+        let literal = node(Op::Memory(Memory::Write {
+            destination: 5, fixed_address: false, address: base, data: Body { first: 3, count: 1 },
+        }));
+        let fill = node(Op::Memory(Memory::Dma(guest_gpu::ir::Dma {
+            control: 2 << 29, command: 4096, from: 0x4040_4040, to: base + 0x4000,
+        })));
+        for op in [literal, fill, literal, Node { header: 1, ..fill }] {
+            b.push(op, &|_| 0).unwrap();
+        }
+        let list = b.take(None).0;
+        let sides = composite.route(&mut composite.lane(q).lock(), &list);
+        let pieces = composite.partition(q, &list, &sides);
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces[1].nodes, 1..2);
+        assert_eq!(pieces[1].side, Side::Native);
+        assert_eq!(pieces[3].side, Side::Vulkan);
+        let result = composite.submit_native(q, &list.slice(1..2), &[]);
+        assert!(matches!(result, Err(NativePieceError::Refused(reason)) if reason.contains("differs from its receipt")));
+        assert_eq!(native.next.load(Relaxed), 0);
     }
 
     #[test]

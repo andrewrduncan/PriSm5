@@ -3223,6 +3223,14 @@ fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool, odd: bool) -> DmaCopy
     }
 }
 
+/// Immediate DMA stores with the known-fill image-cache semantics.
+pub(super) fn uniform_dma_meta_word(dma: ir::Dma) -> Option<u32> {
+    if dma.source() != 2 || dma.destination() != 0 || dma.to_register() || dma.to_fixed() {
+        return None;
+    }
+    super::images::uniform_word(&[dma.from as u32])
+}
+
 /// `DS_DMA_CENSUS=1` (diagnosis): the memory copies of DMA_DATA by queue, size and whether each
 /// was put behind GPU work, with one example's addresses; logged every 2,000 copies.
 fn dma_census(queue: &str, src: u64, dst: u64, bytes: u64, stepped: bool, behind: bool) {
@@ -9107,15 +9115,12 @@ impl Cp {
                 // fast clear over metadata it covers has that value, no read after the GPU
                 // work; other dwords are other data, read at the image's use (2026-11-18 night).
                 // (Its own range noted as the fill alone: `note_meta_writes_but_fill`.)
-                let fill = !held && src_sel == 2 && dst_sel == 0 && !das && !daic && super::images::uniform_word(&[src as u32]).is_some();
-                if fill {
-                    im.note_meta_writes_but_fill(&[(dst, bytes as u64)], dst, bytes as u64);
+                if let Some(word) = (!held).then(|| uniform_dma_meta_word(d)).flatten() {
+                    im.note_cp_uniform_fill(dst, bytes, word);
                 } else {
-                    im.note_meta_writes(&[(dst, if daic { 4 } else { bytes as u64 })]);
-                }
-                im.note_overwrites(&[(dst, if daic { 4 } else { bytes as u64 })]);
-                if fill {
-                    im.note_meta_fill(dst, bytes, src as u32);
+                    let range = [(dst, if daic { 4 } else { bytes })];
+                    im.note_meta_writes(&range);
+                    im.note_overwrites(&range);
                 }
             });
         }
