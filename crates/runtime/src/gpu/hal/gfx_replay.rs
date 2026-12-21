@@ -294,6 +294,29 @@ pub(crate) struct ReplaySet {
     _exclusive: Option<File>,
 }
 
+impl ReplaySet {
+    /// Resume just after the last examined record. The filename remains a
+    /// stable position if records are added or removed between passes.
+    pub(crate) fn repair_start(&self) -> usize {
+        let Some(dir) = self.records.first().and_then(|path| path.parent()) else { return 0 };
+        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("repair-cursor")) else { return 0 };
+        let mut last = Vec::new();
+        if file.take(256).read_to_end(&mut last).is_err() || last.len() == 256 {
+            return 0;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        self.records.partition_point(|path| path.file_name().unwrap_or_default().as_bytes() <= last.as_slice())
+            % self.records.len()
+    }
+
+    pub(crate) fn checkpoint_repair(&self, path: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = path.file_name().ok_or("graphics record has no filename")?;
+        crate::platform::prepare::atomic_write(&path.with_file_name("repair-cursor"), name.as_bytes())
+    }
+}
+
 pub(crate) fn work(shaders: &Path) -> Result<ReplaySet, String> {
     let dir = directory(shaders)?;
     if !dir.exists() {
@@ -336,7 +359,7 @@ pub(crate) enum Replay {
     Quarantined,
 }
 
-pub(crate) fn replay(path: &Path, missing_only: bool) -> Result<Replay, String> {
+pub(crate) fn replay(path: &Path, missing_only: bool, before_create: impl FnOnce() -> Result<(), String>) -> Result<Replay, String> {
     use crate::gpu::pcache;
     let record = read(path)?;
     let label = format!("g{:016x}.{:016x}.gfr", record.cache_key, record.contract.fingerprint);
@@ -364,6 +387,7 @@ pub(crate) fn replay(path: &Path, missing_only: bool) -> Result<Replay, String> 
     if missing_only && pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
         return Ok(Replay::Stored);
     }
+    before_create()?;
     record.with_build(|b| super::vulkan_gpu::replay_graphics(b, &record.contract))?;
     if missing_only && !pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
         return Err("graphics pipeline created without a persisted binary".into());

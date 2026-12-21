@@ -735,7 +735,6 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
     const REPAIR_ATTEMPTS: usize = 8;
     const REPAIR_ADMISSION: std::time::Duration = std::time::Duration::from_secs(10);
     let missing_only = std::env::var("DS_GFX_PREBUILD_INCREMENTAL").as_deref() == Ok("1");
-    let began = std::time::Instant::now();
 
     super::pcache::background_process();
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
@@ -746,6 +745,8 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
         return Err("no compatible resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
     }
 
+    let began = std::time::Instant::now();
+    let first = if missing_only { replay_set.repair_start() } else { 0 };
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
     let requested = if missing_only { 1 } else { requested };
     let workers = bounded_translation_workers(requested).min(graphics.len());
@@ -760,20 +761,30 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut attempts = 0;
+                let mut last_examined = None;
                 loop {
                     if stopped.lock().is_some() {
                         break;
                     }
                     if missing_only && (attempts >= REPAIR_ATTEMPTS || began.elapsed() >= REPAIR_ADMISSION) {
-                        crate::info!("graphics prebuild: admission budget reached after {attempts} repair attempts");
+                        if let Some(path) = last_examined
+                            && let Err(e) = replay_set.checkpoint_repair(path)
+                        {
+                            stopped.lock().get_or_insert_with(|| format!("repair checkpoint: {e}"));
+                        }
                         break;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = graphics.get(i) else { break };
-                    let result = super::hal::gfx_replay::replay(path, missing_only);
-                    if missing_only && matches!(result, Ok(Replay::Replayed) | Err(_)) {
-                        attempts += 1;
-                    }
+                    if i >= graphics.len() { break; }
+                    let path = graphics[(first + i) % graphics.len()].as_path();
+                    last_examined = Some(path);
+                    let result = super::hal::gfx_replay::replay(path, missing_only, || {
+                        if missing_only {
+                            replay_set.checkpoint_repair(path)?;
+                            attempts += 1;
+                        }
+                        Ok(())
+                    });
                     match result {
                         Ok(Replay::Stored) => { existing.fetch_add(1, Ordering::Relaxed); }
                         Ok(Replay::Replayed) => {
@@ -809,6 +820,11 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
     if let Some(reason) = stopped.into_inner() {
         crate::error!("graphics prebuild stopped: {reason}");
         return Ok(2);
+    }
+    let deferred = graphics.len().saturating_sub(next.into_inner());
+    if missing_only && deferred != 0 {
+        crate::info!("graphics prebuild: {deferred} records deferred until the next pass");
+        return Ok(3);
     }
     Ok(i32::from(failed != 0 || quarantined != 0 || write_failures != 0))
 }
