@@ -15,8 +15,8 @@ static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
 static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mutex::new(None);
 
-/// Hash table equality compares the full code words and launch layout, not
-/// just addresses or the displayed code hashes.
+/// Hash table equality compares all shader inputs, fixed descriptor
+/// snapshots and guest draw registers, including the colour target identity.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CodePair {
     es: Arc<Vec<u32>>,
@@ -25,6 +25,10 @@ struct CodePair {
     ps_layout: (u64, u32, u32, u8),
     es_buffers: Vec<Option<[u32; 4]>>,
     ps_buffers: Vec<Option<[u32; 4]>>,
+    es_user: Vec<u32>,
+    ps_user: Vec<u32>,
+    regs: Vec<(u32, u32)>,
+    targets: Vec<(u32, u32, u32, u64, u32)>,
 }
 
 impl CodePair {
@@ -37,6 +41,10 @@ impl CodePair {
             ps_layout: layout(&d.ps),
             es_buffers: d.es.buffers.clone(),
             ps_buffers: d.ps.buffers.clone(),
+            es_user: d.es.user.clone(),
+            ps_user: d.ps.user.clone(),
+            regs: d.regs.clone(),
+            targets: d.targets.clone(),
         }
     }
 }
@@ -102,6 +110,11 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         return Err("GFX12 draw is outside the proved direct RGBA16F class".into());
     }
     let replacement = replace_enabled();
+    if replacement && [&d.es, &d.ps].iter().any(|stage| {
+        stage.images.iter().any(Option::is_some) || stage.samplers.iter().any(Option::is_some)
+    }) {
+        return Err("GFX12 replacement requires only guest buffer descriptors".into());
+    }
     let pair = replacement.then(|| CodePair::new(d));
     let root = if let Some(pair) = &pair {
         // A live replacement is certified by K successful comparisons of
