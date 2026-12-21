@@ -133,7 +133,7 @@ impl Drop for VulkanResidency {
     }
 }
 
-fn import_vulkan_residency(section_fd: RawFd, off: u64, len: u64) -> Result<(OwnedFd, Box<dyn Send>), String> {
+pub(crate) fn import_vulkan_residency(section_fd: RawFd, off: u64, len: u64) -> Result<(OwnedFd, Box<dyn Send>), String> {
     let (fd, mem, _) = crate::gpu::vk::hostmem::dmabuf::share_native_chunk(section_fd, off, len)?;
     Ok((fd, Box::new(VulkanResidency(mem))))
 }
@@ -161,7 +161,7 @@ fn start() -> Result<Mirror, String> {
     Ok(Mirror { vm, dev })
 }
 
-fn selected_device() -> Result<Arc<Device>, String> {
+pub(crate) fn selected_device() -> Result<Arc<Device>, String> {
     use ash::vk;
     let c = crate::gpu::vk::ctx();
     let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();

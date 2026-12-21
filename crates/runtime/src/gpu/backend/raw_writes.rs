@@ -2,20 +2,74 @@
 //! handbacks. A physical native ticket does not complete the Vulkan receipt:
 //! every cache invalidation must have run first.
 
-use gpu_backend::{Backend, QueueId, Ticket, TicketSet, WaitResult};
+use gpu_backend::{Backend, QueueId, RawWriteReservation, Ticket, TicketSet, WaitResult};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Once, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
 use crate::gpu::{self, exec, ranges::Ranges};
 
+enum Submission {
+    Reserved,
+    Submitted {
+        physical: Ticket,
+        poll: Box<dyn Fn(Duration) -> WaitResult + Send + Sync>,
+    },
+    Cancelled,
+    Abandoned,
+}
+
 struct Job {
     receipt: Ticket,
-    physical: Ticket,
     writes: Ranges,
-    poll: Box<dyn Fn() -> WaitResult + Send + Sync>,
+    submission: Mutex<Submission>,
     invalidate: Box<dyn Fn(&Ranges) + Send + Sync>,
+}
+
+struct Reservation {
+    job: Arc<Job>,
+    finalized: bool,
+}
+
+impl Reservation {
+    fn bind(mut self, physical: Ticket, poll: impl Fn(Duration) -> WaitResult + Send + Sync + 'static) -> TicketSet {
+        assert_eq!(QueueId::raw_receipt(physical.queue), self.job.receipt.queue);
+        *self.job.submission.lock() = Submission::Submitted { physical, poll: Box::new(poll) };
+        self.finalized = true;
+        CHANGE.notify_all();
+        let mut tickets = TicketSet::default();
+        tickets.insert(self.job.receipt);
+        tickets
+    }
+}
+
+impl RawWriteReservation for Reservation {
+    fn receipt(&self) -> Ticket { self.job.receipt }
+
+    fn gpu_wrote(self: Box<Self>, source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
+        let &[physical] = by.tickets() else {
+            panic!("raw write notification requires one native segment ticket");
+        };
+        self.bind(physical, move |timeout| source.wait(physical, timeout))
+    }
+
+    fn cancel(mut self: Box<Self>) {
+        *self.job.submission.lock() = Submission::Cancelled;
+        self.finalized = true;
+        CHANGE.notify_all();
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.finalized {
+            // Submission may have begun. An implicit cancellation would let
+            // readers or mapping changes race a GPU write. Stop the run.
+            *self.job.submission.lock() = Submission::Abandoned;
+            CHANGE.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,48 +91,47 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
 
-/// Called under the caller's mapping and recorder exclusion, once per native
-/// segment (one physical native queue). Keep the receipt pending even while
-/// its worker is applying the cache effects.
-pub(super) fn register(writes: Ranges, source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
-    let &[physical] = by.tickets() else {
-        panic!("raw write notification requires one native segment ticket");
-    };
-    register_with(writes, physical, move || source.wait(physical, Duration::ZERO), exec::retire_native_raw_writes)
+/// Publish before actual native submission, while the caller excludes
+/// mapping changes and the Vulkan recorder is parked.
+pub(super) fn reserve(q: QueueId, writes: Ranges) -> Box<dyn RawWriteReservation> {
+    Box::new(reserve_with(q, writes, exec::retire_native_raw_writes))
 }
 
-fn register_with(
+fn reserve_with(
+    q: QueueId,
     writes: Ranges,
-    physical: Ticket,
-    poll: impl Fn() -> WaitResult + Send + Sync + 'static,
     invalidate: impl Fn(&Ranges) + Send + Sync + 'static,
-) -> TicketSet {
-    let queue = QueueId::raw_receipt(physical.queue);
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        crate::thread::spawn_host("gpu-native-raw", 1 << 20, Box::new(worker))
-            .expect("native raw completion worker");
-    });
+) -> Reservation {
+    let queue = QueueId::raw_receipt(q);
     let mut state = STATE.lock();
-    let lane = state.lanes.entry(queue).or_default();
+    if !state.lanes.contains_key(&queue) {
+        state.lanes.insert(queue, Lane::default());
+        crate::thread::spawn_host("gpu-native-raw", 1 << 20, Box::new(move || worker(queue)))
+            .expect("native raw completion worker");
+    }
+    let lane = state.lanes.get_mut(&queue).unwrap();
     lane.next += 1;
     let receipt = Ticket { queue, seq: lane.next };
-    lane.jobs.push_back(Arc::new(Job {
-        receipt, physical, writes, poll: Box::new(poll), invalidate: Box::new(invalidate),
-    }));
+    let job = Arc::new(Job {
+        receipt, writes, submission: Mutex::new(Submission::Reserved), invalidate: Box::new(invalidate),
+    });
+    lane.jobs.push_back(job.clone());
     ACTIVE.fetch_add(1, Ordering::Release);
-    // The cull reader's generated Vulkan-only prefix check cannot represent
-    // independent native receipts. Use its full pending-writer path.
+    // Disable the Vulkan-only cull prefix before native submission.
     crate::cullread::native_raw_submitted();
     drop(state);
     CHANGE.notify_all();
-    let mut tickets = TicketSet::default();
-    tickets.insert(receipt);
-    tickets
+    Reservation { job, finalized: false }
 }
 
 pub(super) fn any_pending() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn overlaps(base: u64, size: u64) -> bool {
+    size != 0 && any_pending() && STATE.lock().lanes.values().any(|lane| {
+        lane.jobs.iter().any(|j| j.writes.overlaps(base, size))
+    })
 }
 
 /// Label-only and simple write lists have a known access set. Let a disjoint
@@ -137,19 +190,19 @@ fn result(state: &State, receipt: Ticket) -> WaitResult {
 }
 
 pub(super) fn done(receipt: Ticket) -> bool {
-    result(&STATE.lock(), receipt) != WaitResult::Timeout
+    exec::DEVICE_LOST.load(Ordering::Acquire) || result(&STATE.lock(), receipt) != WaitResult::Timeout
 }
 
 pub(super) fn wait(receipt: Ticket, timeout: Duration) -> WaitResult {
     let start = Instant::now();
     let mut state = STATE.lock();
     loop {
+        if exec::DEVICE_LOST.load(Ordering::Acquire) || gpu::shutting_down() {
+            return WaitResult::Failed;
+        }
         let status = result(&state, receipt);
         if status != WaitResult::Timeout {
             return status;
-        }
-        if gpu::shutting_down() {
-            return WaitResult::Failed;
         }
         let left = timeout.saturating_sub(start.elapsed());
         if left.is_zero() {
@@ -165,55 +218,79 @@ pub(super) fn wait_recording(tickets: &TicketSet) -> bool {
     let complete = tickets.tickets().iter().all(|&ticket| loop {
         match wait(ticket, Duration::from_millis(100)) {
             WaitResult::Complete => break true,
-            WaitResult::Timeout => continue,
-            WaitResult::Failed => break false,
+            WaitResult::Timeout if start.elapsed() < Duration::from_secs(30) => continue,
+            WaitResult::Timeout => {
+                if exec::lose_device() {
+                    crate::error!("gpu: native raw receipt {ticket:?} did not retire in 30 s");
+                }
+                break false;
+            }
+            WaitResult::Failed => {
+                if !gpu::shutting_down() && exec::lose_device() {
+                    crate::error!("gpu: native raw receipt {ticket:?} failed");
+                }
+                break false;
+            }
         }
     });
     WAIT_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
     complete
 }
 
-fn worker() {
+fn worker(queue: QueueId) {
     loop {
-        let jobs: Vec<_> = {
+        let job = {
             let mut state = STATE.lock();
-            while state.lanes.values().all(|lane| lane.jobs.is_empty() || lane.failed) {
-                if gpu::shutting_down() { return; }
+            loop {
+                if gpu::shutting_down() || exec::DEVICE_LOST.load(Ordering::Acquire) { return; }
+                let lane = state.lanes.get(&queue).unwrap();
+                if let Some(job) = lane.jobs.front() { break job.clone(); }
                 CHANGE.wait_for(&mut state, Duration::from_millis(100));
             }
-            state.lanes.values().filter(|lane| !lane.failed)
-                .filter_map(|lane| lane.jobs.front().cloned()).collect()
         };
-        let mut progressed = false;
-        // Poll each independent queue. A native ticket on one queue must not
-        // prevent retiring a disjoint queue, or block the Vulkan completion
-        // thread that may still have to write a label or release a flip.
-        for job in jobs {
-            match (job.poll)() {
-                WaitResult::Timeout => continue,
-                WaitResult::Complete => {
-                    (job.invalidate)(&job.writes);
-                    let mut state = STATE.lock();
-                    let lane = state.lanes.get_mut(&job.receipt.queue).unwrap();
-                    let done = lane.jobs.pop_front().unwrap();
-                    assert_eq!(done.receipt, job.receipt);
-                    lane.completed = job.receipt.seq;
-                    ACTIVE.fetch_sub(1, Ordering::Release);
-                }
-                WaitResult::Failed => {
-                    if exec::lose_device() {
-                        crate::error!("gpu: native raw writer {:?} failed", job.physical);
-                    }
-                    STATE.lock().lanes.get_mut(&job.receipt.queue).unwrap().failed = true;
-                }
+        // Each physical queue has its own raw retirement worker, distinct
+        // from Vulkan completion and image handback. An image cache wait in
+        // one raw lane cannot hold up another lane that needs no image lock.
+        let (status, cancelled) = {
+            let submission = job.submission.lock();
+            match &*submission {
+                Submission::Reserved => (WaitResult::Timeout, false),
+                Submission::Submitted { poll, .. } => (poll(Duration::from_millis(100)), false),
+                Submission::Cancelled => (WaitResult::Complete, true),
+                Submission::Abandoned => (WaitResult::Failed, false),
             }
-            progressed = true;
-            CHANGE.notify_all();
+        };
+        match status {
+            WaitResult::Timeout => {
+                // The reservation may not have been bound yet.
+                CHANGE.wait_for(&mut STATE.lock(), Duration::from_micros(100));
+                continue;
+            }
+            WaitResult::Complete => {
+                if !cancelled { (job.invalidate)(&job.writes); }
+                let mut state = STATE.lock();
+                let lane = state.lanes.get_mut(&queue).unwrap();
+                let done = lane.jobs.pop_front().unwrap();
+                assert_eq!(done.receipt, job.receipt);
+                lane.completed = job.receipt.seq;
+                ACTIVE.fetch_sub(1, Ordering::Release);
+            }
+            WaitResult::Failed => {
+                // Failed jobs remain pending: no mapping reuse can be
+                // authorized by a failed write. Device loss ends the run.
+                let physical = match &*job.submission.lock() {
+                    Submission::Submitted { physical, .. } => Some(*physical),
+                    _ => None,
+                };
+                if exec::lose_device() {
+                    crate::error!("gpu: native raw receipt {:?}, physical {physical:?} failed", job.receipt);
+                }
+                STATE.lock().lanes.get_mut(&queue).unwrap().failed = true;
+                CHANGE.notify_all();
+                return;
+            }
         }
-        if !progressed {
-            if gpu::shutting_down() { return; }
-            CHANGE.wait_for(&mut STATE.lock(), Duration::from_micros(100));
-        }
+        CHANGE.notify_all();
     }
 }
 
@@ -231,10 +308,99 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    #[test]
+    fn failed_lane_does_not_report_unretired_writes_complete() {
+        let queue = QueueId::raw_receipt(QueueId(7));
+        let mut state = State::default();
+        state.lanes.insert(queue, Lane { next: 3, completed: 1, failed: true, jobs: VecDeque::new() });
+        assert_eq!(result(&state, Ticket { queue, seq: 1 }), WaitResult::Complete);
+        assert_eq!(result(&state, Ticket { queue, seq: 2 }), WaitResult::Failed);
+        assert_eq!(result(&state, Ticket { queue, seq: 3 }), WaitResult::Failed);
+        assert_eq!(result(&state, Ticket { queue, seq: 4 }), WaitResult::Failed);
+    }
+
     fn ranges(base: u64) -> Ranges {
         let mut writes = Ranges::new();
         writes.insert(base, 16);
         writes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires RADV same-VA AMD native queue; run alone under gpu.lock"]
+    fn native_gpu_write_receipt_marks_guest_tracking() {
+        use backend_amd::{pm4::Ib, queue::{Engine, Queue}, sync, vm::{VmManager, kernel::SectionFiles, table::Section}};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+        const BYTES: u64 = 64 << 10;
+        struct File(OwnedFd);
+        impl SectionFiles for File {
+            fn fd(&self, sec: Section) -> Option<RawFd> {
+                (sec == Section(0)).then(|| self.0.as_raw_fd())
+            }
+            fn size(&self, _: Section) -> u64 { BYTES }
+        }
+
+        gpu::vk::init().unwrap();
+        let dev = crate::native_vm::selected_device().unwrap();
+        let fd = unsafe { libc::memfd_create(c"native-raw-receipt".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let file = Arc::new(File(unsafe { OwnedFd::from_raw_fd(fd) }));
+        assert_eq!(unsafe { libc::ftruncate(fd, BYTES as i64) }, 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
+        let chunk = gpu::vk::hostmem::dmabuf::chunk_bytes();
+        let vm = VmManager::with_residency(dev.clone(), file,
+            (crate::mem::GUEST_BASE, crate::mem::GUEST_END),
+            Some(crate::native_vm::import_vulkan_residency), Some(chunk)).unwrap();
+        let va = crate::mem::GUEST_BASE + (64 << 20);
+        vm.mapped(va, BYTES, Some((Section(0), 0)), || sync::TicketSet::EMPTY);
+        assert!(vm.gpu_live(va, BYTES));
+        // This controlled section is not a CPU guest mapping. The unprotected
+        // tracker still records GPU writes to its guest address.
+        assert!(!gpu::track::protected());
+        let watch = gpu::track::watch(va, 16).unwrap();
+        assert!(!gpu::track::take_gpu_written(watch));
+
+        let mut q = Queue::new(&dev, sync::QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+        let vals = [0x12345678u32, 0x9abcdef0, 0x11223344, 0x55667788];
+        let mut ib = Ib::new(dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()));
+        ib.write_data(va, &vals);
+        let ib = q.reserve(&mut ib).unwrap();
+        let source_queue = QueueId(3);
+        let reservation = reserve_with(source_queue, ranges(va), exec::retire_native_raw_writes);
+        let receipt = reservation.receipt();
+        assert_eq!(wait(receipt, Duration::ZERO), WaitResult::Timeout);
+        let physical = vm.with_bo_list(|| {}, |list| q.submit_reserved(ib, &[], list)).unwrap();
+        let physical = match physical {
+            Ok(t) => t,
+            Err(err) => {
+                std::mem::forget(vm);
+                std::mem::forget(q);
+                panic!("native raw GPU submit: {err:?}");
+            }
+        };
+        let handle = q.handle();
+        let tickets = reservation.bind(Ticket { queue: source_queue, seq: physical.seq }, move |timeout| {
+            match handle.wait(physical.seq, timeout) {
+                Ok(true) if handle.lost().is_none() => WaitResult::Complete,
+                Ok(false) => WaitResult::Timeout,
+                _ => WaitResult::Failed,
+            }
+        });
+        assert_eq!(tickets.tickets(), &[receipt]);
+        let result = wait(receipt, Duration::from_secs(5));
+        if result != WaitResult::Complete {
+            std::mem::forget(vm);
+            std::mem::forget(q);
+            panic!("native raw GPU receipt: {result:?}");
+        }
+        assert!(gpu::track::take_gpu_written(watch));
+        gpu::track::unwatch(watch);
+        assert!(pending(Some(&[(va, 16)])).tickets().is_empty());
+        let mut actual = [0u32; 4];
+        assert_eq!(unsafe { libc::pread(fd, actual.as_mut_ptr().cast(), 16, 0) }, 16);
+        assert_eq!(actual, vals);
+        assert!(dev.new_fault().is_none());
     }
 
     #[test]
@@ -254,16 +420,17 @@ mod tests {
         let _release = Release(allow.clone());
         let poll = physical_done.clone();
         let (entered, finished, release) = (invalidating.clone(), invalidated.clone(), allow.clone());
-        let first = register_with(ranges(a), Ticket { queue: QueueId(1), seq: 5 },
-            move || if poll.load(Ordering::Acquire) { WaitResult::Complete } else { WaitResult::Timeout },
-            move |_| {
+        let reservation = reserve_with(QueueId(1), ranges(a), move |_| {
                 entered.store(true, Ordering::Release);
                 while !release.load(Ordering::Acquire) { std::thread::yield_now(); }
                 finished.store(true, Ordering::Release);
             });
-        let t = first.tickets()[0];
-        let other = register_with(ranges(b), Ticket { queue: QueueId(2), seq: 1 },
-            || WaitResult::Complete, |_| {});
+        let t = reservation.receipt();
+        assert_eq!(wait(t, Duration::ZERO), WaitResult::Timeout);
+        let first = reservation.bind(Ticket { queue: QueueId(1), seq: 5 },
+            move |_| if poll.load(Ordering::Acquire) { WaitResult::Complete } else { WaitResult::Timeout });
+        let other = reserve_with(QueueId(2), ranges(b), |_| {})
+            .bind(Ticket { queue: QueueId(2), seq: 1 }, |_| WaitResult::Complete);
         let other = other.tickets()[0];
         assert_eq!(wait(other, Duration::from_secs(2)), WaitResult::Complete);
         assert_eq!(wait(t, Duration::ZERO), WaitResult::Timeout);
@@ -277,11 +444,23 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(!invalidated.load(Ordering::Acquire));
+        let disjoint = reserve_with(QueueId(2), ranges(b), |_| {})
+            .bind(Ticket { queue: QueueId(2), seq: 2 }, |_| WaitResult::Complete);
+        assert_eq!(wait(disjoint.tickets()[0], Duration::from_secs(2)), WaitResult::Complete);
         assert_eq!(wait(t, Duration::ZERO), WaitResult::Timeout);
         assert_eq!(pending(Some(&[(a, 16)])), first);
+        let later = reserve_with(QueueId(1), ranges(a), |_| {})
+            .bind(Ticket { queue: QueueId(1), seq: 6 }, |_| WaitResult::Complete);
+        assert_eq!(pending(Some(&[(a, 16)])), later);
+        assert_eq!(wait(later.tickets()[0], Duration::ZERO), WaitResult::Timeout);
         allow.store(true, Ordering::Release);
         assert_eq!(wait(t, Duration::from_secs(2)), WaitResult::Complete);
         assert!(invalidated.load(Ordering::Acquire));
+        assert_eq!(wait(later.tickets()[0], Duration::from_secs(2)), WaitResult::Complete);
         assert!(pending(Some(&[(a, 16)])).tickets().is_empty());
+        let cancelled = reserve_with(QueueId(1), ranges(a), |_| panic!("cancelled write invalidated"));
+        let t = cancelled.receipt();
+        Box::new(cancelled).cancel();
+        assert_eq!(wait(t, Duration::from_secs(2)), WaitResult::Complete);
     }
 }
