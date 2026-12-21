@@ -472,6 +472,8 @@ fn image_oracle() {
         (22, false, 0x1027, 0, 0, 2, 1),
         (22, true, 0x1027, 0, 1, 2, 1),
         (20, false, 0x1000, 0, 0, 2, 1),
+        (20, false, 0x1000, 9, 0, 2, 1),
+        (71, true, 0x1027, 9, 1, 2, 1),
         (20, true, 0x2000, 5, 0, 2, 1),
         (22, false, 0x2027, 0, 0, 2, 1),
         (20, false, 0x3000, 0, 0, 2, 1),
@@ -487,7 +489,14 @@ fn image_oracle() {
         (22, false, 0x2f, 0, 1, 2, 1),
         (22, true, 0x202f, 0, 1, 2, 1),
     ]);
-    cases.extend([(22, false, 0x47, 0, 0, 2, 1), (22, true, 0x47, 0, 1, 0, 1), (22, false, 0x37, 0, 0, 2, 1)]);
+    cases.extend([
+        (22, false, 0x47, 0, 0, 2, 1),
+        (22, true, 0x47, 0, 1, 0, 1),
+        (22, false, 0x57, 0, 0, 2, 1),
+        (22, false, 0x5f, 0, 0, 2, 1),
+        (22, false, 0x205f, 0, 0, 2, 1),
+        (22, false, 0x37, 0, 0, 2, 1),
+    ]);
     let count = cases.len();
     for (format, table, op, swizzle, filter, address, levels) in cases {
         let (dim, ty, slices) = match op >> 12 {
@@ -519,6 +528,8 @@ fn image_oracle() {
         let bytes = rdna::format::gfx10(format).unwrap().bytes() as usize;
         let (width, height) = if dim == 0 {
             (2, 1)
+        } else if dim == 2 && swizzle == 9 {
+            (35, 19)
         } else if swizzle != 0 && levels == 1 {
             (129u32, 65u32)
         } else if levels == 3 {
@@ -531,7 +542,9 @@ fn image_oracle() {
         } else {
             (width - 1, height - 1)
         };
-        let layout = if bytes == 12 {
+        let layout = if dim == 2 && swizzle == 9 {
+            tiling::standard_volume(bytes.trailing_zeros(), width, height).unwrap()
+        } else if bytes == 12 {
             tiling::linear_96(width, height, levels)
         } else {
             tiling::layout(swizzle, bytes.trailing_zeros(), width, height, levels).unwrap()
@@ -559,7 +572,7 @@ fn image_oracle() {
                 | (address << 3)
                 | (address << 6)
                 | ((filter & 8) << 12)
-                | if op == 0x2f { 1 << 12 } else { 0 },
+                | if matches!(op, 0x2f | 0x5f) { 1 << 12 } else { 0 },
             if filter & 32 != 0 {
                 0xfff100
             } else if filter & 64 != 0 {
@@ -698,7 +711,24 @@ fn image_oracle() {
             a.vop1("v_mov_b32", 2, L(0.25f32.to_bits()));
             a.vop1("v_mov_b32", 3, L(0.25f32.to_bits()));
         }
-        let dmask = if op == 0x47 { 0x100 } else { 0xf00 };
+        let set_gather = |a: &mut Asm, offset: i32| {
+            if matches!(op, 0x57 | 0x5f) {
+                a.vop1("v_mov_b32", 1, I(offset));
+                let coords = if op == 0x5f {
+                    a.vop1("v_mov_b32", 2, L((if dim == 5 { 0.3125f32 } else { 0.1875f32 }).to_bits()));
+                    3
+                } else {
+                    2
+                };
+                a.vop1("v_mov_b32", coords, L(0.25f32.to_bits()));
+                a.vop1("v_mov_b32", coords + 1, L(0.25f32.to_bits()));
+                if dim == 5 {
+                    a.vop1("v_mov_b32", coords + 2, L(1f32.to_bits()));
+                }
+            }
+        };
+        set_gather(&mut a, 1);
+        let dmask = if matches!(op, 0x47 | 0x57 | 0x5f) { 0x100 } else { 0xf00 };
         let sr = if table { 6 } else { 2 };
         a.raw(&[
             0xf0000000 | dmask | (dim << 3) | (op << 18),
@@ -741,6 +771,7 @@ fn image_oracle() {
             if dim == 3 && sample {
                 a.vop1("v_mov_b32", 3, L(8.0f32.to_bits()));
             }
+            set_gather(&mut a, 0);
             a.raw(&[
                 0xf0000000 | dmask | (dim << 3) | (op << 18),
                 ((r / 4) << 16)
@@ -798,7 +829,12 @@ fn image_oracle() {
             start: image,
             size: mem.layout.slice_size * u64::from(slices),
         });
-        if op == 0x37 {
+        if op == 0x5f {
+            // Gather taps in (BL, BR, TR, TL) order; the first gather's
+            // +1 X offset clamps both columns to the right edge.
+            let expected = [1.0f32, 1., 0., 0., 0., 1., 0., 0.];
+            mem.write(output, &expected.into_iter().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<_>>());
+        } else if op == 0x37 {
             let expected = [0.125f32, 0., 0., 1., 0., 0., 0., 1.];
             mem.write(output, &expected.into_iter().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<_>>());
         } else if op == 0x2f {
@@ -966,14 +1002,14 @@ fn image_oracle() {
             QueueId(0),
             GuestRange {
                 start: image,
-                size: mem.layout.slice_size * u64::from(slices),
+                size: mem.layout.slice_size * u64::from(mem.layout.padded_slices(slices)),
             },
             false,
         );
         let actual = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
         let mut status = String::new();
         backend.status(&mut status);
-        assert!(status.contains("skipped {}"), "{status}");
+        assert!(status.contains("dispatch skip reasons {}; draw skip reasons {}; other errors {}"), "{status}");
         let o = (output - base) as usize;
         for c in 0..if store { 5 } else { 8 } {
             let got = u32::from_le_bytes(actual[o + c * 4..o + c * 4 + 4].try_into().unwrap());
@@ -1049,6 +1085,7 @@ fn gfx10_layout_addresses() {
 fn mesh_triangle() {
     for scenario in [
         "solid",
+        "single_slice_position_export",
         "wave64",
         "ps_wave64",
         "ps_wave64_masks",
@@ -1078,6 +1115,7 @@ fn mesh_triangle() {
         "mrt8",
         "uint_target",
         "rgb10a2_target",
+        "slice_target",
         "blend",
         "depth",
         "depth16",
@@ -1089,6 +1127,7 @@ fn mesh_triangle() {
         "tiled",
         "image",
         "sample",
+        "feedback",
         "kill",
         "position",
         "derivative",
@@ -1193,6 +1232,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         gs.vop2("v_mul_f32", 14, L(0.5f32.to_bits()), 14);
         gs.raw(&[0xf800020f, 0x0e0e0e0e]);
     }
+    if scenario == "single_slice_position_export" {
+        gs.raw(&[0xf80000df, 0x0d0c0b0a]); // POS1 layer export on a single-slice color target.
+    }
     gs.raw(&[0xf80008cf, 0x0d0c0b0a]);
     gs.end();
     let gs = gs.words();
@@ -1258,7 +1300,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         ps.vop1("v_mov_b32", 0, S(10));
         ps.vop1("v_mov_b32", 1, S(11));
     }
-    if matches!(scenario, "image" | "sample") {
+    if matches!(scenario, "image" | "sample" | "feedback") {
         ps.vop1("v_mov_b32", 1, I(0));
         ps.vop1("v_mov_b32", 2, I(0));
         let op = if scenario == "sample" { 0x20 } else { 0 };
@@ -1384,7 +1426,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     let target2 = base + 32768;
     let depth = base + 65536;
     let index = base + 1024;
-    let image = base + 81920;
+    let image = if scenario == "feedback" { target } else { base + 81920 };
     unsafe {
         std::ptr::copy_nonoverlapping(gs.as_ptr(), base as *mut u32, gs.len());
         std::ptr::copy_nonoverlapping(ps.as_ptr(), (base + 256) as *mut u32, ps.len());
@@ -1406,7 +1448,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         if scenario == "depth16" {
             std::slice::from_raw_parts_mut(depth as *mut u16, 128 * 64).fill(u16::MAX);
         }
-        if matches!(scenario, "image" | "sample") {
+        if matches!(scenario, "image" | "sample" | "feedback") {
             (image as *mut u32).write(0xff0000ff);
         }
         if scenario == "ps_wave64" {
@@ -1416,6 +1458,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 image as *mut u32,
                 4,
             );
+        }
+        if scenario == "slice_target" {
+            std::slice::from_raw_parts_mut(target as *mut u32, 64 * 64).fill(0x11223344);
         }
         if scenario == "mask" {
             std::slice::from_raw_parts_mut(target as *mut u32, 64 * 64).fill(0x11223344);
@@ -1484,7 +1529,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             &[image as u32, (image >> 32) as u32],
         );
     }
-    if matches!(scenario, "image" | "sample") {
+    if matches!(scenario, "image" | "sample" | "feedback") {
         set(&mut b, Bank::Shader, 0xb, &[24]);
         set(
             &mut b,
@@ -1494,7 +1539,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 (image >> 8) as u32,
                 ((image >> 40) as u32) | (56 << 20),
                 0,
-                (9 << 28) | 0xfac,
+                (9 << 28) | 0xfac | if scenario == "feedback" { 9 << 20 } else { 0 },
                 0,
                 0,
                 0,
@@ -1645,6 +1690,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         let t = target + u64::from(i) * 16384;
         c(&mut b, 0x28c60 + 0x3c * i, (t >> 8) as u32);
         c(&mut b, 0x28e40 + 4 * i, (t >> 40) as u32);
+        if scenario == "slice_target" {
+            c(&mut b, 0x28c6c + 0x3c * i, 1 | 1 << 13);
+        }
         c(
             &mut b,
             0x28c70 + 0x3c * i,
@@ -1670,7 +1718,8 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             &mut b,
             0x28ee0 + 4 * i,
             (1 << 24)
-                | if matches!(scenario, "tiled" | "boundary") {
+                | u32::from(scenario == "slice_target")
+                | if matches!(scenario, "tiled" | "boundary" | "feedback") {
                     9 << 14
                 } else {
                     0
@@ -1683,6 +1732,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         if scenario == "screen" { 0x130 } else { 0x3f },
     );
     c(&mut b, 0x28810, 1 << 19);
+    if scenario == "single_slice_position_export" {
+        c(&mut b, 0x2881c, (1 << 18) | (1 << 21) | (1 << 24));
+    }
     for (r, v) in [
         (0x2843c, 32.0f32),
         (0x28440, 32.),
@@ -1868,7 +1920,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         }
         return;
     }
-    assert!(status.contains("skipped {}"), "{scenario}: {status}");
+    assert!(status.contains("dispatch skip reasons {}; draw skip reasons {}; other errors {}"), "{scenario}: {status}");
     if let Some((_, hit)) = cache {
         let expected = if hit { "archive hits 1, misses 0, indexed hits 1" } else { "archive hits 0, misses 1" };
         assert!(status.contains(expected), "{status}");
@@ -1885,9 +1937,16 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             assert_eq!(unsafe { *((vertex_address as *const u32).add(i * 4)) }, 0x12345678);
         }
     }
+    let target = if scenario == "slice_target" {
+        let untouched = unsafe { std::slice::from_raw_parts(target as *const u32, 64 * 64) };
+        assert!(untouched.iter().all(|&word| word == 0x11223344));
+        target + 16384
+    } else {
+        target
+    };
     let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, 64 * 64) };
     let layout = tiling::layout(
-        if matches!(scenario, "tiled" | "boundary") {
+        if matches!(scenario, "tiled" | "boundary" | "feedback") {
             9
         } else {
             0
@@ -1914,7 +1973,9 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
                 && !matches!(scenario, "kill" | "ps_wave64_kill")
                 && (scenario != "mrt_extent" || y < 32)
                 && (scenario != "scissor" || (x >= 24 && x < 40 && y >= 20 && y < 40));
-            let expected = if scenario == "mask" {
+            let expected = if scenario == "feedback" && x == 0 && y == 0 {
+                0xff0000ff
+            } else if scenario == "mask" {
                 if inside { 0x112233ff } else { 0x11223344 }
             } else if !inside || matches!(scenario, "depth_only" | "attachmentless") {
                 0

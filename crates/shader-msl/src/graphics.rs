@@ -717,11 +717,20 @@ fn export(
     mixed: &[bool; 32],
 ) -> Result<String, Unsupported> {
     let t = i.exp_target();
+    let unsupported_export = || feature(&format!(
+        "{} export target {t}, mask {:#x}, compressed {}",
+        if mesh { "mesh" } else { "fragment" }, i.exp_en(), i.exp_compr(),
+    ));
     let mut body = String::new();
     if !mesh && i.exp_vm() {
         writeln!(body, "if(!{ACTIVE}) discard_fragment();").unwrap();
     }
     if t == 9 || (!mesh && t < 8 && spec.color_formats[t as usize] == 0) {
+        return Ok(body);
+    }
+    // The caller checks PA_CL_VS_OUT_CNTL before asking for a mesh program.
+    // Position side vectors have no effect when their outputs are disabled.
+    if mesh && (13..=15).contains(&t) {
         return Ok(body);
     }
     if mesh && t == 20 {
@@ -748,7 +757,7 @@ fn export(
     } else if !mesh && t == 8 && !i.exp_compr() && i.exp_en() & !3 == 0 {
         if i.exp_en() & 1 != 0 {
             if !spec.depth_export {
-                return Err(unsupported(i));
+                return Err(unsupported_export());
             }
             writeln!(
                 body,
@@ -762,11 +771,11 @@ fn export(
         }
         return Ok(body);
     } else {
-        return Err(unsupported(i));
+        return Err(unsupported_export());
     };
     if i.exp_compr() {
         if mesh {
-            return Err(unsupported(i));
+            return Err(unsupported_export());
         }
         let format = spec.color_formats[t as usize];
         for name in names {
@@ -781,7 +790,7 @@ fn export(
                     6 => format!("max(float2(-1.0f),float2(as_type<short2>(v[{reg}]))/32767.0f)"),
                     7 => format!("uint2(v[{reg}]&65535u,v[{reg}]>>16)"),
                     8 => format!("int2(as_type<short2>(v[{reg}]))"),
-                    _ => return Err(unsupported(i)),
+                    _ => return Err(unsupported_export()),
                 };
                 let pair = if k == 0 { "xy" } else { "zw" };
                 writeln!(body, "if({ACTIVE}) {name}.{pair}={unpack};").unwrap();

@@ -119,3 +119,52 @@ nothing. Builds of the archives by the OS app's shader step at install.
 
 The old `hal_metal` code (`legacy/`) is a parts bin for 4-6 (formats, MetalFX, present, the argument buffer
 layout measurements), not a base.
+
+## DeS bring-up diagnostics and compression model
+
+Metal records completed and skipped draw and dispatch counts separately. Each skip
+increments its first refusal reason. GPU submission failures and mapping errors
+have their own counters. The macOS runtime emits the backend status at each
+heartbeat and on exit. Compiler failures are counted without reporting generated
+shader source.
+
+The ignored local DeS capture test still measures per-program translation and
+pipeline compilation. It also checks the recorded targets, texture descriptors,
+samplers and overlapping ranges for each draw or dispatch, including repeated uses
+of a program. Set `MSL_CAPTURE_ADMISSION_ONLY=1` to run just those checks. A capture
+can report several independent reasons for an event. It supplies descriptors and
+some registers but lacks live mappings, complete register images, descriptor
+provenance for every instruction and metadata contents. Metadata-dependent
+events are reported as such. Runtime skip counts remain first-reason counts.
+
+Metal uses native uncompressed color and depth textures for attachments. Guest
+memory retains the gfx10 tiled payload. Vulkan's translated path provides the
+clear-code semantics in `gpu/exec.rs` and `gpu/images.rs`. The Metal path
+materializes a qualified whole-subresource clear in the guest payload before the
+texture is uploaded. DCC constant codes specify the clear color directly, and the
+register codes require the matching color attachment. HTILE clear words select the
+depth and stencil values from the DB registers. After a materialization, Metal
+publishes the expanded metadata encoding so a later guest fill of the same value
+can be recognized. Ordinary render passes do not recompress or generate HTILE
+summaries. Supported single-sample eliminate and decompress packets resolve
+pending clears without drawing their packet's geometry.
+
+For whole-subresource expansion, the supported layouts are single mip and slice
+with SW_64KB_R_X DCC and pipe-aligned SW_64KB_Z_X HTILE. The backend checks a
+uniform metadata state over the extent and requires either agreement among the
+compatible gfx10 layouts or a witnessed fill with a valid extent. Fill witnesses
+come from the verified flattened-index buffer-store kernel and expire with the
+mapping generation. Compressed texture reads can use a matching attachment
+binding, a witnessed whole-surface fill or an expanded metadata range. Read-only
+views can also take a staged snapshot of a uniform inline clear without claiming
+the unbound surface. This is a
+limited bring-up model. Mixed metadata, mipmapped or layered metadata, register
+clears without a color binding, CMASK/FMASK metadata expansion and MSAA resolve
+still need support. There is no guest-visible hierarchical depth summary for a
+Metal draw. [Mesa gfx10 metadata geometry](https://chromium.googlesource.com/chromiumos/third_party/mesa/+/a11d1bd247df18057ecb9945e01bf39ff85d8d9d/src/amd/addrlib/src/gfx10/gfx10addrlib.cpp)
+
+Staged read-only image feedback can sample the attachment's contents at a pass
+boundary. Direct and writable feedback still require explicit alias handling.
+Descriptors that differ only in component selection or minimum LOD share the
+same Metal resource when their other view fields agree. Thick SW_64KB_S 3D
+textures currently support one mip.

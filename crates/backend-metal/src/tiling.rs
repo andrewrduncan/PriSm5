@@ -63,7 +63,10 @@ pub fn pattern(sw: u32, elem_log2: u32) -> Option<[u64; 20]> {
     } else {
         elem_log2
     } as usize;
-    let info = table.get(index)?;
+    assemble_pattern(table.get(index)?)
+}
+
+fn assemble_pattern(info: &[u16; 5]) -> Option<[u64; 20]> {
     let mut p = [0u64; 20];
     p[..8].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE01.get(info[1] as usize)?);
     p[8..12].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE2.get(info[2] as usize)?);
@@ -104,6 +107,8 @@ pub struct Layout {
     pub block_w: u32,
     /// Number of addressing elements per texel (three for linear RGB32).
     x_scale: u32,
+    block_d: u32,
+    z_offsets: Vec<u32>,
     pub block_h: u32,
     pub block_log2: u32,
     /// Bytes per array slice (whole mip chain).
@@ -273,6 +278,8 @@ pub fn layout(sw: u32, elem_log2: u32, width: u32, height: u32, levels: u32) -> 
     Some(Layout {
         block_w: bw,
         x_scale: 1,
+        block_d: 1,
+        z_offsets: Vec::new(),
         block_h: bh,
         block_log2,
         slice_size,
@@ -280,6 +287,31 @@ pub fn layout(sw: u32, elem_log2: u32, width: u32, height: u32, levels: u32) -> 
         xs,
         ys,
         hi,
+    })
+}
+
+/// One mip of a thick, standard SW_64KB_S volume. The 1 KiB block
+/// dimensions grow by four on each axis to produce the 64 KiB block.
+pub fn standard_volume(elem_log2: u32, width: u32, height: u32) -> Option<Layout> {
+    const BLOCK_1K: [(u32, u32, u32); 5] =
+        [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
+    let (w, h, d) = *BLOCK_1K.get(elem_log2 as usize)?;
+    let (bw, bh, bd) = (w * 4, h * 4, d * 4);
+    let p = assemble_pattern(t::GFX10_SW_64K_S3_PATINFO.get(elem_log2 as usize)?)?;
+    let pitch = width.next_multiple_of(bw);
+    let padded_height = height.next_multiple_of(bh);
+    Some(Layout {
+        block_w: bw,
+        block_h: bh,
+        block_d: bd,
+        block_log2: 16,
+        x_scale: 1,
+        slice_size: u64::from(pitch) * u64::from(padded_height) * (1 << elem_log2),
+        mips: vec![MipLayout { width, height, pitch, padded_height, offset: 0, tail: None }],
+        xs: (0..bw).map(|x| field_offset(&p, 16, 0, x)).collect(),
+        ys: (0..bh).map(|y| field_offset(&p, 16, 1, y)).collect(),
+        z_offsets: (0..bd).map(|z| field_offset(&p, 16, 2, z)).collect(),
+        hi: None,
     })
 }
 
@@ -317,6 +349,8 @@ fn linear(elem_log2: u32, width: u32, height: u32, levels: u32) -> Layout {
     Layout {
         block_w: bw,
         x_scale: 1,
+        block_d: 1,
+        z_offsets: Vec::new(),
         block_h: 1,
         block_log2,
         slice_size: offset,
@@ -339,35 +373,74 @@ pub fn linear_96(width: u32, height: u32, levels: u32) -> Layout {
 }
 
 impl Layout {
-    /// The in-block offset bits block (bx, by) XORs into each of its elements' (0 unless the
-    /// pattern takes coordinate bits above the block's, [`Layout::hi`]).
-    #[inline]
-    pub fn block_xor(&self, bx: u32, by: u32) -> u32 {
-        match &self.hi {
-            Some(p) => {
-                field_offset(p, self.block_log2, 0, bx * self.block_w)
-                    ^ field_offset(p, self.block_log2, 1, by * self.block_h)
-            }
-            None => 0,
-        }
+    pub fn padded_slices(&self, slices: u32) -> u32 {
+        slices.next_multiple_of(self.block_d)
     }
 
-    /// Byte offset of element (x, y) of `mip` in array slice `slice`.
+    pub fn thick(&self) -> bool {
+        self.block_d > 1
+    }
+
+    /// Separable offsets for a single mip. Computing the coordinate XOR
+    /// once per row or column avoids recomputing the pipe swizzle per texel.
+    pub fn plane_offsets(&self, mip: usize, slice: u32) -> PlaneOffsets {
+        let m = &self.mips[mip];
+        let base = u64::from(slice / self.block_d * self.block_d) * self.slice_size + m.offset;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let pitch = u64::from((m.pitch / self.block_w).max(1));
+        let z = self.z_offsets.get((slice % self.block_d) as usize).copied().unwrap_or(0);
+        let axis = |coord: u32, field, block_width: u32, table: &[u32]| {
+            let block = coord / block_width;
+            let xor = self.hi.as_ref().map_or(0, |p| {
+                field_offset(p, self.block_log2, field, block * block_width)
+            }) ^ table[(coord % block_width) as usize];
+            (block, xor)
+        };
+        let columns = (0..m.width).map(|x| {
+            let (block, xor) = axis(x * self.x_scale + tx, 0, self.block_w, &self.xs);
+            (u64::from(block) << self.block_log2, xor)
+        }).collect();
+        let rows = (0..m.height).map(|y| {
+            let (block, xor) = axis(y + ty, 1, self.block_h, &self.ys);
+            (base + ((u64::from(block) * pitch) << self.block_log2), xor ^ z)
+        }).collect();
+        PlaneOffsets { columns, rows }
+    }
+
+    /// Scalar address oracle for the staged transfer path.
+    #[cfg(test)]
     pub fn offset(&self, mip: usize, slice: u32, x: u32, y: u32) -> u64 {
         let m = &self.mips[mip];
-        let x = x * self.x_scale;
-        let base = slice as u64 * self.slice_size + m.offset;
-        let (x, y) = match m.tail {
-            Some((tx, ty)) => (x + tx, y + ty),
-            None => (x, y),
-        };
+        let base = u64::from(slice / self.block_d * self.block_d) * self.slice_size + m.offset;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let (x, y) = (x * self.x_scale + tx, y + ty);
         let (bx, by) = (x / self.block_w, y / self.block_h);
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
         let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
+        let high = self.hi.as_ref().map_or(0, |p| {
+            field_offset(p, self.block_log2, 0, bx * self.block_w)
+                ^ field_offset(p, self.block_log2, 1, by * self.block_h)
+        });
         let inner = self.xs[(x % self.block_w) as usize]
             ^ self.ys[(y % self.block_h) as usize]
-            ^ self.block_xor(bx, by);
+            ^ high
+            ^ self.z_offsets.get((slice % self.block_d) as usize).copied().unwrap_or(0);
         base + block + inner as u64
+    }
+
+}
+
+pub struct PlaneOffsets {
+    columns: Vec<(u64, u32)>,
+    rows: Vec<(u64, u32)>,
+}
+
+impl PlaneOffsets {
+    pub fn row(&self, y: usize) -> impl Iterator<Item = usize> + '_ {
+        let (row, row_xor) = self.rows[y];
+        self.columns.iter().map(move |&(column, column_xor)| {
+            (row + column + u64::from(row_xor ^ column_xor)) as usize
+        })
     }
 }
 

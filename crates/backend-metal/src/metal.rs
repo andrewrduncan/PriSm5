@@ -4,6 +4,7 @@ use crate::queue::Gpu;
 mod archive;
 mod draw;
 mod image;
+mod metadata;
 mod present;
 pub use present::{DisplayFormat, DisplaySurface};
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
@@ -49,6 +50,8 @@ struct Region {
 #[derive(Default)]
 struct Regions {
     entries: BTreeMap<u64, Region>,
+    dcc: HashMap<u64, (metadata::Dcc, [u64; 2])>,
+    fills: BTreeMap<u64, (u64, u64, u32)>,
     // Replaced mappings still referenced by outstanding work.
     retired: Vec<Region>,
     // Immutable buffer for the current mapping version; invalidation allocates a
@@ -65,6 +68,16 @@ impl Regions {
             .retain(|r| !r.retire.as_ref().is_some_and(|ready| ready()));
         if before != self.entries.len() {
             self.table = None;
+            let entries = &self.entries;
+            let current = |address, generation| {
+                entries.range(..=address).next_back().is_some_and(|(&base, r)| {
+                    address - base < r.size && r.generation == generation
+                })
+            };
+            self.fills.retain(|&address, (_, generation, _)| current(address, *generation));
+            self.dcc.retain(|&address, (dcc, generations)| {
+                current(address, generations[0]) && current(dcc.meta, generations[1])
+            });
         }
     }
 
@@ -105,11 +118,30 @@ type PipelineKey = (Vec<u32>, Launch, u32, bool);
 struct Counts {
     dispatches: u64,
     draws: u64,
-    skipped_draws: u64,
+    skipped_draws: BTreeMap<String, u64>,
+    skipped_dispatches: BTreeMap<String, u64>,
     render_passes: u64,
-    skipped: BTreeMap<String, u64>,
+    errors: BTreeMap<String, u64>,
     unaligned: u64,
     gpu_ns: u64,
+}
+
+// Compiler errors can contain generated source and descriptor failures can contain
+// guest addresses. Count those failures by category.
+fn record_reason(counts: &mut BTreeMap<String, u64>, reason: String) {
+    let category = [
+        "MSL compilation",
+        "graphics MSL",
+        "compute pipeline",
+        "mesh pipeline",
+        "GPU command buffer",
+        "shader decode",
+        "unsupported or unmapped descriptor provenance",
+    ]
+    .into_iter()
+    .find(|prefix| reason.starts_with(prefix));
+    let key = category.map(str::to_owned).unwrap_or(reason);
+    *counts.entry(key).or_default() += 1;
 }
 
 pub struct MetalGpu {
@@ -429,10 +461,21 @@ impl MetalGpu {
                     ((region.size - (base - region_base)) / 4) as usize,
                 )
             };
-            let insts = rdna::decode_words(code).map_err(|e| e.0)?;
+            let insts = rdna::decode_words(code).map_err(|_| "shader decode")?;
             let last = insts.last().ok_or("empty compute program")?;
             code[..(last.pc / 4 + last.len as u32) as usize].to_vec()
         };
+        let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
+        if let Dispatch::Direct { groups, .. } = dispatch {
+            if [r(0xB810), r(0xB814), r(0xB818)] == [0; 3] && r(0xB81C) >> 16 == 0 {
+                if let Some((address, size, value)) = metadata::full_fill(&code, launch, groups, user) {
+                    span.finish()?;
+                    if self.regions.lock().unwrap().fill_metadata(address, size, value) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let indirect = matches!(dispatch, Dispatch::Indirect { .. });
         let key = (code, launch, shader_msl::VERSION, indirect);
         let cached = self
@@ -506,7 +549,6 @@ impl MetalGpu {
         let table = regions
             .table(&self.device)
             .ok_or("region table allocation")?;
-        let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
         let mut cache = has_images.then(|| self.images.lock().unwrap());
         let images = match &mut cache {
             Some(cache) => cache.prepare(&self.device, &compiled.images, &regions, &user, base)?,
@@ -617,7 +659,7 @@ impl Gpu for MetalGpu {
                 .counts
                 .lock()
                 .unwrap()
-                .skipped
+                .errors
                 .entry("mapping allocation".into())
                 .or_default() += 1;
             return;
@@ -683,11 +725,13 @@ impl Gpu for MetalGpu {
         let c = self.counts.lock().unwrap();
         let _ = write!(
             out,
-            "{} dispatches, {} draws, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms; skipped {:?}; ",
-            c.dispatches, c.draws, c.skipped_draws, c.render_passes, c.unaligned, c.gpu_ns / 1_000_000, c.skipped
+            "{} dispatches, {} draws, {} skipped dispatches, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms; dispatch skip reasons {:?}; draw skip reasons {:?}; other errors {:?}; ",
+            c.dispatches, c.draws, c.skipped_dispatches.values().sum::<u64>(),
+            c.skipped_draws.values().sum::<u64>(), c.render_passes, c.unaligned,
+            c.gpu_ns / 1_000_000, c.skipped_dispatches, c.skipped_draws, c.errors
         );
-        if let Some(a) = self.archive.as_ref() {
-            let a = a.lock().unwrap();
+        drop(c);
+        if let Some(a) = self.archive.as_ref().and_then(|a| a.try_lock().ok()) {
             let _ = write!(
                 out,
                 "archive hits {}, misses {}, indexed hits {}, add errors {}, save errors {}; ",
@@ -714,7 +758,7 @@ impl Gpu for MetalGpu {
                         let mut c = self.counts.lock().unwrap();
                         match result {
                             Ok(()) => c.dispatches += 1,
-                            Err(reason) => *c.skipped.entry(reason).or_default() += 1,
+                            Err(reason) => record_reason(&mut c.skipped_dispatches, reason),
                         }
                     }
                     Op::Draw(draw) => {
@@ -722,23 +766,14 @@ impl Gpu for MetalGpu {
                         let mut c = self.counts.lock().unwrap();
                         match result {
                             Ok(()) => c.draws += 1,
-                            Err(reason) => {
-                                c.skipped_draws += 1;
-                                *c.skipped.entry(reason).or_default() += 1;
-                            }
+                            Err(reason) => record_reason(&mut c.skipped_draws, reason),
                         }
                     }
                     _ => {}
                 }
             }
             if let Err(reason) = span.finish() {
-                *self
-                    .counts
-                    .lock()
-                    .unwrap()
-                    .skipped
-                    .entry(reason)
-                    .or_default() += 1;
+                record_reason(&mut self.counts.lock().unwrap().errors, reason);
             }
             self.counts.lock().unwrap().gpu_ns += span.gpu_ns;
         });

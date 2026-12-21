@@ -58,6 +58,7 @@ impl MetalHost for Host {
     }
     fn refuse(&self, reason: &str) -> ! {
         crate::error!("Metal: refused work (1 fatal refusal): {reason}");
+        log_status("refusal");
         crate::log::flush();
         unsafe { libc::_exit(3) }
     }
@@ -133,5 +134,14 @@ pub fn resize() {
 pub fn flush_archive() {
     if let Some(gpu) = GPU.get() {
         gpu.flush_archive();
+    }
+}
+
+
+pub fn log_status(context: &str) {
+    if GPU.get().is_some() {
+        let mut status = String::new();
+        super::active().status(&mut status);
+        crate::info!("Metal {context}: {}", status.trim_end());
     }
 }

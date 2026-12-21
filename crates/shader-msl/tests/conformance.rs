@@ -1142,3 +1142,46 @@ fn program_counter_address() {
     let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
     assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
 }
+
+#[test]
+fn lds_and_signed_pack() {
+    use rdna::asm::{Mods, Src::*};
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.vop1("v_mov_b32", 2, L(0xff));
+    a.vop1("v_mov_b32", 3, L(0x35));
+    a.ds("ds_write_b32", 0, 1, 2, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    a.ds("ds_and_b32", 0, 1, 3, 0, 0);
+    a.sopp("s_waitcnt_depctr", 0);
+    a.ds("ds_read_b32", 4, 1, 0, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    a.vop1("v_mov_b32", 2, L((-40000i32) as u32));
+    a.vop1("v_mov_b32", 3, L(50000));
+    a.vop3("v_cvt_pk_i16_i32", 5, &[V(2), V(3)], Mods::default());
+    a.vop1("v_mov_b32", 6, L(0xaabbccdd));
+    a.vop1("v_mov_b32", 7, L(0x11223344));
+    a.sop1("s_mov_b32", 8, I(2));
+    a.vop2("v_mul_u32_u24", 6, Code(249), 8);
+    a.raw(&[7 | (2 << 8) | (2 << 11) | (1 << 16) | (6 << 24) | (1 << 31)]);
+    a.vop1("v_mov_b32", 7, I(0));
+    a.vop2("v_lshlrev_b32", 1, I(4), 0);
+    a.mubuf("buffer_store_dwordx4", 4, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "LDS AND and signed saturated pack".into(),
+        wave64: false,
+        waves: 1,
+        lds: 128,
+        code: a.words(),
+        input: vec![],
+        expect: [0x35, 0x7fff8000, 0xaa66ccdd, 0].repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&device, &case, &msl).unwrap(), case.expect);
+}

@@ -552,6 +552,9 @@ fn des_capture() {
             "capture archive path traverses a symlink outside the local cache"
         );
     }
+    let admission_only = std::env::var_os("MSL_CAPTURE_ADMISSION_ONLY").is_some();
+    let mut admission = BTreeMap::new();
+    let mut admission_samplers = HashMap::new();
     let mut jobs = Vec::new();
     let translate_only = std::env::var_os("MSL_CAPTURE_TRANSLATE_ONLY").is_some();
     let mut compute_seen = HashSet::new();
@@ -561,12 +564,26 @@ fn des_capture() {
     let mut event = 0;
     for line in text.lines().chain(std::iter::once("draw end")) {
         if line.starts_with("draw ") || line.starts_with("dispatch ") {
-            if !lines.is_empty() {
+            if lines.first().is_some_and(|line| line.starts_with("draw ") || line.starts_with("dispatch ")) {
                 autoreleasepool(|_| {
                     if worker.is_some_and(|(e, _)| e != event) {
                         return;
                     }
                     let header: Vec<_> = lines[0].split_whitespace().collect();
+                    if worker.is_none() && archive_root.is_none() && event % shard_count == shard_index {
+                        let kind = header[0];
+                        *admission.entry((kind, "events".into())).or_insert(0usize) += 1;
+                        let reasons = capture_admission(&device, &lines, &mut admission_samplers);
+                        if reasons.is_empty() {
+                            *admission.entry((kind, "descriptor and target checks passed".into())).or_default() += 1;
+                        }
+                        for reason in reasons {
+                            *admission.entry((kind, reason)).or_default() += 1;
+                        }
+                    }
+                    if admission_only {
+                        return;
+                    }
                     if header[0] == "dispatch" {
                         let Some(cs) = stage(&lines, "cs") else {
                             return;
@@ -860,7 +877,7 @@ fn des_capture() {
                                     s.approximate_wave_operations;
                             }
                             if translate_only {
-                                if source.as_ref().err().is_some_and(|e| e.feature == "exp") {
+                                if source.as_ref().err().is_some_and(|e| e.feature.contains("export target")) {
                                     let vs_out = reg(&state, "vs_out");
                                     let x = rdna::translate::clip_bits(vs_out);
                                     *stats
@@ -983,6 +1000,188 @@ fn des_capture() {
     if let Some(root) = archive_root {
         build_archive(&device, &jobs, root);
     } else {
-        stats.print();
+        if !admission_only {
+            stats.print();
+        }
+        for ((kind, reason), count) in admission {
+            println!("admission {kind} {count:6} {reason}");
+        }
     }
+}
+
+// The capture contains descriptors and register snapshots, but no mapping table,
+// metadata contents, or GPU-produced descriptor updates. Validate the recorded
+// state without creating guest allocations or replaying work.
+fn capture_admission(
+    device: &Device,
+    lines: &[&str],
+    samplers: &mut HashMap<[u32; 4], Result<(), String>>,
+) -> HashSet<String> {
+    let header: Vec<_> = lines[0].split_whitespace().collect();
+    let mut reasons = HashSet::new();
+    let mut target_ranges: Vec<Range<u64>> = Vec::new();
+    if header[0] == "draw" {
+        let mut regs = BTreeMap::new();
+        let mut active = 0;
+        for line in lines.iter().skip(1) {
+            let line = line.trim_start();
+            let w: Vec<_> = line.split_whitespace().collect();
+            let Some(name) = w.first() else { continue };
+            if let Some(n) = name.strip_prefix("cb").and_then(|n| n.parse::<u32>().ok()) {
+                let base = 0x28c60 + n * 0x3c;
+                let (width, height) = w[8].split_once('x').unwrap();
+                let width: u32 = width.parse().unwrap();
+                let height: u32 = height.parse().unwrap();
+                let cmask = u64::from_str_radix(field(&w, "cmask").trim_start_matches("0x"), 16).unwrap();
+                let view = reg(&w, "view");
+                let address = u64::from_str_radix(w[1].trim_start_matches("0x"), 16).unwrap();
+                let dcc = u64::from_str_radix(field(&w, "dcc").trim_start_matches("0x"), 16).unwrap();
+                let sw = field(&w, "sw_mode").parse::<u32>().unwrap();
+                let ty = field(&w, "type").parse::<u32>().unwrap();
+                regs.extend([
+                    (base, (address >> 8) as u32),
+                    (base + 0xc, view),
+                    (base + 0x10, reg(&w, "info")),
+                    (base + 0x14, reg(&w, "attrib")),
+                    (base + 0x18, reg(&w, "ctl")),
+                    (base + 0x1c, (cmask >> 8) as u32),
+                    (base + 0x34, (dcc >> 8) as u32),
+                    (0x28e40 + n * 4, (address >> 40) as u32),
+                    (0x28ea0 + n * 4, (dcc >> 40) as u32),
+                    (0x28e60 + n * 4, (cmask >> 40) as u32),
+                    (0x28ec0 + n * 4, ((width - 1) << 14) | (height - 1)),
+                    // The dump omits the two ATTRIB3 alignment fields.
+                    // Validate the surrounding geometry and flag metadata
+                    // separately instead of treating it as expanded.
+                    (0x28ee0 + n * 4, ((view >> 13) & 0x1fff) | (sw << 14) | (ty << 24) | (1 << 27)),
+                ]);
+            } else if *name == "state" {
+                regs.extend([
+                    (0x28000, reg(&w, "db_render")),
+                    (0x2881c, reg(&w, "vs_out")),
+                    (0x28800, reg(&w, "depth_ctl")),
+                    (0x2880c, reg(&w, "db_shader")),
+                    (0x28238, reg(&w, "target_mask")),
+                    (0x28be0, reg(&w, "aa")),
+                ]);
+                active = reg(&w, "target_mask");
+            } else if *name == "viewport" {
+                regs.insert(0x2823c, reg(&w, "shader_mask"));
+            } else if *name == "depth" && w.get(1).is_some_and(|s| s.starts_with("0x")) {
+                regs.extend([
+                    (0x28040, reg(&w, "z_info")),
+                    (0x28044, reg(&w, "s_info")),
+                    (0x2801c, reg(&w, "size")),
+                ]);
+            }
+        }
+        let ctx = |reg| regs.get(&reg).copied().unwrap_or(0);
+        let mut check = |target: Result<Option<Target>, String>| {
+            let result = target.and_then(|t| {
+                let Some(t) = t else { return Ok(()) };
+                let layout = target_layout(t)?;
+                let range = t.address..t.address + layout.slice_size;
+                if range.start != 0 {
+                    if target_ranges.iter().any(|old| overlaps(old, &range)) {
+                        return Err("overlapping render targets".into());
+                    }
+                    target_ranges.push(range);
+                }
+                if t.dcc.is_some() {
+                    return Err("DCC render target metadata unavailable in capture".into());
+                }
+                Ok(())
+            });
+            if let Err(reason) = result {
+                reasons.insert(reason);
+            }
+        };
+        for i in 0..8 {
+            if (active & ctx(0x2823c)) >> (i * 4) & 15 != 0 {
+                check(color(&ctx, i));
+            }
+        }
+        if ctx(0x28800) & 0xe != 0 || ctx(0x2880c) & 1 != 0 {
+            check(depth(&ctx));
+        }
+        if ctx(0x28800) & 1 != 0 {
+            check(stencil(&ctx));
+        }
+        if ctx(0x28040) & (1 << 29) != 0 && (ctx(0x28800) & 15 != 0 || ctx(0x2880c) & 1 != 0) {
+            reasons.insert("HTILE metadata unavailable in capture".into());
+        }
+        if ctx(0x28000) & 3 != 0 {
+            reasons.insert("depth/stencil clear control".into());
+        }
+        if rdna::translate::clip_bits(ctx(0x2881c)) != 0 || ctx(0x2881c) & 0x0e1b_0000 != 0 {
+            reasons.insert("vertex clip, cull, or position side outputs".into());
+        }
+        if ctx(0x28be0) & 7 != 0 {
+            reasons.insert("MSAA".into());
+        }
+    }
+    let mut images: Vec<([u32; 8], bool, bool, Vec<Range<u64>>)> = Vec::new();
+    for line in lines.iter().skip(1) {
+        if let Some((info, words)) = line.split_once(" T# ").and_then(|(_, l)| l.split_once(" [")) {
+            let t: [u32; 8] = words
+                .trim_end_matches(']')
+                .split_whitespace()
+                .map(hex)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("captured T# words");
+            // The printed view type is available even when the shader's
+            // descriptor provenance cannot be reconstructed from the dump.
+            let dim = match t[3] >> 28 {
+                8 => 0,
+                9 => 1,
+                10 => 2,
+                11 => 3,
+                12 => 4,
+                13 => 5,
+                _ => u32::MAX,
+            };
+            let written = info.split_whitespace().any(|w| matches!(w, "w" | "rw"));
+            match image::image_view(device, t, dim, written, false) {
+                Err(reason) => { reasons.insert(reason); }
+                Ok(view) => {
+                    if t[6] & (1 << 21) != 0 {
+                        reasons.insert("DCC image metadata unavailable in capture".into());
+                    }
+                    let ranges = view.subresources();
+                    let staging = view.needs_staging(device, view.address);
+                    if (written || !staging)
+                        && target_ranges.iter().any(|target| ranges.iter().any(|range| overlaps(target, range))) {
+                        reasons.insert("render target image feedback".into());
+                    }
+                    let identity = image::texture_words(t);
+                    for (old_t, old_written, old_staging, old_ranges) in &images {
+                        if *old_t != identity && (written || *old_written) && (staging || *old_staging)
+                            && ranges_overlap(old_ranges, &ranges)
+                        {
+                            reasons.insert("overlapping private image views".into());
+                        }
+                    }
+                    images.push((identity, written, staging, ranges));
+                }
+            }
+        }
+        if let Some((_, words)) = line.split_once(" S# ") {
+            let s: [u32; 4] = words.split_whitespace().take(4).map(hex)
+                .collect::<Vec<_>>().try_into().expect("captured S# words");
+            if let Err(reason) = samplers.entry(s).or_insert_with(|| image::make_samplers(device, s, false).map(|_| ())) {
+                reasons.insert(reason.clone());
+            }
+        }
+    }
+    reasons
+}
+
+
+fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn ranges_overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
+    a.iter().any(|a| b.iter().any(|b| overlaps(a, b)))
 }

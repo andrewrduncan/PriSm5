@@ -432,7 +432,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
         Enc::Sopp => match n {
             "s_endpgm" | "s_endpgm_saved" => "return;".into(),
             // The shared RDNA emulator treats traps as a no-op.
-            "s_waitcnt" | "s_nop" | "s_clause" | "s_code_end" | "s_inst_prefetch" | "s_trap" => {
+            "s_waitcnt" | "s_waitcnt_depctr" | "s_nop" | "s_clause" | "s_code_end" | "s_inst_prefetch" | "s_trap" => {
                 String::new()
             }
             "s_barrier" => {
@@ -683,9 +683,10 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 format!(
                     "uint from=({index})&31u; uint value=simd_shuffle(v[{src}],ushort(from)); if({active}) v[{d}]=((s[126+lane/32]>>from)&1u)?value:0u;"
                 )
-            } else if n == "ds_add_u32" {
+            } else if matches!(n, "ds_add_u32" | "ds_and_b32") {
+                let op = if n == "ds_add_u32" { "add" } else { "and" };
                 let mut s = format!(
-                    "if({active}) {{ uint addr=v[{addr}]+{off}u; if((addr&3u)==0u && ulong(addr)+4ul<={lds}ul) atomic_fetch_add_explicit((threadgroup atomic_uint*)(lds+addr),v[{data}],memory_order_relaxed); }}"
+                    "if({active}) {{ uint addr=v[{addr}]+{off}u; if((addr&3u)==0u && ulong(addr)+4ul<={lds}ul) atomic_fetch_{op}_explicit((threadgroup atomic_uint*)(lds+addr),v[{data}],memory_order_relaxed); }}"
                 );
                 s.push_str(if wave64 {
                     "threadgroup_barrier(mem_flags::mem_threadgroup);"
@@ -1049,6 +1050,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                     | "v_sub_f32"
                     | "v_subrev_f32"
                     | "v_mul_f32"
+                    | "v_mul_u32_u24"
                     | "v_min_f32"
                     | "v_max_f32"
                     | "v_trunc_f32"
@@ -1507,6 +1509,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         "v_mul_hi_u32" => (2, "uint((ulong(a)*b)>>32)"),
         "v_mul_hi_i32" => (2, "uint((long(int(a))*long(int(b)))>>32)"),
         "v_mul_u32_u24" => (2, "(a&0xffffffu)*(b&0xffffffu)"),
+        "v_cvt_pk_i16_i32" => (2, "(uint(clamp(int(a),-32768,32767))&65535u)|(uint(clamp(int(b),-32768,32767))<<16)"),
         "v_mul_i32_i24" => (2, "uint(int(a<<8)>>8)*uint(int(b<<8)>>8)"),
         "v_mad_u32_u24" => (3, "(a&0xffffffu)*(b&0xffffffu)+c"),
         "v_min_u32" => (2, "min(a,b)"),

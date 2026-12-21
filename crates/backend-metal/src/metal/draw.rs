@@ -23,6 +23,7 @@ struct Target {
     bytes: u32,
     class: u8,
     permutation: [u8; 4],
+    dcc: Option<metadata::Dcc>,
 }
 
 /// Hash once when the guest program is read, with exact equality on collisions.
@@ -98,6 +99,7 @@ pub(super) struct Pass {
     bound_regions: Option<Buffer>,
     state: Option<guest_gpu::worklist::StateId>,
     generations: [Option<u64>; 10],
+    htile: Option<(metadata::Htile, Target, Option<Target>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,14 +173,18 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     if fmt == 0 {
         return Ok(None);
     }
-    if info & (1 << 28) != 0 {
-        return Err("DCC render target".into());
-    }
     let cmask = u64::from(r(0x1c)) << 8 | u64::from(ctx(0x28e60 + 4 * n) & 255) << 40;
-    if info & (1 << 13) != 0 && cmask != 0 {
+    if info & (1 << 28) == 0 && info & (1 << 13) != 0 && cmask != 0 {
         return Err("CMASK render target".into());
     }
-    if r(0xc) != 0 || ctx(0x28ec0 + 4 * n) >> 28 != 0 || ctx(0x28ee0 + 4 * n) & 0x1fff != 0 {
+    let view = r(0xc);
+    let attrib2 = ctx(0x28ec0 + 4 * n);
+    let attrib3 = ctx(0x28ee0 + 4 * n);
+    let slice = view & 0x1fff;
+    if attrib2 >> 28 != 0 || view >> 26 != 0 || (view >> 13) & 0x1fff != slice
+        || slice > attrib3 & 0x1fff || (attrib3 >> 24) & 3 == 2
+        || info & (1 << 28) != 0 && attrib3 & 0x1fff != 0
+    {
         return Err("render target mip or array view".into());
     }
     let number = (info >> 8) & 7;
@@ -235,17 +241,39 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     if (attrib >> 12) & 0x3f != 0 {
         return Err("MSAA".into());
     }
-    let size = ctx(0x28ec0 + 4 * n);
-    Ok(Some(Target {
-        address: u64::from(r(0)) << 8 | u64::from(ctx(0x28e40 + 4 * n) & 255) << 40,
+    let size = attrib2;
+    let address = u64::from(r(0)) << 8 | u64::from(ctx(0x28e40 + 4 * n) & 255) << 40;
+    let mut target = Target {
+        address,
         width: ((size >> 14) & 0x3fff) + 1,
         height: (size & 0x3fff) + 1,
-        swizzle: (ctx(0x28ee0 + 4 * n) >> 14) & 31,
+        swizzle: (attrib3 >> 14) & 31,
         format,
         bytes,
         class: class as u8,
         permutation,
-    }))
+        dcc: None,
+    };
+    if slice != 0 {
+        let layout = target_layout(target)?;
+        target.address = target.address.checked_add(u64::from(slice) * layout.slice_size)
+            .ok_or("render target slice address overflow")?;
+    }
+    if info & (1 << 28) != 0 {
+        let control = r(0x18);
+        let meta = u64::from(r(0x34)) << 8 | u64::from(ctx(0x28ea0 + 4 * n) & 255) << 40;
+        if address == 0 || address % 65536 != 0 || meta == 0
+            || target.swizzle != 27 || (attrib3 >> 24) & 3 != 1 || (attrib3 >> 27) & 7 != 1
+            || (control >> 2) & 3 != 2 || control & (1 << 22) != 0
+        {
+            return Err("unsupported DCC render target layout".into());
+        }
+        target.dcc = Some(metadata::Dcc {
+            data: address, meta, width: target.width, height: target.height, format,
+            bytes, pipe_aligned: attrib3 & (1 << 30) != 0, clear: [r(0x2c), r(0x30)],
+        });
+    }
+    Ok(Some(target))
 }
 
 // DB_* bases, sizes, formats and swizzle: runtime gpu/exec/draw.rs depth_surface.
@@ -257,9 +285,6 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
         3 => (MTLPixelFormat::Depth32Float, 4),
         _ => return Err("depth format".into()),
     };
-    if z & (1 << 29) != 0 {
-        return Err("HTILE".into());
-    }
     if z & (3 << 2) != 0 {
         return Err("MSAA depth".into());
     }
@@ -281,15 +306,13 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
         swizzle: (z >> 4) & 31,
         class: 0,
         permutation: [0, 1, 2, 3],
+        dcc: None,
     }))
 }
 
 fn stencil(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     let info = ctx(0x28044);
     if info & 1 == 0 { return Ok(None); }
-    if ctx(0x28040) & (1 << 29) != 0 && info & (1 << 31) == 0 {
-        return Err("HTILE stencil".into());
-    }
     if ctx(0x28008) != 0 || (info >> 16) & 15 != 0 {
         return Err("stencil mip or slice".into());
     }
@@ -302,7 +325,7 @@ fn stencil(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     Ok(Some(Target {
         address, width: (size & 0x3fff) + 1, height: ((size >> 16) & 0x3fff) + 1,
         format: MTLPixelFormat::Stencil8, bytes: 1, swizzle: (info >> 4) & 31,
-        class: 1, permutation: [0, 1, 2, 3],
+        class: 1, permutation: [0, 1, 2, 3], dcc: None,
     }))
 }
 
@@ -329,14 +352,18 @@ fn stencil_state(ops: u32, compare: u32, refs: u32) -> Result<Retained<MTLStenci
     Ok(desc)
 }
 
+fn target_layout(t: Target) -> Result<tiling::Layout, String> {
+    tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
+        .ok_or_else(|| "render target swizzle".into())
+}
+
 fn texture(
     device: &Device,
     regions: &Regions,
     t: Target,
     is_depth: bool,
 ) -> Result<(Texture, Option<CopyImage>), String> {
-    let layout = tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
-        .ok_or("render target swizzle")?;
+    let layout = target_layout(t)?;
     let (base, region) = regions
         .find(t.address, layout.slice_size)
         .ok_or("unmapped render target")?;
@@ -391,6 +418,7 @@ fn texture(
         compressed_extent: None,
         bytes: t.bytes as usize,
         alpha: 0,
+        clear: None,
         written: true,
         initial: Vec::new(),
     };
@@ -615,7 +643,7 @@ fn program(regions: &Regions, address: u64) -> Result<Program, String> {
             ((r.size - (address - base)) / 4) as usize,
         )
     };
-    let insts = rdna::decode_words(code).map_err(|e| e.0)?;
+    let insts = rdna::decode_words(code).map_err(|_| "shader decode")?;
     let last = insts.last().ok_or("empty graphics program")?;
     Ok(Program::new(
         &code[..(last.pc / 4 + last.len as u32) as usize],
@@ -633,7 +661,35 @@ struct Args {
     pad: u32,
 }
 
+fn color_targets(
+    ctx: &impl Fn(u32) -> u32, mask: u32, targets: &mut [Option<Target>; 10],
+) -> Result<(), String> {
+    for (i, target) in targets[..8].iter_mut().enumerate() {
+        if (mask >> (i * 4)) & 15 != 0 {
+            *target = color(ctx, i as u32)?;
+        }
+    }
+    Ok(())
+}
+
 impl MetalGpu {
+    fn resolve_colors(&self, span: &mut Span, targets: &[Option<Target>; 10]) -> Result<(), String> {
+        if targets.iter().flatten().all(|t| t.dcc.is_none()) {
+            return Ok(());
+        }
+        // Outside a continuing pass, synchronize tiled payload and metadata
+        // before preparing any of the textures that can see them.
+        span.finish()?;
+        let mut regions = self.regions.lock().unwrap();
+        for target in targets.iter().flatten() {
+            if let Some(dcc) = target.dcc {
+                let layout = target_layout(*target)?;
+                regions.resolve_dcc(dcc, &layout)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn draw(
         &self,
         span: &mut Span,
@@ -641,14 +697,30 @@ impl MetalGpu {
         work: &Work,
         draw: Draw,
     ) -> Result<(), String> {
+        let ctx = |a| list.register(work.state, Bank::Context, ((a - 0x28000) / 4) as usize);
+        let cb_mode = (ctx(0x28808) >> 4) & 7;
+        if cb_mode > 1 {
+            if cb_mode == 3 || ctx(0x28be0) & 7 != 0 {
+                return Err("MSAA resolve".into());
+            }
+            if cb_mode == 7 {
+                return Err("reserved color buffer mode".into());
+            }
+            let mut targets = [None; 10];
+            let mask = ctx(0x28238);
+            color_targets(&ctx, if mask == 0 { 15 } else { mask }, &mut targets)?;
+            return self.resolve_colors(span, &targets);
+        }
         if !list.deferred(work.state).is_empty() {
             return Err("deferred graphics shader registers".into());
         }
         let sh = |i| list.register(work.state, Bank::Shader, i);
-        let ctx = |a| list.register(work.state, Bank::Context, ((a - 0x28000) / 4) as usize);
         let uc = |i| list.register(work.state, Bank::Uconfig, i);
         if !self.device.supportsFamily(MTLGPUFamily::Apple7) {
             return Err("Metal mesh shaders unavailable".into());
+        }
+        if rdna::translate::clip_bits(ctx(0x2881c)) != 0 || ctx(0x2881c) & 0x0e1b_0000 != 0 {
+            return Err("vertex clip, cull, or position side outputs".into());
         }
         // shaders.rs ngg_spec: VGT_SHADER_STAGES_EN selects NGG and its wave width.
         let stages = ctx(0x28b54);
@@ -743,14 +815,41 @@ impl MetalGpu {
         }
         let mut targets = [None; 10];
         let active_colors = ctx(0x28238) & ctx(0x2823c);
-        for i in 0..8 {
-            if (active_colors >> (i * 4)) & 15 != 0 {
-                targets[i] = color(&ctx, i as u32)?;
-            }
+        color_targets(&ctx, active_colors, &mut targets)?;
+        if span.render.as_ref().is_none_or(|p| p.targets[..8] != targets[..8]) {
+            self.resolve_colors(span, &targets)?;
         }
         // A bound but disabled depth/stencil attachment has no effect on the draw.
         if ctx(0x28800) & 0xe != 0 || ctx(0x2880c) & 1 != 0 { targets[8] = depth(&ctx)?; }
         if ctx(0x28800) & 1 != 0 { targets[9] = stencil(&ctx)?; }
+        let htile = if ctx(0x28040) & (1 << 29) != 0 && (targets[8].is_some() || targets[9].is_some()) {
+            let z = depth(&ctx)?.ok_or("HTILE with no depth plane")?;
+            let address = (u64::from(ctx(0x28014)) << 8) | (u64::from(ctx(0x28078) & 255) << 40);
+            if z.swizzle != 24 || ctx(0x28abc) & (1 << 18) == 0 || address == 0 {
+                return Err("unsupported HTILE layout".into());
+            }
+            let z_only = ctx(0x28044) & (1 << 29) != 0;
+            let stencil = if z_only { None } else { stencil(&ctx)? };
+            let htile = metadata::Htile {
+                address, width: z.width, height: z.height, z_only,
+                depth_clear: f32::from_bits(ctx(0x2802c)), stencil_clear: ctx(0x28028) as u8,
+            };
+            Some((htile, z, stencil))
+        } else {
+            None
+        };
+        if let Some((metadata, z, stencil)) = htile.filter(|_| {
+            span.render.as_ref().is_none_or(|p| p.htile != htile)
+        }) {
+            let z_layout = target_layout(z)?;
+            let s_layout = stencil.map(target_layout).transpose()?;
+            span.finish()?;
+            let regions = self.regions.lock().unwrap();
+            metadata.resolve(
+                &regions, (z.address, &z_layout, z.bytes),
+                stencil.zip(s_layout.as_ref()).map(|(s, layout)| (s.address, layout)),
+            )?;
+        }
         let target_extent = targets
             .iter()
             .flatten()
@@ -846,22 +945,7 @@ impl MetalGpu {
         if x1 <= x0 || y1 <= y0 {
             return Ok(());
         }
-        if target_extent.is_none() || span.render.as_ref().is_none_or(|p| {
-            !p.targets
-                .iter()
-                .zip(targets.iter())
-                .all(|(old, new)| match (old, new) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => {
-                        a.address == b.address
-                            && a.width == b.width
-                            && a.height == b.height
-                            && a.swizzle == b.swizzle
-                            && a.format == b.format
-                    }
-                    _ => false,
-                })
-        }) {
+        if target_extent.is_none() || span.render.as_ref().is_none_or(|p| p.targets != targets || p.htile != htile) {
             span.finish()?;
         }
         let mut regions = self.regions.lock().unwrap();
@@ -1037,7 +1121,7 @@ impl MetalGpu {
                                         &key.ps.words,
                                         &key.shader,
                                     )
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| e.feature)?;
                                     compile_source(
                                         &self.device,
                                         &key,
@@ -1176,7 +1260,7 @@ impl MetalGpu {
             }
         }
         for images in [&mesh_images, &fragment_images].into_iter().flatten() {
-            if target_ranges.iter().any(|r| images.overlaps(r.clone())) {
+            if target_ranges.iter().any(|r| images.feedback_conflicts(r.clone())) {
                 return Err("render target image feedback".into());
             }
             if split_images {
@@ -1242,6 +1326,7 @@ impl MetalGpu {
                 bound_regions: None,
                 state: None,
                 generations,
+                htile,
                 pipeline_key: None,
                 compiled: None,
                 depth_key: None,

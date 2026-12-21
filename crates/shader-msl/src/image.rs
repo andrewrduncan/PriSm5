@@ -83,7 +83,7 @@ pub(super) fn bindings_with_base(
             sampler: sampler.map(|s| plan.resources[s].dwords.clone()),
             point_taps: matches!(
                 i.base_name(),
-                Some("image_sample_c_lz" | "image_gather4_lz")
+                Some("image_sample_c_lz" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_c_lz_o")
             ),
             written: i.base_name().unwrap_or("").starts_with("image_store"),
             unnormalized: i.mimg_unorm(),
@@ -203,18 +203,21 @@ pub(super) fn emit_stage(
             | "image_sample_d"
             | "image_sample_c_lz"
             | "image_gather4_lz"
+            | "image_gather4_lz_o"
+            | "image_gather4_c_lz_o"
             | "image_sample_lz_o"
     );
-    let compare = name == "image_sample_c_lz";
-    let gather = name == "image_gather4_lz";
-    let offset = name == "image_sample_lz_o";
+    let compare = matches!(name, "image_sample_c_lz" | "image_gather4_c_lz_o");
+    let gather = matches!(name, "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_c_lz_o");
+    let offset = name.ends_with("_o");
     let store = matches!(name, "image_store" | "image_store_mip");
     if !(sample || store || matches!(name, "image_load" | "image_load_mip"))
         || i.mimg_dim() > 5
         || i.mimg_a16()
         || i.mimg_tfe_lwe() != 0
         || ((compare || offset) && !matches!(i.mimg_dim(), 0 | 1 | 4 | 5))
-        || (gather && (i.mimg_dim() != 1 || i.mimg_dmask().count_ones() != 1))
+        || (gather && (!matches!(i.mimg_dim(), 1 | 5) || i.mimg_dmask().count_ones() != 1))
+        || (gather && compare && i.mimg_dmask() != 1)
         || (sample && i.mimg_d16())
         || (name == "image_sample_d" && i.mimg_dim() == 3)
     {
@@ -274,7 +277,7 @@ pub(super) fn emit_stage(
         let coord_base = if gradient {
             2 * gdims
         } else {
-            usize::from(compare || offset)
+            usize::from(compare) + usize::from(offset)
         };
         let raw_f = |k| format!("as_type<float>(v[{}])", ar(k));
         let f = |k| raw_f(coord_base + k);
@@ -358,8 +361,20 @@ pub(super) fn emit_stage(
         if gather {
             let channel = i.mimg_dmask().trailing_zeros();
             write!(out, "valid=true; float2 uv={uv}; float2 extent={}; bool unnorm={}||(s[{sr}]&(1u<<15)); float2 origin=floor((unnorm?uv:uv*extent)-0.5f+1.0f/512.0f)+0.5f; uint component=(sel>>{}u)&7u;",size("0"),i.mimg_unorm(),channel*3).unwrap();
+            if offset {
+                let reg = ar(0);
+                write!(out, "origin+=float2(int(v[{reg}]<<26)>>26,int(v[{reg}]<<18)>>26);").unwrap();
+            }
+            if compare {
+                write!(out, "float reference={}; uint func=(s[{sr}]>>12)&7u;", raw_f(usize::from(offset))).unwrap();
+            }
             for (k, (x, y)) in [(0, 1), (1, 1), (1, 0), (0, 0)].into_iter().enumerate() {
-                write!(out, "float4 val{k}={tex}.sample(images.mag{index},(origin+float2({x},{y}))/extent,level(0.0f)); raw[{k}]=component>=4?as_type<uint>(val{k}[component-4]):component==1?0x3f800000u:0u;").unwrap();
+                write!(out, "float4 val{k}={tex}.sample(images.mag{index},(origin+float2({x},{y}))/extent{layer},level(0.0f));").unwrap();
+                if compare {
+                    write!(out, "raw[{k}]=as_type<uint>(rdna_depth_compare(reference,val{k}.x,func));").unwrap();
+                } else {
+                    write!(out, "raw[{k}]=component>=4?as_type<uint>(val{k}[component-4]):component==1?0x3f800000u:0u;").unwrap();
+                }
             }
         } else if compare {
             let reference = raw_f(0);
