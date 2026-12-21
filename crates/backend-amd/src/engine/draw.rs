@@ -148,8 +148,14 @@ impl NativeBackend {
         // path proved, and its overlay: colour targets at their guest addresses with the guest
         // swizzle but no DCC/CMASK/FMASK, and no depth or stencil yet.
         report.admit(&s).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        // Only the targets the PS really writes (R2 21:30: an export-free PS with CB_TARGET_MASK
+        // all ones over six aliased targets hung the GFX ring and forced a MODE2 reset).
+        let effective = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
         let mut targets = [None; 8];
         for (i, t) in targets.iter_mut().enumerate() {
+            if (effective >> (4 * i)) & 15 == 0 {
+                continue;
+            }
             let r = 0x3c * i as u32;
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
@@ -171,6 +177,7 @@ impl NativeBackend {
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
+        s.set(0x28238, &[effective]);
         // No depth yet: DB_RENDER_CONTROL's depth/stencil clear, copy and RESUMMARIZE (an HTILE
         // pass with no depth surface hangs the GFX ring, draw 13 of the title) go too.
         if let Some(v) = s.regs.get_mut(&0x28000) {
@@ -318,6 +325,14 @@ fn index_size(index_type: u32) -> Result<u32, String> {
     }
 }
 
+/// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
+/// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
+/// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
+fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
+    let formatted = (0..8).filter(|i| (col_format >> (4 * i)) & 15 != 0).fold(0, |m, i| m | 15 << (4 * i));
+    target & shader & formatted
+}
+
 /// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
 fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attachments::ColorRegs {
     let at = |reg: u32| read(reg + 0x3c * n);
@@ -339,7 +354,7 @@ fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attach
 /// size the target, else its base page.
 fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
     let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
-    let mask = read(0x28238);
+    let mask = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
     for n in 0..8 {
         let c = color_regs(read, n);
         if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
@@ -410,17 +425,32 @@ mod target_tests {
     }
 
     #[test]
+    fn only_targets_the_ps_exports_to_are_enabled() {
+        // MEM's draw #73 / the evo MRT hang: TARGET_MASK all ones, PS exports nothing.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0, 0), 0);
+        // One target exported (format 4 on MRT0), shader writes RGBA there.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0xf, 4), 0xf);
+        // The guest's own mask still limits channels.
+        assert_eq!(effective_target_mask(0x3, 0xff, 0x44), 0x3);
+        // MRT1 exported but MRT0 not formatted.
+        assert_eq!(effective_target_mask(0xff, 0xff, 0x40), 0xf0);
+    }
+
+    #[test]
     fn a_target_in_a_mode_gfx11_lacks_or_outside_the_vm_is_refused() {
         let all = |_: u64, _: u64| true;
         // Target 0 bound, format 10 (8_8_8_8), base 0x1_0000_0000.
-        let bound = |sw: u32| vec![(0x28238, 0xf), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
+        let bound = |sw: u32| vec![(0x28238, 0xf), (0x2823c, 0xf), (0x28714, 4), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
         let ok = bound(27);
         assert_eq!(target_refusal(&regs(&ok), all), None);
         let standard = bound(9);
         assert!(target_refusal(&regs(&standard), all).unwrap().contains("swizzle mode 9"));
         // Masked off, a bad mode doesn't matter.
-        let masked = [(0x28238, 0xf0), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        let masked = [(0x28238, 0xf0), (0x2823c, 0xff), (0x28714, 0x44), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
         assert_eq!(target_refusal(&regs(&masked), all), None);
+        // Not exported by the PS (COL_FORMAT 0): not a bound target either.
+        let unexported = [(0x28238, 0xf), (0x2823c, 0xf), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        assert_eq!(target_refusal(&regs(&unexported), all), None);
         // Not live: refused with the address.
         assert!(target_refusal(&regs(&ok), |_, _| false).unwrap().contains("0x100000000"));
         // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
