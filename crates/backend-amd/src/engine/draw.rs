@@ -873,9 +873,13 @@ impl NativeBackend {
 
 fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
     let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+    let count = read(0x28004);
+    // ZPASS and failure counter enables are independent of DB_DEPTH_CONTROL.
+    let counts_occlusion = count & 0x00ff_f000 != 0
+        || (count & 0x0000_0f00 != 0 && count & 1 == 0);
     colour == 0 && (read(0x28808) >> 4 & 7) <= 1
         && read(0x28800) == 0 && read(0x28000) & 0x101f == 0
-        && read(0x28b94) == 0
+        && read(0x28b94) == 0 && !counts_occlusion
 }
 
 fn empty_storage_writes(writes: Option<&[(u64, u64)]>) -> bool {
@@ -1178,7 +1182,8 @@ mod gfx12_draw_tests {
         assert!(empty_storage_writes(Some(&[])));
         assert!(!empty_storage_writes(None));
         assert!(!empty_storage_writes(Some(&[(0x1000, 4)])));
-        for (addr, value) in [(0x28800, 1), (0x28000, 1), (0x28b94, 1), (0x28808, 0x20)] {
+        for (addr, value) in [(0x28800, 1), (0x28000, 1), (0x28b94, 1), (0x28808, 0x20),
+            (0x28004, 0x1100_0100), (0x28004, 0x0000_1001)] {
             let previous = regs.insert(addr, value);
             assert!(!fixed_draw_has_no_effect(&|key| regs.get(&key).copied().unwrap_or(0)));
             if let Some(previous) = previous {
