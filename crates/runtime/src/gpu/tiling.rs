@@ -81,6 +81,64 @@ pub fn dcc_r_x_2d_layout(
     Some(Dcc2dLayout { block_width, block_height, block_bytes, bytes })
 }
 
+/// A qualified non-RB+ gfx10 guest topology for metadata sizing. There is
+/// deliberately no default: guest pipe topology is not inferred from a host GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DccGuestTopology {
+    pub pipes_log2: u32,
+    pub interleave_log2: u32,
+}
+
+/// Decode the colour attachment's DCC layout directly from the effective
+/// guest register words. Unsupported resource classes or compression block
+/// sizes refuse. The caller associates the result with that exact metadata
+/// binding and verifies the complete mapped allocation.
+pub fn dcc_layout_from_color_regs(
+    info: u32, attrib: u32, attrib2: u32, attrib3: u32, view: u32,
+    dcc_control: u32, topology: DccGuestTopology,
+) -> Option<Dcc2dLayout> {
+    // CB_COLOR_INFO.DCC_ENABLE; no multisampling, arrays, mip levels or
+    // linear metadata. CB_COLOR_ATTRIB3 selects SW_64K_R_X and 2D.
+    if info & (1 << 28) == 0 || attrib & (0x1f << 12) != 0
+        || attrib2 >> 28 != 0 || attrib3 & 0x3fff != 0 || (attrib3 >> 14) & 31 != 27
+        || (attrib3 >> 24) & 3 != 1 || view != 0
+        || (dcc_control >> 2) & 3 != 2 || dcc_control & (1 << 22) != 0
+    {
+        return None;
+    }
+    let format = super::images::cb_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3)?;
+    let bytes = format.texel_bytes();
+    if format.is_depth() || format.is_compressed() || !bytes.is_power_of_two() {
+        return None;
+    }
+    let width = ((attrib2 >> 14) & 0x3fff) + 1;
+    let height = (attrib2 & 0x3fff) + 1;
+    dcc_r_x_2d_layout(width, height, bytes.trailing_zeros(), attrib3 & (1 << 30) != 0,
+        topology.pipes_log2, topology.interleave_log2)
+}
+
+/// Decode the same DCC class for a sampled/storage T# (one mip and array
+/// slice). The T# encodes compression and pipe alignment, but has no
+/// META_LINEAR bit. The caller must prove tiled metadata separately for the
+/// exact binding, e.g. from a qualified colour attachment; fail closed if
+/// the only observation is an unqualified metadata fill.
+pub fn dcc_layout_from_tsharp(
+    t: &super::desc::Tsharp, format: super::hal::Format,
+    tiled_metadata_proven: bool, topology: DccGuestTopology,
+) -> Option<Dcc2dLayout> {
+    let guest_format = rdna::format::gfx10(t.format)?;
+    let bytes = guest_format.bytes();
+    if !tiled_metadata_proven || t.metadata().is_none() || t.ty != 9 || t.sw_mode != 27
+        || t.depth != 1 || t.base_array != 0 || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0
+        || (t.raw[6] >> 15) & 3 != 2 || guest_format.block || !bytes.is_power_of_two()
+        || format.is_depth() || format.is_compressed() || format.texel_bytes() != bytes
+    {
+        return None;
+    }
+    dcc_r_x_2d_layout(t.width, t.height, bytes.trailing_zeros(), t.raw[6] & (1 << 19) != 0,
+        topology.pipes_log2, topology.interleave_log2)
+}
+
 /// Pattern info table of a thin swizzle mode (non-RB+).
 fn pattern_table(sw: u32) -> Option<&'static [[u16; 5]]> {
     Some(match sw {
@@ -917,6 +975,27 @@ mod tests {
         assert!(dcc_r_x_2d_layout(0, 720, 3, true, 4, 8).is_none());
         assert!(dcc_r_x_2d_layout(1280, 720, 5, true, 4, 8).is_none());
         assert!(dcc_r_x_2d_layout(1280, 720, 3, true, 7, 8).is_none());
+    }
+
+    #[test]
+    fn dcc_register_and_descriptor_layout_agree() {
+        let topology = DccGuestTopology { pipes_log2: 4, interleave_log2: 8 };
+        let cb = |attrib, attrib3, control| dcc_layout_from_color_regs(0x1004_0730, attrib,
+            0x03bf_c86f, attrib3, 0, control, topology);
+        let result = cb(0, 0x4dc6_c000, 0x180028).unwrap();
+        assert_eq!(result.bytes, 0x48000);
+        assert!(cb(1 << 12, 0x4dc6_c000, 0x180028).is_none());
+        assert!(cb(0, 0x4dc6_e000, 0x180028).is_none()); // META_LINEAR
+        assert!(cb(0, 0x4dc6_c000, 0x180024).is_none()); // 128B blocks
+        let t = super::super::desc::Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf,
+            0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        use super::super::hal::Format;
+        assert_eq!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_SFLOAT, true, topology), Some(result));
+        assert!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_SFLOAT, false, topology).is_none());
+        assert!(dcc_layout_from_tsharp(&t, Format::R8G8B8A8_UNORM, true, topology).is_none());
+        let mut invalid = t;
+        invalid.max_mip = 1;
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, true, topology).is_none());
     }
 
     /// TILING_PROBE=<raw> [TILING_PROBE_WH=1024x512]: a host GPU's render of uvec2(gl_FragCoord.xy) into an
