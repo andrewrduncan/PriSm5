@@ -196,6 +196,30 @@ pub fn with_pinning(f: &mut dyn FnMut()) {
 static ALONE: parking_lot::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 static ALONE_LIVE: AtomicU64 = AtomicU64::new(0);
 
+/// The section ranges the process's backend pins itself (`Backend::pinned_backing`), as `ALONE`
+/// lists them.
+fn backend_pins() -> Vec<(u64, u64, u64, u64)> {
+    use crate::sections::Sec;
+    let pins = crate::gpu::backend::active().pinned_backing();
+    if pins.is_empty() {
+        return Vec::new();
+    }
+    let id = |sec| {
+        let fd = crate::sections::section_fd(sec).expect("the section file of pinned pages");
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor and out pointer.
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0, "fstat of a section file");
+        (st.st_dev as u64, st.st_ino as u64)
+    };
+    let (direct, anonymous) = (id(Sec::Dmem), id(Sec::Anon));
+    pins.into_iter()
+        .map(|(b, from, to)| {
+            let (d, i) = if b == gpu_backend::Backing::Direct { direct } else { anonymous };
+            (d, i, from, to)
+        })
+        .collect()
+}
+
 /// `sections::give_back`, with the pages dma-bufs pin kept, in steps of `STEP`: imports wait only
 /// for one step (MB-14). Nothing while host-pointer imports are in use (what those pin is not
 /// listed here), or while a page is being pinned: at its next turn.
@@ -217,6 +241,7 @@ pub fn give_back(most: u64) -> u64 {
         if let Some(c) = CHUNKS.lock().as_ref() {
             held.extend(c.by_key.iter().map(|(&(d, i, k), ch)| (d, i, k * cb, k * cb + ch.len)));
         }
+        held.extend(backend_pins());
         let n = crate::sections::give_back(STEP.min(most - done), |d, i, a, e| held.iter().filter(|h| h.0 == d && h.1 == i && h.2 < e && a < h.3).map(|h| (h.2, h.3)).collect());
         GIVE_BACK_LONGEST_US.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         if n == 0 {
