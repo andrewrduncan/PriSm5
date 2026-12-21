@@ -8739,6 +8739,13 @@ fn fixes_open() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FIXES_OPEN").ok().as_deref() != Some("0"))
 }
 
+/// Dry sampled lookup must not ask another executor to submit, or wait
+/// while holding the image cache guard. A busy fixes list cannot prove a hit.
+pub(crate) fn image_fixes_pending(keys: &[super::images::ImageKey]) -> bool {
+    OPEN_FIXES_N.load(Ordering::SeqCst) != 0
+        && OPEN_FIXES.try_lock().is_none_or(|fixes| fixes.iter().any(|(key, _)| keys.contains(key)))
+}
+
 /// Whether `fixes` holds one of `keys` of another executor than the one whose request is `mine`;
 /// that executor is asked to submit.
 fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
