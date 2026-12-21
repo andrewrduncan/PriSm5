@@ -5461,6 +5461,11 @@ fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option
 }
 
 #[cfg(target_os = "linux")]
+fn title_rgba8_mip_words(words: &[u32; 8]) -> bool {
+    (words[1] & !0xff) == 0xc2aa0000 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]
+}
+
+#[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     native_sample_current_for_view(img, false)
 }
@@ -6033,7 +6038,7 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
                 let class = |bytes: &[u8]| -> Option<u64> {
                     let address = super::vk::image_export::descriptor_address(bytes)?;
                     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    (words[1] & !0xff == 0xc2aa0080 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]).then_some(address)
+                    title_rgba8_mip_words(&words).then_some(address)
                 };
                 let address = class(&desc)?;
                 if backing.size != 5_636_096 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
@@ -16039,6 +16044,16 @@ mod export_lease_tests {
             eprintln!("title RGBA8 sample {i} descriptor {:02x?} size {}", view.descriptor, backing.size);
         }
         unsafe { lease.cancel() }.unwrap();
+    }
+
+    #[test]
+    fn title_rgba8_mip_host_descriptor() {
+        let mut words = [0x01002000, 0xc2aa0080, 0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0];
+        assert!(title_rgba8_mip_words(&words));
+        words[1] = 0xc2aa0001;
+        assert!(title_rgba8_mip_words(&words));
+        words[3] = 0x91b90fac;
+        assert!(!title_rgba8_mip_words(&words));
     }
 
     #[test]
