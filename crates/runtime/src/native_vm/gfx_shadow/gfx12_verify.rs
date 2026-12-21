@@ -193,7 +193,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
             return Err("GFX12 same-draw colour backing changed".into());
         }
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
-            || lease.vk_format != hal::vulkan::format(format) || lease.backing.modifier != 0
+            || lease.vk_format != hal::vulkan::format(format) || lease.backing.modifier() != Some(0)
             || lease.backing.offset != 0 || lease.backing.row_pitch != u64::from(w) * b
             || lease.backing.size != u64::from(h) * lease.backing.row_pitch
         {
@@ -346,7 +346,7 @@ pub fn verify_after() -> bool {
         let sh = g.as_mut().ok_or("no shadow state")?;
         let lease = unsafe { images::export_with_span(v.base, v.span) }.ok_or("no exportable image after the translated draw")?;
         let prepare = (|| -> Result<_, String> {
-            if lease.backing.id != v.backing_id || lease.backing.modifier != 0
+            if lease.backing.id != v.backing_id || lease.backing.modifier() != Some(0)
                 || lease.backing.offset != 0 || lease.backing.size != v.size {
                 return Err("GFX12 colour backing changed during verification".into());
             }
