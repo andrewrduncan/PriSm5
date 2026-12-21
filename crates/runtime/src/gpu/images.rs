@@ -5733,8 +5733,8 @@ fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) 
 pub struct NativeColourAccess<'a> {
     target: PreparedNativeColourTarget,
     images: &'a mut Images,
-    // Some only inside native_colour_transaction, after all uploads have been
-    // flushed and the shared readback lock acquired without waiting.
+    // The shared readback lock was acquired and pending uploads were
+    // flushed before the verifier callback.
     readback: &'a mut Option<(hal::Buffer, hal::Memory, usize, u64)>,
 }
 
@@ -5813,7 +5813,14 @@ pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline
                                 // replaced or acquire a new cache upload under
                                 // the held IMAGES and mapping guards.
                                 match native_colour_validate_locked(target, &cache) {
-                                    Ok(()) => return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback }),
+                                    Ok(()) => {
+                                        // Allocate or grow the typed readback buffer before any
+                                        // callback mutation. Subsequent snapshots reuse it.
+                                        let key = target.key;
+                                        let size = u64::from(key.width) * u64::from(key.height) * 8;
+                                        readback_locked(&mut readback, size)?;
+                                        return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback });
+                                    }
                                     Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") => e,
                                     Err(e) => return Err(e),
                                 }
