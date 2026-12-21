@@ -119,6 +119,8 @@ pub struct NativeBackend {
     bridge: &'static aco::Bridge,
     store: store::Store,
     queues: Queues,
+    /// Other APIs' timelines imported for GPU-side waits.
+    imported: Mutex<Vec<crate::queue::ImportedSyncobj>>,
     host: Arc<dyn NativeHost>,
     /// Guest queue -> lane, in order of first use (lane 0 is graphics).
     lanes: Mutex<Vec<QueueId>>,
@@ -190,6 +192,7 @@ impl NativeBackend {
             bridge,
             store: store::Store::open(store::Store::default_dir()),
             queues,
+            imported: Mutex::new(Vec::new()),
             host,
             lanes: Mutex::new(vec![QueueId(0)]),
             sink,
@@ -463,6 +466,21 @@ impl NativeBackend {
         Ok(self.dispatch_program(list, index)?.0.access.clone())
     }
 
+    /// Imports another API's timeline (a Vulkan timeline semaphore exported as an opaque fd; the
+    /// caller keeps and closes `fd`) for `try_submit_after`; kept for the process.
+    pub fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
+        let s = crate::queue::ImportedSyncobj::import(&self.dev, fd)?;
+        let h = s.handle;
+        self.imported.lock().unwrap().push(s);
+        Ok(h)
+    }
+
+    /// Guest queue `q`'s timeline as an fd (its tickets' seqs are its points; the caller owns
+    /// and closes the fd): what another API imports to wait on native work GPU-side.
+    pub fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
+        self.queues.export_fd(self.lane(q))
+    }
+
     /// Runs `list` on queue `q`, or says why the native path cannot (nothing submitted then).
     pub fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> {
         self.try_submit_with(q, list, &mut |_| Ok(()))
@@ -471,12 +489,18 @@ impl NativeBackend {
     /// `try_submit`, calling `before` with what the list's dispatches read and write once it is
     /// translated and before it is submitted: an Err from it refuses the list (nothing submitted).
     pub fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String> {
+        self.try_submit_after(q, list, before, &[])
+    }
+
+    /// `try_submit_with`, the list waiting GPU-side for `after`: (handle from
+    /// [`Self::import_timeline`], timeline point).
+    pub fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let entries = self.translate(lane, list, &mut access)?;
         before(&access)?;
         self.lists.fetch_add(1, Ordering::Relaxed);
-        match self.queues.submit(lane, &entries) {
+        match self.queues.submit_after(lane, &entries, crate::pm4::CacheInvalidate::CONSERVATIVE, after) {
             Ok(t) => Ok(Ticket { queue: q, seq: t.seq }),
             Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
         }

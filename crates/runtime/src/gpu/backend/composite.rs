@@ -34,8 +34,13 @@ pub trait Routed: Backend {
     /// Err: not native (why); else what the dispatch reads and writes.
     fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String>;
     /// Runs the list, or says why not (nothing submitted then); `before` sees what the list
-    /// reads and writes before it is submitted and may refuse it.
-    fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String>;
+    /// reads and writes before it is submitted and may refuse it; the list waits GPU-side for
+    /// `after` (imported timeline handle, point).
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String>;
+    /// Imports another API's timeline fd (kept by the caller) for `after`.
+    fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String>;
+    /// Queue `q`'s timeline as an fd (the caller owns it); its tickets' seqs are its points.
+    fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String>;
 }
 
 impl Routed for NativeBackend {
@@ -48,8 +53,14 @@ impl Routed for NativeBackend {
     fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String> {
         NativeBackend::admit_dispatch(self, list, index)
     }
-    fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String> {
-        NativeBackend::try_submit_with(self, q, list, before)
+    fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
+        NativeBackend::try_submit_after(self, q, list, before, after)
+    }
+    fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String> {
+        NativeBackend::import_timeline(self, fd)
+    }
+    fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
+        NativeBackend::timeline_fd(self, q)
     }
 }
 
@@ -166,8 +177,52 @@ struct Counts {
     made_current: AtomicU64,
     reported_writes: AtomicU64,
     edges_skipped: AtomicU64,
+    gpu_edges: AtomicU64,
     gpu_wrote_missing: AtomicU64,
     late_refusals: AtomicU64,
+}
+
+/// The timelines GPU-side edges wait on.
+struct GpuEdges {
+    /// Vulkan's main-queue batch timeline, imported by the native backend.
+    vulkan_on_native: u32,
+    /// Native queues' timelines, imported by Vulkan.
+    native_on_vulkan: Mutex<HashMap<QueueId, ash::vk::Semaphore>>,
+}
+
+impl GpuEdges {
+    fn open(native: &dyn Routed) -> Option<GpuEdges> {
+        use std::os::fd::AsRawFd;
+        if !crate::gpu::vk::external_edges() {
+            return None;
+        }
+        if crate::gpu::tune::async_compute() >= 2 {
+            crate::warn!("composite: GPU edges need Vulkan's work on its main queue (DS_ASYNC_COMPUTE under 2): edges wait on the CPU");
+            return None;
+        }
+        let r = crate::gpu::vk::ctx().export_batches_fd().and_then(|fd| native.import_timeline(fd.as_raw_fd()));
+        match r {
+            Ok(h) => Some(GpuEdges { vulkan_on_native: h, native_on_vulkan: Mutex::new(HashMap::new()) }),
+            Err(e) => {
+                crate::warn!("composite: GPU edges unavailable ({e}): edges wait on the CPU");
+                None
+            }
+        }
+    }
+
+    /// Vulkan's semaphore for native queue `q`'s timeline.
+    fn native_timeline(&self, native: &dyn Routed, q: QueueId) -> Result<ash::vk::Semaphore, String> {
+        use std::os::fd::FromRawFd;
+        let mut m = self.native_on_vulkan.lock();
+        if let Some(&s) = m.get(&q) {
+            return Ok(s);
+        }
+        let fd = native.timeline_fd(q)?;
+        // SAFETY: a fresh fd the native backend handed over.
+        let s = crate::gpu::vk::ctx().import_timeline(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })?;
+        m.insert(q, s);
+        Ok(s)
+    }
 }
 
 pub struct Composite {
@@ -177,6 +232,9 @@ pub struct Composite {
     /// `DS_COMPOSITE_EDGES=barrier`: an edge only where a barrier or completion item needs one;
     /// otherwise (the default) at every change of backend.
     edges_all: bool,
+    /// `DS_COMPOSITE_EDGES=gpu`: edges wait on the GPU (each backend waits for the other's
+    /// timeline in its submission), not the CPU.
+    gpu: Option<GpuEdges>,
     caps: Caps,
     lanes: Mutex<HashMap<QueueId, Arc<Mutex<Lane>>>>,
     counts: Counts,
@@ -192,7 +250,8 @@ impl Composite {
     pub fn new(native: &'static dyn Routed, vulkan: &'static dyn Backend, stages: Stages) -> Self {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
-        Self { native, vulkan, stages, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
+        let gpu = GpuEdges::open(native);
+        Self { native, vulkan, stages, gpu, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -297,9 +356,9 @@ impl Composite {
     /// Submits a native piece (ARCH-SPEC §15 (2), (3)): what it reads is made current in guest
     /// memory first; what it writes is reported to Vulkan at once, with its ticket. Returns the
     /// native ticket and, when it wrote, Vulkan's receipt: the piece is complete once that is.
-    fn submit_native(&self, q: QueueId, piece: &WorkList) -> Result<(Ticket, Option<Ticket>), String> {
+    fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), String> {
         let mut writes = Vec::new();
-        let t = self.native.try_submit_with(q, piece, &mut |access| {
+        let t = self.native.try_submit_after(q, piece, &mut |access| {
             let (Some(reads), Some(w)) = (&access.reads, &access.writes) else {
                 return Err("the piece's descriptors changed: what it reads or writes is not declared".into());
             };
@@ -312,7 +371,7 @@ impl Composite {
             self.counts.made_current.fetch_add(reads.len() as u64, Relaxed);
             writes.extend_from_slice(w);
             Ok(())
-        })?;
+        }, after)?;
         writes.extend(Self::ordering_writes(piece));
         if !VULKAN_GPU_WROTE || writes.is_empty() {
             return Ok((t, None));
@@ -400,6 +459,34 @@ impl Composite {
         let mut kinds: Vec<_> = kinds.into_iter().collect();
         kinds.sort_by(|a, b| b.1.cmp(&a.1));
         let _ = writeln!(out, "    work native has no route for (stays on Vulkan): {}", kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
+    }
+
+    /// An edge on the GPU, when GPU edges are on and can be made: from native to Vulkan, Vulkan's
+    /// next main-queue work waits for the native point (Some(empty)); from Vulkan to native, the
+    /// native piece's GPU waits (Some(them)). None: wait on the CPU.
+    fn gpu_edge(&self, q: QueueId, from: Side, t: Ticket) -> Option<Vec<(u32, u64)>> {
+        let g = self.gpu.as_ref()?;
+        let r = match from {
+            Side::Native => match g.native_timeline(self.native, q) {
+                Ok(sem) => {
+                    crate::gpu::vk::ctx().wait_before_next(sem, t.seq);
+                    Some(Vec::new())
+                }
+                Err(e) => {
+                    self.first_refusal.lock().get_or_insert(format!("GPU edge: {e}"));
+                    None
+                }
+            },
+            // (Only for work Vulkan has handed to the kernel: a wait for a point not submitted
+            // could hold the native submission in the kernel. Vulkan tickets of the receipt
+            // queue complete on the CPU.)
+            Side::Vulkan if !t.queue.is_raw_receipt() && t.queue != QueueId::GLOBAL && crate::gpu::exec::submitted_seq() >= t.seq => Some(vec![(g.vulkan_on_native, t.seq)]),
+            Side::Vulkan => None,
+        };
+        if r.is_some() {
+            self.counts.gpu_edges.fetch_add(1, Relaxed);
+        }
+        r
     }
 
     /// Waits on the CPU for a piece of the other backend (counted).
@@ -499,6 +586,7 @@ impl Backend for Composite {
         let mut list = Some(list);
         for (side, range) in pieces {
             let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
+            let mut after: Vec<(u32, u64)> = Vec::new();
             let holds_barrier = piece.work().iter().any(|w| barrier(&w.node.op));
             // The edge: the other backend's work before this piece completes first, when a
             // barrier lies between them or this piece reports completion items (which reach the
@@ -509,10 +597,15 @@ impl Backend for Composite {
                     let needed = self.edges_all || prev_barrier || holds_barrier || !piece.items().is_empty();
                     match lane.tails[other] {
                         Some(t) if needed => {
-                            self.edge(prev, t);
                             lane.tails[other] = None;
-                            // (Complete now: that backend's pieces; receipts complete on their own.)
-                            lane.open.retain(|e| !(e.0 == prev && e.1.queue == t.queue));
+                            match self.gpu_edge(q, prev, t) {
+                                Some(a) => after = a,
+                                None => {
+                                    self.edge(prev, t);
+                                    // (Complete now: that backend's pieces; receipts complete on their own.)
+                                    lane.open.retain(|e| !(e.0 == prev && e.1.queue == t.queue));
+                                }
+                            }
                         }
                         Some(_) => {
                             self.counts.edges_skipped.fetch_add(1, Relaxed);
@@ -526,7 +619,7 @@ impl Backend for Composite {
                     let t = self.vulkan.submit(q, piece);
                     (Side::Vulkan, t, (Side::Vulkan, t))
                 }
-                Side::Native => match self.submit_native(q, &piece) {
+                Side::Native => match self.submit_native(q, &piece, &after) {
                     Ok((t, receipt)) => (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r))),
                     Err(e) => {
                         // (Admitted, then refused in translation: it runs on Vulkan, after the
@@ -635,7 +728,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -646,6 +739,7 @@ impl Backend for Composite {
             n(&c.cpu_waits),
             n(&c.cpu_wait_us),
             n(&c.edges_skipped),
+            n(&c.gpu_edges),
             n(&c.made_current),
             n(&c.reported_writes),
             n(&c.refused),
@@ -726,10 +820,12 @@ mod tests {
         fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<Access, String> {
             if (self.admits)(index) { Ok(Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) }) } else { Err(format!("refused {index}")) }
         }
-        fn try_submit_with(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>) -> Result<Ticket, String> {
+        fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)]) -> Result<Ticket, String> {
             before(&Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })?;
             Ok(self.record(q, list))
         }
+        fn import_timeline(&self, _: std::os::fd::RawFd) -> Result<u32, String> { Err("fake".into()) }
+        fn timeline_fd(&self, _: QueueId) -> Result<std::os::fd::RawFd, String> { Err("fake".into()) }
     }
 
     fn node(op: Op) -> Node {

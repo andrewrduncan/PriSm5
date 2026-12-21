@@ -206,6 +206,11 @@ impl Queues {
         l.h.wait(t.seq, timeout)
     }
 
+    /// A lane's timeline syncobj as an fd (the caller owns and closes it).
+    pub fn export_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
+        self.s.lanes.get(q.0 as usize).ok_or_else(|| format!("no queue {q:?}"))?.h.export_fd()
+    }
+
     /// A lane's timeline point now (0 for a lane that does not exist).
     pub fn point(&self, q: QueueId) -> u64 {
         self.s.lanes.get(q.0 as usize).map_or(0, |l| l.h.point())
@@ -226,6 +231,12 @@ impl Queues {
     /// kernel IB of this list. Later splits and explicit barriers retain
     /// conservative invalidation until their own scopes are supplied.
     pub fn submit_with_initial_cache(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate) -> Result<Ticket, QueueError> {
+        self.submit_after(q, list, cache, &[])
+    }
+
+    /// As `submit_with_initial_cache`, the list's first kernel submission waiting GPU-side for
+    /// `after` (syncobj handle, timeline point), syncobjs of other APIs included.
+    pub fn submit_after(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate, after: &[(u32, u64)]) -> Result<Ticket, QueueError> {
         let s = &self.s;
         let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
         let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
@@ -239,7 +250,7 @@ impl Queues {
         ib.acquire_cache(cache);
         let mut body = false;
         let mut last: Option<Ticket> = None;
-        let mut waits: Vec<(u32, u64)> = Vec::new();
+        let mut waits: Vec<(u32, u64)> = after.to_vec();
         let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
