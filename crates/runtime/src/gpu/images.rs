@@ -5647,8 +5647,7 @@ pub fn native_cp_alias_aux(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Optio
     with(|im| {
         let ranges = || writes.iter().chain(reads).copied();
         if ranges().any(|(base, len)| im.planes.overlaps(base, len))
-            || im.stencil_of.iter().any(|(&at, &key)| {
-                let span = im.planes.span(at, key, true);
+            || im.planes.stencil_ranges().any(|(at, span)| {
                 ranges().any(|range| aux_range_may_overlap(range, at, span))
             })
         {
