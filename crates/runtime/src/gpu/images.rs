@@ -15574,6 +15574,36 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn exact_colour_target_survives_ambiguous_base() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let other = Surface { format: hal::Format::R32_SFLOAT, width: 64, height: 64, ..surface };
+        let other_key = with(|im| im.surface_image(&other)).unwrap();
+        let request = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.key, other_key);
+        assert_eq!(with(|im| im.by_base[&base].len()), 2);
+        assert!(unsafe { export_with_span(base, 0x100000) }.is_none());
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.generation, request.id);
+        unsafe { lease.cancel() }.unwrap();
+        let group = unsafe { export_draw_targets_exact_why(&[request], &[], &[], None, None) }.unwrap();
+        assert_eq!(group.colors[0].generation, request.id);
+        unsafe { group.cancel() }.unwrap();
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&request.key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.id, fresh.id);
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_exact_why(fresh, &[], &[], None, None) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_UPLOAD_BATCH=1; run under GPU lock"]
     fn guarded_mrt_and_depth_only_handoffs() {
         prepare();
