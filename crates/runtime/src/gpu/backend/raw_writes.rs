@@ -1,6 +1,6 @@
-//! Native raw-buffer writes retire independently of Vulkan batches and image
-//! handbacks. A physical native ticket does not complete the Vulkan receipt:
-//! every cache invalidation must have run first.
+//! Native write receipts retire independently of Vulkan batches. A physical
+//! native ticket does not complete the Vulkan receipt until its cache
+//! invalidation or Vulkan image handback has finished.
 
 use gpu_backend::{Backend, GuestRange, QueueId, RawWriteReservation, Ticket, TicketSet, WaitResult};
 use parking_lot::{Condvar, Mutex};
@@ -29,13 +29,13 @@ struct Job {
     invalidate: Box<dyn Fn(&Ranges) + Send + Sync>,
 }
 
-struct Reservation {
+pub(super) struct Reservation {
     job: Arc<Job>,
     finalized: bool,
 }
 
 impl Reservation {
-    fn bind(mut self, physical: Ticket, poll: impl Fn(Duration) -> WaitResult + Send + Sync + 'static) -> TicketSet {
+    pub(super) fn bind(mut self, physical: Ticket, poll: impl Fn(Duration) -> WaitResult + Send + Sync + 'static) -> TicketSet {
         assert_eq!(QueueId::raw_receipt(physical.queue), self.job.receipt.queue);
         assert!(!self.job.requires_mapping || self.job.mapping.lock().is_some(), "raw submission has no mapping registration");
         *self.job.submission.lock() = Submission::Submitted { physical, poll: Box::new(poll) };
@@ -143,6 +143,14 @@ pub(super) fn reserve(q: QueueId, writes: Ranges) -> Box<dyn RawWriteReservation
 
 pub(super) fn reserve_access(q: QueueId, writes: Ranges) -> Box<dyn RawWriteReservation> {
     Box::new(reserve_inner(q, writes, true, exec::retire_native_raw_writes))
+}
+
+/// Hold these access hazards on the existing per-lane receipt worker. The
+/// submitted completion callback waits for the Vulkan acquire and publishes
+/// the image cache update itself, so raw-buffer invalidation must not run.
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_image_handback(q: QueueId, hazards: Ranges) -> Reservation {
+    reserve_inner(q, hazards, true, |_| ())
 }
 
 fn reserve_with(
@@ -343,8 +351,8 @@ fn worker(queue: QueueId) {
                 CHANGE.wait_for(&mut state, Duration::from_millis(100));
             }
         };
-        // Each physical queue has its own raw retirement worker, distinct
-        // from Vulkan completion and image handback. An image cache wait in
+        // Each physical queue has its own receipt worker, distinct from
+        // Vulkan completion. An image cache wait in
         // one raw lane cannot hold up another lane that needs no image lock.
         let (status, cancelled) = {
             let submission = job.submission.lock();
