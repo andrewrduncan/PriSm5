@@ -704,7 +704,8 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                     let prot = b.get(10) as u32;
                     let dmem = if direct { b.get(30) << 14 } else { 0 };
                     let (kind, name) = if direct { (VmaKind::Direct, "apr-map-direct") } else { (VmaKind::Flexible, "apr-map") };
-                    MEM.lock().map(va, size, kind, prot | mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, dmem, mtype, name).map_err(|e| {
+                    let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| amm_mapping_tickets(m, &[(va, size)], direct.then_some((dmem, size))));
+                    m.map(va, size, kind, prot | mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, dmem, mtype, name).map_err(|e| {
                         crate::warn!("apr: map {va:#x}+{size:#x} failed: {e:?}");
                         ENOMEM
                     })?;
@@ -945,8 +946,11 @@ static AMM: Mutex<Amm> = Mutex::new(Amm { base: 0, pool: std::collections::BTree
 fn amm_base(a: &mut Amm) -> Result<u64, i32> {
     if a.base == 0 {
         let total = AMM_RANGE + AMM_MULTIMAP;
-        let mut m = MEM.lock();
-        let at = m.find_free(AMM_HINT, total, AMM_ALIGN, mem::TITLE_END).ok_or(ENOMEM)?;
+        let (mut m, at) = mem::lock_image_mapping_plan(
+            |m| m.find_free(AMM_HINT, total, AMM_ALIGN, mem::TITLE_END),
+            |_, at| at.map_or_else(gpu_backend::TicketSet::default, |at| mem::image_mapping_tickets_for(&[(at, total)])),
+        );
+        let at = at.ok_or(ENOMEM)?;
         m.map(at, total, VmaKind::Reserved, 0, 0, 0, "amm").map_err(|e| {
             crate::error!("amm: reserving {at:#x}+{total:#x} failed: {e:?}");
             ENOMEM
@@ -1031,35 +1035,56 @@ fn pool_take(a: &mut Amm, size: u64) -> Option<Vec<(u64, u64)>> {
     Some(runs)
 }
 
+/// Immutable clipped ownership plan. AMM stays locked by the caller while
+/// a mapping writer releases MEM to wait for image completion.
+fn owned_intersections(a: &Amm, va: u64, size: u64) -> impl Iterator<Item = (u64, u64, u64, bool)> + '_ {
+    let end = va + size;
+    a.owned.range(..end).rev().take_while(move |(k, (_, l, _))| **k + *l > va).map(move |(&k, &(phys, len, pooled))| {
+        let (s, e) = (k.max(va), (k + len).min(end));
+        (s, phys + (s - k), e - s, pooled)
+    })
+}
+
 /// Removes the owned pages in [va, va+size) from the table (splitting entries at the
 /// edges) and returns them as (va, phys, len, pooled).
 fn owned_take(a: &mut Amm, va: u64, size: u64) -> Vec<(u64, u64, u64, bool)> {
     let end = va + size;
-    // Entries do not overlap: walking down from `end`, the first one ending at or below
-    // `va` ends the overlap.
-    let keys: Vec<u64> = a.owned.range(..end).rev().take_while(|(k, (_, l, _))| **k + *l > va).map(|(k, _)| *k).collect();
-    let mut out = Vec::new();
-    for k in keys {
+    let mut out: Vec<_> = owned_intersections(a, va, size).collect();
+    for &(s, _, _, _) in &out {
+        let (&k, _) = a.owned.range(..=s).next_back().unwrap();
         let (phys, len, pooled) = a.owned.remove(&k).unwrap();
-        let (s, e) = (k.max(va), (k + len).min(end));
+        let e = (k + len).min(end);
         if k < s {
             a.owned.insert(k, (phys, s - k, pooled));
         }
         if k + len > e {
             a.owned.insert(e, (phys + (e - k), k + len - e, pooled));
         }
-        out.push((s, phys + (s - k), e - s, pooled));
     }
     out.sort_by_key(|p| p.0);
     out
 }
 
-fn release_pages(a: &mut Amm, pages: Vec<(u64, u64, u64, bool)>) {
+/// Include every virtual alias of a physical range that may be released or
+/// reused. Query while MEM is held, after each mapping-writer replan.
+fn amm_mapping_tickets(m: &mem::MemState, virtual_ranges: &[(u64, u64)], physical_ranges: impl IntoIterator<Item = (u64, u64)>) -> gpu_backend::TicketSet {
+    #[cfg(target_os = "linux")]
+    if !crate::gpu::images::image_mapping_tickets_active() { return gpu_backend::TicketSet::default(); }
+    let mut tickets = mem::image_mapping_tickets_for(virtual_ranges);
+    for (phys, len) in physical_ranges {
+        for (base, end) in m.direct_release_ranges(phys, len) {
+            for &ticket in mem::image_mapping_tickets_for(&[(base, end - base)]).tickets() { tickets.insert(ticket); }
+        }
+    }
+    tickets
+}
+
+fn release_pages(a: &mut Amm, m: &mut mem::MemState, pages: Vec<(u64, u64, u64, bool)>) {
     for (_, phys, len, pooled) in pages {
         if pooled {
             pool_return(a, phys, len);
         } else {
-            MEM.lock().dmem_release(phys, len);
+            m.dmem_release(phys, len);
         }
     }
 }
@@ -1135,12 +1160,20 @@ pub mod history {
 /// textures), which committed host memory, even read-only zeros, could not hold. On the PS5
 /// the GPU reads such pages as zeros; the CPU is not meant to touch them.
 fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
+    // Deferred host backing release happens after MEM is dropped.
+    let _after = crate::mem::releases_after_the_lock();
+    let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| {
+        let owned = owned_intersections(a, va, size);
+        amm_mapping_tickets(m, &[(va, size)], owned.map(|(_, phys, len, _)| (phys, len)))
+    });
+    amm_unmap_locked(a, &mut m, va, size, prt)
+}
+
+/// The mapping plan has excluded the destination and all of its owned physical aliases.
+fn amm_unmap_locked(a: &mut Amm, m: &mut mem::MemState, va: u64, size: u64, prt: bool) -> Result<(), i32> {
     history::note(if prt { "unmap to PRT" } else { "unmap" }, va, size, 0);
     let pages = owned_take(a, va, size);
-    release_pages(a, pages);
-    // (Declared before the lock: its drop, after the lock's, releases the aliases.)
-    let _after = crate::mem::releases_after_the_lock();
-    let mut m = MEM.lock();
+    release_pages(a, m, pages);
     m.unmap_range(va, va + size);
     let r = m.map(va, size, VmaKind::Reserved, 0, 0, 0, if prt { "amm-prt" } else { "amm" });
     r.map(|_| ()).map_err(|e| {
@@ -1154,7 +1187,9 @@ fn amm_map(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direct: Optio
     history::note("map", va, size, 0);
     let hp = amm_prot(prot);
     if let Some(dmem) = direct {
-        return MEM.lock().map(va, size, VmaKind::Direct, hp, dmem, mtype, "amm-direct").map(|_| ()).map_err(|e| {
+        let _after = crate::mem::releases_after_the_lock();
+        let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| amm_mapping_tickets(m, &[(va, size)], [(dmem, size)]));
+        return m.map(va, size, VmaKind::Direct, hp, dmem, mtype, "amm-direct").map(|_| ()).map_err(|e| {
             crate::warn!("amm: map {va:#x}+{size:#x} at direct {dmem:#x} failed: {e:?}");
             ENOMEM
         });
@@ -1169,11 +1204,13 @@ fn amm_map(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direct: Optio
             }
         },
     };
+    let _after = crate::mem::releases_after_the_lock();
+    let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| amm_mapping_tickets(m, &[(va, size)], runs.iter().copied()));
     let mut at = va;
     for (phys, len) in runs {
-        if let Err(e) = MEM.lock().map(at, len, VmaKind::Direct, hp, phys, mtype, "amm") {
+        if let Err(e) = m.map(at, len, VmaKind::Direct, hp, phys, mtype, "amm") {
             crate::warn!("amm: map {at:#x}+{len:#x} (phys {phys:#x}) failed: {e:?}");
-            if pooled { pool_return(a, phys, len) } else { MEM.lock().dmem_release(phys, len) }
+            if pooled { pool_return(a, phys, len) } else { m.dmem_release(phys, len) }
             return Err(ENOMEM);
         }
         a.owned.insert(at, (phys, len, pooled));
@@ -1183,8 +1220,7 @@ fn amm_map(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direct: Optio
 }
 
 /// The direct-memory pieces of [va, va+size) as (offset in the range, phys, len, mtype).
-fn direct_pieces(va: u64, size: u64) -> Result<Vec<(u64, u64, u64, i32)>, i32> {
-    let m = MEM.lock();
+fn direct_pieces(m: &mem::MemState, va: u64, size: u64) -> Result<Vec<(u64, u64, u64, i32)>, i32> {
     let mut out = Vec::new();
     let mut at = va;
     for v in m.vmas_over(va, va + size) {
@@ -1205,15 +1241,22 @@ fn direct_pieces(va: u64, size: u64) -> Result<Vec<(u64, u64, u64, i32)>, i32> {
 
 /// Remap moves the pages of `src` to `dst`; an alias (MultiMap) maps them at `dst` too.
 fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool) -> Result<(), i32> {
-    let pieces = direct_pieces(src, size)?;
-    amm_unmap(a, dst, size, false)?;
+    let _after = crate::mem::releases_after_the_lock();
+    let (mut m, pieces) = mem::lock_image_mapping_plan(|m| direct_pieces(m, src, size), |m, pieces| {
+        let Ok(pieces) = pieces else { return gpu_backend::TicketSet::default(); };
+        let owned = owned_intersections(a, dst, size);
+        amm_mapping_tickets(m, &[(dst, size), (src, size)], owned.map(|(_, phys, len, _)| (phys, len))
+            .chain(pieces.iter().map(|&(_, phys, len, _)| (phys, len))))
+    });
+    let pieces = pieces?;
+    amm_unmap_locked(a, &mut m, dst, size, false)?;
     history::note(if alias { "alias made" } else { "moved to here" }, dst, size, src);
     if !alias {
         history::note("moved away", src, size, dst);
     }
     let hp = amm_prot(prot);
     for &(off, phys, len, mtype) in &pieces {
-        MEM.lock().map(dst + off, len, VmaKind::Direct, hp, phys, mtype, if alias { "amm-alias" } else { "amm" }).map_err(|e| {
+        m.map(dst + off, len, VmaKind::Direct, hp, phys, mtype, if alias { "amm-alias" } else { "amm" }).map_err(|e| {
             crate::warn!("amm: remap {:#x}+{len:#x} failed: {e:?}", dst + off);
             ENOMEM
         })?;
@@ -1222,7 +1265,6 @@ fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool)
         for (va, phys, len, pooled) in owned_take(a, src, size) {
             a.owned.insert(dst + (va - src), (phys, len, pooled));
         }
-        let mut m = MEM.lock();
         m.unmap_range(src, src + size);
         let _ = m.map(src, size, VmaKind::Reserved, 0, 0, 0, "amm");
     }
@@ -1230,7 +1272,7 @@ fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool)
 }
 
 fn amm_protect(va: u64, size: u64, prot: i32, mask: i32) -> Result<(), i32> {
-    let mut m = MEM.lock();
+    let mut m = mem::lock_image_mapping_write(&[(va, size)]);
     let pieces: Vec<(u64, u64, u32)> = m.vmas_over(va, va + size).map(|v| (v.start.max(va), v.end().min(va + size), v.prot)).collect();
     for (s, e, old) in pieces {
         let new = (old & !(mask as u32)) | (amm_prot(prot & mask) & mask as u32);
@@ -1296,6 +1338,18 @@ fn amm_decode(rec: &[u8]) -> (u8, i32, i32, u64, u64, u64) {
 #[cfg(test)]
 mod amm_record_tests {
     use super::*;
+
+    #[test]
+    fn owned_intersection_plan_matches_committed_removal() {
+        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        a.owned.insert(0x1000, (0x5000, 0x3000, false));
+        a.owned.insert(0x5000, (0x9000, 0x4000, true));
+        let mut plan: Vec<_> = owned_intersections(&a, 0x2000, 0x5000).collect();
+        plan.sort_by_key(|p| p.0);
+        assert_eq!(plan, [(0x2000, 0x6000, 0x2000, false), (0x5000, 0x9000, 0x2000, true)]);
+        assert_eq!(owned_take(&mut a, 0x2000, 0x5000), plan);
+        assert_eq!(a.owned.into_iter().collect::<Vec<_>>(), [(0x1000, (0x5000, 0x1000, false)), (0x7000, (0xb000, 0x2000, true))]);
+    }
 
     /// Fixed records keep their fields in 16 bytes (the highest address APR accepts included).
     #[test]

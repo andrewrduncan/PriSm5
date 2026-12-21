@@ -481,6 +481,15 @@ pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(),
 }
 
 pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) -> Result<(), String> {
+    let sem = import_completion_semaphore(c, fd)?;
+    let result = submit_transfer(c, ranges, false, sem, point, 0).and_then(|transfer| transfer.finish(c));
+    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+        unsafe { c.device.destroy_semaphore(sem, None) };
+    }
+    result
+}
+
+fn import_completion_semaphore(c: &Ctx, fd: OwnedFd) -> Result<vk::Semaphore, String> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("native image semaphore: {e}"))?;
@@ -491,15 +500,61 @@ pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) 
         return Err(format!("native image semaphore import: {e}"));
     }
     let _ = fd.into_raw_fd();
-    let result = transfer(c, ranges, false, sem, point);
-    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
-        unsafe { c.device.destroy_semaphore(sem, None) };
-    }
-    result
+    Ok(sem)
 }
 
-fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
-    submit_transfer(c, ranges, release, sem, point, 0)?.finish(c)
+/// An imported stable syncobj for one native queue. The piece lease keeps
+/// the reservation and mapping registration through the queued acquire.
+pub(in crate::gpu) struct NativeCompletionTimeline {
+    semaphore: vk::Semaphore,
+}
+
+impl NativeCompletionTimeline {
+    pub(in crate::gpu) fn import(c: &Ctx, fd: OwnedFd) -> Result<std::sync::Arc<Self>, String> {
+        Ok(std::sync::Arc::new(Self { semaphore: import_completion_semaphore(c, fd)? }))
+    }
+
+    /// Submit the acquire without waiting for its fence. The caller must keep
+    /// the lease reservation live until PendingAcquire::finish completes.
+    pub(in crate::gpu) fn acquire(self: &std::sync::Arc<Self>, c: &Ctx, ranges: &[ExternalRange], point: u64) -> Result<PendingAcquire, String> {
+        let transfer = submit_transfer(c, ranges, false, self.semaphore, point, 0)?;
+        Ok(PendingAcquire { transfer, _timeline: self.clone(), finished: false })
+    }
+}
+
+impl Drop for NativeCompletionTimeline {
+    fn drop(&mut self) {
+        if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+            unsafe { super::ctx().device.destroy_semaphore(self.semaphore, None); }
+        }
+    }
+}
+
+#[must_use]
+pub(in crate::gpu) struct PendingAcquire {
+    transfer: SubmittedTransfer,
+    _timeline: std::sync::Arc<NativeCompletionTimeline>,
+    finished: bool,
+}
+
+impl PendingAcquire {
+    pub(in crate::gpu) fn finish(mut self, c: &Ctx) -> Result<(), String> {
+        self.transfer.finish(c)?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn ready(&self, c: &Ctx) -> Result<bool, String> {
+        unsafe { c.device.get_fence_status(self.transfer.fence) }.map_err(|e| format!("image acquire fence status: {e}"))
+    }
+}
+
+impl Drop for PendingAcquire {
+    fn drop(&mut self) {
+        // An abandoned acquire may still refer to the imported semaphore and
+        // command pool; on failure retain both until device teardown.
+        if !self.finished { crate::gpu::exec::lose_device(); }
+    }
 }
 
 struct SubmittedTransfer {

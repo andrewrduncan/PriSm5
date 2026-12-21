@@ -183,12 +183,11 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let size = size.max(translated.span());
     let base = {
-        let mut st = MEM.lock();
-        let base = if is_main {
-            mem::MODULE_BASE
-        } else {
-            st.find_free(mem::MODULE_BASE, size, 0x10_0000, mem::MODULE_END).ok_or("no module space")?
-        };
+        let (mut st, base) = mem::lock_image_mapping_plan(
+            |st| if is_main { Some(mem::MODULE_BASE) } else { st.find_free(mem::MODULE_BASE, size, 0x10_0000, mem::MODULE_END) },
+            |_, base| base.map_or_else(gpu_backend::TicketSet::default, |base| mem::image_mapping_tickets_for(&[(base, size)])),
+        );
+        let base = base.ok_or("no module space")?;
         st.map(base, size, VmaKind::Module, mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, 0, 0, &path.display().to_string())
             .map_err(|e| format!("mapping module: {e:?}"))?;
         base
@@ -532,14 +531,23 @@ pub fn rebind(new: &LoadedModule) -> usize {
 /// Stores a u64 at `slot`, lending write access to its page(s) when they lack it.
 fn write_slot(slot: u64, value: u64) {
     let (lo, hi) = (mem::align_down(slot, PAGE), mem::align_up(slot + 8, PAGE));
-    let prot = mem::prot_at(slot).unwrap_or(mem::PROT_CPU_READ | mem::PROT_CPU_WRITE);
-    let lend = prot & mem::PROT_CPU_WRITE == 0;
-    if lend {
-        let _ = MEM.lock().protect(lo, hi, prot | mem::PROT_CPU_WRITE);
-    }
+    let lent = if mem::prot_at(slot).is_some_and(|prot| prot & mem::PROT_CPU_WRITE == 0) {
+        let mut st = mem::lock_image_mapping_write(&[(lo, hi - lo)]);
+        let prot = st.find(slot).filter(|v| v.kind != VmaKind::Reserved).map(|v| v.prot);
+        if let Some(prot) = prot.filter(|prot| prot & mem::PROT_CPU_WRITE == 0) {
+            let _ = st.protect(lo, hi, prot | mem::PROT_CPU_WRITE);
+            Some((prot, mem::repage_seq()))
+        } else { None }
+    } else { None };
+    // A guest store can fault and wait for GPU writeback, whose completion
+    // takes MEM. Both protection changes exclude image tickets separately.
     unsafe { std::ptr::write_unaligned(slot as *mut u64, value) };
-    if lend {
-        let _ = MEM.lock().protect(lo, hi, prot);
+    if let Some((prot, repage)) = lent {
+        let mut st = mem::lock_image_mapping_write(&[(lo, hi - lo)]);
+        if !mem::repaged_since(lo, hi, repage) && st.find(slot).is_some()
+            && st.vmas_over(lo, hi).all(|v| v.kind != VmaKind::Reserved && v.prot == (prot | mem::PROT_CPU_WRITE)) {
+            let _ = st.protect(lo, hi, prot);
+        }
     }
 }
 
@@ -581,7 +589,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     // no-access dynamic-link data), so each page gets the union of the
     // protections of all segments touching it; RELRO then drops write access
     // only on pages that no writable PT_LOAD data shares.
-    let mut st = MEM.lock();
+    let mut st = mem::lock_image_mapping_write(&[(m.base, m.size)]);
     let pages = (m.image_size / PAGE) as usize;
     let mut prot = vec![0u32; pages];
     let page_range = |ph: &Phdr| -> (usize, usize) {
