@@ -668,7 +668,7 @@ mod tests {
         assert!(t.live_bos(&[(u64::MAX, 2)]).is_err());
         assert!(t.live_bos(&[(u64::MAX, 0)]).unwrap().is_empty());
 
-        t.unmapping(&mut k, base + PAGE, PAGE, &ts(1, 7));
+        t.unmapping(base + PAGE, PAGE, &ts(1, 7));
         assert!(t.live_bos(&[(base + PAGE - 1, 2)]).is_err());
         assert_eq!(t.live_bos(&[(alias, PAGE)]).unwrap(), BTreeSet::from([2]));
     }
