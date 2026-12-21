@@ -16891,98 +16891,106 @@ mod export_lease_tests {
 
     #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
-    fn sampled_dry_hit_720p_siblings() {
+    fn sampled_dry_hit_720p_volume_sibling() {
+        sampled_dry_hit_720p_sibling(true);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_dry_hit_720p_mip_sibling() {
+        sampled_dry_hit_720p_sibling(false);
+    }
+
+    fn sampled_dry_hit_720p_sibling(volume: bool) {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
-        for volume in [true, false] {
-            let base = crate::mem::GUEST_BASE + if volume { 0x0100_0000 } else { 0x0400_0000 };
-            let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
-            let mut sibling = if volume {
-                Tsharp::decode(&[0x038d6f00, 0x81400000, 0x00038006, 0xa0900004, 8, 0x00700000, 0, 0])
-            } else {
-                Tsharp::decode(&[0x038a9600, 0xc4000000, 0x00b3c13f, 0x9090022c, 0, 0x00700080, 0, 0])
-            };
-            tex.base = base + if volume { 0 } else { 0xa50000 };
-            sibling.base = base + if volume { 0x600000 } else { 0 };
-            let key = Images::key_of(&tex).unwrap();
-            let sibling_key = Images::key_of(&sibling).unwrap();
-            let span = guest_size(&tex).unwrap();
-            let sibling_span = guest_size(&sibling).unwrap();
-            assert_eq!(span, 0x780000);
-            // The 3D guest tiling is 64 KiB, versus the 32 KiB cached host
-            // allocation. The nine-mip guest span ends at the sample's base,
-            // but its host allocation extends by 0x11000. The overlap check
-            // intentionally uses max(span, bytes), as in the live census.
-            assert_eq!(sibling_span, if volume { 0x10000 } else { 0xa50000 });
-            assert_eq!(native_overlap(tex.base, span, sibling.base, sibling_span), volume);
-            let end = (tex.base + span).max(sibling.base + sibling_span);
-            let size = (end - base).next_multiple_of(crate::mem::PAGE);
-            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-            crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "720p sampled overlap").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
-            with(|im| {
-                let dim = if volume { hal::ViewDim::D3 } else { hal::ViewDim::D2 };
-                let (_, other, _) = im.view_full(&sibling, true, 0, Some(dim), None).unwrap();
+        let base = crate::mem::GUEST_BASE + if volume { 0x0100_0000 } else { 0x0400_0000 };
+        let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        let mut sibling = if volume {
+            Tsharp::decode(&[0x038d6f00, 0x81400000, 0x00038006, 0xa0900004, 8, 0x00700000, 0, 0])
+        } else {
+            Tsharp::decode(&[0x038a9600, 0xc4000000, 0x00b3c13f, 0x9090022c, 0, 0x00700080, 0, 0])
+        };
+        tex.base = base + if volume { 0 } else { 0xa50000 };
+        sibling.base = base + if volume { 0x600000 } else { 0 };
+        let key = Images::key_of(&tex).unwrap();
+        let sibling_key = Images::key_of(&sibling).unwrap();
+        let span = guest_size(&tex).unwrap();
+        let sibling_span = guest_size(&sibling).unwrap();
+        assert_eq!(span, 0x780000);
+        // The 3D guest tiling is 64 KiB, versus the 32 KiB cached host
+        // allocation. The nine-mip guest span ends at the sample's base,
+        // but its host allocation extends by 0x11000. The overlap check
+        // intentionally uses max(span, bytes), as in the live census.
+        assert_eq!(sibling_span, if volume { 0x10000 } else { 0xa50000 });
+        assert_eq!(native_overlap(tex.base, span, sibling.base, sibling_span), volume);
+        let end = (tex.base + span).max(sibling.base + sibling_span);
+        let size = (end - base).next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "720p sampled overlap").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
+        with(|im| {
+            let dim = if volume { hal::ViewDim::D3 } else { hal::ViewDim::D2 };
+            let (_, other, _) = im.view_full(&sibling, true, 0, Some(dim), None).unwrap();
+            im.reap(0, 0);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: sibling_key.levels, base_layer: 0, layers: 1 };
+            let clear = if volume { hal::ClearColor::Uint([0x12345678, 0, 0, 0]) } else { hal::ClearColor::Float([2.0, 3.0, 0.0, 0.0]) };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(other, hal::Layout::General, clear, &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            if !volume {
+                // Storage-origin OPAQUE colour is the actual nine-mip sibling case.
+                im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap();
                 im.reap(0, 0);
-                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: sibling_key.levels, base_layer: 0, layers: 1 };
-                let clear = if volume { hal::ClearColor::Uint([0x12345678, 0, 0, 0]) } else { hal::ClearColor::Float([2.0, 3.0, 0.0, 0.0]) };
-                im.one_shot(|cmd| {
-                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
-                    hal::Cmd::raw(cmd).clear_color_image(other, hal::Layout::General, clear, &[range]);
-                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-                });
-                if !volume {
-                    // Storage-origin OPAQUE colour is the actual nine-mip sibling case.
-                    im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap();
-                    im.reap(0, 0);
-                    im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
-                    im.reap(0, 0);
-                }
-                let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
-                assert_eq!(im.surface_image(&surface).unwrap(), key);
-                let color = im.map[&key].image;
-                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
-                im.one_shot(|cmd| {
-                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
-                    hal::Cmd::raw(cmd).clear_color_image(color, hal::Layout::General, hal::ClearColor::Float([1.0, 0.25, 0.5, 1.0]), &[range]);
-                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-                });
-                im.view_full(&tex, false, 0, None, None).unwrap();
-                assert!(im.map[&key].unsequenced_write);
-                assert!(im.map[&sibling_key].gpu_written);
-                assert_ne!(im.map[&key].mem.memory, im.map[&sibling_key].mem.memory);
-                let other = &im.map[&sibling_key];
-                assert_eq!(other.span.max(other.bytes), if volume { 0x8000 } else { 0xa61000 });
-                assert!(native_overlap(tex.base, span, sibling.base, other.span.max(other.bytes)));
-                assert!(!native_overlap_ordered(&im.map[&key], other));
+                im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                im.reap(0, 0);
+            }
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), key);
+            let color = im.map[&key].image;
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(color, hal::Layout::General, hal::ClearColor::Float([1.0, 0.25, 0.5, 1.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
             });
-            let sample = prepare_native_sample(&tex, None).unwrap();
-            assert!(sample.dry_lookup.is_ok());
-            let read_sibling = || with(|im| (0..sibling_key.levels).flat_map(|mip| im.diagnostic_read(sibling_key, mip, 0, false, false).unwrap().1).collect::<Vec<_>>());
-            let sibling_before = read_sibling();
-            assert!(!sibling_before.is_empty());
-            let (_, before) = with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap();
-            assert_eq!(before.len(), 1280 * 720 * 8);
-            assert!(before.chunks_exact(8).all(|p| p == [0, 60, 0, 52, 0, 56, 0, 60]));
-            with(|im| {
-                let (v, i, _) = im.dry_sample_lookup(&tex, 0, None).unwrap();
-                let (rv, ri, _) = im.view_full(&tex, false, 0, None, None).unwrap();
-                assert_eq!((v, i), (rv, ri));
-                assert_eq!((v, i), (sample.view, im.map[&key].image));
-            });
-            let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
-            assert_eq!(lease.sampled_backings[0].id, sample.id);
-            unsafe { lease.cancel() }.unwrap();
-            assert_eq!(read_sibling(), sibling_before);
-            assert_eq!(with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1, before);
-            with(|im| { merge_clear(&mut im.pending_clears, sibling_key, 0x1234, Some(0), 0); });
-            assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
-            with(|im| { im.pending_clears.remove(&sibling_key); });
-        }
+            im.view_full(&tex, false, 0, None, None).unwrap();
+            assert!(im.map[&key].unsequenced_write);
+            assert!(im.map[&sibling_key].gpu_written);
+            assert_ne!(im.map[&key].mem.memory, im.map[&sibling_key].mem.memory);
+            let other = &im.map[&sibling_key];
+            assert_eq!(other.span.max(other.bytes), if volume { 0x8000 } else { 0xa61000 });
+            assert!(native_overlap(tex.base, span, sibling.base, other.span.max(other.bytes)));
+            assert!(!native_overlap_ordered(&im.map[&key], other));
+        });
+        let sample = prepare_native_sample(&tex, None).unwrap();
+        assert!(sample.dry_lookup.is_ok());
+        let read_sibling = || with(|im| (0..sibling_key.levels).flat_map(|mip| im.diagnostic_read(sibling_key, mip, 0, false, false).unwrap().1).collect::<Vec<_>>());
+        let sibling_before = read_sibling();
+        assert!(!sibling_before.is_empty());
+        let (_, before) = with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap();
+        assert_eq!(before.len(), 1280 * 720 * 8);
+        assert!(before.chunks_exact(8).all(|p| p == [0, 60, 0, 52, 0, 56, 0, 60]));
+        with(|im| {
+            let (v, i, _) = im.dry_sample_lookup(&tex, 0, None).unwrap();
+            let (rv, ri, _) = im.view_full(&tex, false, 0, None, None).unwrap();
+            assert_eq!((v, i), (rv, ri));
+            assert_eq!((v, i), (sample.view, im.map[&key].image));
+        });
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert_eq!(lease.sampled_backings[0].id, sample.id);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(read_sibling(), sibling_before);
+        assert_eq!(with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1, before);
+        with(|im| { merge_clear(&mut im.pending_clears, sibling_key, 0x1234, Some(0), 0); });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.pending_clears.remove(&sibling_key); });
     }
 
     #[test]
