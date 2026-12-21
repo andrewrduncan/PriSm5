@@ -6908,7 +6908,7 @@ impl Drop for DrawTargetsExport {
 }
 
 #[cfg(target_os = "linux")]
-fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>, overlap: Option<&PreparedNativeDccOverlap>) -> Option<lease::Reservation> {
+fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>, overlap: Option<&PreparedNativeDccOverlap>, sample_owners: &[(ImageKey, u64)]) -> Option<lease::Reservation> {
     let mut footprint = lease::Footprint::default();
     for color in colors {
         footprint.keys.push(color.key);
@@ -6938,6 +6938,14 @@ fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[
             if !footprint.metadata.contains(&(owner.meta.base, Some(owner.meta.span))) {
                 footprint.metadata.push((owner.meta.base, Some(owner.meta.span)));
             }
+        }
+    }
+    // Every GPU-written image intersecting an admitted overlapping sample (R2 09:13, MEM 09:14):
+    // held with the draw until its ticket, so none of their planes or metadata change under it.
+    for &(key, span) in sample_owners {
+        if !footprint.keys.contains(&key) {
+            footprint.keys.push(key);
+            footprint.planes.push((key.base, span));
         }
     }
     for key in &footprint.keys {
@@ -7290,7 +7298,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("DCC overlap raw alias"); }
     }
     let NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
-        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes } = collect_native_draw_images(
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes, sample_owners } = collect_native_draw_images(
         c, im, &targets, samples, storage_requests, depth_request, queued, point, repage, legacy, allow_dcc_storage, sibling_raw, overlap.map(|(proof, _, _)| proof),
     )?;
     // A newly created target or sampled image may have its initialization/upload
@@ -7303,7 +7311,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     else { flush_uploads(); }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
-    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref(), overlap.map(|(proof, _, _)| proof)).ok_or("image reservation conflict")?;
+    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref(), overlap.map(|(proof, _, _)| proof), &sample_owners).ok_or("image reservation conflict")?;
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
@@ -7365,6 +7373,8 @@ pub(crate) struct NativeDrawImagePlan {
     pure_overlap_count: u64,
     pure_overlap: Option<(ImageKey, ImageKey)>,
     r32_mip_shapes: Vec<ImageKey>,
+    /// GPU-written images intersecting an admitted overlapping sample, with their spans.
+    sample_owners: Vec<(ImageKey, u64)>,
 }
 
 /// Shared one-draw validation and descriptor export before any ownership
@@ -7450,6 +7460,7 @@ fn collect_native_draw_images(
     let mut sampled = Vec::new();
     let mut ids = HashMap::default();
     let mut r32_mip_shapes = Vec::new();
+    let mut sample_owners: Vec<(ImageKey, u64)> = Vec::new();
     for sample in samples {
         // Re-run the same dry lookup under the cache guard immediately before
         // admission. A token prepared before a repair is never a pure hit.
@@ -7543,6 +7554,12 @@ fn collect_native_draw_images(
                     if let Err(reason) = pure_hit { return Err(reason); }
                 }
                 return Err("sample overlaps another GPU owned image");
+            }
+            for image in im.map.values() {
+                if image.key != sample.key && image.gpu_written && overlaps(image.key.base, image.native_overlap_span())
+                    && !sample_owners.iter().any(|(k, _)| *k == image.key) {
+                    sample_owners.push((image.key, image.native_overlap_span()));
+                }
             }
             if native_overlap_ordered(tex, other) {
                 older_overlap_count += 1;
@@ -7869,7 +7886,7 @@ fn collect_native_draw_images(
         (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
     Ok(NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
-        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes })
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes, sample_owners })
 }
 
 /// One native draw's plain image tokens and complete raw access set, as
@@ -7918,7 +7935,7 @@ fn collect_native_piece_locked(
             .chain(draw.depth.map(|depth| depth.image_use.clone())).collect::<Vec<_>>();
         piece.append_draw(&reads, &writes, draw.reads, draw.writes)?;
     }
-    let footprint = piece.validated_footprint(im, mapping)?;
+    let mut footprint = piece.validated_footprint(im, mapping)?;
     let mut plans = Vec::with_capacity(draws.len());
     let mut ranges: Vec<super::vk::image_export::ExternalRange> = Vec::new();
     for draw in draws {
@@ -7940,6 +7957,19 @@ fn collect_native_piece_locked(
     }
     if ranges.len() != footprint.images.len() || ranges.iter().any(|range| !footprint.images.contains(&range.image)) {
         return Err("piece descriptor plan and ownership footprint differ");
+    }
+    // Intersecting owners of admitted overlapping samples are reserved with the piece (R2 09:13)
+    // but take no part in the external release and acquire, which covers only used images.
+    for &(key, span) in plans.iter().flat_map(|plan| &plan.sample_owners) {
+        if footprint.keys.contains(&key) { continue; }
+        let img = im.map.get(&key).ok_or("overlap owner missing")?;
+        footprint.keys.push(key);
+        footprint.planes.push((key.base, span));
+        footprint.images.push(img.image);
+        let current = im.meta_now.get(&key).map(|&(meta, _)| meta).filter(|&meta| meta != 0);
+        for meta in current.into_iter().chain(img.layout.and_then(|t| t.metadata())) {
+            if !footprint.metadata.iter().any(|(at, _)| *at == meta) { footprint.metadata.push((meta, None)); }
+        }
     }
     let (raw_reads, raw_writes) = piece.raw_ranges();
     let mut raw_mapping_ranges = raw_reads.iter().chain(raw_writes).copied().collect::<Vec<_>>();
@@ -8300,7 +8330,7 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
     // Storage initialization can also have been batched outside im.inflight.
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
-    let reservation = reserve_native_images(im, &[], &[], &leases, None, None)?;
+    let reservation = reserve_native_images(im, &[], &[], &leases, None, None, &[])?;
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
