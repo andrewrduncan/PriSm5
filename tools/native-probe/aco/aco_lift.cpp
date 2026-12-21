@@ -243,6 +243,7 @@ lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
    }
    static const std::map<std::string, std::string> alias = {
       {"v_add_nc_u32", "v_add_u32"},         {"v_sub_nc_u32", "v_sub_u32"},
+      {"v_add_nc_u16", "v_add_u16"},         {"v_sub_nc_u16", "v_sub_u16"},
       {"v_subrev_nc_u32", "v_subrev_u32"},   {"v_add_co_ci_u32", "v_addc_co_u32"},
       {"v_sub_co_ci_u32", "v_subb_co_u32"},  {"v_subrev_co_ci_u32", "v_subbrev_co_u32"},
       {"s_andn1_saveexec_b64", "s_andn1_saveexec_b64"},
@@ -1803,7 +1804,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                      else
                         in->valu().opsel_lo[k] = bit;
                   } else if (!hi) {
-                     in->valu().opsel[k] = bit;
+                     /* LLVM's two-source VOP3 half-result spelling has
+                      * two source selectors followed by the destination
+                      * selector. ACO reserves slot 2 for SRC2 even when
+                      * absent, and stores the destination in slot 3. */
+                     unsigned slot = k;
+                     if (in->isVOP3() && no == 2 && nd == 1 &&
+                         ai.def_types[0].bytes() == 2 && k == 2 && p[1] == ']')
+                        slot = 3;
+                     in->valu().opsel[slot] = bit;
                   }
                   p += 2;
                }
