@@ -6308,7 +6308,7 @@ fn gfx11_whole_storage_layout(img: &Image, desc: &[u8], tiling: backend_amd::pro
 }
 
 #[cfg(target_os = "linux")]
-type SampleBackingClass = (hal::Format, &'static str, bool, Option<u8>);
+type SampleBackingClass = (hal::Format, &'static str, bool, Option<u32>);
 
 #[cfg(target_os = "linux")]
 static SAMPLE_BACKING_REFUSALS: Mutex<Option<HashMap<SampleBackingClass, u64>>> = Mutex::new(None);
@@ -6326,24 +6326,24 @@ fn note_sample_backing_refusal(img: &Image) {
         "slab"
     } else if img.mem.export_handle() == Handle::DMA_BUF_EXT {
         "dma-buf"
-    } else if img.mem.export_handle() == Handle::OPAQUE_FD {
-        "opaque"
     } else {
-        "dedicated without export handle"
+        "no export handle"
     };
-    let class = (img.key.format, allocation, img.source.is_some(), img.layout.map(|layout| layout.sw_mode as u8));
+    let class = (img.key.format, allocation, img.source.is_some(), img.layout.map(|layout| layout.sw_mode));
     let mut refusals = SAMPLE_BACKING_REFUSALS.lock();
     *refusals.get_or_insert_with(HashMap::default).entry(class).or_default() += 1;
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn log_sample_backing_refusals(flip: u64) {
-    let guard = SAMPLE_BACKING_REFUSALS.lock();
-    let Some(refusals) = guard.as_ref() else { return };
-    let mut rows: Vec<_> = refusals.iter().collect();
-    rows.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-    for (&(format, allocation, cpu_source, swizzle), &count) in rows {
-        crate::info!("native gfx12 sample backing refusal (flip {flip}): {format:?}, {allocation}, CPU source {cpu_source}, guest swizzle {swizzle:?}: {count}");
+    let mut rows = {
+        let guard = SAMPLE_BACKING_REFUSALS.lock();
+        let Some(refusals) = guard.as_ref() else { return };
+        refusals.iter().map(|(&class, &count)| (class, count)).collect::<Vec<_>>()
+    };
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for ((format, allocation, tracked_source, noted_mode), count) in rows {
+        crate::info!("native gfx12 sample backing refusal (flip {flip}): {format:?}, {allocation}, tracked CPU source {tracked_source}, cached guest sw_mode {noted_mode:?}: {count} cumulative evaluations");
     }
 }
 
