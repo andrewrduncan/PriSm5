@@ -376,7 +376,7 @@ fn allowed_lost(a: u32, lost: u32) -> bool {
     matches!((a, lost), (0x28814, 0x0100_0000) | (0x28830, 0x20))
 }
 
-fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32) -> Result<(), String> {
+fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32, depth_only: bool) -> Result<(), String> {
     if matches!(target.layout, ColorLayout::Optimal64Kb)
         && ((target.width, target.height) != (1920, 540) || target.va & 0xffff != 0)
     {
@@ -398,24 +398,37 @@ fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32) -> Re
     {
         return Err("GFX12 guest NGG state is outside the preallocated vertex-only form".into());
     }
-    if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
-        return Err("GFX12 depth/stencil surface or clear".into());
-    }
-    if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
-        || r(0x28808) != 0x00cc_0010 || r(0x28780) & (1 << 30) != 0
-        || r(0x2880c) != 0x10
-    {
-        return Err("GFX12 requires an unblended full RGBA16F export".into());
-    }
-    let cb = r(0x28c70);
-    let dims = r(0x28ec0);
-    if cb != 0x0004_0730 || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
-        || r(0x28ee0) >> 24 & 3 != 1
-        || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
-        || (dims >> 14 & 0x3fff) + 1 != target.width
-        || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
-    {
-        return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
+    if depth_only {
+        // The first depth-only class preserves stencil, with no HTILE,
+        // queries, depth bounds or programmable depth/stencil exports.
+        let control = r(0x28800);
+        if r(0x28040) & 0x200f_000f != 3 || r(0x28044) & 1 == 0
+            || r(0x28008) != 0 || r(0x28000) != 0 || r(0x28004) != 0
+            || control & !0x76 != 0 || control & 6 != 6
+            || r(0x28238) != 0 || r(0x2880c) != 0x10
+        {
+            return Err("GFX12 D32S8 depth-only state outside the proved class".into());
+        }
+    } else {
+        if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
+            return Err("GFX12 depth/stencil surface or clear".into());
+        }
+        if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
+            || r(0x28808) != 0x00cc_0010 || r(0x28780) & (1 << 30) != 0
+            || r(0x2880c) != 0x10
+        {
+            return Err("GFX12 requires an unblended full RGBA16F export".into());
+        }
+        let cb = r(0x28c70);
+        let dims = r(0x28ec0);
+        if cb != 0x0004_0730 || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
+            || r(0x28ee0) >> 24 & 3 != 1
+            || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
+            || (dims >> 14 & 0x3fff) + 1 != target.width
+            || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
+        {
+            return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
+        }
     }
     if r(0x286d8) != 1 || r(0x286cc) != 2 || r(0x286d0) != 2
         || r(0x286d4) != 1 || r(0x286c4) != 0 || r(0x2881c) != 0
@@ -465,6 +478,7 @@ pub struct PreallocatedDraw {
     state: State,
     target: ColorTarget,
     count: u32,
+    depth_only: bool,
 }
 
 /// Prepare fixed-function state from the actual guest draw. The same
@@ -472,11 +486,11 @@ pub struct PreallocatedDraw {
 pub fn prepare_preallocated_draw(
     guest: &[(u32, u32)], target: ColorTarget, count: u32,
 ) -> Result<PreallocatedDraw, String> {
-    prepare_observing(guest, target, count, |_| {})
+    prepare_observing(guest, target, count, false, |_| {})
 }
 
 fn prepare_observing(
-    guest: &[(u32, u32)], target: ColorTarget, count: u32, on_read: impl Fn(u32),
+    guest: &[(u32, u32)], target: ColorTarget, count: u32, depth_only: bool, on_read: impl Fn(u32),
 ) -> Result<PreallocatedDraw, String> {
     // Retain the existing guest-state admission rules for unknown registers
     // and active unsupported guest features before converting to GFX12.
@@ -493,7 +507,7 @@ fn prepare_observing(
     })?;
     let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
     let fixed = guest.iter().filter_map(|(&addr, &value)| {
-        if host_owned(addr) {
+        if host_owned(addr) || depth_only && matches!(addr, 0x2842c | 0x28710 | 0x28714 | 0x28808) {
             return None;
         }
         on_read(addr);
@@ -502,13 +516,13 @@ fn prepare_observing(
     prepare_fixed(fixed, |addr| {
         on_read(addr);
         guest.get(&addr).copied().unwrap_or(0)
-    }, target, count)
+    }, target, count, depth_only)
 }
 
 fn prepare_fixed(
-    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32,
+    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32, depth_only: bool,
 ) -> Result<PreallocatedDraw, String> {
-    validate_guest(r, target, count)?;
+    validate_guest(r, target, count, depth_only)?;
     let mut state = State::default();
     state.regs.extend(STOCK_DRAW_REGS.iter().copied());
     for (a, v) in fixed {
@@ -578,7 +592,13 @@ fn prepare_fixed(
     state.set(0x28060, &[0]);
     state.set(0x28070, &[0x0070_0770]);
 
-    Ok(PreallocatedDraw { state, target, count })
+    if depth_only {
+        state.set(0x28850, &[0, 0, 0x00cc_0000]);
+        state.set(0x28c60, &[0; 9]);
+        state.set(0x28ec0, &[0; 8]);
+        state.set(0x28070, &[r(0x28800), 0]);
+    }
+    Ok(PreallocatedDraw { state, target, count, depth_only })
 }
 
 const ES_USER_BASE: u32 = 0xb230;
@@ -630,7 +650,7 @@ pub struct CachedPreallocatedDraw {
 impl CachedPreallocatedDraw {
     pub fn prepare(guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Result<Self, String> {
         let reads = RefCell::new(Vec::new());
-        let draw = prepare_observing(guest, target, count, |addr| reads.borrow_mut().push(addr))?;
+        let draw = prepare_observing(guest, target, count, false, |addr| reads.borrow_mut().push(addr))?;
         let ignored = unobserved_host_words(&reads.into_inner());
         let fixed = fixed_words(guest, &ignored).collect();
         Ok(Self { count, fixed, ignored, draw: Arc::new(draw) })
@@ -762,6 +782,23 @@ pub struct PreallocatedPieceContext {
 pub fn encode_preallocated_piece(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>],
 ) -> Result<(Ib, u32), String> {
+    encode_preallocated_piece_with_depth(ctx, draws, None)
+}
+
+/// Emit the scoped depth-only draw without a colour allocation.
+pub fn encode_preallocated_d32s8_piece(
+    ctx: PreallocatedPieceContext, guest: &[(u32, u32)], count: u32,
+    depth: &D32S8Target, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
+) -> Result<(Ib, u32), String> {
+    let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
+    let template = prepare_observing(guest, geometry, count, true, |_| {})?;
+    encode_preallocated_piece_with_depth(ctx,
+        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth))
+}
+
+fn encode_preallocated_piece_with_depth(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
+) -> Result<(Ib, u32), String> {
     const MAX_DRAWS: usize = 16;
     if draws.is_empty() || draws.len() > MAX_DRAWS {
         return Err("GFX12 piece requires 1 to 16 draws".into());
@@ -789,17 +826,25 @@ pub fn encode_preallocated_piece(
         ib.write_data(inter_draw_label, &[0]);
     }
     for (index, draw) in draws.iter().enumerate() {
-        if draw.target.layout != ColorLayout::Linear || draw.target.va == 0
+        if draw.template.depth_only != depth.is_some() || draw.target.layout != ColorLayout::Linear
+            || draw.target.va == 0 && depth.is_none()
             || !in_code_window(draw.es, draw.es_bytes) || !in_code_window(draw.ps, draw.ps_bytes)
         {
             return Err("GFX12 piece draw outside the linear backing or code window".into());
         }
-        let state = draw.template.bind(draw.target, draw.es, draw.ps, draw.es_bytes, draw.ps_bytes)?;
+        let mut state = draw.template.bind(draw.target, draw.es, draw.ps, draw.es_bytes, draw.ps_bytes)?;
+        if let Some(depth) = depth {
+            depth.bind(&mut state)?;
+        }
         preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
         state.emit(&mut ib);
         ib.draw_auto(draw.template.count, 1);
-        flush_cb_gfx12(&mut ib);
+        if depth.is_some() {
+            flush_d32s8_gfx12(&mut ib);
+        } else {
+            flush_cb_gfx12(&mut ib);
+        }
         if index < last_index as usize {
             let sequence = ctx.first_label + index as u32;
             // The calibrated colour flush precedes the EOP signal; GFX12
