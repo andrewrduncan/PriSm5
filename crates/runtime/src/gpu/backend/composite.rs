@@ -134,8 +134,16 @@ fn op_kind(op: &Op) -> &'static str {
     }
 }
 
+/// `DS_NATIVE_AUDIT_PROGRAMS=1`: each lane's successful admissions are logged once.
+fn audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1"))
+}
+
 #[derive(Default)]
 struct Lane {
+    /// The queue this lane is (for the audit; set when the lane is made).
+    queue: Option<QueueId>,
     /// Work nodes by kind that stay on Vulkan because native has no route for them.
     no_route: HashMap<&'static str, u64>,
     /// Diagnostic bisection by exact code identity and current access category.
@@ -261,6 +269,13 @@ pub struct Composite {
     refusals: Mutex<Vec<Refusal>>,
     /// Programs whose refusal was logged (once each, whatever queue).
     logged: Mutex<std::collections::HashSet<(u64, u32, u32, u8)>>,
+    /// Cross-lane exclusion (§17 (11)): held around every Vulkan piece's submission and around
+    /// a native piece from its descriptor snapshot and currentness checks through its submission
+    /// and its `gpu_wrote`, so no Composite-routed Vulkan work is recorded in between.
+    exclusion: Mutex<()>,
+    /// The latest Vulkan batch Composite handed Vulkan; a native piece waits for it to be
+    /// published (handed to the kernel) so `pending_writer` sees its writes.
+    vulkan_issued: AtomicU64,
 }
 
 impl Composite {
@@ -268,11 +283,11 @@ impl Composite {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
         let gpu = GpuEdges::open(native);
-        Self { native, vulkan, stages, gpu, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
+        Self { native, vulkan, stages, gpu, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
-        self.lanes.lock().entry(q).or_default().clone()
+        self.lanes.lock().entry(q).or_insert_with(|| Arc::new(Mutex::new(Lane { queue: Some(q), ..Default::default() }))).clone()
     }
 
     /// Whether the native backend runs `op` when it is in a native piece.
@@ -306,7 +321,13 @@ impl Composite {
                                 Access { writes: Some(w), .. } if w.is_empty() => Decision::Clean,
                                 _ => Decision::Writes,
                             };
-                            *lane.decisions.entry((key, id, d)).or_insert_with(|| self.bisect(key, d))
+                            let new = !lane.decisions.contains_key(&(key, id, d));
+                            let d = *lane.decisions.entry((key, id, d)).or_insert_with(|| self.bisect(key, d));
+                            if new && audit() && matches!(d, Decision::Clean | Decision::Writes) {
+                                // (Joins e037's `native plan audit` rows by id.)
+                                crate::info!("composite admitted: lane {:?} id {} base {:#x} rsrc1 {:#x} rsrc2 {:#x} wave {} {:?}", lane.queue.unwrap_or(QueueId::GLOBAL), id, key.0, key.1, key.2, key.3, d);
+                            }
+                            d
                         }
                         Err(e) => {
                             let class = reason_class(&e);
@@ -384,9 +405,25 @@ impl Composite {
             self.counts.descriptor_refusals.fetch_add(1, Relaxed);
             Err(format!("descriptor source {base:#x}+{len:#x} is not CPU-current: {why}"))
         };
+        if len == 0 || !crate::gpu::cp::valid(base, len) {
+            return refuse("not a valid guest range");
+        }
+        // (`pending_writer` reports done on device loss.)
+        if self.vulkan.device_lost().is_some() {
+            return refuse("the Vulkan device is lost");
+        }
         if let Some(pending) = self.vulkan.pending_writer(GuestRange { start: base, size: len }) {
             if pending.tickets().iter().any(|&t| !self.vulkan.done(t)) {
                 return refuse("a GPU writer is in flight");
+            }
+        }
+        if crate::gpu::fe2::c4_any_held(base, base + len) {
+            return refuse("dirty words held by the front end");
+        }
+        #[cfg(target_os = "linux")]
+        if crate::gpu::vk::try_ctx().is_some() {
+            if let Some(why) = crate::gpu::images::native_buffers_alias_images(&[], &[(base, len)]) {
+                return refuse(why);
             }
         }
         if crate::gpu::resident::gpu_protected_or_dirty(base, len) {
@@ -398,7 +435,32 @@ impl Composite {
         Ok(())
     }
 
+    /// A Vulkan piece, under the cross-lane exclusion.
+    fn submit_vulkan(&self, q: QueueId, piece: WorkList) -> Ticket {
+        let _x = (self.stages == Stages::Compute).then(|| self.exclusion.lock());
+        let t = self.vulkan.submit(q, piece);
+        if !t.queue.is_raw_receipt() && t.queue != QueueId::GLOBAL {
+            self.vulkan_issued.fetch_max(t.seq, Relaxed);
+        }
+        t
+    }
+
     fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), String> {
+        // Held from the descriptor snapshot through submission and `gpu_wrote`.
+        let _x = self.exclusion.lock();
+        // Composite's Vulkan work so far must be published (handed to the kernel), or
+        // `pending_writer` would not see what it writes.
+        let issued = self.vulkan_issued.load(Relaxed);
+        if crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::submitted_seq() < issued {
+            let t0 = Instant::now();
+            let ok = crate::gpu::exec::wait_submitted_for(issued, Duration::from_millis(200));
+            self.counts.submit_waits.fetch_add(1, Relaxed);
+            self.counts.submit_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+            if !ok {
+                return Err("Composite's Vulkan work is not yet published".into());
+            }
+        }
+        let ordering = Self::ordering_writes(piece);
         let mut writes = Vec::new();
         let t = self.native.try_submit_after(q, piece, &mut |access| {
             let (Some(reads), Some(w)) = (&access.reads, &access.writes) else {
@@ -407,7 +469,8 @@ impl Composite {
             // Raw buffer ranges over images Vulkan holds: a write its image copy would not
             // see, or a read under a GPU-written image whose bytes are not in guest memory.
             #[cfg(target_os = "linux")]
-            if let Some(why) = crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(w, reads)) {
+            let all_writes: Vec<(u64, u64)> = w.iter().chain(&ordering).copied().collect();
+            if let Some(why) = crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(&all_writes, reads)) {
                 self.counts.image_alias.fetch_add(1, Relaxed);
                 return Err(format!("raw buffer range aliases an image: {why}"));
             }
@@ -450,7 +513,7 @@ impl Composite {
             writes.extend_from_slice(w);
             Ok(())
         }, after, &mut |b, n| self.descriptor_current(b, n))?;
-        writes.extend(Self::ordering_writes(piece));
+        writes.extend(ordering);
         if !VULKAN_GPU_WROTE || writes.is_empty() {
             return Ok((t, None));
         }
@@ -708,7 +771,7 @@ impl Backend for Composite {
             let t_piece = Instant::now();
             let (side, t, done) = match side {
                 Side::Vulkan => {
-                    let t = self.vulkan.submit(q, piece);
+                    let t = self.submit_vulkan(q, piece);
                     (Side::Vulkan, t, (Side::Vulkan, t))
                 }
                 Side::Native => match self.submit_native(q, &piece, &after) {
@@ -721,7 +784,7 @@ impl Backend for Composite {
                         if let Some(t) = lane.tails[1].take() {
                             self.edge(Side::Native, t);
                         }
-                        let t = self.vulkan.submit(q, piece);
+                        let t = self.submit_vulkan(q, piece);
                         (Side::Vulkan, t, (Side::Vulkan, t))
                     }
                 },
