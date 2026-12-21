@@ -8149,8 +8149,12 @@ impl Cp {
                         if !e.native_gfx12_ok() {
                             return false;
                         }
-                        let Ok(t) = super::images::target(&s) else { return false };
-                        e.claim_meta(t.key, s.meta, s.clear);
+                        // (main ef4b4ac5: a program-pair certification candidate takes no
+                        // translated target lookup or metadata claim here.)
+                        if !crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) {
+                            let Ok(t) = super::images::target(&s) else { return false };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
                         if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
                             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                             let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
