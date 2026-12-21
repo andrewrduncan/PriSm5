@@ -1235,9 +1235,9 @@ impl Backend for NativeBackend {
         use std::fmt::Write;
         let _ = writeln!(out, "GPU backend: native AMD, {}, ACO bridge {}", self.caps.device, self.bridge.build_id);
         let st = self.table.lock().unwrap().stats;
-        if st[0] != 0 {
-            let _ = writeln!(out, "  image table: {} dispatches; {} hashes {} ms; {} uploads {} ms {} MiB; {} write-backs {} ms; {} tables",
-                st[0], st[1], st[2] / 1000, st[3], st[4] / 1000, st[5] >> 20, st[6], st[7] / 1000, st[8]);
+        if st[0] != 0 || st[9] != 0 {
+            let _ = writeln!(out, "  image table: {} dispatches; {} hashes {} ms; {} uploads {} ms {} MiB; {} write-backs {} ms; {} tables; {} in-place slots; {} PS table draws",
+                st[0], st[1], st[2] / 1000, st[3], st[4] / 1000, st[5] >> 20, st[6], st[7] / 1000, st[8], st[9], self.graphics.table_draws.load(Ordering::Relaxed));
         }
     }
 

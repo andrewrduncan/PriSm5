@@ -90,6 +90,37 @@ pub fn host_tiled(base: u64, mode: u32) -> bool {
     HOST_TILED.read().unwrap().as_ref().is_some_and(|set| set.contains(&(base, mode)))
 }
 
+/// Whether the guest view `words` can be used in place (its guest-encoded T# converted, its
+/// memory as it is). Native-owned: only in a swizzle mode with the guest's own equation, or
+/// one the host itself wrote (or is writing) in, never a write through a compressed view
+/// (metadata the host lays out differently: the 929dfc95 hang class); the rest go through
+/// native shadows (backend-amd image table).
+pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
+    let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
+    let compressed = words[6] & 0x0030_0000 != 0;
+    let sw = (words[3] >> 20) & 31;
+    let same_equation = host_swizzle_mode(host, sw) ||
+        host_implements_swizzle_mode(host, sw) && (writes || host_tiled(tsharp_base(words), sw));
+    plain || native_owned() && same_equation && !(writes && compressed)
+}
+
+/// The gfx11 T# for the guest view `words`, as the T# shim converts it with a static format
+/// (`image_prefix`), for host descriptor tables. None: the format has no host equivalent.
+pub fn gfx11_host_tsharp(words: &[u32; 8]) -> Option<[u32; 8]> {
+    let format = host_image_format(((words[1] >> 20) & 0x1ff) as u16)?;
+    let mut d = *words;
+    if native_owned() {
+        d[6] &= !0x00f0_0000;
+    }
+    let min_lod = (words[1] >> 8) & 0xfff;
+    let max_mip = (words[5] >> 4) & 0xf;
+    d[1] = (d[1] & 0xc000_00ff) | format << 20 | max_mip << 16;
+    d[2] &= 0x7fff_ffff;
+    d[5] = (d[5] & 0x00ff_ff0f) | min_lod.wrapping_shl(27);
+    d[6] = (d[6] & 0xffff_fc00) | min_lod >> 5;
+    Some(d)
+}
+
 fn tsharp_base(words: &[u32; 8]) -> u64 {
     (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8
 }
@@ -148,15 +179,10 @@ pub fn linear_image_uses(
         // SW_MODE=linear, no PRT or LOD counter,
         // cache overrides, sample pattern, or write/read compression.
         let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
-        // Native-owned: in place only in a swizzle mode the host implements as the same mode,
-        // never a write through a compressed view (metadata the host lays out differently: the
-        // 929dfc95 hang class); the rest go through native shadows (backend-amd image table).
         let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
         let compressed = words[6] & 0x0030_0000 != 0;
         let sw = (words[3] >> 20) & 31;
-        let same_equation = host_swizzle_mode(host, sw) ||
-            host_implements_swizzle_mode(host, sw) && (writes || host_tiled(tsharp_base(&words), sw));
-        if !plain && !(native_owned() && same_equation && !(writes && compressed)) {
+        if !in_place_view(host, &words, writes) {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout (type {} sw {} {}{})", i.pc,
                 words[3] >> 28, (words[3] >> 20) & 31, if compressed { "compressed " } else { "" }, if writes { "written" } else { "read" })));
         }

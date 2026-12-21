@@ -37,7 +37,7 @@ pub(super) struct TableState {
     dirty: HashMap<u64, Arc<NativeImage>>,
     /// Counts and microseconds: (dispatches, hashes, hash µs, uploads, upload µs, upload bytes,
     /// write-backs, write-back µs, new tables).
-    pub(super) stats: [u64; 9],
+    pub(super) stats: [u64; 10],
 }
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
@@ -149,13 +149,51 @@ impl NativeBackend {
                 made?
             }
         };
-        let mut table = vec![[0u32; 8]; program.table_slots()];
+        let views: Vec<(usize, [u32; 8], bool)> = program.image_slots().iter()
+            .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
+            .collect::<Result<_, String>>()?;
+        let (va, slots) = self.table_for(&views, program.table_slots())?;
+        let mut d = Dispatch {
+            code_va: code_base,
+            rsrc1,
+            rsrc2,
+            rsrc3: 0,
+            threads: [r(sh::NUM_THREAD_X), r(sh::NUM_THREAD_X + 1), r(sh::NUM_THREAD_X + 2)],
+            groups,
+            tmpring: 0,
+            user,
+            initiator,
+        };
+        program.bind_table(&mut d, va, slots)?;
+        self.table.lock().unwrap().stats[0] += 1;
+        Ok(match args {
+            None => Item::Dispatch(d),
+            Some(args) => Item::DispatchIndirect { d, args },
+        })
+    }
+
+/// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
+    /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
+    /// its converted guest T#, the rest a native linear shadow.
+    pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
+        let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
-        for &slot in program.image_slots() {
-            let words = images[slot].ok_or("image-table T# has no snapshot")?;
-            let image = self.shadow(words)?;
-            table[slot] = image.descriptor();
-            keeps.push(Keep::Image(image, written[slot]));
+        for &(slot, words, written) in views {
+            let place = !self.gfx.is_gfx12() && reenc::in_place_view(NativeGfx::Gfx11, &words, written);
+            match place.then(|| reenc::gfx11_host_tsharp(&words)).flatten() {
+                Some(host) => {
+                    if written {
+                        reenc::mark_host_tiled(((words[0] as u64) | ((words[1] as u64) & 0xff) << 32) << 8, (words[3] >> 20) & 31);
+                    }
+                    table[slot] = host;
+                    self.table.lock().unwrap().stats[9] += 1;
+                }
+                None => {
+                    let image = self.shadow(words)?;
+                    table[slot] = image.descriptor();
+                    keeps.push(Keep::Image(image, written));
+                }
+            }
         }
         let cached = self.table.lock().unwrap().tables.get(&table).cloned();
         let memory = match cached {
@@ -170,25 +208,10 @@ impl NativeBackend {
                 m
             }
         };
-        let mut d = Dispatch {
-            code_va: code_base,
-            rsrc1,
-            rsrc2,
-            rsrc3: 0,
-            threads: [r(sh::NUM_THREAD_X), r(sh::NUM_THREAD_X + 1), r(sh::NUM_THREAD_X + 2)],
-            groups,
-            tmpring: 0,
-            user,
-            initiator,
-        };
-        program.bind_table(&mut d, memory.va, table.len())?;
+        let va = memory.va;
         keeps.push(Keep::Table(memory));
         PENDING.with(|p| p.borrow_mut().extend(keeps));
-        self.table.lock().unwrap().stats[0] += 1;
-        Ok(match args {
-            None => Item::Dispatch(d),
-            Some(args) => Item::DispatchIndirect { d, args },
-        })
+        Ok((va, slots))
     }
 
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and

@@ -19,6 +19,8 @@ pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draws whose PS reads its images through a host image table.
+    pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
     probe: OnceLock<Option<GpuBuf>>,
 }
@@ -63,6 +65,18 @@ struct Stage {
     va: u64,
     vgprs: u32,
     ring: Option<crate::program::AttributeRing>,
+    table: Option<PsTable>,
+}
+
+/// A PS reading its images through a host image table (views it cannot use in place).
+#[derive(Clone)]
+struct PsTable {
+    /// The table pointer's user SGPR pair and the host's user SGPR count.
+    user_sgpr: u16,
+    host_user: u16,
+    slots: usize,
+    /// (slot, guest T#, written) of each image.
+    views: Vec<(usize, [u32; 8], bool)>,
 }
 
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
@@ -141,7 +155,14 @@ impl NativeBackend {
             es_user.extend_from_slice(&d);
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
         }
-        let (ps_user, ps_rsrc1, ps_rsrc2) = stage_user(PS);
+        let (mut ps_user, ps_rsrc1, mut ps_rsrc2) = stage_user(PS);
+        if let Some(t) = &ps.1.table {
+            let (va, _) = self.table_for(&t.views, t.slots).map_err(|e| format!("{at:#x}: PS image table: {e}"))?;
+            ps_user.resize(t.user_sgpr as usize, 0);
+            ps_user.extend_from_slice(&[va as u32, (va >> 32) as u32]);
+            ps_rsrc2 = user_sgprs(ps_rsrc2, u32::from(t.host_user));
+            self.graphics.table_draws.fetch_add(1, Ordering::Relaxed);
+        }
 
         let (mut s, report) = reemit::State::from_guest(regs.iter().copied());
         // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
@@ -297,8 +318,28 @@ impl NativeBackend {
         let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
             .and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
-                Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring })
+                Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring, table: None })
             });
+        // A PS whose views cannot be used in place reads them through a host image table:
+        // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
+        let result = match result {
+            Err(e) if matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && e.contains("nontrivial host image layout") => {
+                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+                let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
+                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
+                    .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snap, proof, read)
+                    .map_err(|t| format!("{e}; image table: {t}"))
+                    .and_then(|p| {
+                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
+                        Ok(Stage { va: placed.va, vgprs: p.graphics.program.vgprs, ring: p.graphics.program.attribute_ring, table: Some(table) })
+                    })
+            }
+            r => r,
+        };
         let mut stages = self.graphics.stages.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
