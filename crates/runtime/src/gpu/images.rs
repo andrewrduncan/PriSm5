@@ -5540,6 +5540,64 @@ struct DepthLease {
     request: NativeDepthRequest,
 }
 
+/// A color attachment in a guarded native draw with zero or more color targets.
+#[cfg(target_os = "linux")]
+pub struct NativeColourExport {
+    pub backing: super::vk::image_export::Backing,
+    pub vk_format: ash::vk::Format,
+    pub extent: [u32; 3],
+    pub mips: u32,
+    pub layers: u32,
+    pub generation: u64,
+    key: ImageKey,
+    span: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub struct DrawTargetsData {
+    pub colors: Vec<NativeColourExport>,
+    pub ready: (std::os::fd::OwnedFd, u64),
+    pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub sampled_views: Vec<NativeSampledView>,
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
+    pub depth: Option<NativeDepthExport>,
+    storage: Vec<SampledLease>,
+    sampled: Vec<SampledLease>,
+    depth_lease: Option<DepthLease>,
+    pending_release: Option<super::vk::image_export::PendingRelease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    repage: u64,
+    finished: bool,
+}
+
+/// All attachments and shader image views are released in one transaction.
+/// The image-cache guard is retained through the whole handback.
+#[cfg(target_os = "linux")]
+pub struct DrawTargetsExport {
+    data: Option<DrawTargetsData>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::Deref for DrawTargetsExport {
+    type Target = DrawTargetsData;
+    fn deref(&self) -> &Self::Target { self.data.as_ref().unwrap() }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DrawTargetsExport {
+    fn drop(&mut self) {
+        if let Some(data) = &self.data {
+            if !data.finished {
+                crate::error!("image export: abandoned or failed native attachment group handoff");
+                super::exec::lose_device();
+            }
+            super::vk::image_export::set_active(false);
+        }
+    }
+}
+
 /// A native draw image handoff (one colour target and any read-only sampled views). The image cache remains locked until it is returned,
 /// so pressure, refresh and replacement cannot orphan the backing during native work.
 #[cfg(target_os = "linux")]
@@ -5733,6 +5791,26 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
+    let mut group = unsafe { export_draw_targets_inner(&[(guest_va, guest_span)], samples, storage_requests, depth_request, queued, true)? };
+    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, cache, repage, finished } = group.data.take().unwrap();
+    let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span } = colors.pop().unwrap();
+    Ok(Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished })
+}
+
+/// Lease all color and optional depth/stencil attachments plus the prepared images.
+/// An empty color slice is valid only for a depth-only draw. Color order is the
+/// caller's target-slot order; each target must have a complete guest span.
+/// # Safety
+/// The same routing, mapping exclusion and import lifetime requirements as
+/// `export_draw_with_depth_queued` apply, for every attachment. This group path
+/// initially supports only non-DCC color targets.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(targets, samples, storage_requests, depth_request, queued, false) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -5748,33 +5826,37 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     let repage = crate::mem::repage_seq();
     let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5)).ok_or("image cache busy")?;
     let im = cache.as_ref().ok_or("cache uninitialized")?;
-    let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
-    if keys.len() != 1 {
-        return Err("target base ambiguous");
-    }
-    let key = keys[0];
-    if key.layers != 1 || key.levels != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
-        return Err("target layer/mip or pending refresh/clear");
-    }
-    let img = im.map.get(&key).ok_or("target key missing")?;
-    if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() {
-        return Err("target ownership or export id");
-    }
+    if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
     // Image-cache uploads outside batch completion must also be finished.
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
         return Err("image uploads pending or batch changed");
     }
-    let backing = super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?;
-    let image = img.image;
-    // A render target initially has no guest layout. Its first page is known; the
-    // routing owner must exclude remaps of the rest until a full span is available.
-    let span = img.span.max(guest_span).max(crate::mem::PAGE);
-    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return Err("target remapped"); }
-    img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+    let mut colors: Vec<NativeColourExport> = Vec::with_capacity(targets.len());
+    let mut ranges = Vec::new();
+    for &(guest_va, guest_span) in targets {
+        let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
+        if keys.len() != 1 { return Err("target base ambiguous"); }
+        let key = keys[0];
+        if key.layers != 1 || key.levels != 1 || is_depth(key.format) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+            return Err("target layer/mip or pending refresh/clear");
+        }
+        let img = im.map.get(&key).ok_or("target key missing")?;
+        if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() { return Err("target ownership or export id"); }
+        if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
+        let backing = super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?;
+        // The legacy export may know only the first page. Group callers supply
+        // every complete guest span before releasing any attachment.
+        let span = img.span.max(guest_span).max(crate::mem::PAGE);
+        if crate::mem::repaged_since(key.base, key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped"); }
+        if colors.iter().any(|other| native_overlap(key.base, span, other.key.base, other.span) || other.backing.id == backing.id)
+            || ranges.iter().any(|r: &super::vk::image_export::ExternalRange| r.image == img.image) { return Err("color attachments overlap"); }
+        img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+        ranges.push(super::vk::image_export::ExternalRange::colour(img.image, key.levels, key.layers));
+        colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span });
+    }
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
-    let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, key.levels, key.layers)];
     let mut ids = HashMap::default();
     for sample in samples {
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
@@ -5787,7 +5869,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span).ok_or("sample stencil overflow")?, sample.repage) { return Err("sample depth plane mismatch or remap"); }
         }
         if tex.mem.export_id() != Some(sample.id) { return Err("sample changed backing"); }
-        if sample.id == backing.id { return Err("sample target backing feedback"); }
+        if colors.iter().any(|target| sample.id == target.backing.id) { return Err("sample target backing feedback"); }
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
         let r8_alias = c.gfx11_image_export && title_r8_alias(requested, sample.key);
         native_sample_current_why(tex, r8_alias)?;
@@ -5795,13 +5877,13 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         if im.pending_clears.contains_key(&sample.key) { return Err("sample pending clear"); }
         if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
         if dropped(&sample.key) != 0 { return Err("sample dropped"); }
-        if overlaps(key.base, span) { return Err("sample target guest overlap"); }
+        if colors.iter().any(|target| overlaps(target.key.base, target.span)) { return Err("sample target guest overlap"); }
         if let Some(other) = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) {
             // Record only the first few conflicts: guest and host allocation sizes can differ.
             static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x}",
-                    key.base, span, sample.key.base, sample.key.format, sample.key.width, sample.key.height,
+                    colors.first().map_or(0, |t| t.key.base), colors.first().map_or(0, |t| t.span), sample.key.base, sample.key.format, sample.key.width, sample.key.height,
                     sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, stencil,
                     other.key.base, other.key.format, other.key.width, other.key.height, other.key.layers,
                     other.key.levels, other.span, other.bytes);
@@ -5970,7 +6052,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
-    let occupied = std::iter::once((key.base, span))
+    let occupied = colors.iter().map(|target| (target.key.base, target.span))
         .chain(sampled.iter().map(|s| (s.key.base, s.span)))
         .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
         .collect::<Vec<_>>();
@@ -5995,7 +6077,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
-            || overlaps(key.base, span)
+            || colors.iter().any(|target| overlaps(target.key.base, target.span))
             || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
             || ranges.iter().any(|r| r.image == img.image) { return Err("depth attachment overlap"); }
         let backed = super::vk::image_export::sampled_backing(c, img.mem).ok_or("depth backing export")?;
@@ -6052,7 +6134,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Ok(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, cache, repage, finished: false }) })
 }
 
 #[cfg(target_os = "linux")]
@@ -6229,6 +6311,59 @@ impl ComputeExport {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl DrawTargetsExport {
+    /// Return ownership after native submission. A remapped output makes the
+    /// whole submitted draw unusable; translated replay could double its writes.
+    pub fn native_wrote(self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        self.finish(syncobj, point, true)
+    }
+
+    /// Cancel before native submission, keeping unchanged cached image contents.
+    pub unsafe fn cancel(self) -> Result<(), String> {
+        let ready = self.ready.0.try_clone().map_err(|e| e.to_string())?;
+        let point = self.ready.1;
+        self.finish(ready, point, false)
+    }
+
+    fn finish(mut self, syncobj: std::os::fd::OwnedFd, point: u64, written: bool) -> Result<(), String> {
+        let data = self.data.as_mut().ok_or("image group absent")?;
+        acquire_draw_images(&data.ranges, &mut data.pending_release, syncobj, point)?;
+        let im = data.cache.as_mut().ok_or("image cache absent")?;
+        discard_remapped_native_samples(im, &data.sampled);
+        let mut changed = false;
+        for color in &data.colors {
+            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), data.repage) {
+                changed = true;
+                if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
+            } else if written {
+                mark_native_written(im, color.key, color.backing.id)?;
+            }
+        }
+        if let Some(depth) = &data.depth_lease {
+            if native_depth_mapping_changed(&depth.request, data.repage) {
+                changed = true;
+                if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
+            } else if written {
+                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id)?;
+            }
+        }
+        if written {
+            changed |= complete_native_storage(im, &data.storage, &data.storage_backings)?;
+            super::vk::image_export::note_native_write();
+            if changed { return Err("native attachment group lost a guest mapping".into()); }
+        } else {
+            for storage in &data.storage {
+                if storage_mapping_changed(storage) {
+                    if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+                }
+            }
+        }
+        data.finished = true;
+        Ok(())
+    }
+}
+
 /// Outcome of a completed native write. In either case the external acquire is finished.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6283,7 +6418,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
 #[cfg(target_os = "linux")]
 fn storage_mapping_changed(storage: &SampledLease) -> bool {
     crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage)
-        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base + m.span, storage.repage))
+        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base.saturating_add(m.span), storage.repage))
 }
 
 #[cfg(target_os = "linux")]
@@ -6329,6 +6464,34 @@ fn mark_native_written(im: &mut Images, key: ImageKey, id: u64) -> Result<(), St
 }
 
 #[cfg(target_os = "linux")]
+fn acquire_draw_images(ranges: &[super::vk::image_export::ExternalRange], pending_release: &mut Option<super::vk::image_export::PendingRelease>, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
+    let c = super::vk::ctx();
+    super::vk::image_export::acquire_many(c, ranges, syncobj, point)?;
+    if let Some(release) = pending_release.take() { release.finish(c)?; }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_depth_mapping_changed(r: &NativeDepthRequest, repage: u64) -> bool {
+    crate::mem::repaged_since(r.depth_base, r.depth_base.saturating_add(r.depth_span), repage)
+        || (r.stencil_base != 0 && crate::mem::repaged_since(r.stencil_base, r.stencil_base.saturating_add(r.stencil_span), repage))
+}
+
+#[cfg(target_os = "linux")]
+fn discard_remapped_native_samples(im: &mut Images, sampled: &[SampledLease]) {
+    let mut retired = Vec::new();
+    for sample in sampled {
+        if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage)
+            || sample.depth.is_some_and(|d| crate::mem::repaged_since(d.stencil_base, d.stencil_base.saturating_add(d.stencil_span), sample.repage)) {
+            if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
+        }
+    }
+    super::exec::bury_images(retired);
+}
+
+#[cfg(target_os = "linux")]
 impl Export {
     /// Validate guest DCC bookkeeping under the same guard as the exported image.
     /// The caller has already run prepare_native_dcc_target, sealed the batch and
@@ -6358,12 +6521,7 @@ impl Export {
     }
 
     fn acquire(&mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
-        let c = super::vk::ctx();
-        super::vk::image_export::acquire_many(c, &self.ranges, syncobj, point)?;
-        if let Some(release) = self.pending_release.take() { release.finish(c)?; }
-        Ok(())
+        acquire_draw_images(&self.ranges, &mut self.pending_release, syncobj, point)
     }
 
     fn mapping_changed(&self) -> bool {
@@ -6371,26 +6529,13 @@ impl Export {
     }
 
     fn depth_mapping_changed(&self) -> bool {
-        self.depth_lease.as_ref().is_some_and(|d| {
-            let r = d.request;
-            crate::mem::repaged_since(r.depth_base, r.depth_base.saturating_add(r.depth_span), self.repage)
-                || (r.stencil_base != 0 && crate::mem::repaged_since(r.stencil_base, r.stencil_base.saturating_add(r.stencil_span), self.repage))
-        })
+        self.depth_lease.as_ref().is_some_and(|d| native_depth_mapping_changed(&d.request, self.repage))
     }
 
     /// A read-only native use never makes the sampled images GPU-written. Retire a sampled
     /// copy if its guest pages changed during the handoff, independently of the colour target.
     fn discard_remapped_samples(&mut self) {
-        if let Some(im) = self.cache.as_mut() {
-            let mut retired = Vec::new();
-            for sample in &self.sampled {
-                if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage)
-                    || sample.depth.is_some_and(|d| crate::mem::repaged_since(d.stencil_base, d.stencil_base.saturating_add(d.stencil_span), sample.repage)) {
-                    if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
-                }
-            }
-            super::exec::bury_images(retired);
-        }
+        if let Some(im) = self.cache.as_mut() { discard_remapped_native_samples(im, &self.sampled); }
     }
 
     /// Native completion and the Vulkan acquire's own fence have already passed. The old
