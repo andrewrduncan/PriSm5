@@ -107,6 +107,7 @@ struct PlanInfo {
     id: u64,
     words: Arc<[u32]>,
     plan: Result<ComputePlan<'static>, String>,
+    bounded_buffers: Vec<bool>,
 }
 
 struct Placed {
@@ -129,7 +130,7 @@ struct Code {
     next_plan: u64,
     class_hits: u64,
     class_us: u64,
-    unknown_read_causes: HashSet<(u64, &'static str)>,
+    unknown_access_causes: HashSet<(u64, &'static str, &'static str)>,
     /// Placed host code by its bytes' hash: programs that differ only in what their descriptors
     /// say (not in their code) share one copy.
     placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
@@ -152,6 +153,9 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let words = host.program(launch.code_base)
         .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
     let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
+    let bounded_buffers = plan.as_ref().ok().and_then(|plan| {
+        rdna::decode_words(&words).ok().map(|code| bounded_buffer_uses(plan.resources(), &code))
+    }).unwrap_or_default();
     let mut code = cache.lock().unwrap();
     // Another queue may have analyzed this exact launch while we read it.
     if let Some(info) = code.plans.get(&key).filter(|info| info.words == words) {
@@ -159,7 +163,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     }
     let id = code.next_plan;
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
-    let info = Arc::new(PlanInfo { id, words, plan });
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers });
     code.plans.insert(key, info.clone());
     drop(code);
     // Diagnostic join from a Composite admission's process-local plan id to
@@ -179,16 +183,20 @@ fn audit_programs() -> bool {
     *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1"))
 }
 
-fn audit_unknown_reads(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>]) {
-    for (r, d) in resources.iter().zip(descriptors) {
-        if r.kind == ResKind::Sampler || (!r.read && r.kind == ResKind::Buffer) { continue; }
-        if let Err(cause) = resource_extent(r, d.as_deref()) {
-            if code.unknown_read_causes.insert((id, cause)) {
-                eprintln!("native unknown read audit: id {id} cause {cause}");
+fn audit_unknown_access(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) {
+    for (index, r) in resources.iter().enumerate() {
+        if r.kind == ResKind::Sampler { continue; }
+        let d = descriptors.get(index).and_then(|d| d.as_deref());
+        if let Err(cause) = resource_extent(r, d, bounded_buffers.get(index).copied().unwrap_or(false)) {
+            for (direction, access) in [("read", r.read || r.kind != ResKind::Buffer), ("write", r.written)] {
+                if access && code.unknown_access_causes.insert((id, direction, cause)) {
+                    eprintln!("native unknown {direction} audit: id {id} cause {cause}");
+                }
             }
         }
     }
 }
+
 
 pub struct NativeBackend {
     caps: Caps,
@@ -366,7 +374,7 @@ impl NativeBackend {
         let resources = &plan.resources().resources;
         // Read the current descriptors even when code and rewrite class match.
         let (descriptors, source_reads) = descriptor_snapshot(self.host.as_ref(), resources, user, code_base, before_read)?;
-        let mut access = access(resources, &descriptors);
+        let mut access = access(resources, &descriptors, &info.bounded_buffers);
         if let Some(reads) = &mut access.reads {
             reads.extend(source_reads);
         }
@@ -391,8 +399,8 @@ impl NativeBackend {
             if !self.bypass_descriptor_class && let Some(placed) = code.programs.get(&key).cloned() {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
-                if access.reads.is_none() && audit_programs() {
-                    audit_unknown_reads(&mut code, info.id, resources, &descriptors);
+                if (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
+                    audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers);
                 }
                 return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
@@ -408,8 +416,8 @@ impl NativeBackend {
         let mut code = self.code.lock().unwrap();
         code.stats[4] += t_new.elapsed().as_micros() as u64;
         code.programs.insert(key, placed.clone());
-        if placed.is_ok() && access.reads.is_none() && audit_programs() {
-            audit_unknown_reads(&mut code, info.id, resources, &descriptors);
+        if placed.is_ok() && (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
+            audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers);
         }
         drop(code);
         let (va, vgprs) = placed?;
@@ -672,17 +680,37 @@ impl NativeBackend {
 
 /// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
 /// written is not a buffer with a known V#, or a range is empty or implausible.
+/// Static proof, once per exact code plan. Only unindexed plain vector
+/// buffer loads/stores are qualified; any other instruction using a V#
+/// makes that resource unproved, even if its other uses were bounded.
+fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<bool> {
+    let mut bounded = vec![None; plan.resources.len()];
+    for instruction in code {
+        let Some(&(index, _)) = plan.inst_res.get(&instruction.pc) else { continue; };
+        if plan.resources.get(index).is_none_or(|r| r.kind != ResKind::Buffer) { continue; }
+        let plain = instruction.enc == rdna::Enc::Mubuf && !instruction.buf_idxen()
+            && instruction.base_name().is_some_and(|name| name.starts_with("buffer_load_") || name.starts_with("buffer_store_"));
+        bounded[index] = Some(bounded[index].unwrap_or(true) && plain);
+    }
+    bounded.into_iter().map(|proof| proof.unwrap_or(false)).collect()
+}
+
 /// The exact raw extent or the reason that it cannot be declared from this snapshot.
-fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>) -> Result<(u64, u64), &'static str> {
+fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buffer: bool) -> Result<(u64, u64), &'static str> {
     match (r.kind, d) {
         (ResKind::Buffer, _) if r.runtime || r.open || r.picked => Err("buffer resource is dynamic or open"),
-        (ResKind::Buffer, Some(&[w0, w1, w2, _])) => {
+        (ResKind::Buffer, Some(&[w0, w1, w2, w3])) => {
+            if !bounded_buffer { return Err("buffer instruction addressing is unproved"); }
+            if w1 & (3 << 30) != 0 || w3 & ((1 << 23) | (3 << 30)) != 0 { return Err("buffer swizzle, ADD_TID or type is unproved"); }
+            if (w1 >> 16) & 0x3fff != 0 { return Err("buffer stride is unproved"); }
+            if (w3 >> 28) & 3 != 3 { return Err("buffer OOB mode is unproved"); }
+            if (w3 >> 12) & 0x7f == 0 { return Err("buffer format is unproved"); }
+            // Mode 3 bounds the byte address and payload (including SOFFSET)
+            // by NUM_RECORDS. No indexed/stride or swizzled addressing.
             let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
-            let stride = ((w1 >> 16) & 0x3fff) as u64;
-            let bytes = if stride == 0 { w2 as u64 } else { stride * w2 as u64 };
+            let bytes = w2 as u64;
             if base == 0 { return Err("buffer base is null"); }
             if bytes == 0 { return Err("buffer extent is zero"); }
-            if bytes > 1 << 32 { return Err("buffer extent exceeds 4 GiB"); }
             Ok((base, bytes))
         }
         (ResKind::Buffer, _) => Err("buffer descriptor is unresolved"),
@@ -695,11 +723,12 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>) -> Result<(u
     }
 }
 
-fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>]) -> Access {
+fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
-    for (r, d) in resources.iter().zip(descriptors) {
+    for (index, r) in resources.iter().enumerate() {
         if r.kind == ResKind::Sampler { continue; }
-        let extent = resource_extent(r, d.as_deref()).ok();
+        let d = descriptors.get(index).and_then(|d| d.as_deref());
+        let extent = resource_extent(r, d, bounded_buffers.get(index).copied().unwrap_or(false)).ok();
         let reading = r.read || !matches!(r.kind, ResKind::Buffer);
         for (set, yes) in [(&mut reads, reading), (&mut writes, r.written)] {
             if yes {
@@ -1027,7 +1056,7 @@ mod tests {
     fn buffer_code() -> Vec<u32> {
         use rdna::asm::{Asm, Src::I};
         let mut a = Asm::new();
-        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, true, false);
         a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
         a.end();
         a.words()
@@ -1086,8 +1115,8 @@ mod tests {
         cache.lock().unwrap().programs.insert(a_key, Ok((0x6000, 8)));
         assert_eq!(cache.lock().unwrap().programs.get(&b_key).unwrap().as_ref().unwrap(), &(0x6000, 8));
         let snapshot = |d: Vec<Option<[u32; 4]>>| d.into_iter().map(|d| d.map(|r| r.to_vec())).collect::<Vec<_>>();
-        let aa = access(resources, &snapshot(a));
-        let ba = access(resources, &snapshot(b));
+        let aa = access(resources, &snapshot(a), &info.bounded_buffers);
+        let ba = access(resources, &snapshot(b), &info.bounded_buffers);
         assert_eq!(aa.reads, Some(vec![(0x1000, 64)]));
         assert_eq!(aa.writes, Some(vec![(0x1000, 64)]));
         assert_eq!(ba.reads, Some(vec![(0x5000, 128)]));
@@ -1177,43 +1206,75 @@ mod access_tests {
     #[test]
     fn buffers_declare_their_extents() {
         // A raw buffer of 0x100 bytes at 0x1_2345_6000, read; a strided one (16 x 8) written.
-        let raw = Some(vec![0x2345_6000, 0x1, 0x100, 0]);
-        let strided = Some(vec![0x8000_0000, 0x2 | 16 << 16, 8, 0]);
-        let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None]);
+        let raw = Some(vec![0x2345_6000, 0x1, 0x100, 0x30014204]);
+        let strided = Some(vec![0x8000_0000, 0x2 | 16 << 16, 8, 0x30014204]);
+        let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None], &[true, true, false]);
         assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x100)]));
-        assert_eq!(a.writes, Some(vec![(0x2_8000_0000, 128)]));
+        assert_eq!(a.writes, None);
+    }
+
+    #[test]
+    fn every_use_of_a_buffer_must_have_bounded_addressing() {
+        use rdna::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch()).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [true]);
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch()).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+        let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
+        assert_eq!(access(&plan.resources().resources, &raw, &[false]).writes, None);
     }
 
     #[test]
     fn unknown_raw_read_causes_match_extent_admission() {
         let buffer = res(ResKind::Buffer, true, false);
-        assert_eq!(resource_extent(&buffer, None), Err("buffer descriptor is unresolved"));
-        assert_eq!(resource_extent(&buffer, Some(&[0, 0, 16, 0])), Err("buffer base is null"));
-        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 0, 0])), Err("buffer extent is zero"));
-        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 16 << 16, u32::MAX, 0])), Err("buffer extent exceeds 4 GiB"));
+        let view = [0x1000, 0, 64, 0x30014204];
+        assert_eq!(resource_extent(&buffer, Some(&view), true), Ok((0x1000, 64)));
+        assert_eq!(resource_extent(&buffer, Some(&view), false), Err("buffer instruction addressing is unproved"));
+        assert_eq!(resource_extent(&buffer, None, true), Err("buffer descriptor is unresolved"));
+        assert_eq!(resource_extent(&buffer, Some(&[0, 0, 16, 0x30014204]), true), Err("buffer base is null"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 0, 0x30014204]), true), Err("buffer extent is zero"));
+        for flags in [0x00014204, 0x10014204, 0x20014204] {
+            assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 64, flags]), true), Err("buffer OOB mode is unproved"));
+        }
+        for flags in [1 << 30, 1 << 31] {
+            assert_eq!(resource_extent(&buffer, Some(&[0x1000, flags, 64, 0x30014204]), true), Err("buffer swizzle, ADD_TID or type is unproved"));
+        }
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 64, 0x30814204]), true), Err("buffer swizzle, ADD_TID or type is unproved"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 16 << 16, 64, 0x30014204]), true), Err("buffer stride is unproved"));
         let mut global = res(ResKind::Global, true, false);
-        assert_eq!(resource_extent(&global, Some(&[0x5000, 3])), Err("global read extent is unproved"));
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3]), false), Err("global read extent is unproved"));
         global.extent = Some(32);
-        assert_eq!(resource_extent(&global, Some(&[0x5000, 3])), Ok((0x3_0000_5000, 32)));
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3]), false), Ok((0x3_0000_5000, 32)));
     }
 
     #[test]
     fn undeclared_extents_make_the_set_unknown() {
-        let v = Some(vec![0x1000, 0, 0x40, 0]);
+        let v = Some(vec![0x1000, 0, 0x40, 0x30014204]);
         // An open V# (NUM_RECORDS from earlier GPU work) is not its descriptor's extent.
         let mut open = res(ResKind::Buffer, false, true);
         open.open = true;
-        let a = access(&[res(ResKind::Buffer, true, false), open], &[v.clone(), v.clone()]);
+        let a = access(&[res(ResKind::Buffer, true, false), open], &[v.clone(), v.clone()], &[true, true]);
         assert_eq!((a.reads.is_some(), a.writes), (true, None));
         // A storage image: both unknown. An unreadable descriptor: unknown.
-        let a = access(&[res(ResKind::Image, true, true)], &[Some(vec![0; 8])]);
+        let a = access(&[res(ResKind::Image, true, true)], &[Some(vec![0; 8])], &[false]);
         assert_eq!((a.reads, a.writes), (None, None));
-        let a = access(&[res(ResKind::Buffer, true, false)], &[None]);
+        let a = access(&[res(ResKind::Buffer, true, false)], &[None], &[true]);
         assert_eq!((a.reads, a.writes), (None, Some(Vec::new())));
         // A global base with a constant extent is a declared read.
         let mut g = res(ResKind::Global, true, false);
         g.extent = Some(0x20);
-        let a = access(&[g], &[Some(vec![0x5000, 0x3])]);
+        let a = access(&[g], &[Some(vec![0x5000, 0x3])], &[false]);
         assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
     }
 }

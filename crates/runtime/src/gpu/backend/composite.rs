@@ -148,6 +148,7 @@ struct Lane {
     no_route: HashMap<&'static str, u64>,
     /// Audit-only successful admissions with undeclared reads, by exact plan id.
     unknown_read_plans: HashMap<u64, u64>,
+    unknown_write_plans: HashMap<u64, u64>,
     /// Diagnostic bisection by exact code identity and current access category.
     /// Admission is recomputed before consulting this table.
     decisions: HashMap<((u64, u32, u32, u8), u64, Decision), Decision>,
@@ -323,8 +324,12 @@ impl Composite {
                                 Access { writes: Some(w), .. } if w.is_empty() => Decision::Clean,
                                 _ => Decision::Writes,
                             };
-                            if d == Decision::ReadsUnknown && audit() {
-                                *lane.unknown_read_plans.entry(id).or_default() += 1;
+                            if audit() {
+                                match d {
+                                    Decision::ReadsUnknown => *lane.unknown_read_plans.entry(id).or_default() += 1,
+                                    Decision::Unknown => *lane.unknown_write_plans.entry(id).or_default() += 1,
+                                    _ => {},
+                                }
                             }
                             let new = !lane.decisions.contains_key(&(key, id, d));
                             let d = *lane.decisions.entry((key, id, d)).or_insert_with(|| self.bisect(key, d));
@@ -617,20 +622,26 @@ impl Composite {
             let _ = writeln!(out, "      {d:>9} dispatches {p:>4} programs  {class}{}", if first.is_empty() { String::new() } else { format!("  [first {first}]") });
         }
         let mut kinds: HashMap<&'static str, u64> = HashMap::new();
-        let mut unknown = HashMap::<u64, u64>::new();
+        let mut unknown_reads = HashMap::<u64, u64>::new();
+        let mut unknown_writes = HashMap::<u64, u64>::new();
         for lane in self.lanes.lock().values() {
             let lane = lane.lock();
             for (&id, &count) in &lane.unknown_read_plans {
-                *unknown.entry(id).or_default() += count;
+                *unknown_reads.entry(id).or_default() += count;
+            }
+            for (&id, &count) in &lane.unknown_write_plans {
+                *unknown_writes.entry(id).or_default() += count;
             }
             for (k, n) in &lane.no_route {
                 *kinds.entry(k).or_default() += n;
             }
         }
-        let mut unknown: Vec<_> = unknown.into_iter().collect();
-        unknown.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
-        for (id, count) in unknown.into_iter().take(5) {
-            let _ = writeln!(out, "    native unknown read audit: id {id} dispatches {count}");
+        for (direction, counts) in [("read", unknown_reads), ("write", unknown_writes)] {
+            let mut unknown: Vec<_> = counts.into_iter().collect();
+            unknown.sort_unstable_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
+            for (id, count) in unknown {
+                let _ = writeln!(out, "    native unknown {direction} audit: id {id} dispatches {count}");
+            }
         }
         let mut kinds: Vec<_> = kinds.into_iter().collect();
         kinds.sort_by(|a, b| b.1.cmp(&a.1));
