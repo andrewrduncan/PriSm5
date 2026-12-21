@@ -7315,24 +7315,18 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         (|| -> Option<()> {
             if uint_unorm_alias {
                 let backing = &sampled_backings[index];
-                let (sample_format, allocation_format, extent, layout, size) = match sample.key.format {
-                    hal::Format::R8_UINT => (0xc0100000, 0xc0500000, 0x021bc3bf, 0x93b00204, 8_847_360),
-                    hal::Format::R8G8_UINT => (0xc0e00000, 0xc1200000, 0x010dc1df, 0x91b0022c, 4_718_592),
-                    _ => return None,
-                };
+                use backend_amd::device::GfxLevel;
+                use backend_amd::program::graphics::{RadvSampledLayout, validate_gfx11_radv_uint_unorm_alias};
                 if im.lookup(&requested, false) != Some((sample.key, "alias"))
-                    || backing.modifier.is_some() || backing.size != size || backing.alignment < 65536 { return None; }
-                let words = |bytes: &[u8]| -> Option<[u32; 8]> {
-                    super::vk::image_export::descriptor_address(bytes)?;
-                    Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())))
-                };
-                let view = words(&desc)?;
-                let allocation = words(&allocation_descriptor)?;
-                if view[1] & !0xff != sample_format || allocation[1] & !0xff != allocation_format
-                    || view[2..] != [extent, layout, 0, 0x00400000, 0, 0]
-                    || view[2..] != allocation[2..]
-                    || super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
-                    || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
+                    || backing.modifier.is_some() || tex.mem.offset != 0 || tex.mem.slab().is_some()
+                    || tex.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
+                let (view_format, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
+                if view_format != requested.format || dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1 || flags != 0 { return None; }
+                let (format, channels) = native_sample_format(view_format)?;
+                let layout = RadvSampledLayout { format, width: sample.key.width, height: sample.key.height,
+                    levels: sample.key.levels, base_level, level_count, dst_sel: gfx11_host_dst_sel(swizzle, channels) };
+                validate_gfx11_radv_uint_unorm_alias(GfxLevel::Gfx11_5, &desc, &allocation_descriptor,
+                    backing.size, backing.alignment, layout)?;
             }
             if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
                 && !tex.gpu_written && sample.source.is_some()
