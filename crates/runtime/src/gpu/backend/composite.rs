@@ -179,6 +179,9 @@ struct Counts {
     edges_skipped: AtomicU64,
     gpu_edges: AtomicU64,
     submit_waits: AtomicU64,
+    /// CPU waits for Vulkan writes in flight to a native piece's reads.
+    read_waits: AtomicU64,
+    read_wait_us: AtomicU64,
     submit_wait_us: AtomicU64,
     /// Microseconds in routing, native submissions (translation and making reads current
     /// included), Vulkan submissions.
@@ -371,7 +374,24 @@ impl Composite {
                 return Err("the piece's descriptors changed: it writes, and Vulkan cannot hear of it".into());
             }
             for &(start, size) in reads {
-                self.vulkan.make_current(q, GuestRange { start, size }, false);
+                let range = GuestRange { start, size };
+                // A GPU edge orders GPU work only: Vulkan writes still in flight to what this
+                // piece reads may reach guest memory on the CPU (homes written back after
+                // completion), which make_current does not cover. Wait for those first.
+                if let Some(pending) = self.vulkan.pending_writer(range) {
+                    for &t in pending.tickets() {
+                        if t.queue.is_raw_receipt() {
+                            continue;
+                        }
+                        if !self.vulkan.done(t) {
+                            let t0 = Instant::now();
+                            let _ = self.vulkan.wait(t, Duration::from_secs(10));
+                            self.counts.read_waits.fetch_add(1, Relaxed);
+                            self.counts.read_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                        }
+                    }
+                }
+                self.vulkan.make_current(q, range, false);
             }
             self.counts.made_current.fetch_add(reads.len() as u64, Relaxed);
             writes.extend_from_slice(w);
@@ -748,7 +768,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); waits for Vulkan writes to native reads {} ({} us); ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -762,6 +782,8 @@ impl Backend for Composite {
             n(&c.gpu_edges),
             n(&c.submit_waits),
             n(&c.submit_wait_us),
+            n(&c.read_waits),
+            n(&c.read_wait_us),
             n(&c.us[0]) / 1000,
             n(&c.us[1]) / 1000,
             n(&c.us[2]) / 1000,
