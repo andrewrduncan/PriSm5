@@ -2983,6 +2983,97 @@ mod tests {
         assert!(!st.has_unique_section_backing(a, PAGE));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn section_backing_index_matches_full_scan_after_mapping_edits() {
+        const CHILD: &str = "PRISM5_SECTION_INDEX_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mem::tests::section_backing_index_matches_full_scan_after_mapping_edits", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_SECTIONS", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "section index child did not run: {stdout}");
+            return;
+        }
+
+        use crate::sections::Sec;
+        let scan = |st: &MemState, start: u64, len: u64| {
+            let Some(runs) = st.phys_run(start, len) else { return false; };
+            let mut expected = start;
+            for (section, offset, size) in runs {
+                let end = offset + size;
+                for mapping in st.vmas.values() {
+                    let (other, base) = match mapping.kind {
+                        VmaKind::Reserved => continue,
+                        VmaKind::Direct => (Sec::Dmem, mapping.phys),
+                        _ => (Sec::Anon, mapping.off),
+                    };
+                    if section != other { continue; }
+                    let overlap = offset.max(base);
+                    if overlap < end.min(base + mapping.size)
+                        && mapping.start + (overlap - base) != expected + (overlap - offset)
+                    {
+                        return false;
+                    }
+                }
+                expected += size;
+            }
+            true
+        };
+
+        reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        const PAGES: u64 = 32;
+        let start = MMAP_BASE;
+        let end = start + PAGES * PAGE;
+        let mut st = MEM.lock();
+        let mut physical: [u64; 8] =
+            std::array::from_fn(|_| st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap());
+        let mut rng = 0x8e67_2d4c_a491_58b7u64;
+        let mut next = |limit: u64| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) % limit
+        };
+        let mut unique = 0;
+        let mut aliased = 0;
+        for step in 0..160 {
+            let pages = 1 + next(4);
+            let base = start + next(PAGES - pages + 1) * PAGE;
+            let size = pages * PAGE;
+            let slot = next(physical.len() as u64) as usize;
+            match step % 5 {
+                0 => {
+                    let offset = next(5 - pages) * PAGE;
+                    st.map(base, size, VmaKind::Direct, 3, physical[slot] + offset, 3, "index test direct").unwrap();
+                }
+                1 => {
+                    st.map(base, size, VmaKind::Flexible, 3, 0, 0, "index test flexible").unwrap();
+                }
+                2 => st.protect(base, base + size, PROT_CPU_READ).unwrap(),
+                3 => st.unmap_range(base, base + size),
+                _ => {
+                    st.dmem_release(physical[slot], 4 * PAGE);
+                    physical[slot] = st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap();
+                }
+            }
+
+            for _ in 0..24 {
+                let offset = next(PAGE);
+                let address = start + next(PAGES) * PAGE + offset;
+                let len = 1 + next((end - address).min(3 * PAGE));
+                let expected = scan(&st, address, len);
+                assert_eq!(st.has_unique_section_backing(address, len), expected,
+                    "section index differs after edit {step} for {address:#x}+{len:#x}");
+                unique += usize::from(expected);
+                aliased += usize::from(!expected && st.phys_run(address, len).is_some());
+            }
+        }
+        assert!(unique > 100 && aliased > 10, "weak mapping sample: {unique} unique, {aliased} aliased");
+    }
+
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
     fn positional_read_eof_and_error_are_not_full_completion() {
