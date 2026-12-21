@@ -1625,11 +1625,17 @@ mod tests {
         // the same aligned s8 after a load, a wait and independent arithmetic.
         let literal = crate::decode_words(&[
             0x9308_ff05, 160, 0x8105_8105, 0xf428_000c, 0x1000_0020,
-            0xbf8c_c07f, 0x8686_0600, 0xf42c_020c, 0x1000_0000, end,
+            0xbf8c_c07f, add, 0xf42c_020c, 0x1000_0000, end,
         ]).unwrap();
         assert_eq!(literal[2].smem_soffset(), 8);
         assert!(scalar_buffer_offset_aligned(&literal, &literal[2]));
         assert!(scalar_buffer_offset_aligned(&literal, &literal[5]));
+
+        // An unknown opcode must not act as proof that s8 stayed intact.
+        let unknown = crate::decode_words(&[
+            0x9308_ff05, 160, 0x8686_0600, 0xf42c_020c, 0x1000_0000, end,
+        ]).unwrap();
+        assert!(!scalar_buffer_offset_aligned(&unknown, &unknown[2]));
     }
 
     #[test]
