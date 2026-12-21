@@ -10489,7 +10489,8 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                     }
                     // Sampled images with a pending fast clear: resolved as the translated
                     // draw would before sampling, inside the batch the export waits for.
-                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).collect();
+                    // Storage images too: their dry lookup refuses a pending clear as well.
+                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).chain(d.storage.iter().map(|p| p.key())).collect();
                     if !sample_keys.is_empty() {
                         e.resolve_fast_clears(&sample_keys);
                     }
@@ -10566,6 +10567,24 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                         e.claim_meta(t.key, z.meta, z.clear);
                         if z.meta != 0 && !e.meta_idle(z.meta) {
                             return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
+                        }
+                        // A fast clear pending on the depth image: resolve it as the translated
+                        // draw would before using it, and submit that first.
+                        if super::images::with(|im| im.clears_pending(&[t.key])) {
+                            e.resolve_fast_clears(&[t.key]);
+                            if e.stopped {
+                                return crate::native_vm::gfx_shadow::early("depth clear resolve stopped the executor");
+                            }
+                            if super::images::with(|im| im.clears_pending(&[t.key])) {
+                                return crate::native_vm::gfx_shadow::early("depth fast clear stays pending after resolve");
+                            }
+                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                                Some(q) => d.queued = Some(q),
+                                None => {
+                                    e.flush();
+                                    d.queued = None;
+                                }
+                            }
                         }
                         // Depth a storage view wrote since (`Images::depth_copies`): copy it into
                         // the depth image as the translated draw would, and submit that first.

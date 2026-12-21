@@ -5675,6 +5675,7 @@ impl PreparedNativeStorage {
 impl PreparedNativeStorage {
     /// Data plane only. Mapping exclusion must use `guest_ranges`.
     pub fn guest_range(&self) -> (u64, u64) { (self.0.key.base, self.0.span) }
+    pub fn key(&self) -> ImageKey { self.0.key }
     pub fn image_use(&self) -> NativeImageUse {
         let mut use_ = self.0.image_use();
         use_.guest_ranges = self.guest_ranges().collect();

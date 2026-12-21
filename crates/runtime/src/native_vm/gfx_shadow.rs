@@ -1271,7 +1271,7 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let mut g = shadow_state(m)?;
     let sh = g.as_mut().unwrap();
     let (es_p, ps_p) = place_host(sh, d, &es, &ps, host.map(|h| (h, sh.table.va)))?;
-    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    let mapping = crate::mem::mapping_read_for(Duration::from_micros(500)).ok_or("guest mappings busy")?;
     for &(_, base, span, ..) in &want {
         if mapping.phys_run(base, span).is_none() {
             return Err("guest colour target span is not mapped".into());
@@ -1283,6 +1283,15 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // guard excludes remaps through the handback.
     let export = |queued: Option<u64>| unsafe { images::export_draw_targets_why(&spans, &d.samples, &d.storage, depth_request, queued) };
     let lease = retry_completed(export, d.queued)
+        .inspect_err(|why| {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, Relaxed) + 1;
+            if why.contains("fast clear") && (n <= 4 || n.is_power_of_two()) {
+                let pending = images::with(|im| d.samples.iter().map(|p| im.clears_pending(&[p.key()])).collect::<Vec<_>>());
+                crate::info!("native gfx group refused ({n}x): {why}: targets {:?} depth {:?} samples {:?} storage {:?}; samples with pending clears {pending:?}", d.targets, d.depth_target,
+                    d.samples.iter().map(|p| p.key()).collect::<Vec<_>>(), d.storage.iter().map(|p| p.key()).collect::<Vec<_>>());
+            }
+        })
         .map_err(|why| format!("group of {} targets: export refused: {why}{}{}", want.len(), if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.colors.len() != want.len() {
