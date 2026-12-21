@@ -154,6 +154,15 @@ impl Planes {
         self.at.get(&base)?.iter().find(|p| p.key == key && p.stencil == stencil)?.slice.checked_mul(u64::from(key.layers))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn overlaps(&self, base: u64, len: u64) -> bool {
+        if len == 0 { return false; }
+        let end = base.saturating_add(len);
+        self.at.range(base.saturating_sub(self.max_span)..end).any(|(&at, planes)| {
+            planes.iter().any(|p| base < at.saturating_add(p.slice.saturating_mul(u64::from(p.key.layers))))
+        })
+    }
+
     /// Include stencil planes of still-cached images even after a newer
     /// owner binds the same guest address.
     #[cfg(target_os = "linux")]
@@ -192,6 +201,22 @@ mod tests {
     const Z: PlaneTiling = PlaneTiling { sw: 24, elem_log2: 2 };
     const S: PlaneTiling = PlaneTiling { sw: 24, elem_log2: 0 };
     const ONE: u32 = 0x3F80_0000;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cp_access_detects_the_interior_of_a_separate_stencil_plane() {
+        let mut planes = Planes::default();
+        let depth = 0x1000_0000;
+        let stencil = 0x1800_0000;
+        let key = key(depth, 2);
+        assert!(planes.bind(depth, key, false, Z));
+        assert!(planes.bind(stencil, key, true, S));
+        let end = stencil + planes.span(stencil, key, true).unwrap();
+        assert!(planes.overlaps(stencil + 0x800, 4));
+        assert!(planes.overlaps(end - 4, 8));
+        assert!(!planes.overlaps(end, 4));
+        assert!(!planes.overlaps(stencil - 4, 4));
+    }
 
     /// A glyph atlas' depth buffer cleared by two compute fills: 1.0 in the depth plane and 1 in
     /// the stencil plane, each leaving the other plane alone.

@@ -228,6 +228,21 @@ impl Backend for VulkanBackend {
         Some(raw_writes::reserve_access(q, writes))
     }
 
+    fn reserve_gpu_uniform_fill(&self, q: QueueId, range: GuestRange, word: u32) -> Option<Box<dyn RawWriteReservation>> {
+        if !native() || !super::front::on() || q != QueueId(0)
+            || range.size == 0 || range.start & 3 != 0 || range.size & 3 != 0
+            || !super::cp::valid(range.start, range.size)
+            || super::images::uniform_word(&[word]).is_none()
+        {
+            return None;
+        }
+        let _parked = RAW_RECORDERS.write();
+        if !raw_writes::pending(Some(&[(range.start, range.size)])).tickets().is_empty() {
+            return None;
+        }
+        Some(raw_writes::reserve_uniform_fill(q, range, word))
+    }
+
     fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
         if ranges.iter().all(|r| r.size == 0) { return by.clone(); }
         let &[physical] = by.tickets() else { panic!("raw write notification requires one native segment ticket"); };

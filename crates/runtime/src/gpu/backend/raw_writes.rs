@@ -153,6 +153,14 @@ pub(super) fn reserve_image_handback(q: QueueId, hazards: Ranges) -> Reservation
     reserve_inner(q, hazards, true, |_| ())
 }
 
+pub(super) fn reserve_uniform_fill(q: QueueId, range: GuestRange, word: u32) -> Box<dyn RawWriteReservation> {
+    let mut writes = Ranges::new();
+    writes.insert(range.start, range.size);
+    Box::new(reserve_inner(q, writes, true, move |writes| {
+        exec::retire_native_uniform_fill(writes, range, word);
+    }))
+}
+
 fn reserve_with(
     q: QueueId,
     writes: Ranges,

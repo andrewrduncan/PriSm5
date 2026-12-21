@@ -49,6 +49,8 @@ pub enum Item {
     /// CS_PARTIAL_FLUSH + ACQUIRE_MEM pair).
     Barrier,
     WriteData { va: u64, data: Vec<u32> },
+    DmaCopy { src: u64, dst: u64, bytes: u64 },
+    DmaFill { dst: u64, bytes: u64, value: u32 },
     LabelWrite { va: u64, value: u64, wide: bool, when: When, cpu_visible: bool },
     /// Later items run once `(mem[va] & mask) cmp reference`, with caches invalidated after.
     /// `writer`: the front end's knowledge of the ticket that writes the label (KnownWriter).
@@ -306,6 +308,14 @@ impl Queues {
                     ib.acquire_inv();
                 }
                 Item::WriteData { va, data } => ib.write_data(*va, data),
+                Item::DmaCopy { src, dst, bytes } => {
+                    ib.dma_copy(*src, *dst, *bytes);
+                    ib.acquire_inv();
+                }
+                Item::DmaFill { dst, bytes, value } => {
+                    ib.dma_fill(*dst, *bytes, *value);
+                    ib.acquire_inv();
+                }
                 Item::LabelWrite { va, value, wide, when, .. } => match when {
                     When::EndOfPipe => ib.release(*va, Some(*value), *wide, true),
                     When::Immediate if *wide => ib.write_data(*va, &[*value as u32, (*value >> 32) as u32]),
