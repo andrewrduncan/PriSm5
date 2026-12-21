@@ -7065,9 +7065,15 @@ impl Export {
     /// The caller's pre-held mapping exclusion must cover the entire guest metadata
     /// allocation, since this cache knows its first metadata word, not the full DCC span.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
-        let span = if self.dcc_meta == Some(s.meta) { self.dcc_span } else { 4 };
-        self.dcc_meta = None;
-        self.dcc_span = 4;
+        // The explicit token already validated a complete metadata allocation.
+        // A redundant legacy admission must not discard that span on refusal.
+        let explicit = self.dcc_meta.is_some() && self.dcc_span > 4;
+        if explicit && self.dcc_meta != Some(s.meta) { return false; }
+        let span = if explicit { self.dcc_span } else { 4 };
+        if !explicit {
+            self.dcc_meta = None;
+            self.dcc_span = 4;
+        }
         let Some(im) = self.cache.as_ref() else { return false };
         let key = self.key;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -16543,8 +16549,14 @@ mod export_lease_tests {
         native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
         let original = native_colour_snapshot(target).unwrap();
         assert_eq!(original.len(), 3840 * 2160 * 8);
-        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        let mut lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
         assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        assert!(!lease.admit_dcc_surface(&Surface { meta: meta + crate::mem::PAGE, ..surface }));
+        assert!(!lease.admit_dcc_surface(&Surface { cmask: true, ..surface }));
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        assert!(lease.admit_dcc_surface(&surface));
         assert_eq!(lease.dcc_span, meta_span);
         unsafe { lease.cancel() }.unwrap();
         assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
@@ -16558,6 +16570,13 @@ mod export_lease_tests {
         native_colour_fill(target, [0.0; 4]).unwrap();
         native_colour_restore(target, &original).unwrap();
         assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        // Restoring the typed data does not resurrect old guest fast-clear hints.
+        // The current idle binding can still be leased again on the same token.
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
         assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         ::platform::guestmem::repaged(meta + meta_span - crate::mem::PAGE, crate::mem::PAGE);
         assert!(native_colour_layout(target).is_err());
