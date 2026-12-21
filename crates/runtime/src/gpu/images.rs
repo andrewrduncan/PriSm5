@@ -6412,7 +6412,7 @@ impl DrawTargetsExport {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, color.key, color.backing.id)?;
+                mark_native_written(im, color.key, color.backing.id, false)?;
             }
         }
         if let Some(depth) = &data.depth_lease {
@@ -6420,7 +6420,7 @@ impl DrawTargetsExport {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id)?;
+                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
             }
         }
         if written {
@@ -6470,14 +6470,14 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         if depth_changed {
             if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
         } else {
-            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id)?;
+            mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id, false)?;
         }
     }
     let storage_changed = complete_native_storage(im, &lease.storage, &lease.storage_backings)?;
     if color_changed {
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
-        mark_native_written(im, lease.key, lease.backing.id)?;
+        mark_native_written(im, lease.key, lease.backing.id, false)?;
         if let Some(meta) = lease.dcc_meta { im.mark_native_dcc_unknown(lease.key, meta); }
     }
     super::vk::image_export::note_native_write();
@@ -6513,7 +6513,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
                 img.native_source_gen = None;
                 im.keep_borrowed(&storage.key);
             }
-            mark_native_written(im, storage.key, backing.id)?;
+            mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
             let generation = im.write_seq;
             let img = im.map.get_mut(&storage.key).unwrap();
@@ -6527,9 +6527,12 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
 }
 
 #[cfg(target_os = "linux")]
-fn mark_native_written(im: &mut Images, key: ImageKey, id: u64) -> Result<(), String> {
+fn mark_native_written(im: &mut Images, key: ImageKey, id: u64, ordered_storage_write: bool) -> Result<(), String> {
     let image = im.map.get_mut(&key).filter(|img| img.mem.export_id() == Some(id)).ok_or("native image allocation no longer current")?;
     if !image.gpu_written || image.overwritten { return Err("native image ownership changed during handoff".into()); }
+    // Attachment writes do not advance the storage sequence, even if an
+    // uncommon caller did not prepare the target through surface_image.
+    if !ordered_storage_write { image.unsequenced_write = true; }
     image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     im.gpu_bases.insert(key.base);
     im.index_owned(key);
