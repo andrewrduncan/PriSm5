@@ -2244,7 +2244,10 @@ fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool, piece: bool) {
                 es: &es_next, ps: &ps_next, es_bytes, ps_bytes },
         ];
         assert_ne!(reference.as_slice(), sentinel.repeat(pixels));
-        rt.write(rt_bytes as u64, &[0; 16]);
+        // A prior piece may have left matching sequence values in both slots.
+        // The encoder must reset the inter-draw label before its first wait.
+        let old_labels = [0xdead_beefu64.to_le_bytes(), 1u64.to_le_bytes()].concat();
+        rt.write(rt_bytes as u64, &old_labels);
         let context = PreallocatedPieceContext { code_va: code.va, table_va: table, ring_va: ring.va,
             label_va: label, first_label: 1 };
         encode_preallocated_piece(context, &draws).unwrap()

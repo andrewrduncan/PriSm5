@@ -720,9 +720,11 @@ pub struct PreallocatedPieceContext {
 pub fn encode_preallocated_piece(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>],
 ) -> Result<(Ib, u32), String> {
-    let Some(last_index) = draws.len().checked_sub(1).and_then(|n| u32::try_from(n).ok()) else {
-        return Err("GFX12 piece has no draws or too many draws".into());
-    };
+    const MAX_DRAWS: usize = 16;
+    if draws.is_empty() || draws.len() > MAX_DRAWS {
+        return Err("GFX12 piece requires 1 to 16 draws".into());
+    }
+    let last_index = (draws.len() - 1) as u32;
     let final_label = ctx.first_label.checked_add(last_index).filter(|_| ctx.first_label != 0)
         .ok_or("GFX12 piece label sequence exhausted")?;
     let inter_draw_label = ctx.label_va.checked_add(8).ok_or("GFX12 piece label address overflow")?;
@@ -733,11 +735,20 @@ pub fn encode_preallocated_piece(
     {
         return Err("GFX12 piece backing addresses outside the preallocated layout".into());
     }
+    let in_code_window = |program: &Program, bytes: u32| {
+        program.va != 0 && program.va >> 40 == ctx.code_va >> 40
+            && bytes.checked_sub(1).and_then(|last| program.va.checked_add(u64::from(last)))
+                .is_some_and(|end| end >> 40 == ctx.code_va >> 40)
+    };
     let mut ib = Ib::new(true);
+    if last_index != 0 {
+        // A serialized prior piece can still have the same label value.
+        // Confirm the reset before any equal-wait can observe that old value.
+        ib.write_data(inter_draw_label, &[0]);
+    }
     for (index, draw) in draws.iter().enumerate() {
         if draw.target.layout != ColorLayout::Linear || draw.target.va == 0
-            || draw.es.va == 0 || draw.ps.va == 0
-            || draw.es.va >> 40 != ctx.code_va >> 40 || draw.ps.va >> 40 != ctx.code_va >> 40
+            || !in_code_window(draw.es, draw.es_bytes) || !in_code_window(draw.ps, draw.ps_bytes)
         {
             return Err("GFX12 piece draw outside the linear backing or code window".into());
         }
@@ -749,13 +760,14 @@ pub fn encode_preallocated_piece(
         flush_cb_gfx12(&mut ib);
         if index < last_index as usize {
             let sequence = ctx.first_label + index as u32;
-            // The calibrated colour flush precedes the EOP signal. The next
-            // preamble/acquire follows the wait and invalidates readers.
-            ib.release(inter_draw_label, Some(u64::from(sequence)), false, true);
+            // The calibrated colour flush precedes the EOP signal; GFX12
+            // BOP writes the label without a cache operation. The ME wait
+            // orders the next context preamble and GL2 acquire behind it.
+            ib.release(inter_draw_label, Some(u64::from(sequence)), false, false);
             ib.wait_mem(inter_draw_label, sequence, u32::MAX, Cmp::Equal);
         }
     }
-    ib.release(ctx.label_va, Some(u64::from(final_label)), false, true);
+    ib.release(ctx.label_va, Some(u64::from(final_label)), false, false);
     Ok((ib, final_label))
 }
 
@@ -800,8 +812,14 @@ mod tests {
         assert_eq!(label, 7);
         assert_eq!(single.w, expected_single.w);
 
-        let (piece, label) = encode_preallocated_piece(ctx, &[first, second]).unwrap();
-        let mut expected_piece = expected_draw(target, &es, &ps, true);
+        let draws = [first, second];
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: 0, ..ctx }, &draws).is_err());
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: u32::MAX, ..ctx }, &draws).is_err());
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { label_va: u64::MAX - 7, ..ctx }, &draws).is_err());
+        let (piece, label) = encode_preallocated_piece(ctx, &draws).unwrap();
+        let mut expected_piece = Ib::new(true);
+        expected_piece.write_data(ctx.label_va + 8, &[0]);
+        expected_piece.w.extend(expected_draw(target, &es, &ps, true).w);
         expected_piece.release(ctx.label_va + 8, Some(7), false, true);
         expected_piece.wait_mem(ctx.label_va + 8, 7, u32::MAX, Cmp::Equal);
         expected_piece.w.extend(expected_draw(next_target, &es_next, &ps_next, false).w);
@@ -813,7 +831,7 @@ mod tests {
         let wrong_window = PreallocatedPieceDraw { template: &template, target, es: &outside, ps: &ps,
             es_bytes: 280, ps_bytes: 412 };
         assert!(encode_preallocated_piece(ctx, &[wrong_window]).is_err());
-        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: 0, ..ctx }, &[]).is_err());
+        assert!(encode_preallocated_piece(ctx, &[]).is_err());
     }
 
     #[test]
