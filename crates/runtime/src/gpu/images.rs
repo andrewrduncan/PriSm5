@@ -6405,8 +6405,12 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
                     && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
                         || i.gpu_written && !native_overlap_ordered(tex, i))) {
-                static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
+                // Each distinct (sample, other) shape once, up to 32: the steady-state pairs
+                // differ from the first ones at startup.
+                static SEEN: parking_lot::Mutex<Vec<(hal::Format, u32, u32, hal::Format, u32, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+                let shape = (sample.key.format, sample.key.width, sample.key.height, other.key.format, other.key.width, other.key.height, other.key.layers);
+                let new_shape = { let mut g = SEEN.lock(); let n = !g.contains(&shape) && g.len() < 32; if n { g.push(shape); } n };
+                if new_shape {
                     crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.span.max(other.bytes), other.write_gen, other.unsequenced_write);
                 }
                 return Err("sample overlaps another GPU owned image");
