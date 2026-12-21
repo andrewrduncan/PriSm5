@@ -2234,6 +2234,35 @@ mod tests {
         assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).is_err());
     }
 
+    /// The descriptor is judged before the instruction: a tiled T# names the host layout
+    /// gap whatever reads it; a linear array names its type; only a linear 2D view read by an
+    /// unadmitted dimension names the instruction (and which). Every case still refuses.
+    #[test]
+    fn image_refusals_name_the_first_blocker() {
+        let reason = |w0: u32, descriptor: [u32; 8]| {
+            let words = [w0, 0x0040_0514, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+            let mut snapshots = vec![None; plan.resources.len()];
+            snapshots[plan.inst_res[&0].0] = Some(descriptor);
+            linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).map(|uses| uses.len()).map_err(|e| e.0)
+        };
+        let (sample_2d, sample_array) = (0xf080_0f08, 0xf080_0f08 & !0x38 | 5 << 3);
+        let linear_2d = [0, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        let mut tiled_array = [0, 56 << 20, 0, 13 << 28 | 27 << 20, 3, 0, 0, 0];
+        let linear_array = [0, 56 << 20, 0, 13 << 28, 3, 0, 0, 0];
+        assert_eq!(reason(sample_2d, linear_2d), Ok(1));
+        assert_eq!(reason(sample_array, tiled_array), Err("0x0: T# requires a nontrivial host image layout".into()));
+        tiled_array[6] = 1 << 21; // compressed, linear
+        tiled_array[3] &= !(31 << 20);
+        assert_eq!(reason(sample_array, tiled_array), Err("0x0: T# requires a nontrivial host image layout".into()));
+        assert_eq!(reason(sample_array, linear_array), Err("0x0: linear 2d-array T# is not admitted".into()));
+        let mut linear_3d = linear_array;
+        linear_3d[3] = 10 << 28;
+        assert_eq!(reason(sample_2d, linear_3d), Err("0x0: linear 3d T# is not admitted".into()));
+        assert_eq!(reason(sample_array, linear_2d), Err("0x0: unsupported image instruction image_sample 2d-array".into()));
+    }
+
     #[test]
     fn sdwa_scalar_sources_and_host_operand_forms() {
         let mov = 0x7E00_0000 | 1 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_mov_b32") as u32) << 9 | 249;

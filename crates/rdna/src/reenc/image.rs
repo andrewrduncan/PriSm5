@@ -40,6 +40,19 @@ fn image_user(i: &Inst) -> bool {
     })
 }
 
+/// The T# TYPE field's view (SQ_RSRC_IMG_*), as refusals name it.
+fn tsharp_type(kind: u32) -> &'static str {
+    match kind {
+        8 => "1d", 9 => "2d", 10 => "3d", 11 => "cube", 12 => "1d-array", 13 => "2d-array",
+        14 => "2d-msaa", 15 => "2d-msaa-array", _ => "buffer-or-reserved",
+    }
+}
+
+/// The MIMG DIM field's view (SQ_RSRC_IMG_* order less the 1D base), as refusals name it.
+fn instruction_dim(dim: u32) -> &'static str {
+    ["1d", "2d", "3d", "cube", "1d-array", "2d-array", "2d-msaa", "2d-msaa-array"][dim as usize & 7]
+}
+
 /// Prove each selected T# from the Plan's resource snapshot. The memory owner must
 /// also prove the linear host storage layout at the guest VA, including mip pitch.
 /// This does not admit descriptor tables or views that can be picked dynamically.
@@ -51,9 +64,11 @@ pub fn linear_image_uses(
         if i.base_name().is_some_and(|name| name.starts_with("image_bvh")) {
             continue;
         }
-        if !image_user(i) {
-            return Err(Refusal(format!("{:#x}: unsupported image instruction", i.pc)));
-        }
+        // The descriptor is judged before the instruction, so a refusal names what blocks
+        // the program first: a tiled or compressed T# needs a host layout view (the memory
+        // owner's lease route) whatever instruction reads it, while an unadmitted
+        // instruction or dimension over a linear view is this conversion's own gap. Both
+        // refuse; only the reason differs.
         let Some(&(resource, _)) = plan.inst_res.get(&i.pc) else {
             return Err(Refusal(format!("{:#x}: image has no descriptor provenance", i.pc)));
         };
@@ -66,11 +81,18 @@ pub fn linear_image_uses(
         let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
             return Err(Refusal(format!("{:#x}: T# has no valid descriptor snapshot", i.pc)));
         };
-        // TYPE=2D, SW_MODE=linear, no array/pitch overrides, PRT or LOD counter,
-        // cache overrides, sample pattern, or write/read compression.
-        if words[3] >> 28 != 9 || words[3] & (31 << 20) != 0 || words[4] != 0 ||
-            words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0 {
+        // SW_MODE=linear, no array/pitch overrides, PRT or LOD counter, cache overrides,
+        // sample pattern, or write/read compression.
+        if words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0 {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout", i.pc)));
+        }
+        // A linear view of another type (an array, 3D or cube: DEPTH or BASE_ARRAY set).
+        if words[3] >> 28 != 9 || words[4] != 0 {
+            return Err(Refusal(format!("{:#x}: linear {} T# is not admitted", i.pc, tsharp_type(words[3] >> 28))));
+        }
+        if !image_user(i) {
+            return Err(Refusal(format!("{:#x}: unsupported image instruction {} {}", i.pc,
+                i.base_name().unwrap_or("?"), instruction_dim(i.mimg_dim()))));
         }
         let guest_format = ((words[1] >> 20) & 0x1ff) as u16;
         if host_image_format(guest_format).is_none() {
