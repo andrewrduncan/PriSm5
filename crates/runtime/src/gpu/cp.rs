@@ -8152,7 +8152,11 @@ impl Cp {
                         let Ok(t) = super::images::target(&s) else { return false };
                         e.claim_meta(t.key, s.meta, s.clear);
                         if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
-                            crate::info!("native gfx12 exact colour target refused: {why}");
+                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n <= 4 || n.is_power_of_two() {
+                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
+                            }
                             return false;
                         }
                         return crate::native_vm::gfx_shadow::replace(d);

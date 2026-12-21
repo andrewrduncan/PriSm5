@@ -138,8 +138,140 @@ fn waterfall_set(code: &[Inst], k: usize, wave: u8) -> Option<(Vec<u32>, Vec<u32
     if code.iter().enumerate().any(|(j, i)| j != back && i.branch_target().is_some_and(|pc| pc > code[start].pc && pc <= code[back].pc)) {
         return None;
     }
-    let values = vector_values(code, start + 1, k, index, 0)?;
+    let values = vector_values(code, start + 1, k, index, 0)
+        .or_else(|| masked_ffbl_values(code, start, k, back, index, wave))?;
     Some((sites, values))
+}
+
+/// An outer mask-draining loop can supply a waterfall index before its
+/// saved EXEC. The initial AND restricts the mask, the loop's CMPX excludes
+/// zero, FFBL returns a set bit, and the only mask update XORs that bit.
+/// Follow the exact saved mask through the nested loop and reject re-entry
+/// that bypasses initialization or expands the set of initialized lanes.
+fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usize, index: u16, wave: u8) -> Option<Vec<u32>> {
+    use crate::{Enc, Ext, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0, bits};
+    // The guest decoder uses gfx1013 semantics: CMPX writes EXEC only.
+    if wave != 64 || code.iter().any(|i| i.base_name().is_none_or(|n| n.starts_with("s_setreg") || n.starts_with("s_set_gpr_idx") || n.starts_with("s_movrel") || n.starts_with("s_subvector_loop") || n.contains("fork") || n == "s_cbranch_join") || crate::pcflow::is_pc_op(i)) {
+        return None;
+    }
+    let index = index.checked_sub(OP_VGPR0)?;
+    let writes = |i: &Inst, r| crate::wavered::vgpr_rw(i, r).1;
+    let def = (0..start).rev().find(|&j| writes(&code[j], index))?;
+    let ffbl = &code[def];
+    if ffbl.base_name()? != "v_ffbl_b32" || ffbl.enc != Enc::Vop1 || ffbl.ext != Ext::None || ffbl.vdst() != index { return None; }
+    let mask_reg = ffbl.src(0).checked_sub(OP_VGPR0)?;
+    if mask_reg == index { return None; }
+    let skip = def.checked_sub(1)?;
+    let cmp = skip.checked_sub(1)?;
+    let init = cmp.checked_sub(1)?;
+    let check = &code[cmp];
+    let and = &code[init];
+    if check.base_name()? != "v_cmpx_lg_u32" || check.enc != Enc::Vopc || check.ext != Ext::None ||
+        constant(check, check.src(0))? != 0 || check.src(1) != OP_VGPR0 + mask_reg ||
+        code[skip].base_name()? != "s_cbranch_execz" ||
+        and.base_name()? != "v_and_b32" || and.enc != Enc::Vop2 || and.ext != Ext::None ||
+        and.vdst() != mask_reg || and.src(1) != OP_VGPR0 + mask_reg { return None; }
+    let bit_mask = constant(and, and.src(0))?;
+    if bit_mask == 0 || bit_mask.count_ones() as usize > MAX_VALUES { return None; }
+
+    // Only moves saving this iteration's EXEC may stand between FFBL and
+    // the waterfall preheader. The saved pairs must remain unmodified.
+    let mut saved = Vec::new();
+    for i in &code[def + 1..=start] {
+        if i.base_name()? != "s_mov_b64" || i.ssrc0() != OP_EXEC_LO ||
+            i.sdst() > OP_VCC_LO || i.sdst() % 2 != 0 || saved.contains(&i.sdst()) { return None; }
+        saved.push(i.sdst());
+    }
+    // waterfall_set has already matched the complete inner body and its
+    // EXEC := remaining-mask backedge, with no other control flow.
+    if code[start + 1..inner_back].iter().any(|i| i.branch_target().is_some()) {
+        return None;
+    }
+    let rem = code[start].sdst();
+    saved.retain(|&r| r != rem);
+    if !saved.contains(&OP_VCC_LO) { return None; }
+    let restore = code.get(inner_back + 1)?;
+    let update = code.get(inner_back + 2)?;
+    if restore.base_name()? != "s_mov_b64" || restore.sdst() != OP_EXEC_LO || !saved.contains(&restore.ssrc0()) ||
+        update.base_name()? != "v_xor_b32" || update.enc != Enc::Vop2 || update.ext != Ext::None ||
+        update.vdst() != mask_reg || update.src(0) != OP_VGPR0 + mask_reg { return None; }
+    let bit = update.src(1).checked_sub(OP_VGPR0)?;
+    if bit == mask_reg || bit == index { return None; }
+    let shift = (start + 1..head).rev().find(|&j| writes(&code[j], bit))?;
+    let sh = &code[shift];
+    if sh.base_name()? != "v_lshlrev_b32" || sh.enc != Enc::Vop2 || sh.vdst() != bit { return None; }
+    // Plain VOP2 has a VGPR-only source 1, so the required inline constant
+    // one uses the SDWA scalar-source selector for source 1.
+    let operands = match sh.ext {
+        Ext::Sdwa(d) if bits(d, 8, 8) == 6 && bits(d, 16, 8) == 6 && bits(d, 24, 8) == 0x86 =>
+            (OP_VGPR0 + bits(d, 0, 8) as u16, bits(sh.w0, 9, 8) as u16),
+        _ => return None,
+    };
+    // The shift count is the first set bit; shift the constant one.
+    if operands.0 != OP_VGPR0 + index || constant(sh, operands.1)? != 1 ||
+        code[shift + 1..inner_back + 2].iter().any(|i| writes(i, bit)) ||
+        code[def + 1..head].iter().any(|i| writes(i, index)) { return None; }
+    let outer_back = (inner_back + 3..code.len()).find(|&j| code[j].branch_target() == Some(check.pc))?;
+    if code[outer_back].base_name()? != "s_branch" || code[skip].branch_target()? <= code[outer_back].pc { return None; }
+    // No other vector write to the mask may occur, even inside the inner
+    // waterfall. Its only update is the XOR using the proved bit.
+    if code[cmp..=outer_back].iter().enumerate().any(|(off, i)| {
+        let name = i.base_name().unwrap_or("");
+        (name.contains("movrel") && name != "v_movrels_b32") || name.contains("swap") ||
+            (name == "v_movrels_b32" && !(head..inner_back).contains(&(cmp + off))) ||
+            (cmp + off != inner_back + 2 && writes(i, mask_reg))
+    }) { return None; }
+    for (j, i) in code.iter().enumerate() {
+        if let Some(target) = i.branch_target() {
+            if target > and.pc && target <= code[outer_back].pc {
+                if j <= init || j > outer_back || (target <= i.pc && j != inner_back && j != outer_back) ||
+                    (j != inner_back && j != outer_back && target <= update.pc) { return None; }
+            }
+        }
+    }
+    // A pending memory response issued before the loop can arrive after
+    // the first saved mask or vector definition. For this narrow proof,
+    // admit only a retired scalar prefix and a prefix with no memory
+    // writer of the three induction/index vector registers.
+    let protected_scalar: Vec<_> = saved.iter().copied().chain([rem, code[head].vdst(), OP_M0, OP_EXEC_LO]).flat_map(|r| [r, r + 1]).collect();
+    let async_scalar = |i: &Inst| i.enc == Enc::Smem && protected_scalar.iter().any(|&r| {
+        if i.base_name().is_some_and(|n| n.starts_with("s_load") || n.starts_with("s_buffer_load")) {
+            crate::wavemask::scalar_writes_of(i, true).contains(&r)
+        } else {
+            super::writes_sgpr(i, r)
+        }
+    });
+    if code[init..=outer_back].iter().any(async_scalar) { return None; }
+    if let Some(last) = (0..init).rev().find(|&j| async_scalar(&code[j])) {
+        let waited = (last + 1..init).any(|j| {
+            code[j].base_name() == Some("s_waitcnt") && bits(code[j].w0, 8, 6) == 0 &&
+            !code.iter().enumerate().any(|(k, i)| i.branch_target().is_some_and(|pc|
+                pc > code[j].pc && pc <= and.pc && (k < j || k >= init)))
+        });
+        if !waited { return None; }
+    }
+    if code[..=outer_back].iter().any(|i| matches!(i.enc, Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg) &&
+        [mask_reg, index, bit].into_iter().any(|r| writes(i, r))) { return None; }
+    if code.iter().enumerate().any(|(k, i)| k != inner_back && k != outer_back &&
+        i.branch_target().is_some_and(|pc| pc <= i.pc)) { return None; }
+
+    let writes_saved = |i: &Inst| {
+        let explicit = crate::wavemask::scalar_writes_of(i, true);
+        saved.iter().any(|&r| super::writes_sgpr(i, r) || super::writes_sgpr(i, r + 1) ||
+            explicit.contains(&r) || explicit.contains(&(r + 1)))
+    };
+    if code[start + 1..=outer_back].iter().any(writes_saved) { return None; }
+    // End of iteration: further narrowing or restoring this iteration's
+    // saved mask is safe. No arbitrary EXEC write or branch around update
+    // can reactivate a lane whose mask was never initialized.
+    for i in &code[inner_back + 3..outer_back] {
+        let name = i.base_name()?;
+        if name.starts_with("v_cmpx_") { continue; }
+        if name == "s_mov_b64" && i.sdst() == OP_EXEC_LO && saved.contains(&i.ssrc0()) { continue; }
+        if super::writes_sgpr(i, OP_EXEC_LO) || super::writes_sgpr(i, OP_EXEC_LO + 1) ||
+            name.contains("wrexec") || name.contains("saveexec") { return None; }
+    }
+    fit((0..32).filter(|&k| bit_mask & (1 << k) != 0))
 }
 
 /// Finite integer values of an active lane's VGPR in a straight-line region
@@ -372,6 +504,63 @@ fn fit(v: impl IntoIterator<Item = u32>) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waterfall_first_set_bit_of_draining_mask() {
+        // Independently assembled wave64: clamp the mask, narrow EXEC to
+        // nonzero lanes, choose its first bit, waterfall, and clear that bit.
+        let words = [
+            0x362020ff, 0x000000ff, 0x7daa2080, 0xbf880015, 0x7e227510,
+            0xbeea047e, 0xbe90047e, 0xbe92047e, 0x342502f9, 0x86060611,
+            0x7e280511, 0x7da42214, 0xbefc0314, 0xbf8c3f70, 0x7e268700,
+            0x8a927e12, 0xbefe0412, 0xbf85fff8, 0xbefe0410, 0x3a202510,
+            0x7da22681, 0xbf880001, 0x381a250d, 0xbefe046a, 0xbf82ffe9,
+            0xbf810000,
+        ];
+        let code = crate::decode_words(&words).unwrap();
+        let sets = m0_sets_native(&code, Some(64)).unwrap();
+        assert_eq!(sets[&(14 * 4)], (0..8).collect::<Vec<_>>());
+        for (at, word) in [
+            (2, 0x7da82080), // Compare no longer proves nonzero.
+            (9, 0x86060610), // Shift uses the mask, not the bounded index.
+            (19, 0x38202510), // OR rather than the proved mask toggle.
+            (22, 0x7e26cb10), // Dual VGPR writer swaps the mask in SRC0.
+            (23, 0xbefe040e), // Restore an unrelated wider EXEC.
+            (24, 0xbf82ffeb), // Outer edge skips the nonzero compare.
+        ] {
+            let mut changed = words;
+            changed[at] = word;
+            let code = crate::decode_words(&changed).unwrap();
+            assert!(m0_sets_native(&code, Some(64)).is_none(), "unsafe loop at {at}");
+        }
+        let mut changed = words;
+        // A scalar time read overwrites a saved EXEC pair before its restore.
+        changed[20] = 0xf4900400;
+        changed[21] = 0;
+        changed[23] = 0xbefe0410;
+        let code = crate::decode_words(&changed).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_none());
+        // The same time read into an unrelated scalar pair is safe.
+        changed[20] = 0xf4900800;
+        let code = crate::decode_words(&changed).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_some());
+        // A vector comparison explicitly writing the saved scalar pair is
+        // also a clobber, even though it does not write EXEC itself.
+        changed[20] = 0xd4c20010;
+        changed[21] = 0x00022680;
+        let code = crate::decode_words(&changed).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_none());
+
+        // A time read issued before the initial clamp can arrive after the
+        // saved mask assignment unless a full LGKM wait retires it.
+        let mut pending = vec![0xf4900400, 0];
+        pending.extend(words);
+        let code = crate::decode_words(&pending).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_none());
+        pending.insert(2, 0xbf8cc07f);
+        let code = crate::decode_words(&pending).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_some());
+    }
 
     #[test]
     fn deposits_bits_at_the_mask() {

@@ -744,7 +744,15 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
 }
 
 fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
-    let mut g = SHADOW.lock();
+    init_shadow_state(m, SHADOW.lock())
+}
+
+fn shadow_state_for(m: &Mirror, timeout: Duration) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
+    let guard = SHADOW.try_lock_for(timeout).ok_or("native graphics state busy")?;
+    init_shadow_state(m, guard)
+}
+
+fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<Shadow>>) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
     if g.is_none() {
         let q = Queue::new(&m.dev, GFX_QUEUE, Engine::Gfx)?;
         let _ = GFX_HANDLE.set(q.handle());
