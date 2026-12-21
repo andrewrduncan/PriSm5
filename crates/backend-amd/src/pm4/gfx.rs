@@ -136,6 +136,14 @@ pub fn preamble_gfx11(ib: &mut Ib, code_va: u64, attr_ring_va: u64) {
 /// Attribute ring size RADV programs on gfx1151 (SPI_ATTRIBUTE_RING_SIZE.MEM_SIZE 0x15: 22 x 64 KiB).
 pub const ATTR_RING_BYTES: u64 = 22 << 16;
 
+/// The gfx11 attribute ring's whole size: SPI_ATTRIBUTE_RING_SIZE (the preamble's 0x15) gives
+/// one shader engine's slice and the hardware puts SE n at base + n x slice, so the buffer and
+/// its descriptor span every SE (Mesa: attribute_ring_size_per_se * max_se). A one-slice ring
+/// let SE 1 write past the end: the evo's TCP write faults at exactly ring end, then a gfx hang.
+pub fn attr_ring_bytes(num_se: u32) -> u64 {
+    ATTR_RING_BYTES * u64::from(num_se.max(1))
+}
+
 /// The gfx11 attribute ring's buffer descriptor (Mesa ac_build_attr_ring_descriptor): 32_32_32_32_FLOAT,
 /// 16-byte swizzle, index stride 32 elements, OOB_SELECT structured-with-offset. The NGG program sets
 /// the stride itself (RADV's code ORs 16 into word 1).
@@ -287,4 +295,18 @@ pub fn preamble_gfx12(ib: &mut Ib, code_va: u64, table_va: u64, ring_va: u64) {
 pub fn flush_cb_gfx12(ib: &mut Ib) {
     ib.w.extend_from_slice(&[0xc0064900, 0x8040052d, 0, 0, 0, 0, 0, 0]);
     ib.w.extend_from_slice(&[0xc0065800, 0x00022800, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0]);
+}
+
+#[cfg(test)]
+mod attr_ring_tests {
+    use super::*;
+
+    #[test]
+    fn the_attribute_ring_spans_every_shader_engine() {
+        // gfx1151 (2 SEs): 2 x 1400 KiB rounded to 64 KiB, as RADV allocates.
+        assert_eq!(attr_ring_bytes(2), 0x2c0000);
+        assert_eq!(attr_ring_bytes(0), ATTR_RING_BYTES);
+        // The size register stays one slice: MEM_SIZE = slice / 64 KiB - 1 = 0x15.
+        assert_eq!((ATTR_RING_BYTES >> 16) - 1, 0x15);
+    }
 }
