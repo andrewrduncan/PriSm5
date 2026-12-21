@@ -9546,19 +9546,21 @@ fn releaser_thread(q: usize) {
             super::timeline::end(release_track, tl, || format!("wait: GPU completion #{} owner {} shaders {:?}", r.seq, r.name, r.shaders));
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ok && lose_device() {
-                let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
-                crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
-                // (The batch's programs as the title wrote them: a program that never ends, a loop
-                // waiting on memory, shows there.)
-                for &a in &r.shaders {
-                    log_program(a & 0x0000_FFFF_FFFF_FFFF);
-                }
-                // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
-                // refer to.)
-                let runs = draw::run_log_report();
-                if !runs.is_empty() {
-                    crate::warn!("gpu: the last GPU-resolved runs recorded:\n{runs}");
-                }
+                report_release_fault(&r.name, || {
+                    let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
+                    crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
+                    // (The batch's programs as the title wrote them: a program that never ends, a loop
+                    // waiting on memory, shows there.)
+                    for &a in &r.shaders {
+                        log_program(a & 0x0000_FFFF_FFFF_FFFF);
+                    }
+                    // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
+                    // refer to.)
+                    let runs = draw::run_log_report();
+                    if !runs.is_empty() {
+                        crate::warn!("gpu: the last GPU-resolved runs recorded:\n{runs}");
+                    }
+                });
             }
             FLUSHES.fetch_add(1, Ordering::Relaxed);
             let tl = super::timeline::mark();
@@ -11838,6 +11840,19 @@ mod dcc_clear_tests {
     }
 }
 
+/// Fault diagnostics run on the retirement thread. In unwind builds a
+/// failed report must still let the thread publish retirement.
+#[cold]
+fn report_release_fault(_queue: &str, report: impl FnOnce()) {
+    #[cfg(panic = "unwind")]
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(report)).is_err() {
+        lose_device();
+        crate::error!("gpu[{_queue}]: reporting a release fault panicked; GPU execution stops");
+    }
+    #[cfg(panic = "abort")]
+    report();
+}
+
 /// Reports invocations the loop watchdog stopped (after each completed
 /// batch): once per program, which is saved for analysis.
 fn check_watchdog(queue: &str, shaders: &[u64]) {
@@ -11850,6 +11865,12 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     if n == 0 {
         return;
     }
+    WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
+}
+
+#[cold]
+fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
     // The SGPRs of the last invocation stopped (`rdna::translate::LOOP_LIMIT`).
     let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
@@ -11860,7 +11881,6 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     } else {
         Vec::new()
     };
-    WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
     let regs: Vec<String> = sgprs
         .iter()

@@ -2953,12 +2953,13 @@ pub fn fault_report() -> String {
                 }
                 // (The vendor's binary in development checkouts only: a player's log folder is
                 // what they attach to a public report.)
-                if !bin.is_empty() && crate::paths().layout == dsconfig::paths::Layout::Dev {
-                    if let Some(dir) = crate::run_dir() {
-                        let p = dir.join("gpu-fault.bin");
-                        if std::fs::write(&p, &bin).is_ok() {
-                            out.push(format!("vendor binary ({} bytes): {}", bin.len(), p.display()));
-                        }
+                if !bin.is_empty()
+                    && let Some(dir) = crate::run_dir()
+                    && crate::paths().layout == dsconfig::paths::Layout::Dev
+                {
+                    let p = dir.join("gpu-fault.bin");
+                    if std::fs::write(&p, &bin).is_ok() {
+                        out.push(format!("vendor binary ({} bytes): {}", bin.len(), p.display()));
                     }
                 }
                 out.join("; ")
