@@ -429,7 +429,7 @@ pub struct Gfx12PackedXyInputs {
 /// persistent host program identity. No draw-time admission is implied.
 pub fn prepare_gfx12_packed_xy_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>, inputs: Gfx12PackedXyInputs) -> Result<PreparedHostImages, Refusal> {
     let launch = program.launch;
-    if launch.host != NativeGfx::Gfx12 || launch.stage != GraphicsStage::Pixel || launch.wave != 64
+    if launch.host != NativeGfx::Gfx12 || !matches!(launch.stage, GraphicsStage::Pixel) || launch.wave != 64
         || program.user != 2 || proof.ps_system_sgprs != 1
         || inputs != (Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 })
     {
