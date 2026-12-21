@@ -978,20 +978,22 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && d.usage.contains(super::ImageUsage::SAMPLED)
         && (matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
-                && d.format == super::Format::R8_UINT && d.width == 3840 && d.height == 2160 && d.usage.contains(super::ImageUsage::STORAGE)
+                && matches!((d.format, d.width, d.height), (super::Format::R8_UINT, 3840, 2160) | (super::Format::R8G8_UINT, 1920, 1080))
+                && d.usage.contains(super::ImageUsage::STORAGE)
             || purpose == super::GuestImageUse::Texture
                 && matches!((d.format, d.width, d.height), (super::Format::R8G8B8A8_UNORM, 4, 4) | (super::Format::R8G8B8A8_SRGB, 128, 128) | (super::Format::R8G8B8A8_SRGB, 3840, 2160))) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
     }
-    // The title's 160x90 single-layer uint CS output is sampled after its write.
-    // Texture-first and storage-first lookups share the optimal sampled backing.
+    // The title's single-layer integer and packed-float CS outputs are sampled
+    // after their writes. Texture-first and storage-first use the same backing.
     #[cfg(target_os = "linux")]
     if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
         && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
-        && d.format == super::Format::R32_UINT && d.width == 160 && d.height == 90
+        && matches!((d.format, d.width, d.height),
+            (super::Format::R32_UINT, 160, 90) | (super::Format::R32_UINT | super::Format::B10G11R11_UFLOAT_PACK32, 1280, 720))
         && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
