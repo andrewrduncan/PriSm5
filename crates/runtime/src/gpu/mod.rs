@@ -3123,6 +3123,7 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
+pub mod flipvk;
 pub mod slab;
 mod segreserve;
 pub mod timeline;
