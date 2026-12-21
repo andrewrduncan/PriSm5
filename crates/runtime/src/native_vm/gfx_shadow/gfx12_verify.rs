@@ -352,6 +352,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let prepared = (|| -> Result<_, String> {
         let mut g = shadow_state_for(m, deadline.saturating_duration_since(Instant::now()))?;
         let sh = g.as_mut().unwrap();
+        if sh.q.lost().is_some() { return Err("STOP native graphics queue lost".into()); }
+        if sh.q.completed() < sh.q.submitted() { return Err("native graphics queue still running".into()); }
         let (es_p, ps_p) = place(sh, d, &es, &ps)?;
         let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
         let (target_base, span) = target.guest_range();
@@ -454,7 +456,20 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     sh.label.write(0, &[0; 8]);
     ib.release(sh.label.va, Some(n), false, true);
     let waits = [(sync.handle, lease.ready.1)];
-    let submit = match m.vm.try_with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+    // The synchronous queue's preceding ticket was checked before the lease.
+    // Reserve the IB before acquiring any VM state or event locks.
+    let reserved = match sh.q.reserve(&mut ib) {
+        Ok(reserved) => reserved,
+        Err(e) => {
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
+            drop(mapping);
+            drop(g);
+            let why = format!("native IB reservation: {e:?}");
+            if let Some(typed) = &typed { typed.restore_pre_submit(&why)?; }
+            return Err(why);
+        }
+    };
+    let submit = match m.vm.try_with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit_reserved(reserved, &waits, l)) {
         Ok(submit) => submit,
         Err(e) => {
             unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
