@@ -182,6 +182,11 @@ fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usiz
             i.sdst() > OP_VCC_LO || i.sdst() % 2 != 0 || saved.contains(&i.sdst()) { return None; }
         saved.push(i.sdst());
     }
+    // waterfall_set has already matched the complete inner body and its
+    // EXEC := remaining-mask backedge, with no other control flow.
+    if code[start + 1..inner_back].iter().any(|i| i.branch_target().is_some()) {
+        return None;
+    }
     let rem = code[start].sdst();
     saved.retain(|&r| r != rem);
     if !saved.contains(&OP_VCC_LO) { return None; }
