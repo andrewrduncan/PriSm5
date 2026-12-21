@@ -149,9 +149,26 @@ struct Code {
     by_key: HashMap<String, (u64, u32)>,
 }
 
-/// `bounds_probed`: the host is a generation whose structured, atomic and
-/// scalar buffer bounds were measured on hardware (`buffer_instruction_use`).
-fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, bounds_probed: bool) -> Result<Arc<PlanInfo>, String> {
+/// Hardware qualifications for Access bounds. The gfx1201 probe establishes
+/// scalar and untyped bounds. Typed Access retains its existing gfx11.5 gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferBounds {
+    Unqualified,
+    Gfx11_5,
+    Gfx1201,
+}
+
+impl BufferBounds {
+    fn for_device(gfx: GfxLevel, device_id: u32) -> Self {
+        match (gfx, device_id) {
+            (GfxLevel::Gfx11_5, _) => Self::Gfx11_5,
+            (GfxLevel::Gfx12, 0x7550) => Self::Gfx1201,
+            _ => Self::Unqualified,
+        }
+    }
+}
+
+fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, bounds: BufferBounds) -> Result<Arc<PlanInfo>, String> {
     let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
     let cached = cache.lock().unwrap().plans.get(&key).cloned();
     if let Some(info) = cached {
@@ -165,7 +182,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, b
     let (bounded_buffers, scalar_loads) = plan.as_ref().ok().and_then(|plan| {
         rdna::decode_words(&words).ok().map(|code| {
             let analysis = plan.resources();
-            (bounded_buffer_uses(analysis, &code, bounds_probed), scalar_read_uses(analysis, &code))
+            (bounded_buffer_uses(analysis, &code, bounds), scalar_read_uses(analysis, &code))
         })
     }).unwrap_or_default();
     let mut code = cache.lock().unwrap();
@@ -390,7 +407,7 @@ impl NativeBackend {
     fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u64), String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let info = plan_for(&self.code, self.host.as_ref(), launch, self.gfx == GfxLevel::Gfx11_5)?;
+        let info = plan_for(&self.code, self.host.as_ref(), launch, BufferBounds::for_device(self.gfx, self.dev.info.device_id))?;
         // A code snapshot also comes from guest memory. The host discovers the
         // extent while reading it; verify that complete extent before using the
         // analysis or placement. The caller excludes writer/mapping changes
@@ -921,14 +938,14 @@ fn buffer_proof(proofs: &[BufferProof], index: usize) -> BufferProof {
     proofs.get(index).copied().unwrap_or(BufferProof::Unproved("buffer instruction addressing is unproved"))
 }
 
-fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst], bounds_probed: bool) -> Vec<BufferProof> {
+fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst], bounds: BufferBounds) -> Vec<BufferProof> {
     let mut proofs: Vec<Option<BufferProof>> = vec![None; plan.resources.len()];
     for instruction in code {
         let Some(&(index, _)) = plan.inst_res.get(&instruction.pc) else { continue; };
         if plan.resources.get(index).is_none_or(|r| r.kind != ResKind::Buffer) { continue; }
         let proof = &mut proofs[index];
         let BufferProof::Uses(mut uses) = proof.unwrap_or(BufferProof::Uses(BufferUses::default())) else { continue; };
-        *proof = Some(match buffer_instruction_use(instruction, bounds_probed) {
+        *proof = Some(match buffer_instruction_use(instruction, bounds) {
             Ok(BufferUse::Raw) => { uses.raw = true; BufferProof::Uses(uses) }
             Ok(BufferUse::Structured { soffset, typed }) => {
                 uses.structured = true;
@@ -981,33 +998,36 @@ fn structured_buffer_access(name: &str) -> bool {
 }
 
 /// The bound one instruction's addressing has, from its encoding alone.
-/// Hardware evidence (gfx1151 only: other GFX11 and gfx1201 refuse the new forms):
+/// Hardware evidence (gfx1151; gfx1201 probes 62bf6626 and ee37e39b):
 /// raw mode 3 includes SOFFSET and checks each component (probe 62bf6626, AMD
 /// RDNA3/4 ISA §9.4.1); structured mode 0 checks index < NUM_RECORDS and
 /// VGPR+immediate offset < stride per component but adds SOFFSET outside the
 /// check (probes 220ca985 + ee37e39b, GTASPEED b1bf8137 E2); s_buffer_load
 /// checks immediate+SGPR offset against max(stride, 1) * NUM_RECORDS.
-fn buffer_instruction_use(instruction: &rdna::Inst, bounds_probed: bool) -> Result<BufferUse, &'static str> {
+fn buffer_instruction_use(instruction: &rdna::Inst, bounds: BufferBounds) -> Result<BufferUse, &'static str> {
     let name = instruction.base_name().unwrap_or("");
     match instruction.enc {
         rdna::Enc::Smem if name.starts_with("s_buffer_load_dword") => {
-            if !bounds_probed { return Err("scalar buffer bound is unproved on this host"); }
+            if bounds == BufferBounds::Unqualified { return Err("scalar buffer bound is unproved on this host"); }
             if instruction.smem_offset() < 0 { return Err("scalar buffer offset is negative"); }
             Ok(BufferUse::Scalar)
         }
         rdna::Enc::Mubuf if !instruction.buf_idxen() && plain_buffer_access(name) => Ok(BufferUse::Raw),
         rdna::Enc::Mubuf if !instruction.buf_idxen() && dword_buffer_atomic(name) => {
-            if !bounds_probed { return Err("raw buffer atomic bound is unproved on this host"); }
+            if bounds == BufferBounds::Unqualified { return Err("raw buffer atomic bound is unproved on this host"); }
             Ok(BufferUse::Raw)
         }
         rdna::Enc::Mubuf if instruction.buf_idxen() && structured_buffer_access(name) => {
-            if !bounds_probed { return Err("structured buffer bound is unproved on this host"); }
+            let typed = name.contains("_format_");
+            if bounds == BufferBounds::Unqualified || (typed && bounds != BufferBounds::Gfx11_5) {
+                return Err("structured buffer bound is unproved on this host");
+            }
             let soffset = match instruction.buf_soffset() {
                 rdna::OP_NULL => 0,
                 k @ 128..=192 => u32::from(k) - 128,
                 _ => return Err("structured buffer scalar offset is unproved"),
             };
-            Ok(BufferUse::Structured { soffset, typed: name.contains("_format_") })
+            Ok(BufferUse::Structured { soffset, typed })
         }
         // A single-component typed access with neither index nor VGPR offset (an indirect
         // argument writer's first word, DeS 0x308a93f00): one component at a constant address.
@@ -1015,7 +1035,7 @@ fn buffer_instruction_use(instruction: &rdna::Inst, bounds_probed: bool) -> Resu
         rdna::Enc::Mubuf if !instruction.buf_idxen() && !instruction.buf_offen() && matches!(name, "buffer_load_format_x" | "buffer_store_format_x") => {
             // (Its address needs no range check, but the typed forms are admitted only where
             // the typed probes ran.)
-            if !bounds_probed { return Err("fixed typed buffer access is unproved on this host"); }
+            if bounds != BufferBounds::Gfx11_5 { return Err("fixed typed buffer access is unproved on this host"); }
             let soffset = match instruction.buf_soffset() {
                 rdna::OP_NULL => 0,
                 k @ 128..=192 => u32::from(k) - 128,
@@ -1464,17 +1484,17 @@ mod tests {
         let original = buffer_code();
         let host = PlanHost(Mutex::new(original.clone().into()));
         let cache = Mutex::new(Code::default());
-        let first = plan_for(&cache, &host, launch(), true).unwrap();
+        let first = plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap();
         assert!(first.plan.is_ok());
-        assert!(Arc::ptr_eq(&first, &plan_for(&cache, &host, launch(), true).unwrap()));
+        assert!(Arc::ptr_eq(&first, &plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap()));
         *host.0.lock().unwrap() = vec![0xbf810000].into();
-        let changed = plan_for(&cache, &host, launch(), true).unwrap();
+        let changed = plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap();
         assert_ne!(first.id, changed.id);
         *host.0.lock().unwrap() = original.into();
-        let restored = plan_for(&cache, &host, launch(), true).unwrap();
+        let restored = plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap();
         assert_ne!(first.id, restored.id);
         assert_eq!(first.words, restored.words);
-        let wave32 = plan_for(&cache, &host, ComputeLaunch { wave: 32, ..launch() }, true).unwrap();
+        let wave32 = plan_for(&cache, &host, ComputeLaunch { wave: 32, ..launch() }, BufferBounds::Gfx11_5).unwrap();
         assert_ne!(restored.id, wave32.id);
     }
 
@@ -1486,7 +1506,7 @@ mod tests {
         std::thread::scope(|scope| {
             let worker = || {
                 barrier.wait();
-                plan_for(&cache, &host, launch(), true).unwrap()
+                plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap()
             };
             let a = scope.spawn(worker);
             let b = scope.spawn(worker);
@@ -1499,7 +1519,7 @@ mod tests {
     fn compute_class_reuses_placement_and_refreshes_access_ranges() {
         let host = PlanHost(Mutex::new(buffer_code().into()));
         let cache = Mutex::new(Code::default());
-        let info = plan_for(&cache, &host, launch(), true).unwrap();
+        let info = plan_for(&cache, &host, launch(), BufferBounds::Gfx11_5).unwrap();
         let plan = info.plan.as_ref().unwrap();
         let resources = &plan.resources().resources;
         let buffers = |base, size| vec![Some(rdna::conformance::raw_buffer(base, size)); resources.len()];
@@ -1625,7 +1645,7 @@ mod access_tests {
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
-        assert_eq!(bounded_buffer_uses(plan.resources(), &code, true), [RAW]);
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code, BufferBounds::Gfx11_5), [RAW]);
         let mut a = Asm::new();
         a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
         a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, false, true);
@@ -1634,13 +1654,13 @@ mod access_tests {
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
         let both = BufferProof::Uses(BufferUses { raw: true, structured: true, scalar: false, soffset: 0, typed: false, fixed_end: 0, fixed_typed: false });
-        assert_eq!(bounded_buffer_uses(plan.resources(), &code, true), [both]);
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code, BufferBounds::Gfx11_5), [both]);
         let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
         assert_eq!(access(&plan.resources().resources, &raw, &[both]).writes, None);
         let structured = [Some(vec![0x1000, 16 << 16, 4, 0x00014204])];
         assert_eq!(access(&plan.resources().resources, &structured, &[both]).writes, None);
         assert_eq!(resource_extent(&plan.resources().resources[0], structured[0].as_deref(), both), Err("buffer is used both raw and structured"));
-        assert_eq!(bounded_buffer_uses(plan.resources(), &code, false), [BufferProof::Unproved("structured buffer bound is unproved on this host")]);
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code, BufferBounds::Unqualified), [BufferProof::Unproved("structured buffer bound is unproved on this host")]);
 
         let mut a = Asm::new();
         a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, true, false);
@@ -1648,7 +1668,7 @@ mod access_tests {
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
-        assert_eq!(bounded_buffer_uses(plan.resources(), &code, true), [NONE]);
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code, BufferBounds::Gfx11_5), [NONE]);
     }
 
     /// An indirect argument writer (DeS 0x308a93f00): a typed store with neither index nor
@@ -1701,7 +1721,56 @@ mod access_tests {
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::from_owned(words, launch).unwrap();
-        (bounded_buffer_uses(plan.resources(), &code, host == NativeGfx::Gfx11), scalar_read_uses(plan.resources(), &code), plan)
+        let bounds = if host == NativeGfx::Gfx11 { BufferBounds::Gfx11_5 } else { BufferBounds::Unqualified };
+        (bounded_buffer_uses(plan.resources(), &code, bounds), scalar_read_uses(plan.resources(), &code), plan)
+    }
+
+    #[test]
+    fn gfx1201_access_qualifies_probed_buffer_bounds() {
+        use rdna::asm::{Asm, Src::{I, S}};
+
+        let bounds = BufferBounds::for_device(GfxLevel::Gfx12, 0x7550);
+        let other = BufferBounds::for_device(GfxLevel::Gfx12, 0x7480);
+        assert!(other == BufferBounds::Unqualified);
+        let analyze = |mut asm: Asm| {
+            asm.end();
+            let host = PlanHost(Mutex::new(asm.words().into()));
+            let launch = ComputeLaunch { host: NativeGfx::Gfx12, ..launch() };
+            plan_for(&Mutex::new(Code::default()), &host, launch, bounds).unwrap()
+        };
+        let raw = Some(vec![0x1000, 0, 64, 0x30014204]);
+        let structured = Some(vec![0x1000, 16 << 16, 4, 0x00014204]);
+
+        let mut asm = Asm::new();
+        asm.raw(&scalar_buffer_load(0x10, None));
+        let info = analyze(asm);
+        let resources = &info.plan.as_ref().unwrap().resources().resources;
+        for descriptor in [raw.clone(), structured.clone()] {
+            assert_eq!(access(resources, &[descriptor], &info.bounded_buffers).reads, Some(vec![(0x1000, 67)]));
+        }
+
+        for (name, indexed, descriptor, offset, bytes) in [
+            ("buffer_store_dwordx4", true, structured.clone(), 16, 83),
+            ("buffer_atomic_add", true, structured.clone(), 16, 83),
+            ("buffer_atomic_add", false, raw, 0, 67),
+        ] {
+            let mut asm = Asm::new();
+            asm.mubuf(name, 4, 0, 0, I(offset), 0, true, indexed);
+            let info = analyze(asm);
+            let resources = &info.plan.as_ref().unwrap().resources().resources;
+            assert_eq!(access(resources, &[descriptor], &info.bounded_buffers).writes, Some(vec![(0x1000, bytes)]), "{name}");
+        }
+
+        for (name, indexed, soffset, reason) in [
+            ("buffer_store_format_x", true, I(0), "structured buffer bound is unproved on this host"),
+            ("buffer_store_format_x", false, I(0), "fixed typed buffer access is unproved on this host"),
+            ("buffer_store_format_xy", true, I(0), "buffer instruction addressing is unproved"),
+            ("buffer_store_dword", true, S(8), "structured buffer scalar offset is unproved"),
+        ] {
+            let mut asm = Asm::new();
+            asm.mubuf(name, 4, 0, 0, soffset, 0, indexed, indexed);
+            assert_eq!(analyze(asm).bounded_buffers, [BufferProof::Unproved(reason)], "{name}");
+        }
     }
 
     #[test]
