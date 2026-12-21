@@ -5653,12 +5653,23 @@ pub struct PreparedNativeColourTarget {
     id: u64,
     span: u64,
     repage: u64,
+    dcc: Option<PreparedNativeColourDcc>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct PreparedNativeColourDcc {
+    meta: NativeStorageMeta,
+    clear: [u32; 2],
 }
 
 #[cfg(target_os = "linux")]
 impl PreparedNativeColourTarget {
     pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
     pub fn backing_id(&self) -> u64 { self.id }
+    pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once(self.guest_range()).chain(self.dcc.map(|dcc| (dcc.meta.base, dcc.meta.span)))
+    }
 }
 
 /// Use the translated renderer's exact attachment selection and bookkeeping,
@@ -5678,8 +5689,35 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
         let id = img.mem.export_id().ok_or("target export id")?;
         let span = guest_span.max(img.span).max(crate::mem::PAGE);
         if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
-        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage })
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None })
     })
+}
+
+/// Prepare the captured 4K gfx12 guest DCC attachment with its separately
+/// allocated metadata span, before sealing the translated batch. The caller
+/// must resolve owed metadata clears and prove meta_idle before using the token,
+/// and hold guest mapping exclusion over both guest_ranges for the transaction.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_dcc_colour_target(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.sampled_export_gfx12 || !super::vk::image_export::gfx12_optimal_colour_enabled()
+        || s.format != hal::Format::R16G16B16A16_SFLOAT || (s.width, s.height) != (3840, 2160)
+        || guest_span != 66_846_720 || s.meta == 0 || s.cmask || metadata_span != 0x48000
+        || s.meta % crate::mem::PAGE != 0 || s.meta.checked_add(metadata_span).is_none()
+        || native_overlap(s.base, guest_span, s.meta, metadata_span) { return Err("unqualified DCC colour target or metadata span"); }
+    let mut target = prepare_native_colour_target(s, guest_span)?;
+    let meta = NativeStorageMeta { base: s.meta, span: metadata_span };
+    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
+    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
+    Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_dcc_current(im: &Images, target: PreparedNativeColourTarget) -> bool {
+    let Some(dcc) = target.dcc else { return false; };
+    native_storage_metadata_current(im, target.key, dcc.meta, target.repage)
+        && im.meta_of.get(&dcc.meta.base) == Some(&(target.key, dcc.clear))
+        && !im.map.values().any(|img| img.gpu_written && native_overlap(img.key.base, img.span.max(img.bytes), dcc.meta.base, dcc.meta.span))
 }
 
 /// Acquire the same cache identity as the prepared attachment, after the caller
@@ -5712,7 +5750,8 @@ fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Opt
     let key = img.key;
     if img.image != target.image || img.mem.export_id() != Some(target.id) || !img.gpu_written || img.overwritten || img.source.is_some()
         || key.format != hal::Format::R16G16B16A16_SFLOAT || key.levels != 1 || key.layers != 1 || key.ty3d || key.cube
-        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0)
+        || (target.dcc.is_some() && !native_colour_dcc_current(im, target))
+        || (target.dcc.is_none() && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return Err("prepared colour target ownership, layout or backing changed".into());
     }
@@ -5723,7 +5762,8 @@ fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Opt
 fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) -> Result<(), String> {
     if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) { return Err("device lost during native colour verification".into()); }
     let end = target.key.base.checked_add(target.span.max(span)).ok_or("target span overflow")?;
-    if crate::mem::repaged_since(target.key.base, end, target.repage) { return Err("prepared colour target remapped".into()); }
+    if crate::mem::repaged_since(target.key.base, end, target.repage)
+        || target.dcc.is_some_and(|dcc| crate::mem::repaged_since(dcc.meta.base, dcc.meta.base + dcc.meta.span, target.repage)) { return Err("prepared colour target or metadata remapped".into()); }
     Ok(())
 }
 
@@ -5889,16 +5929,17 @@ pub fn native_colour_layout(target: PreparedNativeColourTarget) -> Result<super:
     let guard = native_colour_verify_guard(target)?;
     let im = guard.as_ref().unwrap();
     let img = &im.map[&target.key];
-    let backing = native_colour_backing(super::vk::ctx(), im, img)?;
+    let backing = native_colour_backing(super::vk::ctx(), im, img, target.dcc.is_some())?;
     native_colour_verify_complete(target, img.span)?;
     Ok(backing.colour_layout)
 }
 
 #[cfg(target_os = "linux")]
-fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result<super::vk::image_export::Backing, &'static str> {
+fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_dcc: bool) -> Result<super::vk::image_export::Backing, &'static str> {
     use hal::Backend;
     let key = img.key;
     if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+        if explicit_dcc { return Err("explicit DCC target optimal backing required"); }
         return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
     }
     let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
@@ -5906,7 +5947,8 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result
     if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
         || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
         || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
-        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
+        || (!explicit_dcc && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
+        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) { return Err("target optimal ownership or class"); }
     let view_desc = hal::ViewDesc {
         format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
         range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
@@ -5949,6 +5991,7 @@ pub struct NativeColourExport {
     pub generation: u64,
     key: ImageKey,
     span: u64,
+    dcc: Option<PreparedNativeColourDcc>,
 }
 
 #[cfg(target_os = "linux")]
@@ -6016,6 +6059,7 @@ pub struct Export {
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
     dcc_meta: Option<u64>,
+    dcc_span: u64,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
@@ -6206,8 +6250,8 @@ pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples:
 #[cfg(target_os = "linux")]
 fn single_colour_export(mut group: DrawTargetsExport) -> Export {
     let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, cache, repage, finished } = group.data.take().unwrap();
-    let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span } = colors.pop().unwrap();
-    Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished }
+    let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span, dcc } = colors.pop().unwrap();
+    Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: dcc.map(|dcc| dcc.meta.base), dcc_span: dcc.map_or(4, |dcc| dcc.meta.span), pending_release, ranges, cache, key, span, repage, finished }
 }
 
 /// Lease all color and optional depth/stencil attachments plus the prepared images.
@@ -6274,7 +6318,12 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
         }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
-        let backing = native_colour_backing(c, im, img)?;
+        let dcc = exact.and_then(|target| target.dcc);
+        if let Some(target) = exact.filter(|target| target.dcc.is_some()) {
+            if !legacy || targets.len() != 1 || !samples.is_empty() || !storage_requests.is_empty() || depth_request.is_some()
+                || !native_colour_dcc_current(im, target) { return Err("explicit DCC colour ownership or feedback"); }
+        }
+        let backing = native_colour_backing(c, im, img, dcc.is_some())?;
         // The legacy export may know only the first page. Group callers supply
         // every complete guest span before releasing any attachment.
         let span = img.span.max(guest_span).max(crate::mem::PAGE);
@@ -6283,7 +6332,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || ranges.iter().any(|r: &super::vk::image_export::ExternalRange| r.image == img.image) { return Err("color attachments overlap"); }
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         ranges.push(super::vk::image_export::ExternalRange::colour(img.image, key.levels, key.layers));
-        colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span });
+        colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span, dcc });
     }
     let mut older_overlap_count = 0;
     let mut older_overlap = None;
@@ -6892,7 +6941,7 @@ pub enum NativeWriteOutcome {
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
     lease.discard_remapped_samples();
-    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(4), lease.repage)) {
+    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(lease.dcc_span), lease.repage)) {
         if let Some(im) = lease.cache.as_mut() { im.mark_native_dcc_unknown(lease.key, meta); }
         // The colour write already landed; do not permit a translated replay into it.
         return Err("native DCC metadata mapping changed during handoff".into());
@@ -7016,7 +7065,9 @@ impl Export {
     /// The caller's pre-held mapping exclusion must cover the entire guest metadata
     /// allocation, since this cache knows its first metadata word, not the full DCC span.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
+        let span = if self.dcc_meta == Some(s.meta) { self.dcc_span } else { 4 };
         self.dcc_meta = None;
+        self.dcc_span = 4;
         let Some(im) = self.cache.as_ref() else { return false };
         let key = self.key;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -7029,10 +7080,11 @@ impl Export {
             || im.pending_clears.iter().any(|(k, v)| *k == key || v.0 == s.meta)
             || im.loose_fills.contains_key(&s.meta)
             || im.zero_clears.get(&s.meta).is_some_and(|c| clear_owed(c, s.base, false, s.clear, frame))
-            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(4), self.repage) {
+            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(span), self.repage) {
             return false;
         }
         self.dcc_meta = Some(s.meta);
+        self.dcc_span = span;
         true
     }
 
@@ -16454,6 +16506,63 @@ mod export_lease_tests {
         let dcc_target = prepare_native_colour_target(&dcc, 66_846_720).unwrap();
         assert!(native_colour_layout(dcc_target).is_err());
         assert!(unsafe { export_draw_exact_why(dcc_target, &[], &[], None, None) }.is_err());
+    }
+
+    #[test]
+    fn gfx1201_captured_colour_dcc_ranges() {
+        let t = Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        assert_eq!(guest_size(&t), Some(66_846_720));
+        let meta = t.metadata().unwrap();
+        assert_eq!(meta, 0x3ac3f8000);
+        assert_eq!(meta % crate::mem::PAGE, 0);
+        assert_eq!(meta + 0x48000, 0x3ac440000);
+        assert!(!native_overlap(t.base, guest_size(&t).unwrap(), meta, 0x48000));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_exact_dcc_colour_token_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let span = 66_846_720;
+        let meta = base + 0x0800_0000;
+        let meta_span = 0x48000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token data").unwrap();
+        crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token metadata").unwrap();
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+        let ordinary = prepare_native_colour_target(&surface, span).unwrap();
+        assert!(native_colour_layout(ordinary).is_err());
+        assert!(prepare_native_dcc_colour_target(&surface, span, meta_span - crate::mem::PAGE).is_err());
+        let target = prepare_native_dcc_colour_target(&surface, span, meta_span).unwrap();
+        assert_eq!(target.guest_ranges().collect::<Vec<_>>(), [(base, span), (meta, meta_span)]);
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000, fdcc_control: Some(0x10000044) };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 3840 * 2160 * 8);
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.dcc_meta, Some(meta));
+        assert_eq!(lease.dcc_span, meta_span);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        // The ready point substitutes for an already completed native write.
+        // The independent rig native fixture proves the actual CB state/sampling.
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
+        native_colour_fill(target, [0.0; 4]).unwrap();
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        ::platform::guestmem::repaged(meta + meta_span - crate::mem::PAGE, crate::mem::PAGE);
+        assert!(native_colour_layout(target).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        assert!(unsafe { export_draw_exact_why(target, &[], &[], None, None) }.is_err());
     }
 
     #[test]
