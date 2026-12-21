@@ -1512,8 +1512,9 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} draws, {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            "native: {} draws ({} no-ops), {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.graphics.draws.load(Ordering::Relaxed),
+            self.graphics.no_ops.load(Ordering::Relaxed),
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),

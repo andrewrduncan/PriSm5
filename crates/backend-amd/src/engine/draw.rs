@@ -20,6 +20,8 @@ pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draws completed as no-ops (no effect: R2 23:23).
+    pub(super) no_ops: AtomicU64,
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
     /// largest share of a draw's CPU time).
     states: Mutex<reemit::StateCache>,
@@ -161,11 +163,29 @@ impl NativeBackend {
         let sh = |i: usize| list.register(state, Bank::Shader, i);
         let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
+        // R2 23:23: a draw with no effect (no exported colour target, no depth/stencil test,
+        // write or clear, no stream-out or occlusion counting, and stages proved free of
+        // storage writes) completes as a no-op: it needs no S#, PS or rescue. Unknown stage
+        // stores keep the normal path (skipped and counted when it cannot run).
+        if no_effect(&read)
+            && self.stage_stores(GraphicsStage::Primitive, ES, gs_wave, &sh) == Some(false)
+            && self.stage_stores(GraphicsStage::Pixel, PS, ps_wave, &sh) == Some(false)
+        {
+            self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
+            return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) }));
+        }
         let t0 = Instant::now();
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         super::time("draw: ES stage", t0.elapsed());
         let t0 = Instant::now();
-        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| format!("{at:#x}: PS: {e}"))?;
+        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| {
+            if std::env::var("DS_NATIVE_NOOP_LOG").as_deref() == Ok("1") {
+                eprintln!("native noop check at {at:#x} ({e}): no_effect {} es_stores {:?} ps_stores {:?} mask {:#x}/{:#x}/{:#x} z {:#x} s {:#x} dbc {:#x} count {:#x} so {:#x} render {:#x}",
+                    no_effect(&read), self.stage_stores(GraphicsStage::Primitive, ES, gs_wave, &sh), self.stage_stores(GraphicsStage::Pixel, PS, ps_wave, &sh),
+                    read(0x28238), read(0x2823c), read(0x28714), read(0x28040), read(0x28044), read(0x28800), read(0x28004), read(0x28b94), read(0x28000));
+            }
+            format!("{at:#x}: PS: {e}")
+        })?;
         super::time("draw: PS stage", t0.elapsed());
         let t_state = Instant::now();
         let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
@@ -330,6 +350,43 @@ impl NativeBackend {
     }
 
     /// The prepared, placed program of one stage.
+    /// Whether the stage's program may write memory (storage buffers or images), from its cached
+    /// plan: None when the program or its plan is unavailable (unknown).
+    fn stage_stores(&self, stage: GraphicsStage, (lo, rsrc, _): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32) -> Option<bool> {
+        let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
+        if code_base == 0 {
+            return None;
+        }
+        let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
+        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave).ok()?;
+        Some(resources.iter().any(|r| r.written))
+    }
+
+    /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
+    /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
+    fn plan_resources(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<Vec<rdna::analysis::Resource>>, String> {
+        let words = self.host.program(code_base).ok_or("program code not readable")?;
+        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+        let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
+        let code_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            words.hash(&mut h);
+            h.finish()
+        };
+        let plan_key = (stage as u8, code_base, rsrc1, rsrc2, wave, code_hash);
+        if let Some(r) = self.graphics.plans.lock().unwrap().get(&plan_key).cloned() {
+            return r;
+        }
+        let r = GraphicsPlan::new(&words, launch).map(|p| Arc::new(p.resources().resources.clone())).map_err(|e| e.0);
+        let mut plans = self.graphics.plans.lock().unwrap();
+        if plans.len() > 16384 {
+            plans.clear();
+        }
+        plans.insert(plan_key, r.clone());
+        r
+    }
+
     fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
@@ -340,28 +397,7 @@ impl NativeBackend {
         let words = self.host.program(code_base).ok_or("program code not readable")?;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
-        // The plan's resources, memoized by launch and code (the analysis was most of a cached
-        // stage's CPU time). The key hashes the code words: code rewritten in place misses.
-        let code_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut h);
-            h.finish()
-        };
-        let plan_key = (stage as u8, code_base, rsrc1, rsrc2, wave, code_hash);
-        let cached = self.graphics.plans.lock().unwrap().get(&plan_key).cloned();
-        let resources = match cached {
-            Some(r) => r?,
-            None => {
-                let r = GraphicsPlan::new(&words, launch).map(|p| Arc::new(p.resources().resources.clone())).map_err(|e| e.0);
-                let mut plans = self.graphics.plans.lock().unwrap();
-                if plans.len() > 16384 {
-                    plans.clear();
-                }
-                plans.insert(plan_key, r.clone());
-                r?
-            }
-        };
+        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
         let resources = &resources[..];
         let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
         if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
@@ -466,6 +502,16 @@ fn index_size(index_type: u32) -> Result<u32, String> {
 /// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
 /// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
 /// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
+/// No fixed-function effect: no exported colour target, no depth/stencil test, write or
+/// DB pass, no stream-out, no occlusion counting (DB_COUNT_CONTROL ZPASS/ZFAIL enables).
+fn no_effect(read: &dyn Fn(u32) -> u32) -> bool {
+    let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714)) != 0;
+    let (z, stencil, control) = (read(0x28040), read(0x28044), read(0x28800));
+    let depth = (z & 3 != 0 && control & 0b110 != 0) || (stencil & 1 != 0 && control & 1 != 0) || read(0x28000) & 0x1f != 0;
+    let counting = (read(0x28004) >> 8) & 0xff != 0;
+    !colour && !depth && !counting && read(0x28b94) == 0
+}
+
 fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
     let formatted = (0..8).filter(|i| (col_format >> (4 * i)) & 15 != 0).fold(0, |m, i| m | 15 << (4 * i));
     target & shader & formatted
@@ -626,6 +672,25 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn a_draw_without_effect_is_recognised() {
+        let none: Vec<(u32, u32)> = vec![(0x28238, 0xffff_ffff), (0x2823c, 0xf)];
+        assert!(no_effect(&regs(&none)), "no colour format exported");
+        let colour = [none.clone(), vec![(0x28714, 4)]].concat();
+        assert!(!no_effect(&regs(&colour)));
+        // Depth bound but test and write off: no effect; with Z test on: effect.
+        let depth_off = [none.clone(), vec![(0x28040, 3)]].concat();
+        assert!(no_effect(&regs(&depth_off)));
+        let depth_on = [depth_off.clone(), vec![(0x28800, 2)]].concat();
+        assert!(!no_effect(&regs(&depth_on)));
+        // Depth test enabled but nothing bound: no effect.
+        assert!(no_effect(&regs(&[none.clone(), vec![(0x28800, 0x7007f3)]].concat())));
+        // Stencil bound and enabled, stream-out, occlusion counting: effects.
+        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28044, 1), (0x28800, 1)]].concat())));
+        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28b94, 1)]].concat())));
+        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28004, 1 << 8)]].concat())));
+    }
 
     #[test]
     fn resummarize_is_a_no_op_without_htile_and_clears_still_need_it() {
