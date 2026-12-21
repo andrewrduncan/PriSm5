@@ -3750,6 +3750,10 @@ impl Ctx {
 
     /// The external waits a main-queue submission needs (those signalled already dropped).
     fn external_waits(&self) -> Vec<vk::SemaphoreSubmitInfo<'static>> {
+        // (Only Composite's GPU edges add waits: no lock on the default path.)
+        if !external_edges() {
+            return Vec::new();
+        }
         let mut w = EXTERNAL_WAITS.lock();
         if w.is_empty() {
             return Vec::new();
