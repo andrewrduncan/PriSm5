@@ -365,7 +365,14 @@ impl NativeBackend {
                             eprintln!("native written shadow: T# {words:08x?}");
                         }
                     }
-                    table[slot] = view_descriptor(image.descriptor(), &words);
+                    let descriptor = image.descriptor();
+                    table[slot] = if self.gfx.is_gfx12() {
+                        crate::native_images::gfx12_shadow_view(
+                            descriptor, words[3] & 0x000f_f000, words[4], (words[1] >> 8) & 4095,
+                        )
+                    } else {
+                        view_descriptor(descriptor, &words)
+                    };
                     keeps.push(Keep::Image(image, written));
                 }
             }

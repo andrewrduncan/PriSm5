@@ -506,7 +506,7 @@ fn linear(elem_log2: u32, width: u32, height: u32, levels: u32, logical: &dyn Fn
 /// GFX12 uses 128-byte row pitch for texture accesses and 256-byte row pitch
 /// for mip and slice offsets. Like the guest, the smallest mip starts at zero.
 pub fn gfx12_linear(elem_log2: u32, width: u32, height: u32, levels: u32) -> Layout {
-    let logical = |level| ((width >> level).max(1), (height >> level).max(1));
+    let logical = |level: u32| ((width >> level).max(1), (height >> level).max(1));
     let mut layout = linear(elem_log2, width, height, levels, &logical);
     let row_elements = 128 >> elem_log2;
     for (level, mip) in layout.mips.iter_mut().enumerate() {

@@ -290,17 +290,12 @@ impl LinearImagePlan {
             descriptor[6] = min_lod >> 5;
         } else {
             let levels = (self.layout.mips.len() - 1) as u32;
-            let first = (mip_window >> 12) & 15;
-            let last = (mip_window >> 16) & 15;
-            descriptor[1] |= (levels << 12) | (first << 25);
-            descriptor[3] |= last << 15;
+            descriptor[1] |= levels << 12;
             descriptor[4] = 0; // use the default per-level 128-byte row pitch
             if self.array {
                 descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
-                descriptor[4] = array_window & 0x1fff_1fff;
             }
-            descriptor[5] = (min_lod & 63) << 26;
-            descriptor[6] = min_lod >> 6;
+            descriptor = gfx12_shadow_view(descriptor, mip_window, array_window, min_lod);
         }
         Some(descriptor)
     }
@@ -497,6 +492,23 @@ fn bc1(b: &[u8], opaque: bool, out: &mut [u8; 64]) {
     }
 }
 
+/// Restore a guest view window on a GFX12 linear shadow descriptor. A cached
+/// allocation may be shared by views with different mip/layer windows.
+pub(crate) fn gfx12_shadow_view(
+    mut descriptor: [u32; 8], mip_window: u32, array_window: u32, min_lod: u32,
+) -> [u32; 8] {
+    let first = (mip_window >> 12) & 15;
+    let last = (mip_window >> 16) & 15;
+    descriptor[1] = (descriptor[1] & !(31 << 25)) | (first << 25);
+    descriptor[3] = (descriptor[3] & !(31 << 15)) | (last << 15);
+    if matches!(descriptor[3] >> 28, 11 | 13) {
+        descriptor[4] = array_window & 0x1fff_1fff;
+    }
+    descriptor[5] = (descriptor[5] & !(63 << 26)) | ((min_lod & 63) << 26);
+    descriptor[6] = (descriptor[6] & !127) | ((min_lod >> 6) & 127);
+    descriptor
+}
+
 pub struct NativeImage {
     plan: LinearImagePlan,
     buffer: GpuBuf,
@@ -634,6 +646,8 @@ mod tests {
         let plan = LinearImagePlan::new(GfxLevel::Gfx12, texture, None).unwrap();
         let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
         assert_eq!(desc, [0x800000, 0xc22c2000, 0x0005c00b, 0xd0010204, 0x10001, 0xfc000000, 1, 0]);
+        let alternate = gfx12_shadow_view(desc, 0, 1, 0);
+        assert_eq!(alternate, [0x800000, 0xc02c2000, 0x0005c00b, 0xd0000204, 1, 0, 0, 0]);
         assert_eq!(plan.size(), 2 * (24 + 12 + 6) * 256);
         let mip = &plan.layout.mips[1];
         assert_eq!(mip.offset, 6 * 256);
