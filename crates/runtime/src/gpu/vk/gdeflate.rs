@@ -445,10 +445,13 @@ mod tests {
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "native APR child did not run: {stdout}");
             return;
         }
 
+        crate::mem::reserve_guest_range().unwrap();
         super::super::init().unwrap();
         assert!(enabled(), "Vulkan must offer the opt-in decoder for this test");
         crate::gpu::backend::native::select(Some("native"));
