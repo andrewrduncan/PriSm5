@@ -16121,6 +16121,139 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires released native DMA test on gfx1151, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn exact_colour_native_write_preserves_sampled_sibling() {
+        exact_colour_sibling_fixture(true);
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn exact_colour_sibling_preflight() {
+        exact_colour_sibling_fixture(false);
+    }
+
+    fn exact_colour_sibling_fixture(submit_native: bool) {
+        use backend_amd::device::Device;
+        use backend_amd::pm4::Ib;
+        use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
+        use backend_amd::sync::QueueId;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::sync::Arc;
+
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut sibling = Tsharp::decode(&[0x038b3b00, 0xc1600000, 0x00ffc0ff, 0xd1800924, 3, 0x00700000, 0, 0]);
+        sibling.base = base;
+        let span = guest_size(&sibling).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "exact target sibling native write test").unwrap();
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u32, span as usize / 4).fill(0x40000000); }
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target_key = with(|im| im.surface_image(&surface)).unwrap();
+        with(|im| assert_eq!(im.fill_at(base, 0.0), 1));
+        let sibling_key = Images::key_of(&sibling).unwrap();
+        let sibling_image = with(|im| {
+            let (_, image, _) = im.view_full(&sibling, false, 0, Some(hal::ViewDim::D2Array), None).unwrap();
+            im.reap(0, 0);
+            image
+        });
+        let (selected, before) = with(|im| im.diagnostic_read(sibling_key, 0, 0, false, false)).unwrap();
+        assert_eq!(selected, sibling_key);
+        assert_eq!(before.len(), 1024 * 1024 * 4 * 4);
+        assert!(before.chunks_exact(4).all(|word| word == 0x40000000u32.to_le_bytes()));
+        let (_, target_before) = with(|im| im.diagnostic_read(target_key, 0, 0, true, false)).unwrap();
+        assert!(target_before.iter().all(|&byte| byte == 0));
+        let c = super::super::vk::ctx();
+        assert!(c.gfx11_image_export);
+        let mut drm = ash::vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut properties = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut properties) };
+        assert!(drm.has_render != ash::vk::FALSE);
+        let dev = Arc::new(Device::open(drm.render_minor).unwrap());
+        let mut queue = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+        let label = GpuBuf::new(&dev, 4096, false, false).unwrap();
+        label.write(0, &[0; 8]);
+        let request = prepare_native_colour_target(&surface, 7_864_320).unwrap();
+        assert_ne!(request.image, sibling_image);
+        let sibling_state = || with(|im| {
+            let image = &im.map[&sibling_key];
+            assert!(!image.gpu_written && !image.overwritten);
+            assert!(!im.refreshing.contains_key(&sibling_key) && !im.pending_clears.contains_key(&sibling_key));
+            let region = image.source.expect("tracked sibling source");
+            (region, super::super::track::settled_gen(region).expect("settled sibling generation"), im.uploads, im.reuploads)
+        });
+        // Complete all ordinary target bookkeeping and native device preparation
+        // before settling the CPU sibling. Those steps can mark tracking dirty.
+        // Take the baseline under the same guard as the final ordinary refresh.
+        let (settled, before_state) = (1..=8).find_map(|frame| with(|im| {
+            im.reap(usize::MAX, u64::MAX);
+            im.refresh(sibling_key, &sibling, frame).unwrap();
+            im.one_shot(|_| {});
+            let image = &im.map[&sibling_key];
+            let region = image.source?;
+            let generation = super::super::track::settled_gen(region)?;
+            Some((frame, (region, generation, im.uploads, im.reuploads)))
+        })).expect("initial sibling upload did not settle after all target preparation");
+        eprintln!("sibling tracking settled at fixture frame {settled}");
+        assert_eq!(sibling_state(), before_state);
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        // Only the exact calibrated single-plane non-DCC attachment can be filled with a
+        // uniform 32-bit word regardless of its tiling. No guest-memory BO is imported.
+        if lease.backing.modifier != 0x0200000018601b04 || lease.backing.offset != 0 || lease.backing.size != 7_864_320 {
+            unsafe { lease.cancel() }.unwrap();
+            panic!("unexpected native target backing");
+        }
+        let imports = ImportedBuf::import(&dev, lease.backing.fd.as_raw_fd()).and_then(|buffer| {
+            if buffer.size < lease.backing.size { return Err("native target import too small".into()); }
+            let sync = ImportedSyncobj::import(&dev, lease.ready.0.as_raw_fd())?;
+            Ok((buffer, sync))
+        });
+        let (buffer, sync) = match imports {
+            Ok(imports) => imports,
+            Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("{error}"); }
+        };
+        if submit_native {
+            let mut ib = Ib::new(false);
+            ib.acquire_inv();
+            ib.dma_fill(buffer.va, lease.backing.size, 0x3c003c00);
+            ib.release(label.va, Some(1), true, true);
+            let fd = match queue.handle().export_fd() {
+                Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("native completion export {error}"); }
+            };
+            let ticket = match queue.submit(&mut ib, &[(sync.handle, lease.ready.1)], buffer.bo_list()) {
+                Ok(ticket) => ticket,
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("native submission {error:?}"); }
+            };
+            assert_eq!(native_wrote(lease, fd, ticket.seq).unwrap(), NativeWriteOutcome::Current);
+            assert_eq!(label.read_u64(0), 1);
+        } else {
+            unsafe { lease.cancel() }.unwrap();
+        }
+        assert_eq!(sibling_state(), before_state, "native write changed sibling ownership or generation");
+        assert!(dev.new_fault().is_none());
+        let (selected, target_after) = with(|im| im.diagnostic_read(target_key, 0, 0, true, false)).unwrap();
+        assert_eq!(selected, target_key);
+        assert_eq!(target_after.len(), 1280 * 720 * 8);
+        if submit_native {
+            assert!(target_after.chunks_exact(2).all(|word| word == [0, 0x3c]));
+        } else {
+            assert_eq!(target_after, target_before);
+        }
+        let (selected, after) = with(|im| {
+            let (_, image, _) = im.view_full(&sibling, false, settled + 1, Some(hal::ViewDim::D2Array), None).unwrap();
+            assert_eq!(image, sibling_image);
+            im.diagnostic_read(sibling_key, 0, 0, false, false).unwrap()
+        });
+        assert_eq!(selected, sibling_key);
+        assert_eq!(after, before);
+        assert_eq!(sibling_state(), before_state, "translated lookup uploaded the unchanged sibling again");
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_UPLOAD_BATCH=1; run under GPU lock"]
     fn guarded_mrt_and_depth_only_handoffs() {
         prepare();
