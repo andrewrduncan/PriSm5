@@ -808,6 +808,10 @@ pub fn pending_hit(keys: &[ImageKey]) -> bool {
 
 type SurfaceKey = (u64, i32, u32, u32, u32, u32, bool, u32, u32, u64, u64, [u32; 2]);
 
+fn attachment_view_key(format: hal::Format, mip: u32, layer: u32) -> (hal::Format, hal::ViewDim, u32, u32, u32, u32, [u8; 4], u32) {
+    (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32)
+}
+
 fn surface_key(s: &Surface) -> SurfaceKey {
     (s.base, s.format.as_raw(), s.width, s.height, s.layers, s.levels, s.ty3d, s.mip, s.slice, s.stencil_base, s.meta, s.clear)
 }
@@ -5838,6 +5842,18 @@ impl PreparedNativeColourTarget {
 /// caller's responsibility. This preparation performs no native write.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Real)
+}
+
+/// Program certificates require the exact translated attachment lookup to be
+/// a pure hit before the ordinary bookkeeping is performed.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_program_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupMode) -> Result<PreparedNativeColourTarget, &'static str> {
     if reserved_surface(s) { return Err("colour target reserved by native image work"); }
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
@@ -5845,7 +5861,13 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
         || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
     let repage = crate::mem::repage_seq();
     with(|im| {
+        let dry = if mode == LookupMode::Dry {
+            Some(im.target_lookup(s, LookupMode::Dry).map_err(|_| "translated colour target lookup is not a pure hit")?)
+        } else { None };
         let target = im.target(s).map_err(|_| "target lookup")?;
+        if dry.is_some_and(|old| old.key != target.key || old.image != target.image || old.view != target.view) {
+            return Err("translated colour target lookup changed after dry hit");
+        }
         let img = im.map.get(&target.key).ok_or("target key missing")?;
         if target.image != img.image || s.format != img.key.format || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
         let id = img.mem.export_id().ok_or("target export id")?;
@@ -14565,16 +14587,20 @@ impl Images {
     /// Image for a render target or depth surface: the image of that exact
     /// surface, an alias of it (same address and size, compatible format), or
     /// a new zero-filled image. Marked GPU-written.
+    fn existing_surface_key(&self, s: &Surface) -> (ImageKey, Option<ImageKey>) {
+        let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+        let existing = if self.map.contains_key(&key) { Some(key) } else { self.alias(&key, false) };
+        (key, existing)
+    }
+
     fn surface_image(&mut self, s: &Surface) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if reserved_surface(s) {
             super::exec::lose_device();
             return Err("surface reserved by native image work".into());
         }
-        let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
-        let k = if self.map.contains_key(&key) {
-            key
-        } else if let Some(k) = self.alias(&key, false) {
+        let (key, existing) = self.existing_surface_key(s);
+        let k = if let Some(k) = existing {
             k
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
@@ -14698,7 +14724,27 @@ impl Images {
 
     /// Attachment for a color or depth/stencil surface (one mip level, one layer).
     pub fn target(&mut self, s: &Surface) -> Result<Target, String> {
+        self.target_lookup(s, LookupMode::Real)
+    }
+
+    fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
+        if mode == LookupMode::Dry {
+            let (key, existing) = self.existing_surface_key(s);
+            if existing != Some(key) { return Err("dry target lookup needs image creation or alias".into()); }
+            let img = &self.map[&key];
+            if s.meta != 0 || s.cmask || s.stencil_base != 0 || s.mip != 0 || s.slice != 0 || is_depth(s.format)
+                || key.layers != 1 || key.levels != 1 || key.ty3d || !img.gpu_written || img.overwritten
+                || img.source.is_some() || img.source_gen.is_some() || img.native_source_gen.is_some()
+                || self.borrowed.contains_key(&key) || self.placed.contains_key(&key) || self.copied.contains_key(&key)
+                || self.refreshing.contains_key(&key) || self.pending_clears.contains_key(&key)
+                || self.meta_now.get(&key).map(|v| v.0) != Some(0) {
+                return Err("dry target lookup needs ownership, metadata or placement change".into());
+            }
+            let vkey = attachment_view_key(s.format, 0, 0);
+            let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
+            return Ok(Target { key, image: img.image, view, used: img.used, format: s.format, width: key.width, height: key.height });
+        }
         let k = self.surface_image(s)?;
         if self.placed.contains_key(&k) || self.copied.contains_key(&k) {
             self.unplace(&k, true, "drawn to");
@@ -14745,7 +14791,7 @@ impl Images {
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
         img.unsequenced_write = true;
-        let vkey = (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
+        let vkey = attachment_view_key(format, mip, layer);
         if let Some(&v) = img.views.get(&vkey) {
             return Ok(v);
         }
