@@ -729,7 +729,7 @@ impl D32S8Target {
         let end = self.va.checked_add(TOTAL_BYTES - 1).ok_or("GFX12 depth extent overflow")?;
         let canonical = |va: u64| ((va << 16) as i64 >> 16) as u64 == va;
         if self.va == 0 || self.va & 0xffff != 0 || self.stencil_offset != DEPTH_BYTES
-            || self.size < TOTAL_BYTES || !canonical(self.va) || !canonical(end)
+            || self.size != TOTAL_BYTES || !canonical(self.va) || !canonical(end)
         {
             return Err("GFX12 D32S8 backing outside the stock writer layout".into());
         }
@@ -882,6 +882,35 @@ mod tests {
         target.size += 1;
         target.va += 256;
         assert!(target.bind(&mut state).is_err());
+    }
+
+    #[test]
+    fn d32s8_piece_disables_colour_and_flushes_depth_before_the_label() {
+        let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        for (address, value) in [(0x2801c, 0x059f_09ff), (0x28040, 0x183), (0x28044, 0x181),
+            (0x28004, 0), (0x28008, 0), (0x28238, 0), (0x28800, 0x76)]
+        {
+            guest.retain(|&(a, _)| a != address);
+            guest.push((address, value));
+        }
+        let ctx = PreallocatedPieceContext { code_va: 0xffff_8000_0000_0000, table_va: 0xffff_8000_0020_0000,
+            ring_va: 0xffff_8000_0100_0000, label_va: 0xffff_8000_0200_0000, first_label: 7 };
+        let es = Program { va: ctx.code_va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: ctx.code_va + 0x10000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let depth = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
+        let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
+        let template = prepare_observing(&guest, geometry, 6, true, |_| {}).unwrap();
+        assert_eq!(template.state.regs[&0x28850], 0);
+        assert_eq!(template.state.regs[&0x28854], 0);
+        assert_eq!(template.state.regs[&0x28070], 0x76);
+        let (ib, label) = encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).unwrap();
+        assert_eq!(label, 7);
+        let mut end = Ib::new(true);
+        flush_d32s8_gfx12(&mut end);
+        end.release(ctx.label_va, Some(7), false, false);
+        assert!(ib.w.ends_with(&end.w));
+        guest.push((0x28000, 1)); // DB_RENDER_CONTROL DEPTH_CLEAR_ENABLE
+        assert!(encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).is_err());
     }
 
     #[test]

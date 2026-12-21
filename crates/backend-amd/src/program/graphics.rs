@@ -1135,6 +1135,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gfx1201_depth_writer_requires_the_exact_stencil_plane() {
+        let bytes = |words: [u32; 8]| words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let depth = bytes([0x0100_2000, 0xc02c_0080, 0x0167_c27f, 0x9230_0204,
+            0, 0x0040_0000, 0x0020_8000, 0]);
+        let mut stencil = bytes([0x0101_1000, 0xc00a_0080, 0x0167_c27f, 0x9030_0204,
+            0, 0x0040_0000, 0x0020_8000, 0]);
+        let qualify = |stencil: &[u8], size| gfx1201_d32s8_writer_stencil_offset(&depth, stencil,
+            size, 65536, 2560, 1440);
+        assert_eq!(qualify(&stencil, 19_660_800), Some(0xf0_0000));
+        assert_eq!(qualify(&stencil, 19_660_800 + 65536), None);
+        for byte in [0, 4, 5, 8, 14, 15, 25] {
+            stencil[byte] ^= 1;
+            assert_eq!(qualify(&stencil, 19_660_800), None, "changed byte {byte}");
+            stencil[byte] ^= 1;
+        }
+    }
+
+    #[test]
     fn descriptor_addresses_are_canonical_48_bit() {
         // Low and canonical high (RADV's import range) allocations are addressable.
         assert!(descriptor_addressable(0x1234_5678_0000, 0x10000));
