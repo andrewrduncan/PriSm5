@@ -8212,6 +8212,10 @@ impl Cp {
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 #[cfg(target_os = "linux")]
+                if crate::native_vm::gfx_shadow::watch_shown() {
+                    crate::native_vm::gfx_shadow::clear_last_reason();
+                }
+                #[cfg(target_os = "linux")]
                 let native = if super::native_gfx::on() && h & 1 == 0 {
                     if super::native_gfx::replace() {
                         crate::native_vm::gfx_shadow::count_draw();
@@ -8256,6 +8260,12 @@ impl Cp {
                 #[cfg(target_os = "linux")]
                 if had_candidate {
                     crate::native_vm::gfx_shadow::note_cost(if replaced { 1 } else { 2 }, t_candidate.elapsed());
+                }
+                #[cfg(target_os = "linux")]
+                if crate::native_vm::gfx_shadow::watch_shown() {
+                    let ctx = |a: u32| self.regs.ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0);
+                    let cb0 = ((ctx(0x28C60) as u64) << 8) | ((ctx(0x28E40) as u64 & 0xFF) << 40);
+                    crate::native_vm::gfx_shadow::shown_note(cb0, replaced, had_candidate, super::shaders::ngg_addr(self), super::shaders::ps_addr(self), args.as_ref().map_or(0, |a| a.count));
                 }
                 #[cfg(not(target_os = "linux"))]
                 let replaced = false;

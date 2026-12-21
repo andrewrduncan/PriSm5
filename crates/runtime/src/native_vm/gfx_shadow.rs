@@ -293,6 +293,50 @@ pub fn backoff_note(key: &CandidateKey) {
     m.insert(key.clone(), (flip + backoff_flips(), why));
 }
 
+/// DS_NATIVE_GFX_WATCH_SHOWN=1 (R2 17:31 item 4): every draw whose colour target 0 is a
+/// registered display buffer, by (pixel program, outcome): native, or the reason it stayed
+/// translated. New keys log at once; the table every 300 flips.
+pub fn watch_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DS_NATIVE_GFX_WATCH_SHOWN").is_some_and(|v| v == "1"))
+}
+
+/// Clears the last tallied reason (before a draw's census, under `watch_shown`).
+pub fn clear_last_reason() {
+    LAST_REASON.lock().clear();
+}
+
+pub fn shown_note(cb0_base: u64, replaced: bool, had_candidate: bool, es: u64, ps: u64, count: u32) {
+    let shown = (0..16).any(|i| crate::hle::libs::videoout::display_buffer(i).is_some_and(|(b, _)| b.addr == cb0_base));
+    if !shown {
+        return;
+    }
+    let outcome = if replaced {
+        "native".to_string()
+    } else {
+        let why = LAST_REASON.lock().clone();
+        if why.is_empty() { if had_candidate { "translated (no reason tallied)".into() } else { "no candidate (census off, predicated or untallied)".into() } } else { why }
+    };
+    static SEEN: Mutex<Option<std::collections::HashMap<(u64, u64, String), (u64, u32)>>> = Mutex::new(None);
+    static LAST_TABLE: AtomicU64 = AtomicU64::new(0);
+    let flip = crate::gpu::capture::flips();
+    let mut g = SEEN.lock();
+    let m = g.get_or_insert_with(Default::default);
+    let key = (es, ps, outcome);
+    let e = m.entry(key.clone()).or_insert((0, count));
+    e.0 += 1;
+    if e.0 == 1 {
+        crate::info!("shown-buffer draw (flip {flip}): target {cb0_base:#x} es {es:#x} ps {ps:#x} count {count}: {}", key.2);
+    }
+    if flip / 300 != LAST_TABLE.load(Relaxed) / 300 && flip > 0 {
+        LAST_TABLE.store(flip, Relaxed);
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let rows: Vec<String> = v.iter().take(16).map(|((es, ps, o), (n, c))| format!("{n}x es {es:#x} ps {ps:#x} count {c}: {o}")).collect();
+        crate::info!("shown-buffer draws (flip {flip}): {}", rows.join("; "));
+    }
+}
+
 /// The reason the current draw stays translated.
 pub fn tally(why: &str) {
     {
