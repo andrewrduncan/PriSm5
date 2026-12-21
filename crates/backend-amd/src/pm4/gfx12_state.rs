@@ -370,8 +370,13 @@ fn allowed_lost(a: u32, lost: u32) -> bool {
 
 fn validate_guest(guest: &BTreeMap<u32, u32>, target: LinearColor, count: u32) -> Result<(), String> {
     let r = |a| guest.get(&a).copied().unwrap_or(0);
-    if count == 0 || count > 128 || count % 3 != 0 || r(0x30908) != 4 {
-        return Err("GFX12 requires a direct triangle list within the preallocated subgroup".into());
+    let primitive = r(0x30908);
+    let list = primitive == 4 && count != 0 && count <= 128 && count % 3 == 0;
+    // Stock gfx1201 captured the identical rectangle as a four-vertex strip:
+    // only VGT_PRIMITIVE_TYPE and the draw packet's vertex count differ.
+    let strip = primitive == 6 && count == 4;
+    if !list && !strip {
+        return Err("GFX12 requires a direct triangle list or calibrated four-vertex strip".into());
     }
     // The GFX10.3 passthrough, wave64 and original subgroup settings of the
     // proved vertex-only form. Other stages and preallocation are separate proofs.
@@ -460,7 +465,7 @@ pub fn preallocated_state(
         }
         match regmap::fields_gfx12(a, v) {
             Ok(Some(w)) if w.lost == 0 || allowed_lost(a, w.lost) => {
-                let dynamic = matches!(a, 0x2843c..=0x28450 | 0x282d0 | 0x282d4 | 0x28be8..=0x28bf4 | 0x28810);
+                let dynamic = matches!(a, 0x2843c..=0x28450 | 0x282d0 | 0x282d4 | 0x28be8..=0x28bf4 | 0x28810 | 0x30908);
                 if dynamic || state.regs.get(&w.addr) == Some(&w.value) {
                     state.set(w.addr, &[w.value]);
                 } else if STOCK_PREAMBLE_REGS.iter().any(|&(addr, value)| addr == w.addr && value == w.value) {
@@ -557,6 +562,14 @@ mod tests {
         assert_eq!(state.regs[&0x28184], 0x021c_0780);
         assert!(!state.regs.contains_key(&0x28034)); // depth read base, not screen scissor
         assert!(preallocated_state(&guest, target, &es, &ps, 280, 412, 129).is_err());
+        let mut strip = guest.clone();
+        strip.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let strip_state = preallocated_state(&strip, target, &es, &ps, 280, 412, 4).unwrap();
+        assert_eq!(strip_state.regs[&0x30908], 6);
+        let mut expected = state.regs.clone();
+        expected.insert(0x30908, 6);
+        assert_eq!(strip_state.regs, expected);
+        assert!(preallocated_state(&strip, target, &es, &ps, 280, 412, 6).is_err());
 
         let mut viewport = guest.clone();
         viewport.retain(|&(addr, _)| !matches!(addr, 0x28440 | 0x28250));

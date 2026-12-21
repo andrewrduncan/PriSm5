@@ -1886,6 +1886,16 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
 #[test]
 #[ignore = "GPU: GFX1201 converted state; run only after stock captured draw and reviewed state preflight"]
 fn gfx12_des_draw_8917_reemit() {
+    gfx12_des_draw_8917_primitive(false);
+}
+
+#[test]
+#[ignore = "GPU: GFX1201 four-vertex strip; run only after stock captured draw and reviewed state preflight"]
+fn gfx12_des_draw_8917_strip4_reemit() {
+    gfx12_des_draw_8917_primitive(true);
+}
+
+fn gfx12_des_draw_8917_primitive(strip: bool) {
     use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
         gfx12_state::{preallocated_state, LinearColor}, reemit::{self, Program}};
     let es = std::fs::read(std::env::var("DES8917_ES").expect("exact ES file")).unwrap();
@@ -1938,14 +1948,20 @@ fn gfx12_des_draw_8917_reemit() {
     let ps_user = [247988112, 1048579, 1, 319404];
     let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
     let mut packets = ib(&dev);
-    let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+    let mut guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+    let count = if strip {
+        guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        4
+    } else {
+        6
+    };
     let target = LinearColor { va: rt.va, width: 1920, height: 540 };
     let es_program = Program { va: code.va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: es_user.to_vec() };
     let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_user.to_vec() };
-    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, 6).unwrap();
+    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
     preamble_gfx12(&mut packets, code.va, table, ring.va);
     state.emit(&mut packets);
-    packets.draw_auto(6, 1);
+    packets.draw_auto(count, 1);
     flush_cb_gfx12(&mut packets);
     let label = rt.va + rt_bytes as u64;
     packets.release(label, Some(1), false, true);
