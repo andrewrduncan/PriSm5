@@ -7513,6 +7513,26 @@ fn discard_remapped_native_samples(im: &mut Images, sampled: &[SampledLease]) {
 
 #[cfg(target_os = "linux")]
 impl Export {
+    /// The raw reads are rechecked while this exact lease holds IMAGES, so
+    /// another translated owner cannot appear between this check and submit.
+    pub fn program_buffer_reads_current(&self, reads: &[(u64, u64)]) -> Result<(), String> {
+        let im = self.cache.as_ref().ok_or("program buffer check lacks image cache")?;
+        for &(base, span) in reads {
+            let end = base.checked_add(span).ok_or("program buffer range overflow")?;
+            if span == 0 || !im.meta_reach(base, end, false).is_empty() {
+                return Err("program buffer read overlaps image metadata".into());
+            }
+            if im.map.values().any(|img| {
+                (img.gpu_written || im.refreshing.contains_key(&img.key) || im.pending_clears.contains_key(&img.key)
+                    || im.placed.contains_key(&img.key) || im.copied.contains_key(&img.key))
+                    && native_overlap(base, span, img.key.base, img.span.max(img.bytes))
+            }) {
+                return Err("program buffer reads a GPU-owned or pending image range".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Validate guest DCC bookkeeping under the same guard as the exported image.
     /// The caller has already run prepare_native_dcc_target, sealed the batch and
     /// checked Exec::meta_idle. On refusal, cancel before any native submission.
@@ -16970,6 +16990,8 @@ mod export_lease_tests {
         with(|im| { im.pending_clears.remove(&target.key); });
         assert!(native_colour_layout(target).is_ok());
         let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert!(lease.program_buffer_reads_current(&[(base, span)]).is_err());
+        assert!(lease.program_buffer_reads_current(&[(base + span + crate::mem::PAGE, 64)]).is_ok());
         unsafe { lease.cancel() }.unwrap();
     }
 

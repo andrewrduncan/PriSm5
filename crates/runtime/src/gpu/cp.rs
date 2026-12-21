@@ -8070,7 +8070,7 @@ impl Cp {
                                     e.flush();
                                     if !e.native_gfx12_ok() {
                                         (false, false)
-                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_enabled() || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
+                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
                                         if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
                                             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                                             let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
