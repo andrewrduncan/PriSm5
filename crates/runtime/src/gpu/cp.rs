@@ -4001,6 +4001,13 @@ impl Cp {
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
+        #[cfg(target_os = "linux")]
+        let _title_reader = if super::native_gfx::title_piece_enabled() {
+            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
+            if !super::native_gfx::drain_title_piece() { return; }
+            Some(permit)
+        } else { None };
+
         CUR_SUB.with(|c| c.set(self.sub_index));
         if self.held.is_none() || self.past.is_some() || self.past_wait.is_some() {
             super::precache::end_scope(0);
@@ -6475,6 +6482,13 @@ impl Cp {
 
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
+        #[cfg(target_os = "linux")]
+        let _title_reader = if super::native_gfx::title_piece_enabled() {
+            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
+            if !super::native_gfx::drain_title_piece() { return; }
+            Some(permit)
+        } else { None };
+
         self.sync();
     }
 
@@ -6878,9 +6892,10 @@ impl Cp {
                 target, Instant::now() + Duration::from_secs(2), |access| access.snapshot());
             let (original, input) = if sample {
                 let original = snapshot(target).map_err(PieceSubmitError::Refused)?;
+                let repage = crate::mem::repage_seq();
                 let input = super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
                     .map_err(PieceSubmitError::Refused)?;
-                (Some(original), Some(input))
+                (Some(original), Some((input, repage)))
             } else { (None, None) };
             let admission = prepare.elapsed_us();
             let submit = PieceClock::now();
@@ -6890,7 +6905,7 @@ impl Cp {
             let total_native = total.elapsed_us();
             crate::info!("native gfx12 title piece {ordinal}: admission wall {:.2} us CPU {:.2} us, lease+encode+submit wall {:.2} us CPU {:.2} us, total wall {:.2} us CPU {:.2} us",
                 admission.0, admission.1, submitted.0, submitted.1, total_native.0, total_native.1);
-            if let (Some(original), Some(input)) = (original, input) {
+            if let (Some(original), Some((input, repage))) = (original, input) {
                 if native_gfx::wait_piece_receipt(ticket.seq, Duration::from_secs(2)) != gpu_backend::WaitResult::Complete {
                     return Err(PieceSubmitError::terminal("GFX12 verifier handback failed".into()));
                 }
@@ -6901,7 +6916,10 @@ impl Cp {
                         Ok(native)
                     }).map_err(PieceSubmitError::terminal)?;
                 let still_current = || super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
-                    .is_ok_and(|current| current == input);
+                    .is_ok_and(|current| current == input)
+                    && prepared.buffer_reads.iter().all(|&(base, size)| {
+                        !crate::mem::repaged_since(base, base + size, repage)
+                    });
                 if !still_current() {
                     return Err(PieceSubmitError::terminal("GFX12 comparison input changed before Vulkan replay".into()));
                 }
@@ -7435,6 +7453,13 @@ impl Cp {
     /// GPU-written parts of a home over them are written back first and
     /// waited for.
     fn before_fetch(&mut self, a: u64, bytes: u64) {
+        #[cfg(target_os = "linux")]
+        let _title_reader = if super::native_gfx::title_piece_enabled() {
+            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
+            if !super::native_gfx::drain_title_piece() { return; }
+            Some(permit)
+        } else { None };
+
         if bytes == 0 {
             return;
         }
