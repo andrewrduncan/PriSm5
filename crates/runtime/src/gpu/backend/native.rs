@@ -113,6 +113,34 @@ impl NativeHost for Host {
         })
     }
 
+    fn with_guest_spans(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&[(u64, &[u8])]>)) {
+        let mut f = Some(f);
+        if let Some(end) = va.checked_add(len) {
+            guarded(|table| {
+                let mut spans = Vec::new();
+                let mut at = va;
+                while at < end {
+                    let Some(v) = table.find(at) else {
+                        at = (at | 0xfff) + 1;
+                        continue;
+                    };
+                    let stop = (v.start + v.size).min(end);
+                    if v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0 {
+                        // SAFETY: a CPU-readable guest mapping, kept mapped by the table's lock
+                        // until `f` returns.
+                        spans.push((at - va, unsafe { std::slice::from_raw_parts(at as *const u8, (stop - at) as usize) }));
+                    }
+                    at = stop;
+                }
+                (f.take().unwrap())((!spans.is_empty()).then_some(&spans[..]));
+                Some(())
+            });
+        }
+        if let Some(f) = f {
+            f(None);
+        }
+    }
+
     fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         let mut f = Some(f);
         guarded(|table| {

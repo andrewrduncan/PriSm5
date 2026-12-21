@@ -77,6 +77,11 @@ pub trait NativeHost: Send + Sync {
     fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
         None
     }
+    /// The readable spans of `[va, va + len)` (offset from `va`, bytes), given to `f` while
+    /// they stay mapped; `f` gets None if nothing is readable.
+    fn with_guest_spans(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[(u64, &[u8])]>)) {
+        f(None)
+    }
     /// As `with_guest_bytes`, writable (None: not all mapped writable).
     fn with_guest_bytes_mut(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         f(None)

@@ -315,8 +315,10 @@ impl NativeBackend {
             Some(p) => p?,
             None => {
                 let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                let t_miss = Instant::now();
                 let made = self.prepare_host_compute_program(&info.words, launch, snapshot,
                     reenc::ComputeHostImageTableProof { resources: &is_image, writable_resources: &written }).map(Arc::new);
+                super::time(if made.is_ok() { "table: program miss" } else { "table: program miss (refused)" }, t_miss.elapsed());
                 self.table.lock().unwrap().programs.insert((info.id, class), made.clone());
                 made?
             }
@@ -562,10 +564,28 @@ impl NativeBackend {
                 take(bytes);
             }
         });
-        // Partly resident (reserved or uncommitted pages inside): those read as zeros.
+        // Partly resident (reserved or uncommitted pages inside): those read as zeros. Hashed
+        // in place, span by span; copied out only when they changed.
         if !contiguous {
-            if let Some(bytes) = self.host.copy_guest_bytes_sparse(range.start, range.end - range.start) {
-                take(&bytes);
+            let mut hash = None;
+            let t0 = Instant::now();
+            self.host.with_guest_spans(range.start, range.end - range.start, &mut |spans| {
+                hash = spans.map(|spans| spans.iter().fold(0x5bd1_e995u64, |h, (at, bytes)| {
+                    (h ^ at.rotate_left(17) ^ fast_hash(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                }));
+            });
+            timing[0] = t0.elapsed().as_micros() as u64;
+            match (hash, &known) {
+                (Some(h), Some((image, k))) if h == *k => result = Ok((image.clone(), h)),
+                (Some(h), _) => {
+                    if let Some(bytes) = self.host.copy_guest_bytes_sparse(range.start, range.end - range.start) {
+                        let t1 = Instant::now();
+                        result = pool.upload(plan.take().unwrap(), &bytes).map(|image| (image, h));
+                        timing[1] = t1.elapsed().as_micros() as u64 + 1;
+                        timing[2] = bytes.len() as u64;
+                    }
+                }
+                (None, _) => {}
             }
         }
         super::time(if contiguous { "shadow: read+hash+upload" } else { "shadow: sparse read+hash+upload" }, t_read.elapsed());
