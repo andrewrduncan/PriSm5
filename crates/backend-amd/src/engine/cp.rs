@@ -246,9 +246,15 @@ fn memory_item<'a>(
             }
             if dma.from_register() || dma.source() == 2 {
                 let value = if dma.source() == 2 { dma.from as u32 } else { register(dma.from)? };
-                // Immediate fills write whole words. A fixed destination keeps
-                // only the final word, which has the same value as every earlier word.
-                let fill_bytes = if dma.to_fixed() { 4 } else { bytes & !3 };
+                // Register copies write at least one word for any nonzero size.
+                // Immediate fills write whole words unless the destination is fixed.
+                let fill_bytes = if dma.to_fixed() {
+                    4
+                } else if dma.source() == 2 {
+                    bytes & !3
+                } else {
+                    (bytes & !3).max(4)
+                };
                 if fill_bytes == 0 {
                     return Ok(None);
                 }
@@ -263,13 +269,22 @@ fn memory_item<'a>(
                 if words == 0 {
                     return Ok(None);
                 }
-                let source = if dma.from_fixed() {
+                let mut source = if dma.from_fixed() {
                     dma.from
                 } else {
                     dma.from.checked_add((words - 1) * 4).ok_or("CP DMA fixed-destination source overflows")?
                 };
                 check_range(source, 4, 4)?;
                 check_range(dma.to, 4, 4)?;
+                if source == dma.to {
+                    if dma.from_fixed() || words == 1 {
+                        return Ok(None);
+                    }
+                    // The penultimate iteration already overwrote the final source
+                    // word. The final iteration reads that newly written value.
+                    source -= 4;
+                    check_range(source, 4, 4)?;
+                }
                 return Ok(Some(Item::CopyData { src: source, dst: dma.to, wide: false }));
             }
             check_range(dma.from, bytes, 1)?;
@@ -359,6 +374,46 @@ mod tests {
         let fixed_dst = Dma { command: (1 << 29) | 4096, to: 0x2000, ..overlap };
         assert!(matches!(memory_item(Memory::Dma(fixed_dst), || &[], |_| Ok(0)),
             Ok(Some(Item::CopyData { src: 0x1ffc, dst: 0x2000, wide: false }))));
+    }
+
+    #[test]
+    fn fixed_destination_dma_matches_the_sequential_guest_copy() {
+        let addr = |word: usize| 0x2000 + word as u64 * 4;
+        let index = |va: u64| ((va - 0x2000) / 4) as usize;
+        for fixed_source in [false, true] {
+            for words in 0..=4 {
+                for destination in 0..6 {
+                    let packet = Dma {
+                        control: 0,
+                        command: (1 << 29) | (u32::from(fixed_source) << 28) | (words as u32 * 4 + 3),
+                        from: addr(1),
+                        to: addr(destination),
+                    };
+                    let mut expected = [11, 22, 33, 44, 55, 66];
+                    let mut actual = expected;
+                    for i in 0..words {
+                        expected[destination] = expected[if fixed_source { 1 } else { 1 + i }];
+                    }
+                    if let Some(item) = memory_item(Memory::Dma(packet), || &[], |_| Ok(0)).unwrap() {
+                        let Item::CopyData { src, dst, wide: false } = item else { panic!("{item:?}") };
+                        actual[index(dst)] = actual[index(src)];
+                    }
+                    assert_eq!(actual, expected, "{packet:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_dma_from_a_register_writes_one_dword() {
+        let dma = Dma { control: 0, command: (1 << 26) | 3, from: 0xb000, to: 0x2000 };
+        let item = memory_item(Memory::Dma(dma), || &[], |reg| {
+            assert_eq!(reg, 0xb000);
+            Ok(0xdead_beef)
+        });
+        assert!(matches!(item, Ok(Some(Item::DmaFill { dst: 0x2000, bytes: 4, value: 0xdead_beef }))));
+        let immediate = Dma { control: 2 << 29, command: 3, ..dma };
+        assert!(matches!(memory_item(Memory::Dma(immediate), || &[], |_| unreachable!()), Ok(None)));
     }
 
     #[test]
