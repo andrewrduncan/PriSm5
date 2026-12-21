@@ -679,9 +679,9 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
                         break;
                     }
                     let Some((h, code, spec)) = work.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    match super::shaders::prebuild_translation(code, *h, spec) {
+                    match super::shaders::prebuild_translation(code, *h, spec, usize::MAX) {
                         Ok(PrebuildTranslation::Existing) => { counts[0].fetch_add(1, Ordering::Relaxed); }
-                        Ok(PrebuildTranslation::Written) => { counts[1].fetch_add(1, Ordering::Relaxed); }
+                        Ok(PrebuildTranslation::Written(_)) => { counts[1].fetch_add(1, Ordering::Relaxed); }
                         Ok(PrebuildTranslation::Refused(reason)) => {
                             if counts[2].fetch_add(1, Ordering::Relaxed) < 12 {
                                 crate::warn!("translation prebuild: {h:016x}/{:016x}: {reason}", spec_hash_of(spec));
@@ -703,6 +703,73 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
         return Ok(2);
     }
     Ok(i32::from(refused != 0 || missing_code != 0))
+}
+
+/// The post-exit worker only reads exact compute K records. It does not load
+/// the rest of the learned catalog or warm or prune any existing store.
+#[cfg(target_os = "linux")]
+pub(crate) fn post_exit_translations(shaders: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+    use super::shaders::PrebuildTranslation;
+
+    const MAX_RECORD_BYTES: u64 = 16 << 20;
+    const MAX_CODE_BYTES: u64 = 96 << 20;
+    const MAX_CANDIDATES: usize = 32;
+    const MAX_ATTEMPTS: usize = 8;
+    const MAX_OUTPUT_BYTES: usize = 24 << 20;
+
+    let read = |path: &std::path::Path, limit| -> Result<Vec<u8>, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > limit {
+            return Err(format!("{} exceeds the background input budget", path.display()));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > limit {
+            return Err(format!("{} grew beyond the background input budget", path.display()));
+        }
+        Ok(bytes)
+    };
+
+    let began = std::time::Instant::now();
+    let records = read(&shaders.join("shader-specs.txt"), MAX_RECORD_BYTES)?;
+    super::trcache::open_prebuild(shaders.join("translations"))?;
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<_> = String::from_utf8_lossy(&records).lines().rev()
+        .filter_map(|line| parse_exact(line.strip_prefix("K ")?).and_then(Result::ok))
+        .filter_map(|(h, _, spec)| {
+            (spec.stage == rdna::translate::Stage::Compute && seen.insert((h, spec_hash_of(&spec)))
+                && super::shaders::needs_post_exit_translation(h, &spec)).then_some((h, spec))
+        })
+        .take(MAX_CANDIDATES)
+        .collect();
+    if candidates.is_empty() {
+        eprintln!("post-exit translation: no missing recorded variants ({} bytes scanned)", records.len());
+        return Ok(());
+    }
+    let code_file = read(&shaders.join("shader-specs.code"), MAX_CODE_BYTES)?;
+    let (codes, _, _) = parse_codes(&code_file);
+    let mut output_bytes = 0;
+    let mut written = 0;
+    let mut refused = 0;
+    let mut attempted = 0;
+    for (code, h, spec) in candidates.into_iter().filter_map(|(h, spec)| Some((codes.get(&h)?, h, spec))).take(MAX_ATTEMPTS) {
+        attempted += 1;
+        match super::shaders::prebuild_translation(code, h, &spec, MAX_OUTPUT_BYTES - output_bytes)? {
+            PrebuildTranslation::Existing => {}
+            PrebuildTranslation::Written(bytes) => {
+                output_bytes += bytes;
+                written += 1;
+            }
+            PrebuildTranslation::Refused(_) => refused += 1,
+        }
+        if output_bytes == MAX_OUTPUT_BYTES {
+            break;
+        }
+    }
+    eprintln!("post-exit translation: {attempted} attempted, {written} written, {refused} refused, {} input bytes, {output_bytes} SPIR-V bytes, {} ms",
+        records.len() + code_file.len(), began.elapsed().as_millis());
+    Ok(())
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
