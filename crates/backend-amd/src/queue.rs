@@ -77,7 +77,7 @@ impl GpuBuf {
             return Err(format!("amdgpu_bo_alloc {size:#x}: {}", drm::errno_text(r)));
         }
         let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
-        let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
+        let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_reservation(size), 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
         if r != 0 {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("amdgpu_va_range_alloc: {}", drm::errno_text(r)));
@@ -151,6 +151,16 @@ impl GpuBuf {
         #[cfg(not(target_arch = "x86_64"))]
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Unmapped VA kept after every backend buffer (hang guard D4, R2 20:44): a shader running past
+/// the attribute ring, a code block or an image faults at an address the kernel log names,
+/// instead of writing into the next buffer.
+pub const GUARD_BYTES: u64 = 1 << 16;
+
+/// The VA a buffer of `size` mapped bytes reserves: its mapping, then the guard gap.
+pub fn va_reservation(size: u64) -> u64 {
+    size.next_multiple_of(1 << 16) + GUARD_BYTES
 }
 
 impl Drop for GpuBuf {
@@ -654,4 +664,18 @@ pub fn completed(queues: &[Queue]) -> TicketSet {
         t.add(Ticket { queue: q.id, seq: q.completed() });
     }
     t
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn every_buffer_reserves_an_unmapped_guard_gap() {
+        assert_eq!(va_reservation(1), (1 << 16) + GUARD_BYTES);
+        assert_eq!(va_reservation(22 << 16), (22 << 16) + GUARD_BYTES);
+        // The gap starts exactly at the end of the 64 KiB-rounded mapping.
+        let size = 0x12345u64;
+        assert_eq!(va_reservation(size) - GUARD_BYTES, size.next_multiple_of(1 << 16));
+    }
 }

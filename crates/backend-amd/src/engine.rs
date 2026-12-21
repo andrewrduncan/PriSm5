@@ -499,6 +499,14 @@ impl NativeBackend {
                 _ => {}
             }
         }
+        if host == NativeGfx::Gfx11 && reenc::native_owned() {
+            // Hang guard D4 (R2 20:04): a passed-through T# touches its whole host-computed extent;
+            // it joins the node's reads, which the standalone loop checks against the live VM.
+            let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
+            if let Some(reads) = &mut access.reads {
+                reads.extend(extents);
+            }
+        }
         let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let t_class = Instant::now();
         let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
@@ -574,7 +582,25 @@ impl NativeBackend {
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
-            match self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes) {
+            let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
+            let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            if standalone && result.is_ok() {
+                // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
+                let vm = self.queues.vm();
+                let new = |v: &Option<Vec<(u64, u64)>>, m: Option<usize>| v.as_ref().map_or(&[][..], |v| &v[m.unwrap_or(v.len()).min(v.len())..]).to_vec();
+                let mut spans = new(&access.reads, spans_mark.0);
+                spans.extend(new(&access.writes, spans_mark.1));
+                spans.extend(out[mark..].iter().filter_map(|e| item_span(&e.item)));
+                if let Some((a, n)) = outside_vm(&spans, |a, n| vm.gpu_live(a, n)) {
+                    for (v, m) in [(&mut access.reads, spans_mark.0), (&mut access.writes, spans_mark.1)] {
+                        if let (Some(v), Some(m)) = (v.as_mut(), m) {
+                            v.truncate(m);
+                        }
+                    }
+                    result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
+                }
+            }
+            match result {
                 Ok(()) => {}
                 Err(e) if standalone => {
                     out.truncate(mark);
@@ -696,7 +722,7 @@ impl NativeBackend {
                     let item = self.draw(list, work, d)?;
                     out.push(entry(item));
                 }
-                op => return Err(format!("{at:#x}: {}", unsupported(&op))),
+                op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
             }
         }
         Ok(())
@@ -1089,6 +1115,63 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
     }
 }
 
+/// The whole GFX11 data extent of each image descriptor (MEM's `gfx11_data_range`), or the first
+/// whose extent cannot be determined.
+fn texture_extents(images: &[Option<[u32; 8]>]) -> Result<Vec<(u64, u64)>, (usize, &'static str)> {
+    texture_extents_with(images, extent_strict())
+}
+
+/// DS_NATIVE_EXTENT_STRICT=1: a T# whose extent MEM's decoder can't determine is skipped.
+/// Otherwise only its base page is checked and the T# counted in `EXTENT_UNKNOWN`: the first
+/// evo run skipped about 110 nodes a flip on undetermined classes (sparse/auxiliary/swizzle).
+fn extent_strict() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS_NATIVE_EXTENT_STRICT").is_ok_and(|v| v == "1"))
+}
+
+/// Passed-through T#s whose extent was undetermined (base page checked only).
+pub static EXTENT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn texture_extents_with(images: &[Option<[u32; 8]>], strict: bool) -> Result<Vec<(u64, u64)>, (usize, &'static str)> {
+    images.iter().enumerate().filter_map(|(i, d)| d.map(|d| (i, d))).map(|(i, d)| {
+        let t = crate::native_images::GuestTexture::decode(d);
+        match t.gfx11_data_range() {
+            Ok(r) => Ok((r.start, r.end - r.start)),
+            Err(why) if strict => Err((i, why)),
+            Err(_) => {
+                EXTENT_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok((t.base(), 4096))
+            }
+        }
+    }).collect()
+}
+
+/// The guest memory a CP item writes or waits on.
+fn item_span(item: &Item) -> Option<(u64, u64)> {
+    match item {
+        Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
+        Item::LabelWrite { va, wide, .. } => Some((*va, if *wide { 8 } else { 4 })),
+        Item::LabelWait { va, .. } => Some((*va, 4)),
+        Item::Timestamp { va } => Some((*va, 8)),
+        _ => None,
+    }
+}
+
+/// The first span that is not live in the VM (`live`), if any; empty spans are ignored.
+fn outside_vm(spans: &[(u64, u64)], live: impl Fn(u64, u64) -> bool) -> Option<(u64, u64)> {
+    spans.iter().copied().find(|&(a, n)| n != 0 && !live(a, n))
+}
+
+/// For packets nothing models (A24): the opcode or private operation, as a word the skip table keeps
+/// (`skip_class` drops numbers and 0x words), so each gets its own row.
+fn packet_name(op: &Op, opcode: u32) -> String {
+    match op {
+        Op::Unmodelled | Op::Unknown { private: None } => format!(" (opcode {opcode:02x}h)"),
+        Op::Unknown { private: Some(p) } => format!(" (private operation {p:x}h)"),
+        _ => String::new(),
+    }
+}
+
 fn unsupported(op: &Op) -> &'static str {
     match op {
         Op::Draw(_) => "draws (native graphics outside the Vulkan process is not built; DS_NATIVE_GFX runs it inside)",
@@ -1279,6 +1362,10 @@ impl Backend for NativeBackend {
             code.stats[3]
         );
         drop(code);
+        let unknown = EXTENT_UNKNOWN.load(Ordering::Relaxed);
+        if unknown > 0 {
+            let _ = write!(out, "T# extents undetermined (base page checked): {unknown}; ");
+        }
         if let Some(r) = self.refused.get() {
             let _ = write!(out, "refused: {r} ({}); ", self.drained.get().map_or("", |d| d.as_str()));
         }
@@ -1566,4 +1653,46 @@ mod access_tests {
         let a = access(&[g], &[Some(vec![0x5000, 0x3])], &[false]);
         assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
     }
+
+    #[test]
+    fn unmodelled_and_unknown_packets_keep_their_opcode_in_the_skip_table() {
+        let name = packet_name(&Op::Unmodelled, 0x68);
+        assert_eq!(name, " (opcode 68h)");
+        assert_eq!(skip_class(&format!("0x1000: {}{name}", unsupported(&Op::Unmodelled))), "a packet nothing models yet (opcode 68h)");
+        assert_ne!(skip_class(&packet_name(&Op::Unknown { private: None }, 0x10)), skip_class(&packet_name(&Op::Unknown { private: None }, 0x11)));
+        assert_eq!(packet_name(&Op::Unknown { private: Some(0x2a) }, 0), " (private operation 2ah)");
+        assert_eq!(packet_name(&Op::Nop, 0x10), "");
+    }
+
+
+    #[test]
+    fn a_node_touching_memory_outside_the_live_vm_is_found() {
+        let live = |a: u64, n: u64| a >= 0x1000 && a + n <= 0x9000;
+        assert_eq!(outside_vm(&[(0x1000, 0x100), (0x8000, 0x1000)], live), None);
+        assert_eq!(outside_vm(&[(0x1000, 0x100), (0x8f00, 0x200)], live), Some((0x8f00, 0x200)));
+        assert_eq!(outside_vm(&[(0, 4)], live), Some((0, 4)), "a null address");
+        assert_eq!(outside_vm(&[(0, 0)], live), None, "nothing touched");
+        assert_eq!(item_span(&Item::LabelWait { va: 0x2000, reference: 1, mask: !0, cmp: crate::pm4::Cmp::Equal, writer: None }), Some((0x2000, 4)));
+        assert_eq!(item_span(&Item::WriteData { va: 0x2000, data: vec![1, 2, 3] }), Some((0x2000, 12)));
+        assert_eq!(item_span(&Item::Barrier), None);
+    }
+
+
+    #[test]
+    fn a_passed_through_texture_joins_the_checked_extents_or_is_refused() {
+        // Linear 2D R32_FLOAT 64x64 at 0x1_0000_0000: one 16 KiB level.
+        let linear = [0x0100_0000, (22 << 20) | 0xc000_0000, 15 | (63 << 14), 9 << 28, 0, 0, 0, 0];
+        let got = texture_extents(&[None, Some(linear)]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 0x1_0000_0000);
+        assert!(got[0].1 >= 64 * 64 * 4, "{:#x}", got[0].1);
+        // A compressed (auxiliary) layout's extent is undetermined: refused, naming the slot.
+        let mut compressed = linear;
+        compressed[6] |= 1 << 21;
+        assert_eq!(texture_extents_with(&[Some(linear), Some(compressed)], true).unwrap_err().0, 1);
+        // Not strict: an undetermined extent is checked at its base page.
+        let loose = texture_extents_with(&[Some(compressed)], false).unwrap();
+        assert_eq!(loose, vec![(crate::native_images::GuestTexture::decode(compressed).base(), 4096)]);
+    }
+
 }

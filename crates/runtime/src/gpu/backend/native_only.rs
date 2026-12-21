@@ -37,6 +37,21 @@ fn on_trip(t: backend_amd::watchdog::Trip) {
     crate::shutdown(EXIT_NATIVE_HANG);
 }
 
+/// A post-mortem when native submission failed or the device was lost (`why`): every queue's
+/// last IBs to `<run dir>/native-hang/`, when the watchdog ran (it keeps them).
+pub fn post_mortem(why: &str) {
+    if !backend_amd::watchdog::running() {
+        return;
+    }
+    let t = backend_amd::watchdog::snapshot();
+    crate::error!("native post-mortem ({why}): last IBs of {} queues", t.stalled.len());
+    if let Some(dir) = crate::run_dir() {
+        for p in backend_amd::watchdog::write_dumps(&t, dir) {
+            crate::info!("native post-mortem: last IBs in {}", p.display());
+        }
+    }
+}
+
 /// Starts the watchdog: always for the standalone native backend (`standalone`) and native-only,
 /// on request (`DS_NATIVE_WATCHDOG=1`) beside Vulkan; `DS_NATIVE_WATCHDOG=0` turns it off.
 pub fn start_watchdog(standalone: bool) {

@@ -55,15 +55,20 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// Whether the host implements a gfx10 SW_MODE value as the same mode. gfx11 dropped the
 /// standard (_S) and the non-XOR render/Z forms; it keeps linear, the display (_D) forms and
 /// the XOR render/Z forms (Mesa addrlib gfx11 swizzle mode table). gfx12 renumbers its modes.
-///
-/// The XOR modes (16..=27) are implemented but not with the guest's address equation: the
-/// guest tiled with gfx10.1 non-RB+ patterns and its own pipe count, the host hashes with
-/// RB+ patterns and its own GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass
-/// through only with DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
-fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+    host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
+}
+
+/// Whether guest data tiled in `mode` reads correctly in place on the host. The XOR modes
+/// (16..=27) are implemented (host_swizzle_mode: fine for memory only the host GPU writes and
+/// reads) but not with the guest's address equation: the guest tiled with gfx10.1 non-RB+
+/// patterns and its own pipe count, the host hashes with RB+ patterns and its own
+/// GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass through only with
+/// DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
+pub fn in_place_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
     static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
-    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && matches!(mode, 18 | 22 | 24 | 26 | 27))
+    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && host_swizzle_mode(host, mode))
 }
 
 fn image_user(i: &Inst) -> bool {
@@ -125,7 +130,7 @@ pub fn linear_image_uses(
         // 929dfc95 hang class); the rest go through native shadows (backend-amd image table).
         let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
         let compressed = words[6] & 0x0030_0000 != 0;
-        if !plain && !(native_owned() && host_swizzle_mode(host, (words[3] >> 20) & 31) && !(writes && compressed)) {
+        if !plain && !(native_owned() && in_place_swizzle_mode(host, (words[3] >> 20) & 31) && !(writes && compressed)) {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout (type {} sw {} {}{})", i.pc,
                 words[3] >> 28, (words[3] >> 20) & 31, if compressed { "compressed " } else { "" }, if writes { "written" } else { "read" })));
         }
@@ -281,4 +286,32 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
         out.extend(raw);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod swizzle_mode_tests {
+    use super::*;
+
+    #[test]
+    fn implemented_and_in_place_modes_differ_on_xor() {
+        let g = NativeGfx::Gfx11;
+        // Linear and the non-XOR display modes: implemented, and identical to the guest's.
+        for m in [0, 2, 6, 10] {
+            assert!(host_swizzle_mode(g, m) && in_place_swizzle_mode(g, m), "mode {m}");
+        }
+        // XOR modes: host targets may use them, guest data in them may not be read in place.
+        for m in [18, 22, 24, 26, 27] {
+            assert!(host_swizzle_mode(g, m), "mode {m}");
+            if std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() != Ok("1") {
+                assert!(!in_place_swizzle_mode(g, m), "mode {m}");
+            }
+        }
+        // _S (1, 5, 9) and the non-XOR render/Z forms: neither.
+        for m in [1, 5, 9, 25] {
+            assert!(!in_place_swizzle_mode(g, m), "mode {m}");
+        }
+        for m in [1, 5, 9] {
+            assert!(!host_swizzle_mode(g, m), "mode {m}");
+        }
+    }
 }

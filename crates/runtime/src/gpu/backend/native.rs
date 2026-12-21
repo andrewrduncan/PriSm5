@@ -264,6 +264,10 @@ impl NativeHost for Host {
         crate::error!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
         eprintln!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
         record_refusal(&title, reason);
+        // (A failed native submit is usually the kernel resetting a hung context.)
+        if reason.contains("submit failed") || reason.contains("lost") {
+            super::native_only::post_mortem(reason);
+        }
         let mut s = String::new();
         super::active().status(&mut s);
         crate::info!("native at refusal: {s}");

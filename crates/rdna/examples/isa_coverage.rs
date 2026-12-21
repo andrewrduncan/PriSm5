@@ -1,7 +1,7 @@
 //! Offline shader translation coverage (MAIN 19:51, ARCH): which instruction forms the given
 //! guest programs use and whether the native re-encoder takes each.
 //!
-//! cargo run -p rdna --release --example isa_coverage -- OUT.md PROGRAM.bin...
+//! cargo run -p rdna --release --example isa_coverage -- [--native-owned] OUT.md PROGRAM.bin...
 //!
 //! A form is the mnemonic plus what changes its re-encoding: the encoding, SDWA/DPP, a MIMG
 //! dimension. Each form is re-encoded alone (`[instruction, s_endpgm]`, `common_subset` with a code
@@ -56,8 +56,14 @@ fn descriptor_class(r: &str) -> bool {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    assert!(args.len() >= 2, "OUT.md PROGRAM.bin...");
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--native-owned`: as the standalone native backend runs (guest T#s pass through).
+    let native_owned = args.first().is_some_and(|a| a == "--native-owned");
+    if native_owned {
+        args.remove(0);
+        rdna::reenc::set_native_owned(true);
+    }
+    assert!(args.len() >= 2, "[--native-owned] OUT.md PROGRAM.bin...");
     // form -> (occurrences, programs)
     let mut forms: BTreeMap<String, (u64, BTreeSet<usize>, Vec<u32>)> = BTreeMap::new();
     let mut whole: BTreeMap<String, (u64, String)> = BTreeMap::new();
@@ -109,7 +115,7 @@ fn main() {
     }
     let image_blocked: BTreeSet<usize> = no.iter().filter(|r| r.2.starts_with("Mimg")).flat_map(|r| forms[&r.2].1.iter().copied()).collect();
     let mut out = String::new();
-    let _ = writeln!(out, "# Shader translation coverage\n");
+    let _ = writeln!(out, "# Shader translation coverage{}\n", if native_owned { " (standalone native: guest T#s pass through)" } else { "" });
     let _ = writeln!(out, "{programs} programs ({undecodable} undecodable), {} instruction forms: **{} yes**, **{} no**, {desc} need a converted descriptor.\n",
         rows.len(), rows.len() - no.len() - desc, no.len());
     let _ = writeln!(out, "**{} of {programs} programs use a refused form** ({} of them an image form). The bridge's own lifting (ACO) is not checked here: it needs the bridge.\n",
