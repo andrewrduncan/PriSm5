@@ -145,6 +145,14 @@ pub(super) fn reserve_access(q: QueueId, writes: Ranges) -> Box<dyn RawWriteRese
     Box::new(reserve_inner(q, writes, true, exec::retire_native_raw_writes))
 }
 
+pub(super) fn reserve_uniform_fill(q: QueueId, range: GuestRange, word: u32) -> Box<dyn RawWriteReservation> {
+    let mut writes = Ranges::new();
+    writes.insert(range.start, range.size);
+    Box::new(reserve_inner(q, writes, true, move |writes| {
+        exec::retire_native_uniform_fill(writes, range, word);
+    }))
+}
+
 /// Hold these access hazards on the existing per-lane receipt worker. The
 /// submitted completion callback waits for the Vulkan acquire and publishes
 /// the image cache update itself, so raw-buffer invalidation must not run.
