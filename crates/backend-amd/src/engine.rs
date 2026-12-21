@@ -402,6 +402,7 @@ impl NativeBackend {
     fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Vec<Entry>, String> {
         let items: HashMap<u32, u64> = list.items().iter().copied().collect();
         let mut out = Vec::with_capacity(list.work().len());
+        let mut ordering_writes = Vec::new();
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
             let at = work.node.source.address;
@@ -416,7 +417,12 @@ impl NativeBackend {
                     }
                 }
                 Op::Sync(GuestSync::Event { counters: None, .. } | GuestSync::Acquire { .. }) => out.push(entry(Item::Barrier)),
-                Op::Release(r) => self.release(&mut out, r, item, at)?,
+                Op::Release(r) => {
+                    self.release(&mut out, r, item, at)?;
+                    if before_read.is_some() && r.data_kind() != 0 {
+                        ordering_writes.push((r.address, if r.data_kind() == 1 { 4 } else { 8 }));
+                    }
+                }
                 Op::Wait(w) => {
                     // A memory wait in a list was found satisfied before the list was sealed
                     // (`walk`): on the GPU it passes at once; it stays as the ordering point.
@@ -430,11 +436,29 @@ impl NativeBackend {
                     out.push(entry(Item::LabelWait { va: addr, reference, mask, cmp, writer: Some(sync::Ticket { queue: lane, seq: 0 }) }));
                 }
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
-                    out.push(entry(Item::WriteData { va: address, data: list.body(work).to_vec() }));
+                    let body = list.body(work);
+                    if before_read.is_some() {
+                        ordering_writes.push((address, 4 * body.len() as u64));
+                    }
+                    out.push(entry(Item::WriteData { va: address, data: body.to_vec() }));
                 }
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
-                    let (p, rsrc1, rsrc2, wave, user, _) = self.dispatch_program(list, index, before_read)?;
+                    let mut sources = Vec::new();
+                    let (p, rsrc1, rsrc2, wave, user, _) = if let Some(classify) = before_read.as_mut() {
+                        let mut check = |va, size| {
+                            descriptor_source_disjoint(va, size, access.writes.as_deref(), &ordering_writes)?;
+                            classify(va, size)?;
+                            sources.push((va, size));
+                            Ok(())
+                        };
+                        self.dispatch_program(list, index, &mut Some(&mut check))?
+                    } else {
+                        self.dispatch_program(list, index, &mut None)?
+                    };
+                    for (va, size) in sources {
+                        descriptor_source_disjoint(va, size, p.access.writes.as_deref(), &[])?;
+                    }
                     access.add(&p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
@@ -641,6 +665,21 @@ fn indirect_args(list: &WorkList, state: guest_gpu::worklist::StateId, arguments
         DispatchIndirectAddress::Absolute(a) => a,
         DispatchIndirectAddress::Offset(o) => list.control(state).dispatch_indirect_base + o as u64,
     }
+}
+
+/// A CPU descriptor snapshot must not depend on guest writes that will only
+/// execute after this native piece is submitted. Also reject a dispatch that
+/// can overwrite its own dynamic descriptor sources during execution.
+fn descriptor_source_disjoint(va: u64, size: u64, writes: Option<&[(u64, u64)]>, ordering_writes: &[(u64, u64)]) -> Result<(), String> {
+    let end = va.checked_add(size).ok_or("descriptor source range overflows")?;
+    let writes = writes.ok_or("descriptor source may overlap unknown native writes")?;
+    for &(start, len) in writes.iter().chain(ordering_writes) {
+        let write_end = start.checked_add(len).ok_or("native write range overflows")?;
+        if len != 0 && size != 0 && start < end && va < write_end {
+            return Err(format!("descriptor source {va:#x}+{size:#x} overlaps native piece write {start:#x}+{len:#x}"));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve descriptor provenance and collect the exact source dwords, including pointer loads.
@@ -899,6 +938,19 @@ impl Backend for NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_source_refuses_native_piece_write_dependencies() {
+        let writes = [(0x1000, 16)];
+        let ordering = [(0x2000, 8)];
+        assert!(descriptor_source_disjoint(0x100c, 4, Some(&writes), &ordering).is_err());
+        assert!(descriptor_source_disjoint(0x2004, 4, Some(&writes), &ordering).is_err());
+        assert!(descriptor_source_disjoint(0x1010, 4, Some(&writes), &ordering).is_ok());
+        assert!(descriptor_source_disjoint(0x1ffc, 4, Some(&writes), &ordering).is_ok());
+        assert!(descriptor_source_disjoint(0x3000, 4, None, &[]).is_err());
+        assert!(descriptor_source_disjoint(u64::MAX - 1, 4, Some(&[]), &[]).is_err());
+        assert!(descriptor_source_disjoint(0x3000, 4, Some(&[(u64::MAX - 1, 4)]), &[]).is_err());
+    }
 
     struct PlanHost(Mutex<Arc<[u32]>>);
 
