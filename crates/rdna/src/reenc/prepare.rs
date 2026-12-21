@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn descriptor_class_covers_sampler_layout_and_image_pitch() {
         let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
-        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c0, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
         let program = ComputePlan::new(&words, launch).unwrap();
         let (image, sampler) = program.resources().inst_res[&0];
         let sampler = sampler.unwrap();
