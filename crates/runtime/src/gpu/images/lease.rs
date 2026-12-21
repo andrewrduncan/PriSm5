@@ -72,6 +72,20 @@ impl Registry {
         Some(id)
     }
 
+    fn set_metadata_span(&mut self, id: u64, base: u64, size: u64) -> Option<u64> {
+        if size < 4 || base.checked_add(size).is_none() { return None; }
+        let at = self.records.iter().position(|r| r.id == id)?;
+        let entry = self.records[at].footprint.metadata.iter().position(|(start, _)| *start == base)?;
+        let previous = self.records[at].footprint.metadata[entry].1;
+        let size = previous.unwrap_or(0).max(size);
+        if self.mappings.iter().any(|record| record.reservation == id) && previous != Some(size) { return None; }
+        if self.records.iter().enumerate().any(|(i, r)| i != at && r.footprint.writes_overlap(&[(base, size)])) { return None; }
+        if self.recordings.iter().any(|r| r.ranges.as_ref().is_none_or(|ranges| ranges.iter().any(|&(other, len)| native_overlap(base, size, other, len)))) { return None; }
+        if self.mappings.iter().any(|record| record.reservation != id && overlap_ranges(&record.ranges, &[(base, size)])) { return None; }
+        self.records[at].footprint.metadata[entry].1 = Some(size);
+        Some(size)
+    }
+
     fn register_mapping(&mut self, id: u64, ticket: gpu_backend::Ticket) -> Option<()> {
         if self.mappings.iter().any(|record| record.reservation == id) { return None; }
         let footprint = &self.records.iter().find(|record| record.id == id)?.footprint;
@@ -167,17 +181,7 @@ impl Reservation {
     }
 
     pub(super) fn set_metadata_span(&self, base: u64, size: u64) -> Option<u64> {
-        if size < 4 || base.checked_add(size).is_none() { return None; }
-        let mut registry = REGISTRY.lock();
-        let at = registry.records.iter().position(|r| r.id == self.0)?;
-        let entry = registry.records[at].footprint.metadata.iter().position(|(start, _)| *start == base)?;
-        let previous = registry.records[at].footprint.metadata[entry].1;
-        let size = previous.unwrap_or(0).max(size);
-        if registry.mappings.iter().any(|record| record.reservation == self.0) && previous != Some(size) { return None; }
-        if registry.records.iter().enumerate().any(|(i, r)| i != at && r.footprint.writes_overlap(&[(base, size)])) { return None; }
-        if registry.recordings.iter().any(|r| r.ranges.as_ref().is_none_or(|ranges| ranges.iter().any(|&(other, len)| native_overlap(base, size, other, len)))) { return None; }
-        registry.records[at].footprint.metadata[entry].1 = Some(size);
-        Some(size)
+        REGISTRY.lock().set_metadata_span(self.0, base, size)
     }
 
     pub(super) fn register_mapping(&self, ticket: gpu_backend::Ticket) -> Option<MappingRegistration> {
@@ -260,11 +264,11 @@ pub(super) fn base_reserved(base: u64) -> bool {
     planes_conflict(&[(base, 1)])
 }
 
-/// A declared image access intersects an external ownership reservation.
 fn overlap_ranges(left: &[(u64, u64)], right: &[(u64, u64)]) -> bool {
     left.iter().any(|&(base, size)| right.iter().any(|&(other, len)| len != 0 && native_overlap(base, size, other, len)))
 }
 
+/// A declared image access intersects an external ownership reservation.
 pub(super) fn planes_conflict(ranges: &[(u64, u64)]) -> bool {
     if !any() { return false; }
     let registry = REGISTRY.lock();
@@ -311,6 +315,33 @@ mod tests {
         assert!(registry.finish_mapping(first));
         assert!(registry.pending_mappings((0x20000, 1)).tickets().is_empty());
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_some());
+    }
+
+    #[test]
+    fn metadata_growth_and_mapping_ticket_union_check_pending_retirements() {
+        use gpu_backend::{QueueId, Ticket};
+        let mut registry = Registry::new();
+        let mut original = footprint(0x20000, 0x40000);
+        original.metadata[0].1 = Some(0x1000);
+        let first = registry.insert(original).unwrap();
+        let first_ticket = Ticket { queue: QueueId(10), seq: 1 };
+        registry.register_mapping(first, first_ticket).unwrap();
+        assert!(registry.remove(first));
+        let mut other = footprint(0x1000, 0x8000);
+        other.metadata[0].1 = Some(0x1000);
+        let second = registry.insert(other).unwrap();
+        assert_eq!(registry.set_metadata_span(second, 0x11000, 0xf000), Some(0xf000));
+        assert!(registry.set_metadata_span(second, 0x11000, 0xf001).is_none());
+        let second_ticket = Ticket { queue: QueueId(10), seq: 2 };
+        registry.register_mapping(second, second_ticket).unwrap();
+        let mut third = footprint(0x60000, 0x80000);
+        third.metadata[0].1 = Some(0x1000);
+        let third = registry.insert(third).unwrap();
+        let third_ticket = Ticket { queue: QueueId(11), seq: 1 };
+        registry.register_mapping(third, third_ticket).unwrap();
+        assert_eq!(registry.pending_mappings((0x1000, 0x90000)).tickets(), &[second_ticket, third_ticket]);
+        assert!(registry.finish_mapping(first));
+        assert!(registry.set_metadata_span(second, 0x11000, 0xf001).is_none(), "registered mapping cannot grow");
     }
 
     #[test]
