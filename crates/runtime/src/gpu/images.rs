@@ -5897,6 +5897,15 @@ fn native_overlap_ordered(sample: &Image, other: &Image) -> bool {
         && sample.mip_gens.iter().all(|&generation| generation == sample.write_gen)
 }
 
+/// Neither attachment writes nor a pair of generation-zero clear claims has
+/// a comparable storage order. Only the exact translated dry hit may prove
+/// sampled selection in these cases.
+#[cfg(target_os = "linux")]
+fn native_overlap_needs_dry(sample: &Image, other: &Image) -> bool {
+    sample.unsequenced_write || other.unsequenced_write
+        || (sample.write_gen == 0 && other.write_gen == 0)
+}
+
 #[cfg(target_os = "linux")]
 fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -6913,7 +6922,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(sample.key);
         let needs_dry = complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
             && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())
-                && !native_overlap_ordered(before, i) && (before.unsequenced_write || i.unsequenced_write));
+                && !native_overlap_ordered(before, i) && native_overlap_needs_dry(before, i));
         let pure_hit = if needs_dry {
             let selected = before.image;
             sample.dry_lookup.and_then(|(t, want)| {
@@ -6945,7 +6954,16 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
             let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
             let direct_hit = pure_hit.is_ok() && im.lookup(&requested, false) == Some((sample.key, "exact"));
-            let unsequenced_hit = |i: &Image| direct_hit && (tex.unsequenced_write || i.unsequenced_write)
+            let settled_metadata = |img: &Image| {
+                let current = im.meta_now.get(&img.key).map(|entry| entry.0).filter(|&base| base != 0);
+                let described = img.layout.and_then(|t| t.metadata());
+                [current, described].into_iter().flatten().all(|base| {
+                    current == Some(base) && im.meta_of.get(&base).is_some_and(|entry| entry.0 == img.key)
+                        && !im.native_dcc_unknown.contains(&base) && !im.loose_fills.contains_key(&base)
+                })
+            };
+            let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
+                && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
                 && i.gpu_written && i.source.is_none() && !i.overwritten && !is_depth(i.key.format)
                 && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
                 && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
@@ -6955,7 +6973,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if sample.depth.is_some() || sample.source.is_some() || !same_lookup
                 || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.native_overlap_span())
                     && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
-                        || i.gpu_written && !native_overlap_ordered(tex, i) && !unsequenced_hit(i))) {
+                        || i.gpu_written && !native_overlap_ordered(tex, i) && !equivalent_hit(i))) {
                 static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.native_overlap_span(), other.write_gen, other.unsequenced_write);
@@ -18276,6 +18294,94 @@ mod export_lease_tests {
             assert_eq!(bytes.len(), width as usize * height as usize * 2);
             assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
         }
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn zero_generation_dcc_sample_overlap_dry_proof() {
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let target = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let meta = base + 0x1000_0000;
+        let mut a = Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        let mut b = Tsharp::decode(&[0x03861900, 0xc3800000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x307b0000, 0x0003ac41]);
+        a.base = base;
+        b.base = base + 0x3340000;
+        let meta_b = meta + 0x1b000;
+        for (t, address) in [(&mut a, meta), (&mut b, meta_b)] {
+            t.raw[6] = (t.raw[6] & 0x00ffffff) | (((address >> 8) as u32 & 255) << 24);
+            t.raw[7] = (address >> 16) as u32;
+            assert_eq!(t.metadata(), Some(address));
+        }
+        let span_a = guest_size(&a).unwrap();
+        let span_b = guest_size(&b).unwrap();
+        assert!(native_overlap(a.base, span_a, b.base, span_b));
+        let end = (a.base + span_a).max(b.base + span_b).next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for (address, size) in [(base, end - base), (meta, 0x48000)] {
+            crate::mem::MEM.lock().map(address, size, crate::mem::VmaKind::Internal, prot, 0, 0, "zero-generation sampled overlap fixture").unwrap();
+        }
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, 0x48000); }
+        let ka = Images::key_of(&a).unwrap();
+        let kb = Images::key_of(&b).unwrap();
+        let mut exec = super::super::exec::Exec::new("zero-generation-overlap").unwrap();
+        // Exercise the translated unbound fill operation and sampled claims. No test-only
+        // assignment of the image generation or unsequenced-write flags.
+        for (t, key, address, size) in [(&a, ka, meta, 0x48000), (&b, kb, meta_b, 0xf000)] {
+            exec.record_dcc_fill_test(address, size, 0);
+            exec.submit_for("zero-generation overlap fill");
+            exec.wait_own();
+            assert!(with(|im| im.claim_cleared(t)));
+            exec.resolve_fast_clears(&[key]);
+            exec.submit_for("zero-generation overlap resolve");
+            exec.wait_own();
+        }
+        let (view, image) = with(|im| {
+            let (view, image, _) = im.view_full(&a, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            (view, image)
+        });
+        flush_uploads();
+        let before = with(|im| {
+            for key in [ka, kb] {
+                let img = &im.map[&key];
+                assert!(img.gpu_written && img.source.is_none());
+                assert_eq!((img.write_gen, img.unsequenced_write), (0, false));
+                assert!(!im.pending_clears.contains_key(&key) && !im.refreshing.contains_key(&key));
+                assert_eq!(im.lookup(&key, false), Some((key, "exact")));
+            }
+            assert_ne!(im.map[&ka].image, im.map[&kb].image);
+            assert_ne!(im.map[&ka].mem.memory, im.map[&kb].mem.memory);
+            (im.write_seq, im.note_gen, im.pending_change, im.map[&ka].views.len(), im.map[&kb].views.len())
+        });
+        with(|im| {
+            let (dry_view, dry_image, _) = im.dry_sample_lookup(&a, 0, Some(hal::ViewDim::D2)).unwrap();
+            assert_eq!((dry_view, dry_image), (view, image));
+            assert_eq!(before, (im.write_seq, im.note_gen, im.pending_change, im.map[&ka].views.len(), im.map[&kb].views.len()));
+        });
+        let read = |key| with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap().1;
+        let original_a = read(ka);
+        let original_b = read(kb);
+        assert_eq!(original_a.len(), 66_355_200);
+        assert_eq!(original_b.len(), 14_745_600);
+        assert!(original_a.iter().chain(&original_b).all(|&b| b == 0));
+        let request = prepare_native_sample_why(&a, Some(hal::ViewDim::D2)).expect("exportable captured 4K sample");
+        // An unordered pair with one newer storage generation remains refused.
+        with(|im| im.map.get_mut(&kb).unwrap().write_gen = 1);
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| {
+            im.map.get_mut(&kb).unwrap().write_gen = 0;
+            im.native_dcc_unknown.insert(meta_b);
+        });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.native_dcc_unknown.remove(&meta_b); });
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        assert_eq!(read(ka), original_a);
+        assert_eq!(read(kb), original_b);
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, 0x48000) }.iter().all(|&b| b == 0));
     }
 
     #[test]
