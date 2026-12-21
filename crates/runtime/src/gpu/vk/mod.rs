@@ -1251,7 +1251,7 @@ fn init_inner() -> Result<(), String> {
             if descriptor_export_features.descriptor_buffer != 0 && matches!(dp.sampled_image_descriptor_size, 32 | 64) {
                 descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
                 dexts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
-                let storage = if !sampled_export_gfx12 && matches!(dp.storage_image_descriptor_size, 32 | 64) { dp.storage_image_descriptor_size } else { 0 };
+                let storage = if matches!(dp.storage_image_descriptor_size, 32 | 64) { dp.storage_image_descriptor_size } else { 0 };
                 (dp.sampled_image_descriptor_size, storage)
             } else { (0, 0) }
         } else { (0, 0) };

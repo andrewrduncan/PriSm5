@@ -926,12 +926,85 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
+    // Gfx1201's calibrated optimal RG32_UINT storage clear keeps the complete
+    // allocation in VRAM. Only the captured single-mip 2560x1440 class uses it.
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R32G32_UINT && d.width == 2560 && d.height == 1440 && d.usage.contains(super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // Half-float images first bound for storage need an optimal layout. Images first bound as
     // colour targets retain their existing modifier backing and fall back for native storage.
     #[cfg(target_os = "linux")]
-    if guest && purpose == super::GuestImageUse::Storage && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && purpose == super::GuestImageUse::Storage && c.gfx11_image_export && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && matches!(d.format, super::Format::R16_SFLOAT | super::Format::R16G16_SFLOAT) && d.usage.contains(super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    // Captured title-screen half-float CS outputs can first be uploaded as textures.
+    // Prefer one optimal backing for both lookup orders; attachment-first images
+    // keep their colour modifier allocation.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT
+        && matches!((d.width, d.height), (1280, 720) | (2560, 1440))
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views
+        && d.format == super::Format::R8G8B8A8_SRGB
+        && matches!((d.width, d.height, d.depth_or_layers, d.levels), (2048, 2048, 1, 12) | (4096, 4096, 5, 1))
+        && d.usage.contains(super::ImageUsage::SAMPLED) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    // Title storage R8_UINT is subsequently sampled through a compatible R8_UNORM view.
+    // The actual tiny and two sRGB texture classes also need dedicated sampled allocations.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.usage.contains(super::ImageUsage::SAMPLED)
+        && (matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+                && d.format == super::Format::R8_UINT && d.width == 3840 && d.height == 2160 && d.usage.contains(super::ImageUsage::STORAGE)
+            || purpose == super::GuestImageUse::Texture
+                && matches!((d.format, d.width, d.height), (super::Format::R8G8B8A8_UNORM, 4, 4) | (super::Format::R8G8B8A8_SRGB, 128, 128) | (super::Format::R8G8B8A8_SRGB, 3840, 2160))) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    // The title's 160x90 single-layer uint CS output is sampled after its write.
+    // Texture-first and storage-first lookups share the optimal sampled backing.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R32_UINT && d.width == 160 && d.height == 90
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    // The two captured gfx1201 CS-written half-float colours need an optimal
+    // STORAGE|SAMPLED allocation. This preference covers either initial lookup order.
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && c.sampled_export_size != 0 && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT && matches!((d.width, d.height), (1280, 720) | (2560, 1440))
+        && d.usage.contains(super::ImageUsage::STORAGE | super::ImageUsage::SAMPLED) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
@@ -973,7 +1046,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         }
     }
     #[cfg(target_os = "linux")]
-    if guest && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && c.gfx11_image_export && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 4
         && d.format == super::Format::R32_UINT && d.usage.contains(super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
