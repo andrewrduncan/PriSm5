@@ -7864,8 +7864,13 @@ impl Drop for NativePieceLeaseData {
 #[cfg(target_os = "linux")]
 impl Drop for NativePieceLease<'_> {
     fn drop(&mut self) {
-        if self.data.as_ref().is_some_and(|data| data.released) {
-            super::vk::image_export::set_active(false);
+        if let Some(data) = self.data.take() {
+            let released = data.released;
+            // An abandoned release must stop submissions before waking them.
+            drop(data);
+            if released {
+                super::vk::image_export::set_active(false);
+            }
         }
     }
 }
