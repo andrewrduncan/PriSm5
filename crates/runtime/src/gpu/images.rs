@@ -5250,13 +5250,6 @@ pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) 
 }
 
 #[cfg(target_os = "linux")]
-fn title_r8_alias(requested: ImageKey, actual: ImageKey) -> bool {
-    requested.format == hal::Format::R8_UNORM && actual.format == hal::Format::R8_UINT
-        && requested == (ImageKey { format: hal::Format::R8_UNORM, ..actual })
-        && actual.width == 3840 && actual.height == 2160 && actual.layers == 1 && actual.levels == 1 && !actual.ty3d && !actual.cube
-}
-
-#[cfg(target_os = "linux")]
 fn title_uint_unorm_alias(requested: ImageKey, actual: ImageKey) -> bool {
     matches!((requested.format, actual.format, actual.width, actual.height),
         (hal::Format::R8_UNORM, hal::Format::R8_UINT, 3840, 2160) | (hal::Format::R8G8_UNORM, hal::Format::R8G8_UINT, 1920, 1080))
