@@ -908,20 +908,29 @@ fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&
     // Ownership has left Vulkan. Without a provable cancellation and acquire
     // there is no safe translated replay, even if the native submit failed.
     let submitted = ib.submit(fd, release_point).map_err(PieceSubmitError::terminal)?;
-    let seq = submitted.point;
+    let ticket = queue_piece_receipt(lease, submitted.point, submitted.timeline, submitted.verification.is_none())
+        .map_err(PieceSubmitError::terminal)?;
+    drop(mapping);
+    Ok(SubmittedGraphicsPiece { ticket, verification: submitted.verification })
+}
+
+pub(super) fn queue_piece_receipt(
+    lease: super::images::NativePieceLease<'_>,
+    seq: u64,
+    fd: std::os::fd::OwnedFd,
+    written: bool,
+) -> Result<gpu_backend::Ticket, String> {
     let timeline = {
         let mut g = PIECE_TIMELINE.lock();
         if g.is_none() {
-            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), submitted.timeline)
-                .map_err(PieceSubmitError::terminal)?);
+            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), fd)?);
         }
         g.clone().unwrap()
     };
     let ticket = gpu_backend::Ticket { queue: PIECE_RECEIPT_QUEUE, seq };
-    let handback = lease.queue_handback(ticket, &timeline, submitted.verification.is_none()).map_err(PieceSubmitError::terminal)?;
+    let handback = lease.queue_handback(ticket, &timeline, written)?;
     PIECE_HANDBACKS.lock().push_back((seq, handback));
-    drop(mapping);
-    Ok(SubmittedGraphicsPiece { ticket, verification: submitted.verification })
+    Ok(ticket)
 }
 
 /// Census split (logged every 4096 draws): register gather and hash, then state verdict and programs.

@@ -290,15 +290,6 @@ mod manager {
             submit(list.handle())
         }
 
-        /// The one-ioctl form of prepared Access residency.
-        pub(crate) fn with_access_bo_list<R>(
-            &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
-            publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
-        ) -> Result<R, String> {
-            let list = self.prepare_access_bo_list(spans, extra, wait)?;
-            Ok(self.with_prepared_access_bo_list(&list, publish, submit))
-        }
-
         pub fn gpu_live(&self, va: u64, len: u64) -> bool {
             self.current().t.gpu_live(va, len)
         }

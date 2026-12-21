@@ -17966,6 +17966,14 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 
 #[cfg(all(test, target_os = "linux"))]
 mod export_lease_tests {
+    #[path = "gfx1201_leased_piece_fixture.rs"]
+    mod gfx1201_leased_piece_fixture;
+
+    const DES8917_INPUTS: [&str; 3] = [
+        "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000",
+        "000000000000000000000000000000000000000000000000",
+        "0000803f000000000000000000000000",
+    ];
     use super::*;
 
     #[test]
@@ -18678,14 +18686,9 @@ mod export_lease_tests {
         assert_eq!(unsafe { libc::ftruncate(fd, 2 << 20) }, 0);
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
         let vm = VmManager::new(dev.clone(), inputs, (0x3_0000_0000, 0x800_0000_0000)).unwrap();
-        let data = [
-            (0x4c7f642a0u64, 0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
-            (0x4c7f642f0, 0, "000000000000000000000000000000000000000000000000"),
-            (0x30ec7ff90, 0x10000, "0000803f000000000000000000000000"),
-        ];
         vm.mapped(0x4c7f60000, 0x10000, Some((Section(0), 0)), || TicketSet::EMPTY);
         vm.mapped(0x30ec70000, 0x10000, Some((Section(0), 0x10000)), || TicketSet::EMPTY);
-        for (va, off, hex) in data {
+        for ((va, off), hex) in [(0x4c7f642a0u64, 0), (0x4c7f642f0, 0), (0x30ec7ff90, 0x10000)].into_iter().zip(DES8917_INPUTS) {
             let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
             assert_eq!(unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), (off + (va & 0xffff)) as i64) }, bytes.len() as isize);
         }
