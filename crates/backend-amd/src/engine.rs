@@ -24,7 +24,7 @@ use gpu_backend::*;
 use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Memory, Op, Release, Sync as GuestSync};
 use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
-use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::analysis::{Prov, Ptr, ResKind, ScalarLoad};
 use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,6 +108,7 @@ struct PlanInfo {
     words: Arc<[u32]>,
     plan: Result<ComputePlan<'static>, String>,
     bounded_buffers: Vec<bool>,
+    scalar_loads: Option<Vec<ScalarLoad>>,
 }
 
 struct Placed {
@@ -153,8 +154,11 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let words = host.program(launch.code_base)
         .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
     let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
-    let bounded_buffers = plan.as_ref().ok().and_then(|plan| {
-        rdna::decode_words(&words).ok().map(|code| bounded_buffer_uses(plan.resources(), &code))
+    let (bounded_buffers, scalar_loads) = plan.as_ref().ok().and_then(|plan| {
+        rdna::decode_words(&words).ok().map(|code| {
+            let analysis = plan.resources();
+            (bounded_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code))
+        })
     }).unwrap_or_default();
     let mut code = cache.lock().unwrap();
     // Another queue may have analyzed this exact launch while we read it.
@@ -163,7 +167,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     }
     let id = code.next_plan;
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
-    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers });
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, scalar_loads });
     code.plans.insert(key, info.clone());
     drop(code);
     // Diagnostic join from a Composite admission's process-local plan id to
@@ -183,7 +187,13 @@ fn audit_programs() -> bool {
     *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1"))
 }
 
-fn audit_unknown_access(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) {
+fn audit_unknown_access(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool], scalar_unknown: bool) {
+    if scalar_unknown {
+        let cause = "scalar load address or width is unproved";
+        if code.unknown_access_causes.insert((id, "read", cause)) {
+            eprintln!("native unknown read audit: id {id} cause {cause}");
+        }
+    }
     for (index, r) in resources.iter().enumerate() {
         if r.kind == ResKind::Sampler { continue; }
         let d = descriptors.get(index).and_then(|d| d.as_deref());
@@ -373,10 +383,16 @@ impl NativeBackend {
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
         // Read the current descriptors even when code and rewrite class match.
-        let (descriptors, source_reads) = descriptor_snapshot(self.host.as_ref(), resources, user, code_base, before_read)?;
+        let (descriptors, source_reads, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read)?;
         let mut access = access(resources, &descriptors, &info.bounded_buffers);
-        if let Some(reads) = &mut access.reads {
-            reads.extend(source_reads);
+        let scalar_unknown = scalar_reads.is_none();
+        if let Some(scalar) = scalar_reads {
+            if let Some(reads) = &mut access.reads {
+                reads.extend(source_reads);
+                reads.extend(scalar);
+            }
+        } else {
+            access.reads = None;
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
@@ -400,7 +416,7 @@ impl NativeBackend {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
                 if (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
-                    audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers);
+                    audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
                 }
                 return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
@@ -417,7 +433,7 @@ impl NativeBackend {
         code.stats[4] += t_new.elapsed().as_micros() as u64;
         code.programs.insert(key, placed.clone());
         if placed.is_ok() && (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
-            audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers);
+            audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
         }
         drop(code);
         let (va, vgprs) = placed?;
@@ -680,6 +696,39 @@ impl NativeBackend {
 
 /// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
 /// written is not a buffer with a known V#, or a range is empty or implausible.
+/// The scalar payload ranges must be known from every executed memory
+/// instruction, not just from descriptor source dwords. Unsupported SMEM
+/// (including scalar stores) leaves the raw read set unknown, refusing the
+/// whole native dispatch. The cached values are address expressions only.
+fn scalar_read_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Option<Vec<ScalarLoad>> {
+    code.iter().filter(|instruction| instruction.enc == rdna::Enc::Smem)
+        .map(|instruction| plain_scalar_load(instruction, plan).ok().cloned()).collect()
+}
+
+fn plain_scalar_load<'a>(instruction: &rdna::Inst, analysis: &'a rdna::analysis::Plan) -> Result<&'a ScalarLoad, String> {
+    let width = match instruction.base_name() {
+        Some("s_load_dword") => 1,
+        Some("s_load_dwordx2") => 2,
+        Some("s_load_dwordx4") => 4,
+        Some("s_load_dwordx8") => 8,
+        Some("s_load_dwordx16") => 16,
+        _ => return Err("native compute has an unproved scalar instruction".into()),
+    };
+    let offset = instruction.smem_offset();
+    // Initial proof covers the captured plain immediate loads, no register
+    // offset, pointer bias, negative displacement or cache-policy modifiers.
+    if offset < 0 || offset % 4 != 0 || instruction.smem_soffset() != rdna::OP_NULL || rdna::bits(instruction.w0, 13, 5) != 0 {
+        return Err("native compute scalar instruction has an unproved offset or flags".into());
+    }
+    let load = analysis.inst_load.get(&instruction.pc).and_then(|&index| analysis.loads.get(index))
+        .ok_or("native compute scalar load has no resolved range")?;
+    if load.dwords != width || load.offset != offset as u32 {
+        return Err("native compute scalar load range differs from its instruction".into());
+    }
+    Ok(load)
+}
+
+
 /// Static proof, once per exact code plan. Only unindexed plain vector
 /// buffer loads/stores are qualified; any other instruction using a V#
 /// makes that resource unproved, even if its other uses were bounded.
@@ -772,7 +821,7 @@ fn descriptor_source_disjoint(va: u64, size: u64, writes: Option<&[(u64, u64)]>,
 }
 
 /// Resolve descriptor provenance and collect the exact source dwords, including pointer loads.
-fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resource], user: &[u32], code_base: u64, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Vec<Option<Vec<u32>>>, Vec<(u64, u64)>), String> {
+fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resource], scalar_loads: Option<&[ScalarLoad]>, user: &[u32], code_base: u64, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Vec<Option<Vec<u32>>>, Vec<(u64, u64)>, Option<Vec<(u64, u64)>>), String> {
     let mut sources = Vec::new();
     let mut values = HashMap::new();
     let mut resolve = |read: &mut dyn FnMut(u64) -> Option<u32>| {
@@ -786,9 +835,23 @@ fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resou
             values.insert(va, value);
             value
         };
-        resources.iter().map(|r| r.dwords.iter().map(|p| word(&mut tracked, p, user, code_base)).collect::<Option<Vec<u32>>>()).collect::<Vec<_>>()
+        let descriptors = resources.iter().map(|r| r.dwords.iter().map(|p| word(&mut tracked, p, user, code_base)).collect::<Option<Vec<u32>>>()).collect::<Vec<_>>();
+        // Evaluate only pointers using the same source-current callback. Do
+        // not fetch ordinary scalar payloads on the CPU: Composite orders and
+        // makes their complete ranges current before native GPU execution.
+        let scalar_reads = scalar_loads.and_then(|loads| {
+            let mut ranges = Vec::with_capacity(loads.len());
+            for load in loads {
+                let base = ptr(&mut tracked, &load.ptr, user, code_base)?.checked_add(u64::from(load.offset))?;
+                let size = u64::from(load.dwords) * 4;
+                if base == 0 || base % 4 != 0 || size == 0 || base.checked_add(size).is_none() { return None; }
+                ranges.push((base, size));
+            }
+            Some(ranges)
+        });
+        (descriptors, scalar_reads)
     };
-    let descriptors = if let Some(before) = before_read.as_mut() {
+    let (descriptors, scalar_reads) = if let Some(before) = before_read.as_mut() {
         // The callback classifies under the caller's exclusion, outside the host's mapping
         // guard. No waits or make_current are permitted; each CPU read takes its normal guard.
         let mut error = None;
@@ -805,16 +868,16 @@ fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resou
         if let Some(error) = error {
             return Err(error);
         }
-        if ds.iter().any(Option::is_none) {
+        if ds.0.iter().any(Option::is_none) {
             return Err("descriptor source provenance unresolved or unreadable".into());
         }
         ds
     } else {
-        let mut ds = Vec::new();
+        let mut ds = (Vec::new(), None);
         host.read_with(&mut |read| ds = resolve(&mut |va| read(va)));
         ds
     };
-    Ok((descriptors, sources))
+    Ok((descriptors, sources, scalar_reads))
 }
 
 /// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
@@ -1143,7 +1206,7 @@ mod tests {
         let pointer = Ptr::Mem(Shared::new(Ptr::User(0)), 8);
         let base = Ptr::Base(Shared::new(Ptr::User(0)), 16);
         resource.dwords = vec![Prov::Mem(pointer.clone(), 0), Prov::Mem(pointer, 4), Prov::PtrLo(base.clone(), 4), Prov::PtrHi(base, 4)];
-        let guest = HashMap::from([(0x1008, 0x2000), (0x100c, 0), (0x2000, 7), (0x2004, 9), (0x1010, 0x3000), (0x1014, 0x1234_0000)]);
+        let guest = HashMap::from([(0x1008, 0x2000), (0x100c, 0), (0x2000, 7), (0x2004, 9), (0x1010, 0x3000), (0x1014, 0x1234_0000), (0x1018, 0x4000), (0x101c, 0)]);
         let host = ReadHost(Mutex::new(HashMap::new()));
         let mut calls = Vec::new();
         let mut current = |va, size| {
@@ -1152,9 +1215,13 @@ mod tests {
             host.0.lock().unwrap().insert(va, guest[&va]);
             Ok(())
         };
-        let (descriptors, sources) = descriptor_snapshot(&host, &[resource.clone()], &[0x1000, 0], 0, &mut Some(&mut current)).unwrap();
+        let (descriptors, sources, scalar_reads) = descriptor_snapshot(&host, &[resource.clone()], Some(&[
+            ScalarLoad { ptr: Ptr::User(0), offset: 0x40, dwords: 4 },
+            ScalarLoad { ptr: Ptr::Mem(Shared::new(Ptr::User(0)), 24), offset: 0x20, dwords: 8 },
+        ]), &[0x1000, 0], 0, &mut Some(&mut current)).unwrap();
+        assert_eq!(scalar_reads, Some(vec![(0x1040, 16), (0x4020, 32)]));
         assert_eq!(descriptors, vec![Some(vec![7, 9, 0x3004, 0])]);
-        assert_eq!(sources, vec![(0x1008, 4), (0x100c, 4), (0x2000, 4), (0x2004, 4), (0x1010, 4), (0x1014, 4)]);
+        assert_eq!(sources, vec![(0x1008, 4), (0x100c, 4), (0x2000, 4), (0x2004, 4), (0x1010, 4), (0x1014, 4), (0x1018, 4), (0x101c, 4)]);
         assert_eq!(calls, sources);
         host.0.lock().unwrap().clear();
         let mut reject = |va, _| {
@@ -1162,7 +1229,7 @@ mod tests {
             host.0.lock().unwrap().insert(va, guest[&va]);
             Ok(())
         };
-        let error = descriptor_snapshot(&host, &[resource], &[0x1000, 0], 0, &mut Some(&mut reject)).unwrap_err();
+        let error = descriptor_snapshot(&host, &[resource], Some(&[]), &[0x1000, 0], 0, &mut Some(&mut reject)).unwrap_err();
         assert!(error.contains("descriptor source 0x2000+4: GPU-owned image"));
         assert!(!host.0.lock().unwrap().contains_key(&0x2000));
     }
