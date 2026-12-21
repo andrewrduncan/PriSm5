@@ -346,16 +346,24 @@ pub fn fresh() -> bool {
 
 /// Where the store lives (set once at startup; none: translations are not
 /// kept). Removes the stores of other translator hashes in the background.
-pub fn set_dir(base: PathBuf) {
+fn store_dir(base: &std::path::Path) -> Result<PathBuf, String> {
     if std::env::var("DS_TRCACHE").ok().as_deref() == Some("0") {
-        crate::info!("translation store: off (DS_TRCACHE=0)");
-        return;
+        return Err("translation store: off (DS_TRCACHE=0)".into());
     }
     if let Some(v) = translator_switch() {
-        crate::info!("translation store: off while {v} is set");
-        return;
+        return Err(format!("translation store: off while {v} is set"));
     }
-    let dir = base.join(rdna::SOURCE_HASH);
+    Ok(base.join(rdna::SOURCE_HASH))
+}
+
+pub fn set_dir(base: PathBuf) {
+    let dir = match store_dir(&base) {
+        Ok(dir) => dir,
+        Err(e) => {
+            crate::info!("{e}");
+            return;
+        }
+    };
     FRESH.store(!dir.exists(), Ordering::Relaxed);
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
@@ -397,13 +405,7 @@ pub fn set_dir(base: PathBuf) {
 /// An offline fill uses the ordinary store namespace without warming or pruning it.
 #[cfg(unix)]
 pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
-    if std::env::var("DS_TRCACHE").ok().as_deref() == Some("0") {
-        return Err("translation store is disabled by DS_TRCACHE=0".into());
-    }
-    if let Some(switch) = translator_switch() {
-        return Err(format!("translation store is disabled while {switch} is set"));
-    }
-    let dir = base.join(rdna::SOURCE_HASH);
+    let dir = store_dir(&base)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     DIR.set(dir).map_err(|_| "translation store already initialized".into())
 }

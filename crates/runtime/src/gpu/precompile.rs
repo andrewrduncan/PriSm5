@@ -651,6 +651,15 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     if !super::exec::enabled() {
         return Err("--prebuild-translations requires GPU execution to be enabled".into());
     }
+    if let Some(addresses) = rdna::translate::fixed_addresses() {
+        crate::info!("translation prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if super::fixedva::wanted()
+        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
+    {
+        return Err("translation prebuild could not establish the requested fixed addresses".into());
+    } else {
+        crate::info!("translation prebuild: dynamic addresses");
+    }
 
     let began = std::time::Instant::now();
     let mut work = exact_work();
