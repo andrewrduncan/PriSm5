@@ -20,6 +20,10 @@ use parking_lot::Mutex;
 use super::fx::Map as HashMap;
 #[cfg(target_os = "linux")]
 mod lease;
+#[cfg(target_os = "linux")]
+mod dcc_overlap;
+#[cfg(target_os = "linux")]
+pub use dcc_overlap::{NativeDccMetadataExtent, NativeDccOverlapSnapshot, PreparedNativeDccOverlap, prepare_native_dcc_overlap};
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links, a depth
@@ -6015,6 +6019,11 @@ fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<park
 
 #[cfg(target_os = "linux")]
 fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Option<Images>) -> Result<(), String> {
+    native_colour_validate_locked_overlap(target, guard, None)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_validate_locked_overlap(target: PreparedNativeColourTarget, guard: &Option<Images>, overlap: Option<&PreparedNativeDccOverlap>) -> Result<(), String> {
     use hal::Backend;
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -6033,13 +6042,14 @@ fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Opt
     if pinned_image(&key) || lease::image_reserved(img.image) { return Err("colour target reserved by native image work".into()); }
     if img.image != target.image || img.mem.export_id() != Some(target.id) || !img.gpu_written || img.overwritten || img.source.is_some()
         || key.format != hal::Format::R16G16B16A16_SFLOAT || key.levels != 1 || key.layers != 1 || key.ty3d || key.cube
-        || (target.dcc.is_some() && !native_colour_dcc_current(im, target))
+        || (target.dcc.is_some() && overlap.is_none() && !native_colour_dcc_current(im, target))
         || (target.dcc.is_none() && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return Err("prepared colour target ownership, layout or backing changed".into());
     }
+    if let Some(proof) = overlap { proof.current(im)?; }
     if let Some(view) = target.pure_view {
-        let dry = im.dry_target_hit(key)?;
+        let dry = im.dry_target_hit_meta(key, target.dcc.map_or(0, |dcc| dcc.meta.base))?;
         if dry.image != target.image || dry.view != view { return Err("dry colour target view changed".into()); }
     }
     native_colour_verify_complete(target, img.span)
@@ -6059,6 +6069,7 @@ fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) 
 #[cfg(target_os = "linux")]
 pub struct NativeColourAccess<'a> {
     target: PreparedNativeColourTarget,
+    overlap: Option<&'a PreparedNativeDccOverlap>,
     images: &'a mut Images,
     // The shared readback lock was acquired and pending uploads were
     // flushed before the verifier callback.
@@ -6080,6 +6091,14 @@ impl NativeColourAccess<'_> {
         let bytes = im.read_back_slice_locked(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1, self.readback, false)?;
         native_colour_verify_complete(target, span)?;
         Ok(bytes)
+    }
+
+    pub fn overlap_snapshot(&mut self) -> Result<NativeDccOverlapSnapshot, String> {
+        let proof = self.overlap.ok_or("DCC overlap proof missing")?;
+        native_colour_verify_complete(self.target, self.images.map[&self.target.key].span)?;
+        let snapshot = proof.snapshot(self.images, self.readback)?;
+        native_colour_verify_complete(self.target, self.images.map[&self.target.key].span)?;
+        Ok(snapshot)
     }
 
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -6128,6 +6147,17 @@ impl NativeColourAccess<'_> {
 /// Every acquired pair revalidates the exact image and repage sequence.
 #[cfg(target_os = "linux")]
 pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
+    native_colour_transaction_overlap(target, None, deadline, operation)
+}
+
+/// Controlled DCC transaction using the complete generic owner proof.
+#[cfg(target_os = "linux")]
+pub fn native_dcc_overlap_transaction<T>(proof: &PreparedNativeDccOverlap, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
+    native_colour_transaction_overlap(proof.target(), Some(proof), deadline, operation)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_transaction_overlap<T>(target: PreparedNativeColourTarget, overlap: Option<&PreparedNativeDccOverlap>, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
     use std::time::Instant;
     loop {
         if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
@@ -6136,8 +6166,9 @@ pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline
         native_colour_prepare_uploads(deadline)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mapping = crate::mem::mapping_read_for(remaining).ok_or("guest mappings busy")?;
+        if overlap.is_some_and(|proof| !proof.mapped(&mapping)) { return Err("DCC overlap guest ranges not fully mapped".into()); }
         if let Some(mut cache) = IMAGES.try_lock() {
-            match native_colour_validate_locked(target, &cache) {
+            match native_colour_validate_locked_overlap(target, &cache, overlap) {
                 Ok(()) => {
                     let busy = if let Some(mut readback) = READBACK.try_lock() {
                         match try_flush_uploads() {
@@ -6146,15 +6177,16 @@ pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline
                                 // start later, but the exact target cannot be
                                 // replaced or acquire a new cache upload under
                                 // the held IMAGES and mapping guards.
-                                match native_colour_validate_locked(target, &cache) {
+                                match native_colour_validate_locked_overlap(target, &cache, overlap) {
                                     Ok(()) => {
                                         // Allocate or grow the typed readback buffer before any
                                         // callback mutation. Subsequent snapshots reuse it.
                                         let key = target.key;
                                         let size = u64::from(key.width).checked_mul(u64::from(key.height))
                                             .and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+                                        let size = match overlap { Some(proof) => size.max(proof.largest_typed_bytes()?), None => size };
                                         readback_locked(&mut readback, size)?;
-                                        return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback });
+                                        return operation(&mut NativeColourAccess { target, overlap, images: cache.as_mut().unwrap(), readback: &mut readback });
                                     }
                                     Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") => e,
                                     Err(e) => return Err(e),
@@ -6194,7 +6226,7 @@ pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<
     let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
     try_flush_uploads()?;
     native_colour_validate_locked(target, &guard)?;
-    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.snapshot()
+    NativeColourAccess { target, overlap: None, images: guard.as_mut().unwrap(), readback: &mut readback }.snapshot()
 }
 
 /// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
@@ -6204,7 +6236,7 @@ pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -
     let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
     try_flush_uploads()?;
     native_colour_validate_locked(target, &guard)?;
-    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.restore(bytes)
+    NativeColourAccess { target, overlap: None, images: guard.as_mut().unwrap(), readback: &mut readback }.restore(bytes)
 }
 
 /// Fill the full prepared RGBA16F attachment under caller mapping exclusion.
@@ -6214,7 +6246,7 @@ pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) 
     let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
     try_flush_uploads()?;
     native_colour_validate_locked(target, &guard)?;
-    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.fill(colour)
+    NativeColourAccess { target, overlap: None, images: guard.as_mut().unwrap(), readback: &mut readback }.fill(colour)
 }
 
 /// The exact current colour layout before any verifier mutation or certificate lookup.
@@ -6344,7 +6376,7 @@ impl Drop for DrawTargetsExport {
 }
 
 #[cfg(target_os = "linux")]
-fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>) -> Option<lease::Reservation> {
+fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>, overlap: Option<&PreparedNativeDccOverlap>) -> Option<lease::Reservation> {
     let mut footprint = lease::Footprint::default();
     for color in colors {
         footprint.keys.push(color.key);
@@ -6365,6 +6397,16 @@ fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[
     if let Some(d) = depth {
         footprint.keys.push(d.key);
         footprint.planes.extend(d.request.guest_ranges());
+    }
+    if let Some(proof) = overlap {
+        for owner in &proof.owners {
+            if footprint.keys.contains(&owner.key) { return None; }
+            footprint.keys.push(owner.key);
+            footprint.planes.push((owner.key.base, owner.span));
+            if !footprint.metadata.contains(&(owner.meta.base, Some(owner.meta.span))) {
+                footprint.metadata.push((owner.meta.base, Some(owner.meta.span)));
+            }
+        }
     }
     for key in &footprint.keys {
         footprint.images.push(im.map.get(key)?.image);
@@ -6604,7 +6646,7 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false, None)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false, None, None)? };
     Ok(single_colour_export(group))
 }
 
@@ -6614,7 +6656,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
 /// Same requirements as `export_draw`, for the prepared target and other ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false, None)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false, None, None)? };
     Ok(single_colour_export(group))
 }
 
@@ -6634,7 +6676,7 @@ fn single_colour_export(mut group: DrawTargetsExport) -> Export {
 /// initially supports only non-DCC color targets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false, None) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false, None, None) }
 }
 
 /// Exact-key counterpart of `export_draw_targets_why`.
@@ -6642,7 +6684,7 @@ pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[Prepare
 /// Same routing and mapping requirements, including all prepared target ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false, None) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false, None, None) }
 }
 
 /// Grouped gfx11 draw including explicitly prepared DCC storage metadata.
@@ -6653,7 +6695,7 @@ pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarge
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
     if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export && !c.sampled_export_gfx12) { return Err("DCC graphics storage class"); }
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, None) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, None, None) }
 }
 
 /// The calibrated writable same-base pair. Raw accesses must be fully declared.
@@ -6663,7 +6705,7 @@ pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], sample
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_dcc_storage_sibling_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Result<DrawTargetsExport, &'static str> {
     if storage_requests.len() != 1 { return Err("writable sibling storage count"); }
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, Some((writes, reads))) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, Some((writes, reads)), None) }
 }
 
 /// Lease the exact read-only sampled and writable storage images of one
@@ -6676,11 +6718,22 @@ pub unsafe fn export_draw_targets_dcc_storage_sibling_why(targets: &[(u64, u64)]
 /// in addition to the image ranges validated here. No DCC storage is admitted.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_compute_images_why(samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage]) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false, false, None) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false, false, None, None) }
+}
+
+/// Synchronous controlled DCC export for a previously captured generic owner proof.
+/// # Safety
+/// The caller retains `mapping` throughout native completion and declares all
+/// raw accesses, and holds normal routing and presentation exclusion.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_dcc_overlap_why(proof: &PreparedNativeDccOverlap, mapping: &crate::mem::MappingRead, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Result<Export, &'static str> {
+    if !proof.mapped(mapping) { return Err("DCC overlap guest ranges not fully mapped"); }
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[proof.target()]), &[], &[], None, None, true, false, None, Some((proof, writes, reads)))? };
+    Ok(single_colour_export(group))
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>) -> Result<DrawTargetsExport, &'static str> {
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>, overlap: Option<(&PreparedNativeDccOverlap, &[(u64, u64)], &[(u64, u64)])>) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -6696,6 +6749,13 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let repage = crate::mem::repage_seq();
     let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("cache uninitialized")?;
+    if let Some((proof, writes, reads)) = overlap {
+        proof.current(im)?;
+        if writes.iter().chain(reads).any(|&(base, size)| size == 0 || base.checked_add(size).is_none()
+            || proof.guest_ranges().any(|(other, span)| native_overlap(base, size, other, span)))
+            || native_image_buffer_writes_conflict(writes) || native_image_ranges_conflict(reads)
+            || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("DCC overlap raw alias"); }
+    }
     let sibling_pair = if let Some((writes, reads)) = sibling_raw {
         let PreparedNativeStorage(request, meta) = &storage_requests[0];
         let meta = meta.ok_or("writable sibling metadata")?;
@@ -6736,7 +6796,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if img.image != target.image || img.mem.export_id() != Some(target.id)
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
             if let Some(view) = target.pure_view {
-                let dry = im.dry_target_hit(key).map_err(|_| "translated colour target no longer a pure hit")?;
+                let dry = im.dry_target_hit_meta(key, target.dcc.map_or(0, |dcc| dcc.meta.base)).map_err(|_| "translated colour target no longer a pure hit")?;
                 if dry.image != target.image || dry.view != view { return Err("dry colour target view changed"); }
             }
         }
@@ -6744,7 +6804,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let dcc = exact.and_then(|target| target.dcc);
         if let Some(target) = exact.filter(|target| target.dcc.is_some()) {
             if !legacy || targets.len() != 1 || !samples.is_empty() || !storage_requests.is_empty() || depth_request.is_some()
-                || !native_colour_dcc_current(im, target) { return Err("explicit DCC colour ownership or feedback"); }
+                || overlap.is_none() && !native_colour_dcc_current(im, target) { return Err("explicit DCC colour ownership or feedback"); }
         }
         let backing = native_colour_backing(c, im, img, dcc.is_some())?;
         // The legacy export may know only the first page. Group callers supply
@@ -7138,12 +7198,12 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
-    if sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
+    if overlap.is_some() || sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
         || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
     else { flush_uploads(); }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
-    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref()).ok_or("image reservation conflict")?;
+    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref(), overlap.map(|(proof, _, _)| proof)).ok_or("image reservation conflict")?;
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
@@ -7348,7 +7408,7 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
     // Storage initialization can also have been batched outside im.inflight.
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
-    let reservation = reserve_native_images(im, &[], &[], &leases, None)?;
+    let reservation = reserve_native_images(im, &[], &[], &leases, None, None)?;
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
@@ -14919,18 +14979,33 @@ impl Images {
         self.target_lookup(s, LookupMode::Real)
     }
 
-    fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> {
+    fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> { self.dry_target_hit_meta(key, 0) }
+
+    fn dry_target_hit_meta(&self, key: ImageKey, metadata: u64) -> Result<Target, String> {
         let img = self.map.get(&key).ok_or("dry target lookup needs image creation or alias")?;
         if key.layers != 1 || key.levels != 1 || key.ty3d || key.cube || !img.gpu_written || img.overwritten
             || img.source.is_some() || img.source_gen.is_some() || img.native_source_gen.is_some()
             || self.borrowed.contains_key(&key) || self.placed.contains_key(&key) || self.copied.contains_key(&key)
             || self.refreshing.contains_key(&key) || self.pending_clears.contains_key(&key)
-            || self.meta_now.get(&key).map(|v| v.0) != Some(0) {
+            || self.meta_now.get(&key).map(|v| v.0) != Some(metadata) {
             return Err("dry target lookup needs ownership, metadata or placement change".into());
         }
         let vkey = attachment_view_key(key.format, 0, 0);
         let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
         Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dry_dcc_target_hit(&self, s: &Surface, meta: NativeStorageMeta) -> Result<Target, String> {
+        let (key, existing) = self.existing_surface_key(s);
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if existing != Some(key) || s.meta != meta.base || s.meta == 0 || s.cmask || s.stencil_base != 0 || s.mip != 0 || s.slice != 0 || is_depth(s.format)
+            || self.meta_of.get(&meta.base) != Some(&(key, s.clear)) || self.cmask_meta.contains(&meta.base)
+            || self.loose_fills.contains_key(&meta.base) || self.zero_clears.get(&meta.base).is_some_and(|c| clear_owed(c, key.base, false, s.clear, frame))
+            || self.pending_clears.values().any(|pending| pending.0 == meta.base && self.meta_now.at(meta.base) == [key]) {
+            return Err("dry DCC target lookup needs metadata or ownership change".into());
+        }
+        self.dry_target_hit_meta(key, meta.base)
     }
 
     fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
@@ -17619,6 +17694,162 @@ mod export_lease_tests {
         assert!(native_colour_layout(target).is_err());
         assert!(native_colour_restore(target, &original).is_err());
         assert!(unsafe { export_draw_exact_why(target, &[], &[], None, None) }.is_err());
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn generic_dcc_colour_token_preserves_pending_siblings() {
+        generic_dcc_colour_overlap_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1201 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn generic_dcc_colour_token_preserves_optional_owner() {
+        generic_dcc_colour_overlap_fixture(true);
+    }
+
+    fn generic_dcc_colour_overlap_fixture(absent_rgba8: bool) {
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "the translated fill requires section backing (DS_SECTIONS=1)");
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let meta = base + 0x1000_0000;
+        let span = 66_846_720;
+        let meta_span = 0x48000;
+        let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+        let b = Surface { base: base - 0x1950000, width: 2560, height: 1440, meta: meta + 0x2a000, ..a };
+        let c = Surface { base: base + 0x3340000, format: hal::Format::R8G8B8A8_UNORM, meta: meta + 0x1b000, ..b };
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        // The captured guest colour spans also overlap. Map their union once;
+        // ordinary target binding still creates three distinct host images.
+        for (addr, len) in [(b.base, c.base + 0x0100_0000 - b.base), (meta, meta_span)] {
+            crate::mem::MEM.lock().map(addr, len, crate::mem::VmaKind::Internal, prot, 0, 0, "captured three-owner DCC metadata fixture").unwrap();
+        }
+        let (ka, kb, kc) = with(|im| (im.target(&a).unwrap().key, im.target(&b).unwrap().key, if absent_rgba8 { None } else { Some(im.target(&c).unwrap().key) }));
+        let keys: Vec<_> = [Some(ka), Some(kb), kc].into_iter().flatten().collect();
+        let mut extents = vec![NativeDccMetadataExtent { base: a.meta, span: meta_span }, NativeDccMetadataExtent { base: b.meta, span: 0x1e000 }];
+        if !absent_rgba8 { extents.push(NativeDccMetadataExtent { base: c.meta, span: 0xf000 }); }
+        // The fixture supplies its independently captured actual extent proof.
+        // The verifier derives the owner list from the cache, not from these shapes.
+        let token = || prepare_native_dcc_overlap(&a, span, &extents);
+        with(|im| {
+            for (surface, raw) in [(a, [0x0382e500, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]),
+                (b, [0x03815000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0003ac42]),
+                (c, [0x03861900, 0xc3800000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x307b0000, 0x0003ac41])] {
+                if absent_rgba8 && surface.base == c.base { continue; }
+                let mut t = Tsharp::decode(&raw);
+                t.base = surface.base;
+                t.raw[6] = (t.raw[6] & 0x00ffffff) | (((surface.meta >> 8) as u32 & 255) << 24);
+                t.raw[7] = (surface.meta >> 16) as u32;
+                im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            }
+        });
+        assert!(native_overlap(a.base, span, b.base, 0x1c20000));
+        assert!(native_overlap(a.base, span, c.base, 0xe10000));
+        flush_uploads();
+        let mut exec = super::super::exec::Exec::new("dcc-overlap-differential").unwrap();
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let resolve = |exec: &mut super::super::exec::Exec, keys: &[ImageKey]| {
+            exec.resolve_fast_clears(keys);
+            exec.submit_for("DCC overlap resolve");
+            exec.wait_own();
+        };
+        let initialize = |exec: &mut super::super::exec::Exec| {
+            exec.record_dcc_fill_test(meta, meta_span, 0xc0c0c0c0);
+            exec.submit_for("DCC overlap initialize white");
+            exec.wait_own();
+            resolve(exec, &keys);
+            // Captured zero fill; resolving A must leave B and C pending.
+            exec.record_dcc_fill_test(meta, meta_span, 0);
+            exec.submit_for("DCC overlap captured zero fill");
+            exec.wait_own();
+            assert!(pending_hit(&[ka]) && pending_hit(&[kb]) && kc.is_none_or(|key| pending_hit(&[key])));
+            resolve(exec, &[ka]);
+            assert!(!pending_hit(&[ka]) && pending_hit(&[kb]) && kc.is_none_or(|key| pending_hit(&[key])));
+        };
+        let read = |key| with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap().1;
+        initialize(&mut exec);
+        let strict = prepare_native_dcc_colour_target(&a, span, meta_span).unwrap();
+        assert!(native_colour_layout(strict).is_err());
+        let incomplete = [NativeDccMetadataExtent { base: a.meta, span: meta_span }];
+        assert!(prepare_native_dcc_overlap(&a, span, &incomplete).is_err());
+        let target = token().unwrap();
+        let (original, before) = native_dcc_overlap_transaction(&target, deadline(), |access| Ok((access.snapshot()?, access.overlap_snapshot()?))).unwrap();
+        assert!(original.iter().all(|&byte| byte == 0));
+        assert_eq!(before.owner_count(), if absent_rgba8 { 1 } else { 2 });
+        assert_eq!(before.typed_bytes(), if absent_rgba8 { 29_491_200 } else { 44_236_800 });
+        assert_eq!(before.metadata_bytes(), 0x48000);
+        // Reference: ordinary exact target bind followed by stock Vulkan write.
+        // Keep the same two pending siblings and verify all their old texels.
+        let generation = with(|im| {
+            assert_eq!(im.target(&a).unwrap().key, ka);
+            assert_eq!(im.fill_at(a.base, 0.5), 1);
+            im.map[&ka].write_gen
+        });
+        let (reference, after_reference) = native_dcc_overlap_transaction(&target, deadline(), |access| Ok((access.snapshot()?, access.overlap_snapshot()?))).unwrap();
+        before.compare(&after_reference).unwrap();
+        assert_eq!(reference.len(), 66_355_200);
+        assert!(reference.chunks_exact(8).all(|pixel| pixel == [0, 56, 0, 56, 0, 56, 0, 56]));
+        resolve(&mut exec, &[kb]);
+        assert!(kc.is_none_or(|key| pending_hit(&[key])));
+        let reference_b = read(kb);
+        let reference_c = kc.map(|key| { resolve(&mut exec, &[key]); read(key) });
+        assert!(reference_b.iter().all(|&byte| byte == 0) && reference_c.as_ref().is_none_or(|bytes| bytes.iter().all(|&byte| byte == 0)));
+        // Cache-handback variant: repeat the exact initial state and same
+        // typed stock write, then exercise the real external lease and native
+        // completion bookkeeping with its ready point as completed work.
+        // The separate live verifier supplies the actual native shader draw.
+        initialize(&mut exec);
+        let target = token().unwrap();
+        let before_native = native_dcc_overlap_transaction(&target, deadline(), |access| {
+            let snapshot = access.overlap_snapshot()?;
+            access.fill([0.5; 4])?;
+            Ok(snapshot)
+        }).unwrap();
+        before.compare(&before_native).unwrap();
+        {
+            let mapping = crate::mem::mapping_read_for(std::time::Duration::from_secs(3)).unwrap();
+            assert_eq!(unsafe { export_draw_dcc_overlap_why(&target, &mapping, &[(b.base, 4)], &[]) }.err(), Some("DCC overlap raw alias"));
+            assert_eq!(unsafe { export_draw_dcc_overlap_why(&target, &mapping, &[], &[(meta, 4)]) }.err(), Some("DCC overlap raw alias"));
+        }
+        let end = deadline();
+        let (mapping, lease) = loop {
+            let mapping = crate::mem::mapping_read_for(end.saturating_duration_since(std::time::Instant::now())).unwrap();
+            match unsafe { export_draw_dcc_overlap_why(&target, &mapping, &[], &[]) } {
+                Ok(lease) => break (mapping, lease),
+                Err(reason @ ("image cache busy" | "image upload batch busy" | "image uploads pending or batch changed" | "translated batch not sealed or complete")) => {
+                    drop(mapping);
+                    assert!(std::time::Instant::now() < end, "{reason}");
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                Err(reason) => panic!("{reason}"),
+            }
+        };
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        drop(mapping);
+        let (native, after_native) = native_dcc_overlap_transaction(&target, deadline(), |access| Ok((access.snapshot()?, access.overlap_snapshot()?))).unwrap();
+        assert!(reference == native, "full 4K typed handback differs from reference");
+        after_reference.compare(&after_native).unwrap();
+        native_dcc_overlap_transaction(&target, deadline(), |access| {
+            access.restore(&original)?;
+            assert!(access.snapshot()? == original, "restored target differs from original full typed contents");
+            after_native.compare(&access.overlap_snapshot()?)
+        }).unwrap();
+        with(|im| {
+            assert_eq!(im.map[&ka].write_gen, generation);
+            assert!(im.native_dcc_unknown.contains(&meta));
+            assert!(!im.native_dcc_unknown.contains(&b.meta) && !im.native_dcc_unknown.contains(&c.meta));
+        });
+        assert!(!pending_hit(&[ka]) && pending_hit(&[kb]) && kc.is_none_or(|key| pending_hit(&[key])));
+        resolve(&mut exec, &[kb]);
+        assert!(kc.is_none_or(|key| pending_hit(&[key])));
+        assert!(reference_b == read(kb));
+        if let Some(key) = kc { resolve(&mut exec, &[key]); assert!(reference_c == Some(read(key))); }
+        assert!(!pending_hit(&keys));
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0));
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
