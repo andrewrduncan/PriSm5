@@ -180,7 +180,6 @@ fn metadata_extent_query(im: &Images, surface: &Surface) -> Result<Vec<NativeDcc
     let mut extents = Vec::new();
     for (base, owner) in bindings {
         let span = im.dcc_extents.get(&(base, owner)).copied()
-            .or_else(|| meta_layer_bytes(&owner).and_then(|per| per.checked_mul(u64::from(owner.layers))))
             .ok_or("metadata owner extent not proved by cache binding")?;
         extents.push(NativeDccMetadataExtent { owner, base, span });
     }

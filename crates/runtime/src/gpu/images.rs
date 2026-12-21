@@ -17757,7 +17757,12 @@ mod export_lease_tests {
         let keys: Vec<_> = [Some(ka), Some(kb), kc].into_iter().flatten().collect();
         let token = || {
             let extents = native_dcc_metadata_extents(&a)?;
-            assert_eq!(extents.len(), if absent_rgba8 { 2 } else { 3 });
+            let mut expected = vec![NativeDccMetadataExtent { owner: ka, base: a.meta, span: meta_span }];
+            if let Some(owner) = kc {
+                expected.push(NativeDccMetadataExtent { owner, base: c.meta, span: 0xf000 });
+            }
+            expected.push(NativeDccMetadataExtent { owner: kb, base: b.meta, span: 0x1e000 });
+            assert_eq!(extents, expected);
             prepare_native_dcc_overlap(&a, span, &extents)
         };
         with(|im| {
@@ -17802,6 +17807,12 @@ mod export_lease_tests {
         let incomplete = [NativeDccMetadataExtent { owner: ka, base: a.meta, span: meta_span }];
         assert!(prepare_native_dcc_overlap(&a, span, &incomplete).is_err());
         let target = token().unwrap();
+        with(|im| {
+            let saved = im.dcc_extents.remove(&(b.meta, kb)).unwrap();
+            assert!(target.current(im).is_err(), "an invalidated owner proof must refuse");
+            im.dcc_extents.insert((b.meta, kb), saved);
+            target.current(im).unwrap();
+        });
         let (original, before) = native_dcc_overlap_transaction(&target, deadline(), |access| Ok((access.snapshot()?, access.overlap_snapshot()?))).unwrap();
         assert!(original.iter().all(|&byte| byte == 0));
         assert_eq!(before.owner_count(), if absent_rgba8 { 1 } else { 2 });
