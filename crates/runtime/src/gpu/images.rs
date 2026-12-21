@@ -1021,7 +1021,7 @@ fn pinned_image(key: &ImageKey) -> bool {
 
 #[cfg(target_os = "linux")]
 fn reserved_texture(t: &Tsharp) -> bool {
-    lease::any() && guest_size(t).map_or_else(|| lease::base_reserved(t.base), |span| lease::planes_conflict(&[(t.base, span)]))
+    lease::any() && guest_size(t).filter(|&span| span != 0).is_none_or(|span| lease::planes_conflict(&[(t.base, span)]))
 }
 
 /// A conservative upper span when the cache has not learned the actual T#
@@ -1044,7 +1044,7 @@ fn key_span_bound(k: &ImageKey, plane: Option<PlaneTiling>) -> Option<u64> {
 fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
     lease::key_reserved(k) || (lease::any() && {
         let span = if known != 0 { Some(known) } else { key_span_bound(k, None) };
-        span.map_or_else(|| lease::base_reserved(k.base), |n| lease::planes_conflict(&[(k.base, n)]))
+        span.filter(|&span| span != 0).is_none_or(|n| lease::planes_conflict(&[(k.base, n)]))
     })
 }
 
@@ -1052,15 +1052,20 @@ fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
 fn reserved_surface(s: &Surface) -> bool {
     if !lease::any() { return false; }
     let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
-    let overlaps = |base, plane| key_span_bound(&key, plane).map_or_else(|| lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]));
+    let overlaps = |base, plane| key_span_bound(&key, plane).filter(|&span| span != 0).is_none_or(|span| lease::planes_conflict(&[(base, span)]));
     lease::key_reserved(&key) || overlaps(s.base, s.planes[0])
         || (s.stencil_base != 0 && overlaps(s.stencil_base, s.planes[1]))
         || (s.meta != 0 && lease::buffer_writes_conflict(&[(s.meta, 4)]))
 }
 
 #[cfg(target_os = "linux")]
-fn reserved_image_access(keys: &[ImageKey]) -> bool {
-    if !lease::any() || !keys.iter().any(|k| key_range_reserved(k, 0)) { return false; }
+fn image_access_reserved(im: &Images, keys: &[ImageKey]) -> bool {
+    lease::any() && keys.iter().any(|k| key_range_reserved(k, im.map.get(k).map_or(0, |img| img.span)))
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_image_access(im: &Images, keys: &[ImageKey]) -> bool {
+    if !image_access_reserved(im, keys) { return false; }
     crate::error!("Vulkan cache accessed an externally owned image");
     super::exec::lose_device();
     true
@@ -12069,7 +12074,7 @@ impl Images {
 
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let out = self.block_copies(keys);
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst]) || c.tail.as_ref().is_some_and(|(image, _)| reserved_image_handles(&[*image]))) { return Vec::new(); }
@@ -12220,7 +12225,7 @@ impl Images {
     /// depth the attachment's own draws write afterwards is kept.
     pub fn depth_copies(&self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out: Vec<DepthCopy> = Vec::new();
         for k in keys {
             let Some(feed) = depth_feed_format(k) else { continue };
@@ -12302,7 +12307,7 @@ impl Images {
 
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let out = self.depth_copies(keys);
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
@@ -12350,7 +12355,7 @@ impl Images {
     /// The block copies `take_block_copies` would take (nothing marked).
     pub fn block_copies(&self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out: Vec<BlockCopy> = Vec::new();
         for k in keys {
             if !is_compressed(k.format) || k.ty3d || out.iter().any(|c| c.key == *k) {
@@ -12956,7 +12961,7 @@ impl Images {
     /// Takes the pending fast clears of `keys`.
     pub fn take_clears(&mut self, keys: &[ImageKey]) -> Vec<FastClear> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out = Vec::new();
         for k in keys {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
@@ -13072,6 +13077,8 @@ impl Images {
                 if super::exec::image_fixes_pending(&[k]) { return Err("dry lookup needs batch wait".into()); }
                 if img.overwritten || self.overwrites_pending(&[k]) { return Err("dry lookup needs overwrite reload".into()); }
                 if self.clears_pending(&[k]) { return Err("dry lookup needs fast clear".into()); }
+                #[cfg(target_os = "linux")]
+                if image_access_reserved(self, &[k]) { return Err("dry lookup needs native image handback".into()); }
                 if self.block_copies_possible(&[k]) && !self.block_copies(&[k]).is_empty() { return Err("dry lookup needs block copy".into()); }
                 if super::tune::depth_views() && self.depth_feed_possible(&[k]) && !self.depth_copies(&[k]).is_empty() { return Err("dry lookup needs depth copy".into()); }
                 if how == "exact" && img.layout.is_none() && !k.ty3d { return Err("dry lookup needs layout bookkeeping".into()); }
@@ -14175,7 +14182,7 @@ impl Images {
     /// image, other contents are uploaded with the layout of its T#.
     pub fn reload_overwritten(&mut self, keys: &[ImageKey]) {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return; }
+        if reserved_image_access(self, keys) { return; }
         if trace_clears() {
             for k in keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)) {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) reloaded from guest memory (overwritten; for flip {}, {})", k.base, k.format, k.width, k.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -15995,7 +16002,7 @@ impl Images {
             // real lookup still reports its detailed dynamic error on a miss.
             const REASONS: &[&str] = &[
                 "dry lookup needs image refresh or upload", "dry lookup needs upload wait", "dry lookup needs batch wait",
-                "dry lookup needs overwrite reload", "dry lookup needs fast clear",
+                "dry lookup needs overwrite reload", "dry lookup needs fast clear", "dry lookup needs native image handback",
                 "dry lookup needs block copy", "dry lookup needs depth copy",
                 "dry lookup needs layout bookkeeping", "dry lookup needs image upload",
                 "dry lookup needs dropped image levels", "dry lookup needs placed image",
