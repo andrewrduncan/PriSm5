@@ -6501,12 +6501,12 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
 #[cfg(unix)]
 pub(super) enum PrebuildTranslation {
     Existing,
-    Written,
+    Written(usize),
     Refused(String),
 }
 
 #[cfg(unix)]
-pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec) -> Result<PrebuildTranslation, String> {
+pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec, byte_limit: usize) -> Result<PrebuildTranslation, String> {
     let (plan_key, spec_hash) = stored_spec_keys(code_hash, spec);
     if super::trcache::load(plan_key, spec_hash).is_some() {
         return Ok(PrebuildTranslation::Existing);
@@ -6515,8 +6515,18 @@ pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec) ->
         Ok(result) => result,
         Err(e) => return Ok(PrebuildTranslation::Refused(e)),
     };
+    let bytes = out.spirv.len() * 4;
+    if bytes > byte_limit {
+        return Ok(PrebuildTranslation::Refused("SPIR-V exceeds the remaining prebuild budget".into()));
+    }
     super::trcache::store_prebuilt(plan_key, spec_hash, &out)?;
-    Ok(PrebuildTranslation::Written)
+    Ok(PrebuildTranslation::Written(bytes))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn needs_post_exit_translation(code_hash: u64, spec: &Spec) -> bool {
+    let (plan, hash) = stored_spec_keys(code_hash, spec);
+    spec.code_base == 0 && super::trcache::written(plan, hash) == Some(false)
 }
 
 /// The code hash of the program at `addr` (as `prepare` keys it).

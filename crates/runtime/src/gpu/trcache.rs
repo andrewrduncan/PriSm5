@@ -28,6 +28,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
+pub(crate) fn post_exit_enabled() -> bool {
+    DIR.get().is_some()
+}
+
 const MAGIC: &[u8; 8] = b"DSTRANS4";
 
 /// Environment switches the translator reads (`rdna`; the dumps write files

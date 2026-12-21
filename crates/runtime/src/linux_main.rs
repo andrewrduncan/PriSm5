@@ -1,4 +1,8 @@
 // Linux startup for the shared loader, HLE and renderer. SDL stays on the main thread.
+#[cfg(target_os = "linux")]
+#[path = "post_exit_translation.rs"]
+mod post_exit_translation;
+
 static PATHS: std::sync::OnceLock<dsconfig::paths::Paths> = std::sync::OnceLock::new();
 pub fn paths() -> &'static dsconfig::paths::Paths { PATHS.get().expect("paths initialized") }
 
@@ -22,6 +26,14 @@ fn shutdown(code: i32) -> ! {
     gpu::pcache::clear_crash_suspects();
     gpu::precompile::exact_flush();
     gpu::trcache::flush();
+    #[cfg(target_os = "linux")]
+    if code == 0 {
+        match post_exit_translation::spawn() {
+            Ok(true) => info!("post-exit translation: CPU worker scheduled"),
+            Ok(false) => {}
+            Err(e) => warn!("post-exit translation: {e}"),
+        }
+    }
     if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     info!("Linux shutdown complete: status {code}; process-lifetime workers end together");
     log::flush();
@@ -116,6 +128,15 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
 static ALLOCATOR: Counted = Counted;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(post_exit_translation::WORKER)) {
+        let result = post_exit_translation::worker();
+        if let Err(e) = &result {
+            eprintln!("post-exit translation: {e}");
+        }
+        std::process::exit(i32::from(result.is_err()));
+    }
+
     // DS_BACKEND: checked here, before any guest initialization; the native backend is opened
     // once the Vulkan device exists (`gpu::backend::native::select`), before the title's GPU work.
     if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "vulkan" | "native" | "auto")) {
@@ -321,6 +342,11 @@ fn run() -> Result<(), String> {
     let shader_path = std::env::var_os("DS_LINUX_SHADER_CACHE").map(PathBuf::from).unwrap_or_else(|| paths.shaders());
     let shaders = platform::files::output_path(&shader_path, &[&game.app]).map_err(|e| e.to_string())?;
     for output in [&cache, &user, &shaders] { platform::files::validate_output_tree(output).map_err(|e| e.to_string())?; }
+    #[cfg(target_os = "linux")]
+    let _foreground = post_exit_translation::enter(&cache, &shaders, !headless && !load_only && !relay
+        && precompile.is_none() && prebuild_translations.is_none() && prepare_stage.is_none()
+        && pb_check.is_none() && compile_bench.is_none() && run_dispatch.is_none()
+        && !conformance && e2_spec.is_none() && !dispatch_bench && bvh_check.is_none() && translation_corpus.is_none());
     platform::files::configure_driver_cache(&cache)?;
     for key in ["DS_SPV_DUMP", "DS_DUMP_DIR"] {
         if let Some(value) = std::env::var_os(key) {
