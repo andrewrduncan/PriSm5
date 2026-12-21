@@ -439,6 +439,11 @@ impl Composite {
         }
         #[cfg(target_os = "linux")]
         if crate::gpu::vk::try_ctx().is_some() {
+            let Some(mapping) = crate::mem::try_mapping_read() else { return refuse("guest mappings busy"); };
+            if !mapping.has_unique_section_backing(base, len) {
+                return refuse("guest range is physically aliased or has no section backing");
+            }
+            drop(mapping);
             if let Some(why) = crate::gpu::images::native_buffers_alias_images(&[], &[(base, len)]) {
                 return refuse(why);
             }
@@ -485,6 +490,7 @@ impl Composite {
         }
         let ordering = Self::ordering_writes(piece);
         let mut writes = Vec::new();
+        let descriptor_reads = std::cell::RefCell::new(Vec::new());
         let mut mapping = None;
         let mut reservation = None;
         let repage = crate::mem::repage_seq();
@@ -555,20 +561,34 @@ impl Composite {
                 self.counts.image_alias.fetch_add(1, Relaxed);
                 return Err(format!("raw buffer range aliases an image after making it current: {why}"));
             }
-            if live && !union.is_empty() {
+            let mut registered = union.clone();
+            registered.extend_from_slice(&descriptor_reads.borrow());
+            registered.sort_unstable();
+            registered.dedup();
+            if live && !registered.is_empty() {
                 let raw_writes: Vec<_> = all_writes.iter().map(|&(start, size)| GuestRange { start, size }).collect();
                 let pending = self.vulkan.reserve_gpu_access(q, &raw_writes)
                     .ok_or("native access reservation unavailable")?;
                 // Recorder reservation precedes the mapping mutex. The
                 // snapshot and any writeback were done without the mutex.
                 let guard = crate::mem::try_mapping_read();
-                let current = guard.is_some() && union.iter().all(|&(a, n)| {
+                let current = guard.is_some() && registered.iter().all(|&(a, n)| {
                     !crate::mem::repaged_since(a, a + n, repage)
                 });
-                let ranges: Vec<_> = union.iter().map(|&(start, size)| GuestRange { start, size }).collect();
-                if !current || !pending.register_mapping(&ranges) {
+                if !current {
                     pending.cancel();
                     return Err("native access mapping changed or is busy".into());
+                }
+                // Direct/AMM alias creation checks receipts on the existing
+                // physical backing before it can publish any new alias.
+                if !registered.iter().all(|&(base, len)| guard.as_ref().unwrap().has_unique_section_backing(base, len)) {
+                    pending.cancel();
+                    return Err("native access contains a physical alias or lacks section backing".into());
+                }
+                let ranges: Vec<_> = registered.iter().map(|&(start, size)| GuestRange { start, size }).collect();
+                if !pending.register_mapping(&ranges) {
+                    pending.cancel();
+                    return Err("native access mapping reservation failed".into());
                 }
                 mapping = guard;
                 reservation = Some(pending);
@@ -576,7 +596,11 @@ impl Composite {
             self.counts.made_current.fetch_add(union.len() as u64, Relaxed);
             writes.extend_from_slice(w);
             Ok(())
-        }, after, &mut |b, n| self.descriptor_current(b, n));
+        }, after, &mut |b, n| {
+            self.descriptor_current(b, n)?;
+            descriptor_reads.borrow_mut().push((b, n));
+            Ok(())
+        });
         let t = match t {
             Ok(Ok(ticket)) => ticket,
             Err(error) => {

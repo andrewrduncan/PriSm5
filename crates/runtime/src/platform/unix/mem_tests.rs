@@ -29,8 +29,11 @@ mod tests {
         let b = MMAP_BASE + 0x10_0000;
         m.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "test-a")
             .unwrap();
+        assert!(m.has_unique_section_backing(a + PAGE - 4, 8));
         m.map(b, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "test-b")
             .unwrap();
+        assert!(!m.has_unique_section_backing(a + PAGE - 4, 8));
+        assert!(!m.has_unique_section_backing(b + PAGE, 4));
         unsafe {
             *((a + PAGE) as *mut u64) = 0xcafe;
         }
@@ -52,6 +55,11 @@ mod tests {
         );
         m.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "reused")
             .unwrap();
+        assert!(m.has_unique_section_backing(a, 3 * PAGE));
+        assert!(!m.has_unique_section_backing(a + 3 * PAGE - 4, 8));
+        m.map(a + PAGE, PAGE, VmaKind::Direct, 3, physical, 0, "alias within one access")
+            .unwrap();
+        assert!(!m.has_unique_section_backing(a, 2 * PAGE));
         assert_eq!(unsafe { *((a + PAGE) as *const u64) }, 0);
         m.dmem_release(physical, 3 * PAGE);
         m.map(a, 3 * PAGE, VmaKind::Flexible, 3, 0, 0, "flex")
