@@ -134,6 +134,11 @@ const SENTINEL: u8 = 0xAB;
 
 static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 
+/// One draw's host image table (at most 2048 32-byte slots), and how many draws one native
+/// submission holds: draw k of a piece uses the table region at k * TABLE_BYTES.
+const TABLE_BYTES: u64 = 64 << 10;
+pub(crate) const PIECE_DRAWS: u64 = 16;
+
 /// A replacement refused by the caller before `replace` (logged per reason, first 4 then
 /// powers of two); false, the translated draw runs.
 /// Title coverage (replace mode): every non-predicated draw, and per draw that stays
@@ -795,7 +800,7 @@ fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<
             ring: GpuBuf::new(&m.dev, if gfx12 { GFX12_RING_BYTES } else { ATTR_RING_BYTES.next_multiple_of(2 << 20) }, false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,
             rts: Vec::new(),
-            table: GpuBuf::new(&m.dev, 64 << 10, false, false)?,
+            table: GpuBuf::new(&m.dev, TABLE_BYTES * PIECE_DRAWS, false, false)?,
             done: 0,
         });
     }
@@ -976,7 +981,7 @@ fn import_cached(m: &Mirror, id: u64, fd: std::os::fd::RawFd) -> Result<Arc<back
     Ok(b)
 }
 
-fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<Arc<backend_amd::queue::ImportedBuf>>, String> {
+fn table_views(m: &Mirror, sh: &Shadow, table_at: u64, slots: &[usize], backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<Arc<backend_amd::queue::ImportedBuf>>, String> {
     use std::os::fd::AsRawFd;
     // Sampled views: import each backing once, relocate RADV's own view descriptor into
     // the import, and put it in the table slot of its resource.
@@ -1007,7 +1012,7 @@ fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu:
             None => graphics::relocate_radv_image_view(gfx, view),
         }
         .ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable (modifier {:?})", b.modifier))?;
-        sh.table.write(slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        sh.table.write(table_at + slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
     }
     Ok(sampled)
 }
@@ -1152,8 +1157,9 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             bufs.push(buf);
         }
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
-        let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
-        sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
+        let table_at = 0; // (one draw per submission)
+        let mut sampled = table_views(m, sh, table_at, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
+        sampled.extend(table_views(m, sh, table_at, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
         let depth_target = depth_import(m, d, lease.depth.as_ref())?;
         let mut ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
         if let Some((t, zbuf)) = &depth_target {
@@ -1298,7 +1304,37 @@ pub fn target_span(d: &DrawIn, k: usize) -> Option<u64> {
 /// id), writes their table views and builds the draw's IB (depth fills included). Shared by
 /// the single-draw replacement and a Composite piece (any `DrawLease`).
 #[allow(clippy::too_many_arguments)]
-fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &crate::gpu::images::DrawLease, i: u32, format: crate::gpu::hal::Format, b: u64, es_p: &Program, ps_p: &Program) -> Result<(Arc<backend_amd::queue::ImportedBuf>, Vec<Arc<backend_amd::queue::ImportedBuf>>, Ib, u32), String> {
+/// The leased images one draw is encoded from: a single draw's `DrawLease`, or one draw's
+/// plan in a Composite piece lease (`NativeDrawImagePlan`, one colour target).
+pub(crate) struct DrawImages<'a> {
+    pub backing: &'a crate::gpu::vk::image_export::Backing,
+    pub vk_format: ash::vk::Format,
+    pub extent: [u32; 3],
+    pub mips: u32,
+    pub layers: u32,
+    pub sampled_backings: &'a [crate::gpu::vk::image_export::SampledBacking],
+    pub sampled_views: &'a [crate::gpu::images::NativeSampledView],
+    pub storage_backings: &'a [crate::gpu::vk::image_export::SampledBacking],
+    pub storage_views: &'a [crate::gpu::images::NativeSampledView],
+    pub depth: Option<&'a crate::gpu::images::NativeDepthExport>,
+}
+
+impl<'a> DrawImages<'a> {
+    fn of_lease(l: &'a crate::gpu::images::DrawLease) -> Self {
+        Self { backing: &l.backing, vk_format: l.vk_format, extent: l.extent, mips: l.mips, layers: l.layers,
+            sampled_backings: &l.sampled_backings, sampled_views: &l.sampled_views, storage_backings: &l.storage_backings,
+            storage_views: &l.storage_views, depth: l.depth.as_ref() }
+    }
+
+    pub(crate) fn of_plan(p: &'a crate::gpu::images::NativeDrawImagePlan) -> Option<Self> {
+        let [c] = p.colors.as_slice() else { return None };
+        Some(Self { backing: &c.backing, vk_format: c.vk_format, extent: c.extent, mips: c.mips, layers: c.layers,
+            sampled_backings: &p.sampled_backings, sampled_views: &p.sampled_views, storage_backings: &p.storage_backings,
+            storage_views: &p.storage_views, depth: p.depth.as_ref() })
+    }
+}
+
+fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &DrawImages<'_>, table_at: u64, i: u32, format: crate::gpu::hal::Format, b: u64, es_p: &Program, ps_p: &Program) -> Result<(Arc<backend_amd::queue::ImportedBuf>, Vec<Arc<backend_amd::queue::ImportedBuf>>, Ib, u32), String> {
     use crate::gpu::hal;
     use std::os::fd::AsRawFd;
     let &(_, _, attrib2, ..) = d.targets.iter().find(|t| t.0 == i).ok_or("target slot")?;
@@ -1316,11 +1352,11 @@ fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &crate::gpu::images::
     if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
         return Err("exported colour plane is outside imported allocation".into());
     }
-    let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
-    sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
+    let mut sampled = table_views(m, sh, table_at, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
+    sampled.extend(table_views(m, sh, table_at, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
     // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
     // says so) with no stencil plane, at the guest's size.
-    let depth_target = depth_import(m, d, lease.depth.as_ref())?;
+    let depth_target = depth_import(m, d, lease.depth)?;
     let mut targets = [None; 8];
     targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
     let mut ib = build_depth(sh, d, es_p, ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
@@ -1406,7 +1442,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // export again without the queued point.
     let lease = retry_completed(export, d.queued).map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
-        let (buf, sampled, ib, host_attrib3) = encode_draw(m, sh, d, &lease, i, format, b, &es_p, &ps_p)?;
+        let (buf, sampled, ib, host_attrib3) = encode_draw(m, sh, d, &DrawImages::of_lease(&lease), 0, i, format, b, &es_p, &ps_p)?;
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
         Ok((buf, sync, sampled, ib, host_attrib3))
     };
