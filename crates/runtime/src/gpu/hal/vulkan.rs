@@ -959,6 +959,19 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // Multi-level R32 float storage images can be sampled after the full mip
+    // chain has been written. The cache checks currency and the actual RADV
+    // view and allocation descriptors before native use.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.sampled_export_size != 0 && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.depth_or_layers == 1
+        && d.format == super::Format::R32_SFLOAT && d.levels > 1
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // Captured title-screen half-float CS outputs can first be uploaded as textures.
     // Prefer one optimal backing for both lookup orders; attachment-first images
     // keep their colour modifier allocation.

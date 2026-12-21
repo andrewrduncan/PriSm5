@@ -5400,10 +5400,11 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
             im.dry_sample_lookup(t, frame, want)
         } else { Err("dry lookup needs image refresh or upload") };
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(key);
+        let generic_mips = gfx11_r32_float_mip_class(c, key);
         if volume_pure_hit && (t.raw[1] & !0xff != 0x44700000 || t.raw[2..] != [0x001dc035, 0xa0900fac, 0x47, 0x00700000, 0, 0]) {
             return Err("sample volume guest descriptor class");
         }
-        if volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+        if generic_mips || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
             if let Err(reason) = &dry { return Err(*reason); }
         }
         let (view, image, dry_lookup) = match dry {
@@ -5420,7 +5421,11 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         let img = im.map.get(&key).ok_or("sample exact key missing")?;
         if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return Err("sample alias changed"); }
         if img.image != image { return Err("sample aliased image"); }
-        native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
+        if generic_mips {
+            if requested != key || !gfx11_r32_float_mips_current(img) { return Err("sample incomplete R32 float mip ownership"); }
+        } else {
+            native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
+        }
         if dropped(&key) != 0 { return Err("sample dropped"); }
         if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
@@ -5857,6 +5862,25 @@ fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
                             && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
                             && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             })))
+}
+
+/// The initially qualified generic optimal 2D class. No title dimensions or
+/// captured descriptor words participate in allocation or admission.
+#[cfg(target_os = "linux")]
+fn gfx11_r32_float_mip_class(c: &super::vk::Ctx, key: ImageKey) -> bool {
+    c.gfx11_image_export && key.format == hal::Format::R32_SFLOAT
+        && key.levels > 1 && key.layers == 1 && !key.ty3d && !key.cube
+}
+
+#[cfg(target_os = "linux")]
+fn gfx11_r32_float_mips_current(img: &Image) -> bool {
+    img.gpu_written && img.source.is_none() && !img.overwritten
+        && img.layout.is_some() && img.gpu_parts.is_empty() && img.part_gens.is_empty()
+        && img.block_gen == 0 && img.write_gen != 0
+        && img.mip_gens.len() == img.key.levels as usize
+        && img.mip_gens.iter().all(|&gen| gen != 0)
+        && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        && img.mem.offset == 0 && img.mem.slab().is_none()
 }
 
 #[cfg(target_os = "linux")]
@@ -6911,7 +6935,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let other_key = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())).map(|i| i.key);
         let complete_mip_chain = native_rgba16f_four_mip_storage_chain(before);
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(sample.key);
-        let needs_dry = complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+        let generic_mips = gfx11_r32_float_mip_class(c, sample.key);
+        let needs_dry = generic_mips || complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
             && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())
                 && !native_overlap_ordered(before, i) && (before.unsequenced_write || i.unsequenced_write));
         let pure_hit = if needs_dry {
@@ -6921,7 +6946,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if view == sample.view && image == selected { Ok(()) } else { Err("dry lookup changed image or view") }
             })
         } else { Err("dry lookup not needed") };
-        if complete_mip_chain || volume_pure_hit { pure_hit?; }
+        if generic_mips || complete_mip_chain || volume_pure_hit { pure_hit?; }
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
             if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
@@ -6931,7 +6956,11 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         if colors.iter().any(|target| sample.id == target.backing.id) { return Err("sample target backing feedback"); }
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
         let uint_unorm_alias = c.gfx11_image_export && title_uint_unorm_alias(requested, sample.key);
-        native_sample_current_why(tex, uint_unorm_alias)?;
+        if generic_mips {
+            if requested != sample.key || !gfx11_r32_float_mips_current(tex) { return Err("sample incomplete R32 float mip ownership"); }
+        } else {
+            native_sample_current_why(tex, uint_unorm_alias)?;
+        }
         if im.refreshing.contains_key(&sample.key) { return Err("sample refreshing"); }
         if im.pending_clears.contains_key(&sample.key) { return Err("sample pending clear"); }
         if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
@@ -7019,6 +7048,25 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 (i, base_desc)
             }
         };
+        if generic_mips {
+            use backend_amd::device::GfxLevel;
+            use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
+            let (_, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
+            let backing = &sampled_backings[index];
+            if dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1 || flags != 0 || backing.modifier.is_some() {
+                return Err("sample R32 float view class");
+            }
+            // Vulkan supplies zero for absent G/B channels and one for A.
+            let dst_sel = swizzle.iter().enumerate().fold(0u16, |bits, (lane, &sel)| {
+                let selector = match sel { 5 | 6 => 0, 7 => 1, other => other };
+                bits | (u16::from(selector) << (lane * 3))
+            });
+            let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float,
+                width: sample.key.width, height: sample.key.height, levels: sample.key.levels,
+                base_level, level_count, dst_sel };
+            validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11, &desc, &allocation_descriptor,
+                backing.size, backing.alignment, layout).ok_or("sample R32 float actual descriptor layout")?;
+        }
         if sample.depth.is_some() {
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let expected_mode = if c.sampled_export_gfx12 { 3 } else { 24 };
