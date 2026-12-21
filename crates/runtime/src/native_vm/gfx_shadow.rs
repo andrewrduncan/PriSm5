@@ -1627,8 +1627,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     note_programs([tq1 - tp0, tq2 - tq1, tq3 - tq2, tq3.elapsed()]);
 
     // Hold the guest mapping stable through the native completion and external
-    // acquire. A busy mapping or cache means this draw stays on Vulkan.
-    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    // acquire. A mapping still busy after a short bounded wait (which cannot deadlock against a
+    // holder waiting on this thread) means this draw stays on Vulkan.
+    let mapping = crate::mem::mapping_read_for(Duration::from_micros(500)).ok_or("guest mappings busy")?;
     if mapping.phys_run(base, span).is_none() {
         return Err("guest colour target span is not mapped".into());
     }

@@ -7301,7 +7301,9 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         _ => return Err("translated batch not sealed or complete"),
     }
     let repage = crate::mem::repage_seq();
-    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    // Bounded: a background upload or reap briefly holding the cache should not send the draw
+    // to translated, and a bounded wait cannot deadlock against a holder waiting on this thread.
+    let mut cache = IMAGES.try_lock_for(std::time::Duration::from_micros(500)).ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("cache uninitialized")?;
     if let Some((proof, writes, reads)) = overlap {
         proof.current(im)?;
