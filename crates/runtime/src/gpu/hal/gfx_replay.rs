@@ -141,6 +141,9 @@ static FULL: AtomicBool = AtomicBool::new(false);
 static BUSY_DROPS: AtomicU32 = AtomicU32::new(0);
 
 fn directory(shaders: &Path) -> Result<PathBuf, String> {
+    if !super::ready() {
+        return Err("graphics replay requires an initialized Vulkan device".into());
+    }
     let id = super::identity();
     if id.name.is_empty() {
         return Err("graphics replay requires an initialized Vulkan device".into());
