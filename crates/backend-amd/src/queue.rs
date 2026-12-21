@@ -340,6 +340,8 @@ pub struct Queue {
     inflight: std::collections::VecDeque<(u64, u64, u64)>,
     seq: u64,
     failed_from: Option<u64>,
+    /// The queue as the hang watchdog sees it.
+    watch: Arc<crate::watchdog::Watched>,
 }
 
 // SAFETY: the context is used only through &mut self (submit) or read-only syncobj queries.
@@ -452,7 +454,8 @@ impl Queue {
                 return Err(e);
             }
         };
-        Ok(Queue { dev: dev.clone(), id, engine, ctx, syncobj, arena, head: 0, inflight: Default::default(), seq: 0, failed_from: None })
+        let watch = crate::watchdog::Watched::register(id, QueueHandle { dev: dev.clone(), ctx, syncobj });
+        Ok(Queue { dev: dev.clone(), id, engine, ctx, syncobj, arena, head: 0, inflight: Default::default(), seq: 0, failed_from: None, watch })
     }
 
     pub fn syncobj(&self) -> u32 {
@@ -558,6 +561,9 @@ impl Queue {
     /// BO list handle `bo_list` (0: none). Returns the ticket.
     pub fn submit_reserved(&mut self, r: Reserved, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
         assert_eq!(r.seq, self.seq, "another submit came between reserve and submit_reserved");
+        if crate::watchdog::stopped() {
+            return Err(QueueError::Submit("the native hang watchdog stopped submissions".into()));
+        }
         let (at, bytes) = (r.at, r.bytes);
         let gl2_invalidates = r.gl2_invalidates;
         let seq = self.seq + 1;
@@ -594,6 +600,13 @@ impl Queue {
         self.seq = seq;
         self.head = at + bytes;
         self.inflight.push_back((at, self.head, seq));
+        let arena = self.arena.cpu;
+        self.watch.submitted(seq, || {
+            let mut w = vec![0u32; bytes as usize / 4];
+            // SAFETY: the IB just copied to [at, at + bytes), in flight (not reused) until done.
+            unsafe { std::ptr::copy_nonoverlapping(arena.add(at as usize), w.as_mut_ptr() as *mut u8, bytes as usize) };
+            w
+        });
         Ok(Ticket { queue: self.id, seq })
     }
 }
@@ -602,6 +615,7 @@ impl Drop for Queue {
     fn drop(&mut self) {
         // Work still in flight keeps the arena in use: wait (bounded) before freeing it.
         let _ = self.wait(self.seq, Duration::from_secs(5));
+        self.watch.retire();
         let f = &self.dev.drm.f;
         unsafe {
             (f.amdgpu_cs_destroy_syncobj)(self.dev.dev, self.syncobj);

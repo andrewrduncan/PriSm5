@@ -259,6 +259,7 @@ pub fn select(request: Option<&str>) {
         }
     };
     let backend: &'static NativeBackend = Box::leak(Box::new(backend));
+    super::native_only::start_watchdog(stages.is_none());
     // The mappings made so far, then the switch, under the mapping table's lock that every map
     // event holds: an event is either in the snapshot or delivered to the native backend after.
     let n = {

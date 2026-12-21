@@ -18,6 +18,8 @@ mod raw_writes;
 pub(crate) mod composite;
 #[cfg(target_os = "linux")]
 pub(crate) mod native;
+#[cfg(target_os = "linux")]
+pub(crate) mod native_only;
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
