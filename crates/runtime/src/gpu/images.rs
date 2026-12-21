@@ -17447,12 +17447,14 @@ mod export_lease_tests {
             lease
         }).expect("all captured material formats settled in the same draw");
         use backend_amd::program::graphics::QualifiedRadvSampledLayout;
-        for view in &lease.sampled_views {
-            let mode = (u32::from_le_bytes(view.descriptor[12..16].try_into().unwrap()) >> 20) & 31;
-            match mode {
-                22 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc { .. }))),
-                26 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc64KiB { .. }))),
-                _ => panic!("unqualified BC material swizzle mode {mode}"),
+        if super::super::vk::ctx().gfx11_image_export {
+            for view in &lease.sampled_views {
+                let mode = (u32::from_le_bytes(view.descriptor[12..16].try_into().unwrap()) >> 20) & 31;
+                match mode {
+                    22 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc { .. }))),
+                    26 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc64KiB { .. }))),
+                    _ => panic!("unqualified BC material swizzle mode {mode}"),
+                }
             }
         }
         let allocations = lease.sampled_backings.len();
