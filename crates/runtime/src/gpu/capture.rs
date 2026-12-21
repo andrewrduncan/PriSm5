@@ -209,16 +209,18 @@ fn dump_textures(dir: &std::path::Path, textures: &std::collections::BTreeMap<u6
 /// Fallback size: up to the first s_endpgm (gfx10 0xBF810000), at most 64 KiB.
 /// Writes the shader program at `a` to `<run dir>/shaders/<address>.bin`.
 pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
+    // Standalone GPU fixtures can report a fault without setting up a run directory.
+    let run_dir = crate::run_dir()?;
     // (Development checkouts only: a player's log folder is what they attach to a public report,
     // and the programs are the game's own code.)
     if crate::paths().layout != dsconfig::paths::Layout::Dev && std::env::var("DS_CAPTURE_CODE").ok().as_deref() != Some("1") {
         return None;
     }
-    let sdir = crate::run_dir()?.join("shaders");
     let size = crate::hle::libs::agc::shader_code_size(a).unwrap_or_else(|| scan_to_endpgm(a));
     if size == 0 || !crate::gpu::cp::guest_readable(a, size as u64) {
         return None;
     }
+    let sdir = run_dir.join("shaders");
     let _ = std::fs::create_dir_all(&sdir);
     let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, size) };
     let path = sdir.join(format!("{a:012x}.bin"));
@@ -1346,6 +1348,12 @@ pub fn dispatch(cp: &Cp, what: &str) {
 
 #[cfg(test)]
 mod saved_tests {
+    #[test]
+    fn shader_capture_without_a_run_directory_is_skipped() {
+        assert!(crate::run_dir().is_none());
+        assert!(super::save_program(0x1000).is_none());
+    }
+
     /// A pointer's few bytes do not keep the buffer at the same address from being saved.
     #[test]
     fn a_larger_piece_of_an_address_is_saved_again() {
