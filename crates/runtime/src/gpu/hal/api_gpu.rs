@@ -6,7 +6,7 @@ use super::{Aspects, BlendFactor, BlendOp, CompareOp, CullMode, DescKind, Format
 
 flag_set! {
     /// Shader stages a binding or push constant range is visible to.
-    #[derive(serde::Serialize, serde::Deserialize)]
+    #[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
     ShaderStages {
         VERTEX = 0,
         FRAGMENT = 1,
@@ -17,7 +17,8 @@ flag_set! {
 }
 
 /// One binding of a pipeline's set.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub struct BindingDesc {
     pub binding: u32,
     pub kind: DescKind,
@@ -26,7 +27,8 @@ pub struct BindingDesc {
     pub stages: ShaderStages,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub struct PushRange {
     pub stages: ShaderStages,
     pub offset: u32,
@@ -34,7 +36,8 @@ pub struct PushRange {
 }
 
 /// A colour target's blending (the CB_BLENDn_CONTROL decode) and write mask (RGBA bits 0-3).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub struct BlendState {
     pub enable: bool,
     pub src_color: BlendFactor,
@@ -325,7 +328,8 @@ pub struct ComputeBuild<'a> {
 }
 
 /// A graphics pipeline's stage program.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub enum StageKind {
     Vertex,
     /// A vertex stage converted to a mesh stage (`rdna::translate::mesh`).
