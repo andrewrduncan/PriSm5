@@ -10,8 +10,11 @@ mod hostarch;
 mod platform;
 mod boot;
 include!("diagnostics.rs");
+// (Logging is prism-util's; its macros stay `info!` and `crate::info!` here.)
 #[macro_use]
-mod log;
+extern crate prism_util;
+#[allow(unused_imports)]
+use prism_util::{debug, error, info, log, trace, warn};
 mod runs;
 mod ehframe;
 mod control;

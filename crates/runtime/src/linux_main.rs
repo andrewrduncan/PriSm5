@@ -2,8 +2,7 @@
 static PATHS: std::sync::OnceLock<dsconfig::paths::Paths> = std::sync::OnceLock::new();
 pub fn paths() -> &'static dsconfig::paths::Paths { PATHS.get().expect("paths initialized") }
 
-static RUN_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-pub fn run_dir() -> Option<&'static std::path::Path> { RUN_DIR.get().map(|p| p.as_path()) }
+pub use prism_util::run::run_dir;
 
 fn utc_stamp() -> String { dsconfig::utc_stamp() }
 
@@ -391,7 +390,7 @@ fn run() -> Result<(), String> {
         prepplay::setup_linux(stage, paths, &shaders, expected, prepare_threads, prepare_chunk)?;
     }
     log::init(&run_dir.join("prism5.log")).map_err(|e| e.to_string())?;
-    RUN_DIR.set(run_dir.clone()).ok();
+    prism_util::run::set_run_dir(run_dir.clone());
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");
     heapsites::start();

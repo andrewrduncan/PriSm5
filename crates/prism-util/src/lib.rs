@@ -1,5 +1,8 @@
-//! PriSm5's small shared utilities (ARCH-SPEC.md §9 A4): logging (`info!`, `warn!`, `error!`),
-//! timeline marks and tune switches, usable by every crate. Empty until the runtime's move into it
-//! (M2 skeleton, 2026-12-20).
+//! PriSm5's small shared utilities (ARCH-SPEC.md §9 A4), usable by every crate: logging (`info!`,
+//! `warn!`, `error!`), the CPU's cycle counter, the run's directory and the fast hasher.
 
+pub mod cycles;
 pub mod fx;
+#[macro_use]
+pub mod log;
+pub mod run;
