@@ -787,16 +787,24 @@ struct BufferUses {
     soffset: u32,
     /// A structured use is typed (format_x): its V# format decides the component size.
     typed: bool,
+    /// The end (from the V# base) of the unindexed, unoffset uses' footprint: at
+    /// base + constant SOFFSET + immediate offset whatever the V#'s mode or stride (a range
+    /// check may drop such an access but cannot move it). 0: none.
+    fixed_end: u32,
+    /// A fixed use is typed (format_x): its V# format decides the component size.
+    fixed_typed: bool,
 }
 
 #[cfg(test)]
-const RAW: BufferProof = BufferProof::Uses(BufferUses { raw: true, structured: false, scalar: false, soffset: 0, typed: false });
+const RAW: BufferProof = BufferProof::Uses(BufferUses { raw: true, structured: false, scalar: false, soffset: 0, typed: false, fixed_end: 0, fixed_typed: false });
 #[cfg(test)]
 const NONE: BufferProof = BufferProof::Unproved("buffer instruction addressing is unproved");
 
 enum BufferUse {
     Raw,
     Structured { soffset: u32, typed: bool },
+    /// Unindexed and unoffset: `[soffset + offset, end)` past the V# base.
+    Fixed { end: u32, typed: bool },
     Scalar,
 }
 
@@ -817,6 +825,11 @@ fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst], bounds_
                 uses.structured = true;
                 uses.typed |= typed;
                 uses.soffset = uses.soffset.max(soffset);
+                BufferProof::Uses(uses)
+            }
+            Ok(BufferUse::Fixed { end, typed }) => {
+                uses.fixed_end = uses.fixed_end.max(end);
+                uses.fixed_typed |= typed;
                 BufferProof::Uses(uses)
             }
             Ok(BufferUse::Scalar) => { uses.scalar = true; BufferProof::Uses(uses) }
@@ -887,6 +900,22 @@ fn buffer_instruction_use(instruction: &rdna::Inst, bounds_probed: bool) -> Resu
             };
             Ok(BufferUse::Structured { soffset, typed: name.contains("_format_") })
         }
+        // A single-component typed access with neither index nor VGPR offset (an indirect
+        // argument writer's first word, DeS 0x308a93f00): one component at a constant address.
+        // Untyped forms take the raw path above.
+        rdna::Enc::Mubuf if !instruction.buf_idxen() && !instruction.buf_offen() && matches!(name, "buffer_load_format_x" | "buffer_store_format_x") => {
+            // (Its address needs no range check, but the typed forms are admitted only where
+            // the typed probes ran.)
+            if !bounds_probed { return Err("fixed typed buffer access is unproved on this host"); }
+            let soffset = match instruction.buf_soffset() {
+                rdna::OP_NULL => 0,
+                k @ 128..=192 => u32::from(k) - 128,
+                _ => return Err("fixed buffer scalar offset is unproved"),
+            };
+            // (A component of at most 4 bytes: the typed rule in `resource_extent` admits only
+            // single 32-bit formats.)
+            Ok(BufferUse::Fixed { end: soffset + instruction.buf_offset() + 4, typed: true })
+        }
         _ => Err("buffer instruction addressing is unproved"),
     }
 }
@@ -912,38 +941,42 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, proof: Buffe
             // payload, so every raw and scalar access is in [base, base + records).
             // Structured mode 0 keeps each component of element `index` in
             // [index * stride, (index + 1) * stride) past base + SOFFSET.
+            // Typed components: only single 32-bit formats are hardware-proven: a typed 16-bit
+            // store at offset == stride hung the gfx1151 compute ring (probe 9a11eb75), so
+            // narrower formats wait for that classification.
+            if uses.typed || uses.fixed_typed {
+                match rdna::format::gfx10(((w3 >> 12) & 0x7f) as u16) {
+                    Some(format) if !format.block && format.bits == [32, 0, 0, 0] => {}
+                    // R2 11:40Z: loads too, to keep one simple rule.
+                    Some(format) if !format.block && format.bits[0] != 0 && format.bits[0] < 32 => {
+                        return Err("typed sub-dword store (gfx1151 OOB hang risk)");
+                    }
+                    _ => return Err("structured typed buffer format is unproved"),
+                }
+            }
+            let fixed = u64::from(uses.fixed_end);
             let bytes = if uses.raw && uses.structured {
                 return Err("buffer is used both raw and structured");
             } else if uses.structured {
                 if mode != 0 { return Err("structured buffer OOB mode is unproved"); }
                 if stride == 0 { return Err("structured buffer stride is zero"); }
                 // A typed component starts at most at the last valid byte; the
-                // dword tail covers it for elements of at most 4 bytes. Only
-                // single 32-bit component formats are hardware-proven: a typed
-                // 16-bit store at offset == stride hung the gfx1151 compute ring
-                // (probe 9a11eb75), so narrower formats wait for that classification.
-                if uses.typed {
-                    match rdna::format::gfx10(((w3 >> 12) & 0x7f) as u16) {
-                        Some(format) if !format.block && format.bits == [32, 0, 0, 0] => {}
-                        // R2 11:40Z: loads too, to keep one simple rule.
-                        Some(format) if !format.block && format.bits[0] != 0 && format.bits[0] < 32 => {
-                            return Err("typed sub-dword store (gfx1151 OOB hang risk)");
-                        }
-                        _ => return Err("structured typed buffer format is unproved"),
-                    }
-                }
-                stride * records + u64::from(uses.soffset)
+                // dword tail covers it for elements of at most 4 bytes.
+                (stride * records + u64::from(uses.soffset)).max(fixed)
             } else if uses.raw {
                 if mode != 3 { return Err("buffer OOB mode is unproved"); }
                 if stride != 0 { return Err("buffer stride is unproved"); }
-                records
+                records.max(fixed)
             } else if uses.scalar {
                 match (mode, stride) {
-                    (3, 0) => records,
-                    (0, stride) if stride != 0 => stride * records,
+                    (3, 0) => records.max(fixed),
+                    (0, stride) if stride != 0 => (stride * records).max(fixed),
                     (1 | 2, _) => return Err("buffer OOB mode is unproved"),
                     _ => return Err("buffer stride is unproved"),
                 }
+            } else if fixed != 0 {
+                // Only fixed uses: their exact footprint, whatever the mode and stride.
+                fixed
             } else {
                 return Err("buffer instruction addressing is unproved");
             };
@@ -1488,7 +1521,7 @@ mod access_tests {
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
-        let both = BufferProof::Uses(BufferUses { raw: true, structured: true, scalar: false, soffset: 0, typed: false });
+        let both = BufferProof::Uses(BufferUses { raw: true, structured: true, scalar: false, soffset: 0, typed: false, fixed_end: 0, fixed_typed: false });
         assert_eq!(bounded_buffer_uses(plan.resources(), &code, true), [both]);
         let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
         assert_eq!(access(&plan.resources().resources, &raw, &[both]).writes, None);
@@ -1504,6 +1537,43 @@ mod access_tests {
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
         assert_eq!(bounded_buffer_uses(plan.resources(), &code, true), [NONE]);
+    }
+
+    /// An indirect argument writer (DeS 0x308a93f00): a typed store with neither index nor
+    /// VGPR offset, then indexed ones, through one structured V#.
+    #[test]
+    fn unindexed_unoffset_typed_uses_are_fixed() {
+        use rdna::asm::Src::{I, S};
+        let fixed = |end| BufferProof::Uses(BufferUses { raw: false, structured: false, scalar: false, soffset: 0, typed: false, fixed_end: end, fixed_typed: true });
+        let (uses, _, plan) = proofs(|a| a.mubuf("buffer_store_format_x", 4, 0, 0, I(0), 0, false, false), NativeGfx::Gfx11);
+        assert_eq!(uses, [fixed(4)]);
+        let buffer = &plan.resources().resources[0];
+        // R32_UINT (format 20), structured stride 4, 5 records: one dword at the base, whatever the mode.
+        let structured = [0x1000, 4 << 16, 5, 20 << 12];
+        assert_eq!(resource_extent(buffer, Some(&structured), uses[0]), Ok((0x1000, 4 + 3)));
+        let raw = [0x1000, 0, 64, 20 << 12 | 3 << 28];
+        assert_eq!(resource_extent(buffer, Some(&raw), uses[0]), Ok((0x1000, 4 + 3)));
+        // A 16-bit format keeps the gfx1151 hang rule.
+        let r16 = [0x1000, 4 << 16, 5, 13 << 12];
+        assert_eq!(resource_extent(buffer, Some(&r16), uses[0]), Err("typed sub-dword store (gfx1151 OOB hang risk)"));
+        // A constant SOFFSET and immediate offset move it.
+        let (uses, _, _) = proofs(|a| a.mubuf("buffer_load_format_x", 4, 0, 0, I(8), 12, false, false), NativeGfx::Gfx11);
+        assert_eq!(uses, [fixed(8 + 12 + 4)]);
+        // An SGPR SOFFSET, a VGPR offset or another host: unproved.
+        let (uses, _, _) = proofs(|a| a.mubuf("buffer_store_format_x", 4, 0, 0, S(8), 0, false, false), NativeGfx::Gfx11);
+        assert_eq!(uses, [BufferProof::Unproved("fixed buffer scalar offset is unproved")]);
+        let (uses, _, _) = proofs(|a| a.mubuf("buffer_store_format_x", 4, 0, 0, I(0), 0, true, false), NativeGfx::Gfx11);
+        assert_eq!(uses, [NONE]);
+        let (uses, _, _) = proofs(|a| a.mubuf("buffer_store_format_x", 4, 0, 0, I(0), 0, false, false), NativeGfx::Gfx12);
+        assert_eq!(uses, [BufferProof::Unproved("fixed typed buffer access is unproved on this host")]);
+        // With indexed uses of the same V#: the structured extent, which holds element 0.
+        let (uses, _, plan) = proofs(|a| {
+            a.mubuf("buffer_store_format_x", 4, 0, 0, I(0), 0, false, false);
+            a.mubuf("buffer_store_format_x", 5, 1, 0, I(0), 0, false, true);
+        }, NativeGfx::Gfx11);
+        let both = BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: false, soffset: 0, typed: true, fixed_end: 4, fixed_typed: true });
+        assert_eq!(uses, [both]);
+        assert_eq!(resource_extent(&plan.resources().resources[0], Some(&structured), both), Ok((0x1000, 4 * 5 + 3)));
     }
 
     /// s_buffer_load_dword s8, s[0:3], offset (+ an SGPR offset).
@@ -1525,10 +1595,10 @@ mod access_tests {
     #[test]
     fn structured_buffers_extend_by_their_constant_scalar_offset() {
         use rdna::asm::Src::{I, S};
-        let structured = |soffset| BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: false, soffset, typed: false });
+        let structured = |soffset| BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: false, soffset, typed: false, fixed_end: 0, fixed_typed: false });
         for name in ["buffer_store_dword", "buffer_load_dwordx4", "buffer_load_format_x", "buffer_store_format_x", "buffer_atomic_add", "buffer_atomic_cmpswap"] {
             let typed = name.contains("_format_");
-            let structured = |soffset| BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: false, soffset, typed });
+            let structured = |soffset| BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: false, soffset, typed, fixed_end: 0, fixed_typed: false });
             let (uses, _, _) = proofs(|a| a.mubuf(name, 4, 0, 0, I(16), 0, true, true), NativeGfx::Gfx11);
             assert_eq!(uses, [structured(16)], "{name}");
             let (uses, _, _) = proofs(|a| a.mubuf(name, 4, 0, 0, I(0), 12, false, true), NativeGfx::Gfx11);
@@ -1590,7 +1660,7 @@ mod access_tests {
     #[test]
     fn scalar_buffer_loads_read_their_descriptor_extent() {
         use rdna::asm::Src::I;
-        let scalar = BufferProof::Uses(BufferUses { raw: false, structured: false, scalar: true, soffset: 0, typed: false });
+        let scalar = BufferProof::Uses(BufferUses { raw: false, structured: false, scalar: true, soffset: 0, typed: false, fixed_end: 0, fixed_typed: false });
         for soffset in [None, Some(9)] {
             let (uses, loads, plan) = proofs(|a| a.raw(&scalar_buffer_load(0x10, soffset)), NativeGfx::Gfx11);
             assert_eq!(uses, [scalar]);
@@ -1614,7 +1684,7 @@ mod access_tests {
             a.mubuf("buffer_store_dword", 4, 0, 0, I(8), 0, true, true);
         }, NativeGfx::Gfx11);
         assert_eq!(plan.resources().resources.len(), 1);
-        assert_eq!(uses, [BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: true, soffset: 8, typed: false })]);
+        assert_eq!(uses, [BufferProof::Uses(BufferUses { raw: false, structured: true, scalar: true, soffset: 8, typed: false, fixed_end: 0, fixed_typed: false })]);
         assert_eq!(loads, Some(Vec::new()));
         let a = access(&plan.resources().resources, &[Some(vec![0x1000, 16 << 16, 4, 0x00014204])], &uses);
         assert_eq!((a.reads, a.writes), (Some(vec![(0x1000, 75)]), Some(vec![(0x1000, 75)])));
