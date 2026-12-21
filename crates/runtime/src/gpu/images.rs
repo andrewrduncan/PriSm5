@@ -5916,6 +5916,7 @@ pub(crate) struct R32ComputeMipBinding {
     pub allocation_descriptor: Vec<u8>,
     pub descriptors: [Vec<u8>; 2],
     pub layouts: [backend_amd::program::graphics::QualifiedRadvSampledLayout; 2],
+    pub guest_views: [Tsharp; 2],
     pub guest_span: u64,
     pub generation: u64,
     pub repage: u64,
@@ -5949,6 +5950,9 @@ pub(crate) fn prepare_r32_compute_mip_binding(
     let (read_view, read_image, _) = im.dry_sample_lookup(read, frame, dim)?;
     let (write_view, write_image, _) = im.dry_storage_lookup(write, frame, dim).map_err(|_| "R32 compute storage view is not a dry hit")?;
     let image = im.map.get(&key).ok_or("R32 compute image absent")?;
+    if !image.layout.is_some_and(|t| t.sw_mode == 9 && Images::key_of(&t) == Some(key) && t.metadata().is_none()) {
+        return Err("R32 compute cached guest layout changed");
+    }
     if image.image != read_image || image.image != write_image || !gfx11_r32_float_mips_current(image)
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key)
         || im.meta_now.get(&key).is_some_and(|&(base, _)| base != 0)
@@ -5989,7 +5993,7 @@ pub(crate) fn prepare_r32_compute_mip_binding(
             backing.size, backing.alignment, layout).ok_or("R32 compute mip descriptor layout unqualified")?;
     }
     Ok(R32ComputeMipBinding { key, image: image.image, backing, allocation_descriptor, descriptors, layouts,
-        guest_span, generation: image.write_gen, repage: crate::mem::repage_seq() })
+        guest_views: [*read, *write], guest_span, generation: image.write_gen, repage: crate::mem::repage_seq() })
 }
 
 /// Logs each distinct R32 float mip-chain shape (format, extent, levels)
@@ -19528,13 +19532,13 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         // Exercise two independent extents and both initial allocation orders.
-        for (i, (width, height, levels)) in [(1280, 720, 9), (1536, 864, 4)].into_iter().enumerate() {
+        for (i, (width, height, levels, guest_sw)) in [(1280, 720, 9, 9), (1536, 864, 4, 9), (512, 256, 9, 27)].into_iter().enumerate() {
             let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
             let t = Tsharp::decode(&[
                 (base >> 8) as u32,
                 ((base >> 40) as u32 & 0xff) | (22 << 20) | (((width - 1) & 3) << 30),
                 ((width - 1) >> 2) | ((height - 1) << 14),
-                0x924 | ((levels - 1) << 16) | (27 << 20) | (9 << 28),
+                0x924 | ((levels - 1) << 16) | (guest_sw << 20) | (9 << 28),
                 0, (levels - 1) << 4, 0, 0,
             ]);
             let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
@@ -19601,16 +19605,24 @@ mod export_lease_tests {
                 im.view_full(&write, true, 0, Some(hal::ViewDim::D2), None).unwrap();
             });
             flush_uploads();
-            let (image, id, generation) = with(|im| {
+            let identity = || with(|im| {
                 let img = &im.map[&key];
-                (img.image, img.mem.export_id().unwrap(), img.write_gen)
+                (img.image, img.mem.export_id().unwrap(), img.write_gen, img.views.len(), img.used.get())
             });
+            let before = identity();
             let mapping = crate::mem::try_mapping_read().unwrap();
+            if guest_sw != 9 {
+                assert_eq!(prepare_r32_compute_mip_binding(&read, &write, &mapping).err(), Some("R32 compute cached guest layout changed"));
+                assert_eq!(identity(), before);
+                continue;
+            }
             let pair = prepare_r32_compute_mip_binding(&read, &write, &mapping).unwrap();
-            assert_eq!((pair.key, pair.image, pair.backing.id, pair.generation), (key, image, id, generation));
+            assert_eq!((pair.key, pair.image, pair.backing.id, pair.generation), (key, before.0, before.1, before.2));
+            assert_eq!(pair.guest_views.map(|t| t.raw), [read.raw, write.raw]);
+            assert_eq!(identity(), before);
             assert!(pair.guest_span <= span);
             assert_eq!(pair.repage, crate::mem::repage_seq());
-            assert_eq!(pair.descriptors.len(), 2);
+            assert!(pair.descriptors.iter().all(|t| t.len() >= 32));
             assert!(!pair.allocation_descriptor.is_empty());
             for (qualified, level) in pair.layouts.iter().zip([2, 3]) {
                 assert!(matches!(qualified, QualifiedRadvSampledLayout::Gfx11 { layout, .. }
@@ -19618,6 +19630,9 @@ mod export_lease_tests {
             }
             assert_eq!(prepare_r32_compute_mip_binding(&read, &read, &mapping).err(),
                 Some("R32 compute needs distinct plain mip views"));
+            let saved = with(|im| std::mem::take(&mut im.map.get_mut(&key).unwrap().mip_gens[1]));
+            assert_eq!(prepare_r32_compute_mip_binding(&read, &write, &mapping).err(), Some("R32 compute backing is not current"));
+            with(|im| im.map.get_mut(&key).unwrap().mip_gens[1] = saved);
             drop(mapping);
             for level in 0..levels {
                 let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
