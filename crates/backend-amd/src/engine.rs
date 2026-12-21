@@ -229,6 +229,61 @@ pub struct NativeBackend {
     drained: OnceLock<String>,
     lists: AtomicU64,
     dispatches: AtomicU64,
+    /// Standalone (overhaul): work nodes the engine cannot run yet, skipped and counted by
+    /// reason class instead of ending the run.
+    skipped: Skipped,
+}
+
+/// The skip table of the standalone native backend: reason class -> (nodes, first example).
+#[derive(Default)]
+pub struct Skipped {
+    rows: Mutex<HashMap<String, (u64, String)>>,
+    flips: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Skipped {
+    fn note(&self, reason: &str) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        let class = skip_class(reason);
+        let mut rows = self.rows.lock().unwrap();
+        let first = rows.len() < 256 && !rows.contains_key(&class);
+        let row = rows.entry(class).or_insert_with(|| (0, reason.to_owned()));
+        row.0 += 1;
+        if first {
+            eprintln!("native skip (new kind): {reason}");
+        }
+    }
+
+    fn flip(&self) {
+        let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 300 == 0 {
+            let mut s = String::new();
+            self.table(&mut s);
+            eprintln!("native flip {n}: {s}");
+        }
+    }
+
+    fn table(&self, out: &mut String) {
+        use std::fmt::Write;
+        let flips = self.flips.load(Ordering::Relaxed).max(1);
+        let rows = self.rows.lock().unwrap();
+        let mut v: Vec<_> = rows.iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let _ = write!(out, "skipped {} nodes ({:.1} per flip) in {} kinds:", self.total.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed) as f64 / flips as f64, v.len());
+        for (class, (n, first)) in v.iter().take(32) {
+            let _ = write!(out, "\n    {n:>9} ({:.2}/flip) {class}  [first: {first}]", *n as f64 / flips as f64);
+        }
+    }
+}
+
+/// A skip reason without its addresses and numbers.
+fn skip_class(reason: &str) -> String {
+    reason
+        .split(' ')
+        .filter(|w| !(w.starts_with("0x") || w.trim_end_matches([':', ',', ')']).starts_with("0x") || w.trim_end_matches([':', ',']).parse::<i64>().is_ok()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Lane numbers back to guest queues for the front end's sink.
@@ -300,6 +355,7 @@ impl NativeBackend {
             drained: OnceLock::new(),
             lists: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
+            skipped: Skipped::default(),
         })
     }
 
@@ -472,8 +528,34 @@ impl NativeBackend {
         let items: HashMap<u32, u64> = list.items().iter().copied().collect();
         let mut out = Vec::with_capacity(list.work().len());
         let mut ordering_writes = Vec::new();
+        // Standalone (no Composite caller): a node the engine cannot run is skipped and counted;
+        // its completion item is still reached, so nothing waits on it forever.
+        let standalone = before_read.is_none();
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
+            let mark = out.len();
+            match self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes) {
+                Ok(()) => {}
+                Err(e) if standalone => {
+                    out.truncate(mark);
+                    self.skipped.note(&e);
+                    if let Some(seq) = item {
+                        out.push(Entry { item_seq: 0, item: Item::Barrier });
+                        out.push(Entry { item_seq: seq, item: Item::Notify });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            if standalone && matches!(work.node.op, Op::Frame(Frame::Flip { .. })) {
+                self.skipped.flip();
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>) -> Result<(), String> {
+        {
             let at = work.node.source.address;
             let entry = |item: Item| Entry { item_seq: 0, item };
             match work.node.op {
@@ -487,7 +569,7 @@ impl NativeBackend {
                 }
                 Op::Sync(GuestSync::Event { counters: None, .. } | GuestSync::Acquire { .. }) => out.push(entry(Item::Barrier)),
                 Op::Release(r) => {
-                    self.release(&mut out, r, item, at)?;
+                    self.release(out, r, item, at)?;
                     if before_read.is_some() && r.data_kind() != 0 {
                         ordering_writes.push((r.address, if r.data_kind() == 1 { 4 } else { 8 }));
                     }
@@ -516,7 +598,7 @@ impl NativeBackend {
                     let mut sources = Vec::new();
                     let (p, rsrc1, rsrc2, wave, user, _) = if let Some(classify) = before_read.as_mut() {
                         let mut check = |va, size| {
-                            descriptor_source_disjoint(va, size, access.writes.as_deref(), &ordering_writes)?;
+                            descriptor_source_disjoint(va, size, access.writes.as_deref(), ordering_writes)?;
                             classify(va, size)?;
                             sources.push((va, size));
                             Ok(())
@@ -558,7 +640,7 @@ impl NativeBackend {
                 op => return Err(format!("{at:#x}: {}", unsupported(&op))),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The placed program of dispatch `index` of `list` and its launch registers.
@@ -1097,6 +1179,8 @@ impl Backend for NativeBackend {
 
     fn status(&self, out: &mut String) {
         use std::fmt::Write;
+        self.skipped.table(out);
+        out.push_str("; ");
         let code = self.code.lock().unwrap();
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(

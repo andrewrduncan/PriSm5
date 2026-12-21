@@ -129,14 +129,57 @@ impl NativeHost for Host {
     }
 
     fn present(&self, flip: &FlipItem) -> PresentResult {
-        // The display buffer is in guest memory in the guest's tiling; showing it needs a detile
-        // the native path does not have yet. A black frame of the registered size keeps the
-        // presenter's pacing.
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| crate::warn!("native backend: display buffers are not shown yet (black frames)"));
-        let (w, h) = crate::hle::libs::videoout::display_size(flip.attribute_set).map(|(w, h)| (w.clamp(1, 8192), h.clamp(1, 8192))).unwrap_or((1920, 1080));
-        if crate::gpu::present::ready() {
-            crate::gpu::present::pixels(vec![0u8; (w * h * 4) as usize], w, h);
+        // The guest display buffer, read from guest memory (linear only for now; the native
+        // backend's work completed before this). 10:10:10:2 (HDR class) or 8:8:8:8, down to
+        // at most 1920 wide, as RGBA8 for the presenter.
+        let found = (0..16).find_map(|i| crate::hle::libs::videoout::display_buffer(i).filter(|(b, _)| b.addr == flip.address));
+        let Some((b, a)) = found else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native backend: flip of {:#x} names no registered display buffer", flip.address));
+            return PresentResult::Presented;
+        };
+        if a.tiling != 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native backend: tiled display buffers are not shown yet (tiling {}): black frames", a.tiling));
+            if crate::gpu::present::ready() {
+                crate::gpu::present::pixels(vec![0u8; (a.width * a.height * 4) as usize], a.width.max(1), a.height.max(1));
+            }
+            return PresentResult::Presented;
+        }
+        let (w, h, pitch) = (a.width.clamp(1, 8192), a.height.clamp(1, 8192), a.pitch.max(a.width));
+        let step = w.div_ceil(1920).max(1);
+        let (ow, oh) = (w / step, h / step);
+        let hdr = (a.pixel_format >> 32) & 0xFFFF != 0;
+        let bytes = pitch as u64 * h as u64 * 4;
+        let pixels = guarded(|table| {
+            if !covered(table, b.addr, bytes) {
+                return None;
+            }
+            let mut out = vec![0u8; (ow * oh * 4) as usize];
+            for y in 0..oh {
+                let row = b.addr + (y * step) as u64 * pitch as u64 * 4;
+                for x in 0..ow {
+                    // SAFETY: inside the covered guest mapping, kept by the table's lock.
+                    let v = unsafe { std::ptr::read_volatile((row + (x * step) as u64 * 4) as *const u32) };
+                    let px = if hdr {
+                        [(v & 0x3ff) >> 2, (v >> 10 & 0x3ff) >> 2, (v >> 20 & 0x3ff) >> 2, 255].map(|c| c as u8)
+                    } else {
+                        v.to_le_bytes()
+                    };
+                    let o = ((y * ow + x) * 4) as usize;
+                    out[o..o + 4].copy_from_slice(&px);
+                    out[o + 3] = 255;
+                }
+            }
+            Some(out)
+        });
+        match pixels {
+            Some(p) if crate::gpu::present::ready() => crate::gpu::present::pixels(p, ow, oh),
+            Some(_) => {}
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| crate::warn!("native backend: display buffer {:#x} ({bytes:#x} bytes) is not CPU-readable guest memory", b.addr));
+            }
         }
         PresentResult::Presented
     }
