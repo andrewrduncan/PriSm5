@@ -433,6 +433,21 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
         return Err("GFX12 program certification requires first and 1-in-8 sampled verification".into());
     }
+    if program_cert {
+        // FE2 scatters ordinary writes to guest pages at batch completion.
+        // Refuse other buffer mirrors and pending writes before acquiring the
+        // mapping or image-cache guards; the sealed lease rechecks completion.
+        if crate::gpu::homes::any() || crate::gpu::resident::mirror_mode() {
+            return Err("GFX12 program certificate requires current guest buffers without homes or resident mirror".into());
+        }
+        for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
+            let v = crate::gpu::desc::Vsharp::decode(raw);
+            let size = v.extent();
+            if size == 0 || v.base.checked_add(size).is_none() || crate::gpu::exec::pending_writes(v.base, size).is_some() {
+                return Err("GFX12 program buffer has pending writes or invalid range".into());
+            }
+        }
+    }
     let prepared_programs = if program_cert { Some((stage(m, &d.es, &d.regs)?, stage(m, &d.ps, &d.regs)?)) } else { None };
     let pair = if let Some((es, ps)) = &prepared_programs { Some(program_pair(d, es, ps, optimal)?) }
         else { replacement.then(|| CodePair::new(d, optimal)) };
