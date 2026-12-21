@@ -705,8 +705,10 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
             if (w1 >> 16) & 0x3fff != 0 { return Err("buffer stride is unproved"); }
             if (w3 >> 28) & 3 != 3 { return Err("buffer OOB mode is unproved"); }
             if (w3 >> 12) & 0x7f == 0 { return Err("buffer format is unproved"); }
-            // Mode 3 bounds the byte address and payload (including SOFFSET)
-            // by NUM_RECORDS. No indexed/stride or swizzled addressing.
+            // AMD RDNA3/RDNA4 ISA guides §9.4.1, tables 46/56: raw mode 3
+            // subtracts SGPR_offset from NUM_RECORDS and checks the payload
+            // (per component for untyped multi-dword memory operations).
+            // No indexed/stride or swizzled addressing.
             let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
             let bytes = w2 as u64;
             if base == 0 { return Err("buffer base is null"); }
@@ -1216,12 +1218,13 @@ mod access_tests {
     #[test]
     fn every_use_of_a_buffer_must_have_bounded_addressing() {
         use rdna::asm::{Asm, Src::I};
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11 };
         let mut a = Asm::new();
         a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
         a.end();
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
-        let plan = ComputePlan::new(&words, launch()).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
         assert_eq!(bounded_buffer_uses(plan.resources(), &code), [true]);
         let mut a = Asm::new();
         a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
@@ -1229,7 +1232,7 @@ mod access_tests {
         a.end();
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
-        let plan = ComputePlan::new(&words, launch()).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
         assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
         let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
         assert_eq!(access(&plan.resources().resources, &raw, &[false]).writes, None);
