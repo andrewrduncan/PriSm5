@@ -15437,6 +15437,65 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_UPLOAD_BATCH=1; run under GPU lock"]
+    fn guarded_mrt_and_depth_only_handoffs() {
+        prepare();
+        let mut targets = Vec::new();
+        let mut keys = Vec::new();
+        for base in [0x8000_0000, 0x8100_0000] {
+            let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            let key = with(|im| im.surface_image(&surface)).unwrap();
+            keys.push(key);
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = 71;
+            tex.ty = 9;
+            tex.width = 1280;
+            tex.height = 720;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = 0xfac;
+            targets.push((base, guest_size(&tex).unwrap()));
+        }
+        assert!(unsafe { export_draw_targets_why(&[], &[], &[], None, None) }.is_err());
+        assert!(unsafe { export_draw_targets_why(&[targets[0], targets[0]], &[], &[], None, None) }.is_err());
+        assert!(unsafe { export_draw_targets_why(&[(targets[0].0, 0)], &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.colors.len(), 2);
+        assert_ne!(lease.colors[0].generation, lease.colors[1].generation);
+        assert_eq!(lease.colors[0].extent, [1280, 720, 1]);
+        assert!(lease.depth.is_none());
+        assert!(BATCHED.lock().as_ref().is_none_or(|b| b.open.is_none()));
+        assert!(IMAGES.try_lock().is_none());
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.try_lock().is_some());
+        let lease = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| keys.iter().all(|key| im.map[key].gpu_written)));
+        for key in &keys {
+            let (_, bytes) = with(|im| im.diagnostic_read(*key, 0, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), 1280 * 720 * 8);
+            assert!(bytes.iter().all(|&byte| byte == 0));
+        }
+        let surface = Surface { base: 0x8200_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), None], meta: 0, cmask: false, clear: [0; 2] };
+        let depth_key = with(|im| im.surface_image(&surface)).unwrap();
+        let request = NativeDepthRequest { depth_base: surface.base, depth_span: 0x0100_0000, stencil_base: 0, stencil_span: 0 };
+        let lease = unsafe { export_draw_targets_why(&[], &[], &[], Some(request), None) }.unwrap();
+        assert!(lease.colors.is_empty());
+        let depth = lease.depth.as_ref().unwrap();
+        assert_eq!(depth.vk_format, ash::vk::Format::D32_SFLOAT);
+        assert_eq!(depth.extent, [1920, 1080]);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| im.map[&depth_key].gpu_written));
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under GPU lock"]
     fn opaque_depth_planes_share_draw_handoff() {
         let color = prepare();
