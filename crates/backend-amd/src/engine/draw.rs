@@ -37,6 +37,10 @@ const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 impl NativeBackend {
     pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw) -> Result<Item, String> {
         let at = work.node.source.address;
+        if self.gfx.is_gfx12() {
+            // The gfx11 preamble and state emit below are not GFX12's (WCODEX/GTASPEED, G1–G4).
+            return Err(format!("{at:#x}: GFX12 draw (the gfx12 draw variant is not built yet)"));
+        }
         let state = work.state;
         let control = *list.control(state);
         let (count, index) = match draw {
