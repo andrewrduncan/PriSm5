@@ -47,7 +47,7 @@ const GUEST_PIPES_LOG2: u32 = 4;
 const POOL_BYTES: u64 = 3 << 30;
 
 /// A fast content hash (8 bytes a step) for change detection.
-fn fast_hash(bytes: &[u8]) -> u64 {
+pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
     let mut chunks = bytes.chunks_exact(8);
     for c in &mut chunks {
