@@ -626,7 +626,7 @@ pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// and draws again.
 pub const NEEDS_CPU_ARGS: &str = "indirect arguments needed on the CPU";
 
-fn ctx_reg(cp: &Cp, a: u32) -> u32 {
+fn ctx_reg(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), a: u32) -> u32 {
     cp.reg(Space::Ctx, (a - 0x28000) / 4)
 }
 
@@ -1175,7 +1175,7 @@ fn equal_bias() -> Option<f32> {
 pub(crate) static MSAA_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Color target n from CB_COLORn_* (None: no target bound).
-pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> {
+pub(crate) fn color_surface(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), n: u32) -> Result<Option<Surface>, String> {
     let r = |o: u32| ctx_reg(cp, 0x28C60 + 0x3C * n + o);
     let info = r(0x10);
     let fmt = (info >> 2) & 0x1F;
@@ -1237,7 +1237,7 @@ pub(crate) fn pass_key(cp: &Cp) -> (u64, u64) {
 }
 
 /// Depth/stencil surface from DB_* (None: none bound).
-pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
+pub(crate) fn depth_surface(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized)) -> Option<Surface> {
     let zinfo = ctx_reg(cp, 0x28040);
     let sinfo = ctx_reg(cp, 0x28044);
     let format = match (zinfo & 3, sinfo & 1) {

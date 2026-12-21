@@ -8133,210 +8133,12 @@ impl Cp {
                     if crate::native_vm::gfx_shadow::backoff_skip(key) {
                         return false;
                     }
-                    let ok = (|| {
-                    // GFX12 (main e289089a): the synchronized colour verifier only; the
-                    // translated draw still runs (verify_after compares after it).
-                    if crate::native_vm::gfx_shadow::gfx12_active() {
-                        let surface = match d.targets.as_slice() {
-                            &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
-                            _ => None,
-                        };
-                        let (Some(e), Some(s)) = (self.exec.as_mut(), surface) else { return false };
-                        if !e.native_gfx12_ok() || s.meta != 0 {
-                            return false;
-                        }
-                        e.flush();
-                        if !e.native_gfx12_ok() {
-                            return false;
-                        }
-                        // (main ef4b4ac5: a program-pair certification candidate takes no
-                        // translated target lookup or metadata claim here.)
-                        if !crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) {
-                            let Ok(t) = super::images::target(&s) else { return false };
-                            e.claim_meta(t.key, s.meta, s.clear);
-                        }
-                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
-                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                            if n <= 4 || n.is_power_of_two() {
-                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
-                            }
-                            return false;
-                        }
-                        return crate::native_vm::gfx_shadow::replace(d);
-                    }
-                    let tc0 = std::time::Instant::now();
-                    // Host image table: the exact sampled views, prepared through the translated
-                    // view lookup before the batch is sealed (`images::prepare_native_sample`).
-                    if d.ps.host_images {
-                        for (slot, t) in d.ps.images.iter().enumerate() {
-                            let Some(words) = t else { continue };
-                            let t = super::desc::Tsharp::decode(words);
-                            // A written resource: MEM's storage view instead (leased writable).
-                            if d.ps.writable.get(slot).copied().unwrap_or(false) {
-                                let Some(p) = super::images::prepare_native_storage(&t) else {
-                                    return crate::native_vm::gfx_shadow::early_view("storage view not prepared", &t);
-                                };
-                                d.storage.push(p);
-                                d.storage_slots.push(slot);
-                                continue;
-                            }
-                            let p = match super::images::prepare_native_sample_why(&t, None) {
-                                Ok(p) => p,
-                                Err(why) => return crate::native_vm::gfx_shadow::early_view(why, &t),
-                            };
-                            d.samples.push(p);
-                            d.sample_slots.push(slot);
-                        }
-                    }
-                    // The translated draw's target bookkeeping, in its order (`images::target`,
-                    // then `Exec::claim_meta`), after the flush: fills and clears it moves to the
-                    // image then make the export refuse, and the translated draw runs instead.
-                    let surface = match d.targets.as_slice() {
-                        &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
-                        _ => None,
+                    let ok = {
+                        let mut exec = self.exec.take();
+                        let ok = native_replace(&*self, &mut exec, d);
+                        self.exec = exec;
+                        ok
                     };
-                    // A group draw (depth only, or several targets): every colour surface.
-                    let group: Option<Vec<super::images::Surface>> = if d.targets.len() == 1 { None } else {
-                        let all: Vec<_> = d.targets.iter().map(|&(i, ..)| super::exec::draw::color_surface(self, i).ok().flatten()).collect();
-                        if all.iter().any(Option::is_none) {
-                            return crate::native_vm::gfx_shadow::early("group colour surface missing");
-                        }
-                        Some(all.into_iter().flatten().collect())
-                    };
-                    let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(self) } else { None };
-                    if d.depth_target.is_some() && depth_surface.is_none() {
-                        return crate::native_vm::gfx_shadow::early("no depth surface");
-                    }
-                    let t_path = std::time::Instant::now();
-                    let tc1 = t_path;
-                    let Some(e) = self.exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
-                    if !e.native_ok() {
-                        return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
-                    }
-                    // Sampled images with a pending fast clear: resolved as the translated
-                    // draw would before sampling, inside the batch the export waits for.
-                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).collect();
-                    if !sample_keys.is_empty() {
-                        e.resolve_fast_clears(&sample_keys);
-                    }
-                    d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
-                    if d.queued.is_none() {
-                        e.flush();
-                    }
-                    // The draw's read-only buffers (V# snapshots): video-memory homes go back to
-                    // guest memory first, and none may lie under a GPU-written image.
-                    let tc2 = std::time::Instant::now();
-                    let mut buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
-                    buffer_ranges.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
-                    if !buffer_ranges.is_empty() {
-                        e.sync_for(&buffer_ranges, 3);
-                        if super::images::native_buffers_alias_images(&[], &buffer_ranges).is_some() {
-                            return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
-                        }
-                    }
-                    let tc3 = std::time::Instant::now();
-                    if let Some(group) = &group {
-                        // Each target's bookkeeping in slot order; the group export takes no DCC
-                        // or CMASK target, so any metadata keeps the draw translated.
-                        for s in group {
-                            if s.meta != 0 {
-                                return crate::native_vm::gfx_shadow::early("group target with DCC or CMASK metadata");
-                            }
-                            let Ok(t) = super::images::prepare_native_dcc_target(s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
-                            e.claim_meta(t.key, s.meta, s.clear);
-                        }
-                        d.meta_idle = true;
-                    }
-                    let surface = if group.is_some() { None } else { surface };
-                    if group.is_none() && surface.is_none() {
-                        return crate::native_vm::gfx_shadow::early("no colour surface");
-                    }
-                    if let Some(s) = surface {
-                    // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
-                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
-                    e.claim_meta(t.key, s.meta, s.clear);
-                    d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
-                    // The exact image the translated lookup selected: the export then need not
-                    // choose among images sharing the base (MEM's exact single-target lease).
-                    if let Some(span) = crate::native_vm::gfx_shadow::colour_span(&d) {
-                        d.colour_target = super::images::prepare_native_colour_target(&s, span).ok();
-                    }
-                    // A fast clear pending on the target's metadata: resolve it as the
-                    // translated draw would (an image clear), submit that, and look again.
-                    if !d.meta_idle && s.meta != 0 && e.native_ok() {
-                        e.resolve_fast_clears(&[t.key]);
-                        if e.stopped {
-                            return crate::native_vm::gfx_shadow::early("fast clear resolve stopped the executor");
-                        }
-                        match if d.queued.is_some() { e.seal_for_native() } else { None } {
-                            Some(q) => d.queued = Some(q),
-                            None => {
-                                e.flush();
-                                d.queued = None;
-                            }
-                        }
-                        d.meta_idle = e.meta_idle(s.meta);
-                    }
-                    }
-                    // The depth target's own bookkeeping, as the translated draw does it; its
-                    // HTILE claim must be idle too (the native draw writes no HTILE).
-                    if let Some(z) = depth_surface {
-                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return crate::native_vm::gfx_shadow::early("depth target bookkeeping failed") };
-                        e.claim_meta(t.key, z.meta, z.clear);
-                        if z.meta != 0 && !e.meta_idle(z.meta) {
-                            return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
-                        }
-                        // Depth a storage view wrote since (`Images::depth_copies`): copy it into
-                        // the depth image as the translated draw would, and submit that first.
-                        if super::images::depth_copies_possible(&[t.key]) && super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
-                            e.sync_depth_views(&[t.key]);
-                            if e.stopped {
-                                return crate::native_vm::gfx_shadow::early("depth copy stopped the executor");
-                            }
-                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
-                                Some(q) => d.queued = Some(q),
-                                None => {
-                                    e.flush();
-                                    d.queued = None;
-                                }
-                            }
-                            if super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
-                                return crate::native_vm::gfx_shadow::early("depth copy still pending");
-                            }
-                        }
-                    }
-                    // Work recorded since the seal (syncs, clear resolves, depth copies) numbered
-                    // a newer batch: seal again, so the export waits on the last one.
-                    if let Some(q) = d.queued
-                        && q != super::exec::next_seq().saturating_sub(1)
-                    {
-                        let Some(e) = self.exec.as_mut() else { return false };
-                        d.queued = e.seal_for_native();
-                        if d.queued.is_none() {
-                            e.flush();
-                        }
-                    }
-                    let tc4 = std::time::Instant::now();
-                    // The queued handoff also needs the batch's CPU effects, copies and CPU
-                    // waits done; when they are not, wait for the batch instead of refusing.
-                    if let Some(q) = d.queued
-                        && !super::exec::queued_image_handoff_ready(q)
-                    {
-                        super::exec::note_handoff_not_ready(q);
-                        let Some(e) = self.exec.as_mut() else { return false };
-                        e.flush();
-                        d.queued = None;
-                    }
-                    let tc5 = std::time::Instant::now();
-                    crate::native_vm::gfx_shadow::note_closure([tc1 - tc0, tc2 - tc1, tc3 - tc2, tc4 - tc3, tc5 - tc4]);
-                    let queued = d.queued.is_some();
-                    let run_key = (crate::native_vm::gfx_shadow::targets_key(&d), d.queued);
-                    let ok = crate::native_vm::gfx_shadow::replace(d);
-                    crate::native_vm::gfx_shadow::note_run(ok, run_key);
-                    crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
-                    ok
-                    })();
                     if !ok && !crate::native_vm::gfx_shadow::verify_pending() {
                         crate::native_vm::gfx_shadow::backoff_note(key);
                     }
@@ -10582,4 +10384,214 @@ mod ir_check_tests {
         cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
     }
+}
+
+/// G4b: runs an admitted draw natively instead of translating it (the target, sample and
+/// depth preparation, the seal, the handoff and the replacement), or says no (false: the
+/// translated draw runs). Reads only register state and the executor, so a recorded state
+/// (Composite's graphics pieces) can call it as well as the live CP.
+#[cfg(target_os = "linux")]
+fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &mut Option<Box<super::backend::VulkanQueue>>, mut d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+                    // GFX12 (main e289089a): the synchronized colour verifier only; the
+                    // translated draw still runs (verify_after compares after it).
+                    if crate::native_vm::gfx_shadow::gfx12_active() {
+                        let surface = match d.targets.as_slice() {
+                            &[(i, ..)] => super::exec::draw::color_surface(regs, i).ok().flatten(),
+                            _ => None,
+                        };
+                        let (Some(e), Some(s)) = (exec.as_mut(), surface) else { return false };
+                        if !e.native_gfx12_ok() || s.meta != 0 {
+                            return false;
+                        }
+                        e.flush();
+                        if !e.native_gfx12_ok() {
+                            return false;
+                        }
+                        // (main ef4b4ac5: a program-pair certification candidate takes no
+                        // translated target lookup or metadata claim here.)
+                        if !crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) {
+                            let Ok(t) = super::images::target(&s) else { return false };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
+                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
+                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n <= 4 || n.is_power_of_two() {
+                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
+                            }
+                            return false;
+                        }
+                        return crate::native_vm::gfx_shadow::replace(d);
+                    }
+                    let tc0 = std::time::Instant::now();
+                    // Host image table: the exact sampled views, prepared through the translated
+                    // view lookup before the batch is sealed (`images::prepare_native_sample`).
+                    if d.ps.host_images {
+                        for (slot, t) in d.ps.images.iter().enumerate() {
+                            let Some(words) = t else { continue };
+                            let t = super::desc::Tsharp::decode(words);
+                            // A written resource: MEM's storage view instead (leased writable).
+                            if d.ps.writable.get(slot).copied().unwrap_or(false) {
+                                let Some(p) = super::images::prepare_native_storage(&t) else {
+                                    return crate::native_vm::gfx_shadow::early_view("storage view not prepared", &t);
+                                };
+                                d.storage.push(p);
+                                d.storage_slots.push(slot);
+                                continue;
+                            }
+                            let p = match super::images::prepare_native_sample_why(&t, None) {
+                                Ok(p) => p,
+                                Err(why) => return crate::native_vm::gfx_shadow::early_view(why, &t),
+                            };
+                            d.samples.push(p);
+                            d.sample_slots.push(slot);
+                        }
+                    }
+                    // The translated draw's target bookkeeping, in its order (`images::target`,
+                    // then `Exec::claim_meta`), after the flush: fills and clears it moves to the
+                    // image then make the export refuse, and the translated draw runs instead.
+                    let surface = match d.targets.as_slice() {
+                        &[(i, ..)] => super::exec::draw::color_surface(regs, i).ok().flatten(),
+                        _ => None,
+                    };
+                    // A group draw (depth only, or several targets): every colour surface.
+                    let group: Option<Vec<super::images::Surface>> = if d.targets.len() == 1 { None } else {
+                        let all: Vec<_> = d.targets.iter().map(|&(i, ..)| super::exec::draw::color_surface(regs, i).ok().flatten()).collect();
+                        if all.iter().any(Option::is_none) {
+                            return crate::native_vm::gfx_shadow::early("group colour surface missing");
+                        }
+                        Some(all.into_iter().flatten().collect())
+                    };
+                    let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(regs) } else { None };
+                    if d.depth_target.is_some() && depth_surface.is_none() {
+                        return crate::native_vm::gfx_shadow::early("no depth surface");
+                    }
+                    let t_path = std::time::Instant::now();
+                    let tc1 = t_path;
+                    let Some(e) = exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
+                    if !e.native_ok() {
+                        return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
+                    }
+                    // Sampled images with a pending fast clear: resolved as the translated
+                    // draw would before sampling, inside the batch the export waits for.
+                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).collect();
+                    if !sample_keys.is_empty() {
+                        e.resolve_fast_clears(&sample_keys);
+                    }
+                    d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
+                    if d.queued.is_none() {
+                        e.flush();
+                    }
+                    // The draw's read-only buffers (V# snapshots): video-memory homes go back to
+                    // guest memory first, and none may lie under a GPU-written image.
+                    let tc2 = std::time::Instant::now();
+                    let mut buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+                    buffer_ranges.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
+                    if !buffer_ranges.is_empty() {
+                        e.sync_for(&buffer_ranges, 3);
+                        if super::images::native_buffers_alias_images(&[], &buffer_ranges).is_some() {
+                            return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
+                        }
+                    }
+                    let tc3 = std::time::Instant::now();
+                    if let Some(group) = &group {
+                        // Each target's bookkeeping in slot order; the group export takes no DCC
+                        // or CMASK target, so any metadata keeps the draw translated.
+                        for s in group {
+                            if s.meta != 0 {
+                                return crate::native_vm::gfx_shadow::early("group target with DCC or CMASK metadata");
+                            }
+                            let Ok(t) = super::images::prepare_native_dcc_target(s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
+                        d.meta_idle = true;
+                    }
+                    let surface = if group.is_some() { None } else { surface };
+                    if group.is_none() && surface.is_none() {
+                        return crate::native_vm::gfx_shadow::early("no colour surface");
+                    }
+                    if let Some(s) = surface {
+                    // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
+                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
+                    e.claim_meta(t.key, s.meta, s.clear);
+                    d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
+                    // The exact image the translated lookup selected: the export then need not
+                    // choose among images sharing the base (MEM's exact single-target lease).
+                    if let Some(span) = crate::native_vm::gfx_shadow::colour_span(&d) {
+                        d.colour_target = super::images::prepare_native_colour_target(&s, span).ok();
+                    }
+                    // A fast clear pending on the target's metadata: resolve it as the
+                    // translated draw would (an image clear), submit that, and look again.
+                    if !d.meta_idle && s.meta != 0 && e.native_ok() {
+                        e.resolve_fast_clears(&[t.key]);
+                        if e.stopped {
+                            return crate::native_vm::gfx_shadow::early("fast clear resolve stopped the executor");
+                        }
+                        match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                            Some(q) => d.queued = Some(q),
+                            None => {
+                                e.flush();
+                                d.queued = None;
+                            }
+                        }
+                        d.meta_idle = e.meta_idle(s.meta);
+                    }
+                    }
+                    // The depth target's own bookkeeping, as the translated draw does it; its
+                    // HTILE claim must be idle too (the native draw writes no HTILE).
+                    if let Some(z) = depth_surface {
+                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return crate::native_vm::gfx_shadow::early("depth target bookkeeping failed") };
+                        e.claim_meta(t.key, z.meta, z.clear);
+                        if z.meta != 0 && !e.meta_idle(z.meta) {
+                            return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
+                        }
+                        // Depth a storage view wrote since (`Images::depth_copies`): copy it into
+                        // the depth image as the translated draw would, and submit that first.
+                        if super::images::depth_copies_possible(&[t.key]) && super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                            e.sync_depth_views(&[t.key]);
+                            if e.stopped {
+                                return crate::native_vm::gfx_shadow::early("depth copy stopped the executor");
+                            }
+                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                                Some(q) => d.queued = Some(q),
+                                None => {
+                                    e.flush();
+                                    d.queued = None;
+                                }
+                            }
+                            if super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                                return crate::native_vm::gfx_shadow::early("depth copy still pending");
+                            }
+                        }
+                    }
+                    // Work recorded since the seal (syncs, clear resolves, depth copies) numbered
+                    // a newer batch: seal again, so the export waits on the last one.
+                    if let Some(q) = d.queued
+                        && q != super::exec::next_seq().saturating_sub(1)
+                    {
+                        let Some(e) = exec.as_mut() else { return false };
+                        d.queued = e.seal_for_native();
+                        if d.queued.is_none() {
+                            e.flush();
+                        }
+                    }
+                    let tc4 = std::time::Instant::now();
+                    // The queued handoff also needs the batch's CPU effects, copies and CPU
+                    // waits done; when they are not, wait for the batch instead of refusing.
+                    if let Some(q) = d.queued
+                        && !super::exec::queued_image_handoff_ready(q)
+                    {
+                        super::exec::note_handoff_not_ready(q);
+                        let Some(e) = exec.as_mut() else { return false };
+                        e.flush();
+                        d.queued = None;
+                    }
+                    let tc5 = std::time::Instant::now();
+                    crate::native_vm::gfx_shadow::note_closure([tc1 - tc0, tc2 - tc1, tc3 - tc2, tc4 - tc3, tc5 - tc4]);
+                    let queued = d.queued.is_some();
+                    let run_key = (crate::native_vm::gfx_shadow::targets_key(&d), d.queued);
+                    let ok = crate::native_vm::gfx_shadow::replace(d);
+                    crate::native_vm::gfx_shadow::note_run(ok, run_key);
+                    crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
+                    ok
 }
