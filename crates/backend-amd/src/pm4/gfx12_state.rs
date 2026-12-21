@@ -316,6 +316,8 @@ const STOCK_DRAW_REGS: &[(u32, u32)] = &[
 pub enum ColorLayout {
     /// Tight width*8-byte rows.
     Linear,
+    /// Tight packed A2B10G10R10 scanout rows with FDCC disabled.
+    LinearRgb10,
     /// Calibrated optimal SW_64KB allocation for the 1920x540 class.
     Optimal64Kb,
     /// Calibrated optimal 4K colour allocation.
@@ -345,6 +347,12 @@ pub struct ColorTarget {
     pub width: u32,
     pub height: u32,
     pub layout: ColorLayout,
+}
+
+impl ColorTarget {
+    pub fn bytes_per_pixel(self) -> u64 {
+        if self.layout == ColorLayout::LinearRgb10 { 4 } else { 8 }
+    }
 }
 
 fn scissor(r: impl Fn(u32) -> u32, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
@@ -452,15 +460,20 @@ fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32, depth
         }
         let cb = r(0x28c70);
         let dims = r(0x28ec0);
-        if cb != if dcc { 0x1004_0730 } else { 0x0004_0730 }
+        let expected_cb = match target.layout {
+            ColorLayout::LinearRgb10 => 0x0000_8024,
+            ColorLayout::OptimalDcc64Kb(_) => 0x1004_0730,
+            _ => 0x0004_0730,
+        };
+        if cb != expected_cb
             || dcc && r(0x28c78) != 0x0018_0028
             || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
             || r(0x28ee0) >> 24 & 3 != 1
             || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
             || (dims >> 14 & 0x3fff) + 1 != target.width
-            || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
+            || target.width == 0 || target.height == 0 || u64::from(target.width) * target.bytes_per_pixel() % 256 != 0 || target.va & 0xff != 0
         {
-            return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
+            return Err("GFX12 color target is outside the proved one-layer colour class".into());
         }
     }
     if r(0x286d8) != 1 || r(0x286cc) != 2 || r(0x286d0) != 2
@@ -613,12 +626,15 @@ fn prepare_fixed(
     // DCC/CMASK addresses. FDCC_CONTROL and ATTRIB3 are the only two stock
     // draw-state words that differ between the calibrated host layouts.
     let (fdcc, attrib3) = match target.layout {
-        ColorLayout::Linear => (0x1000_0004, 0x0100_0000),
+        ColorLayout::Linear | ColorLayout::LinearRgb10 => (0x1000_0004, 0x0100_0000),
         ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => (0x1000_0044, 0x0101_8000),
     };
     state.set(0x28c60, &[0, 0, 0, 0, fdcc]);
     state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
-    state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
+    // GFX12 moves FORMAT to bits 0..4. The scanout view is 2_10_10_10
+    // UNORM, standard component order, with the guest's clamp bit.
+    let colour_info = if target.layout == ColorLayout::LinearRgb10 { 0x0000_8009 } else { 0x0006_070c };
+    state.set(0x28ec0, &[colour_info, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
     if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_)) {
         state.set(0x28780, &[0x4000_0501]);
@@ -717,7 +733,7 @@ impl PreallocatedDraw {
         &self, target: ColorTarget, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
     ) -> Result<State, String> {
         let alignment = match target.layout {
-            ColorLayout::Linear => 256,
+            ColorLayout::Linear | ColorLayout::LinearRgb10 => 256,
             ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => 65536,
         };
         if (target.width, target.height, target.layout) != (self.target.width, self.target.height, self.target.layout)
@@ -879,7 +895,7 @@ fn encode_preallocated_piece_with_depth(
     }
     for (index, draw) in draws.iter().enumerate() {
         let supported_layout = match draw.target.layout {
-            ColorLayout::Linear => true,
+            ColorLayout::Linear | ColorLayout::LinearRgb10 => true,
             ColorLayout::OptimalDcc64Kb(_) => draws.len() == 1 && depth.is_none(),
             ColorLayout::Optimal64Kb => false,
         };
@@ -888,7 +904,7 @@ fn encode_preallocated_piece_with_depth(
         } else {
             let surface_bytes = match draw.target.layout {
                 ColorLayout::OptimalDcc64Kb(_) => Some(66_846_720),
-                _ => (u64::from(draw.target.width) * u64::from(draw.target.height)).checked_mul(8),
+                _ => (u64::from(draw.target.width) * u64::from(draw.target.height)).checked_mul(draw.target.bytes_per_pixel()),
             };
             draw.target.va != 0 && surface_bytes.is_some_and(|bytes| gfx12_va_span(draw.target.va, bytes))
         };

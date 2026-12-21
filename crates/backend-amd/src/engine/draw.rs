@@ -120,10 +120,10 @@ impl Gfx12Backing {
     }
 }
 
-fn gfx12_linear_target(read: impl Fn(u32) -> u32) -> Result<ColorTarget, String> {
+fn gfx12_linear_target(read: impl Fn(u32) -> u32, is_display: impl Fn(u64) -> bool) -> Result<ColorTarget, String> {
     let mask = read(0x28238) & read(0x2823c);
     if mask != 0xf || read(0x28714) != 4 {
-        return Err("GFX12 requires an effective single RGBA16F colour output".into());
+        return Err("GFX12 requires one effective colour output with export format 4".into());
     }
     if read(0x28c70) & (1 << 28) != 0 {
         return Err("GFX12 DCC colour draw quarantined".into());
@@ -133,7 +133,12 @@ fn gfx12_linear_target(read: impl Fn(u32) -> u32) -> Result<ColorTarget, String>
     if va == 0 {
         return Err("GFX12 colour target has no backing".into());
     }
-    Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear })
+    let layout = if is_display(va) && read(0x28c70) == 0x8024 {
+        ColorLayout::LinearRgb10
+    } else {
+        ColorLayout::Linear
+    };
+    Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout })
 }
 
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
@@ -386,9 +391,9 @@ impl NativeBackend {
     /// linear bring-up view never programs FDCC, even on a tiled guest target.
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32, access: &mut Access) -> Result<Item, String> {
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
-        let target = gfx12_linear_target(read)?;
+        let target = gfx12_linear_target(read, |va| self.host.is_display_buffer(va))?;
         let template = gfx12_state::prepare_preallocated_draw(regs, target, count)?;
-        let bytes = u64::from(target.width) * u64::from(target.height) * 8;
+        let bytes = u64::from(target.width) * u64::from(target.height) * target.bytes_per_pixel();
         if !self.queues.vm().gpu_live(target.va, bytes) {
             return Err("GFX12 linear render-target range is outside the live VM".into());
         }
@@ -467,6 +472,7 @@ impl NativeBackend {
         let resources = &resources[..];
         let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
         if let Some(access) = gfx12_access {
+            let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
             if plan.pixel_writes_memory() || !plan.resources().loads.is_empty() {
                 return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
             }
@@ -794,13 +800,17 @@ mod gfx12_draw_tests {
             (0x28238, u32::MAX), (0x2823c, 0xf), (0x28714, 4),
             (0x28c60, 0x0300_0000), (0x28ec0, (1919 << 14) | 539),
         ]);
-        let target = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap();
+        let target = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).unwrap();
         assert!(matches!(target.layout, ColorLayout::Linear));
         assert_eq!((target.va, target.width, target.height), (0x3_0000_0000, 1920, 540));
+        regs.insert(0x28c70, 0x8024);
+        let display = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| true).unwrap();
+        assert_eq!(display.layout, ColorLayout::LinearRgb10);
+        assert_eq!(display.bytes_per_pixel(), 4);
         regs.insert(0x28c70, 1 << 28);
-        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap_err().contains("quarantined"));
+        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).unwrap_err().contains("quarantined"));
         regs.insert(0x28c70, 0);
         regs.insert(0x28714, 0);
-        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap_err().contains("effective"));
+        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).unwrap_err().contains("effective"));
     }
 }
