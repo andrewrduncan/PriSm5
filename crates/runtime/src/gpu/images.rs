@@ -5385,19 +5385,22 @@ pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) 
     if native_image_buffer_writes_conflict(writes) || native_image_ranges_conflict(reads) {
         return Some("buffer access overlaps a native image reservation");
     }
+    with(|im| native_buffers_alias_images_locked(im, writes, reads))
+}
+
+#[cfg(target_os = "linux")]
+fn native_buffers_alias_images_locked(im: &Images, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
     let hit = |r: &[(u64, u64)], b: u64, n: u64| r.iter().any(|&(a, m)| a < b.saturating_add(n) && b < a.saturating_add(m));
-    with(|im| {
-        for i in im.map.values() {
-            let (b, n) = (i.key.base, i.span.max(i.bytes));
-            if hit(writes, b, n) {
-                return Some(if i.gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
-            }
-            if i.gpu_written && hit(reads, b, n) {
-                return Some("read of a GPU-written image");
-            }
+    for i in im.map.values() {
+        let (b, n) = (i.key.base, i.span.max(i.bytes));
+        if hit(writes, b, n) {
+            return Some(if i.gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
         }
-        None
-    })
+        if i.gpu_written && hit(reads, b, n) {
+            return Some("read of a GPU-written image");
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -5438,7 +5441,7 @@ impl PreparedNativeStorage {
 
 #[cfg(target_os = "linux")]
 pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
-    prepare_native_storage_inner(t, None)
+    prepare_native_storage_inner(t, None, false)
 }
 
 /// Prepare a calibrated DCC storage image with its complete guest metadata span.
@@ -5446,15 +5449,26 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
 /// using an explicit DCC storage export. No guest metadata is read or modified here.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_storage_with_dcc(t: &Tsharp, metadata_span: u64) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_dcc_mode(t, metadata_span, false)
+}
+
+/// Exact gfx11 writable same-base pair, with dry translated storage selection.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_storage_with_dcc_sibling(t: &Tsharp, metadata_span: u64) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_dcc_mode(t, metadata_span, true)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_storage_dcc_mode(t: &Tsharp, metadata_span: u64, sibling: bool) -> Option<PreparedNativeStorage> {
     let base = t.metadata()?;
     // The captured metadata fill V# covers 7680 * 16 bytes; rounding to the guest
     // page gives 128 KiB, up to the next distinct captured resource.
     if base % crate::mem::PAGE != 0 || metadata_span != 0x20000 || base.checked_add(metadata_span).is_none() { return None; }
-    prepare_native_storage_inner(t, Some(NativeStorageMeta { base, span: metadata_span }))
+    prepare_native_storage_inner(t, Some(NativeStorageMeta { base, span: metadata_span }), sibling)
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> Option<PreparedNativeStorage> {
+fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibling: bool) -> Option<PreparedNativeStorage> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx()?;
     if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || reserved_texture(t)
@@ -5494,7 +5508,15 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
         // DCC and array classes must already be GPU-owned.
         if original.is_none() && (!native_storage_initial_source(c, key) || !super::track::protected() || poison_first(&key).is_some()) { return None; }
         let original_image = original.map(|img| img.image);
-        let (view, image, _) = im.view_full_mode(t, true, super::FRAMES.load(Ordering::Relaxed), Some(dim), None, false).ok()?;
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let (view, image, _) = if sibling {
+            if t.raw[1] & !0xff != 0xc4700000 || t.raw[2..6] != [0x0167c27f, 0x91b00fac, 0, 0x00700000]
+                || t.raw[6] & 0x00ffffff != 0x007b0000 { return None; }
+            native_storage_same_base_sibling(c, im, key, span, dcc?, repage)?;
+            im.dry_storage_lookup(t, frame, Some(dim)).ok()?
+        } else {
+            im.view_full_mode(t, true, frame, Some(dim), None, false).ok()?
+        };
         let img = im.map.get(&key)?;
         if original_image.is_some_and(|original| image != original) || image != img.image || !native_storage_current(c, img) || dropped(&key) != 0 { return None; }
         let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, dim, 0, 1, 0, key.layers, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
@@ -5517,8 +5539,32 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
             }
             _ => return None,
         };
-        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup: Err("dry lookup is not a colour sample") }, dcc))
+        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup: if sibling { Ok((*t, Some(dim))) } else { Err("dry lookup is not a colour sample") } }, dcc))
     })
+}
+
+/// The sole proven writable overlap is two independent whole-image allocations.
+#[cfg(target_os = "linux")]
+fn native_storage_same_base_sibling(c: &super::vk::Ctx, im: &Images, key: ImageKey, span: u64, meta: NativeStorageMeta, repage: u64) -> Option<ImageKey> {
+    if !c.gfx11_image_export || c.sampled_export_gfx12 || span != 30_146_560 || meta.span != 0x20000
+        || (key.format, key.width, key.height, key.layers, key.levels, key.ty3d, key.cube)
+            != (hal::Format::R16G16B16A16_SFLOAT, 2560, 1440, 1, 1, false, false)
+        || !native_storage_metadata_current(im, key, meta, repage) { return None; }
+    let img = im.map.get(&key)?;
+    if !native_storage_current(c, img) || img.span > span { return None; }
+    let mut overlaps = im.map.values().filter(|i| i.key != key && i.gpu_written
+        && native_overlap(i.key.base, i.span.max(i.bytes), key.base, span));
+    let other = overlaps.next()?;
+    let sibling = other.key;
+    if overlaps.next().is_some() || sibling != (ImageKey { width: 64, height: 64, ..key })
+        || other.source.is_some() || other.overwritten || other.mem.memory == img.mem.memory || other.image == img.image
+        || other.span.max(other.bytes) > span || im.meta_now.get(&sibling).is_some_and(|v| v.0 != 0)
+        || [key, sibling].iter().any(|k| im.refreshing.contains_key(k) || im.pending_clears.contains_key(k)
+            || im.placed.contains_key(k) || im.copied.contains_key(k))
+        || im.overwrites_pending(&[key, sibling]) || pending_hit(&[key, sibling])
+        || super::exec::image_fixes_pending(&[key, sibling])
+        || crate::mem::repaged_since(key.base, key.base.checked_add(span)?, repage) { return None; }
+    Some(sibling)
 }
 
 #[cfg(target_os = "linux")]
@@ -6480,7 +6526,7 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true, false, None)? };
     Ok(single_colour_export(group))
 }
 
@@ -6490,7 +6536,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
 /// Same requirements as `export_draw`, for the prepared target and other ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true, false, None)? };
     Ok(single_colour_export(group))
 }
 
@@ -6510,7 +6556,7 @@ fn single_colour_export(mut group: DrawTargetsExport) -> Export {
 /// initially supports only non-DCC color targets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, false, None) }
 }
 
 /// Exact-key counterpart of `export_draw_targets_why`.
@@ -6518,7 +6564,7 @@ pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[Prepare
 /// Same routing and mapping requirements, including all prepared target ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false, false, None) }
 }
 
 /// Grouped gfx11 draw including explicitly prepared DCC storage metadata.
@@ -6529,7 +6575,17 @@ pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarge
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
     if !super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export && !c.sampled_export_gfx12) { return Err("DCC graphics storage class"); }
-    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, None) }
+}
+
+/// The calibrated writable same-base pair. Raw accesses must be fully declared.
+/// # Safety
+/// The caller must hold mapping exclusion for all data and metadata, ensure prior
+/// metadata writes are idle, and declare every raw read and write range.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_dcc_storage_sibling_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Result<DrawTargetsExport, &'static str> {
+    if storage_requests.len() != 1 { return Err("writable sibling storage count"); }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false, true, Some((writes, reads))) }
 }
 
 /// Lease the exact read-only sampled and writable storage images of one
@@ -6542,11 +6598,11 @@ pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], sample
 /// in addition to the image ranges validated here. No DCC storage is admitted.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_compute_images_why(samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage]) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false, false, None) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool) -> Result<DrawTargetsExport, &'static str> {
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -6562,6 +6618,15 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let repage = crate::mem::repage_seq();
     let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("cache uninitialized")?;
+    let sibling_pair = if let Some((writes, reads)) = sibling_raw {
+        let PreparedNativeStorage(request, meta) = &storage_requests[0];
+        let meta = meta.ok_or("writable sibling metadata")?;
+        if writes.iter().chain(reads).any(|&(base, span)| span == 0 || base.checked_add(span).is_none()
+            || native_overlap(base, span, request.key.base, request.span) || native_overlap(base, span, meta.base, meta.span))
+            || native_image_buffer_writes_conflict(writes) || native_image_ranges_conflict(reads)
+            || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("writable sibling raw alias"); }
+        Some((request.key, native_storage_same_base_sibling(c, im, request.key, request.span, meta, request.repage).ok_or("writable sibling ownership")?))
+    } else { None };
     if matches!(&targets, NativeColourTargets::Compute) {
         if depth_request.is_some() || queued.is_some() || (samples.is_empty() && storage_requests.is_empty())
             || (!samples.is_empty() && c.sampled_export_size == 0) || (!storage_requests.is_empty() && c.storage_export_size == 0) {
@@ -6915,7 +6980,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         .chain(sampled.iter().map(|s| (s.key.base, s.span)))
         .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
         .collect::<Vec<_>>();
-    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, allow_dcc_storage).ok_or("storage admission")?;
+    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, allow_dcc_storage, sibling_pair.map(|pair| pair.1)).ok_or("storage admission")?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
         if !c.gfx11_image_export { return Err("depth export disabled"); }
         let depth_key = im.by_base.get(&request.depth_base).ok_or("depth base missing")?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
@@ -6937,7 +7002,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
             || colors.iter().any(|target| overlaps(target.key.base, target.span))
-            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
+            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)) || sibling_pair.is_some() && s.storage_meta.is_some_and(|m| overlaps(m.base, m.span)))
             || ranges.iter().any(|r| r.image == img.image) { return Err("depth attachment overlap"); }
         let backed = super::vk::image_export::sampled_backing(c, img.mem).ok_or("depth backing export")?;
         let descriptor = |aspect| {
@@ -6974,7 +7039,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
-    if matches!(&targets, NativeColourTargets::Compute)
+    if sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
         || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
     else { flush_uploads(); }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
@@ -7012,6 +7077,11 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
         }
     }
+    if let Some((key, sibling)) = sibling_pair {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
+    }
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
 }
 
@@ -7023,13 +7093,19 @@ struct StorageExports {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[PreparedNativeStorage], occupied: &[(u64, u64)], ranges: &mut Vec<super::vk::image_export::ExternalRange>, allow_dcc: bool) -> Option<StorageExports> {
+fn collect_native_storage(c: &super::vk::Ctx, im: &mut Images, storage_requests: &[PreparedNativeStorage], occupied: &[(u64, u64)], ranges: &mut Vec<super::vk::image_export::ExternalRange>, allow_dcc: bool, sibling: Option<ImageKey>) -> Option<StorageExports> {
     use std::sync::atomic::Ordering;
     let mut storage_backings = Vec::new();
     let mut storage_views = Vec::new();
     let mut storage: Vec<SampledLease> = Vec::new();
     let mut storage_ids: HashMap<u64, usize> = HashMap::default();
     for PreparedNativeStorage(request, dcc) in storage_requests {
+        if let Some(sibling) = sibling {
+            if native_storage_same_base_sibling(c, im, request.key, request.span, (*dcc)?, request.repage)? != sibling { return None; }
+            let (t, want) = request.dry_lookup.as_ref().ok()?;
+            let (view, image, _) = im.dry_storage_lookup(t, super::FRAMES.load(Ordering::Relaxed), *want).ok()?;
+            if view != request.view || image != im.map.get(&request.key)?.image { return None; }
+        }
         let tex = im.map.get(&request.key)?;
         let sample_span = tex.span.max(request.span);
         // Metadata has a separate guest range and must not alias any writable data plane.
@@ -7047,7 +7123,7 @@ fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[P
             || tex.views.get(&request.view_key) != Some(&request.view)
             || occupied.iter().any(|&(base, span)| native_overlap(request.key.base, sample_span, base, span))
             || storage.iter().any(|s| s.key != request.key && native_overlap(request.key.base, sample_span, s.key.base, s.span))
-            || im.map.values().any(|i| i.key != request.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), request.key.base, sample_span))
+            || im.map.values().any(|i| i.key != request.key && Some(i.key) != sibling && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), request.key.base, sample_span))
             || crate::mem::repaged_since(request.key.base, request.key.base.saturating_add(sample_span), request.repage) {
             return None;
         }
@@ -7164,12 +7240,12 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
         || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() { return None; }
     let point = super::exec::next_seq().saturating_sub(1);
     if super::exec::completed_seq() < point { return None; }
-    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
-    let im = cache.as_ref()?;
+    let mut cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
+    let im = cache.as_mut()?;
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false))
         || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
     let mut ranges = Vec::new();
-    let StorageExports { backings, views, leases } = collect_native_storage(c, im, requests, &[], &mut ranges, allow_dcc)?;
+    let StorageExports { backings, views, leases } = collect_native_storage(c, im, requests, &[], &mut ranges, allow_dcc, None)?;
     // Storage initialization can also have been batched outside im.inflight.
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
@@ -15898,8 +15974,8 @@ impl Images {
 
     /// Evaluate ordinary storage selection and its view key without the write
     /// generation update. The caller may only apply that update after a real
-    /// native write completes. This proof has no live admission caller yet.
-    #[cfg(test)]
+    /// native write completes.
+    #[cfg(any(test, target_os = "linux"))]
     fn dry_storage_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
         self.view_full_lookup(t, true, frame, want, None, false, LookupMode::Dry)
     }
@@ -19375,6 +19451,28 @@ mod export_lease_tests {
         assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
         let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
         assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
+        let request = prepare_native_storage_with_dcc_sibling(&tex, meta_span).expect("exact dry sibling preparation");
+        let requests = std::slice::from_ref(&request);
+        for range in [(tex.base, 8), (meta, 8)] {
+            assert_eq!(unsafe { export_draw_targets_dcc_storage_sibling_why(&targets, &[], requests, None, None, &[range], &[]) }.err(), Some("writable sibling raw alias"));
+            assert_eq!(unsafe { export_draw_targets_dcc_storage_sibling_why(&targets, &[], requests, None, None, &[], &[range]) }.err(), Some("writable sibling raw alias"));
+        }
+        let lease = unsafe { export_draw_targets_dcc_storage_sibling_why(&targets, &[], requests, None, None, &[], &[]) }.unwrap();
+        assert_eq!(lease.storage_backings[0].size, span);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), after.0);
+        let lease = unsafe { export_draw_targets_dcc_storage_sibling_why(&targets, &[], requests, None, None, &[], &[]) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        with(|im| {
+            assert!(im.map[&key].write_gen > after.0);
+            assert_eq!((im.map[&sibling_key].write_gen, im.map[&sibling_key].source, im.map[&sibling_key].image), (after.1, after.2, after.3));
+            assert!(im.native_dcc_unknown.contains(&meta));
+        });
+        assert_eq!(read(sibling_key), sibling_before);
+        assert_eq!(read(key), output_after);
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
     }
 
     #[test]
