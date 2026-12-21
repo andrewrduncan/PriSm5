@@ -1194,7 +1194,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    }
 
    unsigned image_temporary_base = UINT_MAX;
-   if (in.stage != LiftStage::Compute && gfx >= GFX11 &&
+   /* Compute too: the launch takes the lift's VGPR count, which covers the copies. */
+   if (gfx >= GFX11 &&
        std::any_of(code.begin(), code.end(), [&](const Line& line) {
           if (line.mn.rfind("image_", 0) != 0 || line.mn.rfind("image_bvh", 0) == 0 || line.ops.size() < 3)
              return false;
