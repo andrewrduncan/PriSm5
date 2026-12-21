@@ -6062,6 +6062,17 @@ mod flight_tests {
     use std::time::Duration;
 
     #[test]
+    fn translation_ahead_live_fallback_marks_speculation_superseded() {
+        let flights = Flights::new(None);
+        let (mine, flight) = enter_flight(&flights, (4, 5), true);
+        assert!(mine);
+        let _landing = Landing(&flights, (4, 5), flight.clone());
+        let got = once_at_a_time(&flights, (4, 5), Duration::ZERO, || None, || 7);
+        assert_eq!(got, 7);
+        assert!(flight.live_started.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn threads_that_come_together_make_one() {
         let (flights, kept, made) = (Flights::new(None), Mutex::new(None), AtomicU32::new(0));
         std::thread::scope(|s| {
