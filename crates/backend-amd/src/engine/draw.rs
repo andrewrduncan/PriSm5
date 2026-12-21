@@ -52,6 +52,14 @@ impl NativeBackend {
         if count == 0 {
             return Err(format!("{at:#x}: empty draw"));
         }
+        // Hang guard D4: the index buffer the draw fetches must be live in the VM.
+        if let Some((va, max)) = index {
+            let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
+            let bytes = u64::from(max.max(count)) * u64::from(size);
+            if let Some((a, n)) = outside_vm(&[(va, bytes)], |a, n| self.queues.vm().gpu_live(a, n)) {
+                return Err(format!("{at:#x}: index buffer {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+            }
+        }
         // The guest's graphics registers at the draw (nonzero only): context, graphics SH (below
         // the compute registers) and UCONFIG.
         let mut regs: Vec<(u32, u32)> = Vec::with_capacity(512);
@@ -163,6 +171,17 @@ impl NativeBackend {
         let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
         let resources = &plan.resources().resources;
         let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
+        if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
+            // Hang guard D4 (R2 20:04): every passed-through T# extent is live in the VM, checked
+            // per draw (the stage cache below keys on descriptors, not on the VM).
+            let images: Vec<Option<[u32; 8]>> = resources.iter().zip(&descriptors)
+                .map(|(r, d)| if r.kind == ResKind::Image { d.as_ref().and_then(|d| d.as_slice().try_into().ok()) } else { None })
+                .collect();
+            let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
+            if let Some((a, n)) = outside_vm(&extents, |a, n| self.queues.vm().gpu_live(a, n)) {
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+            }
+        }
         let store_stage = match stage {
             GraphicsStage::Pixel => store::Stage::Pixel,
             GraphicsStage::Primitive => store::Stage::Geometry,

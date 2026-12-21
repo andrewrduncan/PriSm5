@@ -482,6 +482,14 @@ impl NativeBackend {
                 _ => {}
             }
         }
+        if host == NativeGfx::Gfx11 && reenc::native_owned() {
+            // Hang guard D4 (R2 20:04): a passed-through T# touches its whole host-computed extent;
+            // it joins the node's reads, which the standalone loop checks against the live VM.
+            let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
+            if let Some(reads) = &mut access.reads {
+                reads.extend(extents);
+            }
+        }
         let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let t_class = Instant::now();
         let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
@@ -1076,6 +1084,14 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
     }
 }
 
+/// The whole GFX11 data extent of each image descriptor (MEM's `gfx11_data_range`), or the first
+/// whose extent cannot be determined.
+fn texture_extents(images: &[Option<[u32; 8]>]) -> Result<Vec<(u64, u64)>, (usize, &'static str)> {
+    images.iter().enumerate().filter_map(|(i, d)| d.map(|d| (i, d))).map(|(i, d)| {
+        crate::native_images::GuestTexture::decode(d).gfx11_data_range().map(|r| (r.start, r.end - r.start)).map_err(|why| (i, why))
+    }).collect()
+}
+
 /// The guest memory a CP item writes or waits on.
 fn item_span(item: &Item) -> Option<(u64, u64)> {
     match item {
@@ -1596,6 +1612,21 @@ mod access_tests {
         assert_eq!(item_span(&Item::LabelWait { va: 0x2000, reference: 1, mask: !0, cmp: crate::pm4::Cmp::Equal, writer: None }), Some((0x2000, 4)));
         assert_eq!(item_span(&Item::WriteData { va: 0x2000, data: vec![1, 2, 3] }), Some((0x2000, 12)));
         assert_eq!(item_span(&Item::Barrier), None);
+    }
+
+
+    #[test]
+    fn a_passed_through_texture_joins_the_checked_extents_or_is_refused() {
+        // Linear 2D R32_FLOAT 64x64 at 0x1_0000_0000: one 16 KiB level.
+        let linear = [0x0100_0000, (22 << 20) | 0xc000_0000, 15 | (63 << 14), 9 << 28, 0, 0, 0, 0];
+        let got = texture_extents(&[None, Some(linear)]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 0x1_0000_0000);
+        assert!(got[0].1 >= 64 * 64 * 4, "{:#x}", got[0].1);
+        // A compressed (auxiliary) layout's extent is undetermined: refused, naming the slot.
+        let mut compressed = linear;
+        compressed[6] |= 1 << 21;
+        assert_eq!(texture_extents(&[Some(linear), Some(compressed)]).unwrap_err().0, 1);
     }
 
 }
