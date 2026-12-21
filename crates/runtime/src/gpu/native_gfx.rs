@@ -419,8 +419,11 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                         super::hal::Format::D32_SFLOAT_S8_UINT => s.stencil_base != 0 && s.planes[1].is_some(),
                         _ => false,
                     };
+                    // DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE: whole-surface clears only (CP
+                    // fills of the planes ahead of the draw); no copy, resummarize or decompress.
+                    let clears_ok = db_render & 3 == 0 || super::exec::draw::scissor(cp, (s.width, s.height)) == (0, 0, s.width as i32, s.height as i32);
                     planes_ok && s.layers == 1 && s.levels == 1 && s.mip == 0 && s.slice == 0
-                        && db_render & 0x101f == 0 && s.planes[0].is_some()
+                        && db_render & 0x101c == 0 && clears_ok && s.planes[0].is_some()
                 }).map(|s| (s.base, s.width, s.height, s.planes[0].unwrap().sw, s.planes[1].map(|p| (s.stencil_base, p.sw))))
             } else {
                 None
@@ -441,14 +444,23 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                     Some(s) if (s.stencil_base != 0) != s.planes[1].is_some() || (s.format == super::hal::Format::D32_SFLOAT) == (s.stencil_base != 0) => "depth or stencil operation (stencil plane layout)",
                     Some(s) if s.layers != 1 || s.slice != 0 => "depth or stencil operation (layered)",
                     Some(s) if s.levels != 1 || s.mip != 0 => "depth or stencil operation (mipped)",
-                    Some(_) if db_render & 0x101f != 0 => "depth or stencil operation (clear, copy or decompress)",
+                    Some(_) if db_render & 0x101c != 0 => "depth or stencil operation (copy, resummarize or decompress)",
+                    Some(_) if db_render & 3 != 0 => "depth or stencil operation (clear of part of the surface)",
                     Some(_) => "depth or stencil operation (no plane)",
                 }
             };
             // GFX12 (main e289089a): any bound depth surface keeps the draw translated.
+            // Whole-surface clears of the native depth target: (depth bits, stencil) to fill.
+            let depth_clear = match depth_target {
+                Some((.., stencil)) if db_render & 3 != 0 => Some((
+                    (db_render & 1 != 0 && ctx(0x28040) & 3 != 0).then(|| ctx(0x2802C)),
+                    (db_render & 2 != 0 && stencil.is_some()).then(|| (ctx(0x28028) & 0xFF) as u8),
+                )),
+                _ => None,
+            };
             let depth = if crate::native_vm::gfx_shadow::gfx12_active() { super::exec::draw::depth_surface(cp).is_some() } else { depth && depth_target.is_none() };
             let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
-            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), queued: None };
+            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear, queued: None };
             drop(g);
             // No colour target, no depth or stencil test or clear, and neither stage stores: the
             // translated draw returns without drawing (exec::draw "no writable attachments").

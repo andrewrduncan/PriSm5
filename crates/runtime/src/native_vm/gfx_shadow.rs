@@ -75,6 +75,9 @@ pub struct DrawIn {
     pub storage: Vec<crate::gpu::images::PreparedNativeStorage>,
     /// The table slot of each of `storage`.
     pub storage_slots: Vec<usize>,
+    /// DB_RENDER_CONTROL clears of the whole native depth target: (DB_DEPTH_CLEAR bits,
+    /// DB_STENCIL_CLEAR) to fill the planes with before the draw, which runs without them.
+    pub depth_clear: Option<(Option<u32>, Option<u8>)>,
     /// Set by the caller when it submitted the translated batch without waiting: the
     /// handoff waits on this point (`images::export_draw_queued`).
     pub queued: Option<u64>,
@@ -492,7 +495,9 @@ fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<
 }
 
 fn build_depth(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8], depth: Option<&reemit::DepthTarget>) -> Result<Ib, String> {
-    let (mut s, report) = State::from_guest(d.regs.iter().copied());
+    // Clears are done as plane fills ahead of the draw (`depth_fills`).
+    let clear_bits = if d.depth_clear.is_some() { 3 } else { 0 };
+    let (mut s, report) = State::from_guest(d.regs.iter().map(|&(a, v)| if a == 0x28000 { (a, v & !clear_bits) } else { (a, v) }));
     report.admit(&s)?;
     s.overlay(es, ps, targets);
     if let Some(t) = depth {
@@ -766,6 +771,33 @@ fn depth_import(m: &Mirror, d: &DrawIn, depth: Option<&crate::gpu::images::Nativ
 
 /// A draw with no colour target (depth only) or with 2 to 8: every attachment and sampled
 /// view in one MEM group lease (`export_draw_targets_why`), handed back at the native point.
+/// A whole-surface DB_RENDER_CONTROL clear as CP DMA fills of the depth plane (64 KiB tiles of
+/// 128x128 D32) and the stencil plane (256x256 S8) ahead of everything else in the IB; a
+/// uniform fill is the same in any tiling. The cache acquire after the preamble follows it.
+fn depth_fills(ib: &mut Ib, d: &DrawIn, t: &reemit::DepthTarget, bo_size: u64) -> Result<(), String> {
+    let Some((z, st)) = d.depth_clear else { return Ok(()) };
+    let (w, h) = (t.width as u64, t.height as u64);
+    let mut pre = Ib::new(false);
+    if let Some(bits) = z {
+        let n = w.div_ceil(128) * h.div_ceil(128) * 65536;
+        let end = t.stencil_va.map_or(t.va + bo_size, |s| s);
+        if t.va + n > end {
+            return Err(format!("depth clear of {n} bytes past the depth plane"));
+        }
+        pre.dma_fill(t.va, n, bits);
+    }
+    if let Some(v) = st {
+        let sva = t.stencil_va.ok_or("stencil clear without a stencil plane")?;
+        let n = w.div_ceil(256) * h.div_ceil(256) * 65536;
+        if sva + n > t.va + bo_size {
+            return Err(format!("stencil clear of {n} bytes past the depth BO"));
+        }
+        pre.dma_fill(sva, n, u32::from_ne_bytes([v; 4]));
+    }
+    ib.w.splice(0..0, pre.w);
+    Ok(())
+}
+
 /// Non-DCC, non-fast-clear targets only; no verify mode.
 fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     use crate::gpu::{hal, images, tiling};
@@ -842,7 +874,10 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
         sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
         let depth_target = depth_import(m, d, lease.depth.as_ref())?;
-        let ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+        let mut ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+        if let Some((t, zbuf)) = &depth_target {
+            depth_fills(&mut ib, d, t, zbuf.size)?;
+        }
         if let Some((_, zbuf)) = depth_target {
             sampled.push(zbuf);
         }
@@ -987,7 +1022,10 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         let depth_target = depth_import(m, d, lease.depth.as_ref())?;
         let mut targets = [None; 8];
         targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
-        let ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+        let mut ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+        if let Some((t, zbuf)) = &depth_target {
+            depth_fills(&mut ib, d, t, zbuf.size)?;
+        }
         if let Some((_, zbuf)) = depth_target {
             sampled.push(zbuf); // (kept, listed and released with the sampled imports)
         }
