@@ -7,6 +7,32 @@ use guest_gpu::ir::{Control, Memory, Op, Sync};
 use guest_gpu::registers::Bank;
 use guest_gpu::worklist::Work;
 
+/// The wait as a ring poll, if the last item of `out` touching its word is a label write
+/// whose value satisfies it (bounded: that write is ahead on the same ring). Shader work or any
+/// other access between ends the search unproved.
+pub(super) fn in_list_label(out: &[Entry], wait: guest_gpu::ir::Wait, lane: QueueId) -> Option<Item> {
+    let bytes = if wait.at.wide { 8 } else { 4 };
+    let addr = wait.at.address;
+    for e in out.iter().rev() {
+        match &e.item {
+            Item::LabelWrite { va, value, wide, .. } if *va == addr && *wide == wait.at.wide => {
+                if !wait.test.satisfied(*value) {
+                    return None;
+                }
+                let (reference, mask) = super::narrow(wait.at.wide, wait.test.reference, wait.test.mask)?;
+                let cmp = super::cmp(wait.test.function)?;
+                let high = wait.at.wide && wait.test.mask & 0xffff_ffff == 0;
+                return Some(Item::LabelWait { va: addr + if high { 4 } else { 0 }, reference, mask, cmp, writer: Some(crate::sync::Ticket { queue: lane, seq: 0 }) });
+            }
+            Item::Barrier | Item::CpBarrier { .. } | Item::Notify | Item::PfpSyncMe => {}
+            other if matches!(other, Item::LabelWrite { .. } | Item::WriteData { .. })
+                && other.cp_memory_ranges().all(|(a, n)| a + n <= addr || addr + bytes <= a) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) enum Predicate {
     #[default]
@@ -106,10 +132,11 @@ impl NativeBackend {
                 if !mapped(wait.at.address, bytes) {
                     return Err(error("WAIT_REG_MEM address is not resident in the native VM"));
                 }
-                // The walker has already sealed preceding work and accepted the
-                // comparison through Backend::satisfied. Do not add a second,
-                // unbounded GPU poll on memory that may change in the meantime.
-                Some(Item::CpBarrier { instruction: false })
+                // In-list (walk's Host::in_list_waits): this list's own label write, earlier
+                // on this ring with nothing between, satisfies it. Poll on the ring: it ends,
+                // and later work sees all the release ordered. Otherwise the walker sealed
+                // and tested it on the CPU already: no second, unbounded poll.
+                Some(in_list_label(out, wait, lane).unwrap_or(Item::CpBarrier { instruction: false }))
             }
             // The guest CP does not block on register comparisons. In native
             // mode those register values live in the work-list state shadow.
@@ -333,4 +360,31 @@ mod tests {
         assert!(matches!(memory_item(Memory::Dma(fixed_dst), || &[], |_| Ok(0)),
             Ok(Some(Item::CopyData { src: 0x1ffc, dst: 0x2000, wide: false }))));
     }
+
+    #[test]
+    fn an_in_list_wait_polls_on_the_ring_only_after_its_own_satisfying_label_write() {
+        use crate::submit::When;
+        use guest_gpu::ir::Wait;
+        use guest_gpu::pm4::{WaitAddress, WaitComparison};
+        let wait = |value: u64| Wait { at: WaitAddress { control: 3 | 1 << 4, address: 0x5000, wide: false }, test: WaitComparison { function: 3, reference: value, mask: 0xffff_ffff } };
+        let e = |item: Item| Entry { item_seq: 0, item };
+        let label = |va: u64, value: u64| e(Item::LabelWrite { va, value, wide: false, when: When::EndOfPipe, cpu_visible: false });
+        let lane = QueueId(0);
+        // Its release, then a barrier and another label: a ring poll on this lane.
+        let out = [label(0x5000, 1), e(Item::Barrier), label(0x6000, 9)];
+        match in_list_label(&out, wait(1), lane) {
+            Some(Item::LabelWait { va: 0x5000, reference: 1, writer: Some(w), .. }) => assert_eq!(w.queue, lane),
+            other => panic!("{other:?}"),
+        }
+        // Another value: unproved (the CPU tested it; no poll).
+        assert!(in_list_label(&out, wait(2), lane).is_none());
+        // No write of it in the list (the release was skipped): unproved, never an unbounded poll.
+        assert!(in_list_label(&out[1..], wait(1), lane).is_none());
+        // An overlapping later write, or any other work between: unproved.
+        let over = [label(0x5000, 1), e(Item::WriteData { va: 0x5000, data: vec![3] })];
+        assert!(in_list_label(&over, wait(1), lane).is_none());
+        let work = [label(0x5000, 1), e(Item::DmaFill { dst: 0x9000, bytes: 4, value: 0 })];
+        assert!(in_list_label(&work, wait(1), lane).is_none());
+    }
+
 }

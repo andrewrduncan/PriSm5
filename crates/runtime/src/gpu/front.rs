@@ -236,6 +236,17 @@ impl Host for Guest {
         self.wait_flag.store(!passed, Ordering::SeqCst);
         passed
     }
+    fn in_list_waits(&self) -> bool {
+        // backend-amd proves such a wait from the list's own label write and polls on the ring
+        // (engine/cp.rs); DS_NATIVE_IN_LIST_WAITS=0 restores the seal and CPU test.
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            super::backend::native() && *ON.get_or_init(|| std::env::var("DS_NATIVE_IN_LIST_WAITS").as_deref() != Ok("0"))
+        }
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
+        false
+    }
     fn shown(&self, handle: i32, buffer: i32) -> bool {
         crate::hle::libs::videoout::buffer_busy(handle, buffer)
     }

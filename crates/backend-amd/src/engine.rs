@@ -670,16 +670,16 @@ impl NativeBackend {
                     }
                 }
                 Op::Wait(w) => {
-                    // A memory wait in a list was found satisfied before the list was sealed
-                    // (`walk`): on the GPU it passes at once; it stays as the ordering point.
+                    // A memory wait in a list was either found satisfied on the CPU before the
+                    // list was sealed (`walk`), or is satisfied by this list's own label write
+                    // (`Host::in_list_waits`): poll on the ring only in that proved case, so a
+                    // skipped release can never leave an unbounded poll; else order with a barrier.
                     if !w.at.compares_memory() {
                         return Err(format!("{at:#x}: register wait"));
                     }
-                    let (reference, mask) = narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
-                    let cmp = cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
-                    let high = w.at.wide && w.test.mask & 0xffff_ffff == 0;
-                    let addr = w.at.address + if high { 4 } else { 0 };
-                    out.push(entry(Item::LabelWait { va: addr, reference, mask, cmp, writer: Some(sync::Ticket { queue: lane, seq: 0 }) }));
+                    narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
+                    cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
+                    out.push(entry(cp::in_list_label(out, w, lane).unwrap_or(Item::CpBarrier { instruction: false })));
                 }
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
                     let body = list.body(work);
