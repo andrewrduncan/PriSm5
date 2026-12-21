@@ -26,6 +26,11 @@ fn valid_ranges(ranges: &[(u64, u64)]) -> bool {
     ranges.iter().all(|&(base, span)| span != 0 && base.checked_add(span).is_some())
 }
 
+fn same_identity(a: &NativeImageUse, b: &NativeImageUse) -> bool {
+    a.key == b.key && a.backing_id == b.backing_id && a.generation == b.generation
+        && a.unsequenced == b.unsequenced && a.guest_ranges == b.guest_ranges && a.metadata == b.metadata
+}
+
 impl NativePieceImages {
     /// Add one independently admitted draw, atomically on failure. A
     /// different backing with a guest alias and a writer ends the piece.
@@ -41,7 +46,12 @@ impl NativePieceImages {
         if !valid_ranges(raw_reads) || !valid_ranges(raw_writes) {
             return Err("invalid draw raw range");
         }
-        for (image, written) in reads.iter().map(|image| (image, false)).chain(writes.iter().map(|image| (image, true))) {
+        for (index, (image, written)) in reads.iter().map(|image| (image, false)).chain(writes.iter().map(|image| (image, true))).enumerate() {
+            if reads.iter().chain(writes).take(index).any(|prior| {
+                (prior.key == image.key || prior.backing_id == image.backing_id) && !same_identity(prior, image)
+            }) {
+                return Err("draw image identity or footprint changed");
+            }
             if image.guest_ranges.is_empty() || !valid_ranges(&image.guest_ranges)
                 || image.metadata.iter().any(|&(base, span)| span.is_none_or(|span| !image.guest_ranges.contains(&(base, span)))) {
                 return Err("incomplete draw image footprint");
@@ -53,16 +63,11 @@ impl NativePieceImages {
             for old in &self.images {
                 let prior = &old.uses[0];
                 if prior.key == image.key || prior.backing_id == image.backing_id {
-                    if prior.key != image.key || prior.backing_id != image.backing_id
-                        || prior.generation != image.generation || prior.unsequenced != image.unsequenced
-                        || prior.guest_ranges != image.guest_ranges || prior.metadata != image.metadata {
+                    if !same_identity(prior, image) {
                         return Err("piece image identity or footprint changed");
                     }
                 } else if (written || old.written) && overlaps(&image.guest_ranges, &prior.guest_ranges) {
                     return Err("piece writes overlapping distinct images");
-                }
-                if overlaps(&prior.guest_ranges, raw_reads) || overlaps(&prior.guest_ranges, raw_writes) {
-                    return Err("piece raw/image alias");
                 }
             }
         }
@@ -131,6 +136,7 @@ impl NativePieceImages {
             span != 0 && at == end
         };
         let mut footprint = lease::Footprint::default();
+        let mut memories = Vec::new();
         for entry in &self.images {
             let first = &entry.uses[0];
             let img = im.map.get(&first.key).ok_or("piece image missing")?;
@@ -162,9 +168,11 @@ impl NativePieceImages {
                     return Err("piece image remapped");
                 }
             }
-            if footprint.images.contains(&img.image) {
-                return Err("piece physical image alias");
+            if footprint.images.contains(&img.image) || img.mem.memory == ash::vk::DeviceMemory::null()
+                || memories.contains(&img.mem.memory) || img.mem.offset != 0 || img.mem.slab().is_some() {
+                return Err("piece physical image alias or non-dedicated backing");
             }
+            memories.push(img.mem.memory);
             footprint.keys.push(first.key);
             footprint.images.push(img.image);
         }
@@ -218,7 +226,12 @@ mod tests {
         assert_eq!(piece.image_count(), 1);
         let mut changed = first.clone();
         changed.generation += 1;
-        assert!(piece.append_draw(&[changed], &[], &[], &[]).is_err());
+        assert!(piece.append_draw(&[changed.clone()], &[], &[], &[]).is_err());
+        let mut empty = NativePieceImages::default();
+        assert!(empty.append_draw(&[first.clone(), changed], &[], &[], &[]).is_err());
+        assert_eq!(empty.image_count(), 0);
+        assert!(empty.append_draw(&[first.clone(), image(0x30000, 1)], &[], &[], &[]).is_err());
+        assert_eq!(empty.image_count(), 0);
         assert!(piece.append_draw(&[], &[], &[(0x10000, 4)], &[]).is_err());
         assert!(piece.append_draw(&[], &[], &[], &[(0x40000, 4)]).is_ok());
         assert!(piece.append_draw(&[image(0x40000, 4)], &[], &[], &[]).is_err());
