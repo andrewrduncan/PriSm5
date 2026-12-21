@@ -150,6 +150,7 @@ fn waterfall_set(code: &[Inst], k: usize, wave: u8) -> Option<(Vec<u32>, Vec<u32
 /// that bypasses initialization or expands the set of initialized lanes.
 fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usize, index: u16, wave: u8) -> Option<Vec<u32>> {
     use crate::{Enc, Ext, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0, bits};
+    // The guest decoder uses gfx1013 semantics: CMPX writes EXEC only.
     if wave != 64 || code.iter().any(|i| i.base_name().is_none_or(|n| n.starts_with("s_setreg") || n.starts_with("s_set_gpr_idx") || n.starts_with("s_movrel") || n.starts_with("s_subvector_loop") || n.contains("fork") || n == "s_cbranch_join") || crate::pcflow::is_pc_op(i)) {
         return None;
     }
@@ -194,6 +195,8 @@ fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usiz
     let shift = (start + 1..head).rev().find(|&j| writes(&code[j], bit))?;
     let sh = &code[shift];
     if sh.base_name()? != "v_lshlrev_b32" || sh.enc != Enc::Vop2 || sh.vdst() != bit { return None; }
+    // Plain VOP2 has a VGPR-only source 1, so the required inline constant
+    // one uses the SDWA scalar-source selector for source 1.
     let operands = match sh.ext {
         Ext::Sdwa(d) if bits(d, 8, 8) == 6 && bits(d, 16, 8) == 6 && bits(d, 24, 8) == 0x86 =>
             (OP_VGPR0 + bits(d, 0, 8) as u16, bits(sh.w0, 9, 8) as u16),
@@ -221,8 +224,11 @@ fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usiz
             }
         }
     }
-    let writes_saved = |i: &Inst| saved.iter().any(|&r|
-        super::writes_sgpr(i, r) || super::writes_sgpr(i, r + 1));
+    let writes_saved = |i: &Inst| {
+        let explicit = crate::wavemask::scalar_writes_of(i, true);
+        saved.iter().any(|&r| super::writes_sgpr(i, r) || super::writes_sgpr(i, r + 1) ||
+            explicit.contains(&r) || explicit.contains(&(r + 1)))
+    };
     if code[start + 1..=outer_back].iter().any(writes_saved) { return None; }
     // End of iteration: further narrowing or restoring this iteration's
     // saved mask is safe. No arbitrary EXEC write or branch around update
@@ -487,7 +493,7 @@ mod tests {
             (2, 0x7da82080), // Compare no longer proves nonzero.
             (9, 0x86060610), // Shift uses the mask, not the bounded index.
             (19, 0x38202510), // OR rather than the proved mask toggle.
-            (22, 0x7e20cb13), // Dual VGPR writer swaps a mask operand.
+            (22, 0x7e26cb10), // Dual VGPR writer swaps the mask in SRC0.
             (23, 0xbefe040e), // Restore an unrelated wider EXEC.
             (24, 0xbf82ffeb), // Outer edge skips the nonzero compare.
         ] {
@@ -501,6 +507,16 @@ mod tests {
         changed[20] = 0xf4900400;
         changed[21] = 0;
         changed[23] = 0xbefe0410;
+        let code = crate::decode_words(&changed).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_none());
+        // The same time read into an unrelated scalar pair is safe.
+        changed[20] = 0xf4900500;
+        let code = crate::decode_words(&changed).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_some());
+        // A vector comparison explicitly writing the saved scalar pair is
+        // also a clobber, even though it does not write EXEC itself.
+        changed[20] = 0xd4c20010;
+        changed[21] = 0x00022680;
         let code = crate::decode_words(&changed).unwrap();
         assert!(m0_sets_native(&code, Some(64)).is_none());
     }
