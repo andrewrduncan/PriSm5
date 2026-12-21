@@ -315,6 +315,7 @@ pub fn tally_noop() {
 }
 
 pub(crate) fn tally_native() {
+    crate::gpu::flipvk::native_draw();
     if let Some(t) = TALLY.lock().as_mut() {
         t.native += 1;
     }

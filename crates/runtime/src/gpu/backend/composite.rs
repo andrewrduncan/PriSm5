@@ -948,7 +948,7 @@ impl Backend for Composite {
                 Side::Native => match self.submit_native(q, &piece, &after) {
                     Ok((t, receipt)) => {
                         // (What ran natively in this flip: `flipvk`.)
-                        crate::gpu::flipvk::native(piece.work().iter().filter(|w| matches!(w.node.op, Op::Dispatch(_))).count() as u64);
+                        crate::gpu::flipvk::native_dispatches(piece.work().iter().filter(|w| matches!(w.node.op, Op::Dispatch(_))).count() as u64);
                         (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r)))
                     }
                     Err(NativePieceError::Terminal(error)) => {

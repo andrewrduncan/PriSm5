@@ -5,9 +5,8 @@
 //! At each guest flip, the Vulkan recorder's guest work since the previous flip: dispatches
 //! (`exec::EXECUTED`), draws (`exec::draw::DRAWN`), GPU DMA (`Cp::gpu_dma`), the batches' fills,
 //! CP writes and timestamps (`Exec`'s batch ops), fast clears and block / depth copies. A flip
-//! whose sum is 0 had none. Native work (Composite's native pieces, and whatever other native
-//! paths report through [`native`]) is counted alongside, so an idle flip (no work either way)
-//! is told apart from a native one.
+//! whose sum is 0 had none of the measured work. The census is partial while some guest transfer
+//! recording paths remain uncounted. Native dispatches and replaced draws are counted separately.
 //!
 //! Logged: the first flip with no Vulkan guest work (and its native work), each new per-flip
 //! minimum with its breakdown and the programs Vulkan recorded in it, and a summary every 600
@@ -23,10 +22,15 @@ static FILLS: AtomicU64 = AtomicU64::new(0);
 static CP_WRITES: AtomicU64 = AtomicU64::new(0);
 static TIMESTAMPS: AtomicU64 = AtomicU64::new(0);
 /// Native items (Composite native pieces and other native paths).
-static NATIVE: AtomicU64 = AtomicU64::new(0);
+static NATIVE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// The kinds, in log order.
-const KINDS: [&str; 9] = ["dispatches", "draws", "dma", "fills", "cp_writes", "timestamps", "fast_clears", "copies", "native"];
+const VULKAN_KINDS: usize = 8;
+const KINDS: [&str; VULKAN_KINDS + 2] = [
+    "dispatches", "draws", "dma", "fills", "cp_writes", "timestamps", "fast_clears", "copies",
+    "native_dispatches", "native_draws",
+];
 
 fn snapshot() -> [u64; KINDS.len()] {
     use super::exec;
@@ -39,13 +43,14 @@ fn snapshot() -> [u64; KINDS.len()] {
         TIMESTAMPS.load(Relaxed),
         exec::FAST_CLEARS.load(Relaxed),
         exec::BLOCK_COPIES.load(Relaxed) + exec::BLOCK_TAIL_COPIES.load(Relaxed) + exec::DEPTH_COPIES.load(Relaxed),
-        NATIVE.load(Relaxed),
+        NATIVE_DISPATCHES.load(Relaxed),
+        NATIVE_DRAWS.load(Relaxed),
     ]
 }
 
-/// The Vulkan guest items of a per-flip delta (everything but `native`).
+/// The measured Vulkan guest items of a per-flip delta.
 fn vulkan_items(d: &[u64; KINDS.len()]) -> u64 {
-    d[..KINDS.len() - 1].iter().sum()
+    d[..VULKAN_KINDS].iter().sum()
 }
 
 struct State {
@@ -87,9 +92,14 @@ pub(in crate::gpu) fn batch(shaders: &[u64], fills: u64, cp_writes: u64, timesta
     }
 }
 
-/// `n` native items ran (Composite's native pieces; other native paths may report theirs).
-pub fn native(n: u64) {
-    NATIVE.fetch_add(n, Relaxed);
+/// Composite submitted `n` native dispatches.
+pub(super) fn native_dispatches(n: u64) {
+    NATIVE_DISPATCHES.fetch_add(n, Relaxed);
+}
+
+/// Synchronous native graphics replaced one draw.
+pub(crate) fn native_draw() {
+    NATIVE_DRAWS.fetch_add(1, Relaxed);
 }
 
 fn breakdown(d: &[u64; KINDS.len()]) -> String {
@@ -116,28 +126,28 @@ pub(in crate::gpu) fn flip(n: u64) {
     let mut progs = std::mem::take(&mut s.programs);
     s.flips += 1;
     let items = vulkan_items(&d);
-    let native = d[KINDS.len() - 1];
+    let [native_dispatches, native_draws] = [d[VULKAN_KINDS], d[VULKAN_KINDS + 1]];
     if items == 0 {
         s.zero += 1;
-        if native != 0 {
+        if native_dispatches != 0 || native_draws != 0 {
             s.zero_native += 1;
             if s.zero_native == 1 {
-                crate::info!("flipvk: FIRST FLIP WITH NO VULKAN GUEST WORK AND NATIVE WORK: flip {n} ({native} native items)");
+                crate::info!("flipvk PARTIAL count: first zero-measured Vulkan candidate, flip {n} ({native_draws} native draws, {native_dispatches} native dispatches)");
             }
         } else if s.zero == 1 {
-            crate::info!("flipvk: first flip with no Vulkan guest work: flip {n} (no native work either: idle)");
+            crate::info!("flipvk PARTIAL count: first flip with zero measured Vulkan items and no native work: flip {n}");
         }
     }
     let new_min = s.min.is_none_or(|(m, _)| items < m);
     if new_min {
         s.min = Some((items, n));
-        crate::info!("flipvk: new per-flip minimum: flip {n}, {items} Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
+        crate::info!("flipvk PARTIAL count: new per-flip minimum: flip {n}, {items} measured Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
     } else if log_every() {
-        crate::info!("flipvk: flip {n}: {items} Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
+        crate::info!("flipvk PARTIAL count: flip {n}: {items} measured Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
     }
     if s.flips % 600 == 0 {
         let (m, at) = s.min.unwrap_or((0, 0));
-        crate::info!("flipvk: {} flips, {} with no Vulkan guest work ({} of them with native work); minimum {m} at flip {at}", s.flips, s.zero, s.zero_native);
+        crate::info!("flipvk PARTIAL count: {} flips, {} with zero measured Vulkan items ({} of them with native work); minimum {m} at flip {at}", s.flips, s.zero, s.zero_native);
     }
 }
 
@@ -148,12 +158,13 @@ mod tests {
     #[test]
     fn native_is_not_a_vulkan_item() {
         let mut d = [0u64; KINDS.len()];
-        d[KINDS.len() - 1] = 7;
+        d[VULKAN_KINDS] = 7;
+        d[VULKAN_KINDS + 1] = 2;
         assert_eq!(vulkan_items(&d), 0);
         d[1] = 2;
         d[3] = 1;
         assert_eq!(vulkan_items(&d), 3);
-        assert_eq!(breakdown(&d), "draws 2, fills 1, native 7");
+        assert_eq!(breakdown(&d), "draws 2, fills 1, native_dispatches 7, native_draws 2");
     }
 
     #[test]
