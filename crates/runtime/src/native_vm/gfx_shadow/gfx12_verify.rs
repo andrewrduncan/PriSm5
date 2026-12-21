@@ -2,7 +2,7 @@
 
 use super::*;
 use backend_amd::pm4::gfx::{flush_cb_gfx12, preamble_gfx12};
-use backend_amd::pm4::gfx12_state::{LinearColor, preallocated_state};
+use backend_amd::pm4::gfx12_state::{ColorLayout, ColorTarget, preallocated_state};
 use backend_amd::queue::{ImportedBuf, ImportedSyncobj};
 use crate::gpu::{hal, images, tiling};
 use std::io::Write;
@@ -205,7 +205,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if size > buf.size {
             return Err("GFX12 colour plane exceeds imported allocation".into());
         }
-        let state = preallocated_state(&d.regs, LinearColor { va: buf.va, width: w, height: h },
+        let state = preallocated_state(&d.regs, ColorTarget { va: buf.va, width: w, height: h, layout: ColorLayout::Linear },
             &es_p, &ps_p, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
         let mut ib = Ib::new(true);
         let scratch = if let Some(root) = &root {

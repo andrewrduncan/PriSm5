@@ -1910,7 +1910,7 @@ fn gfx12_des_draw_8917_optimal() {
 
 fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
     use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
-        gfx12_state::{preallocated_state, LinearColor}, reemit::{self, Program}};
+        gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}};
     let es = std::fs::read(std::env::var("DES8917_ES").expect("exact ES file")).unwrap();
     let ps = std::fs::read(std::env::var("DES8917_PS").expect("exact PS file")).unwrap();
     assert_eq!(es.len(), 280);
@@ -1973,16 +1973,11 @@ fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
     } else {
         6
     };
-    let target = LinearColor { va: optimal_colour.as_ref().map_or(rt.va, |c| c.import.va), width: 1920, height: 540 };
+    let target = ColorTarget { va: optimal_colour.as_ref().map_or(rt.va, |c| c.import.va), width: 1920, height: 540,
+        layout: if optimal { ColorLayout::Optimal64Kb } else { ColorLayout::Linear } };
     let es_program = Program { va: code.va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: es_user.to_vec() };
     let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_user.to_vec() };
-    let mut state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
-    if optimal {
-        // Only these two state words change in the exact stock optimal-image
-        // capture relative to the linear render-target capture.
-        assert_eq!(state.regs.insert(0x28c70, 0x10000044), Some(0x10000004));
-        assert_eq!(state.regs.insert(0x28c7c, 0x01018000), Some(0x01000000));
-    }
+    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
     preamble_gfx12(&mut packets, code.va, table, ring.va);
     state.emit(&mut packets);
     packets.draw_auto(count, 1);
