@@ -125,6 +125,12 @@ pub fn snapshot() -> Trip {
     Trip { stalled, others: Vec::new() }
 }
 
+/// `step`, except that a lost (kernel-reset) context trips at once.
+pub fn verdict(prev: Option<Seen>, submitted: u64, completed: u64, lost: bool, now: Instant, limit: Duration) -> (Seen, bool) {
+    let (s, stall) = step(prev, submitted, completed, now, limit);
+    (s, stall || lost)
+}
+
 /// Starts the watchdog thread: `limit` without timeline progress, checked every `period`.
 /// `on_trip` runs once, on the watchdog thread, after submissions were stopped.
 pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + Send>) {
@@ -144,13 +150,14 @@ pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + 
                 for q in &queues {
                     let h = q.handle.lock().unwrap();
                     let Some(h) = h.as_ref() else { continue };
-                    if h.lost().is_some() {
-                        continue;
-                    }
+                    // The kernel's job timeout (about 2 s on gfx11) resets a hung context before
+                    // our limit, so a hang usually shows first as a lost context. Nothing on it
+                    // completes again: trip at once (the evo's first runs hung silently there).
+                    let lost = h.lost().is_some();
                     let submitted = q.submitted.load(Acquire);
                     let completed = h.point();
                     let i = seen.iter().position(|s| s.0 == q.id);
-                    let (s, stall) = step(i.map(|i| seen[i].1), submitted, completed, now, limit);
+                    let (s, stall) = verdict(i.map(|i| seen[i].1), submitted, completed, lost, now, limit);
                     match i {
                         Some(i) => seen[i].1 = s,
                         None => seen.push((q.id, s)),
@@ -272,6 +279,18 @@ mod tests {
         let t = dump_text(&st);
         assert!(t.contains("IB seq 8 (RUNNING (stalled here))"), "{t}");
         assert!(t.contains("IB seq 9 (queued)"), "{t}");
+    }
+
+
+    #[test]
+    fn a_lost_context_trips_at_once() {
+        let t = Instant::now();
+        let limit = Duration::from_secs(3);
+        // Pending work, first sample: not yet a stall unless the kernel already reset the context.
+        assert!(!verdict(None, 5, 4, false, t, limit).1);
+        assert!(verdict(None, 5, 4, true, t, limit).1);
+        // Idle but lost: still a trip (nothing completes on it again).
+        assert!(verdict(None, 4, 4, true, t, limit).1);
     }
 
 }
