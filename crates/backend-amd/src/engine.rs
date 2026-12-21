@@ -411,6 +411,12 @@ impl NativeBackend {
         self.host.refuse(reason)
     }
 
+    /// The whole process runs on this backend (no Vulkan guest work): guest memory and images
+    /// are native-owned, so guest image layouts pass through unchanged (`rdna::reenc::set_native_owned`).
+    pub fn set_standalone(&self) {
+        rdna::reenc::set_native_owned(true);
+    }
+
     /// A mapping made before the backend existed (the runtime's snapshot at selection).
     pub fn map_existing(&self, start: u64, size: u64, backing: Backing, offset: u64) {
         self.queues.vm().mapped(start, size, Some((section(backing), offset)), || sync::TicketSet::EMPTY);

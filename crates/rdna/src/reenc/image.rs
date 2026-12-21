@@ -32,8 +32,22 @@ fn host_image_format(guest: u16) -> Option<u32> {
     }
 }
 
+/// Native-owned memory (the standalone native backend, overhaul): only the host GPU writes and
+/// reads guest images, so the guest's swizzle mode, array/pitch and compression fields pass
+/// through unchanged and stay self-consistent. Images the guest CPU wrote in a swizzle the two
+/// generations lay out differently will look wrong; that is accepted for now.
+static NATIVE_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_native_owned(on: bool) {
+    NATIVE_OWNED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_owned() -> bool {
+    NATIVE_OWNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn image_user(i: &Inst) -> bool {
-    i.enc == Enc::Mimg && i.mimg_dim() == 1 && i.base_name().is_some_and(|name| {
+    i.enc == Enc::Mimg && (i.mimg_dim() == 1 || native_owned()) && i.base_name().is_some_and(|name| {
         name.starts_with("image_load") || name.starts_with("image_store") ||
         name.starts_with("image_sample") || name.starts_with("image_gather4") ||
         matches!(name, "image_get_lod" | "image_get_resinfo" | "image_atomic_or")
@@ -68,8 +82,8 @@ pub fn linear_image_uses(
         };
         // TYPE=2D, SW_MODE=linear, no array/pitch overrides, PRT or LOD counter,
         // cache overrides, sample pattern, or write/read compression.
-        if words[3] >> 28 != 9 || words[3] & (31 << 20) != 0 || words[4] != 0 ||
-            words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0 {
+        if !native_owned() && (words[3] >> 28 != 9 || words[3] & (31 << 20) != 0 || words[4] != 0 ||
+            words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0) {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout", i.pc)));
         }
         let guest_format = ((words[1] >> 20) & 0x1ff) as u16;

@@ -106,6 +106,28 @@ impl DisplayReadback {
 }
 
 pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
+    // The native backend: the display buffer is in guest memory (linear only for now).
+    if super::backend::native() {
+        let (_, attr) = (0..16)
+            .find_map(|i| crate::hle::libs::videoout::display_buffer(i).filter(|(b, _)| b.addr == buffer))
+            .ok_or("not a registered display buffer")?;
+        if attr.tiling != 0 {
+            return Err(format!("tiled display buffer (tiling {}) is not read back natively yet", attr.tiling));
+        }
+        let (width, height, pitch) = (attr.width, attr.height, attr.pitch.max(attr.width));
+        let bytes = pitch as usize * height as usize * 4;
+        if bytes == 0 || !super::cp::guest_readable(buffer, bytes as u64) {
+            return Err("display buffer is not readable guest memory".into());
+        }
+        // SAFETY: readable guest memory of the buffer's registered extent.
+        let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, bytes) };
+        let mut raw = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in src.chunks_exact(pitch as usize * 4) {
+            raw.extend_from_slice(&row[..width as usize * 4]);
+        }
+        let format = if (attr.pixel_format >> 32) & 0xFFFF != 0 { hal::Format::A2B10G10R10_UNORM_PACK32 } else { hal::Format::R8G8B8A8_UNORM };
+        return Ok(DisplayReadback { raw, format, width, height });
+    }
     if !ready() || !super::exec::enabled() {
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
     }

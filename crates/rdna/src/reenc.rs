@@ -19,7 +19,7 @@ use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
-pub use image::{linear_image_uses, TsharpUse};
+pub use image::{linear_image_uses, native_owned, set_native_owned, TsharpUse};
 #[cfg(target_os = "linux")]
 mod llvm_listing;
 #[cfg(target_os = "linux")]
