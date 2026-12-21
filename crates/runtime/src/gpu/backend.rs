@@ -81,6 +81,24 @@ macro_rules! on_backend {
 }
 pub(crate) use on_backend;
 
+/// `on_backend!` for the memory manager's notifications about copies, imports and held writes.
+/// (The `metal-native` build answers them from the shared trackers whatever is installed, as it
+/// always has.)
+macro_rules! on_memory {
+    ($b:ident => $e:expr) => {{
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
+        {
+            let $b = $crate::gpu::backend::vulkan();
+            $e
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+        {
+            $crate::gpu::backend::on_backend!($b => $e)
+        }
+    }};
+}
+pub(crate) use on_memory;
+
 /// Whether the native backend runs this process.
 pub fn native() -> bool {
     ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
@@ -142,6 +160,33 @@ impl Backend for VulkanBackend {
         super::resident::host_write_end(range.start, range.size);
         super::fe2::host_write_end(range.start, range.size);
     }
+
+    fn remapped(&self, range: GuestRange, kind: RemapKind) {
+        use super::track;
+        track::remapped(range.start, range.size, match kind {
+            RemapKind::Commit => track::REMAP_COMMIT,
+            RemapKind::Decommit => track::REMAP_DECOMMIT,
+            RemapKind::Protect => track::REMAP_PROTECT,
+        });
+    }
+
+    fn imports(&self, range: GuestRange) -> bool { super::imports_may_cover(range.start, range.size) }
+
+    fn reusing(&self, range: GuestRange, backing: Backing, offset: u64) {
+        dmempool::mapped_over_gpu_writes(range.start, range.size, backing == Backing::Direct, offset);
+    }
+
+    fn unmapped(&self, range: GuestRange) { dmempool::unmapped(range.start, range.start + range.size); }
+
+    fn before_host_access(&self, range: GuestRange) { super::resident::release_range(range.start, range.size); }
+
+    fn release_held(&self, range: GuestRange) { super::fe2::c4_release_sync(range.start, range.size, false); }
+
+    fn drop_held(&self, range: GuestRange) { super::fe2::c4_drop_sync(range.start, range.size); }
+
+    fn unprotect_for_host(&self, range: GuestRange) { super::resident::disarm_for_host(range.start, range.size); }
+
+    fn host_wrote_pages(&self, pages: &[u64]) { super::zk::cpu_written(pages); }
 
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
         self.queue(q).lock().begin_work_submission(index, submitted_at);

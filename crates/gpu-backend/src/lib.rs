@@ -118,6 +118,10 @@ pub struct GuestRange { pub start: u64, pub size: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing { Direct, Anonymous }
 
+/// What the memory manager did to a mapping (`Backend::remapped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemapKind { Commit, Decommit, Protect }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingKind { Reserved, Direct, Flexible, Module, Internal }
 
@@ -191,6 +195,33 @@ pub trait Backend: Send + Sync {
     /// Unfinished work that uses the mapping of `range`: an unmap, remap or protection change of
     /// it waits for these tickets first. Called with the mapping table locked; must not take it.
     fn mapping_tickets(&self, _range: GuestRange) -> TicketSet { TicketSet::default() }
+    // Guest memory a backend keeps copies of, imports, or holds writes to. The memory manager
+    // calls these around its own work on a range; a backend that reads and writes guest memory
+    // in place needs none of them, which is what the defaults say.
+
+    /// The mapping or protection of `range` changed.
+    fn remapped(&self, _range: GuestRange, _kind: RemapKind) {}
+    /// Whether the host pages of `range` are imported or pinned: they are not given back to the
+    /// system while they are.
+    fn imports(&self, _range: GuestRange) -> bool { false }
+    /// `range` is about to be mapped over section pages at `offset` that work submitted through
+    /// an earlier mapping may still write.
+    fn reusing(&self, _range: GuestRange, _backing: Backing, _offset: u64) {}
+    /// The mapping of `range` is gone (`unmapping` came before).
+    fn unmapped(&self, _range: GuestRange) {}
+    /// The host is about to read or write `range`: guest memory holds its latest contents when
+    /// this returns.
+    fn before_host_access(&self, _range: GuestRange) {}
+    /// Writes held back over `range` are put into guest memory before this returns.
+    fn release_held(&self, _range: GuestRange) {}
+    /// Writes held back over `range` are dropped: its pages are about to be decommitted.
+    fn drop_held(&self, _range: GuestRange) {}
+    /// A kernel write into `range` failed on pages this backend protects: they are made
+    /// writable before it is tried again.
+    fn unprotect_for_host(&self, _range: GuestRange) {}
+    /// Pages the write watch found written by the CPU.
+    fn host_wrote_pages(&self, _pages: &[u64]) {}
+
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);
