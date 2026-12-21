@@ -8745,6 +8745,13 @@ fn fixes_open() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FIXES_OPEN").ok().as_deref() != Some("0"))
 }
 
+/// Dry sampled lookup must not ask another executor to submit, or wait
+/// while holding the image cache guard. A busy fixes list cannot prove a hit.
+pub(crate) fn image_fixes_pending(keys: &[super::images::ImageKey]) -> bool {
+    OPEN_FIXES_N.load(Ordering::SeqCst) != 0
+        && OPEN_FIXES.try_lock().is_none_or(|fixes| fixes.iter().any(|(key, _)| keys.contains(key)))
+}
+
 /// Whether `fixes` holds one of `keys` of another executor than the one whose request is `mine`;
 /// that executor is asked to submit.
 fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
@@ -11346,6 +11353,9 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     } else {
         drop(sq);
         if let Some(s) = submit(seq) {
+            #[cfg(target_os = "linux")]
+            super::vk::image_export::submitting(|| submit_specs(vec![(seq, s)]));
+            #[cfg(not(target_os = "linux"))]
             submit_specs(vec![(seq, s)]);
         }
         note_submitted(seq);
@@ -11460,6 +11470,9 @@ fn submitter_thread() {
         }
         super::timeline::end("vk submit", prepare_mark, || "prepare submit jobs".into());
         let call_mark = super::timeline::mark();
+        #[cfg(target_os = "linux")]
+        super::vk::image_export::submitting(|| submit_specs(specs));
+        #[cfg(not(target_os = "linux"))]
         submit_specs(specs);
         super::timeline::end("vk submit", call_mark, || "submit specs".into());
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });

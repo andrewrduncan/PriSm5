@@ -14,7 +14,43 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LINEAR: AtomicU64 = AtomicU64::new(0);
 
 pub fn active() -> bool { ACTIVE.load(Acquire) }
-pub fn set_active(value: bool) { ACTIVE.store(value, Release); }
+
+/// (active, submitting): a guarded native handoff and a Vulkan submission exclude each other.
+/// Other executors' batches reach the submitter thread at any time; one submitted inside a
+/// handoff would run against images released to the native queue.
+static GATE: parking_lot::Mutex<(bool, bool)> = parking_lot::Mutex::new((false, false));
+static GATE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Starting a handoff waits for a submission in progress; ending one lets the submitter go on.
+pub fn set_active(value: bool) {
+    let mut g = GATE.lock();
+    while value && g.1 {
+        GATE_CV.wait(&mut g);
+    }
+    g.0 = value;
+    ACTIVE.store(value, Release);
+    GATE_CV.notify_all();
+}
+
+/// The submitter thread's submission, outside any handoff.
+pub fn submitting<R>(f: impl FnOnce() -> R) -> R {
+    {
+        let mut g = GATE.lock();
+        while g.0 {
+            GATE_CV.wait(&mut g);
+        }
+        g.1 = true;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            GATE.lock().1 = false;
+            GATE_CV.notify_all();
+        }
+    }
+    let _done = Done;
+    f()
+}
 
 pub(super) fn device_extensions(instance: &ash::Instance, pdev: vk::PhysicalDevice, vendor: u32, has: &dyn Fn(&CStr) -> bool, enabled: &mut Vec<*const c_char>) -> bool {
     if vendor != 0x1002 || std::env::var("DS_IMAGE_EXPORT").ok().as_deref() != Some("1") {
