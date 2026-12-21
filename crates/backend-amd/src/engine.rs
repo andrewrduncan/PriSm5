@@ -738,13 +738,22 @@ fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<
         let Some(&(index, _)) = plan.inst_res.get(&instruction.pc) else { continue; };
         if plan.resources.get(index).is_none_or(|r| r.kind != ResKind::Buffer) { continue; }
         let plain = instruction.enc == rdna::Enc::Mubuf && !instruction.buf_idxen()
-            && instruction.base_name().is_some_and(|name| name.starts_with("buffer_load_") || name.starts_with("buffer_store_"));
+            && matches!(instruction.base_name(), Some(
+                "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4"
+                | "buffer_store_dword" | "buffer_store_dwordx2" | "buffer_store_dwordx3" | "buffer_store_dwordx4"
+                | "buffer_load_sbyte" | "buffer_load_ubyte" | "buffer_load_sshort" | "buffer_load_ushort"
+                | "buffer_load_sbyte_d16" | "buffer_load_sbyte_d16_hi"
+                | "buffer_load_ubyte_d16" | "buffer_load_ubyte_d16_hi"
+                | "buffer_load_short_d16" | "buffer_load_short_d16_hi"
+                | "buffer_store_byte" | "buffer_store_byte_d16_hi"
+                | "buffer_store_short" | "buffer_store_short_d16_hi"
+            ));
         bounded[index] = Some(bounded[index].unwrap_or(true) && plain);
     }
     bounded.into_iter().map(|proof| proof.unwrap_or(false)).collect()
 }
 
-/// The exact raw extent or the reason that it cannot be declared from this snapshot.
+/// A conservative raw extent or the reason that it cannot be declared from this snapshot.
 fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buffer: bool) -> Result<(u64, u64), &'static str> {
     match (r.kind, d) {
         (ResKind::Buffer, _) if r.runtime || r.open || r.picked => Err("buffer resource is dynamic or open"),
@@ -762,7 +771,9 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
             let bytes = w2 as u64;
             if base == 0 { return Err("buffer base is null"); }
             if bytes == 0 { return Err("buffer extent is zero"); }
-            Ok((base, bytes))
+            // Allow for a dword component starting at the last in-range
+            // byte until both generations prove full-width range checking.
+            Ok((base, bytes + u64::from(u32::BITS / 8 - 1)))
         }
         (ResKind::Buffer, _) => Err("buffer descriptor is unresolved"),
         (ResKind::Global, _) if r.written => Err("global write extent is unproved"),
@@ -1278,7 +1289,7 @@ mod access_tests {
         let raw = Some(vec![0x2345_6000, 0x1, 0x100, 0x30014204]);
         let strided = Some(vec![0x8000_0000, 0x2 | 16 << 16, 8, 0x30014204]);
         let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None], &[true, true, false]);
-        assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x100)]));
+        assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x103)]));
         assert_eq!(a.writes, None);
     }
 
@@ -1303,13 +1314,33 @@ mod access_tests {
         assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
         let raw = [Some(rdna::conformance::raw_buffer(0x1000, 64).to_vec())];
         assert_eq!(access(&plan.resources().resources, &raw, &[false]).writes, None);
+
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+    }
+
+    #[test]
+    fn unaligned_raw_tail_is_in_both_access_sets() {
+        let buffer = res(ResKind::Buffer, true, true);
+        for count in [61, 62, 63, 64, u32::MAX] {
+            let view = Some(vec![0x1000, 0, count, 0x30014204]);
+            let a = access(std::slice::from_ref(&buffer), &[view], &[true]);
+            let extent = Some(vec![(0x1000, u64::from(count) + 3)]);
+            assert_eq!(a.reads, extent);
+            assert_eq!(a.writes, extent);
+        }
     }
 
     #[test]
     fn unknown_raw_read_causes_match_extent_admission() {
         let buffer = res(ResKind::Buffer, true, false);
         let view = [0x1000, 0, 64, 0x30014204];
-        assert_eq!(resource_extent(&buffer, Some(&view), true), Ok((0x1000, 64)));
+        assert_eq!(resource_extent(&buffer, Some(&view), true), Ok((0x1000, 67)));
         assert_eq!(resource_extent(&buffer, Some(&view), false), Err("buffer instruction addressing is unproved"));
         assert_eq!(resource_extent(&buffer, None, true), Err("buffer descriptor is unresolved"));
         assert_eq!(resource_extent(&buffer, Some(&[0, 0, 16, 0x30014204]), true), Err("buffer base is null"));
