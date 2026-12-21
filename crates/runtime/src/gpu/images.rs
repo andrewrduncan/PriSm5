@@ -15970,6 +15970,11 @@ mod export_lease_tests {
             .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend))], None) }.unwrap()[0];
         let mut guard = native_colour_verify_guard(target).unwrap();
         let im = guard.as_mut().unwrap();
+        // The normal translated attachment lookup must select this very image.
+        // Native verification keeps its original token across that lookup.
+        let translated_target = im.target(&surface).unwrap();
+        assert_eq!(translated_target.key, target.key);
+        assert_eq!(translated_target.image, target.image);
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image).view_type(vk::ImageViewType::TYPE_2D)
             .format(formats[0]).subresource_range(range), None) }.unwrap();
