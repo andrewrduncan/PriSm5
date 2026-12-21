@@ -85,18 +85,48 @@ pub fn dcc_r_x_2d_layout(
 /// deliberately no default: guest pipe topology is not inferred from a host GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DccGuestTopology {
-    pub pipes_log2: u32,
-    pub interleave_log2: u32,
+    pipes_log2: u32,
+    interleave_log2: u32,
+}
+
+impl DccGuestTopology {
+    /// Decode an independently established non-RB+ guest GB_ADDR_CONFIG.
+    /// A host register or the texture-detiling default is not guest evidence.
+    pub fn from_guest_non_rb_plus_addr_config(addr_config: u32) -> Option<Self> {
+        let pipes_log2 = addr_config & 7;
+        let interleave_log2 = 8 + ((addr_config >> 3) & 7);
+        (pipes_log2 <= 6 && interleave_log2 <= 11).then_some(Self { pipes_log2, interleave_log2 })
+    }
+}
+
+/// Exact tiled metadata layout of one proven colour attachment binding.
+/// Identity fields are held private to prevent a T# caller from fabricating
+/// a proof from an unrelated attachment of equal element size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DccTiledProof {
+    data_base: u64,
+    metadata_base: u64,
+    format: super::hal::Format,
+    width: u32,
+    height: u32,
+    pipe_aligned: bool,
+    topology: DccGuestTopology,
+    layout: Dcc2dLayout,
+}
+
+impl DccTiledProof {
+    pub fn metadata_base(&self) -> u64 { self.metadata_base }
+    pub fn layout(&self) -> Dcc2dLayout { self.layout }
 }
 
 /// Decode the colour attachment's DCC layout directly from the effective
-/// guest register words. Unsupported resource classes or compression block
-/// sizes refuse. The caller associates the result with that exact metadata
-/// binding and verifies the complete mapped allocation.
+/// guest register words and their decoded data/metadata addresses. Unsupported
+/// classes refuse. The cache must invalidate this proof when the exact
+/// metadata binding changes, and separately verify the mapped allocation.
 pub fn dcc_layout_from_color_regs(
-    info: u32, attrib: u32, attrib2: u32, attrib3: u32, view: u32,
-    dcc_control: u32, topology: DccGuestTopology,
-) -> Option<Dcc2dLayout> {
+    data_base: u64, metadata_base: u64, info: u32, attrib: u32, attrib2: u32,
+    attrib3: u32, view: u32, dcc_control: u32, topology: DccGuestTopology,
+) -> Option<DccTiledProof> {
     // CB_COLOR_INFO.DCC_ENABLE; no multisampling, arrays, mip levels or
     // linear metadata. CB_COLOR_ATTRIB3 selects SW_64K_R_X and 2D.
     if info & (1 << 28) == 0 || attrib & (0x1f << 12) != 0
@@ -113,30 +143,40 @@ pub fn dcc_layout_from_color_regs(
     }
     let width = ((attrib2 >> 14) & 0x3fff) + 1;
     let height = (attrib2 & 0x3fff) + 1;
-    dcc_r_x_2d_layout(width, height, bytes.trailing_zeros(), attrib3 & (1 << 30) != 0,
-        topology.pipes_log2, topology.interleave_log2)
+    let pipe_aligned = attrib3 & (1 << 30) != 0;
+    let layout = dcc_r_x_2d_layout(width, height, bytes.trailing_zeros(), pipe_aligned,
+        topology.pipes_log2, topology.interleave_log2)?;
+    if data_base == 0 || data_base % 65536 != 0 || metadata_base == 0 || metadata_base % layout.block_bytes != 0
+        || metadata_base.checked_add(layout.bytes).is_none() {
+        return None;
+    }
+    Some(DccTiledProof { data_base, metadata_base, format, width, height, pipe_aligned, topology, layout })
 }
 
 /// Decode the same DCC class for a sampled/storage T# (one mip and array
 /// slice). The T# encodes compression and pipe alignment, but has no
-/// META_LINEAR bit. The caller must prove tiled metadata separately for the
-/// exact binding, e.g. from a qualified colour attachment; fail closed if
-/// the only observation is an unqualified metadata fill.
+/// META_LINEAR bit. Require the exact, still-current tiled colour binding
+/// from the cache; a T# alone or an unqualified fill cannot establish it.
 pub fn dcc_layout_from_tsharp(
-    t: &super::desc::Tsharp, format: super::hal::Format,
-    tiled_metadata_proven: bool, topology: DccGuestTopology,
+    t: &super::desc::Tsharp, format: super::hal::Format, proof: &DccTiledProof,
 ) -> Option<Dcc2dLayout> {
     let guest_format = rdna::format::gfx10(t.format)?;
     let bytes = guest_format.bytes();
-    if !tiled_metadata_proven || t.metadata().is_none() || t.ty != 9 || t.sw_mode != 27
-        || t.depth != 1 || t.base_array != 0 || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0
+    let pipe_aligned = t.raw[6] & (1 << 19) != 0;
+    if t.metadata() != Some(proof.metadata_base) || t.base != proof.data_base
+        || t.width != proof.width || t.height != proof.height || pipe_aligned != proof.pipe_aligned
+        || format != proof.format || super::images::vk_format(t.format)? != format
+        || t.ty != 9 || t.sw_mode != 27 || t.depth != 1 || t.base_array != 0
+        || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0
         || (t.raw[6] >> 15) & 3 != 2 || guest_format.block || !bytes.is_power_of_two()
         || format.is_depth() || format.is_compressed() || format.texel_bytes() != bytes
     {
         return None;
     }
-    dcc_r_x_2d_layout(t.width, t.height, bytes.trailing_zeros(), t.raw[6] & (1 << 19) != 0,
-        topology.pipes_log2, topology.interleave_log2)
+    let topology = proof.topology;
+    let layout = dcc_r_x_2d_layout(t.width, t.height, bytes.trailing_zeros(), pipe_aligned,
+        topology.pipes_log2, topology.interleave_log2)?;
+    (layout == proof.layout).then_some(layout)
 }
 
 /// Pattern info table of a thin swizzle mode (non-RB+).
@@ -979,23 +1019,29 @@ mod tests {
 
     #[test]
     fn dcc_register_and_descriptor_layout_agree() {
-        let topology = DccGuestTopology { pipes_log2: 4, interleave_log2: 8 };
-        let cb = |attrib, attrib3, control| dcc_layout_from_color_regs(0x1004_0730, attrib,
+        let topology = DccGuestTopology::from_guest_non_rb_plus_addr_config(4).unwrap();
+        let cb = |attrib, attrib3, control| dcc_layout_from_color_regs(0x382e50000, 0x3ac3f8000, 0x1004_0730, attrib,
             0x03bf_c86f, attrib3, 0, control, topology);
-        let result = cb(0, 0x4dc6_c000, 0x180028).unwrap();
-        assert_eq!(result.bytes, 0x48000);
+        let proof = cb(0, 0x4dc6_c000, 0x180028).unwrap();
+        assert_eq!(proof.layout().bytes, 0x48000);
         assert!(cb(1 << 12, 0x4dc6_c000, 0x180028).is_none());
         assert!(cb(0, 0x4dc6_e000, 0x180028).is_none()); // META_LINEAR
         assert!(cb(0, 0x4dc6_c000, 0x180024).is_none()); // 128B blocks
         let t = super::super::desc::Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf,
             0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
         use super::super::hal::Format;
-        assert_eq!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_SFLOAT, true, topology), Some(result));
-        assert!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_SFLOAT, false, topology).is_none());
-        assert!(dcc_layout_from_tsharp(&t, Format::R8G8B8A8_UNORM, true, topology).is_none());
+        assert_eq!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_SFLOAT, &proof), Some(proof.layout()));
+        assert!(dcc_layout_from_tsharp(&t, Format::R16G16B16A16_UNORM, &proof).is_none());
         let mut invalid = t;
         invalid.max_mip = 1;
-        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, true, topology).is_none());
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
+        invalid = t;
+        invalid.raw[7] += 1;
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
+        invalid = t;
+        invalid.format = 65; // same-size RGBA16 UNORM, not the CB's float format
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
+        assert!(DccGuestTopology::from_guest_non_rb_plus_addr_config(7).is_none());
     }
 
     /// TILING_PROBE=<raw> [TILING_PROBE_WH=1024x512]: a host GPU's render of uvec2(gl_FragCoord.xy) into an
