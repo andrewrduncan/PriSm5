@@ -15,6 +15,8 @@ pub mod device;
 pub mod drm;
 #[cfg(target_os = "linux")]
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod native_images;
 pub mod pm4;
 pub mod program;
 #[cfg(target_os = "linux")]
