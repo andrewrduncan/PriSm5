@@ -105,20 +105,34 @@ impl TypedScratch {
         if self.native.len() != self.before_native.len() {
             return Err("STOP typed native snapshot has unexpected texel size".into());
         }
-        dump(&self.dir, "native.raw", &self.native)?;
         // A typed restore makes the translated oracle start from precisely
         // the same texels as the native draw, regardless of host tiling.
         images::native_colour_restore(self.target, &self.before_native)?;
         let before_translated = images::native_colour_snapshot(self.target)?;
-        dump(&self.dir, "before-translated.raw", &before_translated)?;
         if before_translated != self.before_native {
             return Err("STOP GFX12 typed pre-draw texels differ".into());
         }
+        dump(&self.dir, "native.raw", &self.native)?;
+        dump(&self.dir, "before-translated.raw", &before_translated)?;
         Ok(self.before_native.iter().zip(&self.native).filter(|(a, b)| a != b).count())
     }
 
     fn finish_translated(self, note: &str) -> Result<Comparison, String> {
-        let _mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+        // The translated executor has flushed and no image-cache guard or
+        // external lease is held. A mapping writer for an unrelated allocation
+        // can briefly own the table here; the sentinel is already in the image,
+        // so a pre-submit-style refusal cannot simply fall back. Bound the wait
+        // in case a writer is waiting for work on this executor.
+        let deadline = Instant::now() + std::time::Duration::from_millis(50);
+        let _mapping = loop {
+            if let Some(mapping) = crate::mem::try_mapping_read() {
+                break mapping;
+            }
+            if Instant::now() >= deadline {
+                return Err("STOP guest mappings busy after translated verification".into());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        };
         let translated = match images::native_colour_snapshot(self.target) {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -132,15 +146,17 @@ impl TypedScratch {
         if translated.len() != self.native.len() {
             return Err("STOP GFX12 typed translated snapshot has unexpected texel size".into());
         }
-        if let Err(e) = dump(&self.dir, "translated.raw", &translated) {
+        let diff = translated.iter().zip(&self.native).filter(|(a, b)| a != b).count();
+        let detail = format!("{note}: {diff} of {} bytes differ", translated.len());
+        // Diagnostic I/O must never hide a comparison mismatch.
+        let dumped = dump(&self.dir, "translated.raw", &translated);
+        if diff != 0 { return Err(format!("STOP {detail}")); }
+        if let Err(e) = dumped {
             if !verify_fill() {
                 images::native_colour_restore(self.target, &self.original)?;
             }
             return Ok(Comparison::Dropped(e));
         }
-        let diff = translated.iter().zip(&self.native).filter(|(a, b)| a != b).count();
-        let detail = format!("{note}: {diff} of {} bytes differ", translated.len());
-        if diff != 0 { return Err(format!("STOP {detail}")); }
         Ok(Comparison::Matched(detail))
     }
 }
