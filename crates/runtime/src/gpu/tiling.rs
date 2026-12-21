@@ -1039,7 +1039,14 @@ mod tests {
         invalid = t;
         invalid.raw[7] += 1;
         assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
+        invalid = super::super::desc::Tsharp::decode(&[0x0382e501, 0xc4700000, 0x021bc3bf,
+            0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
         invalid = t;
+        invalid.raw[6] ^= 1 << 19;
+        assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
+        invalid = t;
+        assert_eq!(super::super::images::vk_format(65), Some(Format::R16G16B16A16_UNORM));
         invalid.format = 65; // same-size RGBA16 UNORM, not the CB's float format
         assert!(dcc_layout_from_tsharp(&invalid, Format::R16G16B16A16_SFLOAT, &proof).is_none());
         assert!(DccGuestTopology::from_guest_non_rb_plus_addr_config(7).is_none());
