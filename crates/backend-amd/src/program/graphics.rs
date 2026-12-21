@@ -515,6 +515,23 @@ pub fn validate_gfx11_radv_optimal_bc2d_sampled(
     validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
 }
 
+/// Check a qualified BC 2D allocation's actual 64 KiB D_X RADV
+/// descriptors, with the same format and physical requirements as the
+/// 4 KiB D_X class. This class has separate physical layout qualification;
+/// the mode is never inferred from image dimensions or allocation size.
+pub fn validate_gfx11_radv_optimal_bc2d_sampled_64k(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout<RadvBcFormat>,
+) -> Option<u64> {
+    if !matches!(layout.format, RadvBcFormat::Bc1Unorm | RadvBcFormat::Bc1Srgb | RadvBcFormat::Bc4Unorm | RadvBcFormat::Bc7Unorm | RadvBcFormat::Bc7Srgb) {
+        return None;
+    }
+    let mut format = SampledFormatLayout::blocks(layout.format);
+    format.mode_2d = 26;
+    format.minimum_alignment = 65536;
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
+}
+
 /// Read-only depth-aspect view of a qualified GFX11.5 D32S8 optimal
 /// allocation. Both planes must be dedicated, leased and free of auxiliary
 /// metadata/reinterpretation. The full allocation size is checked using the
@@ -804,6 +821,7 @@ pub fn relocate_gfx12_qualified_rg32uint_storage(
 pub enum QualifiedRadvSampledLayout {
     Gfx11 { layout: RadvSampledLayout, dimension: RadvSampledDimension, tiling: Gfx11SampledTiling },
     Gfx11Bc { layout: RadvSampledLayout<RadvBcFormat> },
+    Gfx11Bc64KiB { layout: RadvSampledLayout<RadvBcFormat> },
     Gfx11Depth { layout: RadvSampledLayout },
     Gfx11UintUnorm { layout: RadvSampledLayout },
     Gfx12 { layout: RadvSampledLayout, tiling: Gfx12Sampled2dTiling },
@@ -823,6 +841,7 @@ pub fn validate_qualified_radv_sampled_view(
     match expected {
         Gfx11 { layout, dimension, tiling } => validate_gfx11_radv_sampled_with_tiling(gfx, descriptor, allocation_descriptor, size, alignment, layout, dimension, tiling),
         Gfx11Bc { layout } => validate_gfx11_radv_optimal_bc2d_sampled(gfx, descriptor, allocation_descriptor, size, alignment, layout),
+        Gfx11Bc64KiB { layout } => validate_gfx11_radv_optimal_bc2d_sampled_64k(gfx, descriptor, allocation_descriptor, size, alignment, layout),
         Gfx11Depth { layout } => validate_gfx11_radv_depth_stencil_sampled(gfx, descriptor, allocation_descriptor, size, alignment, layout),
         Gfx11UintUnorm { layout } => validate_gfx11_radv_uint_unorm_alias(gfx, descriptor, allocation_descriptor, size, alignment, layout),
         Gfx12 { layout, tiling } if gfx.is_gfx12() => validate_gfx12_radv_sampled_2d(descriptor, allocation_descriptor, size, alignment, layout, tiling),
@@ -1306,6 +1325,41 @@ mod tests {
         let mut bad = base;
         bad[3] = (bad[3] & !(31 << 20)) | (27 << 20);
         assert!(validate(bad, bad, 12288, layout).is_none());
+    }
+
+    #[test]
+    fn gfx11_sampled_bc_64k_layout_uses_actual_full_view_and_mip_range() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        for (format, word1, word3, dst_sel, size) in [
+            (RadvBcFormat::Bc1Unorm, 0xc6db0080, 0x91ab0fac, 0xfac, 2_818_048),
+            (RadvBcFormat::Bc1Srgb, 0xc6eb0080, 0x91ab0fac, 0xfac, 2_818_048),
+            (RadvBcFormat::Bc4Unorm, 0xc73b0080, 0x93ab0204, 0x204, 2_818_048),
+            (RadvBcFormat::Bc7Unorm, 0xc79b0080, 0x91ab0fac, 0xfac, 5_636_096),
+            (RadvBcFormat::Bc7Srgb, 0xc7ab0080, 0x91ab0fac, 0xfac, 5_636_096),
+        ] {
+            let base = [0x01002000, word1, 0x01ffc1ff, word3, 0, 0x00400000, 0, 0];
+            let base_bytes = bytes(base);
+            for mip in [0, 3, 11] {
+                let mut sampled = base;
+                sampled[3] |= mip << 12;
+                let sampled_bytes = bytes(sampled);
+                let layout = RadvSampledLayout { format, width: 2048, height: 2048, levels: 12, base_level: mip, level_count: 12 - mip, dst_sel };
+                let expected = QualifiedRadvSampledLayout::Gfx11Bc64KiB { layout };
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 65536, expected).is_some());
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 4096, expected).is_none());
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 65536, QualifiedRadvSampledLayout::Gfx11Bc { layout }).is_none());
+                let va = 0x123456780000;
+                let view = RadvImageView { descriptor: &sampled_bytes, allocation_descriptor: &base_bytes, va, size, alignment: 65536 };
+                let mut relocated = sampled;
+                relocated[0] = (va >> 8) as u32;
+                relocated[1] = (relocated[1] & !0xff) | ((va >> 40) as u32 & 0xff);
+                assert_eq!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, expected), Some(relocated));
+            }
+        }
+        // A non-captured extent with independently computed BC block count.
+        let layout = RadvSampledLayout { format: RadvBcFormat::Bc7Unorm, width: 129, height: 65, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
+        let raw = [0x01002000, 0x07920080, 0x00100020, 0x91a20fac, 0, 0x00400000, 0, 0];
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(raw), &bytes(raw), 65536, 65536, layout).is_some());
     }
 
     #[test]
