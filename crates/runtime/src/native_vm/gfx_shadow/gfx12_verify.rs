@@ -1,4 +1,4 @@
-//! Synchronized verification of the calibrated GFX12 six-vertex colour draw.
+//! Synchronized execution and verification of the calibrated GFX12 six-vertex colour draw.
 
 use super::*;
 use backend_amd::pm4::gfx::{flush_cb_gfx12, preamble_gfx12};
@@ -13,6 +13,41 @@ const FILL: u32 = 0x5a5a_a5a5;
 static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
+static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mutex::new(None);
+
+/// Hash table equality compares all shader inputs, fixed descriptor
+/// snapshots and guest draw registers, including the colour target identity.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CodePair {
+    es: Arc<Vec<u32>>,
+    ps: Arc<Vec<u32>>,
+    es_layout: (u64, u32, u32, u8),
+    ps_layout: (u64, u32, u32, u8),
+    es_buffers: Vec<Option<[u32; 4]>>,
+    ps_buffers: Vec<Option<[u32; 4]>>,
+    es_user: Vec<u32>,
+    ps_user: Vec<u32>,
+    regs: Vec<(u32, u32)>,
+    targets: Vec<(u32, u32, u32, u64, u32)>,
+}
+
+impl CodePair {
+    fn new(d: &DrawIn) -> Self {
+        let layout = |s: &StageIn| (s.launch.code_base, s.launch.rsrc1, s.launch.rsrc2, s.launch.wave);
+        Self {
+            es: d.es.words.clone(),
+            ps: d.ps.words.clone(),
+            es_layout: layout(&d.es),
+            ps_layout: layout(&d.ps),
+            es_buffers: d.es.buffers.clone(),
+            ps_buffers: d.ps.buffers.clone(),
+            es_user: d.es.user.clone(),
+            ps_user: d.ps.user.clone(),
+            regs: d.regs.clone(),
+            targets: d.targets.clone(),
+        }
+    }
+}
 
 struct Scratch {
     save: GpuBuf,
@@ -29,11 +64,19 @@ struct Verify {
     size: u64,
     scratch: Scratch,
     note: String,
+    clean_pair: Option<CodePair>,
+    replay_original: bool,
+    replacement_draw: Option<DrawIn>,
 }
 
 fn verify_n() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn replace_enabled() -> bool {
+    static REPLACE: OnceLock<bool> = OnceLock::new();
+    *REPLACE.get_or_init(|| std::env::var("DS_NATIVE_GFX_GFX12_REPLACE").ok().as_deref() == Some("1"))
 }
 
 fn verify_every() -> u32 {
@@ -55,7 +98,7 @@ pub fn verify_pending() -> bool {
     PENDING.lock().is_some()
 }
 
-pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Result<String, String> {
     let &[(0, info, dims, base, view)] = d.targets.as_slice() else {
         return Err("GFX12 requires one colour target at slot zero".into());
     };
@@ -64,21 +107,54 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
         || d.count != 6 || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
         || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
-        || !d.es.color_only || !d.ps.color_only || verify_n() == 0
+        || !d.es.color_only || !d.ps.color_only
     {
         return Err("GFX12 draw is outside the proved direct RGBA16F class".into());
     }
-    let root = PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?);
-    let verify = {
-        let mut g = VERIFIED.lock();
-        let count = g.get_or_insert_with(Default::default).entry((d.es.launch.code_base, d.ps.launch.code_base, base)).or_insert(0);
-        *count += 1;
-        let k = verify_every();
-        *count % k == 0 && *count / k <= verify_n()
+    let replacement = replace_enabled();
+    if replacement && [&d.es, &d.ps].iter().any(|stage| {
+        stage.images.iter().any(Option::is_some) || stage.samplers.iter().any(Option::is_some)
+    }) {
+        return Err("GFX12 replacement requires only guest buffer descriptors".into());
+    }
+    let pair = replacement.then(|| CodePair::new(d));
+    let root = if let Some(pair) = &pair {
+        // A live replacement is certified by K successful comparisons of
+        // this exact draw in this process. A sentinel comparison is followed
+        // by a real translated replay after the original target is restored.
+        if verify_n() == 0 {
+            return Err("GFX12 replacement requires verification first".into());
+        }
+        let clean = CLEAN_PAIRS.lock().as_ref().and_then(|p| p.get(pair)).copied().unwrap_or(0);
+        if clean >= verify_n() {
+            None
+        } else {
+            Some(PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?))
+        }
+    } else if verify_n() > 0 {
+        let root = PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?);
+        let verify = {
+            let mut g = VERIFIED.lock();
+            let count = g.get_or_insert_with(Default::default).entry((d.es.launch.code_base, d.ps.launch.code_base, base)).or_insert(0);
+            *count += 1;
+            let k = verify_every();
+            *count % k == 0 && *count / k <= verify_n()
+        };
+        if !verify {
+            return Err("GFX12 draw is outside the requested verification window".into());
+        }
+        Some(root)
+    } else {
+        return Err("GFX12 draw requires guarded verification or replacement".into());
     };
-    if !verify || verify_pending() {
+    if expected_backing.is_some() && root.is_some() {
+        return Err("GFX12 same-draw replacement has no certificate".into());
+    }
+    if verify_pending() {
         return Err("GFX12 draw is outside the requested verification window".into());
     }
+    let stage_identity = |stage: &StageIn| format!("{:#x}/{:016x}", stage.launch.code_base, crate::gpu::shaders::hash_words(&stage.words));
+    let identity = format!("ES {} PS {}", stage_identity(&d.es), stage_identity(&d.ps));
     let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
     let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
@@ -91,10 +167,31 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     if mapping.phys_run(base, span).is_none() {
         return Err("guest colour target span is not mapped".into());
     }
+    if replacement {
+        // The graphics census caches code by address. A replacement must still
+        // use the bytes currently mapped for this draw, before native submission.
+        for stage in [&d.es, &d.ps] {
+            let code_base = stage.launch.code_base;
+            let len = (stage.words.len() as u64).checked_mul(4).ok_or("GFX12 shader size overflow")?;
+            let end = code_base.checked_add(len).ok_or("GFX12 shader address overflow")?;
+            if len == 0 || !mapping.find(code_base).is_some_and(|v| {
+                v.prot & crate::mem::PROT_CPU_READ != 0 && end <= v.end()
+            }) {
+                return Err("GFX12 replacement shader is not currently readable".into());
+            }
+            let current = unsafe { std::slice::from_raw_parts(code_base as *const u32, stage.words.len()) };
+            if current != stage.words.as_slice() {
+                return Err("GFX12 replacement shader code changed".into());
+            }
+        }
+    }
     // The cache export owns the colour image through the native work, including
     // the restore, and refuses asynchronous or pending translated use.
     let lease = unsafe { images::export_with_span(base, span) }.ok_or("no exportable colour image")?;
     let prepared = (|| -> Result<_, String> {
+        if expected_backing.is_some_and(|id| id != lease.backing.id) {
+            return Err("GFX12 same-draw colour backing changed".into());
+        }
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format) || lease.backing.modifier != 0
             || lease.backing.offset != 0 || lease.backing.row_pitch != u64::from(w) * b
@@ -110,17 +207,22 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
         let state = preallocated_state(&d.regs, LinearColor { va: buf.va, width: w, height: h },
             &es_p, &ps_p, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
-        let mk = || GpuBuf::new(&m.dev, size.next_multiple_of(1 << 16), false, false);
-        std::fs::create_dir_all(&root).map_err(|e| format!("verify dump directory: {e}"))?;
-        let dir = root.join(format!("{}-{:08}", std::process::id(), NEXT_DUMP.fetch_add(1, Relaxed)));
-        std::fs::create_dir(&dir).map_err(|e| format!("verify dump directory: {e}"))?;
-        let scratch = Scratch { save: mk()?, native: mk()?, before_native: mk()?, before_translated: mk()?, dir };
         let mut ib = Ib::new(true);
-        ib.dma_copy(buf.va, scratch.save.va, size);
-        if verify_fill() {
-            ib.dma_fill(buf.va, size, FILL);
-        }
-        ib.dma_copy(buf.va, scratch.before_native.va, size);
+        let scratch = if let Some(root) = &root {
+            let mk = || GpuBuf::new(&m.dev, size.next_multiple_of(1 << 16), false, false);
+            std::fs::create_dir_all(root).map_err(|e| format!("verify dump directory: {e}"))?;
+            let dir = root.join(format!("{}-{:08}", std::process::id(), NEXT_DUMP.fetch_add(1, Relaxed)));
+            std::fs::create_dir(&dir).map_err(|e| format!("verify dump directory: {e}"))?;
+            let scratch = Scratch { save: mk()?, native: mk()?, before_native: mk()?, before_translated: mk()?, dir };
+            ib.dma_copy(buf.va, scratch.save.va, size);
+            if verify_fill() {
+                ib.dma_fill(buf.va, size, FILL);
+            }
+            ib.dma_copy(buf.va, scratch.before_native.va, size);
+            Some(scratch)
+        } else {
+            None
+        };
         preamble_gfx12(&mut ib, sh.code.va, sh.code.va + 0x20000, sh.ring.va);
         ib.acquire_cache(backend_amd::pm4::CacheInvalidate {
             instruction: sh.code_slots.instruction_invalidate(),
@@ -159,8 +261,12 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         if !matches!(sh.q.wait(t.seq, Duration::from_secs(2)), Ok(true))
             || sh.label.read_u64(0) != n || m.dev.new_fault().is_some()
         {
-            return Err("STOP GFX12 verified draw did not complete cleanly".into());
+            return Err("STOP GFX12 draw did not complete cleanly".into());
         }
+        let Some(scratch) = &scratch else {
+            let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+            return Ok((unsafe { OwnedFd::from_raw_fd(fd) }, t.seq));
+        };
         let mut post = Ib::new(true);
         post.dma_copy(buf.va, scratch.native.va, size);
         if verify_fill() {
@@ -209,19 +315,31 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         crate::gpu::exec::lose_device();
         return Err("STOP colour target remapped during guarded handoff".into());
     }
+    let Some(scratch) = scratch else {
+        return Ok(format!("auto 6x1, target 0 {base:#x}, {identity}"));
+    };
     let len = size as usize;
     let before = unsafe { std::slice::from_raw_parts(scratch.before_native.cpu, len) };
     let after = unsafe { std::slice::from_raw_parts(scratch.native.cpu, len) };
     let changed = before.iter().zip(after).filter(|(x, y)| x != y).count();
-    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed");
-    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone() });
+    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed, {identity}");
+    // A zero-change comparison cannot certify that the shader wrote pixels.
+    let clean_pair = if changed > 0 { pair } else { None };
+    let replay_original = replacement && verify_fill();
+    let replacement_draw = (replay_original && clean_pair.is_some()).then(|| d.clone());
+    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original, replacement_draw });
     Ok(note)
 }
 
 /// Compare the translated draw after the immediate executor has flushed it.
-pub fn verify_after() {
-    let Some(v) = PENDING.lock().take() else { return };
-    let Some(Some(m)) = MIRROR.get() else { return };
+/// Return true only if the original colour image was restored after a
+/// successful sentinel comparison and needs its real translated draw.
+pub fn verify_after() -> bool {
+    let Some(v) = PENDING.lock().take() else { return false };
+    let Some(Some(m)) = MIRROR.get() else {
+        crate::gpu::exec::lose_device();
+        return false;
+    };
     let result = (|| -> Result<String, String> {
         let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
         let mut g = SHADOW.lock();
@@ -295,13 +413,99 @@ pub fn verify_after() {
         Ok(detail)
     })();
     match result {
-        Ok(s) => crate::info!("native gfx verify: {s}"),
+        Ok(s) => {
+            let certified = if let Some(pair) = v.clean_pair {
+                let mut clean = CLEAN_PAIRS.lock();
+                let count = clean.get_or_insert_with(Default::default).entry(pair).or_insert(0);
+                *count += 1;
+                crate::info!("native gfx verify: shader pair certified {count}/{}", verify_n());
+                *count >= verify_n()
+            } else {
+                false
+            };
+            crate::info!("native gfx verify: {s}");
+            // The sentinel draw has finished and the original target was
+            // restored. Execute the same certified draw into that backing
+            // before the guest moves on. A pre-submit refusal falls back to
+            // the real translated replay in the existing CP verify hook.
+            if certified {
+                if let Some(draw) = v.replacement_draw {
+                    let handled = super::replace_with_expected_backing(draw, Some(v.backing_id));
+                    if STOPPED.load(Relaxed) || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                        crate::gpu::exec::lose_device();
+                        return false;
+                    }
+                    if handled {
+                        return false;
+                    }
+                }
+            }
+            v.replay_original
+        }
         Err(e) => {
             STOPPED.store(true, Relaxed);
             // A failed translated verification may leave the diagnostic fill
             // in the image. Stop the translated device as well as native work.
             crate::gpu::exec::lose_device();
             crate::info!("native gfx verify: failed: {e}");
+            false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(stage: GraphicsStage) -> StageIn {
+        StageIn {
+            words: Arc::new(vec![0xbf81_0000]),
+            launch: GraphicsLaunch {
+                code_base: 0x3000_0000,
+                rsrc1: 0x002c_0000,
+                rsrc2: 0,
+                wave: 64,
+                host: NativeGfx::Gfx11,
+                stage,
+            },
+            user: vec![1; 32],
+            buffers: vec![Some([0, 0, 1, 0])],
+            samplers: Vec::new(),
+            images: Vec::new(),
+            color_only: true,
+        }
+    }
+
+    #[test]
+    fn replacement_verification_identity_includes_current_draw_inputs() {
+        let mut draw = DrawIn {
+            regs: vec![(0x2843c, 0x3f80_0000)],
+            es: stage(GraphicsStage::Primitive),
+            ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)],
+            depth: false,
+            count: 6,
+            instances: 1,
+            index: None,
+        };
+        let key = CodePair::new(&draw);
+        assert!(key == CodePair::new(&draw));
+        draw.ps.user[0] = 2;
+        assert!(key != CodePair::new(&draw));
+        draw.ps.user[0] = 1;
+        draw.regs[0].1 = 0x4000_0000;
+        assert!(key != CodePair::new(&draw));
+        draw.regs[0].1 = 0x3f80_0000;
+        draw.targets[0].3 += 0x1000;
+        assert!(key != CodePair::new(&draw));
+        draw.targets[0].3 -= 0x1000;
+        draw.es.buffers[0] = Some([1, 0, 1, 0]);
+        assert!(key != CodePair::new(&draw));
+        draw.es.buffers[0] = Some([0, 0, 1, 0]);
+        draw.es.launch.rsrc1 ^= 1;
+        assert!(key != CodePair::new(&draw));
+        draw.es.launch.rsrc1 ^= 1;
+        draw.es.words = Arc::new(vec![0xbf80_0000]);
+        assert!(key != CodePair::new(&draw));
     }
 }

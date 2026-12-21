@@ -25,6 +25,7 @@ mod gfx12_verify;
 pub use gfx12_verify::{verify_after, verify_pending};
 
 /// One stage's inputs, as the census read them at the draw.
+#[derive(Clone)]
 pub struct StageIn {
     pub words: Arc<Vec<u32>>,
     pub launch: GraphicsLaunch,
@@ -38,6 +39,7 @@ pub struct StageIn {
 
 /// The draw: guest registers (nonzero ctx/SH/UCONFIG), stages, colour targets (index, INFO,
 /// ATTRIB2) and the draw arguments.
+#[derive(Clone)]
 pub struct DrawIn {
     pub regs: Vec<(u32, u32)>,
     pub es: StageIn,
@@ -308,17 +310,24 @@ pub fn replace_wanted() -> bool {
 /// runs): depth or stencil, a colour view, a target without a current exported image, or one
 /// whose size, mips, layers or modifier the native target cannot take.
 pub fn replace(d: DrawIn) -> bool {
+    replace_with_expected_backing(d, None)
+}
+
+fn replace_with_expected_backing(d: DrawIn, expected_backing: Option<u64>) -> bool {
     let Some(Some(m)) = MIRROR.get() else { return false };
     if !replace_wanted() {
         return false;
     }
     let t0 = Instant::now();
     let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
-    let result = if gfx12 { gfx12_verify::run(m, &d) } else { replace_run(m, &d) };
+    if expected_backing.is_some() && !gfx12 {
+        return false;
+    }
+    let result = if gfx12 { gfx12_verify::run(m, &d, expected_backing) } else { replace_run(m, &d) };
     match result {
         Ok(note) => {
             let n = REPLACED.fetch_add(1, Relaxed) + 1;
-            if gfx12 {
+            if gfx12 && verify_pending() {
                 crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
                 false
             } else {

@@ -8104,7 +8104,11 @@ impl Cp {
                             if let Some(e) = self.exec.as_mut() {
                                 e.flush();
                             }
-                            crate::native_vm::gfx_shadow::verify_after();
+                            if crate::native_vm::gfx_shadow::verify_after() {
+                                // The sentinel comparison restored the original colour image.
+                                // Complete the guest's real translated draw before continuing.
+                                self.draw(a);
+                            }
                         }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
