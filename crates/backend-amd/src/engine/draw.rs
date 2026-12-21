@@ -91,13 +91,47 @@ impl NativeBackend {
         }
         let (ps_user, ps_rsrc1, ps_rsrc2) = stage_user(PS);
 
-        let mut s = reemit::State::from_guest(regs.iter().copied()).0;
-        s.set(0xb320, &[(es.1.va >> 8) as u32]); // SPI_SHADER_PGM_LO_ES (HI from the preamble)
-        s.set(0xb228, &[(es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), es_rsrc2]);
-        s.set(0xb230, &es_user);
-        s.set(0xb020, &[(ps.1.va >> 8) as u32, (ps.1.va >> 40) as u32 & 0xff, (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), ps_rsrc2]);
-        s.set(0xb030, &ps_user);
+        let (mut s, report) = reemit::State::from_guest(regs.iter().copied());
+        // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
+        // path proved, and its overlay: colour targets at their guest addresses with the guest
+        // swizzle but no DCC/CMASK/FMASK, and no depth or stencil yet.
+        report.admit(&s).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        let mut targets = [None; 8];
+        for (i, t) in targets.iter_mut().enumerate() {
+            let r = 0x3c * i as u32;
+            let info = read(0x28c70 + r);
+            let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
+            if (info >> 2) & 0x1f != 0 && base != 0 {
+                let attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
+                *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
+            }
+        }
+        let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
+        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
+        s.overlay(&es_p, &ps_p, &targets);
+        // No depth yet: DB_RENDER_CONTROL's depth/stencil clear, copy and RESUMMARIZE (an HTILE
+        // pass with no depth surface hangs the GFX ring, draw 13 of the title) go too.
+        if let Some(v) = s.regs.get_mut(&0x28000) {
+            *v &= !0x1f;
+        }
+        static MAX: OnceLock<u64> = OnceLock::new();
+        let max = *MAX.get_or_init(|| std::env::var("DS_NATIVE_DRAW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
+        if self.graphics.draws.load(Ordering::Relaxed) >= max {
+            return Err("over DS_NATIVE_DRAW_MAX".into());
+        }
 
+        static LOG: OnceLock<bool> = OnceLock::new();
+        if *LOG.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1")) {
+            let n = self.graphics.draws.load(Ordering::Relaxed);
+            let tg: Vec<String> = targets.iter().enumerate().filter_map(|(i, t)| t.map(|t| format!("{i}:{:#x} info {:#x} attrib3 {:#x}", t.va, read(0x28c70 + 0x3c * i as u32), t.attrib3))).collect();
+            eprintln!("native draw {n} at {at:#x}: es {:#x} ps {:#x} count {count} index {index:x?} inst {} prim {:#x} stages {:#x} ps_in {:#x} es ring {:?} targets [{}]",
+                es.1.va, ps.1.va, control.num_instances, read(0x30908), read(0x28b54), read(0x286d8), es.1.ring, tg.join(", "));
+            if n < 32 {
+                let regs: Vec<String> = s.regs.iter().map(|(a, v)| format!("{a:x}={v:x}")).collect();
+                eprintln!("native draw {n} host regs: {}", regs.join(" "));
+            }
+        }
         let mut ib = crate::pm4::Ib::new(false);
         reemit::clear_state(&mut ib);
         preamble_gfx11(&mut ib, es.1.va, ring.va);
