@@ -26,6 +26,7 @@ pub trait Gpu: Send + Sync {
     ) -> Option<gpu_backend::PresentResult> {
         None
     }
+    fn host_wrote(&self, _range: GuestRange) {}
     fn make_current(&self) {}
     fn status(&self, _out: &mut String) {}
     fn shut_down(&self) {}
@@ -40,10 +41,10 @@ pub type Completion = Box<dyn FnOnce() + Send>;
 /// A recorder is owned by one guest queue thread.
 pub trait Recorder {
     fn execute(&mut self, list: &WorkList, nodes: Range<usize>);
-    fn encode_cp(&mut self, guest: &dyn cp::Guest, list: &WorkList, work: &guest_gpu::worklist::Work) -> bool;
+    fn encode_cp(&mut self, guest: &Arc<dyn cp::Guest>, list: &WorkList, work: &guest_gpu::worklist::Work) -> bool;
     fn encode_wait(&mut self, guest: Arc<dyn cp::Guest>, wait: guest_gpu::ir::Wait, stop: Arc<AtomicBool>);
     /// Finish prior work whose results a CPU operation can read.
-    fn synchronize(&mut self);
+    fn synchronize(&mut self, reason: &'static str);
     fn on_complete(&mut self, complete: Completion);
     fn flush(&mut self);
 }
@@ -308,8 +309,15 @@ fn run(
             _ => {
                 flush(&mut span, k, recording.as_mut().map(|(r, _)| &mut **r));
                 if let Some((recorder, _)) = recording.as_mut() {
-                    if !recorder.encode_cp(&*s.guest, list, w) {
-                        recorder.synchronize();
+                    if !recorder.encode_cp(&s.guest, list, w) {
+                        let reason = match w.node.op {
+                            Op::Release(_) => "CPU RELEASE_MEM",
+                            Op::Memory(Memory::Copy { .. }) => "CPU COPY_DATA",
+                            Op::Memory(Memory::Dma(_)) => "CPU DMA_DATA",
+                            Op::Memory(Memory::Write { .. }) => "CPU WRITE_DATA",
+                            _ => "CPU CP effect",
+                        };
+                        recorder.synchronize(reason);
                         run_cp(s, &cp, list, w);
                     }
                 } else {

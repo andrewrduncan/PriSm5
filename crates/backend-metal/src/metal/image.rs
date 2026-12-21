@@ -1,6 +1,8 @@
 use super::*;
 use crate::tiling::{self, Layout};
 use rdna::analysis::{ExprEnv, Prov, Ptr};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::AtomicBool;
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
@@ -9,11 +11,27 @@ type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
 pub(super) struct Cache {
     textures: HashMap<([u32; 8], u64, u32, bool), (Texture, Option<Texture>)>,
     sparse_reads: HashMap<([u32; 8], u32, bool), SparseRead>,
-    staging_bytes: HashMap<u64, Vec<u8>>,
+    resident: HashMap<u64, Arc<Resident>>,
+    transfers: HashMap<(u64, bool), Arc<GpuUpload>>,
+    transfer_bytes: usize,
+    pub(super) residency_hits: u64,
+    pub(super) residency_refills: u64,
+    pub(super) residency_hash_bytes: u64,
+    pub(super) residency_hash_ns: u64,
     argument_tables: HashMap<Vec<u64>, Buffer>,
     detile_pipeline: OnceLock<Option<Pipeline>>,
     sparse_pipeline: OnceLock<Option<Pipeline>>,
     samplers: HashMap<([u32; 4], bool), [Sampler; 2]>,
+}
+
+fn resource_id(texture: &Texture) -> u64 {
+    unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) }
+}
+
+struct Resident {
+    range: Range<u64>,
+    fingerprint: u64,
+    encoded: AtomicBool,
 }
 
 struct SparseRead {
@@ -226,6 +244,7 @@ pub(super) fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
     })
 }
 
+#[derive(Clone)]
 pub(super) struct CopyImage {
     pub(super) texture: Texture,
     pub(super) staging: Texture,
@@ -249,7 +268,7 @@ impl CopyImage {
     pub(super) fn gpu_upload(&self, device: &Device, pipeline: &OnceLock<Option<Pipeline>>) -> Option<Arc<GpuUpload>> {
         let base = &self.layout.mips[self.first];
         let bytes = base.width as usize * base.height as usize * self.bytes * self.slices as usize;
-        if self.clear.is_some() || self.bytes == 12 || bytes < 32 * 1024 {
+        if self.clear.is_some() || self.bytes == 12 || (!self.written && bytes < 32 * 1024) {
             return None;
         }
         let pipeline = layout_pipeline(device, pipeline)?;
@@ -503,6 +522,10 @@ impl GpuUpload {
         Some(Arc::new(Self { source, offset, texture, offsets, linear, result, pipeline, planes }))
     }
 
+    pub(super) fn scratch_bytes(&self) -> usize {
+        self.offsets.length() + self.linear.length() + self.result.as_ref().map_or(0, |buffer| buffer.length())
+    }
+
     fn encode_layout(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, writeback: bool) {
         let direction = u32::from(writeback);
         encoder.setComputePipelineState(&self.pipeline);
@@ -709,6 +732,7 @@ pub(super) struct Bound {
     copies: Vec<CopyImage>,
     gpu_uploads: Vec<Arc<GpuUpload>>,
     sparse_uploads: Vec<Arc<[SparseUpload]>>,
+    refilled: Vec<Arc<Resident>>,
     ranges: Vec<(ImagePart, MTLResourceID, bool, bool)>,
 }
 impl Bound {
@@ -788,8 +812,24 @@ impl Bound {
         })
     }
 
+    pub fn written_ranges(&self) -> impl Iterator<Item = &Range<u64>> {
+        self.ranges.iter().filter_map(|(part, _, written, _)| written.then_some(&part.bytes))
+    }
+
+    pub fn invalidate_refills(&self) {
+        for entry in &self.refilled {
+            entry.encoded.store(false, Ordering::Relaxed);
+        }
+    }
+
     pub fn blit(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, download: bool) -> u64 {
-        blit_staged(cb, &self.copies, &self.gpu_uploads, &self.sparse_uploads, download)
+        let uploads = blit_staged(cb, &self.copies, &self.gpu_uploads, &self.sparse_uploads, download);
+        if !download {
+            for entry in &self.refilled {
+                entry.encoded.store(true, Ordering::Relaxed);
+            }
+        }
+        uploads
     }
 
     pub fn needs_cpu_writeback(&self) -> bool {
@@ -1122,8 +1162,67 @@ impl Cache {
     pub fn clear_textures(&mut self) {
         self.textures.clear();
         self.sparse_reads.clear();
-        self.staging_bytes.clear();
+        self.resident.clear();
+        self.transfers.clear();
+        self.transfer_bytes = 0;
         self.argument_tables.clear();
+    }
+
+    pub fn invalidate(&mut self, range: &Range<u64>) {
+        self.resident.retain(|_, entry| {
+            entry.range.start >= range.end || range.start >= entry.range.end
+        });
+    }
+
+    /// CPU inspection is only valid on the synchronized preparation path.
+    /// Uninstrumented macOS guest stores are detected by a content sample,
+    /// as on the runtime's Vulkan path. Explicit host writes invalidate the entry.
+    fn resident_read<'a>(
+        &mut self,
+        id: u64,
+        address: u64,
+        sources: impl IntoIterator<Item = (u64, usize, Option<(usize, &'a Buffer)>)>,
+    ) -> Option<Arc<Resident>> {
+        let started = Instant::now();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut end = address;
+        for (start, size, source) in sources {
+            (start, size, source.is_some()).hash(&mut hash);
+            if let Some((offset, buffer)) = source {
+                let data = unsafe {
+                    std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr().add(offset), size)
+                };
+                if size <= 4096 {
+                    data.hash(&mut hash);
+                    self.residency_hash_bytes += size as u64;
+                } else {
+                    const SAMPLE_BYTES: usize = 128;
+                    const INTERVALS: usize = 16;
+                    for i in 0..=INTERVALS {
+                        let offset = (size - SAMPLE_BYTES) * i / INTERVALS;
+                        data[offset..offset + SAMPLE_BYTES].hash(&mut hash);
+                    }
+                    self.residency_hash_bytes += ((INTERVALS + 1) * SAMPLE_BYTES) as u64;
+                }
+            }
+            end = end.max(start + size as u64);
+        }
+        let fingerprint = hash.finish();
+        self.residency_hash_ns += started.elapsed().as_nanos() as u64;
+        if self.resident.get(&id).is_some_and(|old| {
+            old.encoded.load(Ordering::Relaxed) && old.fingerprint == fingerprint
+        }) {
+            self.residency_hits += 1;
+            return None;
+        }
+        let new = Arc::new(Resident {
+            range: address..end,
+            fingerprint,
+            encoded: AtomicBool::new(false),
+        });
+        self.resident.insert(id, new.clone());
+        self.residency_refills += 1;
+        Some(new)
     }
 
     /// Streamed arrays may have only a subset of their (mip, slice) planes
@@ -1147,6 +1246,9 @@ impl Cache {
         })).collect();
         if let Some(current) = self.sparse_reads.get(&key).filter(|entry| entry.sources == identity) {
             return Ok((current.texture.clone(), current.uploads.clone()));
+        }
+        if let Some(old) = self.sparse_reads.get(&key) {
+            self.resident.remove(&resource_id(&old.texture));
         }
         let pipeline = sparse_pipeline(device, &self.sparse_pipeline).ok_or("sparse image layout pipeline")?;
         let desc = view.descriptor();
@@ -1257,9 +1359,10 @@ impl Cache {
         let mut id_base = 0;
         let mut textures: Vec<(Texture, bool)> = Vec::new();
         let mut samplers = Vec::new();
-        let mut copies: Vec<CopyImage> = Vec::new();
+        let mut copies: Vec<(u64, CopyImage)> = Vec::new();
         let mut gpu_uploads = Vec::new();
         let mut sparse_uploads = Vec::new();
+        let mut refilled = Vec::new();
         let mut ranges: Vec<(ImagePart, MTLResourceID, bool, bool)> = Vec::new();
         let mut resolver = Resolver {
             user,
@@ -1307,7 +1410,24 @@ impl Cache {
                         device, regions, (texture_words(t), binding.dim, view.cube), &view, &subresources,
                     )?;
                     if !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
-                        sparse_uploads.push(uploads);
+                        let id = resource_id(&texture);
+                        if access == ImageAccess::Host {
+                            let sources = subresources.iter().map(|part| {
+                                let start = part.bytes.start;
+                                let size = part.bytes.end - start;
+                                let source = regions.find(start, size).map(|(base, region)| {
+                                    ((start - base) as usize, &region.buffer)
+                                });
+                                (start, size as usize, source)
+                            });
+                            if let Some(entry) = self.resident_read(id, view.address, sources) {
+                                sparse_uploads.push(uploads);
+                                refilled.push(entry);
+                            }
+                        } else {
+                            self.resident.remove(&id);
+                            sparse_uploads.push(uploads);
+                        }
                     }
                     (texture, None)
                 } else {
@@ -1411,13 +1531,13 @@ impl Cache {
                 ids[id_base + class * slots + entry] =
                     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) };
                 if let Some(copy) = copy {
-                    if let Some(old) = copies
+                    if let Some((_, old)) = copies
                         .iter_mut()
-                        .find(|c| c.texture.gpuResourceID() == texture.gpuResourceID())
+                        .find(|(_, c)| c.texture.gpuResourceID() == texture.gpuResourceID())
                     {
                         old.written |= binding.written;
                     } else {
-                        copies.push(copy);
+                        copies.push((u64::from(t[0]) << 8 | u64::from(t[1] & 255) << 40, copy));
                     }
                 }
                 if let Some((_, written)) = textures
@@ -1461,36 +1581,41 @@ impl Cache {
             id_base += binding.argument_slots();
         }
         let mut cpu_copies = Vec::new();
-        for mut copy in copies {
-            if let Some(upload) = copy.gpu_upload(device, &self.detile_pipeline) {
-                gpu_uploads.push(upload);
-                continue;
+        for (address, mut copy) in copies {
+            let id = resource_id(&copy.texture);
+            let resident = access == ImageAccess::Host && !copy.written && copy.clear.is_none();
+            if resident {
+                let size = copy.layout.slice_size * u64::from(copy.layout.padded_slices(copy.base_slice + copy.slices));
+                let source = [(address, size as usize, Some((copy.offset, &copy.buffer)))];
+                let Some(entry) = self.resident_read(id, address, source) else { continue };
+                refilled.push(entry);
+            } else {
+                self.resident.remove(&id);
             }
-            if access == ImageAccess::Device {
-                return Ok(None);
-            }
-            let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(copy.texture.gpuResourceID()) };
-            let size = copy.layout.slice_size * u64::from(copy.layout.padded_slices(copy.base_slice + copy.slices));
-            // Keep a bounded set of exact snapshots for smaller texture
-            // reads. A writable view can change its shared staging texture
-            // during GPU writeback, so it always invalidates the snapshot.
-            if copy.written || copy.clear.is_some() || size > 4 << 20 {
-                self.staging_bytes.remove(&id);
-                copy.transfer(false);
-            } else if self.staging_bytes.len() < 64 || self.staging_bytes.contains_key(&id) {
-                let guest = unsafe {
-                    std::slice::from_raw_parts(copy.buffer.contents().cast::<u8>().as_ptr().add(copy.offset), size as usize)
-                };
-                let previous = self.staging_bytes.entry(id).or_default();
-                if previous.as_slice() != guest {
-                    previous.clear();
-                    previous.extend_from_slice(guest);
-                    copy.transfer_from(false, Some(previous));
+            let transfer_key = (id, copy.written);
+            let upload = self.transfers.get(&transfer_key).cloned().or_else(|| {
+                let upload = copy.gpu_upload(device, &self.detile_pipeline)?;
+                // Keep the cache bounded. Metal retains resources already encoded.
+                const MAX_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
+                let bytes = upload.scratch_bytes();
+                if bytes <= MAX_TRANSFER_BYTES {
+                    if self.transfer_bytes + bytes > MAX_TRANSFER_BYTES || self.transfers.len() >= 512 {
+                        self.transfers.clear();
+                        self.transfer_bytes = 0;
+                    }
+                    self.transfers.insert(transfer_key, upload.clone());
+                    self.transfer_bytes += bytes;
                 }
+                Some(upload)
+            });
+            if let Some(upload) = upload.filter(|_| copy.clear.is_none()) {
+                gpu_uploads.push(upload);
+            } else if access == ImageAccess::Device {
+                return Ok(None);
             } else {
                 copy.transfer(false);
+                cpu_copies.push(copy);
             }
-            cpu_copies.push(copy);
         }
         let table = if let Some(table) = descriptors.is_empty().then(|| self.argument_tables.get(&ids)).flatten() {
             table.clone()
@@ -1520,6 +1645,7 @@ impl Cache {
             copies: cpu_copies,
             gpu_uploads,
             sparse_uploads,
+            refilled,
             ranges,
         }))
     }
@@ -1585,11 +1711,11 @@ fn partially_resident_bc_array_gpu_oracle() {
     let mut regions = Regions::default();
     regions.entries.insert(address, region(0xf800, 1));
     let mut cache = Cache::default();
-    let mut probe = |regions: &Regions| {
+    let mut probe = |regions: &Regions, uploads: u64| {
         let bound = cache.prepare(&device, std::slice::from_ref(&binding), regions, &[], 0).unwrap().unwrap();
         let output = make_buffer(32);
         let cmd = queue.commandBuffer().unwrap();
-        bound.blit(&cmd, false);
+        assert_eq!(bound.blit(&cmd, false), uploads);
         let enc = cmd.computeCommandEncoder().unwrap();
         enc.setComputePipelineState(&pipeline);
         bound.bind(&enc);
@@ -1604,16 +1730,16 @@ fn partially_resident_bc_array_gpu_oracle() {
     };
     let red = [1., 0., 0., 1.];
     let black = [0., 0., 0., 1.];
-    assert_eq!(probe(&regions), [red, black]);
-    assert_eq!(probe(&regions), [red, black]);
+    assert_eq!(probe(&regions, 1), [red, black]);
+    assert_eq!(probe(&regions, 0), [red, black]);
     regions.entries.insert(address + 256, region(0x07e0, 2));
-    assert_eq!(probe(&regions), [red, [0., 1., 0., 1.]]);
+    assert_eq!(probe(&regions, 1), [red, [0., 1., 0., 1.]]);
     unsafe {
         regions.entries[&(address + 256)].buffer.contents().cast::<u16>().as_ptr().write(0x001f_u16.to_le());
     }
-    assert_eq!(probe(&regions), [red, [0., 0., 1., 1.]]);
+    assert_eq!(probe(&regions, 1), [red, [0., 0., 1., 1.]]);
     regions.entries.remove(&(address + 256));
-    assert_eq!(probe(&regions), [red, black]);
+    assert_eq!(probe(&regions, 1), [red, black]);
 }
 
 #[cfg(test)]
@@ -1766,7 +1892,7 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
     let layout = tiling::layout(swizzle, 2, width, width, levels).unwrap();
     let guest = device.newBufferWithLength_options(layout.slice_size as usize, MTLResourceOptions::StorageModeShared).unwrap();
     let read_offset = layout.offset(read_mip as usize, 0, 0, 0) as usize;
-    unsafe { guest.contents().cast::<u8>().add(read_offset).cast::<u32>().as_ptr().write(17) };
+    unsafe { guest.contents().cast::<u8>().add(read_offset).cast::<u32>().as_ptr().write(0x3f80_0000) };
     let address = 0x10000u64;
     let mut regions = Regions::default();
     regions.entries.insert(address, Region {
@@ -1788,8 +1914,10 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
         pc: 4, texture: descriptor.into_iter().map(Const).collect(), written: true,
         ..read.clone()
     };
-    let images = Cache::default().prepare(device, &[read, write], &regions, &[], 0).unwrap().unwrap();
-    assert_eq!(images.copies.len(), if read_mip == write_mip { 1 } else { 2 });
+    let mut cache = Cache::default();
+    let images = cache.prepare(device, &[read.clone(), write], &regions, &[], 0).unwrap().unwrap();
+    assert_eq!(images.textures.len(), if read_mip == write_mip { 1 } else { 2 });
+    assert!(!images.needs_cpu_writeback());
     let source = NSString::from_str(r#"
         #include <metal_stdlib>
         using namespace metal;
@@ -1807,8 +1935,8 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
     let enc = cmd.computeCommandEncoder().unwrap();
     enc.setComputePipelineState(&pipe);
     unsafe {
-        enc.setTexture_atIndex(Some(&images.copies[0].texture), 0);
-        enc.setTexture_atIndex(Some(&images.copies.last().unwrap().texture), 1);
+        enc.setTexture_atIndex(Some(&images.textures[0].0), 0);
+        enc.setTexture_atIndex(Some(&images.textures.last().unwrap().0), 1);
     }
     let one = MTLSize { width: 1, height: 1, depth: 1 };
     enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
@@ -1819,5 +1947,40 @@ fn check_descriptor_alias(device: &Device, swizzle: u32, width: u32, levels: u32
     assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
     images.download();
     let offset = layout.offset(write_mip as usize, 0, 1, 0) as usize;
-    assert_eq!(unsafe { guest.contents().cast::<u8>().add(offset).cast::<u32>().as_ptr().read() }, 22);
+    assert_eq!(unsafe { guest.contents().cast::<u8>().add(offset).cast::<u32>().as_ptr().read() }, 0x3f80_0005);
+
+    // Binding the just-written mip with a different pixel format reads the
+    // new bytes. Unsigned 32-bit and float32 use the same guest layout.
+    descriptor[1] = (descriptor[1] & !(511 << 20)) | 22 << 20;
+    let alias = shader_msl::ImageBinding {
+        texture: descriptor.into_iter().map(Const).collect(),
+        ..read
+    };
+    let bound = cache.prepare(device, &[alias], &regions, &[], 0).unwrap().unwrap();
+    let source = NSString::from_str(r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void probe(texture2d_array<float, access::read> src [[texture(0)]],
+                          device uint* out [[buffer(0)]]) {
+            out[0] = as_type<uint>(src.read(uint2(1, 0), 0).x);
+        }
+    "#);
+    let lib = device.newLibraryWithSource_options_error(&source, Some(&compile_options())).unwrap();
+    let f = lib.newFunctionWithName(&NSString::from_str("probe")).unwrap();
+    let pipe = device.newComputePipelineStateWithFunction_error(&f).unwrap();
+    let output = device.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared).unwrap();
+    let cmd = queue.commandBuffer().unwrap();
+    bound.blit(&cmd, false);
+    let enc = cmd.computeCommandEncoder().unwrap();
+    enc.setComputePipelineState(&pipe);
+    unsafe {
+        enc.setTexture_atIndex(Some(&bound.textures[0].0), 0);
+        enc.setBuffer_offset_atIndex(Some(&output), 0, 0);
+    }
+    enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+    enc.endEncoding();
+    cmd.commit();
+    cmd.waitUntilCompleted();
+    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+    assert_eq!(unsafe { output.contents().cast::<u32>().as_ptr().read() }, 0x3f80_0005);
 }

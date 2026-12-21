@@ -84,6 +84,36 @@ struct Compiled {
 pub(super) struct Cache {
     pipelines: HashMap<Key, Arc<OnceLock<Result<Compiled, String>>>>,
     depth: HashMap<[u32; 4], DepthState>,
+    attachments: HashMap<(QueueId, Target, u64), Attachment>,
+    attachment_bytes: usize,
+}
+
+#[derive(Clone)]
+struct Attachment {
+    texture: Texture,
+    cpu_copy: Option<CopyImage>,
+    gpu_copy: Option<Arc<GpuUpload>>,
+}
+
+impl Cache {
+    pub(super) fn invalidate_attachments(&mut self, range: &Range<u64>) {
+        self.attachments.retain(|(_, target, _), attachment| {
+            let end = target_layout(*target).map_or(target.address + 1, |layout| target.address + layout.slice_size);
+            let keep = target.address >= range.end || range.start >= end;
+            if !keep {
+                self.attachment_bytes -= attachment.bytes();
+            }
+            keep
+        });
+    }
+}
+
+impl Attachment {
+    fn bytes(&self) -> usize {
+        MTLResource::allocatedSize(&*self.texture)
+            + self.cpu_copy.as_ref().map_or(0, |copy| MTLResource::allocatedSize(&*copy.staging))
+            + self.gpu_copy.as_ref().map_or(0, |copy| copy.scratch_bytes())
+    }
 }
 
 pub(super) struct Pass {
@@ -170,7 +200,7 @@ impl Pass {
         if self.copies.is_empty() {
             span.pending_colors.extend(colors);
         } else {
-            span.finish_buffer()?;
+            span.finish_buffer("attachment CPU writeback")?;
             let _timer = Timing::start(&span.profile.transfer_ns);
             for mut copy in self.copies {
                 copy.transfer(true);
@@ -645,29 +675,6 @@ fn compile_source(
     })
 }
 
-fn program(span: &mut Span, regions: &Regions, address: u64) -> Result<Program, String> {
-    let (base, r) = regions
-        .find(address, 4)
-        .ok_or("unmapped graphics program")?;
-    span.cpu_program(address, base + r.size)?;
-    let code = unsafe {
-        std::slice::from_raw_parts(
-            r.buffer
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add((address - base) as usize)
-                .cast::<u32>(),
-            ((r.size - (address - base)) / 4) as usize,
-        )
-    };
-    let insts = rdna::decode_words(code).map_err(|_| "shader decode")?;
-    let last = insts.last().ok_or("empty graphics program")?;
-    Ok(Program::new(
-        &code[..(last.pc / 4 + last.len as u32) as usize],
-    ))
-}
-
 #[repr(C)]
 struct Args {
     count: u32,
@@ -691,13 +698,44 @@ fn color_targets(
 }
 
 impl MetalGpu {
+    fn attachment(
+        &self, regions: &Regions, queue: QueueId, target: Target, generation: u64, is_depth: bool,
+    ) -> Result<Attachment, String> {
+        let key = (queue, Target { dcc: None, ..target }, generation);
+        let mut graphics = self.graphics.lock().unwrap();
+        if let Some(attachment) = graphics.attachments.get(&key) {
+            return Ok(attachment.clone());
+        }
+        let (texture, mut cpu_copy) = texture(&self.device, regions, target, is_depth)?;
+        let gpu_copy = if is_depth {
+            None
+        } else {
+            cpu_copy.as_ref().and_then(|copy| copy.gpu_upload(&self.device, &self.attachment_layout))
+        };
+        if gpu_copy.is_some() {
+            cpu_copy = None;
+        }
+        let attachment = Attachment { texture, cpu_copy, gpu_copy };
+        let bytes = attachment.bytes();
+        const BUDGET: usize = 128 * 1024 * 1024;
+        if bytes <= BUDGET {
+            if graphics.attachment_bytes + bytes > BUDGET {
+                graphics.attachments.clear();
+                graphics.attachment_bytes = 0;
+            }
+            graphics.attachments.insert(key, attachment.clone());
+            graphics.attachment_bytes += bytes;
+        }
+        Ok(attachment)
+    }
+
     fn resolve_colors(&self, span: &mut Span, targets: &[Option<Target>; 10]) -> Result<(), String> {
         if targets.iter().flatten().all(|t| t.dcc.is_none()) {
             return Ok(());
         }
         // Outside a continuing pass, synchronize tiled payload and metadata
         // before preparing any of the textures that can see them.
-        span.finish()?;
+        span.finish("DCC color resolve")?;
         let mut regions = self.regions.lock().unwrap();
         for target in targets.iter().flatten() {
             if let Some(dcc) = target.dcc {
@@ -872,7 +910,7 @@ impl MetalGpu {
         }) {
             let z_layout = target_layout(z)?;
             let s_layout = stencil.map(target_layout).transpose()?;
-            span.finish()?;
+            span.finish("HTILE resolve")?;
             let regions = self.regions.lock().unwrap();
             metadata.resolve(
                 &regions, (z.address, &z_layout, z.bytes),
@@ -1022,9 +1060,9 @@ impl MetalGpu {
         // while GS_RSRC2 and GS_USER_DATA describe its resources and SGPRs.
         let addr = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 255) << 40;
         let lookup = Timing::start(&self.profile.pipeline_ns);
-        let gs = program(span, &regions, addr(0xc8))?;
+        let gs = regions.program(span, addr(0xc8), "unmapped graphics program")?;
         let ps = if pixel_runs {
-            program(span, &regions, addr(8))?
+            regions.program(span, addr(8), "unmapped graphics program")?
         } else {
             Program::new(&[])
         };
@@ -1266,7 +1304,7 @@ impl MetalGpu {
             if let Some(pair) = linear {
                 pair
             } else {
-                span.finish()?;
+                span.finish("draw descriptor preparation")?;
                 split_images = true;
                 let _timer = Timing::start(&self.profile.image_prepare_ns);
                 (
@@ -1311,7 +1349,9 @@ impl MetalGpu {
                 let Some(t) = target else {
                     continue;
                 };
-                let (tex, copy) = texture(&self.device, &regions, *t, i >= 8)?;
+                let generation = generations[i].ok_or("unmapped render target")?;
+                let Attachment { texture: tex, cpu_copy, gpu_copy } =
+                    self.attachment(&regions, span.id, *t, generation, i >= 8)?;
                 if i == 8 {
                     let a = desc.depthAttachment();
                     a.setTexture(Some(&tex));
@@ -1328,16 +1368,11 @@ impl MetalGpu {
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 }
-                if let Some(mut copy) = copy {
-                    if i < 8 && let Some(upload) = copy.gpu_upload(&self.device, &self.attachment_layout) {
-                        gpu_copies.push(upload);
-                    } else {
-                        copies.push(copy);
-                    }
-                }
+                copies.extend(cpu_copy);
+                gpu_copies.extend(gpu_copy);
             }
             if !copies.is_empty() {
-                span.finish_buffer()?;
+                span.finish_buffer("attachment CPU upload")?;
                 let _timer = Timing::start(&self.profile.image_prepare_ns);
                 for copy in &mut copies {
                     copy.transfer(false);
@@ -1522,6 +1557,19 @@ impl MetalGpu {
             size([1, 1, 1]),
             size([mesh_threads, 1, 1]),
         );
+        if !target_ranges.is_empty() || has_images {
+            let mut acquired = None;
+            let caches = image_cache.as_mut().unwrap_or_else(|| {
+                acquired.insert(self.images.lock().unwrap())
+            });
+            let writes = [&mesh_images, &fragment_images].into_iter().flatten()
+                .flat_map(image::Bound::written_ranges);
+            for range in target_ranges.iter().chain(writes) {
+                for cache in caches.values_mut() {
+                    cache.invalidate(range);
+                }
+            }
+        }
         if split_images {
             let pass = span.render.take().unwrap();
             pass.end(span)?;
@@ -1530,7 +1578,7 @@ impl MetalGpu {
             }
             let images = [mesh_images, fragment_images];
             if images.iter().flatten().any(image::Bound::needs_cpu_writeback) {
-                span.finish()?;
+                span.finish("draw image CPU writeback")?;
                 let _timer = Timing::start(&self.profile.transfer_ns);
                 for images in images.into_iter().flatten() {
                     images.download();

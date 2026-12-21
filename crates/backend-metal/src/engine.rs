@@ -163,7 +163,9 @@ impl Backend for MetalBackend {
         mappings.remove(&ev.mapping.range.start);
     }
 
-    fn host_wrote(&self, _range: GuestRange) {}
+    fn host_wrote(&self, range: GuestRange) {
+        self.shared.gpu.host_wrote(range);
+    }
 
     fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {}
 

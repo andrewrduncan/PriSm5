@@ -138,11 +138,20 @@ pub fn flush_archive() {
 }
 
 
+pub(in crate::gpu) fn wait_for_label_progress(ready: impl Fn() -> bool) -> bool {
+    if let Some(gpu) = GPU.get() {
+        gpu.wait_for_label_progress(ready);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn log_status(context: &str) {
     if GPU.get().is_some() {
         let mut status = String::new();
         super::active().status(&mut status);
-        let (waits, wait_ms) = super::super::front::metal_label_waits();
-        crate::info!("Metal {context}: {} front end label waits {waits} ({wait_ms} ms);", status.trim_end());
+        let (waits, wait_ms, labels) = super::super::front::metal_label_waits();
+        crate::info!("Metal {context}: {} front end label waits {waits} ({wait_ms} ms), most time by queue and address [{labels}];", status.trim_end());
     }
 }

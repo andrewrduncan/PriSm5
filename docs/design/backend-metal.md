@@ -15,7 +15,7 @@ docs/design/metal-native-frontend.md.
 | `gpu_wrote` / `pending_writer` | ranges written by recorded work, with the ticket that writes them, until done |
 | `host_wrote` | marks resources made from that range stale (textures re-uploaded or re-aliased) |
 | `mapped` / `unmapping` | guest memory mapped as `MTLBuffer`s with `newBufferWithBytesNoCopy` over the guest's own pages: one address space, no copies |
-| `make_current` | nothing for buffers (shared memory); a texture kept in a private layout is written back to guest memory |
+| `make_current` | serializes with active CPU staging. Writable private textures materialize their results before the queue publishes subsequent labels or retires its ticket |
 | `present(flip, after)` | the display buffer's texture, MetalFX upscale, the `CAMetalLayer` drawable, after `after`'s event |
 | `prepare(ProgramRef)` | shader translation ahead of first use, from the Metal shader cache (section 2) |
 
@@ -190,8 +190,9 @@ Souls registers an 8-bit SDR display and writes packed RGB10A2 in SW_64KB_R_X.
 Partially resident read-only texture arrays zero-fill missing planes when
 their residency changes. A GPU detile dispatch per mip reads the resident
 slice addresses and packs them for Metal blits. Repeated bindings in one
-dispatch share the upload, and later dispatches see guest writes without
-repeated CPU comparisons of the planes. In Demon's Souls, one resident layer of a 64-layer
+dispatch share the upload. Synchronized descriptor preparation can reuse
+the private texture after checking the resident planes, while device-only
+preparation records the upload in queue order. In Demon's Souls, one resident layer of a 64-layer
 BC1 sRGB array was enough for the Vulkan path, while the recorder's previous
 whole-image mapping requirement refused the dispatch.
 
@@ -209,14 +210,33 @@ while intersecting views still require alias handling. An unbound DCC storage
 view can materialize a uniform inline clear when the metadata extent is unique
 and no other attachment claims the range.
 
-Staged image transfers for large 2D, array and 3D views, including BC reads,
-can detile directly into a Metal buffer and blit into a private texture. For
-writable textures, the recorder blits the result to a second buffer and
-retiles only the texels that differ from the initial image. The render
-recorder uses this path for large staged color targets. CPU staging
-reuses exact byte snapshots for a bounded set of smaller read-only views
-and still handles depth and stencil transfers. Private image backing is
-cached per guest queue so parallel recording does not share mutable staging.
+Staged images use per-queue private textures keyed by the backing mapping
+generation and the guest descriptor's format, size, swizzle, mip and slice
+selection. Attachments and GPU transfer scratch also reuse bounded caches.
+Writable storage images with supported formats can detile and retile on the
+GPU even for small views. GPU writeback copies changed texels into the guest
+layout. CPU staging handles depth, stencil and formats without a GPU transfer.
+
+`platform::write_watch` is disabled on macOS. Explicit `host_wrote`
+notifications, known CP/image/attachment writes and mapping changes
+invalidate read residency. Synchronized read-only views hash ranges up to
+4 KiB in full and sample 17 evenly spaced 128-byte windows in larger
+ranges. The Vulkan path also samples content when platform write tracking
+is absent. Samples can miss native guest stores or writes through unknown
+shader buffer addresses outside the windows. Device-only preparation
+records the detile in queue order so it can see writes that have not reached
+the CPU. DCC clear snapshots are refreshed on use, and writable images retain
+eager writeback.
+Full lazy GPU ownership still requires ways to make private contents
+visible to arbitrary guest CPU reads and to order views and buffers over
+the same allocation.
+
+Aligned CP memory copies, constant writes and DMA fills are GPU-ordered.
+Timestamp and interrupting release labels use a shared-event signal at the
+packet position. The listener publishes the guest word and signals an event
+that orders subsequent GPU work. The front end wakes on GPU progress and
+polls for direct CPU stores. A recorder wait with no following GPU work can
+retire through its label observer without a command buffer for the wait.
 
 The immutable region table and its resource list are cached by mapping
 version. Compute and render encoders can bind the regions with one
@@ -225,5 +245,7 @@ contents. Compute and graphics pipeline keys use a program hash and check
 the exact words for equality. Status includes cumulative CPU recording
 time excluding command buffer waits, pipeline and region table time,
 mapping updates, image preparation, staging writeback, and front-end
-label waits. Device GPU span times are summed across queues, so overlapping
+label waits by queue and guest address. Status reports command-buffer waits
+by reason, recorder label waits, and the number and time of image content
+checks. Device GPU span times are summed across queues, so overlapping
 command buffers can contribute more than once.

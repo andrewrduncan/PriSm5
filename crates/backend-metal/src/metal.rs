@@ -18,7 +18,7 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 use shader_msl::{CODE_BASE_BUFFER, Launch, REGION_BUFFER, SCRATCH_BUFFER, USER_BUFFER};
 use std::{
@@ -53,6 +53,7 @@ struct Region {
 struct Regions {
     entries: BTreeMap<u64, Region>,
     dcc: HashMap<u64, (metadata::Dcc, [u64; 2])>,
+    programs: HashMap<u64, (u64, draw::Program)>,
     fills: BTreeMap<u64, (u64, u64, u32)>,
     // Replaced mappings still referenced by outstanding work.
     retired: Vec<Region>,
@@ -83,6 +84,7 @@ impl Regions {
                     address - base < r.size && r.generation == generation
                 })
             };
+            self.programs.retain(|&address, (generation, _)| current(address, *generation));
             self.fills.retain(|&address, (_, generation, _)| current(address, *generation));
             self.dcc.retain(|&address, (dcc, generations)| {
                 current(address, generations[0]) && current(dcc.meta, generations[1])
@@ -94,6 +96,38 @@ impl Regions {
         let (&base, region) = self.entries.range(..=address).next_back()?;
         (address - base <= region.size && bytes <= region.size - (address - base))
             .then_some((base, region))
+    }
+
+    fn program(&mut self, span: &mut Span, address: u64, unmapped: &'static str) -> Result<draw::Program, String> {
+        let (base, region) = self.find(address, 4).ok_or(unmapped)?;
+        let generation = region.generation;
+        let guest_words = || unsafe {
+            std::slice::from_raw_parts(
+                region.buffer.contents().cast::<u8>().as_ptr()
+                    .add((address - base) as usize).cast::<u32>(),
+                ((region.size - (address - base)) / 4) as usize,
+            )
+        };
+        if let Some((_, previous)) = self.programs.get(&address).filter(|(old, _)| *old == generation) {
+            span.cpu_program(address, address + previous.words.len() as u64 * 4)?;
+            if guest_words().starts_with(&previous.words) {
+                return Ok(previous.clone());
+            }
+        }
+        span.cpu_program(address, base + region.size)?;
+        let code = guest_words();
+        let instructions = rdna::decode_words(code).map_err(|_| "shader decode")?;
+        let last = instructions.last().ok_or("empty shader program")?;
+        let program = draw::Program::new(&code[..(last.pc / 4 + last.len as u32) as usize]);
+        // A decoder that stopped on embedded data after an unconditional
+        // branch may inspect beyond the program's cached words next time.
+        if matches!(last.name(), Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end")) {
+            if self.programs.len() >= 4096 {
+                self.programs.clear();
+            }
+            self.programs.insert(address, (generation, program.clone()));
+        }
+        Ok(program)
     }
 
     fn table(&mut self, device: &Device, profile: &Profile) -> Option<Buffer> {
@@ -170,6 +204,9 @@ struct Counts {
     command_buffer_wait_ns: u64,
     command_buffers: u64,
     command_buffer_waits: u64,
+    cpu_label_waits: u64,
+    cpu_label_wait_ns: u64,
+    wait_reasons: BTreeMap<&'static str, (u64, u64)>,
     gpu_cp_writes: u64,
     completion_labels: u64,
     gpu_label_waits: u64,
@@ -199,11 +236,14 @@ pub struct MetalGpu {
     archive: Option<Mutex<archive::Archive>>,
     queues: Mutex<HashMap<QueueId, CommandQueue>>,
     regions: Mutex<Regions>,
+    pending_unmaps: AtomicBool,
     pipelines: Mutex<HashMap<PipelineKey, Arc<ComputeEntry>>>,
     counts: Arc<Mutex<Counts>>,
+    label_progress: Arc<LabelProgress>,
     profile: Profile,
     images: Mutex<HashMap<QueueId, image::Cache>>,
     attachment_layout: OnceLock<Option<Pipeline>>,
+    cp_fill_pipeline: OnceLock<Option<Pipeline>>,
     graphics: Mutex<draw::Cache>,
     render_active: Mutex<()>,
     rendered_colors: Arc<Mutex<BTreeMap<u64, present::RenderedColor>>>,
@@ -275,10 +315,34 @@ impl Completed {
     }
 }
 
+#[derive(Default)]
+struct LabelProgress {
+    generation: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl LabelProgress {
+    fn notify(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, ready: impl Fn() -> bool) {
+        let generation = self.generation.lock().unwrap();
+        let before = *generation;
+        // CPU stores and direct shader writes can change a label without a
+        // completion notification. Observe those on the next timed probe.
+        let _ = self.ready.wait_timeout_while(generation, std::time::Duration::from_micros(100),
+            |current| *current == before && !ready());
+    }
+}
+
 struct Span<'a> {
     id: QueueId,
     queue: CommandQueue,
     profile: &'a Profile,
+    label_progress: Arc<LabelProgress>,
     counts: Arc<Mutex<Counts>>,
     rendered_colors: RenderedColors,
     pending_colors: Vec<(u64, present::RenderedColor)>,
@@ -286,7 +350,7 @@ struct Span<'a> {
     cb: Option<Command>,
     in_flight: Option<(Command, Arc<Completed>)>,
     gate: Option<Event>,
-    guest_wait: bool,
+    guest_wait: Option<Arc<Completed>>,
     cp_writes: Vec<Range<u64>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     bound_regions: Option<Buffer>,
@@ -302,6 +366,7 @@ impl<'a> Span<'a> {
             id: queue,
             queue: gpu.queue(queue),
             profile: &gpu.profile,
+            label_progress: gpu.label_progress.clone(),
             counts: gpu.counts.clone(),
             rendered_colors: gpu.rendered_colors.clone(),
             pending_colors: Vec::new(),
@@ -309,7 +374,7 @@ impl<'a> Span<'a> {
             cb: None,
             in_flight: None,
             gate: None,
-            guest_wait: false,
+            guest_wait: None,
             cp_writes: Vec::new(),
             encoder: None,
             bound_regions: None,
@@ -324,7 +389,9 @@ impl<'a> Span<'a> {
         self.cb.get_or_insert_with(|| {
             let cb = self.queue.commandBuffer().expect("Metal command buffer");
             if let Some(event) = self.gate.take() {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+                if event.signaledValue() < 1 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+                }
             }
             cb
         })
@@ -366,8 +433,8 @@ impl<'a> Span<'a> {
         if self.cb.is_none() && self.in_flight.as_ref().is_none_or(|(_, done)| !done.is_pending()) {
             self.cp_writes.clear();
         }
-        if self.guest_wait || self.cp_writes.iter().any(|write| write.start < end && start < write.end) {
-            self.finish()?;
+        if self.guest_wait.is_some() || self.cp_writes.iter().any(|write| write.start < end && start < write.end) {
+            self.finish("program read")?;
         }
         Ok(())
     }
@@ -379,22 +446,22 @@ impl<'a> Span<'a> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self, reason: &'static str) -> Result<(), String> {
         self.end_pass()?;
-        self.finish_buffer()
+        self.finish_buffer(reason)
     }
 
-    fn submit_buffer(&mut self, release: Option<Completion>) {
+    fn submit_buffer(&mut self) {
         self.end_encoding();
         let Some(cb) = self.cb.take() else { return };
         let completed = Arc::new(Completed::pending(std::mem::take(&mut self.callbacks)));
         let previous = self.in_flight.as_ref().map(|(_, done)| done.clone());
         let state = completed.clone();
         let counts = self.counts.clone();
+        let label_progress = self.label_progress.clone();
         let rendered_colors = self.rendered_colors.clone();
         let colors = std::mem::take(&mut self.pending_colors);
         let images = std::mem::take(&mut self.render_images);
-        let release = Mutex::new(release);
         let handler = block2::RcBlock::new(move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             let buffer = unsafe { buffer.as_ref() };
             let ok = buffer.status() == MTLCommandBufferStatus::Completed;
@@ -410,21 +477,22 @@ impl<'a> Span<'a> {
             drop(c);
             // The native encoders retain GPU resources, but samplers in
             // resource-ID tables are referenced only by their numeric IDs.
-            let _ = &images;
+            if !ok {
+                for images in &images {
+                    images.invalidate_refills();
+                }
+            }
             // Metal can invoke handlers on different threads. Publish CPU-visible
             // results in the order the queue submitted the buffers.
             let state = state.clone();
             let colors = colors.clone();
             let rendered_colors = rendered_colors.clone();
-            let release = release.lock().unwrap().take();
+            let label_progress = label_progress.clone();
             let publish: Completion = Box::new(move || {
                 if ok && !colors.is_empty() {
                     rendered_colors.lock().unwrap().extend(colors);
                 }
-                // Device errors still have to unblock subsequent work.
-                if let Some(release) = release {
-                    release();
-                }
+                label_progress.notify();
                 state.publish();
             });
             if let Some(previous) = &previous {
@@ -439,10 +507,21 @@ impl<'a> Span<'a> {
         self.in_flight = Some((cb, completed));
     }
 
-    fn finish_buffer(&mut self) -> Result<(), String> {
-        self.submit_buffer(None);
+    fn finish_buffer(&mut self, reason: &'static str) -> Result<(), String> {
+        self.submit_buffer();
+        if let Some(label) = self.guest_wait.take() {
+            if label.is_pending() {
+                let started = Instant::now();
+                label.wait();
+                let ns = started.elapsed().as_nanos() as u64;
+                self.command_buffer_wait_ns += ns;
+                let mut counts = self.counts.lock().unwrap();
+                counts.cpu_label_waits += 1;
+                counts.cpu_label_wait_ns += ns;
+            }
+            self.gate = None;
+        }
         if let Some((cb, completed)) = self.in_flight.take() {
-            self.guest_wait = false;
             self.cp_writes.clear();
             if completed.is_pending() {
                 let started = Instant::now();
@@ -453,6 +532,9 @@ impl<'a> Span<'a> {
                 let mut counts = self.counts.lock().unwrap();
                 counts.command_buffer_waits += 1;
                 counts.command_buffer_wait_ns += ns;
+                let (waits, total) = counts.wait_reasons.entry(reason).or_default();
+                *waits += 1;
+                *total += ns;
             }
             if cb.status() != MTLCommandBufferStatus::Completed {
                 return Err("GPU command buffer".into());
@@ -464,6 +546,8 @@ impl<'a> Span<'a> {
     fn on_complete(&mut self, callback: Completion) {
         if self.cb.is_some() {
             self.callbacks.push(callback);
+        } else if self.gate.is_some() && let Some(label) = &self.guest_wait {
+            label.subscribe(callback);
         } else if let Some((_, completed)) = &self.in_flight {
             completed.subscribe(callback);
         } else {
@@ -598,15 +682,22 @@ impl MetalGpu {
             archive: archive.map(Mutex::new),
             queues: Mutex::default(),
             regions: Mutex::default(),
+            pending_unmaps: AtomicBool::new(false),
             pipelines: Mutex::default(),
             counts: Arc::default(),
+            label_progress: Arc::default(),
             profile: Profile::default(),
             images: Mutex::default(),
             attachment_layout: OnceLock::new(),
+            cp_fill_pipeline: OnceLock::new(),
             graphics: Mutex::default(),
             render_active: Mutex::default(),
             rendered_colors: Arc::default(),
         })
+    }
+
+    pub fn wait_for_label_progress(&self, ready: impl Fn() -> bool) {
+        self.label_progress.wait(ready);
     }
 
     pub fn flush_archive(&self) {
@@ -690,25 +781,13 @@ impl MetalGpu {
             let _timer = Timing::start(&self.profile.pipeline_ns);
             let mut regions = self.regions.lock().unwrap();
             regions.collect();
-            let (region_base, region) = regions.find(base, 4).ok_or("unmapped compute program")?;
-            span.cpu_program(base, region_base + region.size)?;
-            let code = unsafe {
-                std::slice::from_raw_parts(
-                    (region.buffer.contents().as_ptr() as *const u8)
-                        .add((base - region_base) as usize)
-                        .cast::<u32>(),
-                    ((region.size - (base - region_base)) / 4) as usize,
-                )
-            };
-            let insts = rdna::decode_words(code).map_err(|_| "shader decode")?;
-            let last = insts.last().ok_or("empty compute program")?;
-            draw::Program::new(&code[..(last.pc / 4 + last.len as u32) as usize])
+            regions.program(span, base, "unmapped compute program")?
         };
         let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
         if let Dispatch::Direct { groups, .. } = dispatch {
             if [r(0xB810), r(0xB814), r(0xB818)] == [0; 3] && r(0xB81C) >> 16 == 0 {
                 if let Some((address, size, value)) = metadata::full_fill(&code.words, launch, groups, user) {
-                    span.finish()?;
+                    span.finish("metadata fill")?;
                     if self.regions.lock().unwrap().fill_metadata(address, size, value) {
                         return Ok(());
                     }
@@ -735,7 +814,7 @@ impl MetalGpu {
                     .map_err(|e| e.feature)
             }).as_ref().map_err(Clone::clone)?;
             if !bindings.is_empty() {
-                span.finish()?;
+                span.finish("initial DCC descriptor validation")?;
                 let mut regions = self.regions.lock().unwrap();
                 regions.collect();
                 image::validate_dcc_layouts(bindings, &regions, &user, base)?;
@@ -800,7 +879,7 @@ impl MetalGpu {
             if images.is_none() {
                 drop(cache);
                 drop(regions);
-                span.finish()?;
+                span.finish("compute descriptor preparation")?;
                 regions = self.regions.lock().unwrap();
                 regions.collect();
                 cache = Some(self.images.lock().unwrap());
@@ -875,10 +954,17 @@ impl MetalGpu {
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         drop(regions);
         if let Some(images) = images {
+            if let Some(caches) = &mut cache {
+                for range in images.written_ranges() {
+                    for cache in caches.values_mut() {
+                        cache.invalidate(range);
+                    }
+                }
+            }
             span.end_encoding();
             images.blit(span.command_buffer(), true);
             if images.needs_cpu_writeback() {
-                span.finish()?;
+                span.finish("compute image CPU writeback")?;
                 let _timer = Timing::start(&self.profile.transfer_ns);
                 images.download();
             } else {
@@ -957,6 +1043,7 @@ impl Gpu for MetalGpu {
             address < base || address - base >= size
         });
         self.images.lock().unwrap().values_mut().for_each(image::Cache::clear_textures);
+        self.graphics.lock().unwrap().invalidate_attachments(&(base..base + size));
         if let Some(old) = regions.entries.insert(
             base,
             Region {
@@ -984,10 +1071,20 @@ impl Gpu for MetalGpu {
             if r.generation == mapping.mapping.generation {
                 r.retire = Some(ready);
                 regions.pending_unmaps = true;
+                self.pending_unmaps.store(true, Ordering::Release);
             }
         }
+        let start = mapping.mapping.range.start;
+        self.graphics.lock().unwrap().invalidate_attachments(&(start..start + mapping.mapping.range.size));
         regions.collect();
         self.images.lock().unwrap().values_mut().for_each(image::Cache::clear_textures);
+    }
+
+    fn host_wrote(&self, range: gpu_backend::GuestRange) {
+        let range = range.start..range.start.saturating_add(range.size);
+        for cache in self.images.lock().unwrap().values_mut() {
+            cache.invalidate(&range);
+        }
     }
 
     fn make_current(&self) {
@@ -998,10 +1095,14 @@ impl Gpu for MetalGpu {
     }
 
     fn collect_mappings(&self) {
+        if !self.pending_unmaps.load(Ordering::Acquire) {
+            return;
+        }
         let _timer = Timing::start(&self.profile.mapping_ns);
         let mut regions = self.regions.lock().unwrap();
         let before = regions.entries.len();
         regions.collect();
+        self.pending_unmaps.store(regions.pending_unmaps, Ordering::Release);
         if before != regions.entries.len() {
             self.images.lock().unwrap().values_mut().for_each(image::Cache::clear_textures);
             self.rendered_colors.lock().unwrap().retain(|&address, color| {
@@ -1030,6 +1131,12 @@ impl Gpu for MetalGpu {
             c.skipped_dispatches, c.skipped_draws, c.errors
         );
         let ms = |ns: &AtomicU64| ns.load(Ordering::Relaxed) / 1_000_000;
+        let waits: Vec<_> = c.wait_reasons.iter()
+            .map(|(reason, (count, ns))| (reason, count, ns / 1_000_000))
+            .collect();
+        let _ = write!(out, "CPU command buffer wait reasons (count, ms) {waits:?}; {} recorder label waits ({} ms); ",
+            c.cpu_label_waits, c.cpu_label_wait_ns / 1_000_000);
+
         let profile = &self.profile;
         let _ = write!(
             out,
@@ -1039,6 +1146,17 @@ impl Gpu for MetalGpu {
             ms(&profile.transfer_ns),
         );
         drop(c);
+        if let Ok(images) = self.images.try_lock() {
+            let mut totals = [0; 4];
+            for cache in images.values() {
+                totals[0] += cache.residency_hits;
+                totals[1] += cache.residency_refills;
+                totals[2] += cache.residency_hash_bytes;
+                totals[3] += cache.residency_hash_ns;
+            }
+            let [hits, refills, bytes, ns] = totals;
+            let _ = write!(out, "image residency {hits} hits, {refills} refill preparations, {bytes} bytes hashed in {} ms; ", ns / 1_000_000);
+        }
         if let Some(a) = self.archive.as_ref().and_then(|a| a.try_lock().ok()) {
             let _ = write!(
                 out,
@@ -1055,7 +1173,7 @@ impl Gpu for MetalGpu {
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>) {
         let mut recorder = recorder::MetalRecorder::new(self, queue);
         recorder.execute(list, nodes);
-        recorder.synchronize();
+        recorder.synchronize("synchronous execute");
     }
 
     fn recorder(&self, queue: QueueId) -> Option<Box<dyn Recorder + '_>> {

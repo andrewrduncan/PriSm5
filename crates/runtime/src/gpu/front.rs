@@ -47,16 +47,35 @@ static METAL_FRONT_LABEL_NS: AtomicU64 = AtomicU64::new(0);
 static METAL_FRONT_LABEL_WAITS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub(super) fn metal_label_waits() -> (u64, u64) {
+static METAL_LABELS: std::sync::Mutex<std::collections::BTreeMap<(u32, u64), (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_label_waits() -> (u64, u64, String) {
+    let mut labels: Vec<_> = METAL_LABELS.lock().unwrap().iter()
+        .map(|(&(queue, address), &(count, ns))| (ns, queue, address, count))
+        .collect();
+    labels.sort_unstable_by(|a, b| b.cmp(a));
+    let top = labels.into_iter().take(12).map(|(ns, queue, address, count)| {
+        format!("q{queue} {address:#x} {count} waits {} ms", ns / 1_000_000)
+    }).collect::<Vec<_>>().join(", ");
     (METAL_FRONT_LABEL_WAITS.load(Ordering::Relaxed),
-        METAL_FRONT_LABEL_NS.load(Ordering::Relaxed) / 1_000_000)
+        METAL_FRONT_LABEL_NS.load(Ordering::Relaxed) / 1_000_000, top)
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-fn record_label_wait(waiting: Option<((Stop, Option<Ticket>), Instant, u32)>) {
-    if let Some(((Stop::Wait(_), _), started, _)) = waiting {
+fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), Instant, u32)>) {
+    if let Some(((Stop::Wait(wait), _), started, _)) = waiting {
         METAL_FRONT_LABEL_WAITS.fetch_add(1, Ordering::Relaxed);
-        METAL_FRONT_LABEL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = started.elapsed().as_nanos() as u64;
+        METAL_FRONT_LABEL_NS.fetch_add(ns, Ordering::Relaxed);
+        let mut labels = METAL_LABELS.lock().unwrap();
+        let key = (queue.0, wait.at.address);
+        if labels.len() < 4096 || labels.contains_key(&key) {
+            let (count, total) = labels.entry(key).or_default();
+            *count += 1;
+            *total += ns;
+        }
     }
 }
 
@@ -205,13 +224,13 @@ impl Front {
         loop {
             let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else {
                 #[cfg(all(target_os = "macos", feature = "metal"))]
-                record_label_wait(waiting);
+                record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return true;
             };
             if super::shutting_down() {
                 #[cfg(all(target_os = "macos", feature = "metal"))]
-                record_label_wait(waiting);
+                record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return false;
             }
@@ -227,7 +246,7 @@ impl Front {
                 // (Another stop: the queue went on meanwhile.)
                 w => {
                     #[cfg(all(target_os = "macos", feature = "metal"))]
-                    record_label_wait(*w);
+                    record_label_wait(self.guest.queue, *w);
                     *w = Some(((stop, self.guest.last), Instant::now(), 0));
                     said = false;
                     0
@@ -239,6 +258,14 @@ impl Front {
 
     /// Some time before the walk looks at `stop` again.
     fn pause(&self, stop: Stop, polls: u32) {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if let Stop::Wait(wait) = stop
+            && super::backend::metal::wait_for_label_progress(|| {
+                self.guest.backend.satisfied(self.guest.queue, &wait)
+            })
+        {
+            return;
+        }
         if let Stop::Memory(r) = stop {
             for t in self.guest.backend.pending_writer(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
                 self.guest.backend.wait(*t, Duration::from_millis(100));
