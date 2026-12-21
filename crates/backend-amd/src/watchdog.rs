@@ -1,0 +1,296 @@
+//! Hang watchdog for native queues (MAIN 19:49 native-only track; ARCH owns it).
+//!
+//! A queue that has work submitted and whose timeline has not advanced for `limit` trips it:
+//! every later submit is refused (`stopped`), and the trip hook gets the stalled queues with
+//! their last `RECENT` IBs (dwords as submitted). The hook (the runtime's) writes them out and
+//! ends the process cleanly. A lost context is not a stall: the device-lost path owns it.
+//!
+//! Off unless `start`ed: queues always register (a few atomics), IBs are copied only while it
+//! runs.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, Weak};
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use crate::queue::QueueHandle;
+use crate::sync::QueueId;
+
+/// IBs kept per queue for the dump.
+pub const RECENT: usize = 3;
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static QUEUES: Mutex<Vec<Weak<Watched>>> = Mutex::new(Vec::new());
+
+/// One queue as the watchdog sees it (the queue holds the `Arc`).
+pub(crate) struct Watched {
+    id: QueueId,
+    submitted: AtomicU64,
+    /// The queue's timeline; `None` once the queue is being dropped (taken under this lock
+    /// before its context and syncobj go).
+    handle: Mutex<Option<QueueHandle>>,
+    recent: Mutex<VecDeque<(u64, Vec<u32>)>>,
+}
+
+impl Watched {
+    pub(crate) fn register(id: QueueId, handle: QueueHandle) -> Arc<Watched> {
+        let w = Arc::new(Watched { id, submitted: AtomicU64::new(0), handle: Mutex::new(Some(handle)), recent: Mutex::new(VecDeque::new()) });
+        let mut g = QUEUES.lock().unwrap();
+        g.retain(|q| q.strong_count() > 0);
+        g.push(Arc::downgrade(&w));
+        w
+    }
+
+    /// A submit was accepted as `seq`, its IB `words` (read only while the watchdog runs).
+    pub(crate) fn submitted(&self, seq: u64, words: impl FnOnce() -> Vec<u32>) {
+        self.submitted.store(seq, Release);
+        if RUNNING.load(Relaxed) {
+            let mut r = self.recent.lock().unwrap();
+            if r.len() == RECENT {
+                r.pop_front();
+            }
+            r.push_back((seq, words()));
+        }
+    }
+
+    /// The queue is going: the watchdog stops querying it.
+    pub(crate) fn retire(&self) {
+        self.handle.lock().unwrap().take();
+    }
+}
+
+/// Whether the watchdog stopped submissions.
+pub fn stopped() -> bool {
+    STOPPED.load(Acquire)
+}
+
+/// A queue's progress as last seen: its completed point and since when it stood there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub completed: u64,
+    pub since: Instant,
+}
+
+/// One watchdog step for a queue (pure): the new progress record and whether it stalled.
+/// An idle queue (nothing outstanding) and one whose timeline moved never stall; one with work
+/// outstanding stalls when its completed point stood still for `limit`.
+pub fn step(prev: Option<Seen>, submitted: u64, completed: u64, now: Instant, limit: Duration) -> (Seen, bool) {
+    match prev {
+        Some(p) if completed == p.completed && completed < submitted => (p, now.duration_since(p.since) >= limit),
+        _ => (Seen { completed, since: now }, false),
+    }
+}
+
+/// A stalled queue at the trip.
+#[derive(Debug)]
+pub struct Stall {
+    pub queue: QueueId,
+    pub submitted: u64,
+    pub completed: u64,
+    pub stalled_for: Duration,
+    /// The queue's last IBs, oldest first: (seq, dwords).
+    pub recent: Vec<(u64, Vec<u32>)>,
+}
+
+/// The watchdog's finding: the stalled queues and every other queue's (submitted, completed).
+#[derive(Debug)]
+pub struct Trip {
+    pub stalled: Vec<Stall>,
+    pub others: Vec<(QueueId, u64, u64)>,
+}
+
+/// Whether the watchdog runs (and so keeps every queue's last IBs).
+pub fn running() -> bool {
+    RUNNING.load(Relaxed)
+}
+
+/// Every live queue's state and last IBs now, for a post-mortem: the kernel's own job timeout
+/// (about 2 s on the gfx ring) can reset a hung context before the watchdog's limit, which a
+/// lost context then never trips. `stalled_for` is zero.
+pub fn snapshot() -> Trip {
+    let queues: Vec<Arc<Watched>> = QUEUES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+    let stalled = queues.iter().filter_map(|q| {
+        let h = q.handle.lock().unwrap();
+        let h = h.as_ref()?;
+        Some(Stall {
+            queue: q.id,
+            submitted: q.submitted.load(Acquire),
+            completed: h.point(),
+            stalled_for: Duration::ZERO,
+            recent: q.recent.lock().unwrap().iter().cloned().collect(),
+        })
+    }).filter(|s| !s.recent.is_empty()).collect();
+    Trip { stalled, others: Vec::new() }
+}
+
+/// `step`, except that a lost (kernel-reset) context trips at once.
+pub fn verdict(prev: Option<Seen>, submitted: u64, completed: u64, lost: bool, now: Instant, limit: Duration) -> (Seen, bool) {
+    let (s, stall) = step(prev, submitted, completed, now, limit);
+    (s, stall || lost)
+}
+
+/// Starts the watchdog thread: `limit` without timeline progress, checked every `period`.
+/// `on_trip` runs once, on the watchdog thread, after submissions were stopped.
+pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + Send>) {
+    if RUNNING.swap(true, AcqRel) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("native-watchdog".into())
+        .spawn(move || {
+            let mut seen: Vec<(QueueId, Seen)> = Vec::new();
+            loop {
+                std::thread::sleep(period);
+                let now = Instant::now();
+                let queues: Vec<Arc<Watched>> = QUEUES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+                let mut stalled = Vec::new();
+                let mut others = Vec::new();
+                for q in &queues {
+                    let h = q.handle.lock().unwrap();
+                    let Some(h) = h.as_ref() else { continue };
+                    // The kernel's job timeout (about 2 s on gfx11) resets a hung context before
+                    // our limit, so a hang usually shows first as a lost context. Nothing on it
+                    // completes again: trip at once (the evo's first runs hung silently there).
+                    let lost = h.lost().is_some();
+                    let submitted = q.submitted.load(Acquire);
+                    let completed = h.point();
+                    let i = seen.iter().position(|s| s.0 == q.id);
+                    let (s, stall) = verdict(i.map(|i| seen[i].1), submitted, completed, lost, now, limit);
+                    match i {
+                        Some(i) => seen[i].1 = s,
+                        None => seen.push((q.id, s)),
+                    }
+                    if stall {
+                        stalled.push((q.clone(), submitted, completed, now.duration_since(s.since)));
+                    } else {
+                        others.push((q.id, submitted, completed));
+                    }
+                }
+                if !stalled.is_empty() {
+                    STOPPED.store(true, Release);
+                    let stalled = stalled
+                        .into_iter()
+                        .map(|(q, submitted, completed, stalled_for)| Stall {
+                            queue: q.id,
+                            submitted,
+                            completed,
+                            stalled_for,
+                            recent: q.recent.lock().unwrap().iter().cloned().collect(),
+                        })
+                        .collect();
+                    on_trip(Trip { stalled, others });
+                    return;
+                }
+            }
+        })
+        .expect("native watchdog thread");
+}
+
+/// The hang dump: one text file per stalled queue, each IB as seq, size and dwords.
+pub fn dump_text(st: &Stall) -> String {
+    let mut s = format!(
+        "queue {:?}: submitted {} completed {} (no progress for {:.1} s); last {} IBs, oldest first\n",
+        st.queue, st.submitted, st.completed, st.stalled_for.as_secs_f64(), st.recent.len()
+    );
+    for (seq, w) in &st.recent {
+        let state = if *seq <= st.completed { "complete" } else if *seq == st.completed + 1 { "RUNNING (stalled here)" } else { "queued" };
+        let _ = writeln!(s, "\nIB seq {seq} ({state}), {} dwords:", w.len());
+        for (i, c) in w.chunks(8).enumerate() {
+            let _ = write!(s, "{:06x}:", i * 32);
+            for d in c {
+                let _ = write!(s, " {d:08x}");
+            }
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// Writes each stalled queue's dump to `dir/native-hang/queue-N.txt`; the paths written.
+pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let d = dir.join("native-hang");
+    let _ = std::fs::create_dir_all(&d);
+    t.stalled.iter().filter_map(|st| {
+        let p = d.join(format!("queue-{}.txt", st.queue.0));
+        std::fs::write(&p, dump_text(st)).ok().map(|()| p)
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn a_queue_stalls_only_with_work_outstanding_and_no_progress_for_the_limit() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        // First sight: never a stall.
+        let (s, stall) = step(None, 5, 2, at(0), LIMIT);
+        assert!(!stall);
+        // No progress, under the limit.
+        let (s, stall) = step(Some(s), 5, 2, at(2999), LIMIT);
+        assert!(!stall);
+        assert_eq!(s.since, at(0));
+        // No progress for the limit: stall.
+        let (_, stall) = step(Some(s), 6, 2, at(3000), LIMIT);
+        assert!(stall);
+        // Progress resets the clock.
+        let (s, stall) = step(Some(s), 6, 3, at(3000), LIMIT);
+        assert!(!stall);
+        assert_eq!(s, Seen { completed: 3, since: at(3000) });
+        let (_, stall) = step(Some(s), 6, 3, at(5999), LIMIT);
+        assert!(!stall);
+        // Idle (all complete) never stalls, however long.
+        let idle = Seen { completed: 6, since: at(0) };
+        let (s, stall) = step(Some(idle), 6, 6, at(60_000), LIMIT);
+        assert!(!stall);
+        assert_eq!(s.since, at(60_000));
+        // Work submitted after a long idle gets its own full limit.
+        let (s, stall) = step(Some(s), 7, 6, at(60_001), LIMIT);
+        assert!(!stall);
+        let (_, stall) = step(Some(s), 7, 6, at(62_999), LIMIT);
+        assert!(!stall);
+    }
+
+    #[test]
+    fn the_hang_dump_marks_the_stalled_ib() {
+        let st = Stall {
+            queue: QueueId(1),
+            submitted: 7,
+            completed: 5,
+            stalled_for: Duration::from_millis(3250),
+            recent: vec![(5, vec![0xc0001000; 2]), (6, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]), (7, vec![0])],
+        };
+        let t = dump_text(&st);
+        assert!(t.starts_with("queue QueueId(1): submitted 7 completed 5 (no progress for 3.2 s); last 3 IBs"), "{t}");
+        assert!(t.contains("IB seq 5 (complete), 2 dwords:\n000000: c0001000 c0001000\n"), "{t}");
+        assert!(t.contains("IB seq 6 (RUNNING (stalled here)), 9 dwords:\n000000: 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008\n000020: 00000009\n"), "{t}");
+        assert!(t.contains("IB seq 7 (queued), 1 dwords:"), "{t}");
+    }
+
+    #[test]
+    fn a_post_mortem_dump_marks_the_first_incomplete_ib() {
+        // As after a kernel reset: the hung IB is the first not complete.
+        let st = Stall { queue: QueueId(0), submitted: 9, completed: 7, stalled_for: Duration::ZERO, recent: vec![(7, vec![1]), (8, vec![2]), (9, vec![3])] };
+        let t = dump_text(&st);
+        assert!(t.contains("IB seq 8 (RUNNING (stalled here))"), "{t}");
+        assert!(t.contains("IB seq 9 (queued)"), "{t}");
+    }
+
+
+    #[test]
+    fn a_lost_context_trips_at_once() {
+        let t = Instant::now();
+        let limit = Duration::from_secs(3);
+        // Pending work, first sample: not yet a stall unless the kernel already reset the context.
+        assert!(!verdict(None, 5, 4, false, t, limit).1);
+        assert!(verdict(None, 5, 4, true, t, limit).1);
+        // Idle but lost: still a trip (nothing completes on it again).
+        assert!(verdict(None, 4, 4, true, t, limit).1);
+    }
+
+}

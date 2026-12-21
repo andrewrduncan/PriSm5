@@ -66,6 +66,20 @@ fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R
     f(&table)
 }
 
+/// Whether `[a, a + len)` is all CPU-writable (the table held; `covered` checked).
+fn writable(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
+    let end = a + len;
+    let mut at = a;
+    while at < end {
+        let Some(v) = table.find(at) else { return false };
+        if v.prot & crate::mem::PROT_CPU_WRITE == 0 {
+            return false;
+        }
+        at = v.start + v.size;
+    }
+    true
+}
+
 /// Whether `[a, a + len)` is covered by CPU-readable guest mappings (the table held).
 fn covered(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
     let Some(end) = a.checked_add(len) else { return false };
@@ -95,6 +109,33 @@ impl NativeHost for Host {
             // (Volatile: the GPU or the title may be writing it.)
             covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
         })
+    }
+
+    fn with_guest_bytes(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
+        let mut f = Some(f);
+        guarded(|table| {
+            let ok = len != 0 && covered(table, va, len);
+            // SAFETY: CPU-readable guest mappings (guest VAs are this process's), kept mapped by
+            // the table's lock for the call; the bytes may change under a GPU or title writer.
+            (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts(va as *const u8, len as usize) }));
+            Some(())
+        });
+        if let Some(f) = f {
+            f(None);
+        }
+    }
+
+    fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
+        let mut f = Some(f);
+        guarded(|table| {
+            let ok = len != 0 && covered(table, va, len) && writable(table, va, len);
+            // SAFETY: as above, and CPU-writable.
+            (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts_mut(va as *mut u8, len as usize) }));
+            Some(())
+        });
+        if let Some(f) = f {
+            f(None);
+        }
     }
 
     fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {
@@ -167,15 +208,83 @@ impl NativeHost for Host {
         }).unwrap_or(false)
     }
 
+    fn is_display_buffer(&self, va: u64) -> bool {
+        static KNOWN: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
+        if KNOWN.read().unwrap().contains(&va) {
+            return true;
+        }
+        match crate::hle::libs::videoout::display_buffer_addrs_try() {
+            Some(addrs) => {
+                let hit = addrs.contains(&va);
+                *KNOWN.write().unwrap() = addrs;
+                hit
+            }
+            None => false,
+        }
+    }
+
     fn present(&self, flip: &FlipItem) -> PresentResult {
-        // The display buffer is in guest memory in the guest's tiling; showing it needs a detile
-        // the native path does not have yet. A black frame of the registered size keeps the
-        // presenter's pacing.
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| crate::warn!("native backend: display buffers are not shown yet (black frames)"));
-        let (w, h) = crate::hle::libs::videoout::display_size(flip.attribute_set).map(|(w, h)| (w.clamp(1, 8192), h.clamp(1, 8192))).unwrap_or((1920, 1080));
-        if crate::gpu::present::ready() {
-            crate::gpu::present::pixels(vec![0u8; (w * h * 4) as usize], w, h);
+        // The guest display buffer, read from guest memory (linear only for now; the native
+        // backend's work completed before this). 10:10:10:2 (HDR class) or 8:8:8:8, down to
+        // at most 1920 wide, as RGBA8 for the presenter.
+        let found = (0..16).find_map(|i| crate::hle::libs::videoout::display_buffer(i).filter(|(b, _)| b.addr == flip.address));
+        let Some((b, a)) = found else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native backend: flip of {:#x} names no registered display buffer", flip.address));
+            return PresentResult::Presented;
+        };
+        if a.tiling != 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native backend: tiled display buffers are not shown yet (tiling {}): black frames", a.tiling));
+            if crate::gpu::present::ready() {
+                crate::gpu::present::pixels(vec![0u8; (a.width * a.height * 4) as usize], a.width.max(1), a.height.max(1));
+            }
+            return PresentResult::Presented;
+        }
+        let (w, h, pitch) = (a.width.clamp(1, 8192), a.height.clamp(1, 8192), a.pitch.max(a.width));
+        let step = w.div_ceil(1920).max(1);
+        let (ow, oh) = (w / step, h / step);
+        let hdr = (a.pixel_format >> 32) & 0xFFFF != 0;
+        let bytes = pitch as u64 * h as u64 * 4;
+        let pixels = guarded(|table| {
+            if !covered(table, b.addr, bytes) {
+                return None;
+            }
+            let mut out = vec![0u8; (ow * oh * 4) as usize];
+            for y in 0..oh {
+                let row = b.addr + (y * step) as u64 * pitch as u64 * 4;
+                for x in 0..ow {
+                    // SAFETY: inside the covered guest mapping, kept by the table's lock.
+                    let v = unsafe { std::ptr::read_volatile((row + (x * step) as u64 * 4) as *const u32) };
+                    let px = if hdr {
+                        [(v & 0x3ff) >> 2, (v >> 10 & 0x3ff) >> 2, (v >> 20 & 0x3ff) >> 2, 255].map(|c| c as u8)
+                    } else {
+                        v.to_le_bytes()
+                    };
+                    let o = ((y * ow + x) * 4) as usize;
+                    out[o..o + 4].copy_from_slice(&px);
+                    out[o + 3] = 255;
+                }
+            }
+            // DS_NATIVE_PRESENT_POISON=1 (diagnostic): mid-grey over the shown buffer after reading
+            // it, so the next frame's pixels tell whether the GPU wrote it at all.
+            static POISON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *POISON.get_or_init(|| crate::mem::env_is("DS_NATIVE_PRESENT_POISON", "1")) {
+                let grey: u32 = if hdr { 0xC020_0802 << 0 | 0x200 | 0x200 << 10 | 0x200 << 20 } else { 0xff80_8080 };
+                for i in 0..(bytes / 4) {
+                    // SAFETY: inside the covered guest mapping, kept by the table's lock.
+                    unsafe { std::ptr::write_volatile((b.addr + i * 4) as *mut u32, grey) };
+                }
+            }
+            Some(out)
+        });
+        match pixels {
+            Some(p) if crate::gpu::present::ready() => crate::gpu::present::pixels(p, ow, oh),
+            Some(_) => {}
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| crate::warn!("native backend: display buffer {:#x} ({bytes:#x} bytes) is not CPU-readable guest memory", b.addr));
+            }
         }
         PresentResult::Presented
     }
@@ -194,6 +303,10 @@ impl NativeHost for Host {
         crate::error!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
         eprintln!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
         record_refusal(&title, reason);
+        // (A failed native submit is usually the kernel resetting a hung context.)
+        if reason.contains("submit failed") || reason.contains("lost") {
+            super::native_only::post_mortem(reason);
+        }
         let mut s = String::new();
         super::active().status(&mut s);
         crate::info!("native at refusal: {s}");
@@ -284,6 +397,7 @@ pub fn select(request: Option<&str>) {
         }
     };
     let backend: &'static NativeBackend = Box::leak(Box::new(backend));
+    super::native_only::start_watchdog(true);
     // The mappings made so far, then the switch, under the mapping table's lock that every map
     // event holds: an event is either in the snapshot or delivered to the native backend after.
     let n = {
@@ -295,6 +409,7 @@ pub fn select(request: Option<&str>) {
                 n += 1;
             }
         }
+        backend.set_standalone();
         super::install(backend);
         n
     };

@@ -3,8 +3,9 @@
 //! draws with one interpolated parameter and no active depth/stencil surface.
 //! The caller supplies the compiler's preallocated vertex-input ABI proof.
 
-use super::{regmap, reemit::{Program, State}};
-use std::collections::BTreeMap;
+use super::{CacheInvalidate, Cmp, Ib, gfx::{GFX12_RING_BYTES, flush_cb_gfx12, preamble_gfx12},
+    regmap, reemit::{Program, State}};
+use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock}};
 
 // Final register values of the exact unchained stock GFX12 RGBA16F
 // interpolation capture. Keep host-only policy/defaults from RADV and
@@ -311,12 +312,31 @@ const STOCK_DRAW_REGS: &[(u32, u32)] = &[
 
 /// Host target layout for the proved GFX12 RGBA16F class. The caller
 /// verifies the backing identity, format, allocation and layout before emission.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorLayout {
     /// Tight width*8-byte rows.
     Linear,
-    /// Dedicated RADV optimal OPAQUE_FD SW_64KB allocation (stock 1920x540).
+    /// Calibrated optimal SW_64KB allocation for the 1920x540 class.
     Optimal64Kb,
+    /// Calibrated optimal 4K colour allocation.
+    OptimalDcc64Kb(ResolvedDccColour),
+}
+
+/// The guest DCC register identity paired with the actual 4K host attachment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedDccColour {
+    guest_meta: u64,
+    host_va: u64,
+}
+
+impl ResolvedDccColour {
+    /// # Safety
+    /// The caller must establish the current guest binding and clear state,
+    /// validate the GFX12 backing at `host_va`, and retain both until the
+    /// submitted work retires. `guest_meta` identifies the binding.
+    pub unsafe fn new(guest_meta: u64, host_va: u64) -> Self {
+        Self { guest_meta, host_va }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,8 +347,7 @@ pub struct ColorTarget {
     pub layout: ColorLayout,
 }
 
-fn scissor(regs: &BTreeMap<u32, u32>, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
-    let r = |a| regs.get(&a).copied().unwrap_or(0);
+fn scissor(r: impl Fn(u32) -> u32, width: u32, height: u32) -> Result<([u32; 2], [u32; 2]), String> {
     if r(0x28200) != 0 {
         return Err("GFX12 window offset is unproved".into());
     }
@@ -376,19 +395,28 @@ fn allowed_lost(a: u32, lost: u32) -> bool {
     matches!((a, lost), (0x28814, 0x0100_0000) | (0x28830, 0x20))
 }
 
-fn validate_guest(guest: &BTreeMap<u32, u32>, target: ColorTarget, count: u32) -> Result<(), String> {
-    let r = |a| guest.get(&a).copied().unwrap_or(0);
-    if matches!(target.layout, ColorLayout::Optimal64Kb)
-        && ((target.width, target.height) != (1920, 540) || target.va & 0xffff != 0)
-    {
-        return Err("GFX12 optimal color extent or address outside the proved class".into());
+fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32, depth_only: bool) -> Result<(), String> {
+    let dcc = matches!(target.layout, ColorLayout::OptimalDcc64Kb(_));
+    match target.layout {
+        ColorLayout::Optimal64Kb if (target.width, target.height) != (1920, 540) || target.va & 0xffff != 0 =>
+            return Err("GFX12 optimal color extent or address outside the proved class".into()),
+        ColorLayout::OptimalDcc64Kb(proof) => {
+            if (target.width, target.height) != (3840, 2160) || target.va & 0xffff != 0 || depth_only {
+                return Err("GFX12 DCC color extent or address outside the calibrated class".into());
+            }
+            let guest_meta = u64::from(r(0x28c94)) << 8 | u64::from(r(0x28ea0) & 0xff) << 40;
+            if guest_meta == 0 || guest_meta != proof.guest_meta || target.va != proof.host_va {
+                return Err("GFX12 DCC resolved attachment proof does not match the metadata or allocation".into());
+            }
+        }
+        _ => {}
     }
     let primitive = r(0x30908);
     let list = primitive == 4 && count != 0 && count <= 128 && count % 3 == 0;
     // Stock gfx1201 captured the identical rectangle as a four-vertex strip:
     // only VGT_PRIMITIVE_TYPE and the draw packet's vertex count differ.
     let strip = primitive == 6 && count == 4;
-    if !list && !strip {
+    if !strip && (dcc || !list) {
         return Err("GFX12 requires a direct triangle list or calibrated four-vertex strip".into());
     }
     // The GFX10.3 passthrough, wave64 and original subgroup settings of the
@@ -399,24 +427,41 @@ fn validate_guest(guest: &BTreeMap<u32, u32>, target: ColorTarget, count: u32) -
     {
         return Err("GFX12 guest NGG state is outside the preallocated vertex-only form".into());
     }
-    if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
-        return Err("GFX12 depth/stencil surface or clear".into());
-    }
-    if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
-        || r(0x28808) != 0x00cc_0010 || r(0x28780) & (1 << 30) != 0
-        || r(0x2880c) != 0x10
-    {
-        return Err("GFX12 requires an unblended full RGBA16F export".into());
-    }
-    let cb = r(0x28c70);
-    let dims = r(0x28ec0);
-    if cb != 0x0004_0730 || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
-        || r(0x28ee0) >> 24 & 3 != 1
-        || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
-        || (dims >> 14 & 0x3fff) + 1 != target.width
-        || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
-    {
-        return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
+    if depth_only {
+        // The first depth-only class preserves stencil, with no HTILE,
+        // queries, depth bounds or programmable depth/stencil exports.
+        let control = r(0x28800);
+        if r(0x28040) & 0x200f_000f != 3 || r(0x28044) & 1 == 0
+            || r(0x28008) != 0 || r(0x28000) != 0 || r(0x28004) != 0
+            || control & !0x76 != 0 || control & 6 != 6
+            || r(0x28238) != 0 || r(0x2823c) != 0xf || r(0x28714) != 4
+            || r(0x28710) != 0 || r(0x2880c) != 0x10
+            || r(0x2800c) != 0 || r(0x28010) != 0
+        {
+            return Err("GFX12 D32S8 depth-only state outside the proved class".into());
+        }
+    } else {
+        if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
+            return Err("GFX12 depth/stencil surface or clear".into());
+        }
+        if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
+            || r(0x28808) != 0x00cc_0010 || r(0x2880c) != 0x10
+            || if dcc { r(0x28780) != 0x6501_0501 } else { r(0x28780) & (1 << 30) != 0 }
+        {
+            return Err("GFX12 blend or RGBA16F export state outside calibrated class".into());
+        }
+        let cb = r(0x28c70);
+        let dims = r(0x28ec0);
+        if cb != if dcc { 0x1004_0730 } else { 0x0004_0730 }
+            || dcc && r(0x28c78) != 0x0018_0028
+            || r(0x28c6c) != 0 || r(0x28ee0) & 0x1fff != 0
+            || r(0x28ee0) >> 24 & 3 != 1
+            || dims >> 28 != 0 || (dims & 0x3fff) + 1 != target.height
+            || (dims >> 14 & 0x3fff) + 1 != target.width
+            || target.width == 0 || target.height == 0 || target.width * 8 % 256 != 0 || target.va & 0xff != 0
+        {
+            return Err("GFX12 color target is outside the proved one-layer RGBA16F class".into());
+        }
     }
     if r(0x286d8) != 1 || r(0x286cc) != 2 || r(0x286d0) != 2
         || r(0x286d4) != 1 || r(0x286c4) != 0 || r(0x2881c) != 0
@@ -456,24 +501,65 @@ pub fn preallocated_state(
     guest: &[(u32, u32)], target: ColorTarget, es: &Program, ps: &Program,
     es_bytes: u32, ps_bytes: u32, count: u32,
 ) -> Result<State, String> {
+    prepare_preallocated_draw(guest, target, count)?.bind(target, es, ps, es_bytes, ps_bytes)
+}
+
+/// Validated fixed-function state for one resolved preallocated draw.
+/// Target extent, layout and guest register proof are held through rebinding.
+#[derive(Clone)]
+pub struct PreallocatedDraw {
+    state: State,
+    target: ColorTarget,
+    count: u32,
+    depth_only: bool,
+}
+
+/// Prepare fixed-function state from the actual guest draw. The same
+/// caller-side launch proof required by `preallocated_state` applies.
+pub fn prepare_preallocated_draw(
+    guest: &[(u32, u32)], target: ColorTarget, count: u32,
+) -> Result<PreallocatedDraw, String> {
+    prepare_observing(guest, target, count, false, |_| {})
+}
+
+fn prepare_observing(
+    guest: &[(u32, u32)], target: ColorTarget, count: u32, depth_only: bool, on_read: impl Fn(u32),
+) -> Result<PreallocatedDraw, String> {
     // Retain the existing guest-state admission rules for unknown registers
     // and active unsupported guest features before converting to GFX12.
     let (legacy, report) = State::from_guest(guest.iter().copied());
-    report.admit(&legacy)?;
-    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
-    validate_guest(&guest, target, count)?;
-    if es.user.len() != 12 || ps.user.len() != 4 || (es.rsrc1 & 0x3f) > 3 || (ps.rsrc1 & 0x3f) > 2 || ps.rsrc2 & !0x3e != 0
-        || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
-        || es.va & 0xff != 0 || ps.va & 0xff != 0
-        || es.va >> 40 != ps.va >> 40
-    {
-        return Err("GFX12 shader allocation or user data outside validated class".into());
+    for &(addr, ..) in &report.lost {
+        on_read(addr);
     }
+    for &(addr, _) in &report.unknown {
+        on_read(addr);
+    }
+    report.admit_with_reader(|addr| {
+        on_read(addr);
+        legacy.regs.get(&addr).copied().unwrap_or(0)
+    })?;
+    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
+    let fixed = guest.iter().filter_map(|(&addr, &value)| {
+        if host_owned(addr) || depth_only && matches!(addr, 0x2842c | 0x28710 | 0x28714 | 0x28808) {
+            return None;
+        }
+        on_read(addr);
+        Some((addr, value))
+    });
+    prepare_fixed(fixed, |addr| {
+        on_read(addr);
+        guest.get(&addr).copied().unwrap_or(0)
+    }, target, count, depth_only)
+}
+
+fn prepare_fixed(
+    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32, depth_only: bool,
+) -> Result<PreallocatedDraw, String> {
+    validate_guest(r, target, count, depth_only)?;
     let mut state = State::default();
     state.regs.extend(STOCK_DRAW_REGS.iter().copied());
-    let r = |a| guest.get(&a).copied().unwrap_or(0);
-    for (&a, &v) in &guest {
-        if host_owned(a) || v == 0 {
+    for (a, v) in fixed {
+        if v == 0 {
             continue;
         }
         match regmap::fields_gfx12(a, v) {
@@ -493,7 +579,7 @@ pub fn preallocated_state(
             Err(_) => return Err(format!("GFX12 unknown guest register {a:#x} = {v:#x}")),
         }
     }
-    let (lo, hi) = scissor(&guest, target.width, target.height)?;
+    let (lo, hi) = scissor(r, target.width, target.height)?;
     let tl = pair(lo[0], lo[1]);
     let br = pair(hi[0] - 1, hi[1] - 1);
     state.set(0x28180, &[0, pair(target.width, target.height)]);
@@ -528,33 +614,507 @@ pub fn preallocated_state(
     // draw-state words that differ between the calibrated host layouts.
     let (fdcc, attrib3) = match target.layout {
         ColorLayout::Linear => (0x1000_0004, 0x0100_0000),
-        ColorLayout::Optimal64Kb => (0x1000_0044, 0x0101_8000),
+        ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => (0x1000_0044, 0x0101_8000),
     };
-    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, fdcc]);
+    state.set(0x28c60, &[0, 0, 0, 0, fdcc]);
     state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
-    state.set(0x28e40, &[(target.va >> 40) as u32 & 0xff]);
     state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
+    if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_)) {
+        state.set(0x28780, &[0x4000_0501]);
+        state.set(0x28760, &[0x0151_0151]);
+        state.set(0x28414, &[0; 4]);
+    }
     state.set(0x28018, &[0, 0x2000_0000]);
     state.set(0x28010, &[0x0800_0000]);
     state.set(0x28060, &[0]);
     state.set(0x28070, &[0x0070_0770]);
 
-    let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
-    state.set(0xb224, &[(es.va >> 8) as u32]);
-    state.set(0xb228, &[0x000c_0003, 12 << 1]);
-    state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
-    state.set(0xb230, &es.user);
-    state.set(0xb020, &[(ps.va >> 8) as u32]);
-    state.set(0xb028, &[0x000c_c002, 4 << 1]);
-    state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
-    state.set(0xb030, &ps.user);
-    Ok(state)
+    if depth_only {
+        // Keep the calibrated MRT0 export format and shader mask for the
+        // direct PS ABI. Disable target writes independently.
+        state.set(0x28654, &[4]);
+        state.set(0x28850, &[0, 0xf, 0x00cc_0000]);
+        state.set(0x28c60, &[0; 9]);
+        state.set(0x28e40, &[0; 8]);
+        state.set(0x28ec0, &[0; 8]);
+        state.set(0x28070, &[r(0x28800), 0]);
+    }
+    Ok(PreallocatedDraw { state, target, count, depth_only })
+}
+
+const ES_USER_BASE: u32 = 0xb230;
+const PS_USER_BASE: u32 = 0xb030;
+const ES_USER_WORDS: usize = 12;
+const PS_USER_WORDS: usize = 4;
+const CB0_BASE: u32 = 0x28c60;
+const CB0_BASE_HI: u32 = 0x28e40;
+
+// Candidate exclusions come from the conversion path: host-owned words are
+// skipped by fixed-state emission, and identity copies cannot change the
+// legacy report. Removing every observed read preserves the accepted path
+// even when an omitted word is added or changes in a later draw.
+fn unobserved_host_words(reads: &[u32]) -> Vec<u64> {
+    static UNREAD: OnceLock<Vec<u64>> = OnceLock::new();
+    let mut mask = UNREAD.get_or_init(|| {
+        let mut mask = Vec::new();
+        for addr in regmap::plain_copy_addresses().filter(|&addr| host_owned(addr)) {
+            let index = (addr >> 8) as usize;
+            if mask.len() <= index {
+                mask.resize(index + 1, 0);
+            }
+            mask[index] |= 1 << (addr >> 2 & 63);
+        }
+        mask
+    }).clone();
+    for &addr in reads {
+        if let Some(word) = mask.get_mut((addr >> 8) as usize) {
+            *word &= !(1 << (addr >> 2 & 63));
+        }
+    }
+    mask
+}
+
+fn fixed_words<'a>(guest: &'a [(u32, u32)], ignored: &'a [u64]) -> impl Iterator<Item = (u32, u32)> + 'a {
+    guest.iter().copied().filter(|&(addr, _)| {
+        addr & 3 != 0 || ignored.get((addr >> 8) as usize).is_none_or(|word| *word & (1 << (addr >> 2 & 63)) == 0)
+    })
+}
+
+/// Exact fixed-state comparison for the last validated register class.
+pub struct CachedPreallocatedDraw {
+    count: u32,
+    fixed: Vec<(u32, u32)>,
+    ignored: Vec<u64>,
+    draw: Arc<PreallocatedDraw>,
+}
+
+impl CachedPreallocatedDraw {
+    pub fn prepare(guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Result<Self, String> {
+        let reads = RefCell::new(Vec::new());
+        let draw = prepare_observing(guest, target, count, false, |addr| reads.borrow_mut().push(addr))?;
+        let ignored = unobserved_host_words(&reads.into_inner());
+        let fixed = fixed_words(guest, &ignored).collect();
+        Ok(Self { count, fixed, ignored, draw: Arc::new(draw) })
+    }
+
+    pub fn prepared(&self) -> Arc<PreallocatedDraw> {
+        self.draw.clone()
+    }
+
+    pub fn reuse(&self, guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Option<Arc<PreallocatedDraw>> {
+        let old = self.draw.target;
+        (self.count == count
+            && (old.width, old.height, old.layout, old.va) == (target.width, target.height, target.layout, target.va)
+            && fixed_words(guest, &self.ignored).eq(self.fixed.iter().copied()))
+            .then(|| self.prepared())
+    }
+}
+
+impl PreallocatedDraw {
+    /// Bind the actual program and colour backing with the validated geometry.
+    pub fn bind(
+        &self, target: ColorTarget, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
+    ) -> Result<State, String> {
+        let alignment = match target.layout {
+            ColorLayout::Linear => 256,
+            ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => 65536,
+        };
+        if (target.width, target.height, target.layout) != (self.target.width, self.target.height, self.target.layout)
+            || target.va % alignment != 0
+            || matches!(target.layout, ColorLayout::OptimalDcc64Kb(proof) if target.va != proof.host_va)
+        {
+            return Err("GFX12 colour target changed since fixed-function preparation".into());
+        }
+        let es_vgprs = es.rsrc1 & 0x3f;
+        let ps_vgprs = ps.rsrc1 & 0x3f;
+        if es.user.len() != ES_USER_WORDS || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > 2 || ps.rsrc2 & !0x3e != 0
+            || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
+            || es.va & 0xff != 0 || ps.va & 0xff != 0
+            || es.va >> 40 != ps.va >> 40
+        {
+            return Err("GFX12 shader allocation or user data outside validated class".into());
+        }
+        let mut state = self.state.clone();
+        if !self.depth_only {
+            state.set(CB0_BASE, &[(target.va >> 8) as u32]);
+            state.set(CB0_BASE_HI, &[(target.va >> 40) as u32 & 0xff]);
+        }
+        let prefetch = |bytes: u32| (bytes + 3 * 64).div_ceil(128).min(128);
+        state.set(0xb224, &[(es.va >> 8) as u32]);
+        // The host program's VGPR fields are calculated at lift placement. GFX12
+        // RADV leaves the RSRC1.SGPRS field clear and encodes user data in RSRC2.
+        state.set(0xb228, &[0x000c_0000 | es_vgprs, (es.user.len() as u32) << 1]);
+        state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
+        state.set(ES_USER_BASE, &es.user);
+        state.set(0xb020, &[(ps.va >> 8) as u32]);
+        state.set(0xb028, &[0x000c_c000 | ps_vgprs, (ps.user.len() as u32) << 1]);
+        state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
+        state.set(PS_USER_BASE, &ps.user);
+        Ok(state)
+    }
+}
+
+/// The two planes in the dedicated gfx1201 D32S8 writer allocation.
+/// DB addresses are relative to the allocation in the submitting VM.
+pub struct D32S8Target {
+    pub va: u64,
+    pub size: u64,
+    pub stencil_offset: u64,
+}
+
+impl D32S8Target {
+    /// Overlay only the stock attachment registers. The caller supplies
+    /// separately validated depth/stencil operations and retains both planes.
+    pub fn bind(&self, state: &mut State) -> Result<(), String> {
+        const DEPTH_BYTES: u64 = 0x00f0_0000;
+        const TOTAL_BYTES: u64 = 0x012c_0000;
+        let stencil_va = self.va.checked_add(self.stencil_offset)
+            .ok_or("GFX12 stencil address overflow")?;
+        if self.va == 0 || self.va & 0xffff != 0 || self.stencil_offset != DEPTH_BYTES
+            || self.size != TOTAL_BYTES || !gfx12_va_span(self.va, TOTAL_BYTES)
+        {
+            return Err("GFX12 D32S8 backing outside the stock writer layout".into());
+        }
+        let base = |va: u64| [(va >> 8) as u32, (va >> 40) as u32 & 0xff];
+        state.set(0x28004, &[0, 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
+        state.set(0x28010, &[0x0800_0000]); // DB_RENDER_OVERRIDE2
+        state.set(0x28014, &[0x059f_09ff, 0x33, 0x2000_0031]);
+        state.set(0x28020, &base(self.va)); // depth read
+        state.set(0x28028, &base(self.va)); // depth write
+        state.set(0x28030, &base(stencil_va)); // stencil read
+        state.set(0x28038, &base(stencil_va)); // stencil write
+        state.set(0x28b94, &[0, 0]); // PA_SC_HIZ_INFO, PA_SC_HIS_INFO
+        Ok(())
+    }
+}
+
+/// RADV's gfx1201 D32S8 attachment-to-transfer write visibility sequence.
+pub fn flush_d32s8_gfx12(ib: &mut Ib) {
+    ib.w.extend_from_slice(&[0xc0064900, 0xc0704514, 0, 0, 0, 0, 0, 0]);
+    ib.w.extend_from_slice(&[0xc0065800, 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0]);
+}
+
+/// One already proved direct draw with its live programs and colour backing.
+pub struct PreallocatedPieceDraw<'a> {
+    pub template: &'a PreallocatedDraw,
+    pub target: ColorTarget,
+    pub es: &'a Program,
+    pub ps: &'a Program,
+    pub es_bytes: u32,
+    pub ps_bytes: u32,
+}
+
+/// GPU addresses and first sequence value reserved by the piece owner.
+/// The label allocation holds the final status at `label_va` and a private
+/// 32-bit inter-draw scratch label eight bytes later.
+#[derive(Clone, Copy)]
+pub struct PreallocatedPieceContext {
+    pub code_va: u64,
+    pub table_va: u64,
+    pub ring_va: u64,
+    pub label_va: u64,
+    pub first_label: u32,
+}
+
+/// Build one GFX12 IB for linear RGBA16F draws or one qualified DCC draw.
+/// The caller supplies placed code, initialized rings and labels, and verified
+/// resource mappings. It retains them through completion and serializes
+/// reuse of both label addresses. This function
+/// only emits packets. The returned sequence is the expected final label.
+pub fn encode_preallocated_piece(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>],
+) -> Result<(Ib, u32), String> {
+    encode_preallocated_piece_with_depth(ctx, draws, None)
+}
+
+/// Emit the scoped depth-only draw without a colour allocation.
+pub fn encode_preallocated_d32s8_piece(
+    ctx: PreallocatedPieceContext, guest: &[(u32, u32)], count: u32,
+    depth: &D32S8Target, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
+) -> Result<(Ib, u32), String> {
+    let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
+    let template = prepare_observing(guest, geometry, count, true, |_| {})?;
+    encode_preallocated_piece_with_depth(ctx,
+        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth))
+}
+
+fn gfx12_va_span(start: u64, bytes: u64) -> bool {
+    // CB, DB, shader and ring register fields encode at most 48 VA bits.
+    let canonical = |va: u64| ((va << 16) as i64 >> 16) as u64 == va;
+    bytes.checked_sub(1).and_then(|last| start.checked_add(last))
+        .is_some_and(|end| canonical(start) && canonical(end) && (start >> 47) == (end >> 47))
+}
+
+fn encode_preallocated_piece_with_depth(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
+) -> Result<(Ib, u32), String> {
+    const MAX_DRAWS: usize = 16;
+    if draws.is_empty() || draws.len() > MAX_DRAWS {
+        return Err("GFX12 piece requires 1 to 16 draws".into());
+    }
+    let last_index = (draws.len() - 1) as u32;
+    let final_label = ctx.first_label.checked_add(last_index).filter(|_| ctx.first_label != 0)
+        .ok_or("GFX12 piece label sequence exhausted")?;
+    let inter_draw_label = ctx.label_va.checked_add(8).ok_or("GFX12 piece label address overflow")?;
+    if ctx.code_va == 0 || ctx.table_va == 0 || ctx.ring_va == 0 || ctx.label_va == 0
+        || (ctx.code_va | ctx.table_va) & 0xff != 0 || ctx.code_va >> 40 != ctx.table_va >> 40
+        || !gfx12_va_span(ctx.code_va, 1) || !gfx12_va_span(ctx.table_va, 1)
+        || ctx.ring_va & 0xffff != 0 || !gfx12_va_span(ctx.ring_va, GFX12_RING_BYTES)
+        || ctx.label_va & 7 != 0 || !gfx12_va_span(ctx.label_va, 12)
+    {
+        return Err("GFX12 piece backing addresses outside the preallocated layout".into());
+    }
+    let in_code_window = |program: &Program, bytes: u32| {
+        program.va != 0 && program.va >> 40 == ctx.code_va >> 40
+            && gfx12_va_span(program.va, u64::from(bytes))
+            && bytes.checked_sub(1).and_then(|last| program.va.checked_add(u64::from(last)))
+                .is_some_and(|end| end >> 40 == ctx.code_va >> 40)
+    };
+    let mut ib = Ib::new(true);
+    if last_index != 0 {
+        // A serialized prior piece can still have the same label value.
+        // Confirm the reset before any equal-wait can observe that old value.
+        ib.write_data(inter_draw_label, &[0]);
+    }
+    for (index, draw) in draws.iter().enumerate() {
+        let supported_layout = match draw.target.layout {
+            ColorLayout::Linear => true,
+            ColorLayout::OptimalDcc64Kb(_) => draws.len() == 1 && depth.is_none(),
+            ColorLayout::Optimal64Kb => false,
+        };
+        let colour_range_valid = if depth.is_some() {
+            true
+        } else {
+            let surface_bytes = match draw.target.layout {
+                ColorLayout::OptimalDcc64Kb(_) => Some(66_846_720),
+                _ => (u64::from(draw.target.width) * u64::from(draw.target.height)).checked_mul(8),
+            };
+            draw.target.va != 0 && surface_bytes.is_some_and(|bytes| gfx12_va_span(draw.target.va, bytes))
+        };
+        if draw.template.depth_only != depth.is_some() || !supported_layout
+            || !colour_range_valid
+            || !in_code_window(draw.es, draw.es_bytes) || !in_code_window(draw.ps, draw.ps_bytes)
+        {
+            return Err("GFX12 piece draw outside its qualified backing or code window".into());
+        }
+        let mut state = draw.template.bind(draw.target, draw.es, draw.ps, draw.es_bytes, draw.ps_bytes)?;
+        if let Some(depth) = depth {
+            depth.bind(&mut state)?;
+        }
+        preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
+        ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
+        state.emit(&mut ib);
+        ib.draw_auto(draw.template.count, 1);
+        if depth.is_some() {
+            flush_d32s8_gfx12(&mut ib);
+        } else {
+            flush_cb_gfx12(&mut ib);
+        }
+        if index < last_index as usize {
+            let sequence = ctx.first_label + index as u32;
+            // The calibrated colour flush precedes the EOP signal; GFX12
+            // BOP writes the label without a cache operation. The ME wait
+            // orders the next context preamble and GL2 acquire behind it.
+            ib.release(inter_draw_label, Some(u64::from(sequence)), false, false);
+            ib.wait_mem(inter_draw_label, sequence, u32::MAX, Cmp::Equal);
+        }
+    }
+    ib.release(ctx.label_va, Some(u64::from(final_label)), false, false);
+    Ok((ib, final_label))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d32s8_writer_relocates_both_planes() {
+        let mut state = State::default();
+        let mut target = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
+        target.bind(&mut state).unwrap();
+        for (a, value) in [(0x28010, 0x0800_0000), (0x28014, 0x059f_09ff),
+            (0x28018, 0x33), (0x2801c, 0x2000_0031), (0x28020, 0x0100_2000),
+            (0x28024, 0x80), (0x28028, 0x0100_2000), (0x28030, 0x0101_1000),
+            (0x28034, 0x80), (0x28038, 0x0101_1000), (0x28b94, 0)]
+        {
+            assert_eq!(state.regs.get(&a), Some(&value));
+        }
+        target.stencil_offset -= 65536;
+        assert!(target.bind(&mut state).is_err());
+        target.stencil_offset += 65536;
+        target.size -= 1;
+        assert!(target.bind(&mut state).is_err());
+        target.size += 1;
+        target.va += 256;
+        assert!(target.bind(&mut state).is_err());
+    }
+
+    #[test]
+    fn d32s8_piece_disables_colour_and_flushes_depth_before_the_label() {
+        let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        for (address, value) in [(0x2801c, 0x059f_09ff), (0x28040, 0x183), (0x28044, 0x181),
+            (0x28004, 0), (0x28008, 0), (0x2800c, 0), (0x28010, 0), (0x28238, 0), (0x28800, 0x76)]
+        {
+            guest.retain(|&(a, _)| a != address);
+            guest.push((address, value));
+        }
+        let ctx = PreallocatedPieceContext { code_va: 0xffff_8000_0000_0000, table_va: 0xffff_8000_0020_0000,
+            ring_va: 0xffff_8000_0100_0000, label_va: 0xffff_8000_0200_0000, first_label: 7 };
+        let es = Program { va: ctx.code_va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: ctx.code_va + 0x10000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let depth = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
+        let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
+        let template = prepare_observing(&guest, geometry, 6, true, |_| {}).unwrap();
+        let mut state = template.bind(ColorTarget { va: depth.va, ..geometry }, &es, &ps, 280, 412).unwrap();
+        depth.bind(&mut state).unwrap();
+        for (address, value) in [(0x28c60, 0), (0x28c78, 0), (0x28e40, 0), (0x28ec0, 0),
+            (0x28850, 0), (0x28854, 0xf), (0x28858, 0x00cc_0000),
+            (0x28654, 4), (0x28070, 0x76), (0x28b94, 0), (0x28b98, 0)]
+        {
+            assert_eq!(state.regs.get(&address), Some(&value));
+        }
+        let (ib, label) = encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).unwrap();
+        assert_eq!(label, 7);
+        let mut end = Ib::new(true);
+        flush_d32s8_gfx12(&mut end);
+        end.release(ctx.label_va, Some(7), false, false);
+        assert!(ib.w.ends_with(&end.w));
+        for (address, value) in [(0x28000, 1), (0x28040, 0x2000_0183), (0x28040, 0x1_0183),
+            (0x28040, 0x187), (0x28800, 0x77), (0x28800, 0x7e), (0x28800, 0x72),
+            (0x28004, 1), (0x2880c, 0x11), (0x28238, 0xf), (0x2823c, 0), (0x28714, 0)]
+        {
+            let mut invalid = guest.clone();
+            invalid.retain(|&(a, _)| a != address);
+            invalid.push((address, value));
+            assert!(encode_preallocated_d32s8_piece(ctx, &invalid, 6, &depth, &es, &ps, 280, 412).is_err(),
+                "accepted {address:#x} = {value:#x}");
+        }
+    }
+
+    #[test]
+    fn only_unobserved_identity_copies_are_excluded() {
+        let words = [(PS_USER_BASE, 1), (CB0_BASE, 2), (0x3096c, 3), (PS_USER_BASE + 1, 4)];
+        let observed = unobserved_host_words(&[CB0_BASE]);
+        assert_eq!(fixed_words(&words, &observed).collect::<Vec<_>>(), words[1..]);
+    }
+
+    #[test]
+    fn piece_preserves_single_draw_packets_and_orders_the_following_draw() {
+        let guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = ColorTarget { va: 0xffff_8001_0020_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let template = prepare_preallocated_draw(&guest, target, 6).unwrap();
+        let ctx = PreallocatedPieceContext { code_va: 0xffff_8000_0000_0000, table_va: 0xffff_8000_0020_0000,
+            ring_va: 0xffff_8000_0100_0000, label_va: 0xffff_8000_0200_0000, first_label: 7 };
+        let es = Program { va: ctx.code_va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: ctx.code_va + 0x10000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let es_next = Program { va: es.va + 0x20000, ..es.clone() };
+        let ps_next = Program { va: ps.va + 0x20000, ..ps.clone() };
+        let next_target = ColorTarget { va: target.va + 0x1000000, ..target };
+        let first = PreallocatedPieceDraw { template: &template, target, es: &es, ps: &ps, es_bytes: 280, ps_bytes: 412 };
+        let second = PreallocatedPieceDraw { template: &template, target: next_target, es: &es_next, ps: &ps_next,
+            es_bytes: 280, ps_bytes: 412 };
+        let expected_draw = |target, es, ps, instruction| {
+            let mut ib = Ib::new(true);
+            preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
+            ib.acquire_cache(CacheInvalidate { instruction, ..CacheInvalidate::CONSERVATIVE });
+            preallocated_state(&guest, target, es, ps, 280, 412, 6).unwrap().emit(&mut ib);
+            ib.draw_auto(6, 1);
+            flush_cb_gfx12(&mut ib);
+            ib
+        };
+        let (single, label) = encode_preallocated_piece(ctx, std::slice::from_ref(&first)).unwrap();
+        let mut expected_single = expected_draw(target, &es, &ps, true);
+        expected_single.release(ctx.label_va, Some(7), false, true);
+        assert_eq!(label, 7);
+        assert_eq!(single.w, expected_single.w);
+
+        let draws = [first, second];
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: 0, ..ctx }, &draws).is_err());
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: u32::MAX, ..ctx }, &draws).is_err());
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { label_va: u64::MAX - 7, ..ctx }, &draws).is_err());
+        let noncanonical = 1 << 48;
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { ring_va: noncanonical, ..ctx }, &draws).is_err());
+        let crossing_ring = (1 << 47) - 65536;
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { ring_va: crossing_ring, ..ctx }, &draws).is_err());
+        let crossing_label = (1 << 47) - 8;
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { label_va: crossing_label, ..ctx }, &draws).is_err());
+        let (piece, label) = encode_preallocated_piece(ctx, &draws).unwrap();
+        let mut expected_piece = Ib::new(true);
+        expected_piece.write_data(ctx.label_va + 8, &[0]);
+        expected_piece.w.extend(expected_draw(target, &es, &ps, true).w);
+        expected_piece.release(ctx.label_va + 8, Some(7), false, true);
+        expected_piece.wait_mem(ctx.label_va + 8, 7, u32::MAX, Cmp::Equal);
+        expected_piece.w.extend(expected_draw(next_target, &es_next, &ps_next, false).w);
+        expected_piece.release(ctx.label_va, Some(8), false, true);
+        assert_eq!(label, 8);
+        assert_eq!(piece.w, expected_piece.w);
+
+        let outside = Program { va: es.va ^ (1 << 40), ..es.clone() };
+        let wrong_window = PreallocatedPieceDraw { template: &template, target, es: &outside, ps: &ps,
+            es_bytes: 280, ps_bytes: 412 };
+        assert!(encode_preallocated_piece(ctx, &[wrong_window]).is_err());
+        let invalid_target = PreallocatedPieceDraw {
+            template: &template, target: ColorTarget { va: noncanonical, ..target }, es: &es, ps: &ps,
+            es_bytes: 280, ps_bytes: 412,
+        };
+        assert!(encode_preallocated_piece(ctx, &[invalid_target]).is_err());
+        assert!(encode_preallocated_piece(ctx, &[]).is_err());
+    }
+
+    #[test]
+    fn captured_dcc_4k_blend_state() {
+        let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset13.txt"), 13).unwrap();
+        let va = 0xffff_8001_0020_0000;
+        // The test exercises only register conversion, so no lease is submitted.
+        let proof = unsafe { ResolvedDccColour::new(0x3ac3f8000, va) };
+        let target = ColorTarget { va, width: 3840, height: 2160, layout: ColorLayout::OptimalDcc64Kb(proof) };
+        let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 4).unwrap();
+        assert_eq!(state.regs[&0x28c70], 0x10000044);
+        assert_eq!(state.regs[&0x28c7c], 0x01018000);
+        assert_eq!(state.regs[&0x28c78], 0x0eff086f);
+        assert_eq!(state.regs[&0x28780], 0x40000501);
+        assert_eq!(state.regs[&0x28760], 0x01510151);
+        assert_eq!(state.regs[&0x30908], 6);
+        assert_eq!(state.regs[&0x2875c], 0);
+        assert_eq!(state.regs[&0x28754], 1);
+        assert_eq!(state.regs[&0x28858], 0x00cc0010);
+
+        let ctx = PreallocatedPieceContext { code_va: es.va, table_va: es.va + 0x8000,
+            ring_va: 0xffff_8000_0100_0000, label_va: 0xffff_8000_0200_0000, first_label: 7 };
+        let template = prepare_preallocated_draw(&guest, target, 4).unwrap();
+        let draw = || PreallocatedPieceDraw {
+            template: &template, target, es: &es, ps: &ps, es_bytes: 280, ps_bytes: 412,
+        };
+        let (piece, label) = encode_preallocated_piece(ctx, &[draw()]).unwrap();
+        assert_eq!(label, 7);
+        let mut tail = Ib::new(true);
+        flush_cb_gfx12(&mut tail);
+        tail.release(ctx.label_va, Some(7), false, false);
+        assert!(piece.w.ends_with(&tail.w));
+        assert!(encode_preallocated_piece(ctx, &[draw(), draw()]).is_err());
+
+        let reject = |g: &[(u32, u32)], t: ColorTarget, count: u32, reason: &str| {
+            let error = preallocated_state(g, t, &es, &ps, 280, 412, count).err().unwrap();
+            assert!(error.contains(reason), "unexpected refusal: {error}");
+        };
+        reject(&guest, ColorTarget { layout: ColorLayout::Optimal64Kb, ..target }, 4, "optimal color extent");
+        reject(&guest, ColorTarget { width: 1920, height: 540, ..target }, 4, "DCC color extent");
+        let original = guest.clone();
+        guest.iter_mut().find(|(a, _)| *a == 0x30908).unwrap().1 = 4;
+        reject(&guest, target, 6, "triangle list or calibrated four-vertex strip");
+        guest = original.clone();
+        guest.iter_mut().find(|(a, _)| *a == 0x28c94).unwrap().1 = 0;
+        reject(&guest, target, 4, "DCC resolved attachment proof");
+        guest = original.clone();
+        guest.iter_mut().find(|(a, _)| *a == 0x28c70).unwrap().1 = 0x00040730;
+        reject(&guest, target, 4, "color");
+        guest = original;
+        guest.iter_mut().find(|(a, _)| *a == 0x28780).unwrap().1 = 0x65010601;
+        reject(&guest, target, 4, "blend or RGBA16F");
+    }
 
     #[test]
     fn captured_rgba16f_preallocated_state() {
@@ -563,6 +1123,22 @@ mod tests {
         let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
         let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
         let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 6).unwrap();
+        let neutral_target = ColorTarget { va: 0, ..target };
+        let template = prepare_preallocated_draw(&guest, neutral_target, 6).unwrap();
+        let reuse = template.clone().bind(target, &es, &ps, 280, 412).unwrap();
+        assert_eq!(reuse.regs, state.regs);
+        let bad_extent = ColorTarget { width: target.width + 32, ..target };
+        assert!(template.clone().bind(bad_extent, &es, &ps, 280, 412).is_err());
+        assert!(template.bind(ColorTarget { va: target.va + 4, ..target }, &es, &ps, 280, 412).is_err());
+        assert_eq!(state.regs[&0xb228], 0x000c_0003);
+        assert_eq!(state.regs[&0xb028], 0x000c_c001);
+        let smaller_es = Program { rsrc1: 0x622c_0081, ..es.clone() };
+        let larger_ps = Program { rsrc1: 0x022c_0002, ..ps.clone() };
+        let changed = preallocated_state(&guest, target, &smaller_es, &larger_ps, 280, 412, 6).unwrap();
+        let mut expected = state.regs.clone();
+        expected.insert(0xb228, 0x000c_0001);
+        expected.insert(0xb028, 0x000c_c002);
+        assert_eq!(changed.regs, expected);
         // A dynamic smaller attachment must intersect every guest scissor
         // with its actual extent, even when the captured viewport is larger.
         let mut small_guest = guest.clone();

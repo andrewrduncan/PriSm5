@@ -19,7 +19,7 @@ use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
-pub use image::{linear_image_uses, TsharpUse};
+pub use image::{host_swizzle_mode, in_place_swizzle_mode, linear_image_uses, native_owned, set_native_owned, TsharpUse};
 #[cfg(target_os = "linux")]
 mod llvm_listing;
 #[cfg(target_os = "linux")]
@@ -237,6 +237,9 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // the entire destination tuple. This more precise kill rule is
             // used only by the host-table scratch fallback; ACO inserts the
             // corresponding physical-register memory wait dependencies.
+            // V_READLANE ignores EXEC: it always writes its SGPR (the borrowed-octet restore
+            // that follows a host-table MIMG relies on this kill).
+            "v_readlane_b32" if replace_image_resources => range(bits(i.w0, 0, 8) as u16, 1),
             _ if replace_image_resources && i.enc == Enc::Smem => {
                 let width = match name {
                     "s_load_dword" | "s_buffer_load_dword" => 1,
@@ -309,6 +312,9 @@ pub struct Opts {
     /// The caller proves all dynamic descriptors belong to the supported format/layout
     /// class. Unmapped values become unbound descriptors (diagnostic suppression).
     pub dynamic_vsharp_formats: bool,
+    /// Host image-table compute: ACO loads each MIMG's T# from the table into a dead SGPR octet
+    /// (s32 and above). A MIMG with none gets an 8-SGPR block borrowed around it.
+    pub host_image_table: bool,
     /// Convert current T# FORMAT within a proved linear image layout and format class.
     /// Atomic image uses still require the singleton R32_UINT class.
     pub dynamic_image_formats: bool,
@@ -382,6 +388,16 @@ pub fn listing_with(
     Ok(listing)
 }
 
+/// Why the descriptor conversion refuses this resource instruction's form whatever its
+/// descriptor (the native coverage list, `examples/isa_coverage`); `None` when its form is taken.
+pub fn resource_form_refusal(i: &Inst) -> Option<String> {
+    match i.enc {
+        Enc::Mubuf | Enc::Mtbuf => vsharp_user(i).err().map(|e| e.0),
+        Enc::Mimg => image::image_form_refusal(i),
+        _ => None,
+    }
+}
+
 /// Named registers alone do not bound the range of M0-indexed VGPR arrays.
 fn require_direct_vgprs(code: &[Inst]) -> Result<(), Refusal> {
     if let Some(i) = code.iter().find(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel"))) {
@@ -410,7 +426,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).unwrap_or_default();
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -422,9 +438,13 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         if source_relative && src < OP_VGPR0 {
             return Err(Refusal(format!("{:#x}: relative source is not a VGPR", i.pc)));
         }
-        let values = sets.get(&i.pc).filter(|v| !v.is_empty()).ok_or_else(|| Refusal(format!("{:#x}: relative VGPR index set is unproved", i.pc)))?;
+        let proved = sets.get(&i.pc).filter(|v| !v.is_empty());
+        let values: Vec<u32> = match proved {
+            Some(v) => v.iter().copied().collect(),
+            None => unproved_relative_values(i, source_relative, allocation)?,
+        };
         let mut moves = Vec::with_capacity(values.len());
-        for &m0 in values {
+        for m0 in values {
             if m0 >= allocation as u32 {
                 return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
             }
@@ -438,6 +458,24 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         result.insert(i.pc, moves);
     }
     Ok(result)
+}
+
+/// Most arms an unproved relative move may dispatch over.
+const UNPROVED_RELATIVE_ARMS: u32 = 128;
+
+/// An unproved M0: every index that keeps the move inside the guest's allocation, in order, so
+/// `relative_move`'s last (default) arm, taken for any other M0, is the highest in-range register:
+/// an out-of-range index clamps instead of reaching the host's scratch VGPRs above the guest's.
+fn unproved_relative_values(i: &Inst, source_relative: bool, allocation: u16) -> Result<Vec<u32>, Refusal> {
+    let base = if source_relative { (i.src(0) - OP_VGPR0) as u32 } else { i.vdst() as u32 };
+    let room = (allocation as u32).saturating_sub(base);
+    if room == 0 {
+        return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
+    }
+    if room > UNPROVED_RELATIVE_ARMS {
+        return Err(Refusal(format!("{:#x}: relative VGPR index set is unproved ({room} registers in range)", i.pc)));
+    }
+    Ok((0..room).collect())
 }
 
 /// M0 is wave-uniform. Dispatch a proved small set of values via scalar branches
@@ -539,6 +577,25 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
     }
 }
 
+/// Hang guard (D4, every native path that converts V#s): a typed, structured (IDXEN) buffer
+/// store whose format is narrower than a dword. A 16-bit typed store at offset == stride hung
+/// the gfx1151 compute ring (probe 9a11eb75); R2 11:40Z refuses all 8- and 16-bit typed
+/// structured stores. Loads behaved in the probe and were refused only "until the census shows
+/// they matter": the first evo standalone census (e3f18ccf, 20:57Z) showed them as about 21
+/// skipped nodes a flip (ES vertex fetch and compute), so loads are admitted. The format is the
+/// instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
+pub fn typed_sub_dword_hang(i: &Inst, descriptor_format: u8) -> bool {
+    if !i.base_name().is_some_and(|n| n.contains("store")) {
+        return false;
+    }
+    let typed = match i.enc {
+        Enc::Mtbuf => Some(i.mtbuf_format() as u16),
+        Enc::Mubuf if i.base_name().is_some_and(|n| n.contains("_format_")) => Some(descriptor_format as u16),
+        _ => None,
+    };
+    i.buf_idxen() && typed.and_then(crate::format::gfx10).is_some_and(|f| !f.block && f.bits[0] != 0 && f.bits[0] < 32)
+}
+
 /// Select plain buffer conversions from proven descriptor snapshots, indexed by
 /// `Plan::resources`. The caller establishes that the flags and format in each
 /// snapshot hold at every dynamic use, including after any GPU writes. Base and
@@ -568,6 +625,9 @@ pub fn plain_vsharp_uses(
         let guest_format = bits(words[3], 12, 7) as u8;
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
+        }
+        if typed_sub_dword_hang(i, guest_format) {
+            return Err(Refusal(format!("{:#x}: typed sub-dword structured store (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
         }
         uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
@@ -649,6 +709,46 @@ fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec
     let mut words = a.words();
     words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), i.w1]);
     Ok(words)
+}
+
+/// Runs `shim` with an aligned block of 8 borrowed SGPRs as its scratch (none being dead at
+/// `i`): saved to lanes 0..8 of `vgpr` before and restored right after the rewritten
+/// instruction. The block avoids `reserved` and every SGPR in `avoid` (what `i` reads).
+fn with_borrowed_block(i: &Inst, reserved: u128, avoid: &[(u16, u16)], vgpr: u16, shim: impl FnOnce(u128) -> Result<Vec<u32>, Refusal>) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Mods, Src::{I, S, V}};
+    if vgpr >= 256 {
+        return Err(Refusal(format!("{:#x}: no VGPR to save scalar registers for a descriptor shim", i.pc)));
+    }
+    let block = (0..=OP_VCC_LO - 8).step_by(8).find(|&b| {
+        (0xffu128 << b) & reserved == 0 && avoid.iter().all(|&(start, n)| !(start < b + 8 && b < start + n))
+    }).ok_or_else(|| Refusal(format!("{:#x}: no scalar block to borrow for a descriptor shim", i.pc)))?;
+    let body = shim(0xffu128 << block)?;
+    let mut save = Asm::new();
+    for k in 0..8 {
+        save.vop3("v_writelane_b32", vgpr, &[S(block + k), I(k as i32)], Mods::default());
+    }
+    let mut restore = Asm::new();
+    for k in 0..8 {
+        restore.vop3("v_readlane_b32", block + k, &[V(vgpr), I(k as i32)], Mods::default());
+    }
+    let mut out = save.words();
+    out.extend(body);
+    out.extend(restore.words());
+    Ok(out)
+}
+
+/// The SGPRs a MIMG instruction reads: its T# and, for sampling, its S#.
+fn mimg_sgprs(i: &Inst) -> Vec<(u16, u16)> {
+    vec![(i.mimg_srsrc(), 8), (i.mimg_ssamp(), 4)]
+}
+
+/// `vsharp_shim` where no SGPRs are dead: an aligned block of 8 that the instruction does not
+/// read is saved to lanes 0..8 of `vgpr` (above every VGPR the program and the other rewrites'
+/// temporaries use), used as the shim's scratch, and restored right after the instruction
+/// (lane moves leave SCC alone; the instruction read its operands at issue).
+#[cfg(test)]
+fn spilled_vsharp_shim(i: &Inst, use_info: VsharpUse, reserved: u128, dynamic_formats: bool, vgpr: u16) -> Result<Vec<u32>, Refusal> {
+    with_borrowed_block(i, reserved, &[(i.buf_srsrc(), 4), (i.buf_soffset(), 1)], vgpr, |free| vsharp_shim(i, use_info, free, dynamic_formats))
 }
 
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
@@ -874,10 +974,16 @@ pub fn common_subset_with_image_uses(
     if bvh_pcs.iter().any(|pc| shim_uses.contains_key(pc) || sampler_uses.contains_key(pc) || image_uses.contains_key(pc)) {
         return Err(Refusal("BVH resource cannot use an ordinary descriptor shim".into()));
     }
-    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() && relative.is_empty() {
+    let table_mimgs: Vec<u32> = if opts.host_image_table {
+        code.iter().filter(|i| i.enc == Enc::Mimg && !is_bvh_use(i) && !sampler_uses.contains_key(&i.pc) && !image_uses.contains_key(&i.pc)).map(|i| i.pc).collect()
+    } else {
+        Vec::new()
+    };
+    let table_mimg_set: crate::HashSet<u32> = table_mimgs.iter().copied().collect();
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() && relative.is_empty() && table_mimgs.is_empty() {
         crate::HashMap::default()
     } else {
-        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).chain(table_mimgs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
         let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false)?;
@@ -891,7 +997,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || is_debug_assert_trap(i) || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || is_debug_assert_trap(i) || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc) || table_mimg_set.contains(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -971,6 +1077,20 @@ pub fn common_subset_with_image_uses(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if table_mimg_set.contains(&i.pc) {
+            let free = scratch[&i.pc] & !reserved_sgprs;
+            let octet = (32..=98).step_by(4).any(|s| (free >> s) & 255 == 255);
+            let rewritten = if octet {
+                raw
+            } else {
+                // (The block's next access after the MIMG is the restore's write: dead there, so
+                // ACO's octet search over liveness finds it.)
+                with_borrowed_block(i, reserved_sgprs | ((1u128 << 32) - 1), &mimg_sgprs(i), top + 4, |_| Ok(raw.clone()))?
+            };
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("table octet decode: {}", e.0)))?.len() as u32;
+            chunks.push(rewritten);
+            continue;
+        }
         if let Some(moves) = relative.get(&i.pc) {
             let rewritten = relative_move(i, moves, scratch[&i.pc] & !reserved_sgprs)?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("relative move decode: {}", e.0)))?.len() as u32;
@@ -998,11 +1118,21 @@ pub fn common_subset_with_image_uses(
                 if use_info.scalar_byte_stride {
                     return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
                 }
-                let mut words = vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats)?;
-                let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
-                last_copy = Some(copy);
-                st.descriptor_reuses += reused as u32;
-                words
+                match vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats) {
+                    Ok(mut words) => {
+                        let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
+                        last_copy = Some(copy);
+                        st.descriptor_reuses += reused as u32;
+                        words
+                    }
+                    // No dead SGPRs here: borrow live ones around the instruction (no copy to
+                    // reuse after it: they hold the program's values again).
+                    Err(e) if e.0.contains("no scalar scratch registers") => {
+                        with_borrowed_block(i, reserved_sgprs, &[(i.buf_srsrc(), 4), (i.buf_soffset(), 1)], top + 4,
+                            |free| vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats))?
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
@@ -1011,10 +1141,22 @@ pub fn common_subset_with_image_uses(
         }
         if let Some(&use_info) = image_uses.get(&i.pc) {
             let sampler = sampler_uses.get(&i.pc).copied();
-            let mut rewritten = image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_image_formats)?;
-            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
-            last_copy = Some(copy);
-            st.descriptor_reuses += reused as u32;
+            match image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_image_formats) {
+                Ok(mut rewritten) => {
+                    let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+                    last_copy = Some(copy);
+                    st.descriptor_reuses += reused as u32;
+                    st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("T# shim decode: {}", e.0)))?.len() as u32;
+                    st.tsharp_shims += 1;
+                    st.sampler_shims += sampler.is_some() as u32;
+                    chunks.push(rewritten);
+                    continue;
+                }
+                Err(e) if !e.0.contains("no scalar scratch registers") => return Err(e),
+                Err(_) => {}
+            }
+            let rewritten = with_borrowed_block(i, reserved_sgprs, &mimg_sgprs(i), top + 4,
+                |free| image::image_shim(i, &raw, use_info, sampler, free, opts.dynamic_image_formats))?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("T# shim decode: {}", e.0)))?.len() as u32;
             st.tsharp_shims += 1;
             st.sampler_shims += sampler.is_some() as u32;
@@ -1022,10 +1164,17 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = sampler_uses.get(&i.pc) {
-            let mut rewritten = sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs)?;
-            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
-            last_copy = Some(copy);
-            st.descriptor_reuses += reused as u32;
+            let rewritten = match sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs) {
+                Ok(mut rewritten) => {
+                    let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+                    last_copy = Some(copy);
+                    st.descriptor_reuses += reused as u32;
+                    rewritten
+                }
+                Err(e) if e.0.contains("no scalar scratch registers") => with_borrowed_block(i, reserved_sgprs, &mimg_sgprs(i), top + 4,
+                    |free| sampler::sampler_shim(i, &raw, use_info, free))?,
+                Err(e) => return Err(e),
+            };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
             st.sampler_shims += 1;
             chunks.push(rewritten);
@@ -1387,18 +1536,42 @@ mod tests {
         }
         assert!(common_subset_with(&words, &Opts { guest_vgprs: Some(15), ..opts }).is_err());
 
+        // An unproved index: every in-allocation value gets an arm (no v_movrel left), and the
+        // guest and host agree for each of them.
         let mut unknown = Asm::new();
+        for v in 0..20 {
+            unknown.vop1("v_mov_b32", v, I(v as i32 + 100));
+        }
         unknown.sop1("s_mov_b32", crate::OP_M0, S(0));
         unknown.vop1("v_movrels_b32", 1, V(0));
         unknown.end();
-        assert!(common_subset_with(&unknown.words(), &opts).is_err());
+        let (host_words, stats) = common_subset_with(&unknown.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host_words).unwrap();
+        assert!(host.iter().all(|i| !i.base_name().is_some_and(|n| n.starts_with("v_movrel"))));
+        let guest_unknown = crate::decode_program(&unknown.words()).unwrap();
+        for index in 0..20 {
+            let (_, gv) = run_code(&guest_unknown, 20, 0, vec![index]);
+            let (_, hv) = run_code(&host, 20, 0, vec![index]);
+            assert_eq!(gv[1], hv[1], "index {index}");
+        }
+        // Out of range: clamped to the highest in-range register, never past the allocation.
+        let (_, hv) = run_code(&host, 20, 0, vec![40]);
+        assert_eq!(hv[1][0], 119);
+        // A range wider than the arm cap stays refused.
+        assert!(common_subset_with(&unknown.words(), &Opts { guest_vgprs: Some(200), ..opts }).is_err());
 
         let mut entry_loop = Asm::new();
         entry_loop.vop1("v_movrels_b32", 1, V(0));
         entry_loop.sop1("s_mov_b32", crate::OP_M0, I(2));
         entry_loop.sopp("s_branch", (-3i16) as u16);
         entry_loop.end();
-        assert!(common_subset_with(&entry_loop.words(), &opts).is_err());
+        // M0 is undefined on entry, so {2} is not a proof: the unproved fallback dispatches over
+        // the whole allocation (one arm per register: 20 compares before the default arm).
+        let (host, stats) = common_subset_with(&entry_loop.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host).unwrap();
+        assert_eq!(host.iter().filter(|i| i.base_name() == Some("s_cmp_eq_u32")).count(), 19);
 
         let mut out_of_range = Asm::new();
         out_of_range.sop1("s_mov_b32", crate::OP_M0, I(20));
@@ -1480,7 +1653,11 @@ mod tests {
         let (hs, hv) = run(&host, 32);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+        // Under the wrong wave size the waterfall proof fails: the unproved fallback (every
+        // in-allocation index) still matches the guest.
+        let (host, stats) = common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        assert_eq!(run(&words, 32).1, run(&host, 32).1);
     }
 
     #[test]
@@ -1556,7 +1733,8 @@ mod tests {
         let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+        // Wrong wave size: the proof fails and the unproved fallback is used.
+        assert_eq!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).unwrap().1.relative_moves, 2);
     }
 
     #[test]
@@ -1737,6 +1915,52 @@ mod tests {
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
         }
+    }
+
+    #[test]
+    fn host_table_scratch_sees_a_borrowed_octet_dead_at_its_mimg() {
+        use crate::asm::{Asm, Src::S};
+        // s[32:105] all live across the MIMG (read after it): no dead octet.
+        let busy = |a: &mut Asm| for r in (32..104).step_by(2) { a.sop2("s_add_u32", 0, S(r), S(r + 1)); };
+        let mimg = [0xF000_0108u32, 1 << 16 | 2 << 8]; // image_load v2, v0, s[4:11] dmask 1, 2D
+        let mut plain = Asm::new();
+        plain.raw(&mimg);
+        busy(&mut plain);
+        plain.end();
+        let code = crate::decode_words(&plain.words()).unwrap();
+        assert_eq!(code[0].base_name(), Some("image_load"));
+        let free = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        assert_eq!((free >> 32) & 0xff, 0);
+        let borrowed = with_borrowed_block(&code[0], (1u128 << 32) - 1, &mimg_sgprs(&code[0]), 40, |_| Ok(mimg.to_vec())).unwrap();
+        let mut a = Asm::new();
+        a.raw(&borrowed);
+        busy(&mut a);
+        a.end();
+        let code = crate::decode_words(&a.words()).unwrap();
+        let at = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+        let free = scratch_sgprs_before_with_relative(&code, &[at], &crate::HashSet::default(), true).unwrap()[&at];
+        assert_eq!((free >> 32) & 0xff, 0xff, "the borrowed block s[32:39] is dead at the MIMG");
+    }
+
+    #[test]
+    fn spilled_vsharp_shim_borrows_and_restores_a_scalar_block() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let code = crate::decode_words(&a.words()).unwrap();
+        let use_info = VsharpUse { pc: 0, guest_format: None, scalar_byte_stride: false };
+        // s[4:7] is the V#: the block skips 0..8 and takes s[8:15]; s[0:7]... reserved 0x3.
+        let out = spilled_vsharp_shim(&code[0], use_info, 0x3, false, 40).unwrap();
+        let insts = crate::decode_words(&out).unwrap();
+        let names: Vec<_> = insts.iter().map(|i| i.base_name().unwrap_or("?").to_string()).collect();
+        assert!(names[..8].iter().all(|n| n.starts_with("v_writelane_b32")), "{names:?}");
+        assert!(names[names.len() - 8..].iter().all(|n| n.starts_with("v_readlane_b32")), "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.as_str() == "buffer_store_dword").count(), 1);
+        let store = insts.iter().find(|i| i.base_name() == Some("buffer_store_dword")).unwrap();
+        assert!((8..16).contains(&store.buf_srsrc()), "the shim's copy is in the borrowed block");
+        assert!(spilled_vsharp_shim(&code[0], use_info, u128::MAX, false, 40).is_err());
+        assert!(spilled_vsharp_shim(&code[0], use_info, 0, false, 256).is_err());
     }
 
     #[test]
@@ -2122,6 +2346,86 @@ mod tests {
             assert_eq!(&sgprs[8..16], &guest);
             assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
             assert_eq!(sgprs[47], 1);
+        }
+    }
+
+    #[test]
+    fn typed_sub_dword_structured_access_is_the_hang_class() {
+        use crate::asm::Src::I;
+        let first = |build: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            build(&mut a);
+            a.end();
+            crate::decode_program(&a.words()).unwrap()[0]
+        };
+        let (r16, r32, rg16) = (sixteen(), 20u8, 29u8);
+        // MUBUF typed: the descriptor's format decides; structured (IDXEN) only.
+        let store = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, false, true));
+        let load = first(&|a| a.mubuf("buffer_load_format_x", 1, 0, 4, I(0), 0, false, true));
+        let raw = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, true, false));
+        let untyped = first(&|a| a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, false, true));
+        assert!(typed_sub_dword_hang(&store, r16));
+        assert!(!typed_sub_dword_hang(&load, r16), "loads are admitted (census, R2 11:40Z)");
+        let t16_load = first(&|a| a.mtbuf("tbuffer_load_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        assert!(!typed_sub_dword_hang(&t16_load, r32));
+        assert!(typed_sub_dword_hang(&store, rg16), "16-bit components");
+        assert!(!typed_sub_dword_hang(&store, r32));
+        assert!(!typed_sub_dword_hang(&raw, r16), "not structured");
+        assert!(!typed_sub_dword_hang(&untyped, r16), "untyped");
+        // MTBUF: the instruction's own format, whatever the descriptor says.
+        let t16 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        let t32 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r32 as u32));
+        assert!(typed_sub_dword_hang(&t16, r32));
+        assert!(!typed_sub_dword_hang(&t32, r16));
+    }
+
+    /// The gfx10 buffer format id of 16_UNORM.
+    fn sixteen() -> u8 {
+        (0..128u16).find(|&i| crate::format::gfx10(i).is_some_and(|f| f.bits == [16, 0, 0, 0] && !f.block)).unwrap() as u8
+    }
+
+    #[test]
+    fn gfx11_image_copy_keeps_array_and_volume_fields() {
+        use crate::asm::Src::{I, L};
+        // A 2D array (TYPE 13) with DEPTH 5 and BASE_ARRAY 2, and a 3D volume (TYPE 10, DEPTH 63).
+        for (ty, word4) in [(13u32, 5 | 2 << 16), (10, 63), (11, 5), (8, 0), (12, 7 | 1 << 16)] {
+            let guest = [0x1234_5678, 0x8000_0012 | (56 << 20), 0x807f_003f, (ty << 28) | 0x0003_2fac, word4, 0x0071_2330, 0x0008_0000, 0x1234];
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host: NativeGfx::Gfx11, guest_pitch_bpe: None };
+            let mut a = Asm::new();
+            for (idx, word) in guest.into_iter().enumerate() {
+                a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+            }
+            a.sopc("s_cmp_lg_u32", I(1), I(0));
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false).unwrap();
+            a.raw(&prefix);
+            a.end();
+            let (sgprs, _) = run(&a.words(), 1);
+            let d = &sgprs[desc as usize..desc as usize + 8];
+            assert_eq!((d[3], d[4]), (guest[3], guest[4]), "type {ty}");
+        }
+    }
+
+    #[test]
+    fn image_dimensions_admitted_by_host() {
+        // image_sample with dim 2D (0x08), 3D (0x10), cube (0x18), 2D array (0x28), 2D MSAA (0x30).
+        for (dim, ty, gfx11, gfx12) in [(1u32, 9u32, true, true), (2, 10, true, false), (3, 11, true, false), (5, 13, true, false), (6, 14, false, false)] {
+            let words = [0xf080_0f00 | dim << 3, 0x0040_0514, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].mimg_dim(), dim);
+            assert_eq!(image::image_form_refusal(&code[0]).is_none(), dim <= 5, "dim {dim}");
+            if dim > 5 {
+                continue;
+            }
+            let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+            let resource = plan.inst_res[&0].0;
+            let mut snapshots = vec![None; plan.resources.len()];
+            let word4 = if ty == 9 { 0 } else { 3 };
+            snapshots[resource] = Some([0, 56 << 20, 0, ty << 28, word4, 0, 0, 0]);
+            assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_ok(), gfx11, "dim {dim} gfx11");
+            assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).is_ok(), gfx12, "dim {dim} gfx12");
+            // Still linear only: a tiled array is refused.
+            snapshots[resource] = Some([0, 56 << 20, 0, ty << 28 | 1 << 20, word4, 0, 0, 0]);
+            assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_err());
         }
     }
 

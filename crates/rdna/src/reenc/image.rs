@@ -32,12 +32,57 @@ fn host_image_format(guest: u16) -> Option<u32> {
     }
 }
 
+/// Native-owned memory (the standalone native backend, overhaul): only the host GPU writes and
+/// reads guest images, so the guest's swizzle mode, array/pitch and compression fields pass
+/// through unchanged and stay self-consistent. Images the guest CPU wrote in a swizzle the two
+/// generations lay out differently will look wrong; that is accepted for now.
+static NATIVE_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_native_owned(on: bool) {
+    NATIVE_OWNED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_owned() -> bool {
+    NATIVE_OWNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The guest T# TYPE for each MIMG dimension the conversion takes: 1D, 2D, 3D, cube, 1D array,
+/// 2D array (MSAA needs FMASK and stays out).
+pub(crate) fn dim_type(dim: u32) -> Option<u32> {
+    (dim <= 5).then_some(8 + dim)
+}
+
+/// Whether the host implements a gfx10 SW_MODE value as the same mode. gfx11 dropped the
+/// standard (_S) and the non-XOR render/Z forms; it keeps linear, the display (_D) forms and
+/// the XOR render/Z forms (Mesa addrlib gfx11 swizzle mode table). gfx12 renumbers its modes.
+pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+    host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
+}
+
+/// Whether guest data tiled in `mode` reads correctly in place on the host. The XOR modes
+/// (16..=27) are implemented (host_swizzle_mode: fine for memory only the host GPU writes and
+/// reads) but not with the guest's address equation: the guest tiled with gfx10.1 non-RB+
+/// patterns and its own pipe count, the host hashes with RB+ patterns and its own
+/// GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass through only with
+/// DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
+pub fn in_place_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+    static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
+    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && host_swizzle_mode(host, mode))
+}
+
 fn image_user(i: &Inst) -> bool {
-    i.enc == Enc::Mimg && i.mimg_dim() == 1 && i.base_name().is_some_and(|name| {
+    i.enc == Enc::Mimg && dim_type(i.mimg_dim()).is_some() && i.base_name().is_some_and(|name| {
         name.starts_with("image_load") || name.starts_with("image_store") ||
         name.starts_with("image_sample") || name.starts_with("image_gather4") ||
         matches!(name, "image_get_lod" | "image_get_resinfo" | "image_atomic_or")
     })
+}
+
+/// Why `linear_image_uses` refuses this image instruction's form whatever its descriptor.
+pub(crate) fn image_form_refusal(i: &Inst) -> Option<String> {
+    (i.enc == Enc::Mimg && !i.base_name().is_some_and(|name| name.starts_with("image_bvh")) && !image_user(i))
+        .then(|| format!("{:#x}: unsupported image instruction", i.pc))
 }
 
 /// Prove each selected T# from the Plan's resource snapshot. The memory owner must
@@ -66,11 +111,28 @@ pub fn linear_image_uses(
         let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
             return Err(Refusal(format!("{:#x}: T# has no valid descriptor snapshot", i.pc)));
         };
-        // TYPE=2D, SW_MODE=linear, no array/pitch overrides, PRT or LOD counter,
+        // GFX11 keeps the guest's TYPE (word3) and DEPTH/BASE_ARRAY (word4) where gfx10 has them
+        // (`image_prefix` copies both): 1D, 2D, 3D, cube and the arrays convert alike. GFX12
+        // moved them: plain 2D only there, for now.
+        let ty = words[3] >> 28;
+        let shaped = match host {
+            NativeGfx::Gfx11 => (8..=13).contains(&ty),
+            NativeGfx::Gfx12 => ty == 9 && i.mimg_dim() == 1 && words[4] == 0,
+        };
+        if !shaped {
+            return Err(Refusal(format!("{:#x}: T# type {ty} with dimension {} is not converted for {host:?}", i.pc, i.mimg_dim())));
+        }
+        // SW_MODE=linear, no PRT or LOD counter,
         // cache overrides, sample pattern, or write/read compression.
-        if words[3] >> 28 != 9 || words[3] & (31 << 20) != 0 || words[4] != 0 ||
-            words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0 {
-            return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout", i.pc)));
+        let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
+        // Native-owned: in place only in a swizzle mode the host implements as the same mode,
+        // never a write through a compressed view (metadata the host lays out differently: the
+        // 929dfc95 hang class); the rest go through native shadows (backend-amd image table).
+        let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
+        let compressed = words[6] & 0x0030_0000 != 0;
+        if !plain && !(native_owned() && in_place_swizzle_mode(host, (words[3] >> 20) & 31) && !(writes && compressed)) {
+            return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout (type {} sw {} {}{})", i.pc,
+                words[3] >> 28, (words[3] >> 20) & 31, if compressed { "compressed " } else { "" }, if writes { "written" } else { "read" })));
         }
         let guest_format = ((words[1] >> 20) & 0x1ff) as u16;
         if host_image_format(guest_format).is_none() {
@@ -126,6 +188,11 @@ pub(super) fn image_prefix(
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     for offset in (0..8).step_by(2) {
         a.sop1("s_mov_b64", desc + offset, S(source + offset));
+    }
+    // Native-owned: render targets and storage are written without DCC, so reads ignore the
+    // metadata too (word 6's compression flags; gfx11 COMPRESSION_EN is bit 21).
+    if native_owned() && use_info.host == NativeGfx::Gfx11 {
+        a.sop2("s_and_b32", desc + 6, S(desc + 6), L(!0x00f0_0000u32));
     }
     let shift = match use_info.host { NativeGfx::Gfx11 => 20, NativeGfx::Gfx12 => 17 };
     let format = if let Some(format) = static_format {
@@ -219,4 +286,32 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
         out.extend(raw);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod swizzle_mode_tests {
+    use super::*;
+
+    #[test]
+    fn implemented_and_in_place_modes_differ_on_xor() {
+        let g = NativeGfx::Gfx11;
+        // Linear and the non-XOR display modes: implemented, and identical to the guest's.
+        for m in [0, 2, 6, 10] {
+            assert!(host_swizzle_mode(g, m) && in_place_swizzle_mode(g, m), "mode {m}");
+        }
+        // XOR modes: host targets may use them, guest data in them may not be read in place.
+        for m in [18, 22, 24, 26, 27] {
+            assert!(host_swizzle_mode(g, m), "mode {m}");
+            if std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() != Ok("1") {
+                assert!(!in_place_swizzle_mode(g, m), "mode {m}");
+            }
+        }
+        // _S (1, 5, 9) and the non-XOR render/Z forms: neither.
+        for m in [1, 5, 9, 25] {
+            assert!(!in_place_swizzle_mode(g, m), "mode {m}");
+        }
+        for m in [1, 5, 9] {
+            assert!(!host_swizzle_mode(g, m), "mode {m}");
+        }
+    }
 }

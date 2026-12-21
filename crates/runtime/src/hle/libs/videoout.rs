@@ -602,6 +602,13 @@ pub fn buffer_busy(handle: i32, index: i32) -> bool {
     port(handle, |p| p.current == index || p.pending.iter().any(|f| f.index == index)).unwrap_or(false)
 }
 
+/// The registered display buffers' addresses, or None when the port is busy (never blocks:
+/// GPU submission threads ask this while a flip may hold the port).
+pub fn display_buffer_addrs_try() -> Option<Vec<u64>> {
+    let g = PORT.try_lock()?;
+    Some(g.as_ref().map(|p| p.buffers.iter().flatten().map(|b| b.addr).collect()).unwrap_or_default())
+}
+
 pub fn display_buffer(index: i32) -> Option<(DisplayBuffer, BufferAttr)> {
     let g = PORT.lock();
     let p = g.as_ref()?;

@@ -1,8 +1,7 @@
-//! The shared device (DESIGN.md §2): RADV's amdgpu device, found through the render node of the
-//! Vulkan physical device, and checked to be the same drm_file (so the same GPU VM).
+//! An AMD render node and its GPU VM. The standalone backend owns its DRM client.
 
 use crate::drm::{self, Dev, Drm};
-use std::ffi::c_void;
+use std::{ffi::c_void, fs::OpenOptions, os::fd::AsRawFd};
 
 /// Host graphics levels the native backend knows. Only `admitted()` ones run guest code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,33 +99,55 @@ impl Device {
         if before.is_empty() {
             return Err(format!("no open fd on {node}: the Vulkan device is not on this render node"));
         }
-        let cnode = std::ffi::CString::new(node.clone()).unwrap();
-        // SAFETY: open(2) with a valid path.
-        let fd = unsafe { libc::open(cnode.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(format!("open {node}: {}", std::io::Error::last_os_error()));
-        }
-        let (mut maj, mut min, mut dev) = (0u32, 0u32, std::ptr::null_mut());
-        // SAFETY: valid fd and out pointers.
-        let r = unsafe { (drm.f.amdgpu_device_initialize)(fd, &mut maj, &mut min, &mut dev) };
-        if r != 0 {
-            unsafe { libc::close(fd) };
-            return Err(format!("amdgpu_device_initialize: {}", drm::errno_text(r)));
-        }
-        // SAFETY: dev is a valid device handle.
-        let devfd = unsafe { (drm.f.amdgpu_device_get_fd)(dev) };
-        let client = drm_client(devfd);
-        // libdrm dups the fd of a device it creates and ignores ours when it deduplicates, so
-        // ours is never needed (and fd inequality proves nothing: the client id decides).
-        unsafe { libc::close(fd) };
-        if !client.is_some_and(|c| before.contains(&c)) {
-            unsafe { (drm.f.amdgpu_device_deinitialize)(dev) };
-            return Err(match client {
+        Self::open_client(drm, &node, |_, client| {
+            if client.is_some_and(|c| before.contains(&c)) {
+                return Ok(());
+            }
+            Err(match client {
                 Some(c) => format!("libdrm's device (DRM client {c}) is not RADV's ({before:?}): the GPU VM would not be shared"),
                 None => "the kernel reports no DRM client ids (fdinfo): the shared GPU VM cannot be verified".into(),
-            });
+            })
+        })
+    }
+
+    /// Opens the standalone GPU VM. Start this before creating any presenter
+    /// on the same node, as libdrm can deduplicate devices opened in-process.
+    pub fn open_owned(render_minor: i64) -> Result<Device, String> {
+        let node = format!("/dev/dri/renderD{render_minor}");
+        Self::open_client(Drm::load()?, &node, |opened, client| match (opened, client) {
+            (Some(opened), Some(client)) if opened == client => Ok(()),
+            (Some(opened), Some(client)) => Err(format!("libdrm reused DRM client {client} instead of the native client {opened}")),
+            _ => Err("the kernel reports no DRM client ids (fdinfo): the native GPU VM cannot be verified".into()),
+        })
+    }
+
+    fn open_client(
+        drm: Drm,
+        node: &str,
+        check: impl FnOnce(Option<u64>, Option<u64>) -> Result<(), String>,
+    ) -> Result<Device, String> {
+        let file = OpenOptions::new().read(true).write(true).open(node)
+            .map_err(|error| format!("open {node}: {error}"))?;
+        let fd = file.as_raw_fd();
+        let (mut maj, mut min, mut dev) = (0u32, 0u32, std::ptr::null_mut());
+        // SAFETY: the file and out pointers are live through initialization.
+        let r = unsafe { (drm.f.amdgpu_device_initialize)(fd, &mut maj, &mut min, &mut dev) };
+        if r != 0 {
+            return Err(format!("amdgpu_device_initialize: {}", drm::errno_text(r)));
         }
-        let info = query(&drm, dev, client)?;
+        // SAFETY: successful initialization produced a valid device handle.
+        let devfd = unsafe { (drm.f.amdgpu_device_get_fd)(dev) };
+        let client = drm_client(devfd);
+        // libdrm duplicates the fd for a new device and retains its existing fd
+        // when reusing one. DRM client identity is the VM identity in both cases.
+        let info = match check(drm_client(fd), client).and_then(|()| query(&drm, dev, client)) {
+            Ok(info) => info,
+            Err(error) => {
+                // SAFETY: release the reference from successful initialization.
+                unsafe { (drm.f.amdgpu_device_deinitialize)(dev) };
+                return Err(error);
+            }
+        };
         let mut d = Device { drm, dev, info, fault0: None };
         d.fault0 = d.fault();
         Ok(d)
@@ -154,7 +175,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // SAFETY: drops our reference; RADV keeps its own.
+        // SAFETY: releases the reference acquired during initialization.
         unsafe { (self.drm.f.amdgpu_device_deinitialize)(self.dev) };
     }
 }

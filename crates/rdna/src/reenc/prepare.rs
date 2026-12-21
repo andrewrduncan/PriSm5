@@ -534,7 +534,9 @@ pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: Descr
         NativeGfx::Gfx12 => tg_size,
     };
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
-    let reserved = (1u128 << 32) - 1;
+    // The host entry's user SGPRs (with the table pointer) and system SGPRs; the shims may use
+    // any other dead register (ACO picks the table's T# octets after them, from liveness).
+    let reserved = (1u128 << (u32::from(host_user) + system_count)) - 1;
     let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
     annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
     let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
@@ -690,6 +692,7 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             let uses = descriptor_uses(code, plan, &proof, host, host_images)?;
             opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
             opts.dynamic_image_formats = proof.dynamic_image_formats;
+            opts.host_image_table = host_images;
             uses
         }
     };
@@ -768,8 +771,12 @@ mod tests {
         let mut changed = moved;
         let input = plan.resources().inst_res[&0].0;
         let valid = changed[input].unwrap();
-        changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (29 << 12);
+        changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (20 << 12);
         assert_ne!(class, descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).unwrap());
+        // A 16-bit-component format on this structured typed load is admitted: only typed
+        // sub-dword stores are the hang class (D4; loads by census, R2 11:40Z).
+        changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (29 << 12);
+        assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_ok());
         changed[input] = Some(valid);
         changed[input].as_mut().unwrap()[1] |= 1 << 31;
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());

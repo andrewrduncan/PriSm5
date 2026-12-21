@@ -77,7 +77,11 @@ impl GpuBuf {
             return Err(format!("amdgpu_bo_alloc {size:#x}: {}", drm::errno_text(r)));
         }
         let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
-        let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
+        let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_reservation(size), 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
+        // DS_NATIVE_BUF_LOG=1: each buffer's VA span (to name the buffer a VM fault lands past).
+        if r == 0 && std::env::var("DS_NATIVE_BUF_LOG").as_deref() == Ok("1") {
+            eprintln!("native buf {va:#x}..{:#x} ({size:#x}, exec {exec}) at {}", va + size, std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("backend_amd::") && !l.contains("queue::GpuBuf")).take(3).map(str::trim).collect::<Vec<_>>().join(" < "));
+        }
         if r != 0 {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("amdgpu_va_range_alloc: {}", drm::errno_text(r)));
@@ -129,6 +133,13 @@ impl GpuBuf {
         unsafe { std::ptr::read_volatile(self.cpu.add(off as usize) as *const u64) }
     }
 
+    /// Copies bytes the GPU has finished writing.
+    pub fn read(&self, off: u64, out: &mut [u8]) {
+        assert!(off + out.len() as u64 <= self.size);
+        // SAFETY: in bounds; the caller's ticket discipline keeps the GPU off the range.
+        unsafe { std::ptr::copy_nonoverlapping(self.cpu.add(off as usize), out.as_mut_ptr(), out.len()) };
+    }
+
     pub fn write(&self, off: u64, data: &[u8]) {
         assert!(off + data.len() as u64 <= self.size);
         // SAFETY: in bounds; the GPU does not use the range now (the caller's ticket discipline).
@@ -144,6 +155,16 @@ impl GpuBuf {
         #[cfg(not(target_arch = "x86_64"))]
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Unmapped VA kept after every backend buffer (hang guard D4, R2 20:44): a shader running past
+/// the attribute ring, a code block or an image faults at an address the kernel log names,
+/// instead of writing into the next buffer.
+pub const GUARD_BYTES: u64 = 1 << 16;
+
+/// The VA a buffer of `size` mapped bytes reserves: its mapping, then the guard gap.
+pub fn va_reservation(size: u64) -> u64 {
+    size.next_multiple_of(1 << 16) + GUARD_BYTES
 }
 
 impl Drop for GpuBuf {
@@ -340,6 +361,8 @@ pub struct Queue {
     inflight: std::collections::VecDeque<(u64, u64, u64)>,
     seq: u64,
     failed_from: Option<u64>,
+    /// The queue as the hang watchdog sees it.
+    watch: Arc<crate::watchdog::Watched>,
 }
 
 // SAFETY: the context is used only through &mut self (submit) or read-only syncobj queries.
@@ -452,7 +475,8 @@ impl Queue {
                 return Err(e);
             }
         };
-        Ok(Queue { dev: dev.clone(), id, engine, ctx, syncobj, arena, head: 0, inflight: Default::default(), seq: 0, failed_from: None })
+        let watch = crate::watchdog::Watched::register(id, QueueHandle { dev: dev.clone(), ctx, syncobj });
+        Ok(Queue { dev: dev.clone(), id, engine, ctx, syncobj, arena, head: 0, inflight: Default::default(), seq: 0, failed_from: None, watch })
     }
 
     pub fn syncobj(&self) -> u32 {
@@ -558,6 +582,9 @@ impl Queue {
     /// BO list handle `bo_list` (0: none). Returns the ticket.
     pub fn submit_reserved(&mut self, r: Reserved, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
         assert_eq!(r.seq, self.seq, "another submit came between reserve and submit_reserved");
+        if crate::watchdog::stopped() {
+            return Err(QueueError::Submit("the native hang watchdog stopped submissions".into()));
+        }
         let (at, bytes) = (r.at, r.bytes);
         let gl2_invalidates = r.gl2_invalidates;
         let seq = self.seq + 1;
@@ -594,6 +621,13 @@ impl Queue {
         self.seq = seq;
         self.head = at + bytes;
         self.inflight.push_back((at, self.head, seq));
+        let arena = self.arena.cpu;
+        self.watch.submitted(seq, || {
+            let mut w = vec![0u32; bytes as usize / 4];
+            // SAFETY: the IB just copied to [at, at + bytes), in flight (not reused) until done.
+            unsafe { std::ptr::copy_nonoverlapping(arena.add(at as usize), w.as_mut_ptr() as *mut u8, bytes as usize) };
+            w
+        });
         Ok(Ticket { queue: self.id, seq })
     }
 }
@@ -602,6 +636,7 @@ impl Drop for Queue {
     fn drop(&mut self) {
         // Work still in flight keeps the arena in use: wait (bounded) before freeing it.
         let _ = self.wait(self.seq, Duration::from_secs(5));
+        self.watch.retire();
         let f = &self.dev.drm.f;
         unsafe {
             (f.amdgpu_cs_destroy_syncobj)(self.dev.dev, self.syncobj);
@@ -633,4 +668,18 @@ pub fn completed(queues: &[Queue]) -> TicketSet {
         t.add(Ticket { queue: q.id, seq: q.completed() });
     }
     t
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn every_buffer_reserves_an_unmapped_guard_gap() {
+        assert_eq!(va_reservation(1), (1 << 16) + GUARD_BYTES);
+        assert_eq!(va_reservation(22 << 16), (22 << 16) + GUARD_BYTES);
+        // The gap starts exactly at the end of the 64 KiB-rounded mapping.
+        let size = 0x12345u64;
+        assert_eq!(va_reservation(size) - GUARD_BYTES, size.next_multiple_of(1 << 16));
+    }
 }

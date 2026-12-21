@@ -223,6 +223,7 @@ fn lookup_prepared(
 #[repr(u8)]
 pub enum HostImageFormat {
     R8Unorm = 1,
+    R16Unorm = 7,
     R16Float = 13,
     Rg8Unorm = 14,
     R32Uint = 20,
@@ -230,6 +231,8 @@ pub enum HostImageFormat {
     Rg16Float = 29,
     R11G11B10Float = 30,
     Rgba8Unorm = 42,
+    Rgba8Uint = 46,
+    Rg32Uint = 48,
     Rg32Float = 50,
     Rgba16Float = 57,
     Rgba32Float = 63,
@@ -240,9 +243,9 @@ impl HostImageFormat {
     fn texel_bytes(self) -> u64 {
         match self {
             Self::R8Unorm => 1,
-            Self::R16Float | Self::Rg8Unorm => 2,
-            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
-            Self::Rg32Float | Self::Rgba16Float => 8,
+            Self::R16Unorm | Self::R16Float | Self::Rg8Unorm => 2,
+            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Uint | Self::Rgba8Srgb => 4,
+            Self::Rg32Uint | Self::Rg32Float | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
         }
     }
@@ -417,7 +420,7 @@ struct SampledFormatLayout {
 impl SampledFormatLayout {
     fn texels(format: HostImageFormat) -> Self {
         let identity = match format {
-            HostImageFormat::R8Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
+            HostImageFormat::R8Unorm | HostImageFormat::R16Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
             HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
             HostImageFormat::R11G11B10Float => 0x3ac,
             _ => 0xfac,

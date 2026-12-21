@@ -14,16 +14,19 @@ pub const fn pkt3(op: u32, count: u32) -> u32 {
 pub const NOP: u32 = 0x10;
 pub const DISPATCH_DIRECT: u32 = 0x15;
 pub const DISPATCH_INDIRECT: u32 = 0x16;
+pub const SET_PREDICATION: u32 = 0x20;
 pub const SET_BASE: u32 = 0x11;
 pub const WRITE_DATA: u32 = 0x37;
 pub const WAIT_REG_MEM: u32 = 0x3C;
 pub const COPY_DATA: u32 = 0x40;
+pub const PFP_SYNC_ME: u32 = 0x42;
 pub const DMA_DATA: u32 = 0x50;
 pub const EVENT_WRITE: u32 = 0x46;
 pub const RELEASE_MEM: u32 = 0x49;
 pub const ACQUIRE_MEM: u32 = 0x58;
 pub const SET_SH_REG: u32 = 0x76;
 pub const SHADER_TYPE_CS: u32 = 1 << 1;
+pub(crate) const MAX_DMA_MOVE_PIECES: u64 = 1024;
 
 /// Compute SH registers (byte offsets; SET_SH_REG takes (reg - 0xB000) / 4).
 pub mod reg {
@@ -155,12 +158,41 @@ impl Ib {
         self.w.extend_from_slice(&[pkt3(EVENT_WRITE, 0), 7 | (4 << 8)]);
     }
 
+    pub fn ps_partial_flush(&mut self) {
+        self.w.extend_from_slice(&[pkt3(EVENT_WRITE, 0), 16 | (4 << 8)]);
+    }
+
+    /// Orders the graphics command processor's prefetch behind the ME.
+    pub fn pfp_sync_me(&mut self) {
+        self.w.extend_from_slice(&[pkt3(PFP_SYNC_ME, 0), 0]);
+    }
+
+    /// Stores occlusion counters on gfx11 and newer, using the EVENT_WRITE
+    /// form that does not depend on a newer PFP firmware's ZPASS opcode.
+    pub fn occlusion_sample(&mut self, va: u64) {
+        const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
+        const OCCLUSION_INDEX: u32 = 1;
+        self.w.extend_from_slice(&[
+            pkt3(EVENT_WRITE, 2), PIXEL_PIPE_STAT_DUMP | (OCCLUSION_INDEX << 8),
+            va as u32, (va >> 32) as u32,
+        ]);
+    }
+
     /// WRITE_DATA of dwords to memory, confirmed before later packets (WR_CONFIRM).
     pub fn write_data(&mut self, va: u64, data: &[u32]) {
         // DST_SEL 5 = memory, WR_CONFIRM, ENGINE_SEL ME
         self.w.push(pkt3(WRITE_DATA, 2 + data.len() as u32));
         self.w.extend_from_slice(&[(5 << 8) | (1 << 20), va as u32, (va >> 32) as u32]);
         self.w.extend_from_slice(data);
+    }
+
+    /// Apply a validated graphics-ring boolean predicate to just this write.
+    pub fn predicated_write_data(&mut self, va: u64, data: &[u32], address: u64, control: u32) {
+        self.w.extend_from_slice(&[pkt3(SET_PREDICATION, 2), control, address as u32, (address >> 32) as u32]);
+        let header = self.w.len();
+        self.write_data(va, data);
+        self.w[header] |= 1; // TYPE3 predicate bit.
+        self.w.extend_from_slice(&[pkt3(SET_PREDICATION, 2), 0, 0, 0]);
     }
 
     /// COPY_DATA of one dword (or two with `wide`) from memory to memory, confirmed.
@@ -170,33 +202,70 @@ impl Ib {
         self.w.extend_from_slice(&[pkt3(COPY_DATA, 4), ctrl, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32]);
     }
 
+    /// COPY_DATA from the free-running GPU clock, distinct from an EOP timestamp.
+    pub fn copy_timestamp(&mut self, dst: u64, wide: bool) {
+        const CLOCK_SOURCE: u32 = 9;
+        const MEMORY_DESTINATION: u32 = 5 << 8;
+        const CONFIRM_WRITE: u32 = 1 << 20;
+        let control = CLOCK_SOURCE | MEMORY_DESTINATION | CONFIRM_WRITE | (u32::from(wide) << 16);
+        self.w.extend_from_slice(&[pkt3(COPY_DATA, 4), control, 0, 0, dst as u32, (dst >> 32) as u32]);
+    }
+
     /// CP DMA copy of `bytes` from `src` to `dst` through L2 (DMA_DATA, gfx11's 32 KiB less
     /// a 32-byte alignment per packet). Each packet waits for earlier writes it may read
     /// (RAW_WAIT); the last also holds later packets until the copy is done (CP_SYNC).
     pub fn dma_copy(&mut self, src: u64, dst: u64, bytes: u64) {
+        self.dma_copy_on_ring(src, dst, bytes, false);
+    }
+
+    fn dma_copy_on_ring(&mut self, src: u64, dst: u64, bytes: u64, mec: bool) {
         const MAX: u64 = 32767 & !31;
         let mut off = 0;
         while off < bytes {
             let n = (bytes - off).min(MAX);
             let last = off + n == bytes;
-            let header = (3 << 20) | (3 << 29) | if last { 1 << 31 } else { 0 }; // DST_SEL, SRC_SEL: using L2
+            // MEC DMA synchronizes implicitly, without the ME/PFP sync flag.
+            let header = (3 << 20) | (3 << 29) | if last && !mec { 1 << 31 } else { 0 };
+            let raw_wait = if mec { 0 } else { 1 << 30 };
             let (s, d) = (src + off, dst + off);
-            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, s as u32, (s >> 32) as u32, d as u32, (d >> 32) as u32, n as u32 | (1 << 30)]);
+            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, s as u32, (s >> 32) as u32, d as u32, (d >> 32) as u32, n as u32 | raw_wait]);
             off += n;
+        }
+    }
+
+    /// Memmove semantics from individually non-overlapping, synchronized DMA
+    /// copies. Move the high end first when the destination starts inside the
+    /// source. The caller caps the number of overlap segments.
+    pub(crate) fn dma_move(&mut self, src: u64, dst: u64, bytes: u64, mec: bool) {
+        let gap = src.abs_diff(dst);
+        if gap == 0 {
+            return;
+        }
+        let mut copied = 0;
+        while copied < bytes {
+            let len = (bytes - copied).min(gap);
+            let at = if dst > src { bytes - copied - len } else { copied };
+            self.dma_copy_on_ring(src + at, dst + at, len, mec);
+            copied += len;
         }
     }
 
     /// CP DMA fill of `bytes` (a multiple of 4) at `dst` with the dword `value` (DMA_DATA with
     /// SRC_SEL DATA), as `dma_copy`.
     pub fn dma_fill(&mut self, dst: u64, bytes: u64, value: u32) {
+        self.dma_fill_on_ring(dst, bytes, value, false);
+    }
+
+    pub(crate) fn dma_fill_on_ring(&mut self, dst: u64, bytes: u64, value: u32, mec: bool) {
         const MAX: u64 = 32767 & !31;
         let mut off = 0;
         while off < bytes {
             let n = (bytes - off).min(MAX);
             let last = off + n == bytes;
-            let header = (3 << 20) | (2 << 29) | if last { 1 << 31 } else { 0 }; // DST_SEL L2, SRC_SEL DATA
+            let header = (3 << 20) | (2 << 29) | if last && !mec { 1 << 31 } else { 0 };
+            let raw_wait = if mec { 0 } else { 1 << 30 };
             let d = dst + off;
-            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, value, 0, d as u32, (d >> 32) as u32, n as u32 | (1 << 30)]);
+            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, value, 0, d as u32, (d >> 32) as u32, n as u32 | raw_wait]);
             off += n;
         }
     }
