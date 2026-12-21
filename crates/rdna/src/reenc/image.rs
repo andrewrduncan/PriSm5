@@ -107,9 +107,13 @@ pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
 /// The gfx11 T# for the guest view `words`, as the T# shim converts it with a static format
 /// (`image_prefix`), for host descriptor tables. None: the format has no host equivalent.
 pub fn gfx11_host_tsharp(words: &[u32; 8]) -> Option<[u32; 8]> {
+    gfx11_host_tsharp_for(words, native_owned())
+}
+
+pub(super) fn gfx11_host_tsharp_for(words: &[u32; 8], native: bool) -> Option<[u32; 8]> {
     let format = host_image_format(((words[1] >> 20) & 0x1ff) as u16)?;
     let mut d = *words;
-    if native_owned() {
+    if native {
         d[6] &= !0x00f0_0000;
     }
     let min_lod = (words[1] >> 8) & 0xfff;
@@ -227,7 +231,7 @@ pub fn linear_image_uses(
 /// Copy the image descriptor and convert the displaced fields. The base, size,
 /// mip levels and selectors remain in the shader's original dynamic values.
 pub(super) fn image_prefix(
-    source: u16, mut free: u128, use_info: TsharpUse, dynamic_formats: bool,
+    source: u16, mut free: u128, use_info: TsharpUse, dynamic_formats: bool, native: bool,
 ) -> Result<(Vec<u32>, u16), Refusal> {
     let pc = use_info.pc;
     if source + 8 > OP_VCC_LO {
@@ -254,7 +258,7 @@ pub(super) fn image_prefix(
     }
     // Native-owned: render targets and storage are written without DCC, so reads ignore the
     // metadata too (word 6's compression flags; gfx11 COMPRESSION_EN is bit 21).
-    if native_owned() && use_info.host == NativeGfx::Gfx11 {
+    if native && use_info.host == NativeGfx::Gfx11 {
         a.sop2("s_and_b32", desc + 6, S(desc + 6), L(!0x00f0_0000u32));
     }
     let shift = match use_info.host { NativeGfx::Gfx11 => 20, NativeGfx::Gfx12 => 17 };
@@ -338,7 +342,8 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if samp.is_some_and(|s| s.host != use_info.host) {
         return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
-    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && !i.base_name().is_some_and(integer_atomic))?;
+    let dynamic = dynamic_formats && !i.base_name().is_some_and(integer_atomic);
+    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic, native_owned())?;
     let mut raw = raw.to_vec();
     raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
     if let Some(use_info) = samp {

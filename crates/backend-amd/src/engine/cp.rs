@@ -362,6 +362,20 @@ mod tests {
     }
 
     #[test]
+    fn lodstats_stand_in_keeps_the_header_and_exact_bank_bounds() {
+        let make = |buffer, size| Memory::LodStats { buffer, size, flags: 0 };
+        let item = |buffer, size| memory_item(make(buffer, size), || &[], |_| Ok(0));
+        assert!(matches!(item(0, 0), Ok(None)));
+        assert!(item(0x1000, 64 + 2048 - 1).is_err());
+        assert!(item(0x1001, 64 + 2048).is_err());
+        let item = item(0x1000, 64 + 2048).unwrap().unwrap();
+        assert_eq!(item.cp_memory_ranges().collect::<Vec<_>>(), [(0x1040, 2048)]);
+        let Item::WriteData { data, .. } = item else { panic!("expected bank writes") };
+        assert_eq!(data.len(), 512);
+        assert!(data.chunks_exact(2).all(|bank| bank == [0, 0x00ff_ffff]));
+    }
+
+    #[test]
     fn an_in_list_wait_polls_on_the_ring_only_after_its_own_satisfying_label_write() {
         use crate::submit::When;
         use guest_gpu::ir::Wait;

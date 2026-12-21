@@ -2399,7 +2399,7 @@ mod tests {
                 a.sop1("s_mov_b32", 8 + idx as u16, L(word));
             }
             a.sopc("s_cmp_lg_u32", I(1), I(0));
-            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false).unwrap();
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false, false).unwrap();
             a.raw(&prefix);
             a.sop2("s_cselect_b32", 47, I(1), I(0));
             a.end();
@@ -2421,6 +2421,35 @@ mod tests {
             assert_eq!(&sgprs[8..16], &guest);
             assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
             assert_eq!(sgprs[47], 1);
+        }
+    }
+
+    #[test]
+    fn native_gfx11_image_shim_and_host_table_strip_compression_flags() {
+        use crate::asm::Src::L;
+
+        let guest = [0x0123_4567, 56 << 20 | 0xab3 << 8, 0x007f_003f,
+            0x9000_0fac, 0, 0, 0x00f8_0400, 0x1234];
+        let use_info = TsharpUse {
+            pc: 0, guest_format: 56, host: NativeGfx::Gfx11, guest_pitch_bpe: None,
+        };
+        for native in [false, true] {
+            let mut a = Asm::new();
+            for (i, word) in guest.into_iter().enumerate() {
+                a.sop1("s_mov_b32", 8 + i as u16, L(word));
+            }
+            let (prefix, desc) =
+                image::image_prefix(8, 0xffff_ffff_0000, use_info, false, native).unwrap();
+            a.raw(&prefix);
+            a.end();
+            let (sgprs, _) = run(&a.words(), 1);
+            assert_eq!(&sgprs[8..16], &guest);
+
+            let table = image::gfx11_host_tsharp_for(&guest, native).unwrap();
+            assert_eq!(&sgprs[desc as usize..desc as usize + 8], &table);
+            let compression = if native { 0 } else { 0x00f0_0000 };
+            assert_eq!(table[6], compression | 0x0008_0400 | (0xab3 >> 5));
+            assert_eq!(table[7], guest[7]);
         }
     }
 
@@ -2471,7 +2500,7 @@ mod tests {
                 a.sop1("s_mov_b32", 8 + idx as u16, L(word));
             }
             a.sopc("s_cmp_lg_u32", I(1), I(0));
-            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false).unwrap();
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, false, false).unwrap();
             a.raw(&prefix);
             a.end();
             let (sgprs, _) = run(&a.words(), 1);
@@ -2530,7 +2559,7 @@ mod tests {
     fn dynamic_image_copy_matches_static_formats() {
         use crate::asm::Src::{I, L};
         for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
-            let (dynamic, desc) = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format: 0, host, guest_pitch_bpe: None }, true).unwrap();
+            let (dynamic, desc) = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format: 0, host, guest_pitch_bpe: None }, true, false).unwrap();
             for guest_format in 0..512u16 {
                 let guest = [0x1234_5678, 0x8000_0012 | ((guest_format as u32) << 20) | (0xab3 << 8),
                     0x807f_003f, 0x9003_2fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
@@ -2548,7 +2577,7 @@ mod tests {
                 let actual = execute(&dynamic);
                 assert_eq!(&actual[8..16], &guest);
                 assert_eq!(actual[47], 1);
-                let static_prefix = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format, host, guest_pitch_bpe: None }, false);
+                let static_prefix = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format, host, guest_pitch_bpe: None }, false, false);
                 if let Ok((prefix, static_desc)) = static_prefix {
                     let expected = execute(&prefix);
                     assert_eq!(&actual[desc as usize..desc as usize + 8], &expected[static_desc as usize..static_desc as usize + 8], "format {guest_format}");
@@ -2566,7 +2595,7 @@ mod tests {
         for (guest_format, bpe) in [(5, 1), (11, 2), (20, 4), (62, 8), (75, 16)] {
             let use_info = TsharpUse { pc: 0, guest_format, host: NativeGfx::Gfx12, guest_pitch_bpe: Some(bpe) };
             for dynamic in [false, true] {
-                let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, dynamic).unwrap();
+                let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, dynamic, false).unwrap();
                 for width in [1u32, 80, 128, 160, 16384] {
                     let guest = [0x1234_5678, ((width - 1) & 3) << 30 | ((guest_format as u32) << 20),
                         0x8000_4000 | ((width - 1) >> 2), 0x9000_0204, 0, 0, 0, 0];
@@ -2584,8 +2613,8 @@ mod tests {
                     assert_eq!(sgprs[47], 1);
                 }
             }
-            assert!(image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { host: NativeGfx::Gfx11, ..use_info }, false).is_err());
-            assert!(image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { guest_pitch_bpe: Some(3), ..use_info }, false).is_err());
+            assert!(image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { host: NativeGfx::Gfx11, ..use_info }, false, false).is_err());
+            assert!(image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { guest_pitch_bpe: Some(3), ..use_info }, false, false).is_err());
         }
     }
 

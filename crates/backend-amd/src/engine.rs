@@ -286,6 +286,15 @@ impl Skipped {
         }
     }
 
+    fn discard_node(&self, out: &mut Vec<Entry>, start: usize, sequence: Option<u64>, reason: &str) {
+        out.truncate(start);
+        self.note(reason);
+        if let Some(seq) = sequence {
+            out.push(Entry { item_seq: 0, item: Item::Barrier });
+            out.push(Entry { item_seq: seq, item: Item::Notify });
+        }
+    }
+
     fn flip(&self) {
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
         if n % 300 == 0 {
@@ -627,14 +636,7 @@ impl NativeBackend {
             }
             match result {
                 Ok(()) => {}
-                Err(e) if standalone => {
-                    out.truncate(mark);
-                    self.skipped.note(&e);
-                    if let Some(seq) = item {
-                        out.push(Entry { item_seq: 0, item: Item::Barrier });
-                        out.push(Entry { item_seq: seq, item: Item::Notify });
-                    }
-                }
+                Err(e) if standalone => self.skipped.discard_node(&mut out, mark, item, &e),
                 Err(e) => return Err(e),
             }
             if standalone && matches!(work.node.op, Op::Frame(Frame::Flip { .. })) {
@@ -1680,6 +1682,31 @@ mod access_tests {
         g.extent = Some(0x20);
         let a = access(&[g], &[Some(vec![0x5000, 0x3])], &[false]);
         assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
+    }
+
+    #[test]
+    fn skipped_nodes_drop_partial_packets_and_still_complete_guest_items() {
+        let skipped = Skipped::default();
+        let prefix = Entry { item_seq: 3, item: Item::Notify };
+        let partial = || Entry {
+            item_seq: 0,
+            item: Item::WriteData { va: 0x3000, data: vec![42] },
+        };
+        let mut out = vec![prefix, partial()];
+        skipped.discard_node(&mut out, 1, Some(17), "0x1000: unsupported draw");
+        assert!(matches!(out.as_slice(), [
+            Entry { item_seq: 3, item: Item::Notify },
+            Entry { item_seq: 0, item: Item::Barrier },
+            Entry { item_seq: 17, item: Item::Notify },
+        ]));
+        out.push(partial());
+        skipped.discard_node(&mut out, 3, None, "0x2000: unsupported draw");
+        assert_eq!(out.len(), 3);
+        skipped.flip();
+        let mut table = String::new();
+        skipped.table(&mut table);
+        assert!(table.contains("skipped 2 nodes (2.0 per flip) in 1 kinds"));
+        assert!(table.contains("unsupported draw  [first: 0x1000: unsupported draw]"));
     }
 
     #[test]

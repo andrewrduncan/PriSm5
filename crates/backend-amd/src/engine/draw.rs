@@ -221,13 +221,11 @@ impl NativeBackend {
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
             if (info >> 2) & 0x1f != 0 && base != 0 {
-                let mut attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
-                // Display buffers are read by the presenter, linearly: render them linear.
-                if self.host.is_display_buffer(base) {
-                    attrib3 &= !(0x1f << 14);
-                }
-                // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
-                *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
+                let attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                *t = Some(reemit::ColorTarget {
+                    va: base,
+                    attrib3: color_target_attrib3(attrib3, self.host.is_display_buffer(base)),
+                });
             }
         }
         super::time("draw: state targets", t0.elapsed());
@@ -290,20 +288,18 @@ impl NativeBackend {
             }
             None => ib.draw_auto(count, instances),
         }
-        ib.flush_cb();
         let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
         // Each draw ends with an end-of-pipe write of its number (with GL2 write-back): without
         // it the next draw's CLEAR_STATE and preamble meet this one in flight and the GFX ring
         // hangs (title, flip 3). DS_NATIVE_DRAW_PROBE=1 also watches the number from the CPU.
-        if let Some(p) = self.graphics.probe.get_or_init(|| {
+        let probe = self.graphics.probe.get_or_init(|| {
             let b = GpuBuf::new(&self.dev, 4096, false, false).ok()?;
             if probe_on() {
                 monitor(b.cpu as usize);
             }
             Some(b)
-        }) {
-            ib.release(p.va, Some(n), false, true);
-        }
+        });
+        emit_draw_end(&mut ib, probe.as_ref().map(|p| (p.va, n)));
         if probe_on() {
             {
                 ISSUED.store(n, Ordering::Relaxed);
@@ -450,6 +446,19 @@ fn index_size(index_type: u32) -> Result<u32, String> {
     }
 }
 
+/// Display buffers are read linearly; other color targets keep their swizzle.
+fn color_target_attrib3(attrib3: u32, display: bool) -> u32 {
+    let swizzle = if display { 0 } else { 0x1f << 14 };
+    attrib3 & (swizzle | 3 << 24 | 0x1fff)
+}
+
+fn emit_draw_end(ib: &mut crate::pm4::Ib, label: Option<(u64, u64)>) {
+    ib.flush_cb();
+    if let Some((va, draw)) = label {
+        ib.release(va, Some(draw), false, true);
+    }
+}
+
 /// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
 /// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
 /// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
@@ -572,6 +581,38 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn display_target_is_linear_but_non_display_target_keeps_swizzle() {
+        let geometry = 1 << 24 | 7;
+        let swizzle = 27 << 14;
+        let metadata = 1 << 30;
+        assert_eq!(color_target_attrib3(geometry | swizzle | metadata, true), geometry);
+        assert_eq!(color_target_attrib3(geometry | swizzle | metadata, false), geometry | swizzle);
+    }
+
+    #[test]
+    fn each_draw_flushes_color_before_its_distinct_end_of_pipe_label() {
+        use crate::pm4::{EVENT_WRITE, Ib, RELEASE_MEM, pkt3};
+
+        let va = 0x1_1234_5000;
+        let mut ib = Ib::new(false);
+        for draw in [7u32, 8] {
+            if draw == 7 {
+                ib.draw_auto(4, 1);
+            } else {
+                ib.draw_indexed(0x2000, 4, 4, 2, 1);
+            }
+            let draw_end = ib.w.len();
+            emit_draw_end(&mut ib, Some((va, u64::from(draw))));
+            assert_eq!(&ib.w[draw_end..], &[
+                pkt3(EVENT_WRITE, 0), 0x2e,
+                pkt3(RELEASE_MEM, 6), 0x8040052d, 0, 0, 0, 0, 0, 0,
+                pkt3(RELEASE_MEM, 6), 0x0020_1528, 1 << 29,
+                va as u32, (va >> 32) as u32, draw, 0, 0,
+            ]);
+        }
+    }
 
     #[test]
     fn the_guest_depth_target_becomes_a_native_one() {
