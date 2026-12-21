@@ -2127,13 +2127,13 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
 #[test]
 #[ignore = "GPU: GFX1201 converted state; run only after stock captured draw and reviewed state preflight"]
 fn gfx12_des_draw_8917_reemit() {
-    gfx12_des_draw_8917_primitive(false, false);
+    gfx12_des_draw_8917_primitive(false, false, false);
 }
 
 #[test]
 #[ignore = "GPU: GFX1201 four-vertex strip; run only after stock captured draw and reviewed state preflight"]
 fn gfx12_des_draw_8917_strip4_reemit() {
-    gfx12_des_draw_8917_primitive(true, false);
+    gfx12_des_draw_8917_primitive(true, false, false);
 }
 
 /// Use the stock-calibrated SW_64KB optimal RGBA16F allocation and read back
@@ -2141,12 +2141,21 @@ fn gfx12_des_draw_8917_strip4_reemit() {
 #[test]
 #[ignore = "GPU: GFX1201 optimal colour write; requires reviewed stock PM4 and descriptor preflight"]
 fn gfx12_des_draw_8917_optimal() {
-    gfx12_des_draw_8917_primitive(false, true);
+    gfx12_des_draw_8917_primitive(false, true, false);
 }
 
-fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
+/// Exercise the actual two-draw GFX12 IB on distinct render targets. This
+/// checks packet, slot, and label handling before a lease-backed dependency test.
+#[test]
+#[ignore = "GPU: GFX1201 captured two-draw piece, requires its exact rig release"]
+fn gfx12_des_draw_8917_piece() {
+    gfx12_des_draw_8917_primitive(false, false, true);
+}
+
+fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool, piece: bool) {
     use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
-        gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}};
+        gfx12_state::{preallocated_state, prepare_preallocated_draw, encode_preallocated_piece,
+            ColorLayout, ColorTarget, PreallocatedPieceContext, PreallocatedPieceDraw}, reemit::{self, Program}};
     let es = std::fs::read(std::env::var("DES8917_ES").expect("exact ES file")).unwrap();
     let ps = std::fs::read(std::env::var("DES8917_PS").expect("exact PS file")).unwrap();
     assert_eq!(es.len(), 280);
@@ -2201,7 +2210,6 @@ fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
         ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
     let ps_user = [247988112, 1048579, 1, 319404];
     let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
-    let mut packets = ib(&dev);
     let mut guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
     let count = if strip {
         guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
@@ -2213,18 +2221,58 @@ fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
         layout: if optimal { ColorLayout::Optimal64Kb } else { ColorLayout::Linear } };
     let es_program = Program { va: code.va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: es_user.to_vec() };
     let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_user.to_vec() };
-    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
-    preamble_gfx12(&mut packets, code.va, table, ring.va);
-    state.emit(&mut packets);
-    packets.draw_auto(count, 1);
-    flush_cb_gfx12(&mut packets);
     let label = rt.va + rt_bytes as u64;
-    packets.release(label, Some(1), false, true);
+    let second = piece.then(|| {
+        let second = GpuBuf::new(&dev, rt.size, false, false).unwrap();
+        second.write(0, &sentinel.repeat(pixels));
+        second
+    });
+    let (mut packets, end_label) = if let Some(second) = &second {
+        let padding = [0x00, 0x00, 0x9f, 0xbf].repeat(64);
+        code.write(0x4000, &es);
+        code.write(0x4000 + es.len() as u64, &padding);
+        code.write(0x6000, &ps);
+        code.write(0x6000 + ps.len() as u64, &padding);
+        let es_next = Program { va: code.va + 0x4000, ..es_program.clone() };
+        let ps_next = Program { va: code.va + 0x6000, ..ps_program.clone() };
+        let template = prepare_preallocated_draw(&guest, target, count).unwrap();
+        let es_bytes = es.len() as u32;
+        let ps_bytes = ps.len() as u32;
+        let draws = [
+            PreallocatedPieceDraw { template: &template, target, es: &es_program, ps: &ps_program, es_bytes, ps_bytes },
+            PreallocatedPieceDraw { template: &template, target: ColorTarget { va: second.va, ..target },
+                es: &es_next, ps: &ps_next, es_bytes, ps_bytes },
+        ];
+        assert_ne!(reference.as_slice(), sentinel.repeat(pixels));
+        // A prior piece may have left matching sequence values in both slots.
+        // The encoder must reset the inter-draw label before its first wait.
+        let old_labels = [0xdead_beefu64.to_le_bytes(), 1u64.to_le_bytes()].concat();
+        rt.write(rt_bytes as u64, &old_labels);
+        let context = PreallocatedPieceContext { code_va: code.va, table_va: table, ring_va: ring.va,
+            label_va: label, first_label: 1 };
+        encode_preallocated_piece(context, &draws).unwrap()
+    } else {
+        let mut packets = ib(&dev);
+        let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
+        preamble_gfx12(&mut packets, code.va, table, ring.va);
+        state.emit(&mut packets);
+        packets.draw_auto(count, 1);
+        flush_cb_gfx12(&mut packets);
+        packets.release(label, Some(1), false, true);
+        (packets, 1)
+    };
     let extra = optimal_colour.as_ref().map(|c| c.import.kms).into_iter().collect::<Vec<_>>();
     let ticket = vm.with_bo_list_plus(&extra, || {}, |l| q.submit(&mut packets, &[], l)).unwrap().expect("submit");
     assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
-    assert_eq!(rt.read_u64(rt_bytes as u64) as u32, 1);
+    assert_eq!(rt.read_u64(rt_bytes as u64) as u32, end_label);
+    if let Some(second) = &second {
+        assert_eq!(rt.read_u64(rt_bytes as u64 + 8) as u32, 1);
+        let actual = unsafe { std::slice::from_raw_parts(second.cpu, rt_bytes) };
+        let differs = actual.iter().zip(&reference).filter(|(a, b)| a != b).count();
+        eprintln!("GFX1201 captured DeS8917 second piece draw: {differs}/{rt_bytes} bytes differ from stock Vulkan");
+        assert_eq!(differs, 0);
+    }
     let optimal_readback = optimal_colour.as_ref().map(|c| c.readback());
     let got = optimal_readback.as_deref().unwrap_or_else(|| unsafe { std::slice::from_raw_parts(rt.cpu, rt_bytes) });
     if let Ok(path) = std::env::var("DES8917_ACTUAL") {
