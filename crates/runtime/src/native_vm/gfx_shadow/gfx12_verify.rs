@@ -415,3 +415,60 @@ pub fn verify_after() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(stage: GraphicsStage) -> StageIn {
+        StageIn {
+            words: Arc::new(vec![0xbf81_0000]),
+            launch: GraphicsLaunch {
+                code_base: 0x3000_0000,
+                rsrc1: 0x002c_0000,
+                rsrc2: 0,
+                wave: 64,
+                host: NativeGfx::Gfx11,
+                stage,
+            },
+            user: vec![1; 32],
+            buffers: vec![Some([0, 0, 1, 0])],
+            samplers: Vec::new(),
+            images: Vec::new(),
+            color_only: true,
+        }
+    }
+
+    #[test]
+    fn replacement_verification_identity_includes_current_draw_inputs() {
+        let mut draw = DrawIn {
+            regs: vec![(0x2843c, 0x3f80_0000)],
+            es: stage(GraphicsStage::Primitive),
+            ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)],
+            depth: false,
+            count: 6,
+            instances: 1,
+            index: None,
+        };
+        let key = CodePair::new(&draw);
+        assert!(key == CodePair::new(&draw));
+        draw.ps.user[0] = 2;
+        assert!(key != CodePair::new(&draw));
+        draw.ps.user[0] = 1;
+        draw.regs[0].1 = 0x4000_0000;
+        assert!(key != CodePair::new(&draw));
+        draw.regs[0].1 = 0x3f80_0000;
+        draw.targets[0].3 += 0x1000;
+        assert!(key != CodePair::new(&draw));
+        draw.targets[0].3 -= 0x1000;
+        draw.es.buffers[0] = Some([1, 0, 1, 0]);
+        assert!(key != CodePair::new(&draw));
+        draw.es.buffers[0] = Some([0, 0, 1, 0]);
+        draw.es.launch.rsrc1 ^= 1;
+        assert!(key != CodePair::new(&draw));
+        draw.es.launch.rsrc1 ^= 1;
+        draw.es.words = Arc::new(vec![0xbf80_0000]);
+        assert!(key != CodePair::new(&draw));
+    }
+}
