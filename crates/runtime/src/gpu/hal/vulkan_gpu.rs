@@ -1055,12 +1055,7 @@ fn build_graphics_checked(
         });
         #[cfg(unix)]
         let r = if let Some(expected) = expected {
-            let actual = contract();
-            if &actual == expected {
-                create()
-            } else {
-                Err(format!("g{hkey:016x}: creation contract changed: recorded {expected:?}; actual {actual:?}"))
-            }
+            expected.require_match(hkey, &contract()).and_then(|()| create())
         } else {
             let began = std::time::Instant::now();
             let r = create();

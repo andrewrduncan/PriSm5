@@ -37,6 +37,16 @@ pub(super) struct Contract {
     pub blend: Vec<[u32; 8]>,
 }
 
+impl Contract {
+    pub(super) fn require_match(&self, key: u64, actual: &Self) -> Result<(), String> {
+        if actual == self {
+            Ok(())
+        } else {
+            Err(format!("g{key:016x}: creation contract changed: recorded {self:?}; actual {actual:?}"))
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stage {
     kind: StageKind,
@@ -152,11 +162,7 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     std::thread::Builder::new().name("gfx-replay-write".into()).spawn(move || {
         while let Ok((path, record)) = receive.recv() {
             let result = (|| -> Result<(), String> {
-                let json = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-                if json.len() > MAX_JSON {
-                    return Err("graphics capture exceeds uncompressed size limit".into());
-                }
-                let saved = miniz_oxide::deflate::compress_to_vec(&json, 1);
+                let saved = encode(&record)?;
                 let len = saved.len() as u64;
                 if len > MAX_RECORD || bytes.saturating_add(len) > MAX_DISK {
                     return Err("graphics replay disk budget".into());
@@ -239,22 +245,34 @@ pub(crate) fn work(shaders: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(records)
 }
 
+fn encode(record: &Record) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    if json.len() > MAX_JSON {
+        return Err("graphics capture exceeds uncompressed size limit".into());
+    }
+    Ok(miniz_oxide::deflate::compress_to_vec(&json, 1))
+}
+
+fn decode(compressed: &[u8]) -> Result<Record, String> {
+    if compressed.len() as u64 > MAX_RECORD {
+        return Err("graphics replay file exceeds size limit".into());
+    }
+    let json = miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, MAX_JSON).map_err(|e| format!("{:?}", e.status))?;
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
+}
+
 fn read(path: &Path) -> Result<Record, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut compressed = Vec::new();
     file.take(MAX_RECORD + 1).read_to_end(&mut compressed).map_err(|e| e.to_string())?;
-    if compressed.len() as u64 > MAX_RECORD {
-        return Err("graphics replay file exceeds size limit".into());
-    }
-    let json = miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, MAX_JSON).map_err(|e| format!("{:?}", e.status))?;
-    serde_json::from_slice(&json).map_err(|e| e.to_string())
+    decode(&compressed)
 }
 
 pub(crate) fn replay(path: &Path) -> Result<bool, String> {
     use crate::gpu::pcache;
     let record = read(path)?;
     let label = format!("g{:016x}.{:016x}.gfr", record.cache_key, record.contract.fingerprint);
-    if path.file_name().and_then(|name| name.to_str()) != Some(&label) {
+    if path.file_name().and_then(|name| name.to_str()) != Some(label.as_str()) {
         return Err("graphics capture filename disagrees with its recorded pipeline identity".into());
     }
     let id = super::identity();
@@ -307,8 +325,9 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         depth_stencil_formats: [0, 0], topology: 3, polygon_mode: 1, depth_clamp: true,
         range_clamp: false, sample_count: 1, vertex_input: [0, 0], dynamic_states: vec![0, 1], blend: Vec::new(),
     };
-    let bytes = serde_json::to_vec(&Record::new(&b, contract, super::Identity::default())).unwrap();
-    let read: Record = serde_json::from_slice(&bytes).unwrap();
+    let recorded = Record::new(&b, contract, super::Identity::default());
+    let bytes = encode(&recorded).unwrap();
+    let mut read = decode(&bytes).unwrap();
     read.with_build(|replay| {
         assert_eq!(replay.cache_key, b.cache_key);
         assert_eq!(replay.code_fingerprint, b.code_fingerprint);
@@ -323,4 +342,7 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
     });
     assert_eq!(read.contract.fingerprint, 0x01cc_21c8_543e_afd1);
     assert_eq!(read.contract.stage_subgroups, [0, 32]);
+    assert!(recorded.contract.require_match(b.cache_key, &read.contract).is_ok());
+    read.contract.color_formats[0] = Format::UNDEFINED.as_raw();
+    assert!(recorded.contract.require_match(b.cache_key, &read.contract).is_err());
 }
