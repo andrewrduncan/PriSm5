@@ -178,6 +178,9 @@ pub(crate) fn attach_graphics_diagnostic(dev: Arc<Device>, vm: Arc<VmManager>) -
     if dev.info.gfx != Some(backend_amd::device::GfxLevel::Gfx11_5) {
         return Err("the combined graphics diagnostic requires GFX11.5");
     }
+    if gfx_shadow::piece_mode() || gfx_shadow::queued_wanted() || gfx_shadow::verify_n() != 0 {
+        return Err("the combined graphics diagnostic needs DS_NATIVE_GFX_QUEUED=0 with piece mode and graphics verification off");
+    }
     MIRROR.set(Some(Mirror { vm, dev, owns_mappings: false }))
         .map_err(|_| "the standalone VM mirror is already initialized")?;
     crate::info!("native graphics diagnostic: using the native compute backend's GPU VM");
