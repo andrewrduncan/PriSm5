@@ -9687,7 +9687,12 @@ const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
 /// (`cp::cp_waited`; `seg_stamps` names their segments apart).
 const OP_CP_WRITES_WAITED: usize = 13;
-const OPS: usize = 14;
+const OP_CP_RELEASE_WRITES: usize = 14;
+const OP_CP_LITERAL_WRITES: usize = 15;
+const OP_CP_DMA_FILLS: usize = 16;
+const OP_CP_DMA_COPIES: usize = 17;
+const OP_CP_GDS_COPIES: usize = 18;
+const OPS: usize = 19;
 
 fn ops_line(ops: &[u64; OPS]) -> String {
     let kib = |b: u64| b.div_ceil(1024);
@@ -11374,7 +11379,13 @@ pub fn wait_done(seq: u64) {
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
 fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, _native_tracked_effect: bool, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
-    super::flipvk::batch(&shaders, ops[OP_FILLS], ops[OP_CP_WRITES], ops[OP_TIMESTAMPS]);
+    super::flipvk::batch(&shaders, ops[OP_FILLS], [
+        ops[OP_CP_RELEASE_WRITES],
+        ops[OP_CP_LITERAL_WRITES],
+        ops[OP_CP_DMA_FILLS],
+        ops[OP_CP_DMA_COPIES],
+        ops[OP_CP_GDS_COPIES],
+    ], ops[OP_TIMESTAMPS]);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -23534,6 +23545,14 @@ impl Exec {
                 self.dispatched = false;
             }
         }
+        let store_kind = match what {
+            CpData::Words(_) if end_of_pipe => OP_CP_RELEASE_WRITES,
+            CpData::Words(_) => OP_CP_LITERAL_WRITES,
+            CpData::Fill(_) => OP_CP_DMA_FILLS,
+            CpData::Copy(_) => OP_CP_DMA_COPIES,
+            CpData::Gds(_) => OP_CP_GDS_COPIES,
+        };
+        self.ops[store_kind] += 1;
         if matches!(what, CpData::Gds(_)) {
             // (It read the share: a dispatch that writes it comes after.)
             self.since_gds = true;
