@@ -2,6 +2,50 @@
 
 use super::*;
 
+/// Correctly rounded raw / (2^width - 1), returned as f32 bits. The binary
+/// fraction repeats the raw width-bit pattern. Normalise the first copy, then
+/// repeat it far enough to obtain the 24-bit significand and its guard bit.
+/// For a nonzero numerator there are always more nonzero bits after the guard,
+/// so a set guard rounds up (there is no halfway case for the odd denominator).
+/// This avoids approximate floating-point division and reciprocal folding.
+fn unorm_bits(tr: &mut T, raw: Word, width: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let zero = tr.u(0);
+    let one = tr.u(1);
+    let k7 = tr.u(7);
+    let k8 = tr.u(8);
+    let k23 = tr.u(23);
+    let k31 = tr.u(31);
+    let bias = tr.u(126);
+    // raw | 1 also makes FindUMsb and the following shift defined for zero.
+    let nonzero = e(tr.b.bitwise_or(u, None, raw, one))?;
+    let msb = tr.glsl1(tr.t.i32, GLOp::FindUMsb, nonzero)?;
+    let msb = tr.to_u(msb)?;
+    let shift = e(tr.b.i_sub(u, None, k31, msb))?;
+    let mut pattern = e(tr.b.shift_left_logical(u, None, raw, shift))?;
+    for copies in [1, 2, 4, 8, 16] {
+        let copies = tr.u(copies);
+        let shift = e(tr.b.i_mul(u, None, width, copies))?;
+        // A shift of 32 or more contributes no significant or guard bits.
+        // Cap at 31 to avoid undefined SPIR-V shifts.
+        let shift = tr.glsl2(u, GLOp::UMin, shift, k31)?;
+        let next = e(tr.b.shift_right_logical(u, None, pattern, shift))?;
+        pattern = e(tr.b.bitwise_or(u, None, pattern, next))?;
+    }
+    let significand = e(tr.b.shift_right_logical(u, None, pattern, k8))?;
+    let guard = e(tr.b.shift_right_logical(u, None, pattern, k7))?;
+    let guard = e(tr.b.bitwise_and(u, None, guard, one))?;
+    let rounded = e(tr.b.i_add(u, None, significand, guard))?;
+    // Adding the hidden significand bit (and a possible rounding carry) to
+    // the exponent one below its actual value forms the IEEE representation.
+    let exp = e(tr.b.i_add(u, None, bias, msb))?;
+    let exp = e(tr.b.i_sub(u, None, exp, width))?;
+    let exp = e(tr.b.shift_left_logical(u, None, exp, k23))?;
+    let bits = e(tr.b.i_add(u, None, exp, rounded))?;
+    let is_zero = e(tr.b.i_equal(tr.t.bool_, None, raw, zero))?;
+    e(tr.b.select(u, None, is_zero, zero, bits))
+}
+
 /// Converts a raw component (`bits` wide) to a 32-bit register value.
 pub(super) fn convert_component(tr: &mut T, raw: Word, bits_: u32, num: Num) -> R<Word> {
     let u = tr.t.u32;
@@ -10,11 +54,12 @@ pub(super) fn convert_component(tr: &mut T, raw: Word, bits_: u32, num: Num) -> 
     let w = tr.u(bits_);
     let sext = |tr: &mut T| -> R<Word> { if bits_ == 32 { Ok(raw) } else { e(tr.b.bit_field_s_extract(u, None, raw, z, w)) } };
     Ok(match num {
-        Num::Unorm | Num::Srgb => {
+        Num::Unorm => unorm_bits(tr, raw, w)?,
+        Num::Srgb => {
             let x = e(tr.b.convert_u_to_f(f, None, raw))?;
             let k = tr.f(((1u64 << bits_) - 1) as f32);
             let r = e(tr.b.f_div(f, None, x, k))?;
-            let r = if num == Num::Srgb && bits_ == 8 { srgb_to_linear(tr, r)? } else { r };
+            let r = if bits_ == 8 { srgb_to_linear(tr, r)? } else { r };
             tr.to_u(r)?
         }
         Num::Snorm => {
@@ -464,6 +509,8 @@ pub(super) fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> 
         let hu = tr.to_u(h)?;
         let flt = e(tr.b.select(u, None, half, hu, raw))?;
         let nf = tr.to_u(nf)?;
+        let unorm = unorm_bits(tr, raw, wc)?;
+        let nf = e(tr.b.select(u, None, cl[0], unorm, nf))?;
         let xf = tr.to_u(xf)?;
         let v = e(tr.b.select(u, None, norm, nf, xf))?;
         let v = e(tr.b.select(u, None, int_class, xi, v))?;
