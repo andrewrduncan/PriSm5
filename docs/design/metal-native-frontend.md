@@ -48,8 +48,11 @@ To reach 60 fps, `gpu-gfx` must produce a frame in under ~16 ms, so ~11 ms of it
 
 ## Work, in order
 
-Each item is behind a switch, A/B'd at 720p in gameplay (`tools/run-to-gameplay.py`, two runs
-each), with screenshots compared at the same place.
+Prefer Metal renderer changes that apply across titles. Workload-specific techniques have
+individual switches. A title-specific hook lives in its title pack and has its own toggle.
+
+Each experiment is A/B'd at 720p in gameplay (`tools/run-to-gameplay.py`, two runs per arm),
+with screenshots compared at the same place.
 
 ### 1. Runs that go on through the title's own handshakes (generic)
 
@@ -404,3 +407,56 @@ arms, mean absolute RGB differences were 1.87–6.63 on a 0–255 scale, compare
 with baseline variation. These still frames cover discrete points in time. The
 reported page-table miss counter stayed at zero in the enabled runs. All twelve
 comparison PNGs were deleted.
+
+## Graphics command processor waits (2026-12-21)
+
+The Metal immediate executor's `cpu-profile-now` report now counts time in
+the submission queue's idle wait and contended acquisitions through
+`LockStat` on `gpu-gfx`. The first 10-second profile covered 355 flips at
+720p MetalFX after a separate 35.7 fps gameplay sample.
+
+| Per-flip time | ms |
+|---|---:|
+| Wall clock | 28.18 |
+| Scheduled thread CPU | 20.10 |
+| Wait for a graphics batch slot, beginning before GPU completion | 1.77 |
+| Collect normal worker chunks | 1.59 |
+| Wait for a title submission | 1.26 |
+| Wait for batch completion | 0.88 |
+| Collect held worker chunks | 0.51 |
+| Poll labels | 0.26 |
+| Contended write-log locks | 0.058 |
+| Contended image-cache lock | 0.028 |
+
+Named waits accounted for 6.34 ms/flip elapsed. Some waits spin or do CPU
+work, so the named durations and scheduled CPU time can overlap. The lock
+figures cover contended acquisitions through the existing lock counters.
+They do not include time executing inside the locks. The combined 0.086
+ms/flip of measured image-cache and write-log contention put a deeper
+graphics slot rotation ahead of splitting those locks for this scene.
+
+### Graphics batch slots
+
+The immediate Metal executor accepts `DS_GPU_SLOTS_GFX=24` for a deeper
+graphics rotation. The default is 12. The slot release and reuse checks
+apply at either depth.
+
+Two gameplay samples per arm used the same native arm64 release binary,
+save, and 720p MetalFX settings, in 12/24/24/12 order. FPS windows lasted
+40–45 seconds. Each was followed by a separate 10-second CPU profile.
+
+| Graphics slots | FPS | `gpu-gfx` thread CPU (ms/flip) | Slot wait (ms/flip) | Wait for batches writing inputs (ms/flip) |
+|---:|---:|---:|---:|---:|
+| 12 | 36.2 / 35.8 | 20.67 / 20.69 | 1.57 / 1.60 | 0.52 / 0.55 |
+| 24 | 36.7 / 36.8 | 20.78 / 20.78 | 0.00 / 0.00 | 1.63 / 1.97 |
+
+The 0.75 fps mean difference is within the established ±1.5 fps run
+variation. With 24 slots, more command recording fit ahead of the GPU,
+and the CPU spent more time waiting for batches that wrote its input
+data. The deeper rotation remains opt-in. Normal and held chunk
+collection still cost about 2 ms/flip across both arms.
+
+One gameplay frame per run showed consistent scene geometry. At 480x270,
+the mean absolute RGB differences across arms ranged from 0.54 to 1.39
+on a 0–255 scale. The two 12-slot frames differed by 1.06. All captures
+were deleted after comparison.
