@@ -2123,13 +2123,14 @@ fn gfx_cp_after_published_vulkan_transfer() {
     use std::time::Instant;
 
     const BYTES: u64 = 64 << 10;
+    const SCRATCH: u64 = 32 << 20;
     const WORDS: [u32; 2] = [0x1234_5678, 0xa5b6_c7d8];
     let radv = radv_with(&[ext::external_memory_dma_buf::NAME, khr::external_memory_fd::NAME, khr::external_semaphore_fd::NAME]);
     let vkd = &radv.device;
     let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
     let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
-    let buffer = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(BYTES)
+    let buffer = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(BYTES + SCRATCH)
         .usage(vk::BufferUsageFlags::TRANSFER_DST).push_next(&mut external), None) }.unwrap();
     let req = unsafe { vkd.get_buffer_memory_requirements(buffer) };
     let mp = unsafe { radv.instance.get_physical_device_memory_properties(radv.pd) };
@@ -2168,6 +2169,15 @@ fn gfx_cp_after_published_vulkan_transfer() {
         let cbs = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap();
         let cmd = cbs[0];
         vkd.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+        // Make the published-but-unsignalled interval long enough to observe
+        // without making either GPU queue wait for a host signal.
+        let ordered = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+        for word in 1..=8 {
+            vkd.cmd_fill_buffer(cmd, buffer, BYTES, SCRATCH, word);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(), &[ordered], &[], &[]);
+        }
         for (i, word) in WORDS.into_iter().enumerate() {
             vkd.cmd_fill_buffer(cmd, buffer, i as u64 * BYTES / 2, BYTES / 2, word);
         }
@@ -2186,6 +2196,7 @@ fn gfx_cp_after_published_vulkan_transfer() {
         assert!(start.elapsed() < Duration::from_secs(2), "Vulkan fence never became available");
         std::thread::yield_now();
     }
+    let ready_before_native = unsafe { vkd.get_semaphore_counter_value(ready) }.unwrap();
     let ticket = native.submit(&mut commands, &[(point.handle, 1)], source.bo_list()).expect("native GFX DMA");
     assert!(native.wait(ticket.seq, Duration::from_secs(2)).unwrap(), "native DMA did not retire");
     assert_eq!(dest.read_u64(BYTES), 1, "native EOP label missing");
@@ -2195,12 +2206,14 @@ fn gfx_cp_after_published_vulkan_transfer() {
     }
     assert!(dev.new_fault().is_none(), "VM fault");
     unsafe {
+        vkd.queue_wait_idle(queue).unwrap();
         vkd.destroy_command_pool(pool, None);
         vkd.destroy_semaphore(ready, None);
         vkd.destroy_buffer(buffer, None);
         vkd.free_memory(memory, None);
     }
-    eprintln!("published Vulkan timeline: native verified {BYTES} bytes and EOP");
+    eprintln!("published Vulkan timeline: native verified {BYTES} bytes and EOP, Vulkan point before native {ready_before_native}");
+    assert_eq!(ready_before_native, 0, "Vulkan had already completed before native submitted its wait");
 }
 
 /// The appended compute table must not displace guest workgroup IDs. Every
