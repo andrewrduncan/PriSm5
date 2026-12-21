@@ -220,3 +220,22 @@ across submissions.
 So 60 fps needs two halvings, not one: the CP's recording (~31 ms) and the GPU's per-frame
 time (~24 ms, mostly geometry, compute and per-draw overhead rather than pixels).
 Submission-parallel recording alone could not reach it even if it worked perfectly.
+
+## Baseline on main (2026-12-21, `mac-port-baseline`, gpu::hal::metal, native arm64, 720p MetalFX)
+
+- 33-36 fps warm (single runs vary ±1.5 fps at the same spot; A/Bs need two runs per arm).
+- `gpu-gfx` is on the CPU ~64% of the frame (xctrace Time Profiler, 10 s): ~18 ms of ~28.6.
+  Self-profile (`cpu-profile-now`): 21.3 ms thread CPU a flip; waits 4.9 ms (parallel chunks
+  1.8, batch 0.9, batch slot for the GPU 0.9, held chunks 0.85).
+- Its CPU by area: draws 39%, dispatches 20%, shader preparation 12%, resource sync 11%
+  (`forward::uncovered` rebuilding its per-thread entry list on every generation 6%), binding
+  10%, snapshot copies (`snapshot_as` memmove) ~5%, Metal driver ~17% (render encoders opened
+  2.8%, `writeTimestampIntoHeap` 1.9%: each a throwaway compute context).
+- Graphics workers (7) are each on the CPU only 25-30%.
+- GPU command buffers busy ~22 ms a flip (`DS_CRITPATH` timeline); compute CPs blocked 18-28 ms
+  a flip on graphics labels not yet recorded.
+
+Tried, no measurable change (two runs each): user-interactive QoS for the front-end threads;
+fat LTO + `target-cpu=apple-m4`; `DS_BATCH_STAMPS=0`. Small per-call costs do not show at
+this noise level: the remaining route is structural (sections 3 and 4: skip preparation and
+binding for repeated draws; GPU-resolved descriptors), with the GPU's ~22 ms next.
