@@ -19486,7 +19486,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title five-layer sRGB array").unwrap();
         for layer in 0..layers {
-            unsafe { std::ptr::write_bytes((tex.base + layer * (span / u64::from(layers))) as *mut u8, 0x20 + layer as u8, (span / u64::from(layers)) as usize) };
+            unsafe { std::ptr::write_bytes((tex.base + u64::from(layer) * (span / u64::from(layers))) as *mut u8, 0x20 + layer as u8, (span / u64::from(layers)) as usize) };
         }
         let lease = (0..8).find_map(|_| {
             let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array));
