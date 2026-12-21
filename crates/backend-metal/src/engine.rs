@@ -100,7 +100,7 @@ impl Backend for MetalBackend {
 
     fn describe(&self, out: &mut String) {
         use std::fmt::Write;
-        let _ = writeln!(out, "GPU backend: Metal, device {} (recording: none yet)", self.caps.device);
+        let _ = writeln!(out, "GPU backend: Metal, device {} (compute recorder)", self.caps.device);
     }
 
     fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
@@ -112,12 +112,20 @@ impl Backend for MetalBackend {
     }
 
     fn mapped(&self, ev: &MapEvent<'_>) {
-        self.mappings.lock().unwrap().insert(ev.range.start, (ev.range.size, ev.kind));
+        let mut mappings = self.mappings.lock().unwrap();
+        self.shared.gpu.mapped(ev);
+        mappings.insert(ev.range.start, (ev.range.size, ev.kind));
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
-        // (No GPU resource views guest memory yet, so nothing waits for work to retire.)
-        self.mappings.lock().unwrap().remove(&ev.mapping.range.start);
+        let mut mappings = self.mappings.lock().unwrap();
+        let pending: Vec<_> = self.queues.lock().unwrap().values().map(|q| {
+            (Arc::downgrade(q), q.submitted())
+        }).collect();
+        self.shared.gpu.unmapping(ev, Box::new(move || pending.iter().all(|(q, seq)| {
+            q.upgrade().is_none_or(|q| q.completed() >= *seq)
+        })));
+        mappings.remove(&ev.mapping.range.start);
     }
 
     fn host_wrote(&self, _range: GuestRange) {}
@@ -129,6 +137,7 @@ impl Backend for MetalBackend {
     }
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
+        let _mappings = self.mappings.lock().unwrap();
         self.queue(q).submit(list)
     }
 
@@ -187,5 +196,6 @@ impl Backend for MetalBackend {
             m.values().map(|v| v.0).sum::<u64>() >> 20,
             s.counts.line()
         );
+        s.gpu.status(out);
     }
 }

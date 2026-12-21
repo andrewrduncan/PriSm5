@@ -15,3 +15,8 @@ guest-gpu = { path = "../guest-gpu" }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
+rdna = { path = "../rdna" }
+shader-msl = { path = "../shader-msl" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"

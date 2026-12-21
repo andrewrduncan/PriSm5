@@ -62,25 +62,32 @@ const PRELUDE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
-struct Region { ulong base; ulong size; };
-uint load_word(device uchar* a, device uchar* b, constant Region* r, ulong addr) {
-    device uchar* p = nullptr;
-    if (addr >= r[0].base && addr-r[0].base <= r[0].size && r[0].size-(addr-r[0].base)>=4) p=a+(addr-r[0].base);
-    else if (addr >= r[1].base && addr-r[1].base <= r[1].size && r[1].size-(addr-r[1].base)>=4) p=b+(addr-r[1].base);
+struct Region { ulong base; ulong size; device uchar* address; };
+struct RegionTable { ulong count; };
+device uchar* resolve(constant RegionTable* r, ulong addr, uint width) {
+    constant Region* entries=(constant Region*)(r+1);
+    ulong lo=0, hi=r->count;
+    while(lo<hi) {
+        ulong mid=lo+(hi-lo)/2;
+        if(entries[mid].base<=addr) lo=mid+1; else hi=mid;
+    }
+    if(!lo) return nullptr;
+    constant Region& e=entries[lo-1];
+    ulong off=addr-e.base;
+    return off<=e.size && width<=e.size-off ? e.address+off : nullptr;
+}
+uint load_word(constant RegionTable* r, ulong addr) {
+    device uchar* p=resolve(r,addr,4);
     if (!p) return 0;
     return uint(p[0]) | uint(p[1])<<8 | uint(p[2])<<16 | uint(p[3])<<24;
 }
-void store_word(device uchar* a, device uchar* b, constant Region* r, ulong addr, uint x, uint width) {
-    device uchar* p = nullptr;
-    if (addr >= r[0].base && addr-r[0].base <= r[0].size && r[0].size-(addr-r[0].base)>=width) p=a+(addr-r[0].base);
-    else if (addr >= r[1].base && addr-r[1].base <= r[1].size && r[1].size-(addr-r[1].base)>=width) p=b+(addr-r[1].base);
+void store_word(constant RegionTable* r, ulong addr, uint x, uint width) {
+    device uchar* p=resolve(r,addr,width);
     if (p) for (uint k=0;k<width;k++) p[k]=uchar(x>>(8*k));
 }
-uint atomic_add_word(device uchar* a,device uchar* b,constant Region* r,ulong addr,uint x) {
-    device uchar* p=nullptr;
+uint atomic_add_word(constant RegionTable* r,ulong addr,uint x) {
     if ((addr&3ul)!=0) return 0;
-    if (addr>=r[0].base && addr-r[0].base<=r[0].size && r[0].size-(addr-r[0].base)>=4) p=a+(addr-r[0].base);
-    else if (addr>=r[1].base && addr-r[1].base<=r[1].size && r[1].size-(addr-r[1].base)>=4) p=b+(addr-r[1].base);
+    device uchar* p=resolve(r,addr,4);
     return p ? atomic_fetch_add_explicit((device atomic_uint*)p,x,memory_order_relaxed) : 0u;
 }
 bool within(uint desc, uint stride, uint records, uint idx, ulong off, uint soff, uint width) {
@@ -134,23 +141,66 @@ uint byte_math(uint a,uint b,uint c,uint mode) {
     else if(mode!=3||y)r+=max(x,y)-min(x,y);}
     return mode==0?r:c+(mode==2?r<<16:r);
 }
-uint read_component(device uchar* a,device uchar* b,constant Region* r,ulong addr,uint bit,uint width) {
+uint read_component(constant RegionTable* r,ulong addr,uint bit,uint width) {
     uint result=0;
     for(uint k=0;k<width;k++){ulong at=addr+(bit+k)/8;uint x=0;
-        if(at>=r[0].base && at-r[0].base<r[0].size)x=a[at-r[0].base];
-        else if(at>=r[1].base && at-r[1].base<r[1].size)x=b[at-r[1].base];
+        device uchar* p=resolve(r,at,1); if(p)x=*p;
         result|=((x>>((bit+k)%8))&1u)<<k;
     }return result;
 }
 uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
-pub fn translate_compute(
-    code: &[u32],
-    user_sgprs: u16,
-    lds_bytes: u32,
-    wave64: bool,
-) -> Result<Msl, Unsupported> {
+/// Version of the dispatch ABI and generated shader code.
+pub const VERSION: u32 = 1;
+pub const USER_BUFFER: usize = 2;
+pub const REGION_BUFFER: usize = 3;
+pub const SCRATCH_BUFFER: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Launch {
+    pub user_sgprs: u16,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub threads: [u32; 3],
+    pub wave64: bool,
+}
+
+impl Launch {
+    pub fn metal_threads(&self) -> Option<u32> {
+        let n = self
+            .threads
+            .iter()
+            .try_fold(1u32, |n, &x| n.checked_mul(x.max(1)))?;
+        let wave = if self.wave64 { 64 } else { 32 };
+        (n <= 1024).then(|| n.div_ceil(wave) * wave)
+    }
+}
+
+pub fn translate_dispatch(code: &[u32], launch: &Launch) -> Result<Msl, Unsupported> {
+    translate(code, launch, false)
+}
+
+/// Indirect dispatch dimensions are only known on the GPU. Use lane-private
+/// scratch so allocating it does not require reading the indirect arguments.
+pub fn translate_indirect_dispatch(code: &[u32], launch: &Launch) -> Result<Msl, Unsupported> {
+    translate(code, launch, true)
+}
+
+fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsupported> {
+    let Launch {
+        user_sgprs,
+        rsrc2,
+        threads,
+        wave64,
+        ..
+    } = *launch;
+    let [sx, sy, sz] = threads.map(|x| x.max(1));
+    let total = launch.metal_threads().ok_or_else(|| Unsupported {
+        feature: "workgroup size".into(),
+        pc: None,
+    })?;
+    let lds_bytes = ((rsrc2 >> 15) & 0x1ff) * 512;
     if user_sgprs > 16 {
         return Err(Unsupported {
             feature: "user SGPR count".into(),
@@ -161,13 +211,44 @@ pub fn translate_compute(
         feature: e.0,
         pc: None,
     })?;
+    let uses_scratch = program.iter().any(|i| i.enc == Enc::Scratch);
     let mut source = String::from(PRELUDE);
-    writeln!(source, "kernel void rdna_main(device uchar* input [[buffer(0)]], device uchar* output [[buffer(1)]], constant uint* user [[buffer(2)]], constant Region* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], uint3 tid3 [[thread_position_in_threadgroup]], uint3 grid_tid [[thread_position_in_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
-    writeln!(source, "uint tid=tid3.x; uint lane=tid%{}u; uint s[128]={{0}}, v[256]={{0}}; bool scc=false; s[126]=ballot(true); v[0]=tid; for(uint j=0;j<{user_sgprs};j++) s[j]=user[j];", if wave64 {64} else {32}).unwrap();
+    writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
+    if indirect && uses_scratch {
+        writeln!(
+            source,
+            "thread uint lane_scratch[{}]={{0}};",
+            rdna::translate::SCRATCH_DWORDS
+        )
+        .unwrap();
+    }
+    let wave = if wave64 { 64 } else { 32 };
+    writeln!(source, "uint lane=tid%{wave}u; uint s[128]={{0}}, v[256]={{0}}; bool scc=false; bool live=tid<{}u; ulong grid_index=(ulong(group.z)*grid_groups.y*grid_groups.x+ulong(group.y)*grid_groups.x+group.x)*{total}u+tid; v[0]=tid%{sx}u; for(uint j=0;j<{user_sgprs};j++) s[j]=user[j];", sx*sy*sz).unwrap();
+    if (rsrc2 >> 11) & 3 >= 1 {
+        writeln!(source, "v[1]=(tid/{sx}u)%{sy}u;").unwrap();
+    }
+    if (rsrc2 >> 11) & 3 >= 2 {
+        writeln!(source, "v[2]=tid/{}u;", sx * sy).unwrap();
+    }
+    let mut sp = user_sgprs;
+    for (k, dim) in ["x", "y", "z"].iter().enumerate() {
+        if rsrc2 & (1 << (7 + k)) != 0 {
+            writeln!(source, "s[{sp}]=group.{dim};").unwrap();
+            sp += 1;
+        }
+    }
+    if rsrc2 & (1 << 10) != 0 {
+        writeln!(
+            source,
+            "s[{sp}]={}u | ((tid/{wave}u)<<6) | (uint(tid<{wave}u)<<31);",
+            total / wave
+        )
+        .unwrap();
+    }
     if wave64 {
-        source.push_str(
-            "s[127]=~0u; threadgroup uint exchange[1024]; threadgroup uint wave_pcs[16];\n",
-        );
+        source.push_str("threadgroup uint exchange[1024]; threadgroup uint wave_pcs[16]; ulong initial=wave_ballot(live,exchange,tid); s[126]=uint(initial); s[127]=uint(initial>>32);\n");
+    } else {
+        source.push_str("s[126]=ballot(live);\n");
     }
     writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=group_size.x) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);", lds_bytes.max(4), lds_bytes.max(4)).unwrap();
     let dispatcher = program
@@ -192,7 +273,7 @@ pub fn translate_compute(
         if dispatcher {
             writeln!(source, "if(enabled) pc={}u;", i.pc + 4 * i.len as u32).unwrap();
         }
-        let body = instruction(i, lds_bytes.max(4), wave64)?;
+        let body = instruction(i, lds_bytes.max(4), wave64, indirect)?;
         let collective = body.contains("wave_ballot(")
             || body.contains("wave_read(")
             || body.contains("threadgroup_barrier(");
@@ -225,7 +306,7 @@ pub fn translate_compute(
         simd_width: 32,
         wave_width: if wave64 { 64 } else { 32 },
         lds_bytes,
-        scratch_bytes_per_lane: if program.iter().any(|i| i.enc == Enc::Scratch) {
+        scratch_bytes_per_lane: if uses_scratch && !indirect {
             rdna::translate::SCRATCH_DWORDS * 4
         } else {
             0
@@ -233,7 +314,7 @@ pub fn translate_compute(
     })
 }
 
-fn instruction(i: &Inst, lds: u32, wave64: bool) -> Result<String, Unsupported> {
+fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<String, Unsupported> {
     let n = i.base_name().ok_or_else(|| unsupported(i))?;
     if i.ext != Ext::None && !matches!(i.ext, Ext::Dpp16(_) | Ext::Dpp8(_, _)) {
         return Err(unsupported(i));
@@ -265,7 +346,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool) -> Result<String, Unsupported> 
             }
         },
         Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk => return scalar(i, n),
-        Enc::Scratch => return scratch(i, n, active),
+        Enc::Scratch => return scratch(i, n, active, indirect),
         Enc::Mubuf | Enc::Mtbuf => {
             let formatted = n.contains("_format_");
             let (load, suffix) = if formatted {
@@ -329,24 +410,16 @@ fn instruction(i: &Inst, lds: u32, wave64: bool) -> Result<String, Unsupported> 
                 let reg = d + k;
                 let addr = format!("addr+{}u", k * 4);
                 if n == "buffer_atomic_add" {
-                    let call = format!("atomic_add_word(input,output,regions,{addr},v[{reg}])");
+                    let call = format!("atomic_add_word(regions,{addr},v[{reg}])");
                     if i.glc() {
                         write!(s, "v[{reg}]={ok}?{call}:0u;").unwrap();
                     } else {
                         write!(s, "if({ok}) {call};").unwrap();
                     }
                 } else if load {
-                    write!(
-                        s,
-                        "v[{reg}]={ok}?load_word(input,output,regions,{addr}):0u;"
-                    )
-                    .unwrap();
+                    write!(s, "v[{reg}]={ok}?load_word(regions,{addr}):0u;").unwrap();
                 } else {
-                    write!(
-                        s,
-                        "if({ok}) store_word(input,output,regions,{addr},v[{reg}],{width}u);"
-                    )
-                    .unwrap();
+                    write!(s, "if({ok}) store_word(regions,{addr},v[{reg}],{width}u);").unwrap();
                 }
             }
             s.push('}');
@@ -390,12 +463,12 @@ fn instruction(i: &Inst, lds: u32, wave64: bool) -> Result<String, Unsupported> 
             for k in 0..count {
                 let expr = if buffer {
                     format!(
-                        "off+{}ul<=limit?load_word(input,output,regions,base+off+{}ul):0u",
+                        "off+{}ul<=limit?load_word(regions,base+off+{}ul):0u",
                         4 * k + 4,
                         4 * k
                     )
                 } else {
-                    format!("load_word(input,output,regions,base+off+{}ul)", 4 * k)
+                    format!("load_word(regions,base+off+{}ul)", 4 * k)
                 };
                 write!(s, "uint tmp{k}={expr};").unwrap();
             }
@@ -1287,7 +1360,7 @@ fn half_vector(i: &Inst, n: &str, active: &str) -> Result<String, Unsupported> {
     Ok(out)
 }
 
-fn scratch(i: &Inst, n: &str, active: &str) -> Result<String, Unsupported> {
+fn scratch(i: &Inst, n: &str, active: &str, indirect: bool) -> Result<String, Unsupported> {
     let words = rdna::translate::SCRATCH_DWORDS;
     let sa = i.flat_saddr();
     let base = if sa < 125 {
@@ -1295,8 +1368,13 @@ fn scratch(i: &Inst, n: &str, active: &str) -> Result<String, Unsupported> {
     } else {
         format!("v[{}]", i.flat_addr())
     };
+    let mem = if indirect {
+        "thread uint* mem=lane_scratch;".into()
+    } else {
+        format!("device uint* mem=scratch+grid_index*{words}u;")
+    };
     let mut out = format!(
-        "if({active}) {{ uint a={base}+uint({}); uint word=a>>2, sh=(a&3)*8; device uint* mem=scratch+grid_tid.x*{words}u;",
+        "if({active}) {{ uint a={base}+uint({}); uint word=a>>2, sh=(a&3)*8; {mem}",
         i.flat_offset()
     );
     let load = n.contains("_load_");
@@ -1394,7 +1472,7 @@ fn formatted_buffer(i: &Inst, n: &str, r: u16, d: u16) -> Result<String, Unsuppo
             if load {
                 write!(
                     out,
-                    "uint x{k}=ok?read_component(input,output,regions,addr,{bit}u,{w}u):0u;"
+                    "uint x{k}=ok?read_component(regions,addr,{bit}u,{w}u):0u;"
                 )
                 .unwrap();
                 let x = format!("x{k}");
@@ -1456,7 +1534,7 @@ fn formatted_buffer(i: &Inst, n: &str, r: u16, d: u16) -> Result<String, Unsuppo
             if !load && (bit % 32 == 0 || k + 1 == f.components()) {
                 write!(
                     out,
-                    "if(ok)store_word(input,output,regions,addr+{}u,raw{word},{}u);",
+                    "if(ok)store_word(regions,addr+{}u,raw{word},{}u);",
                     word * 4,
                     ((bit - word * 32) + 7) / 8
                 )

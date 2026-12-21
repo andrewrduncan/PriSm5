@@ -4,6 +4,16 @@ use objc2_metal::*;
 use rdna::conformance::{self, Case, INPUT_BASE, OUTPUT_BASE, UNWRITTEN};
 use std::collections::BTreeMap;
 
+fn launch(case: &Case) -> shader_msl::Launch {
+    shader_msl::Launch {
+        user_sgprs: 8,
+        rsrc1: 0,
+        rsrc2: case.rsrc2(),
+        threads: [case.threads(), 1, 1],
+        wave64: case.wave64,
+    }
+}
+
 fn run(
     dev: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
     case: &Case,
@@ -12,6 +22,7 @@ fn run(
     let opts = MTLCompileOptions::new();
     #[allow(deprecated)]
     opts.setFastMathEnabled(false);
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
     let lib = dev
         .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&opts))
         .map_err(|e| e.localizedDescription().to_string())?;
@@ -43,16 +54,17 @@ fn run(
     let input = buffer(&case.input);
     let output = buffer(&vec![UNWRITTEN; case.expect.len()]);
     let user = buffer(&case.user_data(INPUT_BASE, OUTPUT_BASE));
-    let regions = buffer(&[
-        INPUT_BASE as u32,
-        (INPUT_BASE >> 32) as u32,
-        case.input.len() as u32 * 4,
-        0,
-        OUTPUT_BASE as u32,
-        (OUTPUT_BASE >> 32) as u32,
-        case.expect.len() as u32 * 4,
-        0,
-    ]);
+    let entries = [
+        2u64,
+        INPUT_BASE,
+        case.input.len() as u64 * 4,
+        input.gpuAddress(),
+        OUTPUT_BASE,
+        case.expect.len() as u64 * 4,
+        output.gpuAddress(),
+    ];
+    let regions =
+        buffer(unsafe { std::slice::from_raw_parts(entries.as_ptr().cast(), entries.len() * 2) });
     let scratch = buffer(&vec![
         0;
         (msl.scratch_bytes_per_lane * case.threads() / 4)
@@ -62,10 +74,15 @@ fn run(
     let cb = q.commandBuffer().ok_or("command buffer")?;
     let enc = cb.computeCommandEncoder().ok_or("encoder")?;
     enc.setComputePipelineState(&pipeline);
-    for (idx, b) in [&input, &output, &user, &regions, &scratch]
-        .into_iter()
-        .enumerate()
-    {
+    enc.useResource_usage(
+        objc2::runtime::ProtocolObject::from_ref(&*input),
+        MTLResourceUsage::Read,
+    );
+    enc.useResource_usage(
+        objc2::runtime::ProtocolObject::from_ref(&*output),
+        MTLResourceUsage::Read | MTLResourceUsage::Write,
+    );
+    for (idx, b) in [(2, &user), (3, &regions), (4, &scratch)] {
         unsafe {
             enc.setBuffer_offset_atIndex(Some(b), 0, idx);
         }
@@ -112,7 +129,7 @@ fn smoke() {
         expect: vec![7; 32],
         slots: vec![],
     };
-    let msl = shader_msl::translate_compute(&case.code, 8, 0, false).unwrap();
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
     let Some(dev) = MTLCreateSystemDefaultDevice() else {
         println!("Smoke GPU dispatch unavailable: no Metal device");
         return;
@@ -129,8 +146,8 @@ fn conformance() {
     let (mut passed, mut failed, mut unsupported) = (0, 0, 0);
     let cases = conformance::cases();
     for c in &cases {
-        objc2::rc::autoreleasepool(|_| {
-            match shader_msl::translate_compute(&c.code, 8, c.lds, c.wave64) {
+        objc2::rc::autoreleasepool(
+            |_| match shader_msl::translate_dispatch(&c.code, &launch(c)) {
                 Err(e) => {
                     unsupported += 1;
                     *counts.entry(e.feature.clone()).or_insert(0) += 1;
@@ -184,8 +201,8 @@ fn conformance() {
                         }
                     }
                 }
-            }
-        });
+            },
+        );
     }
     println!(
         "{passed} passed, {failed} failed, {unsupported} unsupported of {}",
@@ -200,6 +217,7 @@ fn conformance() {
         println!("{c:5} {n}");
     }
     assert_eq!(failed, 0);
+    assert_eq!(unsupported, 0);
     if std::env::var_os("MSL_REQUIRE_GPU").is_some() {
         assert_eq!(unrun, 0, "Metal device unavailable");
     }

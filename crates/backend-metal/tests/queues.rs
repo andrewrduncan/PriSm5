@@ -145,3 +145,144 @@ fn on_the_metal_device() {
     eprintln!("{s}");
     b.shut_down();
 }
+
+/// The shared RDNA cases through the actual work-list recorder and no-copy mappings.
+#[cfg(target_os = "macos")]
+#[test]
+fn compute_conformance() {
+    use guest_gpu::{ir::State, registers::Bank};
+    use rdna::conformance::{self, UNWRITTEN};
+
+    struct Arena { ptr: *mut u8, size: usize }
+    impl Drop for Arena {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.ptr.cast(), self.size); }
+        }
+    }
+    let size = 16 * 1024 * 1024;
+    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_ne!(ptr, libc::MAP_FAILED);
+    let arena = Arena { ptr: ptr.cast(), size };
+    let base = arena.ptr as u64;
+    assert_eq!(base % 16384, 0);
+    let backend = MetalBackend::open(Arc::new(Host(base..base + size as u64))).expect("Metal GPU");
+    let mapping = MapEvent {
+        range: GuestRange { start: base, size: size as u64 }, generation: 1, seq: 1,
+        kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
+        section_offset: 0, backing: None, name: "conformance",
+    };
+    backend.mapped(&mapping);
+    let cases = conformance::cases();
+    let mut passed = 0;
+    let scratch = cases.iter().find(|c| c.name == "scratch memory per lane").unwrap();
+    for (case, indirect) in cases.iter().map(|c| (c, false)).chain([(scratch, true)]) {
+        let input_offset = (case.code.len() * 4).next_multiple_of(256);
+        let output_offset = (input_offset + case.input.len() * 4).next_multiple_of(256);
+        let label_offset = output_offset + case.expect.len() * 4;
+        assert!(label_offset + 16 <= size);
+        let input = base + input_offset as u64;
+        let output = base + output_offset as u64;
+        let done = base + label_offset as u64;
+        unsafe {
+            std::ptr::copy_nonoverlapping(case.code.as_ptr(), arena.ptr.cast(), case.code.len());
+            std::ptr::copy_nonoverlapping(case.input.as_ptr(), input as *mut u32, case.input.len());
+            std::slice::from_raw_parts_mut(output as *mut u32, case.expect.len()).fill(UNWRITTEN);
+            (done as *mut u32).write(0);
+            std::slice::from_raw_parts_mut((done + 4) as *mut u32, 3).fill(1);
+        }
+        let mut b = Builder::new(SIZES[0], SIZES[1], SIZES[2], &[]);
+        let mut set = |addr: u32, words: &[u32]| {
+            b.push(node(Op::State(State::Set { bank: Bank::Shader, first: (addr - 0xB000) / 4,
+                values: Body { first: 0, count: words.len() as u32 } })), &|i| words[i as usize]).unwrap();
+        };
+        set(0xB81C, &[case.threads(), 1, 1]);
+        set(0xB830, &[(base >> 8) as u32, (base >> 40) as u32]);
+        set(0xB848, &[0, case.rsrc2()]);
+        set(0xB900, &case.user_data(input, output));
+        let initiator = if case.wave64 { 1 } else { 0x8001 };
+        let dispatch = if indirect {
+            Dispatch::Indirect { arguments: guest_gpu::pm4::DispatchIndirectAddress::Absolute(done + 4), initiator }
+        } else {
+            Dispatch::Direct { groups: [1, 1, 1], initiator }
+        };
+        b.push(node(Op::Dispatch(dispatch)), &|_| 0).unwrap();
+        b.push(label(done, 1), &|_| 0).unwrap();
+        let t = backend.submit(QueueId(0), b.take(None).0);
+        assert_eq!(backend.wait(t, Duration::from_secs(60)), WaitResult::Complete, "{}", case.name);
+        assert_eq!(unsafe { (done as *const u32).read() }, 1);
+        let got = unsafe { std::slice::from_raw_parts(output as *const u32, case.expect.len()) };
+        let diffs = conformance::check(case, got, 5);
+        if indirect {
+            assert!(diffs.is_empty(), "indirect scratch: {}", diffs.join("\n"));
+        } else if diffs.is_empty() {
+            passed += 1;
+        } else {
+            eprintln!("fail {}: {}", case.name, diffs.join("\n"));
+        }
+    }
+    // A partial, three-dimensional workgroup and a three-dimensional grid.
+    // Encode the six coordinates into a unique output slot.
+    let mut asm = rdna::asm::Asm::new();
+    use rdna::asm::Src::*;
+    asm.vop2("v_lshlrev_b32", 1, I(2), 1);
+    asm.vop2("v_lshlrev_b32", 2, I(3), 2);
+    asm.vop2("v_or_b32", 3, V(0), 1);
+    asm.vop2("v_or_b32", 3, V(2), 3);
+    for (sgpr, shift) in [(8, 4), (9, 5), (10, 6)] {
+        asm.vop1("v_mov_b32", 4, S(sgpr));
+        asm.vop2("v_lshlrev_b32", 4, I(shift), 4);
+        asm.vop2("v_or_b32", 3, V(4), 3);
+    }
+    asm.vop2("v_lshlrev_b32", 4, I(2), 3);
+    asm.mubuf("buffer_store_dword", 3, 4, 4, I(0), 0, true, false);
+    asm.end();
+    let code = asm.words();
+    backend.unmapping(&UnmapEvent { mapping });
+    let first = MapEvent { range: GuestRange { start: base, size: size as u64 / 2 },
+        generation: 2, ..mapping };
+    let second = MapEvent { range: GuestRange { start: base + size as u64 / 2, size: size as u64 / 2 },
+        generation: 3, ..mapping };
+    backend.mapped(&first);
+    backend.mapped(&second);
+    let output = second.range.start;
+    let done = output + 128 * 4;
+    let gate = done + 4;
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), arena.ptr.cast(), code.len());
+        std::slice::from_raw_parts_mut(output as *mut u32, 128).fill(UNWRITTEN);
+        (done as *mut u32).write(0);
+        (gate as *mut u32).write(0);
+    }
+    let mut b = Builder::new(SIZES[0], SIZES[1], SIZES[2], &[]);
+    let mut set = |addr: u32, words: &[u32]| {
+        b.push(node(Op::State(State::Set { bank: Bank::Shader, first: (addr - 0xB000) / 4,
+            values: Body { first: 0, count: words.len() as u32 } })), &|i| words[i as usize]).unwrap();
+    };
+    set(0xB81C, &[3, 2, 2]);
+    set(0xB830, &[(base >> 8) as u32, (base >> 40) as u32]);
+    set(0xB848, &[0, (8 << 1) | (7 << 7) | (2 << 11)]);
+    let mut user = vec![0; 4];
+    user.extend(conformance::raw_buffer(output, 128 * 4));
+    set(0xB900, &user);
+    b.push(wait_eq(gate, 1), &|_| 0).unwrap();
+    b.push(node(Op::Dispatch(Dispatch::Direct { groups: [2, 2, 2], initiator: 0x8001 })), &|_| 0).unwrap();
+    b.push(label(done, 1), &|_| 0).unwrap();
+    let ticket = backend.submit(QueueId(0), b.take(None).0);
+    backend.unmapping(&UnmapEvent { mapping: first });
+    backend.unmapping(&UnmapEvent { mapping: second });
+    assert!(!backend.done(ticket));
+    unsafe { (gate as *mut u32).write_volatile(1); }
+    assert_eq!(backend.wait(ticket, Duration::from_secs(60)), WaitResult::Complete);
+    let got = unsafe { std::slice::from_raw_parts(output as *const u32, 128) };
+    for (slot, &value) in got.iter().enumerate() {
+        assert_eq!(value, if slot % 4 == 3 { UNWRITTEN } else { slot as u32 }, "3D slot {slot}");
+    }
+    assert_eq!(unsafe { (done as *const u32).read() }, 1);
+    backend.shut_down();
+    let mut status = String::new();
+    backend.status(&mut status);
+    println!("{status}");
+    println!("Metal backend conformance: {passed} passed of {}", cases.len());
+    assert_eq!(passed, cases.len());
+}

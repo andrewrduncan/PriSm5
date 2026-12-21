@@ -1,53 +1,425 @@
-//! The Metal device and a command queue per guest queue: where [`Gpu::execute`]'s work goes.
-//! The recorder (draws, dispatches) comes next; until then a span of GPU work is an empty
-//! command buffer, committed and waited for, so the path and its timings are real.
+//! Metal compute recording, with shared buffers over the guest's mappings.
 
 use crate::queue::Gpu;
-use gpu_backend::{QueueId, WorkList};
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::Mutex;
+use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
+use guest_gpu::{
+    ir::{Dispatch, Op},
+    registers::Bank,
+    worklist::Work,
+};
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+};
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use shader_msl::{Launch, REGION_BUFFER, SCRATCH_BUFFER, USER_BUFFER};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    ptr::NonNull,
+    sync::Mutex,
+};
 
 type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+struct Region {
+    size: u64,
+    generation: u64,
+    buffer: Buffer,
+    retire: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct Regions {
+    entries: BTreeMap<u64, Region>,
+    // Replaced mappings still referenced by outstanding work.
+    retired: Vec<Region>,
+    // Immutable buffer for the current mapping version; invalidation allocates a
+    // replacement, while recorded command buffers retain the previous version.
+    table: Option<Buffer>,
+}
+
+impl Regions {
+    fn collect(&mut self) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, r| !r.retire.as_ref().is_some_and(|ready| ready()));
+        self.retired
+            .retain(|r| !r.retire.as_ref().is_some_and(|ready| ready()));
+        if before != self.entries.len() {
+            self.table = None;
+        }
+    }
+
+    fn find(&self, address: u64, bytes: u64) -> Option<(u64, &Region)> {
+        let (&base, region) = self.entries.range(..=address).next_back()?;
+        (address - base <= region.size && bytes <= region.size - (address - base))
+            .then_some((base, region))
+    }
+
+    fn table(&mut self, device: &Device) -> Option<Buffer> {
+        if self.table.is_none() {
+            let mut words = vec![self.entries.len() as u64];
+            for (&base, r) in &self.entries {
+                words.extend([base, r.size, r.buffer.gpuAddress()]);
+            }
+            self.table = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::new(words.as_mut_ptr().cast())?,
+                    words.len() * 8,
+                    MTLResourceOptions::StorageModeShared,
+                )
+            };
+        }
+        self.table.clone()
+    }
+}
+
+#[derive(Clone)]
+struct Compiled {
+    pipeline: Pipeline,
+    scratch_per_lane: u32,
+}
+
+type PipelineKey = (Vec<u32>, Launch, u32, bool);
+
+#[derive(Default)]
+struct Counts {
+    dispatches: u64,
+    draws: u64,
+    skipped: BTreeMap<String, u64>,
+    unaligned: u64,
+}
 
 pub struct MetalGpu {
     device: Device,
     queues: Mutex<HashMap<QueueId, CommandQueue>>,
+    regions: Mutex<Regions>,
+    pipelines: Mutex<HashMap<PipelineKey, Result<Compiled, String>>>,
+    counts: Mutex<Counts>,
 }
 
-// (Metal devices and command queues are thread-safe.)
+// Metal devices, queues, buffers and pipeline states are thread-safe.
 unsafe impl Send for MetalGpu {}
 unsafe impl Sync for MetalGpu {}
 
+fn size([x, y, z]: [u32; 3]) -> MTLSize {
+    MTLSize {
+        width: x as usize,
+        height: y as usize,
+        depth: z as usize,
+    }
+}
+
 impl MetalGpu {
-    pub fn open() -> Result<MetalGpu, String> {
+    pub fn open() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
-        Ok(MetalGpu { device, queues: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            device,
+            queues: Mutex::default(),
+            regions: Mutex::default(),
+            pipelines: Mutex::default(),
+            counts: Mutex::default(),
+        })
     }
 
     pub fn name(&self) -> String {
         self.device.name().to_string()
     }
 
-    /// Recommended working set and what is allocated now, in bytes.
     pub fn memory(&self) -> (u64, u64) {
-        (self.device.recommendedMaxWorkingSetSize(), self.device.currentAllocatedSize() as u64)
+        (
+            self.device.recommendedMaxWorkingSetSize(),
+            self.device.currentAllocatedSize() as u64,
+        )
     }
 
     fn queue(&self, q: QueueId) -> CommandQueue {
-        let mut queues = self.queues.lock().unwrap();
-        queues.entry(q).or_insert_with(|| self.device.newCommandQueue().expect("a Metal command queue")).clone()
+        self.queues
+            .lock()
+            .unwrap()
+            .entry(q)
+            .or_insert_with(|| {
+                self.device
+                    .newCommandQueue()
+                    .expect("a Metal command queue")
+            })
+            .clone()
+    }
+
+    fn compile(&self, code: &[u32], launch: &Launch, indirect: bool) -> Result<Compiled, String> {
+        let msl = if indirect {
+            shader_msl::translate_indirect_dispatch(code, launch)
+        } else {
+            shader_msl::translate_dispatch(code, launch)
+        }
+        .map_err(|e| e.feature)?;
+        let opts = MTLCompileOptions::new();
+        #[allow(deprecated)]
+        opts.setFastMathEnabled(false);
+        opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&opts))
+            .map_err(|e| format!("MSL compilation: {}", e.localizedDescription()))?;
+        let function = library
+            .newFunctionWithName(&NSString::from_str(msl.entry))
+            .ok_or("missing MSL entry")?;
+        let pipeline = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| format!("compute pipeline: {}", e.localizedDescription()))?;
+        if pipeline.threadExecutionWidth() != msl.simd_width as usize {
+            return Err("unexpected Metal SIMD width".into());
+        }
+        Ok(Compiled {
+            pipeline,
+            scratch_per_lane: msl.scratch_bytes_per_lane,
+        })
+    }
+
+    fn dispatch(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        list: &WorkList,
+        work: &Work,
+        dispatch: Dispatch,
+    ) -> Result<(), String> {
+        let r = |addr: u32| list.register(work.state, Bank::Shader, ((addr - 0xB000) / 4) as usize);
+        let base = (r(0xB830) as u64) << 8 | ((r(0xB834) & 0xff) as u64) << 40;
+        let initiator = match dispatch {
+            Dispatch::Direct { initiator, .. } | Dispatch::Indirect { initiator, .. } => initiator,
+        };
+        let rsrc2 = r(0xB84C);
+        let launch = Launch {
+            user_sgprs: ((rsrc2 >> 1) & 31) as u16,
+            rsrc1: r(0xB848),
+            rsrc2,
+            threads: [r(0xB81C), r(0xB820), r(0xB824)].map(|x| x & 0xffff),
+            wave64: initiator & 0x8000 == 0,
+        };
+        let threads = launch.metal_threads().ok_or("workgroup size")?;
+        let code = {
+            let mut regions = self.regions.lock().unwrap();
+            regions.collect();
+            let (region_base, region) = regions.find(base, 4).ok_or("unmapped compute program")?;
+            let code = unsafe {
+                std::slice::from_raw_parts(
+                    (region.buffer.contents().as_ptr() as *const u8)
+                        .add((base - region_base) as usize)
+                        .cast::<u32>(),
+                    ((region.size - (base - region_base)) / 4) as usize,
+                )
+            };
+            let insts = rdna::decode_words(code).map_err(|e| e.0)?;
+            let last = insts.last().ok_or("empty compute program")?;
+            code[..(last.pc / 4 + last.len as u32) as usize].to_vec()
+        };
+        let indirect = matches!(dispatch, Dispatch::Indirect { .. });
+        let key = (code, launch, shader_msl::VERSION, indirect);
+        let mut pipelines = self.pipelines.lock().unwrap();
+        let compiled = if let Some(cached) = pipelines.get(&key) {
+            cached.clone()?
+        } else {
+            let compiled = self.compile(&key.0, &launch, indirect);
+            pipelines.insert(key, compiled.clone());
+            compiled?
+        };
+        drop(pipelines);
+        if threads as usize > compiled.pipeline.maxTotalThreadsPerThreadgroup() {
+            return Err("Metal workgroup size".into());
+        }
+        let scratch = if compiled.scratch_per_lane == 0 {
+            None
+        } else {
+            let Dispatch::Direct { groups, .. } = dispatch else {
+                return Err("indirect dispatch scratch".into());
+            };
+            let bytes = groups
+                .into_iter()
+                .try_fold(
+                    threads as usize * compiled.scratch_per_lane as usize,
+                    |n, x| n.checked_mul(x as usize),
+                )
+                .ok_or("scratch size overflow")?
+                .max(4);
+            if bytes > self.device.maxBufferLength() {
+                return Err("scratch size".into());
+            }
+            let buffer = self
+                .device
+                .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+                .ok_or("scratch allocation")?;
+            unsafe {
+                buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .write_bytes(0, bytes);
+            }
+            Some(buffer)
+        };
+        let mut regions = self.regions.lock().unwrap();
+        regions.collect();
+        let table = regions
+            .table(&self.device)
+            .ok_or("region table allocation")?;
+        for region in regions.entries.values() {
+            encoder.useResource_usage(
+                ProtocolObject::from_ref(&*region.buffer),
+                MTLResourceUsage::Read | MTLResourceUsage::Write,
+            );
+        }
+        let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
+        encoder.setComputePipelineState(&compiled.pipeline);
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                NonNull::new(user.as_ptr() as *mut _).unwrap(),
+                64,
+                USER_BUFFER,
+            );
+            encoder.setBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
+            encoder.setBuffer_offset_atIndex(scratch.as_deref(), 0, SCRATCH_BUFFER);
+        }
+        let local = size([threads, 1, 1]);
+        match dispatch {
+            Dispatch::Direct { groups, .. } => {
+                if !groups.contains(&0) {
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), local);
+                }
+            }
+            Dispatch::Indirect { arguments, .. } => {
+                let address = arguments.resolve(list.control(work.state).dispatch_indirect_base);
+                let (base, region) = regions
+                    .find(address, 12)
+                    .ok_or("unmapped indirect arguments")?;
+                if address % 4 != 0 {
+                    return Err("unaligned indirect arguments".into());
+                }
+                unsafe {
+                    encoder.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    &region.buffer, (address - base) as usize, local);
+                }
+            }
+        }
+        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        Ok(())
     }
 }
 
 impl Gpu for MetalGpu {
-    fn execute(&self, queue: QueueId, _list: &WorkList, _nodes: Range<usize>) {
-        let cb = self.queue(queue).commandBuffer().expect("a Metal command buffer");
-        cb.commit();
-        cb.waitUntilCompleted();
+    fn mapped(&self, mapping: &MapEvent<'_>) {
+        let (base, size) = (mapping.range.start, mapping.range.size);
+        if base % 16384 != 0 || size % 16384 != 0 || size == 0 {
+            self.counts.lock().unwrap().unaligned += 1;
+            eprintln!("Metal: unaligned mapping {base:#x}+{size:#x}");
+            return;
+        }
+        let Some(pointer) = NonNull::new(base as *mut _) else {
+            return;
+        };
+        let Some(buffer) = (unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pointer,
+                    size as usize,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }) else {
+            *self
+                .counts
+                .lock()
+                .unwrap()
+                .skipped
+                .entry("mapping allocation".into())
+                .or_default() += 1;
+            return;
+        };
+        let mut regions = self.regions.lock().unwrap();
+        regions.collect();
+        if let Some(old) = regions.entries.insert(
+            base,
+            Region {
+                size,
+                generation: mapping.generation,
+                buffer,
+                retire: None,
+            },
+        ) {
+            if old.retire.is_some() {
+                regions.retired.push(old);
+            }
+        }
+        regions.table = None;
+    }
+
+    fn unmapping(&self, mapping: &UnmapEvent<'_>, ready: Box<dyn Fn() -> bool + Send + Sync>) {
+        let mut regions = self.regions.lock().unwrap();
+        // Kept in the table until the work submitted before the unmapping is done: that work
+        // may still be recorded after this (held behind a wait). Work submitted later that
+        // reaches the range is the title's error, as on the console (a remap replaces it).
+        if let Some(r) = regions.entries.get_mut(&mapping.mapping.range.start) {
+            if r.generation == mapping.mapping.generation {
+                r.retire = Some(ready);
+            }
+        }
+        regions.collect();
+    }
+
+    fn collect_mappings(&self) {
+        self.regions.lock().unwrap().collect();
+    }
+
+    fn status(&self, out: &mut String) {
+        use std::fmt::Write;
+        let c = self.counts.lock().unwrap();
+        let _ = write!(
+            out,
+            "{} dispatches, {} draws unrecorded, {} unaligned mappings; skipped {:?}; ",
+            c.dispatches, c.draws, c.unaligned, c.skipped
+        );
+    }
+
+    fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>) {
+        autoreleasepool(|_| {
+            let cb = self
+                .queue(queue)
+                .commandBuffer()
+                .expect("a Metal command buffer");
+            let encoder = cb.computeCommandEncoder().expect("a Metal compute encoder");
+            for work in &list.work()[nodes] {
+                match work.node.op {
+                    Op::Dispatch(dispatch) => {
+                        let result = self.dispatch(&encoder, list, work, dispatch);
+                        let mut c = self.counts.lock().unwrap();
+                        match result {
+                            Ok(()) => c.dispatches += 1,
+                            Err(reason) => *c.skipped.entry(reason).or_default() += 1,
+                        }
+                    }
+                    Op::Draw(_) => self.counts.lock().unwrap().draws += 1,
+                    _ => {}
+                }
+            }
+            encoder.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                let reason = format!("GPU command buffer: {:?}", cb.error());
+                eprintln!("{reason}");
+                *self
+                    .counts
+                    .lock()
+                    .unwrap()
+                    .skipped
+                    .entry(reason)
+                    .or_default() += 1;
+            }
+        });
     }
 }

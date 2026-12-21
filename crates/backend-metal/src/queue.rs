@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 /// Where the GPU's work goes: draws and dispatches.
 pub trait Gpu: Send + Sync {
+    fn mapped(&self, _mapping: &gpu_backend::MapEvent<'_>) {}
+    /// Keep the mapping until every queue submitted before this notification is complete.
+    fn unmapping(&self, _mapping: &gpu_backend::UnmapEvent<'_>, _ready: Box<dyn Fn() -> bool + Send + Sync>) {}
+    fn collect_mappings(&self) {}
+    fn status(&self, _out: &mut String) {}
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
     /// once the GPU has finished them.
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>);
@@ -60,6 +65,7 @@ impl Queue {
                     run(id, &shared, &list, &stop);
                     let Some(q) = me.upgrade() else { return };
                     *q.completed.lock().unwrap() = seq;
+                    shared.gpu.collect_mappings();
                     q.progress.notify_all();
                 }
             })
@@ -69,8 +75,9 @@ impl Queue {
     }
 
     pub fn submit(&self, list: WorkList) -> Ticket {
+        let send = self.send.lock().unwrap();
         let seq = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(s) = self.send.lock().unwrap().as_ref() {
+        if let Some(s) = send.as_ref() {
             let _ = s.send((seq, list));
         }
         Ticket { queue: self.id, seq }

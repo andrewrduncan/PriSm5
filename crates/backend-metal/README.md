@@ -12,16 +12,23 @@ which its tests run.
 | `src/engine.rs` | `MetalBackend`: the trait; queues by guest queue id; tickets; mappings; status. `MetalHost`: what it asks of the runtime |
 | `src/queue.rs` | a thread per guest queue running its work lists in order: GPU spans to a `Gpu`, the command processor's operations between them, waits on memory, completion items |
 | `src/cp.rs` | the command processor's own operations (RELEASE_MEM, WRITE_DATA, COPY_DATA, DMA_DATA, GDS, WAIT_REG_MEM), the Vulkan engine's rules |
-| `src/metal.rs` | the device and a command queue per guest queue (macOS) |
-| `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes; one run on the real device |
+| `src/metal.rs` | the device, shared guest buffers, compute pipelines and command encoders (macOS) |
+| `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes and RDNA compute conformance on the real device |
 | `legacy/` | the pre-restructuring code (against the Vulkan-shaped `gpu::hal`), not built: parts for present, MetalFX, formats, the argument buffer layout |
 
 ## State (2026-12-20)
 
-Done: the trait end to end with no drawing (GPU spans are empty command buffers), the command
-processor's operations, tickets and waits. Next: compute dispatches recorded (with
-`shader-msl`), then graphics, then present. Running a title needs the runtime to choose this
-backend (docs/design/mac-requests.md §1, §6).
+Compute dispatches are recorded through `shader-msl` in one compute encoder per GPU span.
+Direct and indirect dispatches use the shader register state of each work node.
+Pipelines are cached by program contents, launch configuration and translator version.
+Guest mappings are shared no-copy Metal buffers (16 KiB aligned), with a sorted region
+table rebuilt on mapping changes. Submitted work retains the resources until the
+queue sequence completes. Unaligned mappings and skipped dispatches are counted in status.
+
+The 57 RDNA conformance cases pass end to end through the backend on an Apple M4 Max.
+The command processor's operations, tickets and waits run in queue order. Draws are
+counted but remain unrecorded. Next: graphics and present. Running a title needs the
+runtime to choose this backend (docs/design/mac-requests.md §1, §6).
 
 ## The legacy code: where it came from (runtime/src/...)
 
@@ -61,3 +68,11 @@ The runtime calls none of this any more, and its `cfg(gpu_metal)` regions are de
 - the Metal tune defaults: `pre_max` 0 and `homes` 0 on Metal.
 
 Their last state is commit `ce545baa` on main.
+
+## Known costs to remove (step 1 is correctness first)
+
+- Every compute encoder marks every mapped region resident (`useResource` per region per
+  dispatch): a residency set made once per mapping change instead.
+- The pipeline cache keys on the program's words: key on its hash.
+- The command processor's operations still run on the queue thread between GPU spans, each span
+  waited for (`waitUntilCompleted`): labels and waits on the GPU (design 3.4).

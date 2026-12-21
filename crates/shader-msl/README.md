@@ -17,14 +17,33 @@ comparisons and EXEC saves, vector integer, f32 and 16-bit arithmetic and
 comparisons, packed 16-bit arithmetic, raw dword buffer loads and stores
 (including x2/x3/x4), formatted buffer loads and stores, scalar memory loads,
 LDS transfers, lane reads/writes, swizzles and DPP16. Guest addresses resolve
-against two device buffers with a table of 64-bit bases and sizes. Compilation
-disables fast math.
+through a sorted region table. Compilation disables fast math.
 
-Dispatch whole guest waves in a one-dimensional threadgroup.
-The Metal SIMD width remains 32. Scratch instructions use a device buffer
-at index 4 with a zero-initialized region of `Msl::scratch_bytes_per_lane`
-bytes per grid thread. Scratch dword accesses align down and out-of-range
-accesses read zero or discard writes.
+## Dispatch ABI
+
+`translate_dispatch(code, &Launch)` accepts user SGPR count, RSRC1, RSRC2,
+guest workgroup dimensions and wave width. The generated kernel takes the
+following Metal bindings.
+
+| Index | Contents |
+| --- | --- |
+| 2 | User SGPR words (up to 16) |
+| 3 | Region table, a 64-bit entry count followed by sorted 24-byte entries (guest base, byte size, GPU address) |
+| 4 | Zero-initialized scratch, `Msl::scratch_bytes_per_lane` bytes per padded grid thread |
+
+Region addresses are Metal 3 device pointers obtained from `MTLBuffer.gpuAddress`.
+The encoder declares all referenced guest buffers resident. A binary search
+resolves guest addresses, with out-of-range loads returning zero and writes
+discarded.
+
+Dispatch a one-dimensional Metal threadgroup of `Launch::metal_threads()`
+threads (rounded up to whole guest waves) in a three-dimensional grid.
+The kernel initializes local VGPR thread IDs and enabled workgroup SGPRs from
+the guest dimensions and RSRC2. Padded lanes start with EXEC cleared.
+The Metal SIMD width remains 32. Scratch dword accesses align down and
+out-of-range accesses read zero or discard writes. For GPU-sourced indirect
+group counts, `translate_indirect_dispatch` uses zero-initialized lane-private
+scratch instead of a grid-sized allocation.
 
 Run the shared cases on macOS with:
 
@@ -59,7 +78,7 @@ waves per workgroup. The scratch and formatted-store cases also pass.
 There are no remaining failures in the shared conformance cases. Formatted
 loads and D16 formatted memory have implementation coverage but no dedicated
 shared conformance case yet. DPP8, SDWA, additional scalar/vector and memory
-opcodes, swizzled buffer descriptors, partial workgroups and the full range
+opcodes, swizzled buffer descriptors and the full range
 of compute launch registers remain to be implemented.
 
 Register pressure is not yet measured. Every thread keeps 128 SGPR and
