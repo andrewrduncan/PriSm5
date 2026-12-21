@@ -550,8 +550,55 @@ impl Layout {
         base + block + inner as u64
     }
 
+    /// `offset` for elements `0..width` of row `y` (as `offset(mip, slice, x, y)` for each x),
+    /// with the slice term once and the block XOR once per block.
+    pub fn row_offsets(&self, mip: usize, slice: u32, y: u32, width: u32, out: &mut Vec<u64>) {
+        out.clear();
+        let m = &self.mips[mip];
+        let base = slice as u64 * self.slice_size + m.offset;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let y = y + ty;
+        let by = y / self.block_h;
+        let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
+        let z = self.z.as_ref().map_or(0, |p| field_offset(p, self.block_log2, 2, slice));
+        let yterm = self.ys[(y % self.block_h) as usize] ^ z;
+        let mut cached = (u32::MAX, 0u64);
+        for x in 0..width {
+            let x = x + tx;
+            let bx = x / self.block_w;
+            if cached.0 != bx {
+                let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
+                cached = (bx, base + block + u64::from(yterm ^ self.block_xor(bx, by)));
+            }
+            out.push(cached.1 ^ u64::from(self.xs[(x % self.block_w) as usize]));
+        }
+    }
+
     /// Total bytes of `slices` array slices.
     pub fn size(&self, slices: u32) -> u64 {
         self.slice_size * slices.max(1) as u64
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn row_offsets_match_offset() {
+        for &(sw, elem, w, h, levels) in &[(27u32, 2u32, 300u32, 200u32, 5u32), (9, 3, 128, 128, 8), (24, 4, 64, 40, 1), (22, 0, 100, 33, 3), (6, 2, 70, 70, 4)] {
+            let l = layout(sw, elem, w, h, levels, false, 4).unwrap();
+            let mut row = Vec::new();
+            for (mip, m) in l.mips.iter().enumerate() {
+                for slice in [0u32, 1, 5] {
+                    for y in (0..m.height).step_by(7) {
+                        l.row_offsets(mip, slice, y, m.width, &mut row);
+                        for x in 0..m.width {
+                            assert_eq!(row[x as usize], l.offset(mip, slice, x, y), "sw {sw} mip {mip} slice {slice} ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -162,10 +162,14 @@ impl GuestSurface {
         {
             return Err("image copy range or pitch");
         }
+        let mut row = Vec::with_capacity(width as usize);
         for y in 0..height {
+            if let GuestLayout::Planes(planes, _) = &self.layout {
+                planes.row_offsets(mip, layer, y, width, &mut row);
+            }
             for x in 0..width {
                 let offset = match &self.layout {
-                    GuestLayout::Planes(planes, _) => planes.offset(mip, layer, x, y),
+                    GuestLayout::Planes(..) => row[x as usize],
                     GuestLayout::Volume(volume) => volume[mip].offset(x, y, layer),
                 } as usize;
                 if offset.checked_add(element).is_none_or(|end| end > size) {
