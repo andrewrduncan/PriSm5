@@ -319,3 +319,42 @@ binding and snapshot path. It establishes the state and payload split for a late
 GPU-resolved path. The census points to V# resolution as the larger opportunity. The
 current page table maps the live guest bytes, and the renderer has no ownership or
 generation proof that those bytes survive ring reuse until execution.
+
+The first A/B used `DS_DRAW_CACHE=1` in both arms. The extra census run was excluded
+from the FPS and CPU comparison. Each gameplay measurement preceded its 10-second
+`cpu-profile-now` window.
+
+| First prototype | Gameplay FPS | `gpu-gfx` thread CPU (ms/flip) | Stage hits |
+|---|---:|---:|---:|
+| Off | 37.0 / 37.2 | 19.76 / 19.88 | 83,055 / 872,954 (9.51%) |
+| On | 36.6 / 36.7 | 20.02 / 20.11 | 114,053 / 881,250 (12.94%) |
+
+Vertex-stage hits rose from 0.42% to 6.49%. Pixel-stage hits stayed near 22%.
+Shader preparation took 2.26–2.28 ms/flip with the switch on, against 2.29–2.30 off.
+Draw emission rose from 4.57–4.59 to 4.82–4.84 ms/flip in the self-time report.
+The sampled-binding memo was probed 124,293 times in the two enabled windows and used
+718 bindings. The follow-up skips these probes for stages with no sampled bindings and
+keeps the memo eligible when refreshing scalar data preserves the translation and
+resource descriptors.
+
+The final A/B used the same 720p MetalFX save, test home and native arm64 release
+binary for both arms, in off/on/on/off order.
+
+| `DS_GPU_PERDRAW` | Gameplay FPS | `gpu-gfx` thread CPU (ms/flip) | Stage hits |
+|---|---:|---:|---:|
+| Off | 37.1 / 37.1 | 19.98 / 20.51 | 83,027 / 879,708 (9.44%) |
+| On | 37.2 / 36.9 | 19.92 / 20.15 | 115,353 / 886,421 (13.01%) |
+
+Vertex hits rose from 0.42% to 6.58%, and pixel hits moved from 22.39% to 22.19%.
+The enabled arm's sampled-binding probes fell to 49,235 in two windows, with 724
+hits. Shader preparation self time was 2.29–2.32 ms/flip off and 2.22–2.25 on.
+Draw emission self time was 4.51–4.52 ms/flip off and 4.72–4.77 on. The small CPU
+difference across arms is within the run variation. FPS was unchanged at the observed
+precision of the experiment.
+
+For the local picture check, three gameplay captures per run were compared at
+480x270. Across arms the mean absolute RGB difference was 1.06–5.35 on a 0–255
+scale, compared with 2.27–5.27 between baseline runs. The largest mean difference
+in a 60x45 block was 21.84 across arms and 21.33 across a pair of clean baseline
+runs from the first A/B. The sampled pictures showed comparable variation. These
+captures sample the scene at discrete times. The PNGs were deleted after comparison.
