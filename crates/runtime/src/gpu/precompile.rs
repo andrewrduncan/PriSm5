@@ -718,7 +718,7 @@ fn init_prebuild_profile(mode: &str) -> Result<(), String> {
 pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
 
-    super::trcache::open_prebuild(shaders.join("translations"))?;
+    super::trcache::open_for_pipeline_prebuild(&shaders.join("translations"))?;
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
     init_prebuild_profile("pipeline prebuild")?;
 
@@ -747,6 +747,7 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let succeeded: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
+    let quarantined: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
     let failed: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
     let stopped = Mutex::new(None);
     std::thread::scope(|scope| {
@@ -758,7 +759,7 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let (kind, result) = if let Some((hash, code, spec)) = compute.get(i) {
                     let result = super::shaders::translate_code_for_pipeline(code, *hash, spec.clone())
-                        .and_then(|translation| super::exec::store_compute_pipeline(&translation).map(|_| ()))
+                        .and_then(|translation| super::exec::store_recorded_compute(&translation))
                         .map_err(|e| format!("cs {hash:016x}/{:016x}: {e}", spec_hash_of(spec)));
                     (0, result)
                 } else if let Some(recipe) = graphics.get(i - compute.len()) {
@@ -767,7 +768,8 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
                     break;
                 };
                 match result {
-                    Ok(()) => { succeeded[kind].fetch_add(1, Ordering::Relaxed); }
+                    Ok(true) => { succeeded[kind].fetch_add(1, Ordering::Relaxed); }
+                    Ok(false) => { quarantined[kind].fetch_add(1, Ordering::Relaxed); }
                     Err(e) => {
                         if e.contains("DEVICE_LOST") {
                             stopped.lock().get_or_insert_with(|| e.clone());
@@ -789,17 +791,22 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
     });
     let [cs, gfx] = succeeded.map(|n| n.into_inner());
     let [cs_failed, gfx_failed] = failed.map(|n| n.into_inner());
+    let [cs_quarantined, gfx_quarantined] = quarantined.map(|n| n.into_inner());
     let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
     crate::info!("pipeline prebuild: {cs} compute and {gfx} graphics created or replayed; {cs_failed} compute and {gfx_failed} graphics failed; {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    crate::info!("pipeline prebuild: {cs_quarantined} compute and {gfx_quarantined} graphics quarantined");
     if let Some(reason) = stopped.into_inner() {
         crate::error!("pipeline prebuild stopped: {reason}");
         return Ok(2);
     }
-    Ok(i32::from(cs_failed + gfx_failed + missing_compute + missing_graphics != 0 || write_failures != 0))
+    Ok(i32::from(cs_failed + gfx_failed + cs_quarantined + gfx_quarantined + missing_compute + missing_graphics != 0 || write_failures != 0))
 }
 
 #[cfg(unix)]
-fn prebuild_graphics_recipe(recipe: &GfxRecipe) -> Result<(), String> {
+fn prebuild_graphics_recipe(recipe: &GfxRecipe) -> Result<bool, String> {
+    if (recipe.ps != 0) != recipe.ps_seen.is_some() {
+        return Err("fragment stage does not match its recorded code hash".into());
+    }
     let Some((vs_spec, ps_spec)) = gfx_specs(recipe, 0, 0) else { return Err("unsupported vertex stage".into()) };
     let stage = |hash, spec| {
         let code = code_of(hash).ok_or("no recorded shader code")?;

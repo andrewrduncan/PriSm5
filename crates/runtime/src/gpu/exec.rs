@@ -5642,6 +5642,16 @@ pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<
     Ok(d)
 }
 
+/// Makes an exact recorded compute pipeline, or reports an existing quarantine.
+#[cfg(unix)]
+pub(super) fn store_recorded_compute(tr: &super::shaders::Translated) -> Result<bool, String> {
+    let key = push_key(tr.key, push_fits_tr(tr));
+    if super::pcache::crashed_skip('c', key) {
+        return Ok(false);
+    }
+    store_compute_pipeline(tr).map(|_| true)
+}
+
 /// Pipeline creation flags `compute_pipeline` adds (`--pipeline-test` with
 /// `DS_PT_NOOPT=1`: VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT).
 pub(crate) static EXTRA_PIPE_FLAGS: AtomicU64 = AtomicU64::new(0);
