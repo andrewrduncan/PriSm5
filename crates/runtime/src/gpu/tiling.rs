@@ -52,7 +52,7 @@ pub struct Dcc2dLayout {
 /// This calculates the layout only. Callers must separately establish the
 /// resource's DCC enable, pipe alignment, single-mip/sample/layer geometry,
 /// full range mapping and ownership before native access.
-pub fn dcc_r_x_2d_layout(
+fn dcc_r_x_2d_layout(
     width: u32, height: u32, elem_log2: u32, pipe_aligned: bool,
     pipes_log2: u32, interleave_log2: u32,
 ) -> Option<Dcc2dLayout> {
