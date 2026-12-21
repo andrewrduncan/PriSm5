@@ -699,6 +699,10 @@ fn init_inner() -> Result<(), String> {
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         #[cfg(target_os = "linux")]
         let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
+        // (M7a GPU edges: the batch timeline exported, native timelines imported.)
+        if external_edges() && dev_has(ash::khr::external_semaphore_fd::NAME) && !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_semaphore_fd::NAME) {
+            dexts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+        }
         let has_fse = cfg!(windows) && surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
