@@ -658,6 +658,9 @@ impl NativeBackend {
                     result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
                 }
             }
+            if standalone {
+                writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
+            }
             match result {
                 Ok(()) => {}
                 Err(e) if standalone => {
@@ -1097,6 +1100,24 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
         (ResKind::Image, _) => Err("image backing has no raw extent"),
         (ResKind::ImageTable, _) => Err("image descriptor table has no raw extent"),
         (ResKind::Sampler, _) => Err("sampler has no raw extent"),
+    }
+}
+
+/// DS_NATIVE_WRITER_LOG=0x<va>: name each node whose known writes cover `va`, and each
+/// skipped node (whose writes are unknown) in the same flip, to find who should write a surface.
+fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]>) {
+    static TARGET: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(va) = *TARGET.get_or_init(|| std::env::var("DS_NATIVE_WRITER_LOG").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) else { return };
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<(u64, bool)>>> = OnceLock::new();
+    let covers = writes.map(|w| w.iter().any(|&(a, n)| a <= va && va < a + n));
+    let line = match (result, covers) {
+        (Ok(()), Some(true)) => format!("native writer of {va:#x}: {at:#x} (emitted)"),
+        (Ok(()), None) => format!("native writer of {va:#x}?: {at:#x} (emitted, writes unknown)"),
+        (Err(e), _) => format!("native writer of {va:#x}?: {at:#x} skipped: {}", e.chars().take(200).collect::<String>()),
+        _ => return,
+    };
+    if SEEN.get_or_init(Default::default).lock().unwrap().insert((at, result.is_ok())) {
+        eprintln!("{line}");
     }
 }
 
