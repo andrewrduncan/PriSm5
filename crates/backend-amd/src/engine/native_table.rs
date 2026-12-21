@@ -35,8 +35,8 @@ pub(super) struct TableState {
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
     dirty: HashMap<u64, Arc<NativeImage>>,
-    /// Pages (4 KiB numbers) the host CPU or a kernel wrote, for the DCC strip guard.
-    host_written: std::collections::HashSet<u64>,
+    /// What the host CPU or a kernel wrote, for the DCC strip guard.
+    host_written: Spans,
     /// Counts and microseconds: (dispatches, hashes, hash µs, uploads, upload µs, upload bytes,
     /// write-backs, write-back µs, new tables).
     pub(super) stats: [u64; 10],
@@ -48,17 +48,148 @@ const GUEST_PIPES_LOG2: u32 = 4;
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
 
-/// A fast content hash (8 bytes a step) for change detection.
+/// A fast content hash for change detection: four independent lanes of 8 bytes, and surfaces
+/// over 4 MiB hashed in 1 MiB pieces on several threads (the pieces' hashes combined in order).
 pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    const PIECE: usize = 1 << 20;
+    if bytes.len() <= 4 * PIECE {
+        return lanes_hash(bytes);
     }
-    for &b in chunks.remainder() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let per = pieces.len().div_ceil(threads);
+    let mut hashes = vec![0u64; pieces.len()];
+    std::thread::scope(|scope| {
+        for (out, group) in hashes.chunks_mut(per).zip(pieces.chunks(per)) {
+            scope.spawn(move || {
+                for (h, piece) in out.iter_mut().zip(group) {
+                    *h = lanes_hash(piece);
+                }
+            });
+        }
+    });
+    hashes.iter().fold(bytes.len() as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+fn lanes_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h = [0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64, 0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b];
+    let mut blocks = bytes.chunks_exact(32);
+    for c in &mut blocks {
+        for (lane, h) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[lane * 8..lane * 8 + 8].try_into().unwrap());
+            *h = (*h ^ w).rotate_left(29).wrapping_mul(K);
+        }
     }
-    h
+    let mut out = h[0] ^ h[1].rotate_left(16) ^ h[2].rotate_left(32) ^ h[3].rotate_left(48);
+    for &b in blocks.remainder() {
+        out = (out ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    out.wrapping_mul(K) ^ (out >> 31)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::fast_hash;
+
+    #[test]
+    fn hash_sees_one_changed_byte_anywhere() {
+        for len in [0usize, 7, 32, 100, 4 << 20, (9 << 20) + 13] {
+            let mut bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let h = fast_hash(&bytes);
+            assert_eq!(h, fast_hash(&bytes));
+            for at in [0, len / 2, len.saturating_sub(1)] {
+                if len == 0 { continue }
+                bytes[at] ^= 1;
+                assert_ne!(h, fast_hash(&bytes), "len {len} at {at}");
+                bytes[at] ^= 1;
+            }
+        }
+    }
+}
+
+/// Byte ranges as sorted disjoint spans, at most `Spans::CAP` of them: past that the two
+/// closest spans merge, so the set only grows (an absent byte stays a proof it was not added).
+#[derive(Default)]
+pub(crate) struct Spans(Vec<(u64, u64)>);
+
+impl Spans {
+    const CAP: usize = 4096;
+
+    pub(crate) fn insert(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let v = &mut self.0;
+        let i = v.partition_point(|s| s.1 < start);
+        let mut j = i;
+        let (mut s, mut e) = (start, end);
+        while j < v.len() && v[j].0 <= end {
+            s = s.min(v[j].0);
+            e = e.max(v[j].1);
+            j += 1;
+        }
+        v.splice(i..j, [(s, e)]);
+        while v.len() > Self::CAP {
+            let k = (0..v.len() - 1).min_by_key(|&k| v[k + 1].0 - v[k].1).unwrap();
+            v[k].1 = v[k + 1].1;
+            v.remove(k + 1);
+        }
+    }
+
+    pub(crate) fn overlaps(&self, start: u64, end: u64) -> bool {
+        let i = self.0.partition_point(|s| s.1 <= start);
+        self.0.get(i).is_some_and(|s| s.0 < end)
+    }
+}
+
+/// `write` over `guest`, with the bytes `keep` as they were before it.
+pub(crate) fn write_back_around(guest: &mut [u8], keep: std::ops::Range<usize>, write: impl FnOnce(&mut [u8])) {
+    let saved = guest[keep.clone()].to_vec();
+    write(guest);
+    guest[keep].copy_from_slice(&saved);
+}
+
+#[cfg(test)]
+mod spans_tests {
+    use super::{write_back_around, Spans};
+
+    #[test]
+    fn spans_see_later_pages_and_stay_supersets_past_the_cap() {
+        let mut s = Spans::default();
+        s.insert(0x10_0000 + 5 * 4096, 0x10_0000 + 5 * 4096 + 8);
+        // A metadata range starting pages earlier sees a write in a later page.
+        assert!(s.overlaps(0x10_0000, 0x10_0000 + 64 * 4096));
+        assert!(!s.overlaps(0x10_0000, 0x10_0000 + 5 * 4096));
+        assert!(!s.overlaps(0x10_0000 + 5 * 4096 + 8, 0x20_0000));
+        // Merging neighbours.
+        s.insert(0x10_0000 + 5 * 4096 + 8, 0x10_0000 + 6 * 4096);
+        assert_eq!(s.0.len(), 1);
+        // Saturation: every inserted span is still covered.
+        let mut s = Spans::default();
+        let spans: Vec<(u64, u64)> = (0..3 * Spans::CAP as u64).map(|i| (i * 1000 + (i * 7919 % 300), i * 1000 + 400 + (i * 7919 % 300))).collect();
+        for &(a, b) in &spans {
+            s.insert(a, b);
+        }
+        assert!(s.0.len() <= Spans::CAP);
+        for &(a, b) in &spans {
+            assert!(s.overlaps(a, b) && s.overlaps(b - 1, b) && s.overlaps(a, a + 1));
+        }
+        assert!(s.0.windows(2).all(|w| w[0].1 < w[1].0));
+    }
+
+    #[test]
+    fn write_back_keeps_the_hosts_newer_bytes() {
+        // Guest: the host just wrote bytes 4..8 (0xee). The shadow holds GPU-newer bytes (0x55)
+        // for the whole range: after the write-back, the host's bytes stay and the rest is the
+        // shadow's.
+        let mut guest = vec![0u8; 16];
+        guest[4..8].fill(0xee);
+        write_back_around(&mut guest, 4..8, |g| g.fill(0x55));
+        assert_eq!(&guest[..4], &[0x55; 4]);
+        assert_eq!(&guest[4..8], &[0xee; 4]);
+        assert_eq!(&guest[8..], &[0x55; 8]);
+    }
 }
 
 /// The shadow's identity: the guest view with its window fields cleared (mip window, base array
@@ -263,21 +394,44 @@ impl NativeBackend {
     /// shadow there is checked again at its next use).
     pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
         let end = start.saturating_add(size);
-        let mut t = self.table.lock().unwrap();
-        if t.host_written.len() < 1 << 20 {
-            for page in start >> 12..end.div_ceil(4096) {
-                t.host_written.insert(page);
+        let partial: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            t.host_written.insert(start, end);
+            let hit: Vec<u64> = t.dirty.iter().filter(|(_, image)| {
+                let r = image.guest_range();
+                r.start < end && start < r.end
+            }).map(|(b, _)| *b).collect();
+            let mut partial = Vec::new();
+            for base in hit {
+                let image = t.dirty.remove(&base).unwrap();
+                let r = image.guest_range();
+                // (Covered whole: the host's bytes are newer everywhere, the shadow is dropped.)
+                if !(start <= r.start && r.end <= end) {
+                    partial.push(image);
+                }
             }
-        }
-        t.dirty.retain(|_, image| {
-            let r = image.guest_range();
-            !(r.start < end && start < r.end)
-        });
-        for (image, _, checked) in t.images.values_mut() {
-            let r = image.guest_range();
-            if r.start < end && start < r.end {
-                *checked = 0;
+            for (image, _, checked) in t.images.values_mut() {
+                let r = image.guest_range();
+                if r.start < end && start < r.end {
+                    *checked = 0;
+                }
             }
+            partial
+        };
+        // Partly covered: the shadow's other bytes are newer than the guest's, the host's
+        // bytes newer than the shadow's: write back around them.
+        for image in partial {
+            let r = image.guest_range();
+            let keep = (start.max(r.start) - r.start) as usize..(end.min(r.end) - r.start) as usize;
+            self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
+                if let Some(bytes) = bytes {
+                    write_back_around(bytes, keep.clone(), |guest| {
+                        if let Err(e) = image.write_back_all(guest) {
+                            eprintln!("native shadow write-back {:#x}: {e}", r.start);
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -328,9 +482,14 @@ impl NativeBackend {
         let mut plain = words;
         // (Unless the host CPU or a kernel wrote its metadata: then compressed bytes may be
         // real, R2 22:12.)
-        let metadata = GuestTexture::decode(words).metadata_base();
-        if metadata.is_some_and(|m| self.table.lock().unwrap().host_written.contains(&(m >> 12))) {
-            return Err("shadow: compression metadata written by the host".into());
+        let texture = GuestTexture::decode(words);
+        if let Some(meta) = texture.metadata_base() {
+            // (The metadata's extent, generously: DCC keeps a byte per 256 bytes of data;
+            // a 64 KiB floor covers alignment and the HTILE/CMASK-sized cases.)
+            let data = texture.gfx11_data_range().map_or(0, |r| r.end - r.start);
+            if self.table.lock().unwrap().host_written.overlaps(meta, meta + (data / 64).max(64 << 10)) {
+                return Err("shadow: compression metadata written by the host".into());
+            }
         }
         if reenc::native_owned() {
             plain[6] &= !0xfff0_0000;
