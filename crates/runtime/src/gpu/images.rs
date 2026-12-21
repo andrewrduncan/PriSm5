@@ -19017,8 +19017,23 @@ mod export_lease_tests {
         assert!(IMAGES.try_lock().is_some());
         assert!(native_image_ranges_conflict(&[(a.base, span)]));
         assert!(native_image_ranges_conflict(&[(b.base, span)]));
-        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
-        std::thread::spawn(move || pending_a.finish()).join().unwrap().unwrap();
+        let mut pending_a = Some(pending_a);
+        let waits_before = crate::mem::image_mapping_wait_counts()[0];
+        let mut writer = crate::mem::lock_image_mapping_write_with(&[(a.base, span)], |ticket, _remaining| {
+            assert_eq!(ticket, ticket_a);
+            assert!(crate::mem::MEM.try_lock().is_some(), "mapping wait must release MEM");
+            unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+            let receipt = pending_a.take().unwrap();
+            std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+            gpu_backend::WaitResult::Complete
+        }).unwrap();
+        assert!(pending_a.is_none());
+        assert!(crate::mem::image_mapping_wait_counts()[0] > waits_before);
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        // The write is performed only after the waiter reacquires MEM and
+        // observes the completed image handback. B remains pending.
+        writer.unmap_range(a.base, a.base + crate::mem::PAGE);
+        drop(writer);
         assert!(!native_image_ranges_conflict(&[(a.base, span)]));
         assert!(native_image_ranges_conflict(&[(b.base, span)]));
         assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
