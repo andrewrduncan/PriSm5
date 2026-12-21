@@ -1027,11 +1027,21 @@ impl Backend for Composite {
         for Piece { mut side, cp: cp_piece, typed_mip, nodes, .. } in pieces {
             let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(nodes) };
             let mut after: Vec<(u32, u64)> = Vec::new();
-            if cp_piece && lane.last_vulkan_effects.is_some_and(|t| !self.vulkan.done(t)) {
+            if let Some(t) = lane.last_vulkan_effects.filter(|&t| cp_piece && !self.vulkan.done(t)) {
                 // Vulkan's GPU fence can signal before CPU writeback and guest
                 // effects. Keep this piece on Vulkan until those have retired.
                 // An unpublished CPU signal cannot safely enter the native ioctl.
-                crate::gpu::flipvk::cp_piece(&piece, crate::gpu::flipvk::CpDisposition::PendingVulkanEffects);
+                use crate::gpu::flipvk::{self, CpDisposition};
+                let reason = if !flipvk::cp_refusal_detail() {
+                    CpDisposition::PendingVulkanEffects
+                } else if self.gpu.is_none() || t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt()
+                    || !crate::gpu::vk::try_ctx().is_some_and(|c| c.image_export)
+                {
+                    CpDisposition::VulkanNoGpuEdge
+                } else {
+                    crate::gpu::exec::cp_handoff_disposition(t.seq)
+                };
+                flipvk::cp_piece(&piece, reason);
                 side = Side::Vulkan;
             }
             let holds_barrier = cp_piece || piece.work().iter().any(|w| barrier(&w.node.op));
@@ -1089,7 +1099,7 @@ impl Backend for Composite {
                         if cp_piece {
                             use crate::gpu::flipvk::CpDisposition;
                             let reason = if e.starts_with("raw buffer range aliases an image") {
-                                CpDisposition::ImageAlias
+                                CpDisposition::image_alias(&e)
                             } else if e.starts_with("native access mapping") || e.starts_with("native access contains a physical alias") {
                                 CpDisposition::Mapping
                             } else {

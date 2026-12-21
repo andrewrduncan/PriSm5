@@ -44,11 +44,46 @@ pub(super) enum CpDisposition {
     ImageAlias,
     Mapping,
     OtherRefusal,
+    VulkanRetiredDuringProbe,
+    VulkanNoGpuEdge,
+    VulkanUnpublished,
+    VulkanCpuRetirement,
+    VulkanQueueDependency,
+    VulkanPublishedCandidate,
+    NativeImageReservation,
+    CachedImageData,
+    CachedDepthStencil,
+    CachedMetadata,
 }
 
-const CP_DISPOSITIONS: [&str; 5] = ["native", "pending Vulkan effects", "image alias", "mapping", "other refusal"];
+const CP_DISPOSITIONS: [&str; CpDisposition::CachedMetadata as usize + 1] = [
+    "native", "pending Vulkan effects", "image alias", "mapping", "other refusal",
+    "pending Vulkan effects (retired during probe)", "pending Vulkan effects (no GPU edge)",
+    "pending Vulkan effects (unpublished)", "pending Vulkan effects (CPU retirement)",
+    "pending Vulkan effects (queue dependency)", "pending Vulkan effects (published candidate)",
+    "image alias (native reservation)", "image alias (cached image data)",
+    "image alias (depth/stencil plane)", "image alias (metadata)",
+];
 /// Pieces, guest packets, and literal WRITE_DATA packets in this recording interval.
 static CP_PIECES: Mutex<[[usize; 3]; CP_DISPOSITIONS.len()]> = Mutex::new([[0; 3]; CP_DISPOSITIONS.len()]);
+
+pub(super) fn cp_refusal_detail() -> bool {
+    static DETAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    log_every() && *DETAIL.get_or_init(|| crate::mem::env_is("DS_FLIP_VK_CP_REFUSAL_DETAIL", "1"))
+}
+
+impl CpDisposition {
+    pub(super) fn image_alias(reason: &str) -> Self {
+        if !cp_refusal_detail() { return Self::ImageAlias; }
+        match reason.rsplit_once(": ").map(|(_, detail)| detail) {
+            Some("buffer access overlaps a native image reservation") => Self::NativeImageReservation,
+            Some("write over a GPU-written image" | "write over a cached image" | "read of a GPU-written image") => Self::CachedImageData,
+            Some("CP range overlaps a cached depth/stencil plane") => Self::CachedDepthStencil,
+            Some("CP range overlaps cached or unbounded image metadata") => Self::CachedMetadata,
+            _ => Self::ImageAlias,
+        }
+    }
+}
 
 pub(super) fn cp_piece(piece: &gpu_backend::WorkList, disposition: CpDisposition) {
     if !log_every() { return; }

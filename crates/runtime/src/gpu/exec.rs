@@ -6732,6 +6732,20 @@ pub(super) fn queued_image_handoff_ready(point: u64) -> bool {
         && (cpu == 0 || hal::timeline_value(t.cpu_done) >= cpu)
 }
 
+/// Sample why a Vulkan ticket that blocked native CP could not use the main
+/// queue handoff. The lane can make progress during the sample. A published
+/// candidate is diagnostic only and does not change which backend runs it.
+#[cfg(target_os = "linux")]
+pub(super) fn cp_handoff_disposition(point: u64) -> super::flipvk::CpDisposition {
+    use super::flipvk::CpDisposition::*;
+    if DEVICE_LOST.load(Ordering::Acquire) { return PendingVulkanEffects; }
+    let done = completed_seq();
+    if done >= point { return VulkanRetiredDuringProbe; }
+    if submitted_seq() < point { return VulkanUnpublished; }
+    if done < LAST_NATIVE_HANDOFF_EFFECT.load(Ordering::Acquire) { return VulkanCpuRetirement; }
+    if queued_image_handoff_ready(point) { VulkanPublishedCandidate } else { VulkanQueueDependency }
+}
+
 /// The status line of the card's clock (`vk::clocks`; Linux).
 fn clock_line() -> String {
     #[cfg(target_os = "linux")]
