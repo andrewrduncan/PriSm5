@@ -2190,6 +2190,10 @@ pub fn words_unchanged(p: &Prepared) -> bool {
     if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
         return false;
     }
+    #[cfg(gpu_metal)]
+    let mut small = [0u32; 32];
+    #[cfg(gpu_metal)]
+    let mut large = Vec::new();
     let mut k = 0usize;
     for &(a, n) in p.reads.iter() {
         let m = (n / 4) as usize;
@@ -2199,11 +2203,21 @@ pub fn words_unchanged(p: &Prepared) -> bool {
         let Some(want) = p.words.get(k..k + m) else { return false };
         if super::forward::active() {
             // As the reader sees them now (`gpu::forward`).
-            let mut now = vec![0u32; m];
+            #[cfg(gpu_metal)]
+            let now = if let Some(words) = small.get_mut(..m) {
+                words
+            } else {
+                large.resize(m, 0);
+                large.as_mut_slice()
+            };
+            #[cfg(not(gpu_metal))]
+            let mut storage = vec![0u32; m];
+            #[cfg(not(gpu_metal))]
+            let now = storage.as_mut_slice();
             for (j, o) in now.iter_mut().enumerate() {
                 *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
             }
-            super::forward::overlay(a, &mut now);
+            super::forward::overlay(a, now);
             if now != want {
                 return false;
             }
