@@ -66,6 +66,7 @@ struct Verify {
     note: String,
     clean_pair: Option<CodePair>,
     replay_original: bool,
+    replacement_draw: Option<DrawIn>,
 }
 
 fn verify_n() -> u32 {
@@ -97,7 +98,7 @@ pub fn verify_pending() -> bool {
     PENDING.lock().is_some()
 }
 
-pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Result<String, String> {
     let &[(0, info, dims, base, view)] = d.targets.as_slice() else {
         return Err("GFX12 requires one colour target at slot zero".into());
     };
@@ -146,6 +147,9 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     } else {
         return Err("GFX12 draw requires guarded verification or replacement".into());
     };
+    if expected_backing.is_some() && root.is_some() {
+        return Err("GFX12 same-draw replacement has no certificate".into());
+    }
     if verify_pending() {
         return Err("GFX12 draw is outside the requested verification window".into());
     }
@@ -185,6 +189,9 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // the restore, and refuses asynchronous or pending translated use.
     let lease = unsafe { images::export_with_span(base, span) }.ok_or("no exportable colour image")?;
     let prepared = (|| -> Result<_, String> {
+        if expected_backing.is_some_and(|id| id != lease.backing.id) {
+            return Err("GFX12 same-draw colour backing changed".into());
+        }
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format) || lease.backing.modifier != 0
             || lease.backing.offset != 0 || lease.backing.row_pitch != u64::from(w) * b
@@ -319,7 +326,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // A zero-change comparison cannot certify that the shader wrote pixels.
     let clean_pair = if changed > 0 { pair } else { None };
     let replay_original = replacement && verify_fill();
-    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original });
+    let replacement_draw = (replay_original && clean_pair.is_some()).then(|| d.clone());
+    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original, replacement_draw });
     Ok(note)
 }
 
@@ -406,13 +414,32 @@ pub fn verify_after() -> bool {
     })();
     match result {
         Ok(s) => {
-            if let Some(pair) = v.clean_pair {
+            let certified = if let Some(pair) = v.clean_pair {
                 let mut clean = CLEAN_PAIRS.lock();
                 let count = clean.get_or_insert_with(Default::default).entry(pair).or_insert(0);
                 *count += 1;
                 crate::info!("native gfx verify: shader pair certified {count}/{}", verify_n());
-            }
+                *count >= verify_n()
+            } else {
+                false
+            };
             crate::info!("native gfx verify: {s}");
+            // The sentinel draw has finished and the original target was
+            // restored. Execute the same certified draw into that backing
+            // before the guest moves on. A pre-submit refusal falls back to
+            // the real translated replay in the existing CP verify hook.
+            if certified {
+                if let Some(draw) = v.replacement_draw {
+                    let handled = super::replace_with_expected_backing(draw, Some(v.backing_id));
+                    if STOPPED.load(Relaxed) || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                        crate::gpu::exec::lose_device();
+                        return false;
+                    }
+                    if handled {
+                        return false;
+                    }
+                }
+            }
             v.replay_original
         }
         Err(e) => {
