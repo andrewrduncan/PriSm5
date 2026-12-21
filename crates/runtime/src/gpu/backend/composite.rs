@@ -203,6 +203,7 @@ struct Counts {
     submit_waits: AtomicU64,
     /// Native pieces refused for raw buffer ranges over images; descriptor sources refused.
     image_alias: AtomicU64,
+    shader_code_write: AtomicU64,
     descriptor_refusals: AtomicU64,
     /// CPU waits for Vulkan writes in flight to a native piece's reads.
     read_waits: AtomicU64,
@@ -474,6 +475,14 @@ impl Composite {
         t
     }
 
+    fn check_shader_code_writes(&self, writes: &[(u64, u64)]) -> Result<(), String> {
+        if guest_gpu::shader_metadata::writes_registered_shader_code(writes) {
+            self.counts.shader_code_write.fetch_add(1, Relaxed);
+            return Err("native write overlaps registered shader code".into());
+        }
+        Ok(())
+    }
+
     fn submit_native(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), NativePieceError> {
         // Held from the descriptor snapshot through submission and `gpu_wrote`.
         let _x = self.exclusion.lock();
@@ -517,6 +526,7 @@ impl Composite {
             // Raw buffer ranges over images Vulkan holds: a write its image copy would not
             // see, or a read under a GPU-written image whose bytes are not in guest memory.
             let all_writes: Vec<(u64, u64)> = w.iter().chain(&ordering).copied().collect();
+            self.check_shader_code_writes(&all_writes)?;
             let alias = || -> Option<&'static str> {
                 #[cfg(target_os = "linux")]
                 return crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(&all_writes, reads));
@@ -591,6 +601,12 @@ impl Composite {
                 let raw_writes: Vec<_> = all_writes.iter().map(|&(start, size)| GuestRange { start, size }).collect();
                 let pending = self.vulkan.reserve_gpu_access(q, &raw_writes)
                     .ok_or("native access reservation unavailable")?;
+                // Recheck after publication. A registration either precedes
+                // the reservation or waits for it before publishing its code.
+                if let Err(reason) = self.check_shader_code_writes(&all_writes) {
+                    pending.cancel();
+                    return Err(reason);
+                }
                 // Recorder reservation precedes the mapping mutex. The
                 // snapshot and any writeback were done without the mutex.
                 let Some(guard) = crate::mem::try_mapping_read() else {
@@ -1084,6 +1100,9 @@ impl Backend for Composite {
         if self.stages == Stages::Compute {
             self.table(out);
         }
+        if n(&c.shader_code_write) != 0 {
+            let _ = writeln!(out, "    native pieces refused for registered shader-code writes: {}", n(&c.shader_code_write));
+        }
         self.native.status(out);
         out.push('\n');
         self.vulkan.status(out);
@@ -1290,6 +1309,28 @@ mod tests {
         assert!(composite.submit_native(QueueId(0), &list(), &[(8, 0)]).is_err());
         assert_eq!(native.next.load(Relaxed), 0);
         assert!(EVENTS.lock().is_empty());
+    }
+
+    #[test]
+    fn native_piece_cannot_write_registered_shader_code() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let composite = Composite::new(native, vulkan, Stages::Compute);
+        let base = 0x32_0000_0000;
+        guest_gpu::shader_metadata::register_shader(base, 0, 64, || None);
+        let list = |address| {
+            let mut builder = Builder::new(64, 1024, 64, &[]);
+            let release = Release { event: 0x28, select: 1 << 29, address, data: 1, context: 0 };
+            builder.push(node(Op::Release(release)), &|_| 0).unwrap();
+            builder.take(None).0
+        };
+        let error = composite.submit_native(QueueId(0), &list(base + 60), &[]).unwrap_err();
+        assert!(matches!(error, NativePieceError::Refused(reason) if reason.contains("registered shader code")));
+        assert!(EVENTS.lock().is_empty());
+        assert_eq!(composite.counts.shader_code_write.load(Relaxed), 1);
+        assert!(composite.submit_native(QueueId(0), &list(base + 64), &[]).is_ok());
+        assert_eq!(native.next.load(Relaxed), 1);
     }
 
     #[test]

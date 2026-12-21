@@ -117,13 +117,15 @@ pub(super) enum WaitKind {
     KnownList,
     MakeCurrent,
     HomeWriteback,
+    ShaderRegistration,
 }
 
-const WAIT_KINDS: [(WaitKind, &str); 4] = [
+const WAIT_KINDS: [(WaitKind, &str); 5] = [
     (WaitKind::UnresolvedList, "unresolved work list"),
     (WaitKind::KnownList, "known work list"),
     (WaitKind::MakeCurrent, "make_current (no stale home at precheck)"),
     (WaitKind::HomeWriteback, "make_current (stale home at precheck)"),
+    (WaitKind::ShaderRegistration, "shader registration"),
 ];
 static WAITS: [AtomicU64; WAIT_KINDS.len()] = [const { AtomicU64::new(0) }; WAIT_KINDS.len()];
 static WAIT_US: [AtomicU64; WAIT_KINDS.len()] = [const { AtomicU64::new(0) }; WAIT_KINDS.len()];

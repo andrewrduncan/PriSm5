@@ -538,7 +538,7 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
 /// as `rdna::decode_program` has it). Kept per address while its words are
 /// unchanged.
 fn unregistered_code_size(addr: u64) -> usize {
-    const LIMIT: usize = 0x40000;
+    const LIMIT: usize = guest_gpu::shader_metadata::MAX_SCANNED_SHADER_CODE_BYTES;
     static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
     let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
     let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
