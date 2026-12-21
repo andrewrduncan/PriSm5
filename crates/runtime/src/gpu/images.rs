@@ -5357,6 +5357,7 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> O
     let key = Images::key_of(t)?;
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) if c.gfx11_image_export => hal::ViewDim::D2Array,
+        (9, hal::Format::R32_UINT, 1) if c.gfx11_image_export && !c.sampled_export_gfx12 && dcc.is_none() && (key.width, key.height) == (160, 90) => hal::ViewDim::D2,
         (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) if c.gfx11_image_export => hal::ViewDim::D2,
         (9, hal::Format::R16G16B16A16_SFLOAT, 1) if c.gfx11_image_export && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         (9, hal::Format::R32G32_UINT, 1) if c.sampled_export_gfx12 && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
@@ -5422,6 +5423,8 @@ fn native_storage_initial_source(c: &super::vk::Ctx, key: ImageKey) -> bool {
 fn native_storage_current(c: &super::vk::Ctx, img: &Image) -> bool {
     let k = img.key;
     (c.gfx11_image_export && (matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1))
+        || !c.sampled_export_gfx12 && (k.format, k.width, k.height, k.layers) == (hal::Format::R32_UINT, 160, 90, 1)
+            && img.write_gen != 0 && img.mip_gens == [img.write_gen]
         || k.format == hal::Format::R16G16B16A16_SFLOAT && (k.width, k.height, k.layers) == (2560, 1440, 1)
             && img.write_gen != 0 && img.mip_gens == [img.write_gen])
         || c.sampled_export_gfx12 && k.format == hal::Format::R32G32_UINT && k.width == 2560 && k.height == 1440 && k.layers == 1)
@@ -5442,6 +5445,21 @@ fn native_storage_metadata_current(im: &Images, key: ImageKey, meta: NativeStora
         && !im.loose_fills.contains_key(&meta.base)
         && !im.zero_clears.get(&meta.base).is_some_and(|c| clear_owed(c, key.base, false, clear, frame))
         && !crate::mem::repaged_since(meta.base, meta.base + meta.span, repage)
+}
+
+/// The captured R32_UINT title reductions use the same optimal host image
+/// descriptor for a sampled and a storage view. Both extents are calibrated
+/// with the whole opaque allocation, including the alignment and format.
+#[cfg(target_os = "linux")]
+fn title_r32_2d_layout(bytes: &[u8], width: u32, height: u32) -> Option<(u64, u64)> {
+    let (extent, size) = match (width, height) {
+        (160, 90) => (0x00164027, 61_440),
+        (160, 720) => (0x00b3c027, 471_040),
+        _ => return None,
+    };
+    let address = super::vk::image_export::descriptor_address(bytes)?;
+    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+    (words[1] & !0xff == 0xc1400000 && words[2..] == [extent, 0x93600204, 0, 0x00400000, 0, 0]).then_some((address, size))
 }
 
 /// Actual calibrated gfx1201 storage T# for the 2560x1440 RG32_UINT clear.
@@ -5549,7 +5567,7 @@ fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
                         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
                     || uint_unorm_alias && matches!((img.key.format, img.key.width, img.key.height),
                         (hal::Format::R8_UINT, 3840, 2160) | (hal::Format::R8G8_UINT, 1920, 1080))
-                    || img.key.format == hal::Format::R32_UINT && img.key.width == 160 && img.key.height == 90
+                    || img.key.format == hal::Format::R32_UINT && img.key.width == 160 && matches!(img.key.height, 90 | 720)
                     || matches!((img.key.format, img.key.width, img.key.height), (hal::Format::R32_UINT | hal::Format::B10G11R11_UFLOAT_PACK32, 1280, 720))
                         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
                     || c.sampled_export_gfx12 && (img.key.format == hal::Format::R8G8_UNORM && img.key.width == 160 && img.key.height == 90
@@ -6504,13 +6522,10 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
                 && (sample.key.width, sample.key.height) != (1280, 720) {
                 let backing = &sampled_backings[index];
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    (words[1] & !0xff == 0xc1400000 && words[2..] == [0x00164027, 0x93600204, 0, 0x00400000, 0, 0]).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                let (w, h) = (sample.key.width, sample.key.height);
+                let (address, size) = title_r32_2d_layout(&desc, w, h)?;
+                if backing.size != size || backing.alignment < 4096 || address % backing.alignment != 0
+                    || (address, size) != title_r32_2d_layout(&allocation_descriptor, w, h)? { return None; }
             }
             if c.gfx11_image_export && matches!(sample.key.format, hal::Format::R32_UINT | hal::Format::B10G11R11_UFLOAT_PACK32)
                 && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
@@ -6748,6 +6763,9 @@ fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[P
             if dcc.is_none() || (words[1] & !0xff) != 0xc3900000
                 || words[2..] != [0x0167c27f, 0x91b00fac, 0, 0x00400000, 0, 0]
                 || tex.mem.bytes() != 30_146_560 || tex.mem.export_alignment() < 65536 || address % tex.mem.export_alignment() != 0 { return None; }
+        } else if c.gfx11_image_export && (request.key.format, request.key.width, request.key.height, request.key.layers) == (hal::Format::R32_UINT, 160, 90, 1) {
+            let (address, size) = title_r32_2d_layout(&descriptor, 160, 90)?;
+            if tex.mem.export_alignment() < 4096 || address % tex.mem.export_alignment() != 0 || tex.mem.bytes() != size { return None; }
         } else {
             super::vk::image_export::descriptor_address(&descriptor)?;
         }
@@ -17918,6 +17936,66 @@ mod export_lease_tests {
             assert_ne!(im.map[&input_key].image, im.map[&alias.0.key].image);
         });
         assert_eq!(unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&alias)) }.err(), Some("sample overlaps another GPU owned image"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn compute_title_r32_2d_mixed_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut first = Tsharp::decode(&[0x038cf900, 0xc1400000, 0x00b3c027, 0x91b00204, 0, 0x00700000, 0, 0]);
+        first.base = base;
+        let mut second = Tsharp::decode(&[0x038d0500, 0xc1400000, 0x00164027, 0x91b00204, 0, 0x00700000, 0, 0]);
+        second.base = base + 0xc0000;
+        let third = Tsharp { base: base + 0xe0000, ..second };
+        let span = 0x100000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "R32 mixed title allocations").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        for (t, value) in [(first, 0x12345678), (second, 0x87654321), (third, 0xfeedbeef)] {
+            with(|im| {
+                let (_, image, _) = im.view_full(&t, true, 0, None, None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Uint([value, 0, 0, 0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+            });
+        }
+        for (input, output) in [(first, second), (second, third)] {
+            let input_key = Images::key_of(&input).unwrap();
+            let output_key = Images::key_of(&output).unwrap();
+            let sample = prepare_native_sample(&input, None).unwrap();
+            let storage = prepare_native_storage(&output).unwrap();
+            let before = with(|im| (im.map[&input_key].write_gen, im.map[&output_key].write_gen));
+            let read = |key| with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1;
+            let input_before = read(input_key);
+            let output_before = read(output_key);
+            let export = || unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&storage)) }.unwrap();
+            let lease = export();
+            let (address, size) = title_r32_2d_layout(&lease.sampled_views[0].descriptor, input.width, input.height).unwrap();
+            assert_eq!(lease.sampled_backings[0].size, size);
+            assert_eq!(address % lease.sampled_backings[0].alignment, 0);
+            let (address, size) = title_r32_2d_layout(&lease.storage_views[0].descriptor, output.width, output.height).unwrap();
+            assert_eq!(lease.storage_backings[0].size, size);
+            assert_eq!(address % lease.storage_backings[0].alignment, 0);
+            unsafe { lease.cancel() }.unwrap();
+            let lease = export();
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            lease.native_wrote(ready, point).unwrap();
+            let after = with(|im| (im.map[&input_key].write_gen, im.map[&output_key].write_gen));
+            assert_eq!(after.0, before.0);
+            assert!(after.1 > before.1);
+            assert_eq!(read(input_key), input_before);
+            assert_eq!(read(output_key), output_before);
+        }
     }
 
     #[test]
