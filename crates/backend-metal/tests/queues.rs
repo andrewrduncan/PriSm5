@@ -286,3 +286,554 @@ fn compute_conformance() {
     println!("Metal backend conformance: {passed} passed of {}", cases.len());
     assert_eq!(passed, cases.len());
 }
+
+#[cfg(target_os = "macos")]
+#[path = "../src/swizzle_tables.rs"]
+#[allow(dead_code)]
+mod swizzle_tables;
+#[cfg(target_os = "macos")]
+#[path = "../src/tiling.rs"]
+#[allow(dead_code)]
+mod tiling;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn image_oracle() {
+    use guest_gpu::{ir::State, registers::Bank};
+    use rdna::{
+        asm::{Asm, Src::*},
+        emu::{Env, Group, Launch},
+    };
+    struct Memory {
+        base: u64,
+        data: Vec<u8>,
+        image: u64,
+        bytes: usize,
+        layout: tiling::Layout,
+    }
+    impl Env for Memory {
+        fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+            let Some(start) = addr.checked_sub(self.base) else {
+                return false;
+            };
+            let Some(src) = self.data.get(start as usize..start as usize + out.len()) else {
+                return false;
+            };
+            out.copy_from_slice(src);
+            true
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            let start = (addr - self.base) as usize;
+            self.data[start..start + data.len()].copy_from_slice(data);
+        }
+        fn texel(&mut self, _: &[u32; 8], x: u32, y: u32, z: u32, level: u32) -> Option<[u32; 4]> {
+            let mip = self.layout.mips.get(level as usize)?;
+            if x >= mip.width || y >= mip.height || z != 0 {
+                return None;
+            }
+            let mut raw = [0u8; 16];
+            self.read(
+                self.image + self.layout.offset(level as usize, 0, x, y),
+                &mut raw[..self.bytes],
+            );
+            Some(std::array::from_fn(|k| {
+                u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap())
+            }))
+        }
+        fn store_texel(&mut self, _: &[u32; 8], x: u32, y: u32, z: u32, level: u32, raw: [u32; 4]) {
+            if z == 0
+                && self
+                    .layout
+                    .mips
+                    .get(level as usize)
+                    .is_some_and(|m| x < m.width && y < m.height)
+            {
+                let raw: Vec<_> = raw.into_iter().flat_map(u32::to_le_bytes).collect();
+                self.write(
+                    self.image + self.layout.offset(level as usize, 0, x, y),
+                    &raw[..self.bytes],
+                );
+            }
+        }
+    }
+    let size = 1024 * 1024usize;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(ptr, libc::MAP_FAILED);
+    let base = ptr as u64;
+    let backend = MetalBackend::open(Arc::new(Host(base..base + size as u64))).expect("Metal GPU");
+    let mapping = MapEvent {
+        range: GuestRange {
+            start: base,
+            size: size as u64,
+        },
+        generation: 1,
+        seq: 1,
+        kind: MappingKind::Flexible,
+        protection: 3,
+        memory_type: 0,
+        physical: 0,
+        section_offset: 0,
+        backing: None,
+        name: "images",
+    };
+    backend.mapped(&mapping);
+    // (format, descriptor table, opcode, swizzle, filter, address mode, mip count)
+    let mut cases = Vec::new();
+    for format in [
+        20, 21, 22, 62, 63, 64, 72, 73, 74, 75, 76, 77, 1, 14, 56, 7, 23, 65, 13, 29, 71,
+    ] {
+        cases.push((format, false, 0, 0, 0, 2, 1));
+        cases.push((format, true, 8, 0, 0, 2, 1));
+    }
+    for swizzle in [1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
+        cases.push((20, false, 0, swizzle, 0, 2, 1));
+        cases.push((20, true, 8, swizzle, 0, 2, 1));
+    }
+    for filter in [0, 1] {
+        for address in [0, 1, 2, 3] {
+            for op in [0x20, 0x27, 0x24] {
+                cases.push((22, false, op, 0, filter, address, 2));
+            }
+        }
+    }
+    cases.extend([(20, true, 1, 0, 0, 2, 2), (20, false, 9, 5, 0, 2, 2)]);
+    for format in [22, 1, 14, 56, 7, 23, 65, 13, 29, 71, 64, 74, 77] {
+        cases.push((format, true, 0x27, 0, 0, 2, 1));
+        cases.push((format, true, 0x27, 0, 1, 0, 1));
+    }
+    for format in [75, 76, 77, 56, 71] {
+        cases.push((format, false, 0x100, 0, 0, 2, 1));
+        cases.push((format, true, 0x108, 5, 0, 2, 1));
+    }
+    // Encode additional sampler configurations in the filter test parameter.
+    // Bit 0 selects bilinear XY filtering, 2 selects mip interpolation,
+    // 3 forces unnormalized coordinates, 4 swaps the min filter, and
+    // 5/6 exercise sampler min/max LOD clamps.
+    cases.extend([
+        (22, true, 0x24, 0, 4, 2, 2),
+        (22, true, 0x24, 0, 5, 0, 2),
+        (22, true, 0x24, 0, 8, 0, 2),
+        (22, false, 0x24, 0, 9, 2, 2),
+        (22, false, 0x24, 0, 16, 2, 2),
+        (22, true, 0x24, 0, 17, 2, 2),
+    ]);
+    cases.extend([(20, true, 0x200, 0, 0, 2, 1), (22, true, 0x227, 0, 1, 2, 1)]);
+    cases.extend([
+        (22, true, 0x27, 0, 32, 2, 2),  // minimum LOD = 1
+        (22, false, 0x24, 0, 64, 2, 2), // maximum LOD = 0
+        (20, true, 0x401, 1, 0, 2, 3),  // mip load relative to BASE_LEVEL
+        (74, false, 0x408, 0, 0, 2, 3), // RGB32 store to nonzero base level
+        (22, true, 0x827, 5, 1, 2, 3),  // view of base level 1, max mip 2
+    ]);
+    let count = cases.len();
+    for (format, table, op, swizzle, filter, address, levels) in cases {
+        let d16 = op & 0x100 != 0;
+        let buffer_table = op & 0x200 != 0;
+        let base_level = u32::from(op & 0xc00 != 0);
+        let last_level = if op & 0x800 != 0 {
+            base_level
+        } else {
+            levels - 1
+        };
+        let op = op & 255;
+        let sample = op >= 0x20;
+        let store = op == 8 || op == 9;
+        let mip = op == 1 || op == 9 || op == 0x24;
+        let image = base + 65536;
+        let output = base + 524288;
+        let descriptor = base + 786432;
+        let bytes = rdna::format::gfx10(format).unwrap().bytes() as usize;
+        let (width, height) = if swizzle != 0 && levels == 1 {
+            (129u32, 65u32)
+        } else if levels == 3 {
+            (4, 4)
+        } else {
+            (2, 2)
+        };
+        let (x, y) = if sample || levels > 1 {
+            (0, 0)
+        } else {
+            (width - 1, height - 1)
+        };
+        let layout = if bytes == 12 {
+            tiling::linear_96(width, height, levels)
+        } else {
+            tiling::layout(swizzle, bytes.trailing_zeros(), width, height, levels).unwrap()
+        };
+        let mut mem = Memory {
+            base,
+            data: vec![0; size],
+            image,
+            bytes,
+            layout,
+        };
+        let t = [
+            (image >> 8) as u32,
+            ((image >> 40) as u32) | (u32::from(format) << 20) | (((width - 1) & 3) << 30),
+            ((width - 1) >> 2) | ((height - 1) << 14),
+            (9 << 28) | 0xfac | (swizzle << 20) | (last_level << 16) | (base_level << 12),
+            0,
+            (levels - 1) << 4,
+            0,
+            0,
+        ];
+        let sampler = [
+            address | (address << 3) | ((filter & 8) << 12),
+            if filter & 32 != 0 {
+                0xfff100
+            } else if filter & 64 != 0 {
+                0
+            } else {
+                0xfff000
+            },
+            ((filter & 1) << 20)
+                | (((filter & 1) ^ ((filter >> 4) & 1)) << 22)
+                | ((if filter & 4 != 0 { 2 } else { 1 }) << 26),
+            0,
+        ];
+        let mut user = vec![0u32; 16];
+        let r = if table { 16 } else { 0 };
+        if table {
+            if buffer_table {
+                user[..4].copy_from_slice(&rdna::conformance::raw_buffer(descriptor, 96));
+            } else {
+                user[0] = descriptor as u32;
+                user[1] = (descriptor >> 32) as u32;
+            }
+            mem.write(
+                descriptor + 32,
+                &t.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
+            );
+            mem.write(
+                descriptor + 64,
+                &sampler
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            user[..8].copy_from_slice(&t);
+        }
+        user[8..12].copy_from_slice(&sampler);
+        user[12..16].copy_from_slice(&rdna::conformance::raw_buffer(output, 32));
+        let mut a = Asm::new();
+        if table {
+            if buffer_table {
+                a.raw(&[0xf42c0400, 0xfa000020, 0xf4280600, 0xfa000040]);
+            } else {
+                a.raw(&[0xf40c0400, 0xfa000020, 0xf4080600, 0xfa000040]);
+            }
+        }
+        a.vop1(
+            "v_mov_b32",
+            1,
+            if sample {
+                L((-0.125f32).to_bits())
+            } else {
+                L(x)
+            },
+        );
+        a.vop1(
+            "v_mov_b32",
+            2,
+            if sample { L(0.5f32.to_bits()) } else { L(y) },
+        );
+        a.vop1(
+            "v_mov_b32",
+            3,
+            if mip && sample {
+                L((if filter & 4 != 0 { 0.5f32 } else { 1f32 }).to_bits())
+            } else {
+                I(1)
+            },
+        );
+        if store {
+            for v in 5..9 {
+                a.vop1(
+                    "v_mov_b32",
+                    v,
+                    L(if d16 { 0x38003800 } else { 0.5003f32.to_bits() }),
+                );
+            }
+        }
+        let sr = if table { 6 } else { 2 };
+        a.raw(&[
+            0xf0000f08 | (op << 18),
+            ((r / 4) << 16) | (sr << 21) | 0x0501 | ((d16 as u32) << 31),
+        ]);
+        a.vop1("v_mov_b32", 4, I(0));
+        a.mubuf("buffer_store_dwordx4", 5, 4, 12, I(0), 0, true, false);
+        if !store {
+            // A second MIMG has its own resource IDs. Integer loads also
+            // exercise the out-of-bounds behavior including DST_SEL constants.
+            a.vop1(
+                "v_mov_b32",
+                1,
+                if sample {
+                    L(0.75f32.to_bits())
+                } else {
+                    L(width)
+                },
+            );
+            a.raw(&[
+                0xf0000f08 | (op << 18),
+                ((r / 4) << 16) | (sr << 21) | 0x0901 | ((d16 as u32) << 31),
+            ]);
+            a.mubuf("buffer_store_dwordx4", 9, 4, 12, I(0), 16, true, false);
+        }
+        a.end();
+        let code = a.words();
+        mem.write(
+            base,
+            &code
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        for level in 0..levels {
+            let m = mem.layout.mips[level as usize].clone();
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let at = image + mem.layout.offset(level as usize, 0, x, y);
+                    let fm = rdna::format::gfx10(format).unwrap();
+                    let mut raw = Vec::new();
+                    for c in 0..fm.components() {
+                        let value = if sample {
+                            match fm.bits[c] {
+                                8 => (x + y + level + c as u32) * 32,
+                                16 if fm.num == rdna::format::Num::Float => {
+                                    u32::from(rdna::emu::f32_to_half(
+                                        (x + y + level + c as u32) as f32 * 0.125,
+                                    ))
+                                }
+                                16 => (x + y + level + c as u32) * 8192,
+                                _ => ((x + y + level + c as u32) as f32 * 0.125).to_bits(),
+                            }
+                        } else {
+                            0x3f803880u32.wrapping_add(c as u32 + x + y * width)
+                        };
+                        raw.extend_from_slice(&value.to_le_bytes()[..fm.bits[c] as usize / 8]);
+                    }
+                    mem.write(at, &raw);
+                }
+            }
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(mem.data.as_ptr(), ptr.cast::<u8>(), size);
+        }
+        backend.host_wrote(GuestRange {
+            start: image,
+            size: mem.layout.slice_size,
+        });
+        let inst = rdna::decode_program(&code).unwrap();
+        Group::new(
+            &inst,
+            &mut mem,
+            Launch {
+                wave64: false,
+                local_size: [1, 1, 1],
+                rsrc2: 32,
+                user: user.clone(),
+                group: [0; 3],
+                threads: [0; 3],
+                lds_bytes: 0,
+                code_base: base,
+                float_mode: 0xc0,
+                probe: None,
+            },
+        )
+        .run(1000)
+        .unwrap();
+        let mut b = Builder::new(SIZES[0], SIZES[1], SIZES[2], &[]);
+        let mut set = |addr: u32, words: &[u32]| {
+            b.push(
+                node(Op::State(State::Set {
+                    bank: Bank::Shader,
+                    first: (addr - 0xB000) / 4,
+                    values: Body {
+                        first: 0,
+                        count: words.len() as u32,
+                    },
+                })),
+                &|i| words[i as usize],
+            )
+            .unwrap();
+        };
+        set(0xB81C, &[1, 1, 1]);
+        set(0xB830, &[(base >> 8) as u32, (base >> 40) as u32]);
+        set(0xB848, &[0, 32]);
+        set(0xB900, &user);
+        b.push(
+            node(Op::Dispatch(Dispatch::Direct {
+                groups: [1, 1, 1],
+                initiator: 0x8001,
+            })),
+            &|_| 0,
+        )
+        .unwrap();
+        if store {
+            // A following buffer-only dispatch in the same GPU span must see
+            // image writes, including private texture writeback.
+            let texel = image
+                + mem
+                    .layout
+                    .offset(base_level as usize + usize::from(mip), 0, x, y);
+            let mut reader = Asm::new();
+            reader.vop1("v_mov_b32", 0, I(0));
+            reader.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false);
+            reader.sopp("s_waitcnt", 0);
+            reader.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+            reader.end();
+            let reader = reader.words();
+            let mut data = rdna::conformance::raw_buffer(texel, 4).to_vec();
+            data.extend(rdna::conformance::raw_buffer(output + 16, 4));
+            let reader_base = base + 256;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    reader.as_ptr(),
+                    reader_base as *mut u32,
+                    reader.len(),
+                );
+            }
+            Group::new(
+                &rdna::decode_program(&reader).unwrap(),
+                &mut mem,
+                Launch {
+                    wave64: false,
+                    local_size: [1, 1, 1],
+                    rsrc2: 16,
+                    user: data.clone(),
+                    group: [0; 3],
+                    threads: [0; 3],
+                    lds_bytes: 0,
+                    code_base: reader_base,
+                    float_mode: 0xc0,
+                    probe: None,
+                },
+            )
+            .run(1000)
+            .unwrap();
+            let mut set = |addr: u32, words: &[u32]| {
+                b.push(
+                    node(Op::State(State::Set {
+                        bank: Bank::Shader,
+                        first: (addr - 0xB000) / 4,
+                        values: Body {
+                            first: 0,
+                            count: words.len() as u32,
+                        },
+                    })),
+                    &|i| words[i as usize],
+                )
+                .unwrap();
+            };
+            set(
+                0xB830,
+                &[(reader_base >> 8) as u32, (reader_base >> 40) as u32],
+            );
+            set(0xB848, &[0, 16]);
+            set(0xB900, &data);
+            b.push(
+                node(Op::Dispatch(Dispatch::Direct {
+                    groups: [1, 1, 1],
+                    initiator: 0x8001,
+                })),
+                &|_| 0,
+            )
+            .unwrap();
+        }
+        let ticket = backend.submit(QueueId(0), b.take(None).0);
+        assert_eq!(
+            backend.wait(ticket, Duration::from_secs(60)),
+            WaitResult::Complete
+        );
+        backend.make_current(
+            QueueId(0),
+            GuestRange {
+                start: image,
+                size: mem.layout.slice_size,
+            },
+            false,
+        );
+        let actual = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+        let mut status = String::new();
+        backend.status(&mut status);
+        assert!(status.contains("skipped {}"), "{status}");
+        let o = (output - base) as usize;
+        for c in 0..if store { 5 } else { 8 } {
+            let got = u32::from_le_bytes(actual[o + c * 4..o + c * 4 + 4].try_into().unwrap());
+            let expected =
+                u32::from_le_bytes(mem.data[o + c * 4..o + c * 4 + 4].try_into().unwrap());
+            let minification =
+                last_level > base_level && (filter & 32 != 0 || (op == 0x24 && filter & 64 == 0));
+            let bilinear = if minification {
+                (filter & 1) ^ ((filter >> 4) & 1) != 0
+            } else {
+                filter & 1 != 0
+            };
+            if sample && bilinear {
+                // Hardware filtering can round fractional weights; these are values in [0,1].
+                assert!(
+                    (f32::from_bits(got) - f32::from_bits(expected)).abs() <= 1.0 / 256.0,
+                    "{format} {op} {filter} {address} got {got:x} expected {expected:x}"
+                );
+            } else {
+                assert_eq!(
+                    got, expected,
+                    "format {format} op {op} swizzle {swizzle} component {c} {status}"
+                );
+            }
+        }
+        let at = (image - base) as usize;
+        assert!(
+            actual[at..at + mem.layout.slice_size as usize]
+                == mem.data[at..at + mem.layout.slice_size as usize],
+            "image writeback format {format} op {op} swizzle {swizzle} {status}"
+        );
+    }
+    println!("Metal image oracle: {count} cases");
+    backend.shut_down();
+    drop(backend);
+    unsafe {
+        libc::munmap(ptr, size);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gfx10_layout_addresses() {
+    // Independent offsets from the runtime's addrlib/KytyPS5 layout checks.
+    if tiling::pipes_log2() == 4 {
+        for (sw, el, x, y, expected) in [
+            (27, 3, 0, 64, 264192),
+            (27, 3, 474, 77, 507440),
+            (27, 3, 207, 97, 371064),
+            (27, 4, 240, 77, 513824),
+            (27, 4, 207, 194, 994768),
+            (24, 3, 207, 97, 371128),
+            (24, 3, 452, 116, 514688),
+        ] {
+            let block = tiling::layout(sw, el, 1, 1, 1).unwrap();
+            let layout = tiling::layout(sw, el, block.block_w * 4, block.block_h * 4, 1).unwrap();
+            assert_eq!(layout.offset(0, 0, x, y), expected);
+        }
+    }
+    let layout = tiling::layout(1, 1, 64, 64, 7).unwrap();
+    assert_eq!(layout.slice_size, 11776);
+    assert_eq!(
+        layout.mips.iter().map(|m| m.offset).collect::<Vec<_>>(),
+        [3584, 1536, 1024, 768, 512, 256, 0]
+    );
+    let rgb = tiling::linear_96(23, 3, 2);
+    assert_eq!(rgb.offset(0, 0, 22, 2), 512 + 2 * 512 + 22 * 12);
+    assert_eq!(rgb.offset(1, 0, 10, 0), 10 * 12);
+}

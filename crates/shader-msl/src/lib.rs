@@ -1,10 +1,13 @@
 //! Compute shader translation for wave32 and wave64 Metal SIMD groups.
 use rdna::{Enc, Ext, Inst};
+mod image;
+pub use image::ImageBinding;
 use std::fmt::{self, Write};
 
 #[derive(Debug)]
 pub struct Msl {
     pub source: String,
+    pub images: Vec<ImageBinding>,
     pub entry: &'static str,
     /// Required Metal SIMD width.
     pub simd_width: u32,
@@ -152,7 +155,8 @@ uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
 /// Version of the dispatch ABI and generated shader code.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;
 pub const REGION_BUFFER: usize = 3;
 pub const SCRATCH_BUFFER: usize = 4;
@@ -213,7 +217,9 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
     })?;
     let uses_scratch = program.iter().any(|i| i.enc == Enc::Scratch);
     let mut source = String::from(PRELUDE);
-    writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
+    let images = image::bindings(&program, user_sgprs)?;
+    let image_arg = image::declare(&mut source, &images);
+    writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], {image_arg}uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
     if indirect && uses_scratch {
         writeln!(
             source,
@@ -273,7 +279,11 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         if dispatcher {
             writeln!(source, "if(enabled) pc={}u;", i.pc + 4 * i.len as u32).unwrap();
         }
-        let body = instruction(i, lds_bytes.max(4), wave64, indirect)?;
+        let body = if i.enc == Enc::Mimg {
+            image::emit(i, images.iter().position(|binding| binding.pc == i.pc).unwrap())?
+        } else {
+            instruction(i, lds_bytes.max(4), wave64, indirect)?
+        };
         let collective = body.contains("wave_ballot(")
             || body.contains("wave_read(")
             || body.contains("threadgroup_barrier(");
@@ -302,6 +312,7 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
     source.push_str("}\n");
     Ok(Msl {
         source,
+        images,
         entry: "rdna_main",
         simd_width: 32,
         wave_width: if wave64 { 64 } else { 32 },

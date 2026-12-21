@@ -15,3 +15,8 @@ pub mod metal;
 pub mod queue;
 
 pub use engine::{MetalBackend, MetalHost};
+
+#[cfg(target_os = "macos")]
+mod tiling;
+#[cfg(target_os = "macos")]
+mod swizzle_tables;

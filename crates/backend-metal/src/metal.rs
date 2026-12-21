@@ -1,6 +1,7 @@
 //! Metal compute recording, with shared buffers over the guest's mappings.
 
 use crate::queue::Gpu;
+mod image;
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
 use guest_gpu::{
     ir::{Dispatch, Op},
@@ -83,6 +84,7 @@ impl Regions {
 struct Compiled {
     pipeline: Pipeline,
     scratch_per_lane: u32,
+    images: Vec<shader_msl::ImageBinding>,
 }
 
 type PipelineKey = (Vec<u32>, Launch, u32, bool);
@@ -101,6 +103,7 @@ pub struct MetalGpu {
     regions: Mutex<Regions>,
     pipelines: Mutex<HashMap<PipelineKey, Result<Compiled, String>>>,
     counts: Mutex<Counts>,
+    images: Mutex<image::Cache>,
 }
 
 // Metal devices, queues, buffers and pipeline states are thread-safe.
@@ -115,6 +118,58 @@ fn size([x, y, z]: [u32; 3]) -> MTLSize {
     }
 }
 
+// Buffer-only dispatches share an encoder. An image dispatch ends the preceding
+// span so its CPU descriptor reads and staging uploads see earlier GPU writes.
+struct Span {
+    queue: CommandQueue,
+    cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+}
+
+impl Span {
+    fn new(queue: CommandQueue) -> Self {
+        Self {
+            queue,
+            cb: None,
+            encoder: None,
+        }
+    }
+
+    fn command_buffer(&mut self) -> &ProtocolObject<dyn MTLCommandBuffer> {
+        self.cb
+            .get_or_insert_with(|| self.queue.commandBuffer().expect("Metal command buffer"))
+    }
+
+    fn encoder(&mut self) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
+        if self.encoder.is_none() {
+            self.encoder = Some(
+                self.command_buffer()
+                    .computeCommandEncoder()
+                    .expect("Metal compute encoder"),
+            );
+        }
+        self.encoder.as_deref().unwrap()
+    }
+
+    fn end_encoding(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.endEncoding();
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.end_encoding();
+        if let Some(cb) = self.cb.take() {
+            cb.commit();
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                return Err(format!("GPU command buffer: {:?}", cb.error()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MetalGpu {
     pub fn open() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
@@ -124,6 +179,7 @@ impl MetalGpu {
             regions: Mutex::default(),
             pipelines: Mutex::default(),
             counts: Mutex::default(),
+            images: Mutex::default(),
         })
     }
 
@@ -179,12 +235,13 @@ impl MetalGpu {
         Ok(Compiled {
             pipeline,
             scratch_per_lane: msl.scratch_bytes_per_lane,
+            images: msl.images,
         })
     }
 
     fn dispatch(
         &self,
-        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        span: &mut Span,
         list: &WorkList,
         work: &Work,
         dispatch: Dispatch,
@@ -263,18 +320,46 @@ impl MetalGpu {
             }
             Some(buffer)
         };
+        let has_images = !compiled.images.is_empty();
+        if has_images {
+            span.finish()?;
+        }
         let mut regions = self.regions.lock().unwrap();
         regions.collect();
+        let indirect_args = if let Dispatch::Indirect { arguments, .. } = dispatch {
+            let address = arguments.resolve(list.control(work.state).dispatch_indirect_base);
+            let (base, region) = regions
+                .find(address, 12)
+                .ok_or("unmapped indirect arguments")?;
+            if address % 4 != 0 {
+                return Err("unaligned indirect arguments".into());
+            }
+            Some((region.buffer.clone(), (address - base) as usize))
+        } else {
+            None
+        };
         let table = regions
             .table(&self.device)
             .ok_or("region table allocation")?;
+        let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
+        let mut cache = has_images.then(|| self.images.lock().unwrap());
+        let images = match &mut cache {
+            Some(cache) => cache.prepare(&self.device, &compiled.images, &regions, &user)?,
+            None => None,
+        };
+        if let Some(images) = &images {
+            images.blit(span.command_buffer(), false);
+        }
+        let encoder = span.encoder();
+        if let Some(images) = &images {
+            images.bind(encoder);
+        }
         for region in regions.entries.values() {
             encoder.useResource_usage(
                 ProtocolObject::from_ref(&*region.buffer),
                 MTLResourceUsage::Read | MTLResourceUsage::Write,
             );
         }
-        let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
         encoder.setComputePipelineState(&compiled.pipeline);
         unsafe {
             encoder.setBytes_length_atIndex(
@@ -292,21 +377,22 @@ impl MetalGpu {
                     encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), local);
                 }
             }
-            Dispatch::Indirect { arguments, .. } => {
-                let address = arguments.resolve(list.control(work.state).dispatch_indirect_base);
-                let (base, region) = regions
-                    .find(address, 12)
-                    .ok_or("unmapped indirect arguments")?;
-                if address % 4 != 0 {
-                    return Err("unaligned indirect arguments".into());
-                }
+            Dispatch::Indirect { .. } => {
+                let (buffer, offset) = indirect_args.as_ref().unwrap();
                 unsafe {
                     encoder.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
-                    &region.buffer, (address - base) as usize, local);
+                        buffer, *offset, local);
                 }
             }
         }
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        drop(regions);
+        if let Some(images) = images {
+            span.end_encoding();
+            images.blit(span.command_buffer(), true);
+            span.finish()?;
+            images.download();
+        }
         Ok(())
     }
 }
@@ -342,6 +428,7 @@ impl Gpu for MetalGpu {
         };
         let mut regions = self.regions.lock().unwrap();
         regions.collect();
+        self.images.lock().unwrap().clear_textures();
         if let Some(old) = regions.entries.insert(
             base,
             Region {
@@ -369,10 +456,22 @@ impl Gpu for MetalGpu {
             }
         }
         regions.collect();
+        self.images.lock().unwrap().clear_textures();
+    }
+
+    fn make_current(&self) {
+        // An active image dispatch holds this lock until its private writes
+        // have been copied into guest memory.
+        drop(self.images.lock().unwrap());
     }
 
     fn collect_mappings(&self) {
-        self.regions.lock().unwrap().collect();
+        let mut regions = self.regions.lock().unwrap();
+        let before = regions.entries.len();
+        regions.collect();
+        if before != regions.entries.len() {
+            self.images.lock().unwrap().clear_textures();
+        }
     }
 
     fn status(&self, out: &mut String) {
@@ -387,15 +486,11 @@ impl Gpu for MetalGpu {
 
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>) {
         autoreleasepool(|_| {
-            let cb = self
-                .queue(queue)
-                .commandBuffer()
-                .expect("a Metal command buffer");
-            let encoder = cb.computeCommandEncoder().expect("a Metal compute encoder");
+            let mut span = Span::new(self.queue(queue));
             for work in &list.work()[nodes] {
                 match work.node.op {
                     Op::Dispatch(dispatch) => {
-                        let result = self.dispatch(&encoder, list, work, dispatch);
+                        let result = self.dispatch(&mut span, list, work, dispatch);
                         let mut c = self.counts.lock().unwrap();
                         match result {
                             Ok(()) => c.dispatches += 1,
@@ -406,12 +501,7 @@ impl Gpu for MetalGpu {
                     _ => {}
                 }
             }
-            encoder.endEncoding();
-            cb.commit();
-            cb.waitUntilCompleted();
-            if cb.status() != MTLCommandBufferStatus::Completed {
-                let reason = format!("GPU command buffer: {:?}", cb.error());
-                eprintln!("{reason}");
+            if let Err(reason) = span.finish() {
                 *self
                     .counts
                     .lock()

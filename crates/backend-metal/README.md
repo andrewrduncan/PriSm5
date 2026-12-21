@@ -13,12 +13,14 @@ which its tests run.
 | `src/queue.rs` | a thread per guest queue running its work lists in order: GPU spans to a `Gpu`, the command processor's operations between them, waits on memory, completion items |
 | `src/cp.rs` | the command processor's own operations (RELEASE_MEM, WRITE_DATA, COPY_DATA, DMA_DATA, GDS, WAIT_REG_MEM), the Vulkan engine's rules |
 | `src/metal.rs` | the device, shared guest buffers, compute pipelines and command encoders (macOS) |
+| `src/metal/image.rs` | CPU image/sampler descriptor resolution, resource-ID tables, linear views and private texture transfers |
+| `src/tiling.rs`, `src/swizzle_tables.rs` | gfx10 thin 2D layouts and Mesa addrlib swizzle patterns, copied from the runtime |
 | `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes and RDNA compute conformance on the real device |
 | `legacy/` | the pre-restructuring code (against the Vulkan-shaped `gpu::hal`), not built: parts for present, MetalFX, formats, the argument buffer layout |
 
 ## State (2026-12-20)
 
-Compute dispatches are recorded through `shader-msl` in one compute encoder per GPU span.
+Buffer-only compute dispatches are recorded through `shader-msl` in one compute encoder per GPU span.
 Direct and indirect dispatches use the shader register state of each work node.
 Pipelines are cached by program contents, launch configuration and translator version.
 Guest mappings are shared no-copy Metal buffers (16 KiB aligned), with a sorted region
@@ -26,6 +28,55 @@ table rebuilt on mapping changes. Submitted work retains the resources until the
 queue sequence completes. Unaligned mappings and skipped dispatches are counted in status.
 
 The 57 RDNA conformance cases pass end to end through the backend on an Apple M4 Max.
+The image oracle in `tests/queues.rs` compares 145 hand-written compute cases
+against `rdna::emu` over the same guest addresses and initial arena contents.
+These cover:
+
+- 2D loads and stores for R/RG/RGB/RGBA 32-bit uint, sint and float, and R/RG/RGBA
+  8-bit unorm, 16-bit unorm and 16-bit float. RGB32 uses an expanded RGBA32
+  private texture with the oracle's implicit alpha and a linear 96-bit guest layout.
+- D16 loads/stores, destination selectors, out-of-range loads, descriptor
+  words in user SGPRs and in pointer/V# tables at nonzero offsets.
+- Point/bilinear sampling, repeat, mirrored repeat, edge clamp, normalized
+  and unnormalized coordinates, separate min/mag filters, LOD clamps, nearest and linear
+  mip selection, mip loads/stores and nonzero base-level views.
+- Linear swizzle 0 and thin gfx10 swizzles 1, 2, 5, 6, 9, 10, 17, 18, 21,
+  22, 24, 25, 26 and 27 (including cross-block coordinates and a mip tail).
+- Image-store writeback and a following buffer-only dispatch reading the
+  same guest texel in the same work list. Repeated dispatches refresh
+  images after host writes.
+
+Point samples, loads, stores and guest-memory bytes compare exactly.
+Bilinear samples of values in [0, 1] allow absolute error at most 1/256
+for Metal's fractional filter precision. The emulator environment uses the
+shared gfx10 layout address calculation for raw texel reads and writes.
+
+Each image dispatch ends the preceding buffer span before resolving image
+descriptors on the CPU. The pipeline reports per-instruction descriptor
+provenance from RDNA analysis. The backend resolves the words against
+the mapped regions and user SGPRs, caches textures by T# words and mapping
+generation and sampler pairs by S# words, and binds a resource-ID argument
+buffer at index 5. A single-level linear surface aliases the region's
+no-copy Metal buffer when row and offset alignment permit. Other surfaces
+use a private texture with a shared staging texture. Before each image
+dispatch the CPU detiles guest bytes into staging and Metal blits to the
+private texture. Changed texels are copied back immediately after the
+dispatch, before subsequent buffer work or ticket completion. This eager
+refresh covers host writes without separate dirty-range tracking.
+`make_current` synchronizes with active image dispatches and their writeback.
+
+Unsupported image opcodes, dimensions, formats, dynamic descriptor tables,
+unresolvable provenance, compressed images, sampler border modes and
+anisotropic filters are reported in skipped-dispatch status. Tiled RGB32
+and overlapping private image views in one dispatch with writes are also
+unsupported. Within-dispatch image/buffer alias coherence and read-after-write
+through different texture access bindings are not covered. XOR layout pipe
+count follows the runtime's `DS_GPU_PIPES_LOG2` convention (default 4);
+the PS5 pipe count remains unverified. The staging transfers are CPU
+detile/retile loops and synchronize each image dispatch; GPU layout copies
+and range-based staleness/writeback remain optimization work. No title
+compute captures have been replayed yet.
+
 The command processor's operations, tickets and waits run in queue order. Draws are
 counted but remain unrecorded. Next: graphics and present. Running a title needs the
 runtime to choose this backend (docs/design/mac-requests.md §1, §6).

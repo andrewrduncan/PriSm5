@@ -151,7 +151,9 @@ impl Backend for MetalBackend {
         self.outstanding()
     }
 
-    fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {}
+    fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {
+        self.shared.gpu.make_current();
+    }
 
     fn done(&self, t: Ticket) -> bool {
         t.seq == 0 || self.known(t.queue).is_none_or(|q| q.completed() >= t.seq)

@@ -18,6 +18,7 @@ pub trait Gpu: Send + Sync {
     /// Keep the mapping until every queue submitted before this notification is complete.
     fn unmapping(&self, _mapping: &gpu_backend::UnmapEvent<'_>, _ready: Box<dyn Fn() -> bool + Send + Sync>) {}
     fn collect_mappings(&self) {}
+    fn make_current(&self) {}
     fn status(&self, _out: &mut String) {}
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
     /// once the GPU has finished them.

@@ -16,7 +16,8 @@ Implemented instruction subsets include scalar moves, logic, arithmetic,
 comparisons and EXEC saves, vector integer, f32 and 16-bit arithmetic and
 comparisons, packed 16-bit arithmetic, raw dword buffer loads and stores
 (including x2/x3/x4), formatted buffer loads and stores, scalar memory loads,
-LDS transfers, lane reads/writes, swizzles and DPP16. Guest addresses resolve
+LDS transfers, lane reads/writes, swizzles, DPP16 and 2D image loads, stores
+and sampling. Guest addresses resolve
 through a sorted region table. Compilation disables fast math.
 
 ## Dispatch ABI
@@ -30,11 +31,33 @@ following Metal bindings.
 | 2 | User SGPR words (up to 16) |
 | 3 | Region table, a 64-bit entry count followed by sorted 24-byte entries (guest base, byte size, GPU address) |
 | 4 | Zero-initialized scratch, `Msl::scratch_bytes_per_lane` bytes per padded grid thread |
+| 5 | Image argument buffer, present when `Msl::images` is nonempty |
 
 Region addresses are Metal 3 device pointers obtained from `MTLBuffer.gpuAddress`.
 The encoder declares all referenced guest buffers resident. A binary search
 resolves guest addresses, with out-of-range loads returning zero and writes
 discarded.
+
+Each entry in `Msl::images` describes one MIMG instruction, including its PC,
+the T#/S# word provenance from `rdna::analysis::Plan`, optional static table
+layout and access. The corresponding argument buffer entry consists of five
+64-bit Metal resource IDs in order (float, uint, sint texture, mag sampler,
+min sampler). The backend supplies the texture matching the descriptor
+format and sampler states derived from the S# words. The translated program
+continues to execute scalar descriptor loads and uses its SGPRs for
+format class, destination selectors, sampler LOD clamps and filter/mip
+selection. The two sampler states use the S#'s point or bilinear min/mag
+filters with nearest mip selection. MSL implements explicit level selection
+and linear blending between levels, including unnormalized coordinates.
+Integer textures use integer loads and stores. D16 packs/unpacks two
+components per VGPR, and float16 image stores round toward zero.
+
+Supported MIMG instructions are `image_load`, `image_load_mip`,
+`image_store`, `image_store_mip`, `image_sample`, `image_sample_l` and
+`image_sample_lz` with DIM=2D. A16, D16 sampling, TFE/LWE, other
+dimensions/opcodes and dynamically indexed descriptor tables remain
+unsupported. See backend-metal's README for supported physical formats,
+layouts, filters and the emulator-oracle test coverage.
 
 Dispatch a one-dimensional Metal threadgroup of `Launch::metal_threads()`
 threads (rounded up to whole guest waves) in a three-dimensional grid.
@@ -58,7 +81,8 @@ an existing directory to inspect emitted Metal source.
 
 ## Current results (2026-12-20)
 
-57 passed, 0 failed, 0 unsupported of 57 on the Metal GPU.
+57 passed, 0 failed, 0 unsupported of 57 on the Metal GPU. Backend-metal additionally
+passes 145 image oracle cases using the emitted image resource table.
 
 | Generated suite | Failing slots | Total slots |
 | --- | ---: | ---: |
