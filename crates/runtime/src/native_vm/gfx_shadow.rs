@@ -292,9 +292,9 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 
-/// Opt-in exact target preparation for the typed GFX12 optimal verifier.
-pub fn gfx12_prepare_optimal_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
-    gfx12_verify::prepare_optimal_target(d, surface)
+/// Exact target preparation for the typed GFX12 verifier.
+pub fn gfx12_prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
+    gfx12_verify::prepare_colour_target(d, surface)
 }
 
 pub fn gfx12_active() -> bool {
@@ -350,6 +350,7 @@ fn replace_with_expected_backing(d: DrawIn, expected_backing: Option<u64>) -> bo
             }
             if stop {
                 STOPPED.store(true, Relaxed);
+                if gfx12 { crate::gpu::exec::lose_device(); }
             }
             gfx12 && crate::gpu::exec::DEVICE_LOST.load(Relaxed)
         }

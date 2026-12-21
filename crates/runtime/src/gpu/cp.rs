@@ -8072,7 +8072,7 @@ impl Cp {
                                         (false, false)
                                     } else if let Ok(t) = super::images::target(&s) {
                                         e.claim_meta(t.key, s.meta, s.clear);
-                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_optimal_target(&mut d, &s) {
+                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
                                             crate::info!("native gfx12 exact colour target refused: {why}");
                                             (false, false)
                                         } else {
