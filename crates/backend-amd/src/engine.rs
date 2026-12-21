@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 mod host_images;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
-/// Make a descriptor source range CPU-current or refuse it before reading.
+/// Classify a descriptor source as CPU-current, with no pending GPU writer or
+/// unsynchronized GPU write. Refuse on doubt; this callback must not wait or make_current.
 pub type DescriptorRead<'a> = dyn FnMut(u64, u64) -> Result<(), String> + 'a;
 
 /// What the backend needs from the process it runs in.
@@ -505,8 +506,9 @@ impl NativeBackend {
         Ok((id, p.access.clone()))
     }
 
-    /// Composite admission with a callback that makes each descriptor source current before
-    /// the CPU reads it. A rejected source refuses the native dispatch.
+    /// Composite admission with a callback that verifies each descriptor source is already
+    /// CPU-current before reading it. A rejected source refuses the native dispatch.
+    /// The caller excludes mapping/writer changes throughout the snapshot.
     pub fn admit_dispatch_identity_with_descriptor_reads(&self, list: &WorkList, index: usize, before_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
         let (p, _, _, _, _, id) = self.dispatch_program(list, index, &mut Some(before_read))?;
         Ok((id, p.access.clone()))
@@ -544,7 +546,7 @@ impl NativeBackend {
         self.try_submit_after_inner(q, list, before, after, &mut None)
     }
 
-    /// Composite submission: refresh the descriptor sources again, before the final snapshot.
+    /// Composite submission: classify the descriptor sources again before the final snapshot.
     /// The caller excludes mapping/writer changes during the reads and through the submission.
     pub fn try_submit_after_with_descriptor_reads(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut DescriptorRead<'_>) -> Result<Ticket, String> {
         self.try_submit_after_inner(q, list, before, after, &mut Some(before_read))
@@ -656,7 +658,8 @@ fn descriptor_snapshot(host: &dyn NativeHost, resources: &[rdna::analysis::Resou
         resources.iter().map(|r| r.dwords.iter().map(|p| word(&mut tracked, p, user, code_base)).collect::<Option<Vec<u32>>>()).collect::<Vec<_>>()
     };
     let descriptors = if let Some(before) = before_read.as_mut() {
-        // make_current can take the mapping lock itself. Do not call it inside read_with.
+        // The callback classifies under the caller's exclusion, outside the host's mapping
+        // guard. No waits or make_current are permitted; each CPU read takes its normal guard.
         let mut error = None;
         let ds = resolve(&mut |va| {
             if error.is_some() {
