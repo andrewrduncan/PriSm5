@@ -410,6 +410,20 @@ pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
     DIR.set(dir).map_err(|_| "translation store already initialized".into())
 }
 
+/// A pipeline fill can read an existing translation store without creating or modifying it.
+#[cfg(unix)]
+pub(super) fn open_for_pipeline_prebuild(base: &std::path::Path) -> Result<(), String> {
+    if let Some(switch) = translator_switch() {
+        return Err(format!("pipeline prebuild requires the ordinary translator profile; {switch} is set"));
+    }
+    if let Ok(dir) = store_dir(base)
+        && dir.is_dir()
+    {
+        DIR.set(dir).map_err(|_| "translation store already initialized")?;
+    }
+    Ok(())
+}
+
 /// Reads the store's files ahead into the page cache (`read_ahead`): in GTA VI's first
 /// cutscenes a load took 11.6 ms on average once the title streamed its archive (fb1), against
 /// 1 ms for the first ones; on the rig's disk a store file read cold takes ~6.5 ms even idle.
