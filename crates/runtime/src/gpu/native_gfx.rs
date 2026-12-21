@@ -526,7 +526,6 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
                     Some(_) => "depth or stencil operation (no plane)",
                 }
             };
-            // GFX12 (main e289089a): any bound depth surface keeps the draw translated.
             // Whole-surface clears of the native depth target: (depth bits, stencil) to fill.
             let depth_clear = match depth_target {
                 Some((.., stencil)) if db_render & 3 != 0 => Some((
@@ -536,16 +535,15 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
                 _ => None,
             };
             let gfx12 = crate::native_vm::gfx_shadow::gfx12_active();
-            let gfx1201_depth = gfx12 && title_depth_writer_enabled() && targets.is_empty()
-                && depth && depth_clear.is_none()
-                && depth_target.is_some_and(|(_, w, h, zsw, stencil)| {
+            let gfx1201_depth_veto = gfx12.then(|| {
+                let supported_planes = depth_target.is_some_and(|(_, w, h, zsw, stencil)| {
                     (w, h, zsw) == (2560, 1440, 24) && stencil.is_some_and(|(_, sw)| sw == 24)
-                })
-                && ctx(0x28040) & 0x200f_000f == 3 && ctx(0x28008) == 0
-                && ctx(0x28800) & !0x76 == 0 && ctx(0x28800) & 6 == 6
-                && db_render == 0 && ctx(0x28004) == 0
-                && ctx(0x28048) == ctx(0x28050) && ctx(0x28068) == ctx(0x28070)
-                && ctx(0x2804c) == ctx(0x28054) && ctx(0x2806c) == ctx(0x28074);
+                });
+                gfx1201_depth_veto(title_depth_writer_enabled(), depth, depth_clear.is_some(),
+                    supported_planes, !targets.is_empty(), ctx)
+            }).flatten();
+            // A bound depth surface stays translated outside the opt-in GFX12 writer.
+            let gfx1201_depth = gfx12 && gfx1201_depth_veto.is_none();
             let depth = if gfx12 {
                 !gfx1201_depth && super::exec::draw::depth_surface(cp).is_some()
             } else {
@@ -576,7 +574,11 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
                         "no colour or native depth target"
                     } else { "colour target count" }
                 } else if d.depth {
-                    depth_why
+                    if depth_why.is_empty() {
+                        gfx1201_depth_veto.unwrap_or("depth or stencil operation")
+                    } else {
+                        depth_why
+                    }
                 } else if !d.es.color_only {
                     "ES not colour-only"
                 } else if !d.ps.color_only {
@@ -602,6 +604,61 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
         crate::native_vm::gfx_shadow::tally(&if pending { "program pending".to_string() } else { first_why.unwrap_or_else(|| "state or program refused".into()) });
     }
     None
+}
+
+/// The title writer's admission checks also provide the reason when the
+/// generic depth checks would have accepted the draw.
+fn gfx1201_depth_veto(
+    writer_enabled: bool, depth_active: bool, clear: bool, supported_planes: bool,
+    has_colour: bool, ctx: impl Fn(u32) -> u32,
+) -> Option<&'static str> {
+    let z_info = ctx(0x28040);
+    let depth_control = ctx(0x28800);
+    Some(if !writer_enabled {
+        "GFX12 depth: title writer disabled"
+    } else if z_info & (1 << 29) != 0 {
+        "GFX12 depth: HTILE enabled"
+    } else if !depth_active {
+        "GFX12 depth: bound but inactive"
+    } else if clear {
+        "GFX12 depth: clear"
+    } else if !supported_planes {
+        "GFX12 depth: D32S8 plane layout or extent"
+    } else if z_info & 0x000f_000f != 3 || ctx(0x28008) != 0 {
+        "GFX12 depth: DB_Z_INFO or DB_DEPTH_VIEW"
+    } else if depth_control & !0x76 != 0 || depth_control & 6 != 6 {
+        "GFX12 depth: DB_DEPTH_CONTROL"
+    } else if ctx(0x28000) != 0 || ctx(0x28004) != 0 {
+        "GFX12 depth: DB_RENDER_CONTROL or DB_COUNT_CONTROL"
+    } else if ctx(0x28048) != ctx(0x28050) || ctx(0x28068) != ctx(0x28070)
+        || ctx(0x2804c) != ctx(0x28054) || ctx(0x2806c) != ctx(0x28074)
+    {
+        "GFX12 depth: read and write bases differ"
+    } else if has_colour {
+        "GFX12 depth: colour target bound"
+    } else {
+        return None;
+    })
+}
+
+#[test]
+fn gfx1201_depth_veto_reports_depth_state_ahead_of_colour() {
+    let veto = |has_colour, register, value| {
+        gfx1201_depth_veto(true, true, false, true, has_colour, |addr| {
+            if addr == register { value } else {
+                match addr {
+                    0x28040 => 3,
+                    0x28800 => 6,
+                    _ => 0,
+                }
+            }
+        })
+    };
+    assert_eq!(veto(false, 0, 0), None);
+    assert_eq!(veto(true, 0, 0), Some("GFX12 depth: colour target bound"));
+    assert_eq!(veto(true, 0x28040, 0x2000_0003), Some("GFX12 depth: HTILE enabled"));
+    assert_eq!(veto(true, 0x28800, 7), Some("GFX12 depth: DB_DEPTH_CONTROL"));
+    assert_eq!(veto(false, 0x28074, 1), Some("GFX12 depth: read and write bases differ"));
 }
 
 /// Logs each early replacement refusal reason once per (reason, ES, PS).
