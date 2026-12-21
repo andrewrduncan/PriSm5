@@ -1,5 +1,7 @@
 //! Guest image footprints and native-owned T# backing for the standalone AMD engine.
 
+pub mod attachments;
+mod gfx11;
 pub mod metadata;
 mod residency;
 pub use residency::NativeImagePool;

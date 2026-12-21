@@ -101,6 +101,36 @@ pub struct Trip {
     pub others: Vec<(QueueId, u64, u64)>,
 }
 
+/// Whether the watchdog runs (and so keeps every queue's last IBs).
+pub fn running() -> bool {
+    RUNNING.load(Relaxed)
+}
+
+/// Every live queue's state and last IBs now, for a post-mortem: the kernel's own job timeout
+/// (about 2 s on the gfx ring) can reset a hung context before the watchdog's limit, which a
+/// lost context then never trips. `stalled_for` is zero.
+pub fn snapshot() -> Trip {
+    let queues: Vec<Arc<Watched>> = QUEUES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+    let stalled = queues.iter().filter_map(|q| {
+        let h = q.handle.lock().unwrap();
+        let h = h.as_ref()?;
+        Some(Stall {
+            queue: q.id,
+            submitted: q.submitted.load(Acquire),
+            completed: h.point(),
+            stalled_for: Duration::ZERO,
+            recent: q.recent.lock().unwrap().iter().cloned().collect(),
+        })
+    }).filter(|s| !s.recent.is_empty()).collect();
+    Trip { stalled, others: Vec::new() }
+}
+
+/// `step`, except that a lost (kernel-reset) context trips at once.
+pub fn verdict(prev: Option<Seen>, submitted: u64, completed: u64, lost: bool, now: Instant, limit: Duration) -> (Seen, bool) {
+    let (s, stall) = step(prev, submitted, completed, now, limit);
+    (s, stall || lost)
+}
+
 /// Starts the watchdog thread: `limit` without timeline progress, checked every `period`.
 /// `on_trip` runs once, on the watchdog thread, after submissions were stopped.
 pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + Send>) {
@@ -120,13 +150,14 @@ pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + 
                 for q in &queues {
                     let h = q.handle.lock().unwrap();
                     let Some(h) = h.as_ref() else { continue };
-                    if h.lost().is_some() {
-                        continue;
-                    }
+                    // The kernel's job timeout (about 2 s on gfx11) resets a hung context before
+                    // our limit, so a hang usually shows first as a lost context. Nothing on it
+                    // completes again: trip at once (the evo's first runs hung silently there).
+                    let lost = h.lost().is_some();
                     let submitted = q.submitted.load(Acquire);
                     let completed = h.point();
                     let i = seen.iter().position(|s| s.0 == q.id);
-                    let (s, stall) = step(i.map(|i| seen[i].1), submitted, completed, now, limit);
+                    let (s, stall) = verdict(i.map(|i| seen[i].1), submitted, completed, lost, now, limit);
                     match i {
                         Some(i) => seen[i].1 = s,
                         None => seen.push((q.id, s)),
@@ -240,4 +271,26 @@ mod tests {
         assert!(t.contains("IB seq 6 (RUNNING (stalled here)), 9 dwords:\n000000: 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008\n000020: 00000009\n"), "{t}");
         assert!(t.contains("IB seq 7 (queued), 1 dwords:"), "{t}");
     }
+
+    #[test]
+    fn a_post_mortem_dump_marks_the_first_incomplete_ib() {
+        // As after a kernel reset: the hung IB is the first not complete.
+        let st = Stall { queue: QueueId(0), submitted: 9, completed: 7, stalled_for: Duration::ZERO, recent: vec![(7, vec![1]), (8, vec![2]), (9, vec![3])] };
+        let t = dump_text(&st);
+        assert!(t.contains("IB seq 8 (RUNNING (stalled here))"), "{t}");
+        assert!(t.contains("IB seq 9 (queued)"), "{t}");
+    }
+
+
+    #[test]
+    fn a_lost_context_trips_at_once() {
+        let t = Instant::now();
+        let limit = Duration::from_secs(3);
+        // Pending work, first sample: not yet a stall unless the kernel already reset the context.
+        assert!(!verdict(None, 5, 4, false, t, limit).1);
+        assert!(verdict(None, 5, 4, true, t, limit).1);
+        // Idle but lost: still a trip (nothing completes on it again).
+        assert!(verdict(None, 4, 4, true, t, limit).1);
+    }
+
 }

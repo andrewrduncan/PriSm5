@@ -157,7 +157,9 @@ impl Table {
 
     /// True when the whole range is mapped live on the GPU.
     pub fn gpu_live(&self, va: u64, len: u64) -> bool {
-        let end = va + len;
+        let Some(end) = va.checked_add(len).filter(|&end| end > va) else {
+            return false;
+        };
         let mut at = va;
         let first = self.ivs.range(..=va).next_back().filter(|(_, iv)| iv.end > va).map(|(&s, _)| s).unwrap_or(va);
         for (&s, iv) in self.ivs.range(first..end) {
@@ -645,6 +647,8 @@ mod tests {
         assert_eq!(t.stats().imports, 3);
         assert!(t.gpu_live(0x10_0000_0000, 6 * MB) && t.gpu_live(0x20_0000_0000, MB));
         assert!(!t.gpu_live(0x10_0000_0000, 7 * MB));
+        assert!(!t.gpu_live(u64::MAX - 3, 8));
+        assert!(!t.gpu_live(0x10_0000_0000, 0));
         agree(&t, &k);
     }
 

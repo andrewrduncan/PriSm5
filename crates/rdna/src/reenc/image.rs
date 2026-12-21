@@ -60,7 +60,7 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// guest tiled with gfx10.1 non-RB+ patterns and its own pipe count, the host hashes with
 /// RB+ patterns and its own GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass
 /// through only with DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
-fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
     static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
     host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && matches!(mode, 18 | 22 | 24 | 26 | 27))
@@ -183,6 +183,11 @@ pub(super) fn image_prefix(
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     for offset in (0..8).step_by(2) {
         a.sop1("s_mov_b64", desc + offset, S(source + offset));
+    }
+    // Native-owned: render targets and storage are written without DCC, so reads ignore the
+    // metadata too (word 6's compression flags; gfx11 COMPRESSION_EN is bit 21).
+    if native_owned() && use_info.host == NativeGfx::Gfx11 {
+        a.sop2("s_and_b32", desc + 6, S(desc + 6), L(!0x00f0_0000u32));
     }
     let shift = match use_info.host { NativeGfx::Gfx11 => 20, NativeGfx::Gfx12 => 17 };
     let format = if let Some(format) = static_format {

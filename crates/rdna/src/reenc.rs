@@ -19,7 +19,7 @@ use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
-pub use image::{linear_image_uses, native_owned, set_native_owned, TsharpUse};
+pub use image::{host_swizzle_mode, linear_image_uses, native_owned, set_native_owned, TsharpUse};
 #[cfg(target_os = "linux")]
 mod llvm_listing;
 #[cfg(target_os = "linux")]
@@ -426,7 +426,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).unwrap_or_default();
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -438,9 +438,13 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         if source_relative && src < OP_VGPR0 {
             return Err(Refusal(format!("{:#x}: relative source is not a VGPR", i.pc)));
         }
-        let values = sets.get(&i.pc).filter(|v| !v.is_empty()).ok_or_else(|| Refusal(format!("{:#x}: relative VGPR index set is unproved", i.pc)))?;
+        let proved = sets.get(&i.pc).filter(|v| !v.is_empty());
+        let values: Vec<u32> = match proved {
+            Some(v) => v.iter().copied().collect(),
+            None => unproved_relative_values(i, source_relative, allocation)?,
+        };
         let mut moves = Vec::with_capacity(values.len());
-        for &m0 in values {
+        for m0 in values {
             if m0 >= allocation as u32 {
                 return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
             }
@@ -454,6 +458,24 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
         result.insert(i.pc, moves);
     }
     Ok(result)
+}
+
+/// Most arms an unproved relative move may dispatch over.
+const UNPROVED_RELATIVE_ARMS: u32 = 128;
+
+/// An unproved M0: every index that keeps the move inside the guest's allocation, in order, so
+/// `relative_move`'s last (default) arm, taken for any other M0, is the highest in-range register:
+/// an out-of-range index clamps instead of reaching the host's scratch VGPRs above the guest's.
+fn unproved_relative_values(i: &Inst, source_relative: bool, allocation: u16) -> Result<Vec<u32>, Refusal> {
+    let base = if source_relative { (i.src(0) - OP_VGPR0) as u32 } else { i.vdst() as u32 };
+    let room = (allocation as u32).saturating_sub(base);
+    if room == 0 {
+        return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
+    }
+    if room > UNPROVED_RELATIVE_ARMS {
+        return Err(Refusal(format!("{:#x}: relative VGPR index set is unproved ({room} registers in range)", i.pc)));
+    }
+    Ok((0..room).collect())
 }
 
 /// M0 is wave-uniform. Dispatch a proved small set of values via scalar branches
@@ -555,6 +577,25 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
     }
 }
 
+/// Hang guard (D4, every native path that converts V#s): a typed, structured (IDXEN) buffer
+/// store whose format is narrower than a dword. A 16-bit typed store at offset == stride hung
+/// the gfx1151 compute ring (probe 9a11eb75); R2 11:40Z refuses all 8- and 16-bit typed
+/// structured stores. Loads behaved in the probe and were refused only "until the census shows
+/// they matter": the first evo standalone census (e3f18ccf, 20:57Z) showed them as about 21
+/// skipped nodes a flip (ES vertex fetch and compute), so loads are admitted. The format is the
+/// instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
+pub fn typed_sub_dword_hang(i: &Inst, descriptor_format: u8) -> bool {
+    if !i.base_name().is_some_and(|n| n.contains("store")) {
+        return false;
+    }
+    let typed = match i.enc {
+        Enc::Mtbuf => Some(i.mtbuf_format() as u16),
+        Enc::Mubuf if i.base_name().is_some_and(|n| n.contains("_format_")) => Some(descriptor_format as u16),
+        _ => None,
+    };
+    i.buf_idxen() && typed.and_then(crate::format::gfx10).is_some_and(|f| !f.block && f.bits[0] != 0 && f.bits[0] < 32)
+}
+
 /// Select plain buffer conversions from proven descriptor snapshots, indexed by
 /// `Plan::resources`. The caller establishes that the flags and format in each
 /// snapshot hold at every dynamic use, including after any GPU writes. Base and
@@ -584,6 +625,9 @@ pub fn plain_vsharp_uses(
         let guest_format = bits(words[3], 12, 7) as u8;
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
+        }
+        if typed_sub_dword_hang(i, guest_format) {
+            return Err(Refusal(format!("{:#x}: typed sub-dword structured store (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
         }
         uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
@@ -1512,18 +1556,42 @@ mod tests {
         }
         assert!(common_subset_with(&words, &Opts { guest_vgprs: Some(15), ..opts }).is_err());
 
+        // An unproved index: every in-allocation value gets an arm (no v_movrel left), and the
+        // guest and host agree for each of them.
         let mut unknown = Asm::new();
+        for v in 0..20 {
+            unknown.vop1("v_mov_b32", v, I(v as i32 + 100));
+        }
         unknown.sop1("s_mov_b32", crate::OP_M0, S(0));
         unknown.vop1("v_movrels_b32", 1, V(0));
         unknown.end();
-        assert!(common_subset_with(&unknown.words(), &opts).is_err());
+        let (host_words, stats) = common_subset_with(&unknown.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host_words).unwrap();
+        assert!(host.iter().all(|i| !i.base_name().is_some_and(|n| n.starts_with("v_movrel"))));
+        let guest_unknown = crate::decode_program(&unknown.words()).unwrap();
+        for index in 0..20 {
+            let (_, gv) = run_code(&guest_unknown, 20, 0, vec![index]);
+            let (_, hv) = run_code(&host, 20, 0, vec![index]);
+            assert_eq!(gv[1], hv[1], "index {index}");
+        }
+        // Out of range: clamped to the highest in-range register, never past the allocation.
+        let (_, hv) = run_code(&host, 20, 0, vec![40]);
+        assert_eq!(hv[1][0], 119);
+        // A range wider than the arm cap stays refused.
+        assert!(common_subset_with(&unknown.words(), &Opts { guest_vgprs: Some(200), ..opts }).is_err());
 
         let mut entry_loop = Asm::new();
         entry_loop.vop1("v_movrels_b32", 1, V(0));
         entry_loop.sop1("s_mov_b32", crate::OP_M0, I(2));
         entry_loop.sopp("s_branch", (-3i16) as u16);
         entry_loop.end();
-        assert!(common_subset_with(&entry_loop.words(), &opts).is_err());
+        // M0 is undefined on entry, so {2} is not a proof: the unproved fallback dispatches over
+        // the whole allocation (one arm per register: 20 compares before the default arm).
+        let (host, stats) = common_subset_with(&entry_loop.words(), &opts).unwrap();
+        assert_eq!(stats.relative_moves, 1);
+        let host = crate::decode_program(&host).unwrap();
+        assert_eq!(host.iter().filter(|i| i.base_name() == Some("s_cmp_eq_u32")).count(), 19);
 
         let mut out_of_range = Asm::new();
         out_of_range.sop1("s_mov_b32", crate::OP_M0, I(20));
@@ -1605,7 +1673,11 @@ mod tests {
         let (hs, hv) = run(&host, 32);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+        // Under the wrong wave size the waterfall proof fails: the unproved fallback (every
+        // in-allocation index) still matches the guest.
+        let (host, stats) = common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        assert_eq!(run(&words, 32).1, run(&host, 32).1);
     }
 
     #[test]
@@ -1681,7 +1753,8 @@ mod tests {
         let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
-        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+        // Wrong wave size: the proof fails and the unproved fallback is used.
+        assert_eq!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).unwrap().1.relative_moves, 2);
     }
 
     #[test]
@@ -2294,6 +2367,41 @@ mod tests {
             assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
             assert_eq!(sgprs[47], 1);
         }
+    }
+
+    #[test]
+    fn typed_sub_dword_structured_access_is_the_hang_class() {
+        use crate::asm::Src::I;
+        let first = |build: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            build(&mut a);
+            a.end();
+            crate::decode_program(&a.words()).unwrap()[0]
+        };
+        let (r16, r32, rg16) = (sixteen(), 20u8, 29u8);
+        // MUBUF typed: the descriptor's format decides; structured (IDXEN) only.
+        let store = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, false, true));
+        let load = first(&|a| a.mubuf("buffer_load_format_x", 1, 0, 4, I(0), 0, false, true));
+        let raw = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, true, false));
+        let untyped = first(&|a| a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, false, true));
+        assert!(typed_sub_dword_hang(&store, r16));
+        assert!(!typed_sub_dword_hang(&load, r16), "loads are admitted (census, R2 11:40Z)");
+        let t16_load = first(&|a| a.mtbuf("tbuffer_load_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        assert!(!typed_sub_dword_hang(&t16_load, r32));
+        assert!(typed_sub_dword_hang(&store, rg16), "16-bit components");
+        assert!(!typed_sub_dword_hang(&store, r32));
+        assert!(!typed_sub_dword_hang(&raw, r16), "not structured");
+        assert!(!typed_sub_dword_hang(&untyped, r16), "untyped");
+        // MTBUF: the instruction's own format, whatever the descriptor says.
+        let t16 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        let t32 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r32 as u32));
+        assert!(typed_sub_dword_hang(&t16, r32));
+        assert!(!typed_sub_dword_hang(&t32, r16));
+    }
+
+    /// The gfx10 buffer format id of 16_UNORM.
+    fn sixteen() -> u8 {
+        (0..128u16).find(|&i| crate::format::gfx10(i).is_some_and(|f| f.bits == [16, 0, 0, 0] && !f.block)).unwrap() as u8
     }
 
     #[test]

@@ -1206,7 +1206,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    }
 
    unsigned image_temporary_base = UINT_MAX;
-   if (in.stage != LiftStage::Compute && gfx >= GFX11 &&
+   /* Compute too: the launch takes the lift's VGPR count, which covers the copies. */
+   if (gfx >= GFX11 &&
        std::any_of(code.begin(), code.end(), [&](const Line& line) {
           if (line.mn.rfind("image_", 0) != 0 || line.mn.rfind("image_bvh", 0) == 0 || line.ops.size() < 3)
              return false;
@@ -1230,6 +1231,39 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          starts.push_back(i);
       for (auto& lb : code[i].labels)
          label_block[lb] = starts.size() - 1;
+   }
+   /* Back-to-back loops: when a latch's layout successor is another loop's
+    * header, that block would be both the first loop's exit and the second's
+    * header, which ACO's hazard passes (header-or-exit per block) can't
+    * represent. Give each such latch an empty fall-through exit block: its
+    * start repeats the header's, and labels name the later (real) block. */
+   {
+      auto block_of = [&](size_t line) {
+         return unsigned(std::upper_bound(starts.begin(), starts.end(), line) - starts.begin() - 1);
+      };
+      std::vector<bool> header(starts.size()), latch(starts.size());
+      for (size_t i = 0; i < code.size(); i++) {
+         if (!is_branch(code[i].mn) || code[i].ops.empty())
+            continue;
+         auto t = label_block.find(code[i].ops[0]);
+         unsigned b = block_of(i);
+         if (t != label_block.end() && t->second <= b) {
+            header[t->second] = true;
+            latch[b] = true;
+         }
+      }
+      std::vector<size_t> padded;
+      for (unsigned b = 0; b < starts.size(); b++) {
+         if (b > 0 && header[b] && latch[b - 1])
+            padded.push_back(starts[b]);
+         padded.push_back(starts[b]);
+      }
+      if (padded.size() != starts.size()) {
+         starts = padded;
+         for (size_t i = 0; i < code.size(); i++)
+            for (auto& lb : code[i].labels)
+               label_block[lb] = block_of(i);
+      }
    }
    unsigned nblocks = starts.size();
    for (unsigned b = 0; b < nblocks; b++) {

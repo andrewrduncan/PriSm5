@@ -6,7 +6,7 @@
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
 use super::*;
-use crate::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11};
 use crate::pm4::reemit;
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
@@ -19,6 +19,41 @@ pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
+    probe: OnceLock<Option<GpuBuf>>,
+}
+
+/// The probe's monitor: issued draws and their descriptions, the probe's CPU address.
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static RECENT: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAW_PROBE").as_deref() == Ok("1"))
+}
+
+/// Watches the probe: when the GPU's completed draw number stops short of the issued ones for
+/// 1.5 s, names the first draw not completed.
+fn monitor(cpu: usize) {
+    std::thread::Builder::new().name("native-draw-probe".into()).spawn(move || {
+        let mut last = (0u64, Instant::now());
+        let mut said = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            // SAFETY: the probe buffer lives as long as the backend (the process).
+            let done = unsafe { std::ptr::read_volatile(cpu as *const u32) } as u64;
+            let issued = ISSUED.load(Ordering::Relaxed);
+            if done != last.0 {
+                last = (done, Instant::now());
+            }
+            if issued > done && last.1.elapsed() > Duration::from_millis(1500) && said != done + 1 {
+                said = done + 1;
+                let recent = RECENT.lock().unwrap();
+                let what = recent.iter().find(|(n, _)| *n == done + 1).map_or("(not recorded)".to_string(), |(_, d)| d.clone());
+                eprintln!("native draw probe: GPU stuck after draw {done} of {issued} issued; first incomplete draw {}: {what}", done + 1);
+            }
+        }
+    }).ok();
 }
 
 type StageKey = (u8, u64, u32, u32, u8, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
@@ -56,6 +91,14 @@ impl NativeBackend {
         if count == 0 {
             return Err(format!("{at:#x}: empty draw"));
         }
+        // Hang guard D4: the index buffer the draw fetches must be live in the VM.
+        if let Some((va, max)) = index {
+            let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
+            let bytes = u64::from(max.max(count)) * u64::from(size);
+            if let Some((a, n)) = outside_vm(&[(va, bytes)], |a, n| self.queues.vm().gpu_live(a, n)) {
+                return Err(format!("{at:#x}: index buffer {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+            }
+        }
         // The guest's graphics registers at the draw (nonzero only): context, graphics SH (below
         // the compute registers) and UCONFIG.
         let mut regs: Vec<(u32, u32)> = Vec::with_capacity(512);
@@ -71,12 +114,17 @@ impl NativeBackend {
             }
         }
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+        if !self.gfx.is_gfx12() {
+            if let Some(why) = target_refusal(&read, |a, n| self.queues.vm().gpu_live(a, n)) {
+                return Err(format!("{at:#x}: {why} (hang guard)"));
+            }
+        }
         let sh = |i: usize| list.register(state, Bank::Shader, i);
         let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| format!("{at:#x}: PS: {e}"))?;
-        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, ATTR_RING_BYTES, false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
+        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
         let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
@@ -88,7 +136,7 @@ impl NativeBackend {
         let (mut es_user, es_rsrc1, mut es_rsrc2) = stage_user(ES);
         if let Some(r) = es.1.ring {
             es_user.resize(r.user_sgpr as usize, 0);
-            let mut d = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+            let mut d = attr_ring_descriptor(ring.va, attr_ring_bytes(self.dev.info.num_se) as u32);
             d[1] |= (r.param_exports * 16) << 16;
             es_user.extend_from_slice(&d);
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
@@ -106,10 +154,19 @@ impl NativeBackend {
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
             if (info >> 2) & 0x1f != 0 && base != 0 {
-                let attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                let mut attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                // Display buffers are read by the presenter, linearly: render them linear.
+                if self.host.is_display_buffer(base) {
+                    attrib3 &= !(0x1f << 14);
+                }
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
             }
+        }
+        // Draw 13 of the title (six aliased colour targets) still hangs the GFX ring with depth
+        // and metadata off: multiple-target draws wait until it is understood.
+        if targets.iter().flatten().count() > 1 && std::env::var("DS_NATIVE_DRAW_MRT").as_deref() != Ok("1") {
+            return Err(format!("{at:#x}: multiple colour targets (GFX ring hang under investigation)"));
         }
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
@@ -149,7 +206,30 @@ impl NativeBackend {
             None => ib.draw_auto(count, instances),
         }
         ib.flush_cb();
-        self.graphics.draws.fetch_add(1, Ordering::Relaxed);
+        let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
+        // Each draw ends with an end-of-pipe write of its number (with GL2 write-back): without
+        // it the next draw's CLEAR_STATE and preamble meet this one in flight and the GFX ring
+        // hangs (title, flip 3). DS_NATIVE_DRAW_PROBE=1 also watches the number from the CPU.
+        if let Some(p) = self.graphics.probe.get_or_init(|| {
+            let b = GpuBuf::new(&self.dev, 4096, false, false).ok()?;
+            if probe_on() {
+                monitor(b.cpu as usize);
+            }
+            Some(b)
+        }) {
+            ib.release(p.va, Some(n), false, true);
+        }
+        if probe_on() {
+            {
+                ISSUED.store(n, Ordering::Relaxed);
+                let tg: Vec<String> = targets.iter().enumerate().filter_map(|(i, t)| t.map(|t| format!("{i}:{:#x} info {:#x}", t.va, read(0x28c70 + 0x3c * i as u32)))).collect();
+                let mut r = RECENT.lock().unwrap();
+                r.push_back((n, format!("at {at:#x} es {:#x} ps {:#x} count {count} index {index:x?} prim {:#x} db_render {:#x} db_depth {:#x} cb_control {:#x} targets [{}]", es.1.va, ps.1.va, read(0x30908), read(0x28000), read(0x28800), read(0x28808), tg.join(", "))));
+                if r.len() > 4096 {
+                    r.pop_front();
+                }
+            }
+        }
         Ok(Item::Raw(ib.w))
     }
 
@@ -167,6 +247,20 @@ impl NativeBackend {
         let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
         let resources = &plan.resources().resources;
         let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
+        if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
+            // Hang guard D4 (R2 20:04): every passed-through T# extent is live in the VM, checked
+            // per draw (the stage cache below keys on descriptors, not on the VM).
+            let images: Vec<Option<[u32; 8]>> = resources.iter().zip(&descriptors)
+                .map(|(r, d)| if r.kind == ResKind::Image { d.as_ref().and_then(|d| d.as_slice().try_into().ok()) } else { None })
+                .collect();
+            let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
+            if let Some((a, n)) = outside_vm(&extents, |a, n| self.queues.vm().gpu_live(a, n)) {
+                // (The words let MEM check the extent decode; the skip table strips hex words.)
+                let words = extents.iter().position(|e| *e == (a, n)).and_then(|k| images.iter().flatten().nth(k));
+                let words = words.map_or(String::new(), |w| w.iter().map(|w| format!(" {w:#010x}")).collect());
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
+            }
+        }
         let store_stage = match stage {
             GraphicsStage::Pixel => store::Stage::Pixel,
             GraphicsStage::Primitive => store::Stage::Geometry,
@@ -187,6 +281,19 @@ impl NativeBackend {
             }
         }
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        if std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1") {
+            let mut line = format!("native stage {stage:?} code {code_base:#x}:");
+            for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
+                let base = match (r.kind, d.as_deref()) {
+                    (ResKind::Image, Some([w0, w1, ..])) => Some(((*w0 as u64) | ((*w1 as u64) & 0xff) << 32) << 8),
+                    (ResKind::Buffer, Some([w0, w1, ..])) => Some((*w0 as u64) | ((*w1 as u64) & 0xffff) << 32),
+                    _ => None,
+                };
+                let head: Vec<String> = base.map(|b| (0..4).map(|k| self.host.read_u32(b + 4 * k).map_or("--".into(), |v| format!("{v:08x}"))).collect()).unwrap_or_default();
+                line += &format!(" [{i} {:?} {:x?} at {base:x?}: {}]", r.kind, d, head.join(" "));
+            }
+            eprintln!("{line}");
+        }
         let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
             .and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
@@ -208,5 +315,121 @@ fn index_size(index_type: u32) -> Result<u32, String> {
         1 => Ok(4),
         2 => Ok(1),
         t => Err(format!("index type {t}")),
+    }
+}
+
+/// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
+fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attachments::ColorRegs {
+    let at = |reg: u32| read(reg + 0x3c * n);
+    crate::native_images::attachments::ColorRegs {
+        base: u64::from(at(0x28c60)) << 8 | u64::from(read(0x28e40 + 4 * n) & 255) << 40,
+        dcc_base: u64::from(at(0x28c94)) << 8 | u64::from(read(0x28ea0 + 4 * n) & 255) << 40,
+        info: at(0x28c70),
+        attrib: at(0x28c74),
+        attrib2: read(0x28ec0 + 4 * n),
+        attrib3: read(0x28ee0 + 4 * n),
+        view: at(0x28c6c),
+        dcc_control: at(0x28c78),
+    }
+}
+
+/// Hang guard D4 for a draw's targets (R2 20:53): every bound colour target (CB_TARGET_MASK and a
+/// format) and the depth/stencil planes use a swizzle mode gfx11 implements (the _S and non-XOR
+/// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
+/// size the target, else its base page.
+fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
+    let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
+    let mask = read(0x28238);
+    for n in 0..8 {
+        let c = color_regs(read, n);
+        if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
+            continue;
+        }
+        let sw = (c.attrib3 >> 14) & 31;
+        if !host(sw) {
+            return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
+        }
+        let spans: Vec<(u64, u64)> = match c.footprints(None) {
+            Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
+            Err(_) => vec![(c.base, 4096)],
+        };
+        if let Some((a, len)) = super::outside_vm(&spans, &live) {
+            return Some(format!("colour target {n} {a:#x}+{len:#x} is outside the live GPU VM"));
+        }
+    }
+    let (z, stencil) = (read(0x28040), read(0x28044));
+    for (plane, info, bound) in [("depth", z, z & 3 != 0), ("stencil", stencil, stencil & 1 != 0)] {
+        let sw = (info >> 4) & 31;
+        if bound && !host(sw) {
+            return Some(format!("{plane} target swizzle mode {sw} is not implemented on gfx11"));
+        }
+    }
+    if z & 3 != 0 || stencil & 1 != 0 {
+        let d = depth_regs(read);
+        let spans: Vec<(u64, u64)> = match d.footprints(None) {
+            Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
+            // (HTILE needs its allocation geometry: the plane bases' pages, then.)
+            Err(_) => {
+                let mut bases = Vec::new();
+                if z & 3 != 0 {
+                    bases.extend(d.depth);
+                }
+                if stencil & 1 != 0 {
+                    bases.extend(d.stencil);
+                }
+                bases.into_iter().map(|b| (b, 4096)).collect()
+            }
+        };
+        if let Some((a, len)) = super::outside_vm(&spans, &live) {
+            return Some(format!("depth/stencil target {a:#x}+{len:#x} is outside the live GPU VM"));
+        }
+    }
+    None
+}
+
+/// The guest's depth/stencil target (gfx10 registers) for MEM's footprint calculation.
+fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::DepthRegs {
+    let base = |lo: u32, hi: u32| u64::from(read(lo)) << 8 | u64::from(read(hi) & 255) << 40;
+    crate::native_images::attachments::DepthRegs {
+        depth: [base(0x28048, 0x28068), base(0x28050, 0x28070)],
+        stencil: [base(0x2804c, 0x2806c), base(0x28054, 0x28074)],
+        htile_base: base(0x28014, 0x28078),
+        z_info: read(0x28040),
+        stencil_info: read(0x28044),
+        size: read(0x2801c),
+        view: read(0x28008),
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
+    }
+
+    #[test]
+    fn a_target_in_a_mode_gfx11_lacks_or_outside_the_vm_is_refused() {
+        let all = |_: u64, _: u64| true;
+        // Target 0 bound, format 10 (8_8_8_8), base 0x1_0000_0000.
+        let bound = |sw: u32| vec![(0x28238, 0xf), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
+        let ok = bound(27);
+        assert_eq!(target_refusal(&regs(&ok), all), None);
+        let standard = bound(9);
+        assert!(target_refusal(&regs(&standard), all).unwrap().contains("swizzle mode 9"));
+        // Masked off, a bad mode doesn't matter.
+        let masked = [(0x28238, 0xf0), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        assert_eq!(target_refusal(&regs(&masked), all), None);
+        // Not live: refused with the address.
+        assert!(target_refusal(&regs(&ok), |_, _| false).unwrap().contains("0x100000000"));
+        // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
+        assert!(target_refusal(&regs(&[(0x28040, 3 | 5 << 4)]), all).unwrap().contains("depth"));
+        assert_eq!(target_refusal(&regs(&[(0x28040, 3 | 24 << 4)]), all), None);
+        // A bound depth plane must be live: read and write bases (with their HI bytes) checked.
+        let depth = [(0x28040, 3 | 24 << 4), (0x28048, 0x0100_0000), (0x28050, 0x0100_0000), (0x28070, 1)];
+        let only_low = |a: u64, _: u64| a < 1 << 40;
+        assert!(target_refusal(&regs(&depth), only_low).unwrap().contains("0x10100000000"));
+        assert_eq!(target_refusal(&regs(&depth), all), None);
     }
 }
