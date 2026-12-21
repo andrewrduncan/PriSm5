@@ -1027,6 +1027,15 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         }
     }
     #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && crate::gpu::vk::image_export::gfx12_optimal_colour_enabled() && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT && (d.width, d.height) == (1920, 540)
+        && d.usage.contains(super::ImageUsage::COLOR_TARGET | super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(target_os = "linux")]
     if guest && c.image_export && c.compute.is_none() && !system_first && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1 && d.usage.contains(super::ImageUsage::COLOR_TARGET) && !d.format.is_depth() && !d.format.is_compressed() {
         if let Some(result) = crate::gpu::vk::image_export::create(c, &ci) {
             return Ok(result);

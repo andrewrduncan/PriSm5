@@ -5593,6 +5593,199 @@ struct DepthLease {
     request: NativeDepthRequest,
 }
 
+/// The exact color attachment selected by ordinary target lookup before sealing
+/// translated work. The external allocation identity and full guest range must
+/// still match under the later export guard.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct PreparedNativeColourTarget {
+    key: ImageKey,
+    image: hal::Image,
+    id: u64,
+    span: u64,
+    repage: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedNativeColourTarget {
+    pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
+    pub fn backing_id(&self) -> u64 { self.id }
+}
+
+/// Use the translated renderer's exact attachment selection and bookkeeping,
+/// before sealing the batch. Mapping exclusion at external release remains the
+/// caller's responsibility. This preparation performs no native write.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
+    if guest_span == 0 || s.base.checked_add(guest_span).is_none() || s.mip != 0 || s.slice != 0
+        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
+    let repage = crate::mem::repage_seq();
+    with(|im| {
+        let target = im.target(s).map_err(|_| "target lookup")?;
+        let img = im.map.get(&target.key).ok_or("target key missing")?;
+        if target.image != img.image || s.format != img.key.format || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
+        let id = img.mem.export_id().ok_or("target export id")?;
+        let span = guest_span.max(img.span).max(crate::mem::PAGE);
+        if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage })
+    })
+}
+
+/// Acquire the same cache identity as the prepared attachment, after the caller
+/// has completed translated recording and while no external image lease is live.
+/// The caller holds the route and guest mapping exclusion across the entire
+/// verification transaction, including its native and translated submissions.
+#[cfg(target_os = "linux")]
+fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<parking_lot::MutexGuard<'static, Option<Images>>, String> {
+    use hal::Backend;
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Acquire) || super::vk::image_export::active() {
+        return Err("native colour verification disabled, busy or device lost".into());
+    }
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point { return Err("translated batch not complete".into()); }
+    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = guard.as_ref().ok_or("cache uninitialized")?;
+    if super::vk::image_export::active() || super::exec::next_seq().saturating_sub(1) != point
+        || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) {
+        return Err("native colour verification has pending work".into());
+    }
+    let img = im.map.get(&target.key).ok_or("prepared colour target missing")?;
+    let key = img.key;
+    if img.image != target.image || img.mem.export_id() != Some(target.id) || !img.gpu_written || img.overwritten || img.source.is_some()
+        || key.format != hal::Format::R16G16B16A16_SFLOAT || key.levels != 1 || key.layers != 1 || key.ty3d || key.cube
+        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0)
+        || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+        return Err("prepared colour target ownership, layout or backing changed".into());
+    }
+    native_colour_verify_complete(target, img.span)?;
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) -> Result<(), String> {
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) { return Err("device lost during native colour verification".into()); }
+    let end = target.key.base.checked_add(target.span.max(span)).ok_or("target span overflow")?;
+    if crate::mem::repaged_since(target.key.base, end, target.repage) { return Err("prepared colour target remapped".into()); }
+    Ok(())
+}
+
+/// Read the full prepared RGBA16F target as tightly packed Vulkan texel bytes.
+/// Call with the route and mapping exclusion and no outstanding translated work.
+#[cfg(target_os = "linux")]
+pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<u8>, String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let key = target.key;
+    let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
+    native_colour_verify_complete(target, span)?;
+    Ok(bytes)
+}
+
+/// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
+/// Call under the same verification transaction exclusion as native_colour_snapshot.
+#[cfg(target_os = "linux")]
+pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let key = target.key;
+    let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+    if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+    let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+    unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
+    im.one_shot(|cmd| {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+        let region = hal::BufferImageCopy::default()
+            .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
+        hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    });
+    hal::free_buffer(buffer, memory);
+    native_colour_verify_complete(target, span)
+}
+
+/// Fill the full prepared RGBA16F attachment with a typed Vulkan colour.
+/// Call under the same verification transaction exclusion as native_colour_snapshot.
+#[cfg(target_os = "linux")]
+pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+    im.one_shot(|cmd| {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+        hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    });
+    native_colour_verify_complete(target, span)
+}
+
+/// The exact current colour layout before any verifier mutation or certificate lookup.
+/// This intentionally uses the same backing validation as the actual native export.
+#[cfg(target_os = "linux")]
+pub fn native_colour_layout(target: PreparedNativeColourTarget) -> Result<super::vk::image_export::ColourLayout, String> {
+    let guard = native_colour_verify_guard(target)?;
+    let im = guard.as_ref().unwrap();
+    let img = &im.map[&target.key];
+    let backing = native_colour_backing(super::vk::ctx(), im, img)?;
+    native_colour_verify_complete(target, img.span)?;
+    Ok(backing.colour_layout)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result<super::vk::image_export::Backing, &'static str> {
+    use hal::Backend;
+    let key = img.key;
+    if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+        return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
+    }
+    let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
+    let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && (key.width, key.height) == (1920, 540);
+    if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
+        || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
+        || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
+        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
+    let view_desc = hal::ViewDesc {
+        format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+        range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+        usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+    };
+    let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
+    let descriptor = super::vk::image_export::sampled_descriptor(c, view);
+    hal::B::destroy_view(view);
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
+}
+
+#[cfg(target_os = "linux")]
+enum NativeColourTargets<'a> {
+    Base(&'a [(u64, u64)]),
+    Exact(&'a [PreparedNativeColourTarget]),
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourTargets<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn get(&self, index: usize) -> (u64, u64, Option<PreparedNativeColourTarget>) {
+        match self {
+            Self::Base(targets) => (targets[index].0, targets[index].1, None),
+            Self::Exact(targets) => (targets[index].key.base, targets[index].span, Some(targets[index])),
+        }
+    }
+}
+
 /// A color attachment in a guarded native draw with zero or more color targets.
 #[cfg(target_os = "linux")]
 pub struct NativeColourExport {
@@ -5844,10 +6037,25 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let mut group = unsafe { export_draw_targets_inner(&[(guest_va, guest_span)], samples, storage_requests, depth_request, queued, true)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true)? };
+    Ok(single_colour_export(group))
+}
+
+/// Exact-key counterpart of the existing guarded single-color handoff. The
+/// returned legacy lease still supports explicit DCC admission.
+/// # Safety
+/// Same requirements as `export_draw`, for the prepared target and other ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true)? };
+    Ok(single_colour_export(group))
+}
+
+#[cfg(target_os = "linux")]
+fn single_colour_export(mut group: DrawTargetsExport) -> Export {
     let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, cache, repage, finished } = group.data.take().unwrap();
     let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span } = colors.pop().unwrap();
-    Ok(Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished })
+    Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished }
 }
 
 /// Lease all color and optional depth/stencil attachments plus the prepared images.
@@ -5859,11 +6067,19 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
 /// initially supports only non-DCC color targets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(targets, samples, storage_requests, depth_request, queued, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false) }
+}
+
+/// Exact-key counterpart of `export_draw_targets_why`.
+/// # Safety
+/// Same routing and mapping requirements, including all prepared target ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -5886,34 +6102,27 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
     }
     let mut colors: Vec<NativeColourExport> = Vec::with_capacity(targets.len());
     let mut ranges = Vec::new();
-    for &(guest_va, guest_span) in targets {
-        let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
-        if keys.len() != 1 { return Err("target base ambiguous"); }
-        let key = keys[0];
+    for index in 0..targets.len() {
+        let (guest_va, guest_span, exact) = targets.get(index);
+        let key = if let Some(target) = exact {
+            target.key
+        } else {
+            let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
+            if keys.len() != 1 { return Err("target base ambiguous"); }
+            keys[0]
+        };
         if key.layers != 1 || key.levels != 1 || is_depth(key.format) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
             return Err("target layer/mip or pending refresh/clear");
         }
         let img = im.map.get(&key).ok_or("target key missing")?;
         if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() { return Err("target ownership or export id"); }
+        if let Some(target) = exact {
+            if im.by_base.get(&key.base).is_some_and(|keys| keys.iter().any(|sibling| *sibling != key && (im.refreshing.contains_key(sibling) || im.pending_clears.contains_key(sibling)))) { return Err("target sibling pending refresh/clear"); }
+            if img.image != target.image || img.mem.export_id() != Some(target.id)
+                || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
+        }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
-        let backing = if c.gfx11_image_export && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
-            if key.format != hal::Format::R16G16B16A16_SFLOAT || (key.width, key.height) != (1280, 720)
-                || key.ty3d || key.cube || img.source.is_some() || img.write_gen == 0 || img.mip_gens != [img.write_gen]
-                || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
-                || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
-            let view_desc = hal::ViewDesc {
-                format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-                range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
-                usage: hal::ViewUsage::Sampled, min_lod: 0.0,
-            };
-            let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
-            let descriptor = super::vk::image_export::sampled_descriptor(c, view);
-            hal::B::destroy_view(view);
-            super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?)
-                .ok_or("target optimal backing export")?
-        } else {
-            super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?
-        };
+        let backing = native_colour_backing(c, im, img)?;
         // The legacy export may know only the first page. Group callers supply
         // every complete guest span before releasing any attachment.
         let span = img.span.max(guest_span).max(crate::mem::PAGE);
@@ -15619,6 +15828,296 @@ mod export_lease_tests {
             assert_eq!(pair[0].2, pair[1].2);
             eprintln!("BC sampled allocation {}: {:08x?}, mip3 {:08x?}", pair[0].0, a, b);
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn exact_colour_target_survives_ambiguous_base() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let other = Surface { format: hal::Format::R32_SFLOAT, width: 64, height: 64, ..surface };
+        let other_key = with(|im| im.surface_image(&other)).unwrap();
+        let request = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.key, other_key);
+        assert_eq!(with(|im| im.by_base[&base].len()), 2);
+        assert!(unsafe { export_with_span(base, 0x100000) }.is_none());
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.generation, request.id);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(unsafe { export_draw_targets_exact_why(&[request, request], &[], &[], None, None) }.is_err());
+        with(|im| { merge_clear(&mut im.pending_clears, other_key, 0x1234, Some(0), 0); });
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        with(|im| { im.pending_clears.remove(&other_key); });
+        let group = unsafe { export_draw_targets_exact_why(&[request], &[], &[], None, None) }.unwrap();
+        assert_eq!(group.colors[0].generation, request.id);
+        unsafe { group.cancel() }.unwrap();
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&request.key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.id, fresh.id);
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_exact_why(fresh, &[], &[], None, None) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn typed_colour_verification_preserves_optimal_image() {
+        crate::mem::reserve_guest_range().unwrap();
+        let other = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        t.base = base;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "typed optimal colour verifier test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        with(|im| {
+            im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        });
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, span).unwrap();
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1280 * 720 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        native_colour_fill(target, [0.0, 1.0, 0.0, 1.0]).unwrap();
+        let sentinel = native_colour_snapshot(target).unwrap();
+        assert!(sentinel.chunks_exact(8).all(|pixel| pixel == [0, 0, 0, 60, 0, 0, 0, 60]));
+        assert!(native_colour_restore(target, &original[..original.len() - 1]).is_err());
+        assert_eq!(native_colour_snapshot(target).unwrap(), sentinel);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        let lease = unsafe { export(other) }.unwrap();
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0); });
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        with(|im| { im.pending_clears.remove(&key); });
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, span).unwrap();
+        assert_ne!(fresh.id, target.id);
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        ::platform::guestmem::repaged(base, crate::mem::PAGE);
+        assert!(native_colour_snapshot(fresh).is_err());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_optimal_colour_layout_query() {
+        prepare();
+        let base = 0x7a20_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000 };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1920 * 540 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, layout);
+        assert_eq!(lease.backing.id, target.backing_id());
+        assert_eq!(lease.backing.modifier(), None);
+        assert_eq!(lease.backing.size, 8_847_360);
+        assert!(native_colour_layout(target).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        native_colour_fill(target, [0.0; 4]).unwrap();
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+    }
+
+    /// Stock Vulkan rendering between two actual native draws on one exact
+    /// cache token, including full typed restores and independent stock bytes.
+    #[test]
+    #[ignore = "GPU: GFX1201 same exact RGBA16F target token; reviewed stock/native inputs; rig lock required"]
+    fn gfx1201_same_token_native_translated_native() {
+        use ash::vk;
+        use backend_amd::device::Device;
+        use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
+            gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}, Ib};
+        use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
+        use backend_amd::sync::{QueueId, TicketSet};
+        use backend_amd::vm::{VmManager, kernel::SectionFiles, table::Section};
+        use std::{os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, sync::Arc, time::Duration};
+
+        struct Inputs(OwnedFd);
+        impl SectionFiles for Inputs {
+            fn fd(&self, sec: Section) -> Option<RawFd> { (sec == Section(0)).then_some(self.0.as_raw_fd()) }
+            fn size(&self, _: Section) -> u64 { 2 << 20 }
+        }
+        let load = |name| std::fs::read(std::env::var(name).expect("pinned fixture file")).unwrap();
+        let es = load("DES8917_ES");
+        let ps = load("DES8917_PS");
+        let reference = load("DES8917_REF");
+        assert_eq!((es.len(), ps.len(), reference.len()), (280, 412, 1920 * 540 * 8));
+        prepare();
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let _mapping = crate::mem::try_mapping_read().expect("fixture mapping exclusion");
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        native_colour_fill(target, [1.0, 2.0, 3.0, 4.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert!(original.chunks_exact(8).all(|p| p == [0, 60, 0, 64, 0, 66, 0, 68]));
+        assert!(reference != original, "stock draw must change the sentinel");
+
+        // The exact previously validated lifted shaders and captured V# inputs.
+        let c = super::super::vk::ctx();
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm)) };
+        let dev = Arc::new(Device::open(drm.render_minor).unwrap());
+        assert_eq!(dev.info.device_id, 0x7550);
+        let fd = unsafe { libc::memfd_create(c"gfx12-token-fixture".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let inputs = Arc::new(Inputs(unsafe { OwnedFd::from_raw_fd(fd) }));
+        assert_eq!(unsafe { libc::ftruncate(fd, 2 << 20) }, 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
+        let vm = VmManager::new(dev.clone(), inputs, (0x3_0000_0000, 0x800_0000_0000)).unwrap();
+        let data = [
+            (0x4c7f642a0u64, 0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+            (0x4c7f642f0, 0, "000000000000000000000000000000000000000000000000"),
+            (0x30ec7ff90, 0x10000, "0000803f000000000000000000000000"),
+        ];
+        vm.mapped(0x4c7f60000, 0x10000, Some((Section(0), 0)), || TicketSet::EMPTY);
+        vm.mapped(0x30ec70000, 0x10000, Some((Section(0), 0x10000)), || TicketSet::EMPTY);
+        for (va, off, hex) in data {
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+            assert_eq!(unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), (off + (va & 0xffff)) as i64) }, bytes.len() as isize);
+        }
+        let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+        code.write(0, &es);
+        code.write(es.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        code.write(0x2000, &ps);
+        code.write(0x2000 + ps.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        let ring = GpuBuf::new(&dev, GFX12_RING_BYTES, false, false).unwrap();
+        let mut ring_desc = attr_ring_descriptor(ring.va, 0xa80000);
+        code.write(0x80a0, &ring_desc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        ring_desc[1] |= 16 << 16;
+        let es_program = Program { va: code.va, rsrc1: 0x622c0083, rsrc2: 0x30018, user: vec![3354804896, 786436, 3072, 304044, 3354804976, 262148, 3072, 233388, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]] };
+        let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c0001, rsrc2: 8, user: vec![247988112, 1048579, 1, 319404] };
+        let mut guest = reemit::parse_regset(include_str!("../../../backend-amd/tests/data/des-2809-regset15.txt"), 15).unwrap();
+        guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+        let label = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+        let mut draw_native = |number: u64| -> Vec<u8> {
+            let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+            let prepared = (|| -> Result<_, String> {
+                if lease.backing.id != target.backing_id() || lease.backing.modifier() != Some(0) || lease.backing.size != reference.len() as u64 || lease.backing.offset != 0 {
+                    return Err("fixture linear colour backing changed".into());
+                }
+                let buffer = ImportedBuf::import(&dev, lease.backing.fd.as_raw_fd())?;
+                let sync = ImportedSyncobj::import(&dev, lease.ready.0.as_raw_fd())?;
+                let state = preallocated_state(&guest, ColorTarget { va: buffer.va, width: 1920, height: 540, layout: ColorLayout::Linear },
+                    &es_program, &ps_program, es.len() as u32, ps.len() as u32, 4)?;
+                Ok((buffer, sync, state))
+            })();
+            let (buffer, sync, state) = match prepared {
+                Ok(value) => value,
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("{error}") }
+            };
+            let mut ib = Ib::new(true);
+            preamble_gfx12(&mut ib, code.va, code.va + 0x8000, ring.va);
+            ib.acquire_inv();
+            state.emit(&mut ib);
+            ib.draw_auto(4, 1);
+            flush_cb_gfx12(&mut ib);
+            ib.release(label.va, Some(number), false, true);
+            let ticket = vm.with_bo_list_plus(&[buffer.kms], || {}, |list| q.submit(&mut ib, &[(sync.handle, lease.ready.1)], list)).unwrap().unwrap();
+            assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap());
+            assert_eq!(label.read_u64(0), number);
+            assert!(dev.new_fault().is_none());
+            let completion = unsafe { OwnedFd::from_raw_fd(q.handle().export_fd().unwrap()) };
+            assert_eq!(native_wrote(lease, completion, ticket.seq).unwrap(), NativeWriteOutcome::Current);
+            native_colour_snapshot(target).unwrap()
+        };
+        let first = draw_native(1);
+        assert_eq!(first, reference);
+        native_colour_restore(target, &original).unwrap();
+
+        // Actual stock Vulkan graphics draw using the reference SPIR-V in
+        // the very same cached image, not a byte upload or a different image.
+        let vkd = &c.device;
+        let shader = |file| unsafe {
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(load(file))).unwrap();
+            vkd.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).unwrap()
+        };
+        let vs = shader("DES8917_STOCK_VERT");
+        let fs = shader("DES8917_STOCK_FRAG");
+        let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main")];
+        let layout = unsafe { vkd.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+        let formats = [vk::Format::R16G16B16A16_SFLOAT];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let viewport = [vk::Viewport { x: 0.0, y: 540.0, width: 1920.0, height: -540.0, min_depth: 0.0, max_depth: 1.0 }];
+        let full = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 1920, height: 540 } };
+        let scissors = [full];
+        let blend = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let pipe = unsafe { vkd.create_graphics_pipelines(vk::PipelineCache::null(), &[vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages).layout(layout).push_next(&mut rendering)
+            .vertex_input_state(&vk::PipelineVertexInputStateCreateInfo::default())
+            .input_assembly_state(&vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP))
+            .viewport_state(&vk::PipelineViewportStateCreateInfo::default().viewports(&viewport).scissors(&scissors))
+            .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0))
+            .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1))
+            .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend))], None) }.unwrap()[0];
+        let mut guard = native_colour_verify_guard(target).unwrap();
+        let im = guard.as_mut().unwrap();
+        // The normal translated attachment lookup must select this very image.
+        // Native verification keeps its original token across that lookup.
+        let translated_target = im.target(&surface).unwrap();
+        assert_eq!(translated_target.key, target.key);
+        assert_eq!(translated_target.image, target.image);
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(formats[0]).subresource_range(range), None) }.unwrap();
+        im.one_shot(|cmd| unsafe {
+            let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[before], &[], &[]);
+            let attachments = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+            vkd.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(full).layer_count(1).color_attachments(&attachments));
+            vkd.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            vkd.cmd_draw(cmd, 4, 1, 0, 0);
+            vkd.cmd_end_rendering(cmd);
+            let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        });
+        native_colour_verify_complete(target, im.map[&target.key].span).unwrap();
+        assert_eq!(im.map[&target.key].mem.export_id(), Some(target.backing_id()));
+        assert!(dev.new_fault().is_none());
+        unsafe { vkd.destroy_image_view(view, None); vkd.destroy_pipeline(pipe, None); vkd.destroy_pipeline_layout(layout, None); vkd.destroy_shader_module(vs, None); vkd.destroy_shader_module(fs, None); }
+        drop(guard);
+        assert_eq!(native_colour_snapshot(target).unwrap(), reference);
+        // Exercise the exact export at the previous failure point, before a
+        // restore can update any target bookkeeping. This lease sends no work.
+        let probe = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(probe.backing.id, target.backing_id());
+        unsafe { probe.cancel() }.unwrap();
+        native_colour_restore(target, &original).unwrap();
+        let second = draw_native(2);
+        assert_eq!(second, first);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        eprintln!("same exact backing {}: two native draws and intervening stock Vulkan draw all {} bytes identical, original restored", target.backing_id(), reference.len());
     }
 
     #[test]

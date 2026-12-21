@@ -302,7 +302,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             } else {
                 (ctx(0x28040) & 3 != 0 || ctx(0x28044) & 1 != 0) && ctx(0x28800) & 3 != 0
             };
-            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index };
+            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, colour_target: None };
             drop(g);
             if replace() {
                 return Some(d);
