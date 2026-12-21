@@ -758,7 +758,7 @@ fn run() -> Result<(), String> {
             let [kernel_read_shorts, kernel_read_eof, kernel_read_errors] = mem::KERNEL_READ_STATUS.each_ref().map(|v| v.load(Relaxed));
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
-                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
+                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), crate::remapgate::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), crate::remapgate::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
             gpu::backend::metal::log_status("work status");
             // The player's position (the gameplay camera's copy, while it takes stick input
@@ -854,8 +854,8 @@ pub fn play_counters() -> Vec<(&'static str, u64)> {
     let [pb_hits, pb_refused, pb_missing, pb_source_calls, pb_source_ns, pb_active] = gpu::pcache::play_counters();
     let [ww_samples, ww_mapping_ns, ww_lock_ns, ww_work_ns, ww_regions, ww_journal, ww_writers] = platform::write_watch::detail();
     let [texture_zero_parts, texture_missing_parts, texture_gpu_upload_bytes, texture_upload_ns, texture_remaps] = gpu::images::play_counters();
-    let rs = gpu::resident::REMAP_STATS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
-    let aw = gpu::resident::ARM_WAITS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let rs = crate::remapgate::REMAP_STATS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let aw = crate::remapgate::ARM_WAITS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
     vec![("fg_generated", fg_generated), ("fg_dispatches", fg_dispatches), ("fg_ns", fg_ns), ("fg_pace_ns", fg_pace_ns), ("fg_retired", fg_retired),
         ("fg_pool_deferred", fg_pool_deferred), ("fg_failed", fg_failed), ("pb_hits", pb_hits), ("pb_refused", pb_refused), ("pb_missing", pb_missing),
         ("pb_source_calls", pb_source_calls), ("pb_source_ns", pb_source_ns), ("pb_active", pb_active), ("ww_samples", ww_samples),
@@ -864,8 +864,8 @@ pub fn play_counters() -> Vec<(&'static str, u64)> {
         ("texture_gpu_upload_bytes", texture_gpu_upload_bytes), ("texture_upload_ns", texture_upload_ns), ("texture_remaps", texture_remaps),
         ("remaps", rs[0]), ("remap_held_us", rs[1]), ("remap_wait_us", rs[2]), ("remap_max_us", rs[3]),
         ("arm_waits", aw[0]), ("arm_wait_us", aw[1]), ("arm_wait_max_us", aw[2]),
-        ("arm_waits_all", gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed)),
-        ("arm_wait_all_us", gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed))]
+        ("arm_waits_all", crate::remapgate::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed)),
+        ("arm_wait_all_us", crate::remapgate::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed))]
 }
 
 /// A few of the "Linux heartbeat:" counters (the RPC server's `status`).

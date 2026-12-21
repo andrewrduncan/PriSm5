@@ -91,7 +91,7 @@ fn record_mapping_event(event: impl FnOnce() -> RecordedEvent) {
 
 impl VmObserver for RuntimeVmObserver {
     #[cfg(unix)]
-    type ChangeGuard = crate::gpu::resident::RemapGuard;
+    type ChangeGuard = crate::remapgate::RemapGuard;
     #[cfg(windows)]
     type ChangeGuard = parking_lot::RwLockWriteGuard<'static, ()>;
 
@@ -106,7 +106,7 @@ impl VmObserver for RuntimeVmObserver {
 
     #[track_caller]
     fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
-        let guard = crate::gpu::resident::remap_guard_for(base, len);
+        let guard = crate::remapgate::remap_guard_for(base, len);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::before_remap(base, len);
         guard
