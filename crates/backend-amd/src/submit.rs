@@ -237,10 +237,33 @@ impl Queues {
     /// As `submit_with_initial_cache`, the list's first kernel submission waiting GPU-side for
     /// `after` (syncobj handle, timeline point), syncobjs of other APIs included.
     pub fn submit_after(&self, q: QueueId, list: &[Entry], cache: CacheInvalidate, after: &[(u32, u64)]) -> Result<Ticket, QueueError> {
+        self.submit_after_inner(q, list, cache, after, None, &mut false)
+    }
+
+    /// Composite supplies all guest spans, including any memory-backed PM4
+    /// operations. An outer error is safe to fall back from before the first ioctl.
+    pub(crate) fn submit_after_access(
+        &self, q: QueueId, list: &[Entry], cache: CacheInvalidate,
+        after: &[(u32, u64)], spans: &[(u64, u64)],
+    ) -> Result<Result<Ticket, QueueError>, String> {
+        let mut published = false;
+        let result = self.submit_after_inner(q, list, cache, after, Some(spans), &mut published);
+        match result {
+            Err(QueueError::Submit(reason)) if !published => Err(reason),
+            result => Ok(result),
+        }
+    }
+
+    fn submit_after_inner(
+        &self, q: QueueId, list: &[Entry], cache: CacheInvalidate, after: &[(u32, u64)],
+        spans: Option<&[(u64, u64)]>, published: &mut bool,
+    ) -> Result<Ticket, QueueError> {
         let s = &self.s;
         let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
         let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
         let mut queue = lane.q.lock().unwrap();
+        let access_list = spans.map(|spans| s.vm.prepare_access_bo_list(spans, &[], false))
+            .transpose().map_err(QueueError::Submit)?;
         let fresh = |gfx12| {
             let mut ib = Ib::new(gfx12);
             ib.acquire_inv();
@@ -251,12 +274,20 @@ impl Queues {
         let mut body = false;
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = after.to_vec();
-        let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
+        let mut flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
             let r = queue.reserve(ib)?;
             let next = queue.submitted() + 1;
-            let t = s.vm.with_bo_list(|| lane.submitted.store(next, Ordering::Release), |l| queue.submit_reserved(r, waits, l)).map_err(QueueError::Submit)??;
+            let publish = || {
+                lane.submitted.store(next, Ordering::Release);
+                *published = true;
+            };
+            let submit = |handle| queue.submit_reserved(r, waits, handle);
+            let t = match &access_list {
+                Some(list) => s.vm.with_prepared_access_bo_list(list, publish, submit),
+                None => s.vm.with_bo_list(publish, submit).map_err(QueueError::Submit)?,
+            }?;
             debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {

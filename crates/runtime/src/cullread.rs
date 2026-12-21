@@ -96,8 +96,12 @@ static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // The generated fast path can compare only Vulkan's global completion word.
 // Once native raw writes are possible, always take the full ticket-set path.
 pub fn native_raw_submitted() {
-    ARRAY.store(u64::MAX, Ordering::Release);
-    ARRAY_SEQ.store(u64::MAX, Ordering::Release);
+    // MAX is outside guest memory, so the generated address comparison
+    // always goes to read_wait even if a concurrent first read resets
+    // ARRAY_SEQ. ARRAY itself is initialized only from zero.
+    if ARRAY.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+        ARRAY_SEQ.store(u64::MAX, Ordering::Release);
+    }
 }
 
 fn pending(base: u64, size: u64) -> Option<gpu_backend::TicketSet> {
@@ -123,7 +127,7 @@ fn wait_writers(tickets: &gpu_backend::TicketSet) -> bool {
 #[inline]
 pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
     let a = ARRAY.load(Ordering::Relaxed);
-    if a != 0 && writes.overlaps(a, ARRAY_BYTES) {
+    if a != 0 && a != u64::MAX && writes.overlaps(a, ARRAY_BYTES) {
         ARRAY_SEQ.fetch_max(seq, Ordering::AcqRel);
     }
 }

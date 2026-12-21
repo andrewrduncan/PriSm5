@@ -19070,6 +19070,15 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        // A memo hit can bypass FE2's page-level pending-native check.
+        // Let the shared import path bind instead, once the caller has proved
+        // its native GPU wait and released any dirty mirror contents.
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Placement);
         if place_census_on() && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return self.fe2_place_census(base, size, written);
@@ -20098,6 +20107,12 @@ impl Exec {
     }
 
     fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let page = super::resident::PAGE;
+        let lo = base & !(page - 1);
+        let hi = base.checked_add(size)?.checked_add(page - 1)? & !(page - 1);
+        if super::backend::pending_raw_write(lo, hi - lo) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
         use super::resident as res;
         let (mbuf, _) = res::mirror()?;
@@ -20604,6 +20619,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // The prologue may run on a queue outside the native-to-Vulkan
+        // dependency. Refuse even alignment padding and memoized copies.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let Some(&(buf, at)) = self.pres.get(&(base, size)) {
             PRE_REUSED.fetch_add(1, Ordering::Relaxed);
             PreClock::set(&mut clk, 1);
@@ -23822,6 +23842,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // CPU snapshots, including memo hits, cannot use an outstanding GPU
+        // write. The snapshot also copies alignment padding around the range.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));

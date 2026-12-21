@@ -6006,6 +6006,32 @@ pub fn native_image_ranges_conflict(ranges: &[(u64, u64)]) -> bool { lease::plan
 pub fn native_image_buffer_writes_conflict(ranges: &[(u64, u64)]) -> bool { lease::buffer_writes_conflict(ranges) }
 
 
+/// F23 recorder admission. The permit must cover every declared translated
+/// image plane and guest-buffer access before any cache memo is consulted.
+/// Pass None for an undeclared access. Refusal defers recording outside all
+/// cache/queue locks, and the permit lasts until its recorded batch is submitted
+/// or abandoned. This is not a mapping ticket or a GPU completion receipt.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) struct ImageRecordingPermit(lease::RecordingPermit);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn try_image_recording_permit(ranges: Option<&[(u64, u64)]>) -> Option<ImageRecordingPermit> {
+    Some(ImageRecordingPermit(lease::RecordingPermit::new(ranges)?))
+}
+
+/// Mapping writers query this while checking whether a VA can be changed.
+#[cfg(target_os = "linux")]
+pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
+    lease::pending_mapping_tickets(base, size)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> { lease::mapping_ticket_ranges(ticket) }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_tickets_active() -> bool { lease::any() }
+
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil
 /// offset, when present, comes from two actual same-image RADV view descriptor addresses.
 /// The native importer must also verify the BO's Z_X/plain depth metadata before submission.

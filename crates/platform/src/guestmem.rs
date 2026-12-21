@@ -360,10 +360,14 @@ impl MappingTable {
                 self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
             }
         }
-        // Return virtual ranges of released physical memory for the caller to unmap.
-        self
-            .vmas
-            .values()
+        self.direct_release_ranges(start, len)
+    }
+
+    /// Virtual aliases of a physical range that dmem_release will unmap.
+    /// A caller can use this before changing the table to retire GPU users.
+    pub fn direct_release_ranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        self.vmas.values()
             .filter(|v| v.kind == VmaKind::Direct && v.phys < end && start < v.phys + v.size)
             .map(|v| {
                 let s = v.start + start.saturating_sub(v.phys);
@@ -571,6 +575,27 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
             at += count;
         }
         Some(runs)
+    }
+
+    /// Every byte has section backing and is reachable at only its given VA.
+    /// Even an alias inside the requested interval invalidates this proof.
+    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
+        let Some(runs) = self.phys_run(base, len) else { return false; };
+        let mut expected = base;
+        for (section, offset, size) in runs {
+            let Some(end) = offset.checked_add(size) else { return false; };
+            for mapping in self.table.vmas.values() {
+                let Some((other, backing)) = section_backing(&self.hooks, mapping) else { continue; };
+                if section != other { continue; }
+                let Some(backing_end) = backing.checked_add(mapping.size) else { return false; };
+                let start = offset.max(backing);
+                if start < end.min(backing_end) && mapping.start + (start - backing) != expected + (start - offset) {
+                    return false;
+                }
+            }
+            expected += size;
+        }
+        true
     }
 
     pub fn rg_update(&self, start: u64, end: u64) {
@@ -1106,6 +1131,10 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
     #[inline]
     pub fn phys_run(&self, base: u64, len: u64) -> Option<Vec<(crate::sections::Sec, u64, u64)>> {
         self.0.phys_run(base, len)
+    }
+
+    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
+        self.0.has_unique_section_backing(base, len)
     }
 
     #[inline]
