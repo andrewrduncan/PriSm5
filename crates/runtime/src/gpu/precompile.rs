@@ -646,8 +646,11 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     use super::shaders::PrebuildTranslation;
 
     super::trcache::open_prebuild(store)?;
-    super::hal::init()?;
-    super::fixedva::init();
+    // Normal GPU setup creates the mirror before settling the fixed addresses
+    // that participate in the live translation key.
+    if !super::exec::enabled() {
+        return Err("--prebuild-translations requires GPU execution to be enabled".into());
+    }
 
     let began = std::time::Instant::now();
     let mut work = exact_work();
