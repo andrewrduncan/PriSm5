@@ -124,6 +124,7 @@ impl Gfx12Backing {
 struct Gfx12ColourShadow {
     buffer: GpuBuf,
     rendered: bool,
+    logged_sample: bool,
 }
 
 fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Option<(u64, u32, u32)> {
@@ -132,7 +133,8 @@ fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Opt
     // Single-layer RGBA16F with a 256-byte aligned linear pitch. The raster and sampler
     // can share these rows. Compressed guest data and metadata are never bound.
     (colour.base != 0 && colour.view == 0 && colour.info & !(1 << 28) == 0x0004_0730
-        && width % 32 == 0 && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0
+        && colour.attrib & (31 << 12) == 0 && colour.attrib2 >> 28 == 0
+        && colour.attrib3 & 0x1fff == 0 && width % 32 == 0 && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0
             || colour.attrib3 >> 14 & 31 != 0))
         .then_some((colour.base, width, height))
 }
@@ -472,8 +474,11 @@ impl NativeBackend {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let bytes = u64::from(width) * u64::from(height) * 8;
                 let buffer = GpuBuf::shader_data(&self.dev, bytes, false)?;
+                // The first draw may blend. Clear the newly allocated backing before binding it.
+                // SAFETY: the CPU mapping has no other users and has not been submitted.
+                unsafe { buffer.cpu.write_bytes(0, buffer.size as usize) };
                 gfx12_state::warn_bringup(format!("binding owned linear RGBA16F for colour target {:#x}", key.0));
-                entry.insert(Gfx12ColourShadow { buffer, rendered: false })
+                entry.insert(Gfx12ColourShadow { buffer, rendered: false, logged_sample: false })
             }
         };
         Ok(ColorTarget { va: shadow.buffer.va, width, height, layout: ColorLayout::Linear })
@@ -487,13 +492,19 @@ impl NativeBackend {
             return None;
         }
         let (width, height) = texture.dimensions();
-        let shadows = self.graphics.gfx12_colours.lock().unwrap();
-        let shadow = shadows.get(&(texture.base(), width, height)).filter(|shadow| shadow.rendered)?;
-        graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let shadow = shadows.get_mut(&(texture.base(), width, height)).filter(|shadow| shadow.rendered)?;
+        let descriptor = graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
             va: shadow.buffer.va, size: shadow.buffer.size, width, height,
             row_pitch: u64::from(width) * 8, modifier: 0,
             format: graphics::HostImageFormat::Rgba16Float, dst_sel: (words[3] & 4095) as u16,
-        })
+        })?;
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        if !shadow.logged_sample && *TRACE.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display")) {
+            shadow.logged_sample = true;
+            eprintln!("gfx1201 sampled colour {:#x} from owned linear backing ({width}x{height})", texture.base());
+        }
+        Some(descriptor)
     }
 
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
