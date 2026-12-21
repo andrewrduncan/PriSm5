@@ -5513,6 +5513,26 @@ fn native_sample_colour_current(img: &Image) -> bool {
         && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export || c.sampled_export_gfx12 && k.width == 1920 && k.height == 540)
 }
 
+/// Storage binding generations cannot order a backing that was also written
+/// by an attachment, copy, clear or guest overwrite.
+#[cfg(target_os = "linux")]
+fn native_storage_generation(img: &Image) -> bool {
+    img.gpu_written && !img.overwritten && img.source.is_none() && img.write_gen != 0
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
+        && !is_depth(img.key.format) && !img.unsequenced_write
+}
+
+#[cfg(target_os = "linux")]
+fn native_overlap_ordered(sample: &Image, other: &Image) -> bool {
+    native_storage_generation(sample) && native_storage_generation(other)
+        && sample.image != other.image && sample.write_gen > other.write_gen
+        // A mixed initialized/stored mip chain is safe to sample directly, but
+        // its latest binding does not prove every sampled mip newer than an alias.
+        && sample.mip_gens.len() == sample.key.levels as usize
+        && sample.mip_gens.iter().all(|&generation| generation == sample.write_gen)
+}
+
 #[cfg(target_os = "linux")]
 fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -5912,18 +5932,12 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
             // Storage generations do not order attachment writes. Refuse if either
             // allocation has ever been bound as an attachment, or if the preceding
             // batch has unfinished work. The held cache guard excludes live leases.
-            let storage_generation = |img: &Image| -> bool {
-                img.gpu_written && !img.overwritten && img.source.is_none() && img.write_gen != 0
-                    && img.mip_gens.iter().max() == Some(&img.write_gen)
-                    && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
-                    && !is_depth(img.key.format) && !img.unsequenced_write
-            };
             if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
-            if sample.depth.is_some() || sample.source.is_some() || !storage_generation(tex)
+            if sample.depth.is_some() || sample.source.is_some() || !native_storage_generation(tex)
                 || im.lookup(&requested, false).map(|(key, _)| key) != Some(sample.key)
                 || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
                     && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
-                        || i.gpu_written && (!storage_generation(i) || i.image == tex.image || i.write_gen >= tex.write_gen))) {
+                        || i.gpu_written && !native_overlap_ordered(tex, i))) {
                 static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.span.max(other.bytes), other.write_gen, other.unsequenced_write);
@@ -15266,6 +15280,32 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 #[cfg(all(test, target_os = "linux"))]
 mod export_lease_tests {
     use super::*;
+
+    #[test]
+    fn unordered_native_writes_prevent_overlap_admission() {
+        use ash::vk::Handle;
+        let image = |handle, generation| Image {
+            image: hal::Image::from_raw(handle), key: ImageKey { base: 0, format: hal::Format::R8G8_UNORM, width: 160, height: 90, layers: 1, levels: 1, ty3d: false, cube: false },
+            views: Default::default(), gpu_written: true, source: None, hashes: None, checked_frame: 0,
+            write_gen: generation, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: vec![generation], span: 65536, layout: None, overwritten: false, writer: 0,
+            source_gen: None, native_source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 36864, used: UseStamp::new(0),
+        };
+        let mut sampled = image(1, 10);
+        let mut older = image(2, 9);
+        assert!(native_overlap_ordered(&sampled, &older));
+        assert!(!native_overlap_ordered(&older, &sampled));
+        sampled.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.unsequenced_write = false;
+        older.unsequenced_write = true;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        older.unsequenced_write = false;
+        sampled.key.levels = 4;
+        assert!(!native_overlap_ordered(&sampled, &older));
+        sampled.key.levels = 1;
+        sampled.image = older.image;
+        assert!(!native_overlap_ordered(&sampled, &older));
+    }
 
     fn prepare() -> u64 {
         crate::hle::kernel::time::init();
