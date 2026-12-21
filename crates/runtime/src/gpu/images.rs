@@ -7517,6 +7517,74 @@ fn collect_native_draw_images(
         sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap })
 }
 
+/// One native draw's plain image tokens and complete raw access set, as
+/// supplied by Composite after independent draw admission.
+#[cfg(target_os = "linux")]
+pub(crate) struct NativePieceDrawImages<'a> {
+    pub colors: &'a [PreparedNativeColourTarget],
+    pub samples: &'a [PreparedNativeSample],
+    pub storage: &'a [PreparedNativeStorage],
+    pub depth: Option<&'a PreparedNativeDepthTarget>,
+    pub reads: &'a [(u64, u64)],
+    pub writes: &'a [(u64, u64)],
+}
+
+#[cfg(target_os = "linux")]
+struct NativePieceImagePlan {
+    draws: Vec<NativeDrawImagePlan>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    footprint: lease::Footprint,
+    written: Vec<ImageKey>,
+}
+
+/// Collect a piece's independently checked draw descriptors under the final
+/// cache/mapping exclusion. One whole-image release is prepared per backing.
+/// The eventual exporter also needs the live recorder permit and real native
+/// queue ticket protocol before it can transfer any ownership.
+#[cfg(target_os = "linux")]
+fn collect_native_piece_locked(
+    c: &super::vk::Ctx, im: &mut Images, mapping: &crate::mem::MappingRead,
+    draws: &[NativePieceDrawImages<'_>], point: u64, repage: u64,
+) -> Result<NativePieceImagePlan, &'static str> {
+    if draws.is_empty() || !c.image_export || c.compute.is_some() || super::vk::image_export::active()
+        || super::exec::next_seq().saturating_sub(1) != point || !super::exec::queued_image_handoff_ready(point) {
+        return Err("native piece not ready");
+    }
+    let mut piece = NativePieceImages::default();
+    for draw in draws {
+        let reads = draw.samples.iter().map(PreparedNativeSample::image_use).collect::<Vec<_>>();
+        let writes = draw.colors.iter().map(PreparedNativeColourTarget::image_use)
+            .chain(draw.storage.iter().map(PreparedNativeStorage::image_use))
+            .chain(draw.depth.map(|depth| depth.image_use.clone())).collect::<Vec<_>>();
+        piece.append_draw(&reads, &writes, draw.reads, draw.writes)?;
+    }
+    let footprint = piece.validated_footprint(im, mapping)?;
+    let mut plans = Vec::with_capacity(draws.len());
+    let mut ranges: Vec<super::vk::image_export::ExternalRange> = Vec::new();
+    for draw in draws {
+        // Every per-draw check runs before merging the ownership ranges.
+        // The original view order stays in its draw's descriptor plan.
+        let plan = collect_native_draw_images(c, im, &NativeColourTargets::Exact(draw.colors), draw.samples, draw.storage,
+            draw.depth.map(|depth| depth.request), Some(point), point, repage, false, false, None)?;
+        for range in &plan.ranges {
+            if let Some(prior) = ranges.iter_mut().find(|prior| prior.image == range.image) {
+                if prior.levels != range.levels || prior.layers != range.layers {
+                    return Err("piece has incompatible external image ranges");
+                }
+                prior.aspects |= range.aspects;
+            } else {
+                ranges.push(super::vk::image_export::ExternalRange { image: range.image, levels: range.levels,
+                    layers: range.layers, aspects: range.aspects });
+            }
+        }
+        plans.push(plan);
+    }
+    if ranges.len() != footprint.images.len() || ranges.iter().any(|range| !footprint.images.contains(&range.image)) {
+        return Err("piece descriptor plan and ownership footprint differ");
+    }
+    Ok(NativePieceImagePlan { draws: plans, ranges, footprint, written: piece.written_keys().collect() })
+}
+
 #[cfg(target_os = "linux")]
 struct StorageExports {
     backings: Vec<super::vk::image_export::SampledBacking>,
