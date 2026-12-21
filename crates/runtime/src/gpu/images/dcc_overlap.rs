@@ -164,8 +164,8 @@ fn owner_states(im: &Images, target: PreparedNativeColourTarget, extents: &[Nati
 /// presumed siblings. Ordinary DCC admission remains strict.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_dcc_overlap(s: &Surface, guest_span: u64, metadata_extents: &[NativeDccMetadataExtent]) -> Result<PreparedNativeDccOverlap, &'static str> {
-    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() || reserved_surface(s) { return Err("target export disabled or busy"); }
+    let c = crate::gpu::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || crate::gpu::vk::image_export::active() || reserved_surface(s) { return Err("target export disabled or busy"); }
     let mut extents = metadata_extents.to_vec();
     extents.sort_by_key(|m| m.base);
     if extents.iter().any(|m| m.base == 0 || m.span == 0 || m.base.checked_add(m.span).is_none()) || extents.windows(2).any(|p| p[0].base == p[1].base) {
