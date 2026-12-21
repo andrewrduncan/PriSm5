@@ -16,7 +16,7 @@
 //! nothing is written). `DS_NATIVE_STORE_VERIFY=1` independently lifts every hit and
 //! refuses and quarantines a mismatch in code, VGPR requirements or graphics ABI metadata.
 
-use super::aco::{AttributeRing, Lifted};
+use super::{AttributeRing, Lifted};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
