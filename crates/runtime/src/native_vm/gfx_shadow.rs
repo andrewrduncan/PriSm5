@@ -401,7 +401,7 @@ pub fn queued_wanted() -> bool {
 /// DS_NATIVE_GFX_VERIFY=N: the first N replacement candidates of each (ES, PS) pair run
 /// natively into a copy, the image is restored, the translated draw runs, and the two results
 /// are compared byte for byte (`verify_after`).
-fn verify_n() -> u32 {
+pub(super) fn verify_n() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
@@ -1092,6 +1092,16 @@ fn replace_with_expected_backing(d: DrawIn, expected_backing: Option<u64>) -> bo
     }
 }
 
+/// The combined diagnostic may hold an image lease while the compute VM has
+/// pending updates. Refuse the draw instead of waiting on the VM worker.
+fn with_replacement_bo_list<T>(m: &Mirror, kms: &[u32], submit: impl FnOnce(u32) -> T) -> Result<T, String> {
+    if m.owns_mappings {
+        m.vm.with_bo_list_plus(kms, || {}, submit)
+    } else {
+        m.vm.try_with_bo_list_plus(kms, || {}, submit)
+    }
+}
+
 /// The draw's depth (and stencil) planes as MEM's request: complete guest spans, mapped.
 fn depth_request(d: &DrawIn, mapping: &crate::mem::MappingRead) -> Result<Option<crate::gpu::images::NativeDepthRequest>, String> {
     use crate::gpu::{images, tiling};
@@ -1395,7 +1405,7 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     ib.release(sh.label.va, Some(n), false, true);
     let waits = [(sync.handle, lease.ready.1)];
     let kms: Vec<u32> = bufs.iter().map(|b| b.kms).chain(sampled.iter().map(|b| b.kms)).collect();
-    let submit = match m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+    let submit = match with_replacement_bo_list(m, &kms, |l| sh.q.submit(&mut ib, &waits, l)) {
         Ok(submit) => submit,
         Err(e) => {
             unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling group lease: {why}"))?;
@@ -1414,8 +1424,9 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let (fd, point) = match submitted {
         Ok(done) => done,
         Err(e) => {
-            // Possibly submitted: keep the imports alive; the unfinished lease loses the device.
-            std::mem::forget((bufs, sync, sampled));
+            // Possibly submitted: publish loss before releasing the live mapping.
+            crate::gpu::exec::lose_device();
+            std::mem::forget((bufs, sync, sampled, mapping));
             return Err(e);
         }
     };
@@ -1761,7 +1772,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // Mapping exclusion extends through completion, so no release can sample
     // the GFX ticket until it is published below.
     let kms: Vec<u32> = std::iter::once(buf.kms).chain(sampled.iter().map(|b| b.kms)).collect();
-    let submit = match m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+    let submit = match with_replacement_bo_list(m, &kms, |l| sh.q.submit(&mut ib, &waits, l)) {
         Ok(submit) => submit,
         Err(e) => {
             // BO list creation failed before the submit callback.
@@ -1803,9 +1814,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let (fd, point) = match submitted {
         Ok(done) => done,
         Err(e) => {
-            // The submission may have reached the kernel. Keep its mappings
-            // alive until process exit; dropping the unfinished lease stops Vulkan.
-            std::mem::forget((buf, sync, sampled));
+            // The submission may have reached the kernel. Publish loss first.
+            crate::gpu::exec::lose_device();
+            std::mem::forget((buf, sync, sampled, mapping));
             return Err(e);
         }
     };
