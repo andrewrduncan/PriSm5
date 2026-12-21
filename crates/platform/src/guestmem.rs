@@ -556,12 +556,13 @@ impl SectionSpans {
         }));
     }
 
-    fn unique(&self, offset: u64, end: u64, expected: u64) -> bool {
-        if self.overflow {
-            return false;
-        }
+    fn overlapping(&self, offset: u64, end: u64) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         let first = self.prefix_end.partition_point(|&prefix| prefix <= offset);
-        self.spans[first..].iter().take_while(|&&(start, _, _)| start < end).all(|&(start, span_end, va)| {
+        self.spans[first..].iter().take_while(move |&&(start, _, _)| start < end).copied()
+    }
+
+    fn unique(&self, offset: u64, end: u64, expected: u64) -> bool {
+        !self.overflow && self.overlapping(offset, end).all(|(start, span_end, va)| {
             let overlap = offset.max(start);
             overlap >= end.min(span_end) || va + (overlap - start) == expected + (overlap - offset)
         })
@@ -624,14 +625,8 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         Some(runs)
     }
 
-    /// Every byte has section backing and is reachable at only its given VA.
-    /// Even an alias inside the requested interval invalidates this proof.
-    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
-        let Some(runs) = self.phys_run(base, len) else { return false; };
-        if runs.is_empty() {
-            return true;
-        }
-        let index = self.section_spans.get().or_else(|| {
+    fn section_spans(&self) -> Option<&[SectionSpans; 2]> {
+        self.section_spans.get().or_else(|| {
             let _build = self.building_section_spans.try_lock()?;
             Some(self.section_spans.get_or_init(|| {
                 let mut index: [SectionSpans; 2] = Default::default();
@@ -647,7 +642,17 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
                 index.iter_mut().for_each(SectionSpans::finish);
                 index
             }))
-        });
+        })
+    }
+
+    /// Every byte has section backing and is reachable at only its given VA.
+    /// Even an alias inside the requested interval invalidates this proof.
+    pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
+        let Some(runs) = self.phys_run(base, len) else { return false; };
+        if runs.is_empty() {
+            return true;
+        }
+        let index = self.section_spans();
         let mut expected = base;
         for (section, offset, size) in runs {
             let Some(end) = offset.checked_add(size) else { return false; };
@@ -669,6 +674,44 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
             expected += size;
         }
         true
+    }
+
+    fn physical_aliases(&self, ranges: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+        let mut runs = Vec::new();
+        for &(base, size) in ranges {
+            runs.extend(self.phys_run(base, size)?);
+        }
+        if runs.is_empty() { return Some(Vec::new()); }
+        let index = self.section_spans();
+        let mut aliases = Vec::new();
+        for (section, offset, size) in runs {
+            let end = offset.checked_add(size)?;
+            let mut add = |start, span_end, va: u64| {
+                let overlap_start = offset.max(start);
+                let overlap_end = end.min(span_end);
+                if overlap_start < overlap_end {
+                    aliases.push((va.checked_add(overlap_start - start)?, overlap_end - overlap_start));
+                }
+                Some(())
+            };
+            if let Some(index) = index {
+                let spans = &index[section_index(section)];
+                if spans.overflow { return None; }
+                for (start, span_end, va) in spans.overlapping(offset, end) {
+                    add(start, span_end, va)?;
+                }
+            } else {
+                for mapping in self.table.vmas.values() {
+                    let Some((other, start)) = section_backing(&self.hooks, mapping) else { continue; };
+                    if section == other {
+                        add(start, start.checked_add(mapping.size)?, mapping.start)?;
+                    }
+                }
+            }
+        }
+        aliases.sort_unstable();
+        aliases.dedup();
+        Some(aliases)
     }
 
     pub fn rg_update(&self, start: u64, end: u64) {
@@ -1233,6 +1276,12 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
 
     pub fn has_unique_section_backing(&self, base: u64, len: u64) -> bool {
         self.state().has_unique_section_backing(base, len)
+    }
+
+    /// Current virtual intervals reaching any of the same section bytes.
+    /// Includes the source ranges and refuses incomplete section backing.
+    pub fn physical_aliases(&self, ranges: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+        self.state().physical_aliases(ranges)
     }
 
     #[inline]
