@@ -321,7 +321,10 @@ impl NativeBackend {
         let views: Vec<(usize, [u32; 8], bool)> = program.image_slots().iter()
             .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
             .collect::<Result<_, String>>()?;
-        let (va, slots) = self.table_for(&views, program.table_slots())?;
+        let t0 = Instant::now();
+        let table = self.table_for(&views, program.table_slots());
+        super::time("table: views (shadows)", t0.elapsed());
+        let (va, slots) = table?;
         let mut d = Dispatch {
             code_va: code_base,
             rsrc1,

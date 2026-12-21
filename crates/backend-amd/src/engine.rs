@@ -494,7 +494,10 @@ impl NativeBackend {
     fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u64), String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let info = plan_for(&self.code, self.host.as_ref(), launch)?;
+        let t0 = Instant::now();
+        let info = plan_for(&self.code, self.host.as_ref(), launch);
+        time("program: plan", t0.elapsed());
+        let info = info?;
         // A code snapshot also comes from guest memory. The host discovers the
         // extent while reading it; verify that complete extent before using the
         // analysis or placement. The caller excludes writer/mapping changes
@@ -509,7 +512,11 @@ impl NativeBackend {
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
         // Read the current descriptors even when code and rewrite class match.
-        let (descriptors, source_reads, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read)?;
+        let t0 = Instant::now();
+        let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read);
+        time("program: snapshot", t0.elapsed());
+        let (descriptors, source_reads, scalar_reads) = snap?;
+        let t_rest = Instant::now();
         let mut access = access(resources, &descriptors, &info.bounded_buffers);
         let scalar_unknown = scalar_reads.is_none();
         if let Some(scalar) = scalar_reads {
@@ -539,8 +546,10 @@ impl NativeBackend {
             }
         }
         let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        time("program: access+extents", t_rest.elapsed());
         let t_class = Instant::now();
         let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
+        time("program: class", t_class.elapsed());
         let elapsed = t_class.elapsed().as_micros() as u64;
         let key = (info.id, class?);
         {
@@ -715,12 +724,18 @@ impl NativeBackend {
                         };
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
-                        match self.dispatch_program(list, index, &mut None) {
+                        let t0 = Instant::now();
+                        let program = self.dispatch_program(list, index, &mut None);
+                        time(if program.is_ok() { "dispatch: program" } else { "dispatch: program (refused)" }, t0.elapsed());
+                        match program {
                             Ok(p) => p,
                             // Standalone: an image view the host cannot use in place goes
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
-                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"))?;
+                                let t0 = Instant::now();
+                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"));
+                                time(if item.is_ok() { "dispatch: table" } else { "dispatch: table (refused)" }, t0.elapsed());
+                                let item = item?;
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
