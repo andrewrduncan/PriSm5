@@ -131,10 +131,17 @@ impl Host for Guest {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
+        let flip_ticket = if ends_frame && super::flipvk::log_every() {
+            let last = list.work().len() - 1;
+            list.items().iter().filter(|&&(at, _)| at as usize == last)
+                .find_map(|&(_, item)| retire::flip_ticket(self.queue, item))
+        } else {
+            None
+        };
         self.last = Some(self.backend.submit(self.queue, list));
         if ends_frame {
             let n = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-            super::flipvk::flip(n);
+            super::flipvk::flip(n, flip_ticket);
             cp::note_flip_clock();
         }
         None

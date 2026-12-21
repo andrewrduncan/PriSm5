@@ -1432,6 +1432,9 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(e);
         }
     };
+    let witness = crate::gpu::flipvk::log_every().then(|| {
+        want.iter().zip(&lease.colors).map(|(target, color)| (target.1, color.backing.id)).collect::<Vec<_>>()
+    });
     // A lost mapping returns Err with the lease unfinished: its drop loses the device.
     if let Err(e) = lease.native_wrote(fd, point) {
         std::mem::forget((bufs, sync, sampled, mapping));
@@ -1442,6 +1445,11 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         return Err(e);
     }
     drop((bufs, sync, sampled, mapping));
+    if let Some(colors) = witness {
+        for (base, backing) in colors {
+            crate::info!("flipvk native handback: buffer {base:#x}, backing {backing}, queue point {point}");
+        }
+    }
     Ok(note)
 }
 
@@ -1823,6 +1831,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
     };
     let tp4 = Instant::now();
+    let backing = lease.backing.id;
     let outcome = match images::native_wrote(lease, fd, point) {
         Ok(o) => o,
         Err(e) => {
@@ -1835,10 +1844,13 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         return Err(e);
     }
     note_split([tp1 - tp0, tp2 - tp1, tp3 - tp2, tp4 - tp3, tp4.elapsed()]);
-    drop((buf, sync, sampled, mapping));
     if outcome != images::NativeWriteOutcome::Current {
         crate::gpu::exec::lose_device();
         return Err("STOP colour target remapped within guarded handoff".into());
+    }
+    drop((buf, sync, sampled, mapping));
+    if scratch.is_none() && crate::gpu::flipvk::log_every() {
+        crate::info!("flipvk native handback: buffer {base:#x}, backing {backing}, queue point {point}");
     }
     if let Some((save, native)) = scratch {
         let len = plane.1 as usize;

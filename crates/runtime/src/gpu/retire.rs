@@ -120,6 +120,15 @@ pub(super) fn adopt(queue: QueueId, item: u64) -> Option<Item> {
     SINK.get().map(|retire| Item { retire: retire.as_ref(), queue, seq: item })
 }
 
+/// Look up the reserved display ticket before the backend may retire the item.
+pub(super) fn flip_ticket(queue: QueueId, item: u64) -> Option<u64> {
+    let waiting = SINK.get()?.waiting.lock();
+    match waiting.get(&(queue, item))? {
+        Effect::Flip { ticket } => Some(*ticket),
+        Effect::Interrupt { .. } => None,
+    }
+}
+
 /// The front end's sink.
 pub fn sink() -> &'static Retire {
     SINK.get_or_init(|| {

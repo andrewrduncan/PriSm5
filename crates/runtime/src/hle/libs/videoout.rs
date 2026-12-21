@@ -482,14 +482,18 @@ fn vblank_thread() {
                 crate::gpu::FRAMES.store(p.flips(), std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.flips(), p.process_time);
                 latency::shown();
-                flipped = Some(p.flips());
+                flipped = Some((p.flips(), f.ticket));
                 FLIP_CV.notify_all();
             }
             if tick {
                 VBLANK_CV.notify_all();
             }
         }
-        if let Some(n) = flipped {
+        if let Some((n, ticket)) = flipped {
+            if crate::gpu::flipvk::log_every() {
+                let address = show.as_ref().map(|buffer| buffer.addr);
+                crate::info!("flipvk shown: flip {n}, videoout ticket {ticket}, buffer {address:#x?}");
+            }
             crate::framecap::shown(now);
             crate::gpu::timeline::flipped(n as u64);
             // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:

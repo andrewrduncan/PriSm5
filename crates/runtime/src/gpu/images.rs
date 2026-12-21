@@ -16720,7 +16720,7 @@ impl Images {
     /// size first (the title draws a display buffer at another size after
     /// it changes its display mode, and the larger image of the old size
     /// stays at the address, no longer drawn), else the largest.
-    pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(hal::Image, hal::Format, u32, u32)> {
+    pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(hal::Image, hal::Format, u32, u32, Option<u64>)> {
         #[cfg(target_os = "linux")]
         if lease::base_reserved(base) {
             crate::error!("presentation reached an externally owned image");
@@ -16741,7 +16741,7 @@ impl Images {
                 // Presented: in use even when not rendered again (a static
                 // screen flipped as it is), so never evicted meanwhile.
                 i.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
-                Some((i.image, i.key.format, i.key.width, i.key.height))
+                Some((i.image, i.key.format, i.key.width, i.key.height, i.mem.export_id()))
             })
     }
 

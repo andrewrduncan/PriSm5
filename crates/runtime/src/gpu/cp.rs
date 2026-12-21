@@ -9784,7 +9784,7 @@ impl Cp {
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-            super::flipvk::flip(n);
+            super::flipvk::flip(n, None);
             if super::capture::needs_boundary_sync(n) { self.sync(); }
             note_flip_clock();
             super::capture::on_flip(n);
@@ -9821,7 +9821,7 @@ impl Cp {
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-            super::flipvk::flip(n);
+            super::flipvk::flip(n, None);
             note_flip_clock();
             super::capture::on_flip(n);
         }

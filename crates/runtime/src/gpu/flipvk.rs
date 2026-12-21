@@ -66,7 +66,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { last: [0; KINDS.len()], programs: Vec::new(), flips: 0, zero: 0, zero_native: 0, min: None });
 
-fn log_every() -> bool {
+pub(crate) fn log_every() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_FLIP_VULKAN_LOG").as_deref() == Ok("1"))
 }
@@ -115,7 +115,7 @@ fn programs(p: &mut [(u64, u32)]) -> String {
 
 /// Guest flip `n` (at each `gpu::FRAMES` increment: in work-list mode when the flip-ending list
 /// is submitted, which is not the display flip; correlate through the flip's videoout ticket).
-pub(in crate::gpu) fn flip(n: u64) {
+pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
     let now = snapshot();
     let mut s = STATE.lock();
     let mut d = [0u64; KINDS.len()];
@@ -125,6 +125,9 @@ pub(in crate::gpu) fn flip(n: u64) {
     s.last = now;
     let mut progs = std::mem::take(&mut s.programs);
     s.flips += 1;
+    if log_every() {
+        crate::info!("flipvk PARTIAL ticket: boundary {}, gpu frame {n}, videoout ticket {ticket:?}", s.flips);
+    }
     let items = vulkan_items(&d);
     let [native_dispatches, native_draws] = [d[VULKAN_KINDS], d[VULKAN_KINDS + 1]];
     if items == 0 {
