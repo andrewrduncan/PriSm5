@@ -1804,7 +1804,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                      else
                         in->valu().opsel_lo[k] = bit;
                   } else if (!hi) {
-                     in->valu().opsel[k] = bit;
+                     /* LLVM's two-source VOP3 half-result spelling has
+                      * two source selectors followed by the destination
+                      * selector. ACO reserves slot 2 for SRC2 even when
+                      * absent, and stores the destination in slot 3. */
+                     unsigned slot = k;
+                     if (in->isVOP3() && no == 2 && nd == 1 &&
+                         type_bytes(ai.def_types[0], wave_size) == 2 && k == 2 && p[1] == ']')
+                        slot = 3;
+                     in->valu().opsel[slot] = bit;
                   }
                   p += 2;
                }
