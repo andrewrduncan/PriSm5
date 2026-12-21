@@ -258,6 +258,10 @@ impl GpuEdges {
         m.insert(q, s);
         Ok(s)
     }
+
+    fn native_wait_on_vulkan(&self, point: u64, main_submitted: u64) -> Option<(u32, u64)> {
+        (point <= main_submitted).then_some((self.vulkan_on_native, point))
+    }
 }
 
 pub struct Composite {
@@ -475,6 +479,18 @@ impl Composite {
         let _x = self.exclusion.lock();
         if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
             return Err(NativePieceError::Terminal(QueueError::Submit("device already lost".into())));
+        }
+        if !after.is_empty() {
+            let main_submitted = crate::gpu::exec::submitted_seq();
+            for &(handle, point) in after {
+                let published = self.gpu.as_ref()
+                    .and_then(|gpu| gpu.native_wait_on_vulkan(point, main_submitted));
+                if published != Some((handle, point)) {
+                    return Err(NativePieceError::Refused(format!(
+                        "unpublished Vulkan GPU wait at {point} (last main submission: {main_submitted}, timeline: {handle})"
+                    )));
+                }
+            }
         }
         // Composite's Vulkan work so far must be published (handed to the kernel), or
         // `pending_writer` would not see what it writes.
@@ -758,13 +774,14 @@ impl Composite {
                 // Vulkan's submitter may not have handed the batch to the kernel yet: wait for
                 // that (short), not for the batch to complete.
                 let t0 = Instant::now();
-                let mut submitted = crate::gpu::exec::submitted_seq() >= t.seq;
-                if !submitted {
-                    submitted = crate::gpu::exec::wait_submitted_for(t.seq, Duration::from_millis(50));
+                if crate::gpu::exec::submitted_seq() < t.seq {
+                    crate::gpu::exec::wait_submitted_for(t.seq, Duration::from_millis(50));
                     self.counts.submit_waits.fetch_add(1, Relaxed);
                     self.counts.submit_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
                 }
-                submitted.then(|| vec![(g.vulkan_on_native, t.seq)])
+                // The generic submission notification also advances for skipped jobs.
+                // The imported main timeline can only signal work actually submitted there.
+                g.native_wait_on_vulkan(t.seq, crate::gpu::exec::submitted_seq()).map(|wait| vec![wait])
             }
             Side::Vulkan => None,
         };
@@ -1253,6 +1270,26 @@ mod tests {
         EVENTS.lock().clear();
         assert!(c.submit_native(QueueId(0), &list(), &[]).is_ok());
         assert_eq!(*EVENTS.lock(), ["vulkan wait 9", "vulkan current 0x4000", "vulkan wait 9", "vulkan current 0x2000", "vulkan wait 9", "vulkan current 0x2000", "native submit 4 nodes 1 items"]);
+    }
+
+    #[test]
+    fn native_wait_requires_a_submitted_main_timeline_point() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let mut composite = Composite::new(native, vulkan, Stages::Compute);
+        composite.gpu = Some(GpuEdges { vulkan_on_native: 7, native_on_vulkan: Mutex::new(HashMap::new()) });
+        let gpu = composite.gpu.as_ref().unwrap();
+        assert_eq!(gpu.native_wait_on_vulkan(9, 8), None);
+        assert_eq!(gpu.native_wait_on_vulkan(9, 9), Some((7, 9)));
+        assert_eq!(gpu.native_wait_on_vulkan(9, 10), Some((7, 9)));
+
+        let future = crate::gpu::exec::submitted_seq() + 1;
+        let error = composite.submit_native(QueueId(0), &list(), &[(7, future)]).unwrap_err();
+        assert!(matches!(error, NativePieceError::Refused(message) if message.contains("unpublished Vulkan GPU wait")));
+        assert!(composite.submit_native(QueueId(0), &list(), &[(8, 0)]).is_err());
+        assert_eq!(native.next.load(Relaxed), 0);
+        assert!(EVENTS.lock().is_empty());
     }
 
     #[test]
