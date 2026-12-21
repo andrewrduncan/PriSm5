@@ -17247,6 +17247,66 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn composite_piece_collects_serial_image_use_once() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            planes: [None; 2], meta: 0, cmask: false, clear: [0; 2] };
+        let b = Surface { base: base + 0x0040_0000, ..a };
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = a.base;
+        t.format = 71;
+        t.ty = 9;
+        t.width = a.width;
+        t.height = a.height;
+        t.sw_mode = 27;
+        t.dst_sel = 0xfac;
+        let span = guest_size(&t).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for surface in [a, b] {
+            crate::mem::MEM.lock().map(surface.base, span.next_multiple_of(crate::mem::PAGE), crate::mem::VmaKind::Internal,
+                prot, 0, 0, "Composite piece image fixture").unwrap();
+        }
+        with(|im| {
+            im.target(&a).unwrap();
+            im.target(&b).unwrap();
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+        });
+        flush_uploads();
+        let first = prepare_native_colour_target_dry(&a, span).unwrap();
+        let second = prepare_native_colour_target_dry(&b, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let draw_a = NativePieceDrawImages { colors: std::slice::from_ref(&first), samples: &[], storage: &[],
+            depth: None, reads: &[], writes: &[] };
+        let draw_b = NativePieceDrawImages { colors: std::slice::from_ref(&second), samples: std::slice::from_ref(&sample),
+            storage: &[], depth: None, reads: &[], writes: &[] };
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let repage = crate::mem::repage_seq();
+        let mapping = crate::mem::try_mapping_read().unwrap();
+        let mut guard = IMAGES.try_lock().unwrap();
+        let im = guard.as_mut().unwrap();
+        let plan = collect_native_piece_locked(super::super::vk::ctx(), im, &mapping, &[draw_a, draw_b], point, repage).unwrap();
+        assert_eq!(plan.draws.len(), 2);
+        assert_eq!(plan.ranges.len(), 2);
+        assert_eq!(plan.footprint.keys.len(), 2);
+        assert_eq!(plan.written.len(), 2);
+        assert_eq!(plan.draws[0].colors[0].backing.id, plan.draws[1].sampled_backings[0].id);
+        assert_ne!(plan.draws[0].colors[0].backing.id, plan.draws[1].colors[0].backing.id);
+        assert!(!super::super::vk::image_export::active());
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        // Dropping a collection-only plan closes its exported handles, and
+        // must not record a release or require an ownership handback.
+        drop(plan);
+        drop(guard);
+        drop(mapping);
+        assert!(!super::super::vk::image_export::active());
+    }
+
+    #[test]
     #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_UPLOAD_BATCH=1; run under GPU lock"]
     fn image_release_submits_pending_target_initialization() {
         let target = prepare();
