@@ -324,7 +324,7 @@ impl Composite {
                                 Access { writes: Some(w), .. } if w.is_empty() => Decision::Clean,
                                 _ => Decision::Writes,
                             };
-                            if audit() {
+                            if matches!(d, Decision::ReadsUnknown | Decision::Unknown) && audit() {
                                 match d {
                                     Decision::ReadsUnknown => *lane.unknown_read_plans.entry(id).or_default() += 1,
                                     Decision::Unknown => *lane.unknown_write_plans.entry(id).or_default() += 1,
