@@ -6,7 +6,7 @@
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
 use super::*;
-use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11, GFX12_POS_RING_BYTES, GFX12_RING_BYTES};
+use crate::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, Gfx12Rings};
 /// The attribute ring's allocation. SPI_ATTRIBUTE_RING_SIZE (ATTR_RING_BYTES) is per shader
 /// engine, as RADV sizes it (attribute_ring_size_per_se * max_se): one SE's worth let the second
 /// SE's exports run past the buffer (VM fault in the guard gap, then a GFX ring timeout). Sized
@@ -76,6 +76,7 @@ struct Stage {
 
 struct Gfx12Backing {
     ring: GpuBuf,
+    rings: Gfx12Rings,
     table: GpuBuf,
     label: GpuBuf,
     ring_desc: [u32; 4],
@@ -83,21 +84,17 @@ struct Gfx12Backing {
 
 impl Gfx12Backing {
     fn new(dev: &Arc<Device>) -> Result<Self, String> {
-        let attr_bytes = attr_ring_bytes(dev.info.num_se);
-        // The carried preamble has Navi 48's position and primitive offsets.
-        if attr_bytes != crate::pm4::gfx::GFX12_ATTR_RING_BYTES {
-            return Err(format!("GFX12 preamble expects four shader engines, found {}", dev.info.num_se));
-        }
-        let prim_bytes = GFX12_RING_BYTES - crate::pm4::gfx::GFX12_ATTR_RING_BYTES - GFX12_POS_RING_BYTES;
-        let ring = GpuBuf::new(dev, attr_bytes + GFX12_POS_RING_BYTES + prim_bytes, false, false)?;
+        let rings = Gfx12Rings::new(dev.info.num_se)
+            .ok_or_else(|| format!("GFX12 ring layout cannot cover {} shader engines", dev.info.num_se))?;
+        let ring = GpuBuf::new(dev, rings.size().next_multiple_of(1 << 20), false, false)?;
         let table = GpuBuf::shader_data(dev, 4096, true)?;
         let label = GpuBuf::with(dev, 4096, false, false, true)?;
         // Matches the descriptor used by the calibrated GFX12 preallocated piece.
-        let ring_desc = attr_ring_descriptor(ring.va, (ring.size - (512 << 10)) as u32);
+        let ring_desc = attr_ring_descriptor(ring.va, rings.size() as u32);
         let bytes: Vec<_> = ring_desc.into_iter().flat_map(u32::to_le_bytes).collect();
         table.write(0xa0, &bytes);
         label.write(0, &0u32.to_le_bytes());
-        Ok(Self { ring, table, label, ring_desc })
+        Ok(Self { ring, rings, table, label, ring_desc })
     }
 }
 
@@ -308,8 +305,10 @@ impl NativeBackend {
         }
         let es_ring = es.ring.filter(|r| r.param_exports == 1 && r.user_sgpr == 8 && r.host_user_sgprs == 12)
             .ok_or("GFX12 draw requires one interpolant and the calibrated attribute-ring SGPRs")?;
-        if ps.ring.is_some() || ((sh(PS.1 + 1) >> 1) & 31) != 4 {
-            return Err("GFX12 draw requires four PS user SGPRs".into());
+        let ps_rsrc2 = gfx12_state::ps_user_rsrc2(sh(PS.1 + 1));
+        let ps_user_words = gfx12_state::ps_user_sgprs(ps_rsrc2);
+        if ps.ring.is_some() || ps_user_words > 32 {
+            return Err("GFX12 draw has unsupported PS user data".into());
         }
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
@@ -317,7 +316,10 @@ impl NativeBackend {
         ring_desc[1] |= (es_ring.param_exports * 16) << 16;
         es_user.extend_from_slice(&ring_desc);
         let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: 24, user: es_user };
-        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: 8, user: (0..4).map(|i| sh(PS.2 + i)).collect() };
+        let ps_p = reemit::Program {
+            va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2,
+            user: (0..ps_user_words).map(|i| sh(PS.2 + i)).collect(),
+        };
         static MAX: OnceLock<u64> = OnceLock::new();
         let max = *MAX.get_or_init(|| std::env::var("DS_NATIVE_DRAW_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX));
         let n = self.graphics.draws.load(Ordering::Relaxed);
@@ -330,7 +332,7 @@ impl NativeBackend {
             label_va: backing.label.va, first_label,
         };
         let draw = PreallocatedPieceDraw { template: &template, target, es: &es_p, ps: &ps_p, es_bytes: es.bytes, ps_bytes: ps.bytes };
-        let (mut ib, label) = gfx12_state::encode_preallocated_piece(ctx, &[draw])?;
+        let (mut ib, label) = gfx12_state::encode_preallocated_piece_for_rings(ctx, &[draw], backing.rings)?;
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
         access.add(&spans);

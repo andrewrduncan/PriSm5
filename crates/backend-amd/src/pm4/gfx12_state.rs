@@ -3,7 +3,7 @@
 //! draws with one interpolated parameter and no active depth/stencil surface.
 //! The caller supplies the compiler's preallocated vertex-input ABI proof.
 
-use super::{CacheInvalidate, Cmp, Ib, gfx::{GFX12_RING_BYTES, flush_cb_gfx12, preamble_gfx12},
+use super::{CacheInvalidate, Cmp, Ib, gfx::{Gfx12Rings, flush_cb_gfx12, preamble_gfx12_with_rings},
     regmap, reemit::{Program, State}};
 use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock}};
 
@@ -646,7 +646,15 @@ fn prepare_fixed(
 const ES_USER_BASE: u32 = 0xb230;
 const PS_USER_BASE: u32 = 0xb030;
 const ES_USER_WORDS: usize = 12;
-const PS_USER_WORDS: usize = 4;
+const PS_USER_MASK: u32 = 0x3e | (1 << 27);
+
+pub(crate) fn ps_user_sgprs(rsrc2: u32) -> usize {
+    (((rsrc2 >> 1) & 31) | ((rsrc2 >> 22) & 32)) as usize
+}
+
+pub(crate) fn ps_user_rsrc2(rsrc2: u32) -> u32 {
+    rsrc2 & PS_USER_MASK
+}
 const CB0_BASE: u32 = 0x28c60;
 const CB0_BASE_HI: u32 = 0x28e40;
 
@@ -728,7 +736,8 @@ impl PreallocatedDraw {
         }
         let es_vgprs = es.rsrc1 & 0x3f;
         let ps_vgprs = ps.rsrc1 & 0x3f;
-        if es.user.len() != ES_USER_WORDS || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > 2 || ps.rsrc2 & !0x3e != 0
+        if es.user.len() != ES_USER_WORDS || ps.user.len() > 32 || ps.user.len() != ps_user_sgprs(ps.rsrc2)
+            || es_vgprs > 3 || ps_vgprs > 2 || ps.rsrc2 != ps_user_rsrc2(ps.rsrc2)
             || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
             || es.va & 0xff != 0 || ps.va & 0xff != 0
             || es.va >> 40 != ps.va >> 40
@@ -748,7 +757,7 @@ impl PreallocatedDraw {
         state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
         state.set(ES_USER_BASE, &es.user);
         state.set(0xb020, &[(ps.va >> 8) as u32]);
-        state.set(0xb028, &[0x000c_c000 | ps_vgprs, (ps.user.len() as u32) << 1]);
+        state.set(0xb028, &[0x000c_c000 | ps_vgprs, ps.rsrc2]);
         state.set(0xb01c, &[0x0000_07ff | prefetch(ps_bytes) << 16]);
         state.set(PS_USER_BASE, &ps.user);
         Ok(state)
@@ -825,7 +834,13 @@ pub struct PreallocatedPieceContext {
 pub fn encode_preallocated_piece(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>],
 ) -> Result<(Ib, u32), String> {
-    encode_preallocated_piece_with_depth(ctx, draws, None)
+    encode_preallocated_piece_for_rings(ctx, draws, Gfx12Rings::NAVI48)
+}
+
+pub fn encode_preallocated_piece_for_rings(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], rings: Gfx12Rings,
+) -> Result<(Ib, u32), String> {
+    encode_preallocated_piece_with_depth(ctx, draws, None, rings)
 }
 
 /// Emit the scoped depth-only draw without a colour allocation.
@@ -836,7 +851,7 @@ pub fn encode_preallocated_d32s8_piece(
     let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
     let template = prepare_observing(guest, geometry, count, true, |_| {})?;
     encode_preallocated_piece_with_depth(ctx,
-        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth))
+        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth), Gfx12Rings::NAVI48)
 }
 
 fn gfx12_va_span(start: u64, bytes: u64) -> bool {
@@ -848,6 +863,7 @@ fn gfx12_va_span(start: u64, bytes: u64) -> bool {
 
 fn encode_preallocated_piece_with_depth(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
+    rings: Gfx12Rings,
 ) -> Result<(Ib, u32), String> {
     const MAX_DRAWS: usize = 16;
     if draws.is_empty() || draws.len() > MAX_DRAWS {
@@ -860,7 +876,7 @@ fn encode_preallocated_piece_with_depth(
     if ctx.code_va == 0 || ctx.table_va == 0 || ctx.ring_va == 0 || ctx.label_va == 0
         || (ctx.code_va | ctx.table_va) & 0xff != 0 || ctx.code_va >> 40 != ctx.table_va >> 40
         || !gfx12_va_span(ctx.code_va, 1) || !gfx12_va_span(ctx.table_va, 1)
-        || ctx.ring_va & 0xffff != 0 || !gfx12_va_span(ctx.ring_va, GFX12_RING_BYTES)
+        || ctx.ring_va & 0xffff != 0 || !gfx12_va_span(ctx.ring_va, rings.size())
         || ctx.label_va & 7 != 0 || !gfx12_va_span(ctx.label_va, 12)
     {
         return Err("GFX12 piece backing addresses outside the preallocated layout".into());
@@ -902,7 +918,7 @@ fn encode_preallocated_piece_with_depth(
         if let Some(depth) = depth {
             depth.bind(&mut state)?;
         }
-        preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
+        preamble_gfx12_with_rings(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va, rings);
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
         state.emit(&mut ib);
         ib.draw_auto(draw.template.count, 1);
@@ -927,6 +943,38 @@ fn encode_preallocated_piece_with_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pm4::gfx::preamble_gfx12;
+
+    #[test]
+    fn gfx12_ring_bases_follow_the_device_shader_engines() {
+        assert_eq!(Gfx12Rings::new(4), Some(Gfx12Rings::NAVI48));
+        assert!(Gfx12Rings::new(0).is_none());
+        let rings = Gfx12Rings::new(2).unwrap();
+        assert_eq!(rings.size(), 0x400000);
+        let mut ib = Ib::new(true);
+        preamble_gfx12_with_rings(&mut ib, 0x10000, 0x20000, 0x30000, rings);
+        assert!(ib.w.windows(6).any(|w| w == [0xc0047900, 0x268, 0x2f, 0x2000, 0x3f, 0x0c6e07fe]));
+    }
+
+    #[test]
+    fn gfx12_pixel_user_data_matches_the_program_rsrc2() {
+        let guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let template = prepare_preallocated_draw(&guest, target, 6).unwrap();
+        let es = Program { va: 0x10000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let mut ps = Program { va: 0x20000, rsrc1: 0x022c_0001, rsrc2: 0, user: Vec::new() };
+        for (count, rsrc2) in [(0, 0), (4, 8), (12, 24), (32, 1 << 27)] {
+            ps.rsrc2 = rsrc2;
+            ps.user = (1..=count as u32).collect();
+            let state = template.bind(target, &es, &ps, 280, 412).unwrap();
+            assert_eq!(state.regs[&0xb02c], rsrc2);
+            for (index, value) in ps.user.iter().enumerate() {
+                assert_eq!(state.regs[&(PS_USER_BASE + index as u32 * 4)], *value);
+            }
+        }
+        ps.user.pop();
+        assert!(template.bind(target, &es, &ps, 280, 412).is_err());
+    }
 
     #[test]
     fn d32s8_writer_relocates_both_planes() {
