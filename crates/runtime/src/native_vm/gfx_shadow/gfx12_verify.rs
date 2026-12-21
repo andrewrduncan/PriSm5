@@ -1164,8 +1164,19 @@ mod tests {
             ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
             assert!(direct_buffer_class(&ps, 1, 1).is_err());
         }
+        ps.user[3] = raw[3] | (3 << 28);
+        ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.user[1] &= 0xffff;
+        ps.buffers[0].as_mut().unwrap()[1] = ps.user[1];
         ps.user[3] = raw[3];
+        ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.user[..4].copy_from_slice(&raw);
         ps.buffers[0] = Some(raw);
+        ps.launch.rsrc2 = 16;
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.launch.rsrc2 = 8;
         // A different program at the same launch address cannot reuse the
         // descriptor provenance; a scalar-pointer load is unqualified.
         ps.words = Arc::new(vec![0xf4001a80, 0xfa000000, 0xbf810000]);
