@@ -468,20 +468,34 @@ impl Composite {
             };
             // Raw buffer ranges over images Vulkan holds: a write its image copy would not
             // see, or a read under a GPU-written image whose bytes are not in guest memory.
-            #[cfg(target_os = "linux")]
             let all_writes: Vec<(u64, u64)> = w.iter().chain(&ordering).copied().collect();
-            if let Some(why) = crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(&all_writes, reads)) {
+            let alias = || -> Option<&'static str> {
+                #[cfg(target_os = "linux")]
+                return crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(&all_writes, reads));
+                #[allow(unreachable_code)]
+                None
+            };
+            if let Some(why) = alias() {
                 self.counts.image_alias.fetch_add(1, Relaxed);
                 return Err(format!("raw buffer range aliases an image: {why}"));
             }
             if !w.is_empty() && !VULKAN_GPU_WROTE {
                 return Err("the piece's descriptors changed: it writes, and Vulkan cannot hear of it".into());
             }
-            for &(start, size) in reads {
+            // §15 (2): what the piece reads and what it writes are made current. A store that
+            // covers part of a range whose current copy is elsewhere (a dirty home) would leave
+            // stale bytes beside it, or the home's later write-back would overwrite it.
+            let union: Vec<(u64, u64)> = reads.iter().chain(&all_writes).copied().filter(|&(_, n)| n != 0).collect();
+            // (Unit tests have no guest memory.)
+            let live = crate::gpu::vk::try_ctx().is_some();
+            if let Some(&(start, size)) = union.iter().find(|&&(a, n)| live && !crate::gpu::cp::valid(a, n)) {
+                return Err(format!("native range {start:#x}+{size:#x} is not a valid guest range"));
+            }
+            for &(start, size) in &union {
                 let range = GuestRange { start, size };
-                // A GPU edge orders GPU work only: Vulkan writes still in flight to what this
-                // piece reads may reach guest memory on the CPU (homes written back after
-                // completion), which make_current does not cover. Wait for those first.
+                // A GPU edge orders GPU work only: Vulkan writes still in flight to these ranges
+                // may reach guest memory on the CPU (homes written back after completion),
+                // which make_current does not cover. Wait for those first (fail closed).
                 if let Some(pending) = self.vulkan.pending_writer(range) {
                     for &t in pending.tickets() {
                         if t.queue.is_raw_receipt() {
@@ -497,7 +511,7 @@ impl Composite {
                                 WaitResult::Timeout | WaitResult::Failed => {
                                     let count = if result == WaitResult::Timeout { &self.counts.read_wait_timeouts } else { &self.counts.read_wait_failed };
                                     count.fetch_add(1, Relaxed);
-                                    return Err(format!("Vulkan pending writer {result:?} for native read {start:#x}+{size:#x}, ticket {t:?}"));
+                                    return Err(format!("Vulkan pending writer {result:?} for native range {start:#x}+{size:#x}, ticket {t:?}"));
                                 }
                             }
                         }
@@ -506,10 +520,16 @@ impl Composite {
                 self.vulkan.make_current(q, range, false);
                 if self.vulkan.device_lost().is_some() {
                     self.counts.read_wait_failed.fetch_add(1, Relaxed);
-                    return Err(format!("Vulkan device lost making native read {start:#x}+{size:#x} current"));
+                    return Err(format!("Vulkan device lost making native range {start:#x}+{size:#x} current"));
                 }
             }
-            self.counts.made_current.fetch_add(reads.len() as u64, Relaxed);
+            // (Again, under the exclusion: making ranges current may have changed what Vulkan
+            // holds as images.)
+            if let Some(why) = alias() {
+                self.counts.image_alias.fetch_add(1, Relaxed);
+                return Err(format!("raw buffer range aliases an image after making it current: {why}"));
+            }
+            self.counts.made_current.fetch_add(union.len() as u64, Relaxed);
             writes.extend_from_slice(w);
             Ok(())
         }, after, &mut |b, n| self.descriptor_current(b, n))?;
@@ -1031,14 +1051,14 @@ mod tests {
         let t = c.submit(q, list());
         // The first dispatch and the label after it (with its item) native; the refused dispatch
         // and what follows Vulkan, after the native piece completed.
-        assert_eq!(*EVENTS.lock(), ["vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 1", "vulkan submit 2 nodes 0 items"]);
+        assert_eq!(*EVENTS.lock(), ["vulkan current 0x4000", "vulkan current 0x2000", "native submit 2 nodes 1 items", "native wait 1", "vulkan submit 2 nodes 0 items"]);
         assert!(!c.done(t));
         vulkan.done_upto.store(1, Relaxed);
         assert!(c.done(t));
         // The next list starts on native again: it waits for Vulkan's piece first.
         EVENTS.lock().clear();
         let t2 = c.submit(q, list());
-        assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
+        assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "vulkan current 0x2000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
     }
@@ -1062,7 +1082,7 @@ mod tests {
         *vulkan.wait_result.lock() = WaitResult::Complete;
         EVENTS.lock().clear();
         assert!(c.submit_native(QueueId(0), &list(), &[]).is_ok());
-        assert_eq!(*EVENTS.lock(), ["vulkan wait 9", "vulkan current 0x4000", "native submit 4 nodes 1 items"]);
+        assert_eq!(*EVENTS.lock(), ["vulkan wait 9", "vulkan current 0x4000", "vulkan wait 9", "vulkan current 0x2000", "vulkan wait 9", "vulkan current 0x2000", "native submit 4 nodes 1 items"]);
     }
 
     #[test]
@@ -1109,7 +1129,7 @@ mod tests {
         c.edges_all = false;
         let t = c.submit(QueueId(0), list());
         // The Vulkan piece (no barrier, no items) overlaps the native one: no wait.
-        assert_eq!(*EVENTS.lock(), ["vulkan current 0x4000", "native submit 2 nodes 1 items", "vulkan submit 2 nodes 0 items"]);
+        assert_eq!(*EVENTS.lock(), ["vulkan current 0x4000", "vulkan current 0x2000", "native submit 2 nodes 1 items", "vulkan submit 2 nodes 0 items"]);
         // The list is complete when both pieces are.
         vulkan.done_upto.store(1, Relaxed);
         assert!(!c.done(t));
