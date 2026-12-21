@@ -51,8 +51,118 @@ const UNKNOWN_DROPPABLE: [(u32, &str); 2] = [(0x283ac, "observed in every DeS/Yo
 /// only picks where the object ID comes from. It is dropped when nothing consumes the ID: the
 /// converted state has neither PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID nor
 /// VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN, and no user clip plane is enabled (PA_CL_CLIP_CNTL.UCP_ENA_0..5).
-fn objprim_id_unused(host: &State) -> bool {
-    let r = |a| host.regs.get(&a).copied().unwrap_or(0);
+/// Whether `Report::admit` of `State::from_guest` is the same whatever guest register `addr`
+/// holds, zero (absent) included: it converts by a plain copy or move with no lost bits, no
+/// semantic override in `regmap::convert`, and its host register is not one that admission reads
+/// (`objprim_id_unused`). Callers caching admission verdicts may leave such registers out of
+/// their key. Compute-space registers (counted, never converted) qualify as well.
+pub fn admission_ignores(addr: u32) -> bool {
+    if (0xb800..0xc000).contains(&addr) {
+        return true;
+    }
+    if matches!(addr, 0x28b54 | 0x3096c) {
+        return false;
+    }
+    match super::regmap::lookup(addr) {
+        Some(super::regmap::Map::Copy) => !OBJPRIM_REGS.contains(&addr),
+        Some(super::regmap::Map::Moved(host)) => !OBJPRIM_REGS.contains(&host),
+        _ => false,
+    }
+}
+
+const OBJPRIM_REGS: [u32; 3] = [0x2881c, 0x28a98, 0x28810];
+
+/// `State::from_guest` plus `Report::admit`, memoized. The key leaves out registers that
+/// admission ignores and whose host register no other guest register and no host default
+/// writes; their writes are applied to a copy of the cached state afterwards. The result equals
+/// the uncached conversion (`state_cache_matches_from_guest`).
+#[derive(Default)]
+pub struct StateCache {
+    /// Digest of the keyed registers -> (that exact keyed sequence, its converted state). A hit
+    /// compares the retained sequence; the digest alone is not identity.
+    map: std::collections::HashMap<u64, (Vec<(u32, u32)>, Result<State, String>)>,
+}
+
+/// Patch target per guest byte address 0xB000..0x40000 (index (addr - 0xB000) / 4): 0 = not
+/// patchable (keyed), 1 = compute register (ignored by the conversion), else the host address.
+fn patch_targets() -> &'static [u32] {
+    static T: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        use super::regmap::Map;
+        let mut writers: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for &(a, m) in super::regmap::table() {
+            let host = match m {
+                Map::Copy => Some(a),
+                Map::Moved(h) | Map::Fields { host: h, .. } => Some(h),
+                Map::Drop => None,
+            };
+            if let Some(h) = host {
+                *writers.entry(h).or_default() += 1;
+            }
+        }
+        (0..(0x40000 - 0xB000) / 4)
+            .map(|i| {
+                let a = 0xB000 + 4 * i;
+                if (0xb800..0xc000).contains(&a) {
+                    return 1;
+                }
+                if !admission_ignores(a) {
+                    return 0;
+                }
+                let host = match super::regmap::lookup(a) {
+                    Some(Map::Copy) => a,
+                    Some(Map::Moved(h)) => h,
+                    _ => return 0,
+                };
+                let unique = writers.get(&host) == Some(&1) && !HOST_GFX1151.iter().any(|&(h, _)| h == host);
+                if unique { host } else { 0 }
+            })
+            .collect()
+    })
+}
+
+impl StateCache {
+    pub fn convert(&mut self, guest: &[(u32, u32)]) -> Result<State, String> {
+        use std::hash::{Hash, Hasher};
+        let targets = patch_targets();
+        // An unaligned address is never patched: it takes the full keyed conversion.
+        let target = |a: u32| if a % 4 != 0 { 0 } else { a.checked_sub(0xB000).and_then(|o| targets.get(o as usize / 4)).copied().unwrap_or(0) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut keyed: Vec<(u32, u32)> = Vec::with_capacity(guest.len());
+        let mut patches: Vec<(u32, u32)> = Vec::new();
+        for &(a, v) in guest {
+            match target(a) {
+                0 => {
+                    (a, v).hash(&mut h);
+                    keyed.push((a, v));
+                }
+                1 => {}
+                host => patches.push((host, v)),
+            }
+        }
+        let key = h.finish();
+        if self.map.len() >= 4096 {
+            self.map.clear();
+        }
+        let hit = self.map.get(&key).filter(|(seq, _)| *seq == keyed).map(|(_, state)| state.clone());
+        let base = match hit {
+            Some(state) => state,
+            None => {
+                let (s, r) = State::from_guest(keyed.iter().copied());
+                let state = r.admit(&s).map(|()| s);
+                self.map.insert(key, (keyed, state.clone()));
+                state
+            }
+        };
+        let mut s = base?;
+        for (host, v) in patches {
+            s.regs.insert(host, v);
+        }
+        Ok(s)
+    }
+}
+
+fn objprim_id_unused(r: impl Fn(u32) -> u32) -> bool {
     r(0x2881c) & 1 << 26 == 0 && r(0x28a98) & 1 == 0 && r(0x28810) & 0x3f == 0
 }
 
@@ -78,7 +188,11 @@ impl Report {
     /// (Dropped registers are table decisions and need no check here; DB_SHADER_CONTROL's
     /// EXEC_IF_OVERLAPPED, for one, is refused through its lost bits.)
     pub fn admit(&self, host: &State) -> Result<(), String> {
-        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(host));
+        self.admit_with_reader(|addr| host.regs.get(&addr).copied().unwrap_or(0))
+    }
+
+    pub(super) fn admit_with_reader(&self, read: impl Fn(u32) -> u32 + Copy) -> Result<(), String> {
+        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(read));
         if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !droppable(*a)) {
             return Err(format!("unknown guest register {a:#x} = {v:#x}"));
         }
@@ -178,6 +292,18 @@ pub struct ColorTarget {
     pub attrib3: u32,
 }
 
+/// A depth (and stencil) target in host memory as RADV lays out an exported depth image:
+/// 64KB_Z_X (swizzle mode 24), no HTILE, the stencil plane (if any) after the depth plane.
+#[derive(Clone, Copy, Debug)]
+pub struct DepthTarget {
+    pub va: u64,
+    pub stencil_va: Option<u64>,
+    /// DB_Z_INFO.FORMAT: 1 Z_16, 3 Z_32_FLOAT.
+    pub z_format: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// CB_COLORn_ATTRIB3 for an image with AMD DRM format modifier `m` (drm_fourcc.h AMD_FMT_MOD):
 /// vendor 2, TILE_VERSION gfx11 (4), COLOR_SW_MODE = TILE, RESOURCE_TYPE 2D. None for other vendors
 /// or versions and for DCC modifiers (not supported yet).
@@ -217,6 +343,23 @@ impl State {
         }
         self.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
     }
+
+    /// A depth target over the overlay's "no depth": Z/stencil info with swizzle mode 24 and
+    /// no HTILE (TILE_SURFACE_ENABLE off, TILE_STENCIL_DISABLE on), read and write bases, size,
+    /// view 0, no HTILE base.
+    pub fn depth(&mut self, t: &DepthTarget) {
+        const SW_Z_X: u32 = 24 << 4;
+        let z = t.va;
+        let st = t.stencil_va.unwrap_or(0);
+        let stencil_info = if t.stencil_va.is_some() { 1 | SW_Z_X | 1 << 29 } else { 0 };
+        self.set(0x28040, &[t.z_format | SW_Z_X, stencil_info]);
+        self.set(0x28048, &[(z >> 8) as u32, (st >> 8) as u32, (z >> 8) as u32, (st >> 8) as u32]); // Z/STENCIL READ, WRITE
+        self.set(0x28068, &[(z >> 40) as u32, (st >> 40) as u32, (z >> 40) as u32, (st >> 40) as u32]); // ..._HI
+        self.set(0x2801c, &[(t.width - 1) | (t.height - 1) << 16]); // DB_DEPTH_SIZE_XY
+        self.set(0x28008, &[0]); // DB_DEPTH_VIEW
+        self.set(0x28014, &[0]); // DB_HTILE_DATA_BASE
+        self.set(0x28078, &[0]);
+    }
 }
 
 /// Parses register set `id` of a DS_CAPTURE_REGS `regsets-<flip>.txt` (`regset <id> (...)` then
@@ -244,6 +387,101 @@ pub fn parse_regset(text: &str, id: usize) -> Option<Vec<(u32, u32)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_cache_matches_from_guest() {
+        // Pseudo-random register sets over the whole table plus user data, many sharing their
+        // keyed part, so both cache misses and patched hits are compared with the plain path.
+        let table: Vec<u32> = super::super::regmap::table().iter().map(|&(a, _)| a).collect();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut cache = StateCache::default();
+        let (mut hits, mut errs) = (0, 0);
+        for round in 0..400 {
+            let mut guest: Vec<(u32, u32)> = Vec::new();
+            let fixed = round % 8;
+            for j in 0..60 {
+                let a = table[(next() as usize) % table.len()];
+                // Half the values repeat across rounds of a group, half vary.
+                let v = if j % 2 == 0 { (a ^ fixed as u32).wrapping_mul(0x9e37_79b9) } else { next() as u32 };
+                guest.push((a, v));
+            }
+            guest.sort_by_key(|&(a, _)| a);
+            guest.dedup_by_key(|&mut (a, _)| a);
+            let before = cache.map.len();
+            let cached = cache.convert(&guest);
+            hits += (cache.map.len() == before) as u32;
+            let (s, r) = State::from_guest(guest.iter().copied());
+            let plain = r.admit(&s).map(|()| s);
+            match (cached, plain) {
+                (Ok(a), Ok(b)) => assert_eq!(a.regs, b.regs, "round {round}"),
+                (Err(a), Err(b)) => {
+                    errs += 1;
+                    assert_eq!(a, b, "round {round}")
+                }
+                (a, b) => panic!("round {round}: cached {:?} plain {:?}", a.map(|s| s.regs.len()), b.map(|s| s.regs.len())),
+            }
+        }
+        assert!(errs < 400, "every set refused: the comparison never saw a state");
+        let _ = hits;
+        // A user-data-only change hits and patches.
+        let mut c = StateCache::default();
+        let a = c.convert(&[(0x28b54, 0x2002000), (0xB030, 1)]).unwrap();
+        let b = c.convert(&[(0x28b54, 0x2002000), (0xB030, 2)]).unwrap();
+        assert_eq!(c.map.len(), 1);
+        assert_eq!((a.regs[&0xB030], b.regs[&0xB030]), (1, 2));
+    }
+
+    #[test]
+    fn state_cache_hit_requires_the_exact_keyed_sequence() {
+        let guest = [(0x28b54u32, 0x2002000u32), (0xB030, 1)];
+        let mut c = StateCache::default();
+        let expect = c.convert(&guest).unwrap();
+        // Forge a digest collision: same digest, another keyed sequence, a wrong state.
+        let (&digest, _) = c.map.iter().next().unwrap();
+        let mut forged = State::default();
+        forged.regs.insert(0x28b54, 0xdead_beef);
+        c.map.insert(digest, (vec![(0x28b54, 0x1234)], Ok(forged)));
+        let got = c.convert(&guest).unwrap();
+        assert_eq!(got.regs, expect.regs, "a digest-only hit would have returned the forged state");
+        assert_eq!(c.map[&digest].0, vec![(0x28b54, 0x2002000)], "the entry is replaced with the exact sequence");
+        // An unaligned address is keyed (full conversion), never indexed as a patch target.
+        let mut c = StateCache::default();
+        let unaligned = c.convert(&[(0xB031, 7)]);
+        let (s, r) = State::from_guest([(0xB031u32, 7u32)]);
+        assert_eq!(unaligned.map(|s| s.regs), r.admit(&s).map(|()| s.regs));
+        assert_eq!(c.map.values().next().unwrap().0, vec![(0xB031, 7)]);
+    }
+
+    #[test]
+    fn admission_ignores_registers_whose_value_never_changes_the_verdict() {
+        // A base state the objprim check reads as "used", so admission really depends on it.
+        let base = [(0x2881cu32, 1u32 << 26)];
+        let verdict = |extra: Option<(u32, u32)>| {
+            let (s, r) = State::from_guest(base.iter().copied().chain(extra));
+            (r.admit(&s), r.unknown.clone(), r.lost.clone())
+        };
+        let reference = verdict(None);
+        let mut ignored = 0;
+        for a in (0xB000..0x40000u32).step_by(4) {
+            if !admission_ignores(a) {
+                continue;
+            }
+            ignored += 1;
+            for v in [1, 0x8000_0000, 0xdead_beef, u32::MAX] {
+                assert_eq!(verdict(Some((a, v))), reference, "register {a:#x} = {v:#x}");
+            }
+        }
+        assert!(ignored > 100, "{ignored}");
+        // SPI_SHADER_USER_DATA_PS_0 is ignored; VGT_SHADER_STAGES_EN and PA_CL_VS_OUT_CNTL are not.
+        assert!(admission_ignores(0xB030));
+        assert!(!admission_ignores(0x28b54) && !admission_ignores(0x2881c));
+    }
 
     #[test]
     fn regset_to_runs() {

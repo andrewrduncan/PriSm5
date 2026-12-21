@@ -646,6 +646,26 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
 pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
     let host = program.launch.host;
     let uses = descriptor_uses(&program.code, &program.plan, proof, host, false)?;
+    encode_class(host, proof, uses)
+}
+
+/// The descriptor-dependent rewrite class for `prepare_graphics` with
+/// `Descriptors::Guest` (no host image table, no sample-A normalization, not
+/// the GFX12 passthrough modes), under the same contract as `descriptor_class`:
+/// an equal class for the same exact code and launch yields the same prepared
+/// instructions, because `prepare_graphics` takes only the launch (its reserved
+/// registers come from the stage and user SGPR count) and these descriptor uses.
+/// Runtime memory ranges must still be recomputed from the current snapshots.
+/// Do not share it with compute or the other graphics preparation modes.
+pub fn graphics_descriptor_class(program: &GraphicsPlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
+    let host = program.launch.host;
+    let uses = descriptor_uses(&program.code, &program.plan, proof, host, false)?;
+    let mut class = vec![0x6766_7800 | program.launch.stage as u32];
+    class.extend(encode_class(host, proof, uses)?);
+    Ok(class)
+}
+
+fn encode_class(host: NativeGfx, proof: &DescriptorSnapshots<'_>, uses: DescriptorUses) -> Result<Vec<u32>, Refusal> {
     let mut class = Vec::with_capacity(8 + uses.buffers.len() * 3 + uses.samplers.len() * 2 + uses.images.len() * 4);
     let count = |n: usize| u32::try_from(n).map_err(|_| Refusal("descriptor use count exceeds class encoding".into()));
     // Encode option presence and the complete per-use rewrite parameters, with
@@ -775,6 +795,44 @@ mod tests {
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
         changed[input] = None;
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn graphics_descriptor_class_reuses_moved_buffers_and_prepares_equal_code() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let launch = GraphicsLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let plan = GraphicsPlan::new(&words, launch).unwrap();
+        let good = vec![Some(crate::conformance::raw_buffer(0x1000, 64)); plan.resources().resources.len()];
+        let mut moved = good.clone();
+        for descriptor in moved.iter_mut().flatten() {
+            descriptor[0] = 0x5000;
+            descriptor[1] = (descriptor[1] & !0xffff) | 0x10;
+            descriptor[2] = 128;
+        }
+        let g = DescriptorSnapshots { buffers: &good, ..Default::default() };
+        let m = DescriptorSnapshots { buffers: &moved, ..Default::default() };
+        let class = graphics_descriptor_class(&plan, &g).unwrap();
+        assert_eq!(class, graphics_descriptor_class(&plan, &m).unwrap());
+        let first = prepare_graphics(&plan, Descriptors::Guest(g)).unwrap();
+        let second = prepare_graphics(&plan, Descriptors::Guest(m)).unwrap();
+        assert_eq!(first.common_words, second.common_words);
+        assert_eq!(first.listing, second.listing);
+        let mut changed = moved;
+        let input = plan.resources().inst_res[&0].0;
+        let valid = changed[input].unwrap();
+        changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (29 << 12);
+        assert_ne!(class, graphics_descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).unwrap());
+        changed[input] = None;
+        assert!(graphics_descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+        // Another stage of the same code never shares a class.
+        let pixel = GraphicsPlan::new(&words, GraphicsLaunch { stage: GraphicsStage::Primitive, ..launch }).unwrap();
+        if let Ok(other) = graphics_descriptor_class(&pixel, &DescriptorSnapshots { buffers: &good, ..Default::default() }) {
+            assert_ne!(class, other);
+        }
     }
 
     #[test]
