@@ -262,7 +262,7 @@ fn programs(p: &mut [(u64, u32)]) -> String {
 
 /// Guest flip `n` (at each `gpu::FRAMES` increment: in work-list mode when the flip-ending list
 /// is submitted, which is not the display flip; correlate through the flip's videoout ticket).
-pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
+pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) -> u64 {
     let mut s = STATE.lock();
     // (Read under the lock: the samples of concurrent flips do not interleave.)
     let now = snapshot();
@@ -321,6 +321,7 @@ pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
         let (m, at) = s.min.unwrap_or((0, 0));
         crate::info!("flipvk: {} boundaries, {} with no Vulkan guest commands, complete leaf count ({} of them with native work); minimum {m} at gpu frame {at}", s.flips, s.zero, s.zero_native);
     }
+    boundary
 }
 
 #[cfg(test)]

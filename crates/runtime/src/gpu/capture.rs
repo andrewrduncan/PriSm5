@@ -119,10 +119,10 @@ pub fn flips() -> u64 {
     FLIPS.load(Ordering::Relaxed)
 }
 
-/// Work-list mode tracks its own recording boundaries. Captures still use
-/// the packet path's `on_flip`, which handles their separate lifecycle.
-pub(super) fn note_front_flip() {
-    FLIPS.fetch_add(1, Ordering::Relaxed);
+/// A flip ended a front-end work list (work-list path): the count only; captures stay with
+/// the packet path's `on_flip`.
+pub fn note_front_flip(flip: u64) {
+    FLIPS.fetch_max(flip, Ordering::Relaxed);
 }
 
 pub fn on_flip(flip: u64) {
@@ -1369,5 +1369,18 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+}
+
+#[cfg(test)]
+mod front_flip_tests {
+    #[test]
+    fn work_list_flips_advance_the_flip_count() {
+        let before = super::flips();
+        super::note_front_flip(before + 3);
+        assert_eq!(super::flips(), before + 3);
+        // Never moves backwards (an older count from another queue).
+        super::note_front_flip(before + 1);
+        assert_eq!(super::flips(), before + 3);
     }
 }

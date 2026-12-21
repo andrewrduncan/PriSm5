@@ -141,9 +141,11 @@ impl Host for Guest {
         self.last = Some(self.backend.submit(self.queue, list));
         if ends_frame {
             let n = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-            super::flipvk::flip(n, flip_ticket);
-            super::capture::note_front_flip();
+            let boundary = super::flipvk::flip(n, flip_ticket);
             cp::note_flip_clock();
+            // The flip count per-flip consumers read (the native graphics census's per-flip
+            // budget and coverage lines, backoff), as the packet path's flip sets it.
+            super::capture::note_front_flip(boundary);
         }
         None
     }
