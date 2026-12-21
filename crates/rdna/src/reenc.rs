@@ -309,6 +309,9 @@ pub struct Opts {
     /// The caller proves all dynamic descriptors belong to the supported format/layout
     /// class. Unmapped values become unbound descriptors (diagnostic suppression).
     pub dynamic_vsharp_formats: bool,
+    /// Host image-table compute: ACO loads each MIMG's T# from the table into a dead SGPR octet
+    /// (s32 and above). A MIMG with none gets an 8-SGPR block borrowed around it.
+    pub host_image_table: bool,
     /// Convert current T# FORMAT within a proved linear image layout and format class.
     /// Atomic image uses still require the singleton R32_UINT class.
     pub dynamic_image_formats: bool,
@@ -924,10 +927,16 @@ pub fn common_subset_with_image_uses(
     if bvh_pcs.iter().any(|pc| shim_uses.contains_key(pc) || sampler_uses.contains_key(pc) || image_uses.contains_key(pc)) {
         return Err(Refusal("BVH resource cannot use an ordinary descriptor shim".into()));
     }
-    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() && relative.is_empty() {
+    let table_mimgs: Vec<u32> = if opts.host_image_table {
+        code.iter().filter(|i| i.enc == Enc::Mimg && !is_bvh_use(i) && !sampler_uses.contains_key(&i.pc) && !image_uses.contains_key(&i.pc)).map(|i| i.pc).collect()
+    } else {
+        Vec::new()
+    };
+    let table_mimg_set: crate::HashSet<u32> = table_mimgs.iter().copied().collect();
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() && relative.is_empty() && table_mimgs.is_empty() {
         crate::HashMap::default()
     } else {
-        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).chain(table_mimgs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
         let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false)?;
@@ -941,7 +950,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || is_debug_assert_trap(i) || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || is_debug_assert_trap(i) || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc) || table_mimg_set.contains(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -1021,6 +1030,20 @@ pub fn common_subset_with_image_uses(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if table_mimg_set.contains(&i.pc) {
+            let free = scratch[&i.pc] & !reserved_sgprs;
+            let octet = (32..=98).step_by(4).any(|s| (free >> s) & 255 == 255);
+            let rewritten = if octet {
+                raw
+            } else {
+                // (The block's next access after the MIMG is the restore's write: dead there, so
+                // ACO's octet search over liveness finds it.)
+                with_borrowed_block(i, reserved_sgprs | ((1u128 << 32) - 1), &mimg_sgprs(i), top + 4, |_| Ok(raw.clone()))?
+            };
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("table octet decode: {}", e.0)))?.len() as u32;
+            chunks.push(rewritten);
+            continue;
+        }
         if let Some(moves) = relative.get(&i.pc) {
             let rewritten = relative_move(i, moves, scratch[&i.pc] & !reserved_sgprs)?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("relative move decode: {}", e.0)))?.len() as u32;

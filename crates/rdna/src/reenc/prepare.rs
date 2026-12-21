@@ -692,6 +692,7 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             let uses = descriptor_uses(code, plan, &proof, host, host_images)?;
             opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
             opts.dynamic_image_formats = proof.dynamic_image_formats;
+            opts.host_image_table = host_images;
             uses
         }
     };
