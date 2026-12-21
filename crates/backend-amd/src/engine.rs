@@ -653,6 +653,16 @@ impl NativeBackend {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let entries = self.translate(lane, list, &mut access, before_read)?;
+        if before_read.is_some() {
+            // A memory-backed PM4 wait reads the same guest VM as the shader.
+            // Include it in the caller's currentness and mapping receipt.
+            if let Some(reads) = &mut access.reads {
+                reads.extend(entries.iter().filter_map(|entry| match &entry.item {
+                    Item::LabelWait { va, .. } => Some((*va, 4)),
+                    _ => None,
+                }));
+            }
+        }
         before(&access)?;
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
         let result = if before_read.is_some() {
@@ -660,12 +670,11 @@ impl NativeBackend {
                 return Err("native BO list requires complete access".into());
             };
             spans.extend(writes);
-            // Dispatch Access has indirect arguments and instruction data reads.
-            // Ordering PM4 also reaches guest memory and must be in the BO list.
+            // The Composite caller includes ordering writes in its mapping receipt.
+            // The real encoded width is also needed in the selected BO list.
             spans.extend(entries.iter().filter_map(|entry| match &entry.item {
                 Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
                 Item::LabelWrite { va, wide, .. } => Some((*va, if *wide { 8 } else { 4 })),
-                Item::LabelWait { va, .. } => Some((*va, 4)),
                 Item::Timestamp { va } => Some((*va, 8)),
                 _ => None,
             }));

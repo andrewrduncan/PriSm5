@@ -253,50 +253,49 @@ mod manager {
             Ok(f(h))
         }
 
-        /// Build a list from complete guest Access spans and explicit image imports.
-        /// Only publish after the list exists and its mapping snapshot is still applied.
-        /// The event queue is unlocked during both list creation and the CS ioctl.
-        pub(crate) fn with_access_bo_list<R>(
-            &self,
-            spans: &[(u64, u64)],
-            extra: &[u32],
-            wait: bool,
-            publish: impl FnOnce(),
-            submit: impl FnOnce(u32) -> R,
-        ) -> Result<R, String> {
-            let handle = loop {
-                let mut st = if wait {
-                    self.current()
-                } else {
-                    self.sh.st.try_lock().map_err(|_| "native VM state busy")?
-                };
-                if self.in_ioctl.load(Ordering::Acquire) == 0 {
-                    st.k.free_lists();
-                }
-                let bos = st.t.live_bos(spans);
-                let list = bos.and_then(|bos| st.k.access_bo_list(bos, extra));
-                let events = if self.worker.is_some() {
-                    let events = if wait { self.sh.ev.lock().unwrap() } else {
-                        self.sh.ev.try_lock().map_err(|_| "native VM event queue busy")?
-                    };
-                    if st.applied < events.queued {
-                        if wait {
-                            continue;
-                        }
-                        return Err("native VM mapping events pending".into());
-                    }
-                    Some(events)
-                } else {
-                    None
-                };
-                let handle = list?;
-                publish();
-                self.in_ioctl.fetch_add(1, Ordering::AcqRel);
-                drop(events);
-                break handle;
+        /// Select the live BOs of complete Access. The caller keeps guest
+        /// map/replace exclusion from its snapshot through all submits that
+        /// use the list. Pending VM operations refuse a guarded preflight.
+        pub(crate) fn prepare_access_bo_list(
+            &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
+        ) -> Result<super::kernel::AccessBoList, String> {
+            let st = if wait {
+                self.current()
+            } else {
+                self.sh.st.try_lock().map_err(|_| "native VM state busy")?
             };
-            let _list = BoListUse(&self.in_ioctl);
-            Ok(submit(handle))
+            if self.worker.is_some() {
+                let events = self.sh.ev.try_lock().map_err(|_| "native VM event queue busy")?;
+                if st.applied < events.queued {
+                    return Err("native VM mapping events pending".into());
+                }
+            }
+            st.k.access_bo_list(st.t.live_bos(spans)?, extra)
+        }
+
+        /// Publish a ticket with a prepared Access list. Caller-held guest
+        /// mapping exclusion keeps the list valid after the preflight and
+        /// through the CS ioctl. The kernel retains its own BO references.
+        pub(crate) fn with_prepared_access_bo_list<R>(
+            &self, list: &super::kernel::AccessBoList, publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
+        ) -> R {
+            if self.worker.is_some() {
+                let _events = self.sh.ev.lock().unwrap();
+                publish();
+            } else {
+                let _state = self.sh.st.lock().unwrap();
+                publish();
+            }
+            submit(list.handle())
+        }
+
+        /// The one-ioctl form of prepared Access residency.
+        pub(crate) fn with_access_bo_list<R>(
+            &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
+            publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
+        ) -> Result<R, String> {
+            let list = self.prepare_access_bo_list(spans, extra, wait)?;
+            Ok(self.with_prepared_access_bo_list(&list, publish, submit))
         }
 
         pub fn gpu_live(&self, va: u64, len: u64) -> bool {

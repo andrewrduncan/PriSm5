@@ -472,6 +472,9 @@ impl Composite {
         }
         let ordering = Self::ordering_writes(piece);
         let mut writes = Vec::new();
+        let mut mapping = None;
+        let mut reservation = None;
+        let repage = crate::mem::repage_seq();
         let t = self.native.try_submit_after(q, piece, &mut |access| {
             let (Some(reads), Some(w)) = (&access.reads, &access.writes) else {
                 return Err("the piece's descriptors changed: what it reads or writes is not declared".into());
@@ -539,11 +542,44 @@ impl Composite {
                 self.counts.image_alias.fetch_add(1, Relaxed);
                 return Err(format!("raw buffer range aliases an image after making it current: {why}"));
             }
+            if live && !union.is_empty() {
+                let raw_writes: Vec<_> = all_writes.iter().map(|&(start, size)| GuestRange { start, size }).collect();
+                let pending = self.vulkan.reserve_gpu_access(q, &raw_writes)
+                    .ok_or("native access reservation unavailable")?;
+                // Recorder reservation precedes the mapping mutex. The
+                // snapshot and any writeback were done without the mutex.
+                let guard = crate::mem::try_mapping_read();
+                let current = guard.is_some() && union.iter().all(|&(a, n)| {
+                    !crate::mem::repaged_since(a, a + n, repage)
+                });
+                let ranges: Vec<_> = union.iter().map(|&(start, size)| GuestRange { start, size }).collect();
+                if !current || !pending.register_mapping(&ranges) {
+                    pending.cancel();
+                    return Err("native access mapping changed or is busy".into());
+                }
+                mapping = guard;
+                reservation = Some(pending);
+            }
             self.counts.made_current.fetch_add(union.len() as u64, Relaxed);
             writes.extend_from_slice(w);
             Ok(())
-        }, after, &mut |b, n| self.descriptor_current(b, n))?;
+        }, after, &mut |b, n| self.descriptor_current(b, n));
+        let t = match t {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                if let Some(pending) = reservation { pending.cancel(); }
+                return Err(error);
+            }
+        };
         writes.extend(ordering);
+        if let Some(pending) = reservation {
+            self.counts.reported_writes.fetch_add(writes.len() as u64, Relaxed);
+            let mut by = TicketSet::default();
+            by.insert(t);
+            let receipts = pending.gpu_wrote(self.native.as_backend(), &by);
+            drop(mapping);
+            return Ok((t, receipts.tickets().first().copied()));
+        }
         if !VULKAN_GPU_WROTE || writes.is_empty() {
             return Ok((t, None));
         }

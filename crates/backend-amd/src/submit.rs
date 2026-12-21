@@ -262,6 +262,8 @@ impl Queues {
         let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
         let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
         let mut queue = lane.q.lock().unwrap();
+        let access_list = spans.map(|spans| s.vm.prepare_access_bo_list(spans, &[], false))
+            .transpose().map_err(QueueError::Submit)?;
         let fresh = |gfx12| {
             let mut ib = Ib::new(gfx12);
             ib.acquire_inv();
@@ -282,10 +284,10 @@ impl Queues {
                 *published = true;
             };
             let submit = |handle| queue.submit_reserved(r, waits, handle);
-            let t = match spans {
-                Some(spans) => s.vm.with_access_bo_list(spans, &[], true, publish, submit),
-                None => s.vm.with_bo_list(publish, submit),
-            }.map_err(QueueError::Submit)??;
+            let t = match &access_list {
+                Some(list) => s.vm.with_prepared_access_bo_list(list, publish, submit),
+                None => s.vm.with_bo_list(publish, submit).map_err(QueueError::Submit)?,
+            }?;
             debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {

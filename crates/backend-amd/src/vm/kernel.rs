@@ -176,6 +176,25 @@ fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, Stri
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A private BO list handle retained by its submitter through each ioctl.
+pub(crate) struct AccessBoList {
+    dev: Arc<Device>,
+    handle: u32,
+}
+
+impl AccessBoList {
+    pub(crate) fn handle(&self) -> u32 { self.handle }
+}
+
+impl Drop for AccessBoList {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: this list is private to its submitter and all calls using it returned.
+            unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, self.handle) };
+        }
+    }
+}
+
 pub struct DrmKernel {
     dev: Arc<Device>,
     files: Arc<dyn SectionFiles>,
@@ -320,13 +339,13 @@ impl DrmKernel {
     }
 
     /// A one-off list for proven guest accesses and explicitly imported images.
-    pub(super) fn access_bo_list(&mut self, bos: BTreeSet<BoId>, extra: &[u32]) -> Result<u32, String> {
+    pub(super) fn access_bo_list(&self, bos: BTreeSet<BoId>, extra: &[u32]) -> Result<AccessBoList, String> {
         let mut handles: BTreeSet<_> = extra.iter().copied().collect();
         for bo in bos {
             handles.insert(self.bos.get(&bo).ok_or("native Access BO is no longer imported")?.kms);
         }
         if handles.is_empty() {
-            return Ok(0);
+            return Ok(AccessBoList { dev: self.dev.clone(), handle: 0 });
         }
         let mut entries: Vec<_> = handles.into_iter()
             .map(|bo_handle| drm::BoListEntry { bo_handle, bo_priority: 0 }).collect();
@@ -336,8 +355,7 @@ impl DrmKernel {
         if r != 0 {
             return Err(format!("amdgpu_bo_list_create_raw ({} Access BOs): {}", entries.len(), drm::errno_text(r)));
         }
-        self.old_lists.push(handle);
-        Ok(handle)
+        Ok(AccessBoList { dev: self.dev.clone(), handle })
     }
 
     /// Destroys replaced lists: call only when no submit can still name them.
