@@ -346,7 +346,9 @@ fn snapshot(c: Candidate) -> Snapshot {
     let Some(mapping) = mem::try_mapping_read() else { return Snapshot::Busy };
     let Some(vma) = mapping.find(c.addr) else { return Snapshot::Busy };
     let n = bound.min((vma.end() - c.addr) as usize);
-    if !eligible(vma, n) || vma.slots != 0 && !mapping.has_unique_section_backing(c.addr, n as u64) {
+    if !eligible(vma, n)
+        || mapping.phys_run(c.addr, n as u64).is_some() && !mapping.has_unique_section_backing(c.addr, n as u64)
+    {
         return Snapshot::Ineligible;
     }
     if mem::repaged_since(c.addr, c.addr + n as u64, c.repage)
@@ -356,7 +358,15 @@ fn snapshot(c: Candidate) -> Snapshot {
     }
     // SAFETY: program addresses are aligned. The entire copy is within the
     // host-readable read-only module view held by MappingRead, with no alias.
-    Snapshot::Words(unsafe { std::slice::from_raw_parts(c.addr as *const u32, n / 4) }.to_vec())
+    let words = unsafe { std::slice::from_raw_parts(c.addr as *const u32, n / 4) }.to_vec();
+    drop(mapping);
+    if !still_current(c, n as u64) || super::exec::pending_writes(c.addr, n as u64).is_some()
+        || super::backend::pending_raw_write(c.addr, n as u64)
+        || super::resident::gpu_protected_or_dirty(c.addr, n as u64)
+    {
+        return Snapshot::Busy;
+    }
+    Snapshot::Words(words)
 }
 
 fn eligible(vma: &mem::Vma, bytes: usize) -> bool {

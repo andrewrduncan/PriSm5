@@ -6006,10 +6006,24 @@ struct Landing<'a>(&'a Flights, (u64, u64), Arc<Flight>);
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
         if let Some(m) = self.0.lock().as_mut() {
-            m.remove(&self.1);
+            if m.get(&self.1).is_some_and(|f| Arc::ptr_eq(f, &self.2)) {
+                m.remove(&self.1);
+            }
         }
         *self.2.done.lock() = true;
         self.2.cv.notify_all();
+    }
+}
+
+impl Flight {
+    fn new(ahead: bool) -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            cv: parking_lot::Condvar::new(),
+            owner: super::precompile::boostable_thread(),
+            ahead,
+            live_started: Default::default(),
+        })
     }
 }
 
@@ -6017,42 +6031,53 @@ fn enter_flight(flights: &Flights, key: (u64, u64), ahead: bool) -> (bool, Arc<F
     let mut g = flights.lock();
     match g.get_or_insert_with(HashMap::new).entry(key) {
         std::collections::hash_map::Entry::Occupied(f) => (false, f.get().clone()),
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), ahead, live_started: Default::default() });
-            (true, v.insert(f).clone())
-        }
+        std::collections::hash_map::Entry::Vacant(v) => (true, v.insert(Flight::new(ahead)).clone()),
     }
 }
 
-/// `have` if it finds one, else `make`; of threads that come for one `key` at a time, the first
-/// makes it and the others wait for it. Whoever waited longer than `patience`, or finds nothing
-/// after it, makes its own: the wait can cost time, never a deadlock.
+fn take_over_flight(flights: &Flights, key: (u64, u64), ahead: &Arc<Flight>) -> Option<Arc<Flight>> {
+    let mut g = flights.lock();
+    let entry = g.as_mut()?.get_mut(&key)?;
+    if !Arc::ptr_eq(entry, ahead) {
+        return None;
+    }
+    ahead.live_started.store(true, std::sync::atomic::Ordering::Release);
+    *entry = Flight::new(false);
+    Some(entry.clone())
+}
+
+/// `have` if it finds one, else `make`. Same-key live callers follow one
+/// owner. A live caller may take over an unfinished speculative flight.
 fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Duration, have: impl Fn() -> Option<T>, make: impl FnOnce() -> T) -> T {
-    let (mine, flight) = enter_flight(flights, key, false);
-    let _landing = if mine {
-        Some(Landing(flights, key, flight))
-    } else {
+    loop {
+        let (mine, flight) = enter_flight(flights, key, false);
+        if mine {
+            let _landing = Landing(flights, key, flight);
+            return have().unwrap_or_else(make);
+        }
         if let Some(h) = flight.owner {
             super::precompile::boost(h);
         }
         let start = std::time::Instant::now();
-        let patience = if flight.ahead { patience.min(std::time::Duration::from_millis(5)) } else { patience };
-        let until = start + patience;
+        let until = start + if flight.ahead { patience.min(std::time::Duration::from_millis(5)) } else { patience };
         let mut done = flight.done.lock();
         while !*done && !flight.cv.wait_until(&mut done, until).timed_out() {}
         drop(done);
-        if flight.ahead {
-            super::translation_ahead::note_wait(start.elapsed());
-            let ready = have();
-            if ready.is_none() {
-                flight.live_started.store(true, std::sync::atomic::Ordering::Release);
-            }
-            return ready.unwrap_or_else(make);
+        if !flight.ahead {
+            // Maintain the original live-flight timeout/fallback semantics.
+            return have().unwrap_or_else(make);
         }
-        None
-    };
-    // (The first one too: another may have landed just before it looked.)
-    have().unwrap_or_else(make)
+        super::translation_ahead::note_wait(start.elapsed());
+        if let Some(result) = have() {
+            return result;
+        }
+        if let Some(live) = take_over_flight(flights, key, &flight) {
+            let _landing = Landing(flights, key, live);
+            return have().unwrap_or_else(make);
+        }
+        // Another caller took over or the worker finished. Join the current
+        // flight so concurrent live callers do not each repeat the emission.
+    }
 }
 
 #[cfg(test)]
@@ -6062,14 +6087,34 @@ mod flight_tests {
     use std::time::Duration;
 
     #[test]
-    fn translation_ahead_live_fallback_marks_speculation_superseded() {
+    fn translation_ahead_live_fallback_replaces_the_speculative_flight() {
         let flights = Flights::new(None);
-        let (mine, flight) = enter_flight(&flights, (4, 5), true);
+        let key = (4, 5);
+        let (mine, flight) = enter_flight(&flights, key, true);
         assert!(mine);
-        let _landing = Landing(&flights, (4, 5), flight.clone());
-        let got = once_at_a_time(&flights, (4, 5), Duration::ZERO, || None, || 7);
-        assert_eq!(got, 7);
-        assert!(flight.live_started.load(Ordering::Acquire));
+        let landing = Landing(&flights, key, flight.clone());
+        let kept = Mutex::new(None);
+        std::thread::scope(|scope| {
+            let (started, first) = std::sync::mpsc::channel();
+            let (finish, wait) = std::sync::mpsc::channel();
+            let (f, k) = (&flights, &kept);
+            let a = scope.spawn(move || once_at_a_time(f, key, Duration::ZERO, || *k.lock(), || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                *k.lock() = Some(7);
+                7
+            }));
+            first.recv().unwrap();
+            assert!(flight.live_started.load(Ordering::Acquire));
+            drop(landing);
+            assert!(!flights.lock().as_ref().unwrap()[&key].ahead);
+            let b = scope.spawn(|| once_at_a_time(&flights, key, Duration::from_secs(1), || *kept.lock(),
+                || panic!("second live caller would emit a duplicate")));
+            finish.send(()).unwrap();
+            assert_eq!(a.join().unwrap(), 7);
+            assert_eq!(b.join().unwrap(), 7);
+        });
+        assert!(flights.lock().as_ref().unwrap().is_empty());
     }
 
     #[test]
