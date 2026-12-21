@@ -318,6 +318,8 @@ pub enum ColorLayout {
     Linear,
     /// Tight packed A2B10G10R10 scanout rows with FDCC disabled.
     LinearRgb10,
+    /// A mapped linear colour view with a translated GFX12 CB_COLOR_INFO word.
+    LinearColour { info: u32, bytes: u8 },
     /// Calibrated optimal SW_64KB allocation for the 1920x540 class.
     Optimal64Kb,
     /// Calibrated optimal 4K colour allocation.
@@ -351,7 +353,11 @@ pub struct ColorTarget {
 
 impl ColorTarget {
     pub fn bytes_per_pixel(self) -> u64 {
-        if self.layout == ColorLayout::LinearRgb10 { 4 } else { 8 }
+        match self.layout {
+            ColorLayout::LinearRgb10 => 4,
+            ColorLayout::LinearColour { bytes, .. } => u64::from(bytes),
+            _ => 8,
+        }
     }
 }
 
@@ -525,6 +531,7 @@ pub struct PreallocatedDraw {
     target: ColorTarget,
     count: u32,
     depth_only: bool,
+    bringup: bool,
 }
 
 /// Prepare fixed-function state from the actual guest draw. The same
@@ -533,6 +540,28 @@ pub fn prepare_preallocated_draw(
     guest: &[(u32, u32)], target: ColorTarget, count: u32,
 ) -> Result<PreallocatedDraw, String> {
     prepare_observing(guest, target, count, false, |_| {})
+}
+
+/// Experimental standalone route. A register observation can limit
+/// fidelity, but only a missing executable binding or memory proof blocks it.
+pub fn prepare_bringup_draw(
+    guest: &[(u32, u32)], target: ColorTarget, count: u32,
+) -> Result<PreallocatedDraw, String> {
+    if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_)) {
+        return Err("GFX12 DCC colour draw quarantined".into());
+    }
+    let guest: BTreeMap<u32, u32> = guest.iter().copied().collect();
+    let read = |addr| guest.get(&addr).copied().unwrap_or(0);
+    prepare_fixed(guest.iter().filter(|&(a, _)| !host_owned(*a)).map(|(&a, &v)| (a, v)),
+                  read, target, count, false, true)
+}
+
+fn warn_bringup(message: String) {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    if seen.len() < 128 && seen.insert(message.clone()) {
+        eprintln!("GFX12 draw warning: {message}");
+    }
 }
 
 fn prepare_observing(
@@ -562,17 +591,34 @@ fn prepare_observing(
     prepare_fixed(fixed, |addr| {
         on_read(addr);
         guest.get(&addr).copied().unwrap_or(0)
-    }, target, count, depth_only)
+    }, target, count, depth_only, false)
 }
 
 fn prepare_fixed(
-    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32, depth_only: bool,
+    fixed: impl Iterator<Item = (u32, u32)>, r: impl Fn(u32) -> u32 + Copy, target: ColorTarget, count: u32, depth_only: bool, bringup: bool,
 ) -> Result<PreallocatedDraw, String> {
-    validate_guest(r, target, count, depth_only)?;
+    if let Err(error) = validate_guest(r, target, count, depth_only) {
+        if !bringup {
+            return Err(error);
+        }
+        warn_bringup(error);
+    }
     let mut state = State::default();
     state.regs.extend(STOCK_DRAW_REGS.iter().copied());
     for (a, v) in fixed {
         if v == 0 {
+            continue;
+        }
+        if bringup {
+            match regmap::fields_gfx12(a, v) {
+                Ok(Some(w)) => {
+                    if w.lost != 0 {
+                        warn_bringup(format!("register {a:#x} loses bits {:#x}", w.lost));
+                    }
+                    state.set(w.addr, &[w.value]);
+                }
+                _ => warn_bringup(format!("untranslated register {a:#x}")),
+            }
             continue;
         }
         match regmap::fields_gfx12(a, v) {
@@ -592,7 +638,14 @@ fn prepare_fixed(
             Err(_) => return Err(format!("GFX12 unknown guest register {a:#x} = {v:#x}")),
         }
     }
-    let (lo, hi) = scissor(r, target.width, target.height)?;
+    let (lo, hi) = match scissor(r, target.width, target.height) {
+        Ok(scissor) => scissor,
+        Err(error) if bringup => {
+            warn_bringup(error);
+            ([0, 0], [target.width, target.height])
+        }
+        Err(error) => return Err(error),
+    };
     let tl = pair(lo[0], lo[1]);
     let br = pair(hi[0] - 1, hi[1] - 1);
     state.set(0x28180, &[0, pair(target.width, target.height)]);
@@ -603,8 +656,9 @@ fn prepare_fixed(
     // stock baseline must not supply a missing dynamic offset.
     state.set(0x2843c, &[r(0x2843c), r(0x28440), r(0x28444), r(0x28448), r(0x2844c), r(0x28450), r(0x282d0), r(0x282d4)]);
     state.set(0x2842c, &[r(0x28be8), r(0x28bec), r(0x28bf0), r(0x28bf4)]);
-    state.set(0x28850, &[0xf]); // CB_TARGET_MASK
-    state.set(0x28854, &[0xf]); // CB_SHADER_MASK
+    let cb_mask = if bringup && r(0x28714) & 15 == 0 { 0 } else if bringup { r(0x28238) & r(0x2823c) & 15 } else { 15 };
+    state.set(0x28850, &[cb_mask]); // CB_TARGET_MASK
+    state.set(0x28854, &[cb_mask]); // CB_SHADER_MASK
 
     // The stock preallocated NGG state (same draw limit and vertex ABI as the
     // fixture), with one interpolant and no primitive-ID payload.
@@ -626,14 +680,18 @@ fn prepare_fixed(
     // DCC/CMASK addresses. FDCC_CONTROL and ATTRIB3 are the only two stock
     // draw-state words that differ between the calibrated host layouts.
     let (fdcc, attrib3) = match target.layout {
-        ColorLayout::Linear | ColorLayout::LinearRgb10 => (0x1000_0004, 0x0100_0000),
+        ColorLayout::Linear | ColorLayout::LinearRgb10 | ColorLayout::LinearColour { .. } => (0x1000_0004, 0x0100_0000),
         ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => (0x1000_0044, 0x0101_8000),
     };
     state.set(0x28c60, &[0, 0, 0, 0, fdcc]);
     state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
     // GFX12 moves FORMAT to bits 0..4. The scanout view is 2_10_10_10
     // UNORM, standard component order, with the guest's clamp bit.
-    let colour_info = if target.layout == ColorLayout::LinearRgb10 { 0x0000_8009 } else { 0x0006_070c };
+    let colour_info = match target.layout {
+        ColorLayout::LinearRgb10 => 0x0000_8009,
+        ColorLayout::LinearColour { info, .. } => info,
+        _ => 0x0006_070c,
+    };
     state.set(0x28ec0, &[colour_info, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
     if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_)) {
@@ -656,7 +714,12 @@ fn prepare_fixed(
         state.set(0x28ec0, &[0; 8]);
         state.set(0x28070, &[r(0x28800), 0]);
     }
-    Ok(PreallocatedDraw { state, target, count, depth_only })
+    if bringup {
+        state.set(0x28654, &[r(0x28714) & 15]); // deliver the actual MRT0 export format
+        state.set(0x2865c, &[r(0x286cc), r(0x286d0)]);
+        state.set(0x30908, &[r(0x30908)]);
+    }
+    Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
 }
 
 const ES_USER_BASE: u32 = 0xb230;
@@ -733,7 +796,7 @@ impl PreallocatedDraw {
         &self, target: ColorTarget, es: &Program, ps: &Program, es_bytes: u32, ps_bytes: u32,
     ) -> Result<State, String> {
         let alignment = match target.layout {
-            ColorLayout::Linear | ColorLayout::LinearRgb10 => 256,
+            ColorLayout::Linear | ColorLayout::LinearRgb10 | ColorLayout::LinearColour { .. } => 256,
             ColorLayout::Optimal64Kb | ColorLayout::OptimalDcc64Kb(_) => 65536,
         };
         if (target.width, target.height, target.layout) != (self.target.width, self.target.height, self.target.layout)
@@ -744,9 +807,9 @@ impl PreallocatedDraw {
         }
         let es_vgprs = es.rsrc1 & 0x3f;
         let ps_vgprs = ps.rsrc1 & 0x3f;
-        let es_users = es.user.len() == ES_USER_WORDS || (target.layout == ColorLayout::LinearRgb10 && es.user.len() == 4);
+        let es_users = self.bringup && es.user.len() <= 32 || es.user.len() == ES_USER_WORDS || (target.layout == ColorLayout::LinearRgb10 && es.user.len() == 4);
         let ps_limit = if target.layout == ColorLayout::LinearRgb10 { 7 } else { 2 };
-        if !es_users || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > ps_limit || ps.rsrc2 & !0x3e != 0
+        if !es_users || (if self.bringup { ps.user.len() > 32 } else { ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > ps_limit || ps.rsrc2 & !0x3e != 0 })
             || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
             || es.va & 0xff != 0 || ps.va & 0xff != 0
             || es.va >> 40 != ps.va >> 40
@@ -897,7 +960,7 @@ fn encode_preallocated_piece_with_depth(
     }
     for (index, draw) in draws.iter().enumerate() {
         let supported_layout = match draw.target.layout {
-            ColorLayout::Linear | ColorLayout::LinearRgb10 => true,
+            ColorLayout::Linear | ColorLayout::LinearRgb10 | ColorLayout::LinearColour { .. } => true,
             ColorLayout::OptimalDcc64Kb(_) => draws.len() == 1 && depth.is_none(),
             ColorLayout::Optimal64Kb => false,
         };
