@@ -18443,6 +18443,43 @@ mod export_lease_tests {
         });
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.err(), Some("sample overlaps another GPU owned image"));
         with(|im| { im.native_dcc_unknown.remove(&meta_b); });
+
+        // Keep a real Vulkan write to the intersecting image submitted but
+        // incomplete. The same dry hit must only admit after that write retires.
+        use ash::vk;
+        let c = super::super::vk::ctx();
+        let intersecting = with(|im| im.map[&kb].image);
+        exec.record_queued_handoff_test_clear(intersecting, kb.format);
+        let before_writer = super::super::exec::next_seq().saturating_sub(1);
+        let mut timeline = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let blocker = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None) }.unwrap();
+        c.submit_timeline(false, &[], &[(blocker, 1, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], vk::Fence::null()).unwrap();
+        exec.submit_for("unfinished intersecting sample writer");
+        let writer = super::super::exec::next_seq().saturating_sub(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::exec::submitted_seq() < writer && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let submitted_outstanding = writer > before_writer
+            && super::super::exec::submitted_seq() >= writer
+            && super::super::exec::completed_seq() < writer;
+        let queued = submitted_outstanding.then(|| unsafe {
+            export_draw_queued_why(target, crate::mem::PAGE, std::slice::from_ref(&request), writer)
+        });
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(blocker).value(1)) }.unwrap();
+        let rejection = match queued {
+            Some(Ok(lease)) => {
+                unsafe { lease.cancel() }.unwrap();
+                None
+            }
+            Some(Err(reason)) => Some(reason),
+            None => None,
+        };
+        super::super::exec::wait_done(writer);
+        unsafe { c.device.destroy_semaphore(blocker, None) };
+        assert!(submitted_outstanding, "intersecting clear must have reached the GPU queue");
+        assert_eq!(rejection, Some("sample overlap has uncompleted batch"));
+
         let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.unwrap();
         let ready = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
