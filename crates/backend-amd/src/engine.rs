@@ -666,7 +666,7 @@ impl NativeBackend {
                     let item = self.draw(list, work, d)?;
                     out.push(entry(item));
                 }
-                op => return Err(format!("{at:#x}: {}", unsupported(&op))),
+                op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
             }
         }
         Ok(())
@@ -1055,6 +1055,16 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
         }
         Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
         Ptr::Pc(o) => code_base.checked_add(*o),
+    }
+}
+
+/// For packets nothing models (A24): the opcode or private operation, as a word the skip table keeps
+/// (`skip_class` drops numbers and 0x words), so each gets its own row.
+fn packet_name(op: &Op, opcode: u32) -> String {
+    match op {
+        Op::Unmodelled | Op::Unknown { private: None } => format!(" (opcode {opcode:02x}h)"),
+        Op::Unknown { private: Some(p) } => format!(" (private operation {p:x}h)"),
+        _ => String::new(),
     }
 }
 
@@ -1530,4 +1540,15 @@ mod access_tests {
         let a = access(&[g], &[Some(vec![0x5000, 0x3])], &[false]);
         assert_eq!(a.reads, Some(vec![(0x3_0000_5000, 0x20)]));
     }
+
+    #[test]
+    fn unmodelled_and_unknown_packets_keep_their_opcode_in_the_skip_table() {
+        let name = packet_name(&Op::Unmodelled, 0x68);
+        assert_eq!(name, " (opcode 68h)");
+        assert_eq!(skip_class(&format!("0x1000: {}{name}", unsupported(&Op::Unmodelled))), "a packet nothing models yet (opcode 68h)");
+        assert_ne!(skip_class(&packet_name(&Op::Unknown { private: None }, 0x10)), skip_class(&packet_name(&Op::Unknown { private: None }, 0x11)));
+        assert_eq!(packet_name(&Op::Unknown { private: Some(0x2a) }, 0), " (private operation 2ah)");
+        assert_eq!(packet_name(&Op::Nop, 0x10), "");
+    }
+
 }
