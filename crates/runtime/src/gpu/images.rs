@@ -3287,10 +3287,19 @@ impl Image {
     }
 }
 
+pub(super) struct RenderedImage {
+    pub image: hal::Image,
+    pub format: hal::Format,
+    pub width: u32,
+    pub height: u32,
+    pub backing: Option<u64>,
+    pub native_generation: Option<u64>,
+}
+
 /// An image's use stamp: the frame of its last lookup, memoized lookups
 /// included, so that the least recently used images can go when video
-/// memory runs short (`Images::evict`). Leaked (8 bytes per image ever
-/// made): the memos read it without the cache's lock.
+/// memory runs short (`Images::evict`). The stamp is kept alive because memoized
+/// lookups read it without the cache's lock.
 #[derive(Clone, Copy)]
 pub struct UseStamp(&'static Stamps);
 
@@ -3299,11 +3308,32 @@ pub struct UseStamp(&'static Stamps);
 pub struct Stamps {
     used: std::sync::atomic::AtomicU64,
     drawn: std::sync::atomic::AtomicU64,
+    native_generation: std::sync::atomic::AtomicU64,
 }
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps {
+            used: std::sync::atomic::AtomicU64::new(frame),
+            drawn: std::sync::atomic::AtomicU64::new(0),
+            native_generation: std::sync::atomic::AtomicU64::new(0),
+        })))
+    }
+
+    /// Identity of the last completed native handback, if a draw or storage
+    /// write has not invalidated it. Transfers are checked by the guest census.
+    fn native_generation(&self) -> Option<u64> {
+        let generation = self.0.native_generation.load(std::sync::atomic::Ordering::Acquire);
+        (generation != 0).then_some(generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stamp_native_generation(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.0.native_generation.store(generation, Ordering::Release);
+        generation
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -3322,6 +3352,9 @@ impl UseStamp {
     /// store per image and frame; racing threads may lose a frame's bit).
     #[inline]
     pub fn stamp_drawn(&self, frame: u64) {
+        if self.0.native_generation.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.0.native_generation.store(0, std::sync::atomic::Ordering::Release);
+        }
         let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
         let last = v >> 16;
         if last == frame && v & 1 != 0 {
@@ -8999,6 +9032,10 @@ fn mark_native_written(im: &mut Images, key: ImageKey, id: u64, ordered_storage_
     // uncommon caller did not prepare the target through surface_image.
     if !ordered_storage_write { image.unsequenced_write = true; }
     image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    if super::flipvk::log_every() {
+        let generation = image.used.stamp_native_generation();
+        crate::info!("flipvk native generation: buffer {:#x}, backing {id}, generation {generation}", key.base);
+    }
     im.gpu_bases.insert(key.base);
     im.index_owned(key);
     LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -16720,7 +16757,7 @@ impl Images {
     /// size first (the title draws a display buffer at another size after
     /// it changes its display mode, and the larger image of the old size
     /// stays at the address, no longer drawn), else the largest.
-    pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(hal::Image, hal::Format, u32, u32, Option<u64>)> {
+    pub(super) fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<RenderedImage> {
         #[cfg(target_os = "linux")]
         if lease::base_reserved(base) {
             crate::error!("presentation reached an externally owned image");
@@ -16741,7 +16778,14 @@ impl Images {
                 // Presented: in use even when not rendered again (a static
                 // screen flipped as it is), so never evicted meanwhile.
                 i.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
-                Some((i.image, i.key.format, i.key.width, i.key.height, i.mem.export_id()))
+                Some(RenderedImage {
+                    image: i.image,
+                    format: i.key.format,
+                    width: i.key.width,
+                    height: i.key.height,
+                    backing: i.mem.export_id(),
+                    native_generation: i.used.native_generation(),
+                })
             })
     }
 
@@ -18074,6 +18118,19 @@ mod dry_lookup_tests {
 
         im.map.get_mut(&sibling).unwrap().mem.memory = <ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(2);
         assert_eq!(refusal(&im), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn later_draw_invalidates_native_generation_in_the_same_frame() {
+        let used = UseStamp::new(0);
+        used.stamp_drawn(9);
+        let first = used.stamp_native_generation();
+        assert_eq!(used.native_generation(), Some(first));
+        used.stamp_drawn(9);
+        assert_eq!(used.native_generation(), None);
+        let next = used.stamp_native_generation();
+        assert!(next > first);
     }
 
     #[test]
