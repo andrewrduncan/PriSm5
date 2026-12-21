@@ -11,6 +11,8 @@
 #   golden.sh band <counters>...                -> min/max per counter of three or more baseline runs
 #   golden.sh compare <golden dir> <new dir>    -> tier A diffs, then counters against the band;
 #                                                  exit 1 on any difference
+#       A same-run log beside counters-NAME.txt as counters-NAME.prism5.log
+#       may prove a translation-related upper max-frame exception.
 #   golden.sh replay [--require-ab] <replay log> [candidate log]
 #       Packet diagnostics; --require-ab requires one interleaved A/B session. Work/HAL diagnostic only.
 #
@@ -186,8 +188,11 @@ compare() {
             [ -f "$c" ] || continue
             samples=$((samples + 1))
             checked=1
-            python3 - "$b" "$c" "${GOLDEN_WIDEN:-0.10}" <<'PY' || bad=1
+            python3 - "$b" "$c" "${GOLDEN_WIDEN:-0.10}" "$(dirname -- "${BASH_SOURCE[0]}")" <<'PY' || bad=1
 import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[4])
+from golden_hitches import translation_exceptions
 band = {l.split()[0]: tuple(map(float, l.split()[1:3])) for l in open(sys.argv[1])}
 w = float(sys.argv[3]); out = 0
 sample = {k: float(v) for k, v in (line.split() for line in open(sys.argv[2]))}
@@ -205,6 +210,10 @@ for k, v in sample.items():
     )
     ok = v <= hi + pad if upper_only else lo - pad <= v <= hi + pad
     bound = f"upper {hi:.6g}" if upper_only else f"band [{lo:.6g}, {hi:.6g}]"
+    proofs = translation_exceptions(sys.argv[2], k, sample, hi + pad) if not ok and v > hi + pad else []
+    if proofs:
+        ok = True
+        print(f"translation exception {k}: {'; '.join(proofs)}")
     print(f"{'  in' if ok else 'OUT '} {sys.argv[2].rsplit('/',1)[-1]} {k} {v:.6g} {bound}")
     out |= not ok
 sys.exit(out)
