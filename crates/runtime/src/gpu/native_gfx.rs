@@ -726,22 +726,48 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
     Ok(PreparedDraw { draw: d, colour, depth, buffer_reads, image_reads, image_writes })
 }
 
-/// The native graphics queue's tickets as Composite sees them (the namespace is ARCH-IR's to
-/// confirm; the seq is the shadow queue's timeline point).
-pub const PIECE_QUEUE: gpu_backend::QueueId = gpu_backend::QueueId(0x4e47_0000);
+/// Graphics image handback receipts. The sequence is the shadow queue's
+/// point, but the receipt completes only after Vulkan reacquires the image
+/// and the cache has retired its reservation.
+pub(super) const PIECE_RECEIPT_QUEUE: gpu_backend::QueueId = gpu_backend::QueueId(0x4e47_0000);
 
 /// The shadow queue's timeline imported into Vulkan (the handback acquires wait on it).
 static PIECE_TIMELINE: Mutex<Option<std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>>> = Mutex::new(None);
-/// Handbacks queued on the GPU, finished once their acquire is done (checked at each piece).
-static PIECE_HANDBACKS: Mutex<Vec<super::images::QueuedNativePieceHandback>> = Mutex::new(Vec::new());
+static PIECE_HANDBACKS: Mutex<std::collections::VecDeque<(u64, super::images::QueuedNativePieceHandback)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// Finishes the queued handbacks whose Vulkan acquire is done, in order.
 pub fn poll_piece_handbacks() -> Result<(), String> {
-    let mut g = PIECE_HANDBACKS.lock();
-    while g.first().map(|h| h.ready()).transpose()?.unwrap_or(false) {
-        g.remove(0).finish()?;
+    let mut pending = PIECE_HANDBACKS.lock();
+    while pending.front().map(|(_, handback)| handback.ready()).transpose()?.unwrap_or(false) {
+        pending.pop_front().unwrap().1.finish()?;
     }
     Ok(())
+}
+
+/// A guest mapping writer can drive handback retirement without a later draw.
+pub(super) fn piece_receipt_done(seq: u64) -> bool {
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    if let Err(error) = poll_piece_handbacks() {
+        super::exec::lose_device();
+        crate::error!("native gfx piece handback: {error}");
+        return true;
+    }
+    PIECE_HANDBACKS.lock().iter().all(|&(point, _)| point != seq)
+}
+
+pub(super) fn wait_piece_receipt(seq: u64, timeout: std::time::Duration) -> gpu_backend::WaitResult {
+    use gpu_backend::WaitResult;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    while !piece_receipt_done(seq) {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() { return WaitResult::Timeout; }
+        std::thread::sleep(left.min(Duration::from_micros(100)));
+    }
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) { WaitResult::Failed }
+    else { WaitResult::Complete }
 }
 
 /// Waits for every queued handback (its Vulkan acquire) and finishes it: after this no
@@ -824,9 +850,9 @@ pub(crate) fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_bac
         }
         g.clone().unwrap()
     };
-    let ticket = gpu_backend::Ticket { queue: PIECE_QUEUE, seq };
+    let ticket = gpu_backend::Ticket { queue: PIECE_RECEIPT_QUEUE, seq };
     let handback = lease.queue_handback(ticket, &timeline, true).map_err(PieceSubmitError::terminal)?;
-    PIECE_HANDBACKS.lock().push(handback);
+    PIECE_HANDBACKS.lock().push_back((seq, handback));
     drop(mapping);
     Ok(ticket)
 }
