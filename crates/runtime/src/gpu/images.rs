@@ -5334,6 +5334,9 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written) {
             im.dry_sample_lookup(t, frame, want)
         } else { Err("dry lookup needs image refresh or upload") };
+        if im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+            if let Err(reason) = &dry { return Err(*reason); }
+        }
         let (view, image, dry_lookup) = match dry {
             Ok((view, image, used)) => {
                 // The real cached-hit path would only stamp this use.
@@ -5653,6 +5656,17 @@ fn native_sample_current(img: &Image) -> bool {
     native_sample_current_for_view(img, false)
 }
 
+/// Captured four-mip storage chain after translated binds one view per mip.
+/// The initial upload establishes all levels, and the later storage bindings
+/// record each mip's own generation rather than one common generation.
+#[cfg(target_os = "linux")]
+fn native_rgba16f_four_mip_storage_chain(img: &Image) -> bool {
+    img.key.format == hal::Format::R16G16B16A16_SFLOAT
+        && (img.key.width, img.key.height, img.key.layers, img.key.levels, img.key.ty3d, img.key.cube) == (1280, 720, 1, 4, false, false)
+        && img.mip_gens.len() == 4 && img.mip_gens.iter().all(|&generation| generation != 0)
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
+}
+
 #[cfg(target_os = "linux")]
 fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
     // These storage backings are calibrated only for their normalized aliases.
@@ -5664,7 +5678,7 @@ fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
         && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none() && img.write_gen != 0
             && img.key.format == hal::Format::R16G16B16A16_SFLOAT
             && (img.key.width, img.key.height, img.key.layers, img.key.levels, img.key.ty3d, img.key.cube) == (1280, 720, 1, 4, false, false)
-            && img.mip_gens == [img.write_gen] && img.layout.is_some() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            && (img.mip_gens == [img.write_gen] || native_rgba16f_four_mip_storage_chain(img)) && img.layout.is_some() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
             && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export)) || (img.gpu_written && img.source.is_none()
             && img.key.levels == 1 && img.key.layers == 1 && !img.key.ty3d && !img.key.cube && img.mip_gens.len() == 1 && img.mip_gens[0] != 0
             && super::vk::try_ctx().is_some_and(|c| {
@@ -6627,7 +6641,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let overlaps = |base, span| native_overlap(sample.key.base, sample_span, base, span)
             || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
         let other_key = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))).map(|i| i.key);
-        let needs_dry = other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+        let complete_mip_chain = native_rgba16f_four_mip_storage_chain(before);
+        let needs_dry = complete_mip_chain || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
             && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))
                 && !native_overlap_ordered(before, i) && (before.unsequenced_write || i.unsequenced_write));
         let pure_hit = if needs_dry {
@@ -6637,6 +6652,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if view == sample.view && image == selected { Ok(()) } else { Err("dry lookup changed image or view") }
             })
         } else { Err("dry lookup not needed") };
+        if complete_mip_chain { pure_hit?; }
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
             if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
@@ -18311,6 +18327,48 @@ mod export_lease_tests {
                 assert!(raw.iter().all(|&byte| byte == 0x34), "untouched mip {mip}");
             }
         }
+        // CS308964d00 binds mips 1..3 after CS3088ad900 has bound mip zero.
+        // Use the same view lookup and raw base-level update as StorageImageMips.
+        let expected = [[0, 60, 0, 0, 0, 0, 0, 0], [0, 56, 0, 60, 0, 0, 0, 0], [0, 52, 0, 60, 0, 0, 0, 0], [0, 64, 0, 60, 0, 0, 0, 0]];
+        with(|im| {
+            let original = im.map[&key].image;
+            for (level, value) in [(1, 0.5), (2, 0.25), (3, 2.0)] {
+                let mut mip = t;
+                mip.base_level = level;
+                mip.raw[3] = (mip.raw[3] & !(0xf << 12)) | (level << 12);
+                let (_, image, _) = im.view_full(&mip, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                assert_eq!(image, original);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: level, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([value, 1.0, 0.0, 0.0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+            }
+            assert!(native_rgba16f_four_mip_storage_chain(&im.map[&key]));
+            assert!(im.map[&key].mip_gens.windows(2).all(|gens| gens[0] < gens[1]));
+            let img = im.map.get_mut(&key).unwrap();
+            let saved = img.mip_gens[2];
+            img.mip_gens[2] = 0;
+            assert!(!native_sample_current(img));
+            img.mip_gens[2] = saved;
+            let saved = img.write_gen;
+            img.write_gen += 1;
+            assert!(!native_sample_current(img));
+            img.write_gen = saved;
+        });
+        let sample = prepare_native_sample_why(&t, None).unwrap();
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+        assert!(lease.sampled_backings[0].modifier.is_none());
+        unsafe { lease.cancel() }.unwrap();
+        for (mip, pixel) in expected.into_iter().enumerate() {
+            let (_, raw) = with(|im| im.diagnostic_read(key, mip as u32, 0, false, false)).unwrap();
+            assert_eq!(raw.len(), (1280usize >> mip) * (720usize >> mip) * 8);
+            assert!(raw.chunks_exact(8).all(|value| value == pixel), "per-mip store {mip}");
+        }
+
     }
 
     #[test]
