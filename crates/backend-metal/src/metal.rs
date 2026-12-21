@@ -322,12 +322,17 @@ struct Counts {
     unaligned: u64,
     gpu_ns: u64,
     gpu_purpose_ns: BTreeMap<&'static str, u64>,
+    first_gpu_error: Option<(&'static str, isize)>,
+    gpu_errors: BTreeMap<(&'static str, isize), u64>,
+    pending_gpu_dependencies: Vec<PendingGpuDependency>,
+    pending_commands: Vec<ObservedCommand>,
     command_buffer_wait_ns: u64,
     command_buffers: u64,
     command_buffer_waits: u64,
     cpu_label_waits: u64,
     cpu_label_wait_ns: u64,
     wait_reasons: BTreeMap<&'static str, (u64, u64)>,
+    live_wait_reasons: BTreeMap<&'static str, u32>,
     gpu_cp_writes: u64,
     completion_labels: u64,
     embedded_labels: u64,
@@ -403,8 +408,56 @@ struct ImageFence {
     queue: QueueId,
     event: Event,
     value: u64,
+    submitted: Arc<AtomicBool>,
 }
 unsafe impl Send for Fence {}
+
+#[derive(Clone, Copy, Debug)]
+struct ObservedShader {
+    program: u64,
+    threads: u32,
+    groups: Option<[u32; 3]>,
+}
+
+struct ObservedCommand {
+    queue: QueueId,
+    purpose: Option<GpuPurpose>,
+    command: Command,
+    observed: Arc<()>,
+    shaders: Vec<ObservedShader>,
+}
+
+// Metal exposes status for polling from threads other than the submitter.
+unsafe impl Send for ObservedCommand {}
+
+impl ObservedCommand {
+    fn pending(&self) -> bool {
+        !matches!(self.command.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+    }
+}
+
+impl Counts {
+    fn observe_dependency(&mut self, dependency: PendingGpuDependency) {
+        if self.pending_gpu_dependencies.len() >= 4096 {
+            self.pending_gpu_dependencies.retain(PendingGpuDependency::pending);
+        }
+        if self.pending_gpu_dependencies.len() < 4096 {
+            self.pending_gpu_dependencies.push(dependency);
+        }
+    }
+}
+
+struct PendingGpuDependency {
+    waiter: QueueId,
+    producer: QueueId,
+    event: Fence,
+    value: u64,
+    submitted: Option<Arc<AtomicBool>>,
+}
+
+impl PendingGpuDependency {
+    fn pending(&self) -> bool { self.event.0.signaledValue() < self.value }
+}
 
 impl Fence {
     fn signal(self, value: u64) {
@@ -545,6 +598,7 @@ struct Span<'a> {
     pending_colors: Vec<(u64, present::RenderedColor)>,
     callbacks: Vec<Completion>,
     successful: Vec<Completion>,
+    ordered: Vec<Completion>,
     cb: Option<Command>,
     purpose: Option<GpuPurpose>,
     in_flight: Option<(Command, Arc<Completed>)>,
@@ -558,13 +612,14 @@ struct Span<'a> {
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     bound_regions: Option<Buffer>,
     render: Option<draw::Pass>,
-    render_images: Vec<image::Bound>,
+    render_images: Vec<Arc<image::Bound>>,
     snapshots: Vec<Buffer>,
     command_buffer_wait_ns: u64,
     gpu_detile_uploads: u64,
     image_fence: Option<ImageFence>,
     signal_images: bool,
     image_dependencies: Vec<ImageFence>,
+    observed_shaders: Vec<ObservedShader>,
 }
 
 impl<'a> Span<'a> {
@@ -579,6 +634,7 @@ impl<'a> Span<'a> {
             pending_colors: Vec::new(),
             callbacks: Vec::new(),
             successful: Vec::new(),
+            ordered: Vec::new(),
             cb: None,
             purpose: None,
             in_flight: None,
@@ -599,6 +655,7 @@ impl<'a> Span<'a> {
             image_fence: None,
             signal_images: false,
             image_dependencies: Vec::new(),
+            observed_shaders: Vec::new(),
         }
     }
 
@@ -623,6 +680,13 @@ impl<'a> Span<'a> {
         for fence in self.image_dependencies.drain(..) {
             if fence.event.signaledValue() < fence.value {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*fence.event), fence.value);
+                if profile_gpu_purposes() {
+                    let mut counts = self.counts.lock().unwrap();
+                    counts.observe_dependency(PendingGpuDependency {
+                        waiter: self.id, producer: fence.queue, event: Fence(fence.event), value: fence.value,
+                        submitted: Some(fence.submitted),
+                    });
+                }
             }
         }
         cb
@@ -632,6 +696,7 @@ impl<'a> Span<'a> {
         debug_assert!(self.cb.is_some());
         let fence = self.image_fence.get_or_insert_with(|| ImageFence {
             queue: self.id, event: self.device.newSharedEvent().expect("image completion event"), value: 1,
+            submitted: Arc::default(),
         });
         self.signal_images = true;
         fence.clone()
@@ -640,7 +705,9 @@ impl<'a> Span<'a> {
     fn wait_for_image(&mut self, fence: &ImageFence) -> Result<(), String> {
         if self.id != fence.queue && fence.event.signaledValue() < fence.value {
             self.end_pass()?;
-            self.end_encoding();
+            // Submit the signal for our earlier writes before waiting on a
+            // queue that may in turn be waiting for those writes.
+            self.submit_buffer();
             if !self.image_dependencies.iter().any(|pending| std::ptr::eq(&*pending.event, &*fence.event) && pending.value == fence.value) {
                 self.image_dependencies.push(fence.clone());
             }
@@ -735,13 +802,16 @@ impl<'a> Span<'a> {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*fence.event), fence.value);
             let signal = fence.clone();
             fence.value += 1;
+            fence.submitted = Arc::default();
             signal
         });
+        let submitted = image_signal.as_ref().map(|fence| fence.submitted.clone());
         if let Some(writer) = self.buffer_writer.take() {
             self.callbacks.push(Box::new(move || drop(writer)));
         }
         let completed = Arc::new(Completed::pending(std::mem::take(&mut self.callbacks)));
         let successful = Arc::new(Mutex::new(std::mem::take(&mut self.successful)));
+        let ordered = Arc::new(Mutex::new(std::mem::take(&mut self.ordered)));
         let previous = self.in_flight.as_ref().map(|(_, done)| done.clone());
         let state = completed.clone();
         let counts = self.counts.clone();
@@ -753,6 +823,8 @@ impl<'a> Span<'a> {
         let traced = std::mem::take(&mut self.traced_writes);
         let id = self.id;
         let commit = Instant::now();
+        let observe = profile_gpu_purposes().then(Arc::default);
+        let observed = observe.clone();
         let handler = block2::RcBlock::new(move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             let buffer = unsafe { buffer.as_ref() };
             // Indirect GPU addresses do not themselves retain their backing.
@@ -764,6 +836,9 @@ impl<'a> Span<'a> {
             }
             let complete = Instant::now();
             let mut c = counts.lock().unwrap();
+            if let Some(observed) = &observed {
+                c.pending_commands.retain(|command| !Arc::ptr_eq(&command.observed, observed));
+            }
             let start = buffer.GPUStartTime();
             let end = buffer.GPUEndTime();
             if start > 0.0 && end.is_finite() && end >= start {
@@ -774,6 +849,9 @@ impl<'a> Span<'a> {
                 }
             }
             if !ok {
+                let error = (purpose.map_or("mixed", GpuPurpose::label), buffer.error().map_or(0, |error| error.code()));
+                c.first_gpu_error.get_or_insert(error);
+                *c.gpu_errors.entry(error).or_default() += 1;
                 record_reason(&mut c.errors, "GPU command buffer".into());
             }
             drop(c);
@@ -807,6 +885,7 @@ impl<'a> Span<'a> {
             let rendered_colors = rendered_colors.clone();
             let label_progress = label_progress.clone();
             let successful = successful.clone();
+            let ordered = ordered.clone();
             let publish: Completion = Box::new(move || {
                 if ok {
                     if !colors.is_empty() {
@@ -815,6 +894,8 @@ impl<'a> Span<'a> {
                     let callbacks = std::mem::take(&mut *successful.lock().unwrap());
                     for callback in callbacks { callback(); }
                 }
+                let callbacks = std::mem::take(&mut *ordered.lock().unwrap());
+                for callback in callbacks { callback(); }
                 label_progress.notify();
                 state.publish();
             });
@@ -825,8 +906,16 @@ impl<'a> Span<'a> {
             }
         });
         unsafe { cb.addCompletedHandler(block2::RcBlock::as_ptr(&handler)); }
-        self.counts.lock().unwrap().command_buffers += 1;
+        {
+            let mut counts = self.counts.lock().unwrap();
+            counts.command_buffers += 1;
+            if let Some(observed) = observe {
+                let shaders = std::mem::take(&mut self.observed_shaders);
+                counts.pending_commands.push(ObservedCommand { queue: id, purpose, command: cb.clone(), observed, shaders });
+            }
+        }
         cb.commit();
+        if let Some(submitted) = submitted { submitted.store(true, Ordering::Release); }
         self.in_flight = Some((cb, completed));
     }
 
@@ -849,11 +938,23 @@ impl<'a> Span<'a> {
             self.has_shader_writes = false;
             if completed.is_pending() {
                 let started = Instant::now();
+                *self.counts.lock().unwrap().live_wait_reasons.entry(reason).or_default() += 1;
                 cb.waitUntilCompleted();
-                completed.wait();
+                if completed.is_pending() {
+                    *self.counts.lock().unwrap().live_wait_reasons.entry("completion callback").or_default() += 1;
+                    completed.wait();
+                    let mut counts = self.counts.lock().unwrap();
+                    let live = counts.live_wait_reasons.get_mut("completion callback").unwrap();
+                    *live -= 1;
+                    if *live == 0 { counts.live_wait_reasons.remove("completion callback"); }
+                }
                 let ns = started.elapsed().as_nanos() as u64;
                 self.command_buffer_wait_ns += ns;
                 let mut counts = self.counts.lock().unwrap();
+                if let Some(live) = counts.live_wait_reasons.get_mut(reason) {
+                    *live -= 1;
+                    if *live == 0 { counts.live_wait_reasons.remove(reason); }
+                }
                 counts.command_buffer_waits += 1;
                 counts.command_buffer_wait_ns += ns;
                 let (waits, total) = counts.wait_reasons.entry(reason).or_default();
@@ -888,7 +989,7 @@ fn archived_compute(
     archive: &mut archive::Archive,
 ) -> Option<Compiled> {
     let code = &*program.words;
-    let state_key = archive::program_state_key(&(code, launch, indirect), &[code]);
+    let state_key = archive::compute_state_key(&(code, launch, indirect), code);
     let library = archive.indexed_library(device, &state_key)?;
     let function = library.newFunctionWithName(&NSString::from_str("rdna_main"))?;
     let desc = MTLComputePipelineDescriptor::new();
@@ -984,7 +1085,7 @@ fn compile_compute(
     }
     if let Some(a) = archive.as_mut().filter(|_| indexed) {
         a.record(
-            &archive::program_state_key(&(code, launch, indirect), &[code]),
+            &archive::compute_state_key(&(code, launch, indirect), code),
             format!(
                 "{key} compute {}.metallib {} launch={launch:?} indirect={indirect}",
                 key, msl.entry
@@ -1159,6 +1260,7 @@ impl MetalGpu {
         }
         let indirect = matches!(dispatch, Dispatch::Indirect { .. });
         let key = (code, launch, indirect);
+        let program = key.0.hash;
         let lookup = Timing::start(&self.profile.pipeline_ns);
         let cached = self
             .pipelines
@@ -1332,6 +1434,10 @@ impl MetalGpu {
         }
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers
             | if has_images { MTLBarrierScope::Textures } else { MTLBarrierScope::empty() });
+        if profile_gpu_purposes() && span.observed_shaders.len() < 32 {
+            let groups = match dispatch { Dispatch::Direct { groups, .. } => Some(groups), _ => None };
+            span.observed_shaders.push(ObservedShader { program, threads, groups });
+        }
         span.snapshots.extend(snapshot);
         if unknown_writes {
             span.track_buffer_write(0..u64::MAX);
@@ -1348,7 +1454,7 @@ impl MetalGpu {
                 }
                 images.store(caches, Some(span));
             }
-            span.render_images.push(images);
+            span.render_images.push(Arc::new(images));
         }
         drop(cache);
         Ok(())
@@ -1509,7 +1615,9 @@ impl Gpu for MetalGpu {
 
     fn status(&self, out: &mut String) {
         use std::fmt::Write;
-        let c = self.counts.lock().unwrap();
+        let mut c = self.counts.lock().unwrap();
+        c.pending_gpu_dependencies.retain(PendingGpuDependency::pending);
+        c.pending_commands.retain(ObservedCommand::pending);
         let _ = write!(
             out,
             "{} dispatches, {} draws, {} skipped dispatches, {} skipped draws, {} render passes, {} unaligned mappings; GPU span time {} ms, {} command buffers, {} command buffers waited {} ms, {} GPU detile uploads, {} GPU CP writes, {} completion labels, {} GPU label waits; dispatch skip reasons {:?}; draw skip reasons {:?}; other errors {:?}; ",
@@ -1524,6 +1632,30 @@ impl Gpu for MetalGpu {
             .map(|(reason, (count, ns))| (reason, count, ns / 1_000_000))
             .collect();
         let _ = write!(out, "{} vertex-route draws; {} embedded command labels; ", c.vertex_draws, c.embedded_labels);
+        if !c.live_wait_reasons.is_empty() {
+            let _ = write!(out, "active GPU command buffer waits {:?}; ", c.live_wait_reasons);
+            let mut queues = std::collections::BTreeSet::new();
+            let oldest: Vec<_> = c.pending_commands.iter().filter(|cb| queues.insert(cb.queue.0)).map(|cb| {
+                let shaders: Vec<_> = cb.shaders.iter().map(|shader| (shader.program, shader.threads, shader.groups)).collect();
+                (cb.queue.0, cb.purpose.map(GpuPurpose::label), cb.command.status().0, shaders)
+            }).collect();
+            let _ = write!(out, "oldest GPU commands {oldest:?}; ");
+        }
+        if !c.pending_gpu_dependencies.is_empty() {
+            let mut dependencies = BTreeMap::new();
+            for dependency in &c.pending_gpu_dependencies {
+                let kind = if let Some(submitted) = &dependency.submitted {
+                    if submitted.load(Ordering::Acquire) { "submitted image" } else { "unsubmitted image" }
+                } else {
+                    "CPU label"
+                };
+                *dependencies.entry((dependency.waiter.0, dependency.producer.0, kind)).or_insert(0u32) += 1;
+            }
+            let _ = write!(out, "active GPU event dependencies {dependencies:?}; ");
+        }
+        if let Some(first) = c.first_gpu_error {
+            let _ = write!(out, "first GPU buffer error {first:?}; GPU buffer error counts {:?}; ", c.gpu_errors);
+        }
         let _ = write!(out, "CPU command buffer wait reasons (count, ms) {waits:?}; {} recorder label waits ({} ms); ",
             c.cpu_label_waits, c.cpu_label_wait_ns / 1_000_000);
 

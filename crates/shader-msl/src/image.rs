@@ -29,9 +29,22 @@ impl ImageBinding {
             1
         }
     }
-    pub fn argument_slots(&self) -> usize {
+    pub fn sampled_cube(&self) -> bool {
+        self.dim == 3 && self.sampler.is_some()
+    }
+
+    pub fn fallback_2d_offset(&self) -> usize {
         3 * self.texture_slots() + 2 + usize::from(self.dynamic())
     }
+
+    pub fn argument_slots(&self) -> usize {
+        self.fallback_2d_offset() + if self.sampled_cube() { 3 * self.texture_slots() } else { 0 }
+    }
+}
+
+pub(super) fn cube_sample(i: &Inst) -> bool {
+    i.enc == Enc::Mimg && i.mimg_dim() == 3
+        && matches!(i.base_name(), Some("image_sample" | "image_sample_l" | "image_sample_lz"))
 }
 
 pub(super) fn bindings(program: &[Inst], user: u16) -> Result<Vec<ImageBinding>, Unsupported> {
@@ -159,6 +172,17 @@ pub(super) fn declare_named(source: &mut String, bindings: &[ImageBinding], name
             )
             .unwrap();
         }
+        if binding.sampled_cube() {
+            let tex_base = base + binding.fallback_2d_offset();
+            for (class, ty) in ["float", "uint", "int"].iter().enumerate() {
+                let id = tex_base + class * slots;
+                if binding.dynamic() {
+                    writeln!(source, "array<texture2d<{ty},access::sample>,{slots}> d{index}_{class} [[id({id})]];").unwrap();
+                } else {
+                    writeln!(source, "texture2d<{ty},access::sample> d{index}_{class} [[id({id})]];").unwrap();
+                }
+            }
+        }
         base += binding.argument_slots();
     }
     source.push_str("};\n");
@@ -174,6 +198,17 @@ pub(super) fn emit_stage(
     fragment: bool,
     dynamic: bool,
 ) -> Result<String, Unsupported> {
+    let native = emit_shape(i, index, fragment, dynamic, false)?;
+    if cube_sample(i) {
+        let t = i.mimg_srsrc() + 3;
+        let flat = emit_shape(i, index, fragment, dynamic, true)?;
+        Ok(format!("if(s[{t}]>>28==9u) {{ {flat} }} else {{ {native} }}"))
+    } else {
+        Ok(native)
+    }
+}
+
+fn emit_shape(i: &Inst, index: usize, fragment: bool, dynamic: bool, flat_cube: bool) -> Result<String, Unsupported> {
     let name = i.base_name().ok_or_else(|| unsupported(i))?;
     if name == "image_get_resinfo" && !i.mimg_a16() && !i.mimg_d16() && i.mimg_tfe_lwe() == 0 {
         let r = i.mimg_srsrc();
@@ -230,8 +265,8 @@ pub(super) fn emit_stage(
             base + k
         }
     };
-    let dim = i.mimg_dim();
-    let coords = match dim {
+    let dim = if flat_cube { 1 } else { i.mimg_dim() };
+    let coords = match i.mimg_dim() {
         0 => 1,
         1 | 4 => 2,
         _ => 3,
@@ -283,7 +318,8 @@ pub(super) fn emit_stage(
         let classes = if compare { &["float4"][..] } else { &["float4", "uint4", "int4"][..] };
         for (class, value_type) in classes.iter().enumerate() {
             write!(out, "if(cls=={class}){{").unwrap();
-            let tex = format!("images.t{index}_{class}{subscript}");
+            let field = if flat_cube { 'd' } else { 't' };
+            let tex = format!("images.{field}{index}_{class}{subscript}");
             let (coord_type, uv, size_expr) = match dim {
                 2 => (
                     "float3",
@@ -381,7 +417,7 @@ pub(super) fn emit_stage(
                 }
             } else if compare {
                 let reference = raw_f(0);
-                write!(out, "valid=true; uint sampler0=s[{sr}], sampler1=s[{}], sampler2=s[{}]; float lod=clamp(float(sampler1&4095u)/256.0f,0.0f,float({tex}.get_num_mip_levels()-1)); uint mf=(sampler2>>26)&3u; uint m0=mf==0?0u:mf==2?uint(floor(lod)):uint(floor(lod+0.5f)); uint m1=min(m0+1,{tex}.get_num_mip_levels()-1); float weight=mf==2?fract(lod):0.0f; float2 uv={uv}; bool unnorm={}||(sampler0&(1u<<15)); float reference={reference}; uint func=(sampler0>>12)&7u; bool linear=((sampler2>>(lod>0.0f?22u:20u))&3u)==1u; float result=0.0f; for(uint mi=0;mi<(weight!=0.0f?2u:1u);mi++){{ uint mip=mi==0?m0:m1; float2 extent={}; float2 coord=unnorm?uv:uv*extent; float2 footprint=coord-0.5f; float2 fraction=fract(footprint); float2 origin=linear?floor(footprint)+0.5f:floor(coord)+0.5f; float value=0.0f; for(uint tap=0;tap<(linear?4u:1u);tap++){{ float2 offset=float2(tap&1u,tap>>1u); float texel={tex}.sample(images.mag{index},(origin+offset)/extent{layer},level(float(mip))).x; float passed=rdna_depth_compare(reference,texel,func); float2 weights=mix(1.0f-fraction,fraction,offset); value+=passed*(linear?weights.x*weights.y:1.0f); }} result+=value*(mi==0?1.0f-weight:weight); }} raw=as_type<uint4>(float4(result,0.0f,0.0f,1.0f));",sr+1,sr+2,i.mimg_unorm(),size("mip")).unwrap();
+                write!(out, "valid=true; uint sampler0=s[{sr}], sampler1=s[{}], sampler2=s[{}]; float lod=clamp(float(sampler1&4095u)/256.0f,0.0f,float({tex}.get_num_mip_levels()-1)); uint mf=(sampler2>>26)&3u; uint m0=mf==0?0u:mf==2?uint(floor(lod)):uint(floor(lod+0.5f)); uint m1=min(m0+1,{tex}.get_num_mip_levels()-1); float weight=mf==2?fract(lod):0.0f; float2 uv={uv}; bool unnorm={}||(sampler0&(1u<<15)); float reference={reference}; uint func=(sampler0>>12)&7u; bool linear=((sampler2>>(lod>0.0f?22u:20u))&1u)!=0u; float result=0.0f; for(uint mi=0;mi<(weight!=0.0f?2u:1u);mi++){{ uint mip=mi==0?m0:m1; float2 extent={}; float2 coord=unnorm?uv:uv*extent; float2 footprint=coord-0.5f; float2 fraction=fract(footprint); float2 origin=linear?floor(footprint)+0.5f:floor(coord)+0.5f; float value=0.0f; for(uint tap=0;tap<(linear?4u:1u);tap++){{ float2 offset=float2(tap&1u,tap>>1u); float texel={tex}.sample(images.mag{index},(origin+offset)/extent{layer},level(float(mip))).x; float passed=rdna_depth_compare(reference,texel,func); float2 weights=mix(1.0f-fraction,fraction,offset); value+=passed*(linear?weights.x*weights.y:1.0f); }} result+=value*(mi==0?1.0f-weight:weight); }} raw=as_type<uint4>(float4(result,0.0f,0.0f,1.0f));",sr+1,sr+2,i.mimg_unorm(),size("mip")).unwrap();
             } else {
                 let offset = if offset {
                     let reg = ar(0);

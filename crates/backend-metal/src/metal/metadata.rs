@@ -900,14 +900,17 @@ impl Htile {
                         self.address, self.width, self.height, self.mip, self.slice, regions.observed_fill(self.address));
                 }
             }
-            return Err("HTILE metadata extent ambiguous".into());
-        };
-        let (meta, word) = inspect(address, size)?;
-        if word == u32::MAX {
+            // An unproved clear leaves the depth/stencil planes available
+            // to the draw, as on the legacy clear path.
             return Ok(());
-        }
+        };
+        let (meta, word) = match inspect(address, size) {
+            Ok(clear) => clear,
+            Err("nonuniform HTILE metadata") => return Ok(()),
+            Err(reason) => return Err(reason.into()),
+        };
         if word & 15 != 0 {
-            return Err("unsupported HTILE state".into());
+            return Ok(());
         }
         let clear_stencil = !self.z_only && word == 0;
         if !self.depth_clear.is_finite() || !(0.0..=1.0).contains(&self.depth_clear) {
@@ -972,4 +975,9 @@ fn expanded_htile_keeps_the_fill_extent() {
     let layout = crate::tiling::layout(24, 2, htile.width, htile.height, 1).unwrap();
     htile.resolve(&regions, (0x1000000, &layout, 4), None).unwrap();
     assert_eq!(regions.htile_block.get(), Some(0x8000));
+
+    let (_, metadata) = regions.find(htile.address, 4).unwrap();
+    unsafe { metadata.buffer.contents().cast::<u32>().as_ptr().write(0) };
+    htile.resolve(&regions, (0x1000000, &layout, 4), None).unwrap();
+    assert!(regions.image_clears.borrow().is_empty());
 }

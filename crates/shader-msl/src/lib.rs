@@ -242,6 +242,16 @@ uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 
 /// Version of the dispatch ABI and generated shader code.
 pub const VERSION: u32 = 15;
+
+/// Whether the compute program uses the title's verified per-lane lowering.
+pub fn per_lane_dispatch(code: &[u32]) -> bool {
+    wave::per_lane_mode(code).is_some()
+}
+
+/// Whether a sampled instruction can bind a 2D view for its cube address.
+pub fn has_cube_sample(code: &[Inst]) -> bool {
+    code.iter().any(image::cube_sample)
+}
 pub const CODE_BASE_BUFFER: usize = 7;
 pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;
@@ -326,8 +336,17 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         feature: e.0,
         pc: None,
     })?;
+    let plan = wave::Plan::new(code, &program, wave64);
     let uses_scratch = program.iter().any(|i| i.enc == Enc::Scratch);
     let mut source = String::from(PRELUDE);
+    if plan.per_lane {
+        source.push_str(r#"uint lane_fetch(uint value, uint from) {
+    uint present=ballot(true);
+    uint result=simd_shuffle(value,ushort(from));
+    return (present>>from)&1u ? result : 0u;
+}
+"#);
+    }
     if buffer_format::needed(&program) {
         buffer_format::declare(&mut source);
     }
@@ -369,23 +388,27 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         )
         .unwrap();
     }
-    if wave64 {
+    if wave64 && !plan.per_lane {
         source.push_str("threadgroup uint exchange[1024]; threadgroup uint wave_pcs[16];\n");
     }
     // Launch dimensions already give the exact EXEC mask of each initial wave.
-    writeln!(source, "uint wave_start=(tid/{wave}u)*{wave}u; uint lanes=clamp(int({}u)-int(wave_start),0,{wave}); s[126]=lanes>=32u?~0u:(1u<<(lanes&31u))-1u;", sx*sy*sz).unwrap();
-    if wave64 {
-        source.push_str("s[127]=lanes>=64u?~0u:lanes<=32u?0u:(1u<<(lanes&31u))-1u;\n");
+    if plan.per_lane {
+        source.push_str("s[126]=uint(live);\n");
+    } else {
+        writeln!(source, "uint wave_start=(tid/{wave}u)*{wave}u; uint lanes=clamp(int({}u)-int(wave_start),0,{wave}); s[126]=lanes>=32u?~0u:(1u<<(lanes&31u))-1u;", sx*sy*sz).unwrap();
+        if wave64 {
+            source.push_str("s[127]=lanes>=64u?~0u:lanes<=32u?0u:(1u<<(lanes&31u))-1u;\n");
+        }
     }
     if program.iter().any(|i| i.enc == Enc::Ds) {
         writeln!(source, "threadgroup uchar lds[{}]; for(uint j=tid;j<{};j+=group_size.x) lds[j]=0; threadgroup_barrier(mem_flags::mem_threadgroup);", lds_bytes.max(4), lds_bytes.max(4)).unwrap();
     }
+    if plan.per_lane { source.push_str("if(!live) return;\n"); }
     let dispatcher = program
         .iter()
         .any(|i| i.branch_target().is_some() || rdna::pcflow::is_pc_op(i));
-    let shared = wave64 && total > 64 && dispatcher;
+    let shared = !plan.per_lane && wave64 && total > 64 && dispatcher;
     source.push_str("bool enabled=true;\n");
-    let plan = wave::Plan::new(code, &program, wave64);
     plan.declare(&mut source);
     let mut bodies = Vec::new();
     for (k, i) in program.iter().enumerate() {
@@ -398,8 +421,17 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
                 .unwrap_or(0);
             image::emit(i, index, images.get(index).is_some_and(|b| b.dynamic()))?
         } else {
-            instruction(i, lds_bytes.max(4), wave64, indirect)?
+            instruction_mode(i, lds_bytes.max(4), wave64, indirect, plan.per_lane, plan.lane_votes)?
         };
+        let body = if plan.per_lane {
+            // The VGPR lane index still belongs to the guest workgroup. EXEC
+            // and the mask results of compares hold only this invocation's bit.
+            body.replace("s[126+lane/32]>>(lane%32)", "s[126]")
+                .replace("((s[126+from/32]>>(from%32))&1u)", "((ballot((s[126]&1u)!=0u)>>(from&31u))&1u)")
+                .replace("s[126+lane/32]>>from", "ballot((s[126]&1u)!=0u)>>from")
+                .replace("c>>(lane%32)", "c")
+                .replace("s[106+lane/32]>>(lane%32)", "s[106]")
+        } else { body };
         let collective = body.contains("wave_or(")
             || body.contains("wave_ballot(")
             || body.contains("wave_read(")
@@ -449,6 +481,10 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
 }
 
 fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<String, Unsupported> {
+    instruction_mode(i, lds, wave64, indirect, false, false)
+}
+
+fn instruction_mode(i: &Inst, lds: u32, wave64: bool, indirect: bool, per_lane: bool, lane_votes: bool) -> Result<String, Unsupported> {
     let n = i.base_name().ok_or_else(|| unsupported(i))?;
     if i.ext != Ext::None && !matches!(i.ext, Ext::Dpp16(_) | Ext::Dpp8(_, _) | Ext::Sdwa(_)) {
         return Err(unsupported(i));
@@ -479,10 +515,27 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                     "s_cbranch_vccnz" => "(s[106]|s[107])!=0",
                     _ => return Err(unsupported(i)),
                 };
+                let vote;
+                let cond = if lane_votes && (n.contains("exec") || n.contains("vcc")) {
+                    if n.ends_with("nz") {
+                        vote = format!("simd_any({cond})");
+                    } else {
+                        vote = format!("simd_all({cond})");
+                    }
+                    &vote
+                } else { cond };
                 format!("if ({cond}) pc={target}u;")
             }
         },
-        Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk => return scalar(i, n),
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk => {
+            let mut body = scalar(i, n)?;
+            if per_lane && matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk)
+                && (i.sdst() >= 126 || i.sdst() == 125 && n.ends_with("64") || n.contains("saveexec"))
+            {
+                body.push_str("s[126]&=1u;s[127]=0u;");
+            }
+            return Ok(body);
+        }
         Enc::Scratch => return scratch(i, n, active, indirect),
         Enc::Mubuf | Enc::Mtbuf => {
             let formatted = n.contains("_format_");
@@ -576,7 +629,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
             s.push('}');
             s
         }
-        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => return vector(i, n, wave64),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => return vector(i, n, wave64, per_lane),
         Enc::Vop3p => return packed(i, n),
         Enc::Global => {
             let (load, suffix) = if let Some(suffix) = n.strip_prefix("global_load_dword") {
@@ -721,7 +774,9 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 let mut s = format!(
                     "if({active}) {{ uint addr=v[{addr}]+{off}u; if((addr&3u)==0u && ulong(addr)+4ul<={lds}ul) atomic_fetch_{op}_explicit((threadgroup atomic_uint*)(lds+addr),v[{data}],memory_order_relaxed); }}"
                 );
-                s.push_str(if wave64 {
+                s.push_str(if per_lane {
+                    ""
+                } else if wave64 {
                     "threadgroup_barrier(mem_flags::mem_threadgroup);"
                 } else {
                     "simdgroup_barrier(mem_flags::mem_threadgroup);"
@@ -766,7 +821,9 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                     }
                 }
                 s.push('}');
-                s.push_str(if wave64 {
+                s.push_str(if per_lane {
+                    ""
+                } else if wave64 {
                     "threadgroup_barrier(mem_flags::mem_threadgroup);"
                 } else {
                     "simdgroup_barrier(mem_flags::mem_threadgroup);"
@@ -805,7 +862,9 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                     }
                 }
                 s.push('}');
-                s.push_str(if wave64 {
+                s.push_str(if per_lane {
+                    ""
+                } else if wave64 {
                     "threadgroup_barrier(mem_flags::mem_threadgroup);"
                 } else {
                     "simdgroup_barrier(mem_flags::mem_threadgroup);"
@@ -1051,7 +1110,7 @@ fn logic(stem: &str, a: &str, b: &str) -> Option<String> {
     })
 }
 
-fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
+fn vector(i: &Inst, n: &str, wave64: bool, per_lane: bool) -> Result<String, Unsupported> {
     let d = i.vdst();
     let mut active = " (enabled && ((s[126+lane/32]>>(lane%32))&1u))".to_string();
     let v3 = i.enc == Enc::Vop3;
@@ -1168,9 +1227,22 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         let fetch_inactive = ext >> 18 & 1 != 0;
         let bound = ext >> 19 & 1 != 0;
         // DPP quad and row controls never read another SIMD group.
-        let read = format!("simd_shuffle(v[{}],ushort(from&31u))", ext & 255);
+        let read = if per_lane {
+            format!("lane_fetch(v[{}],from&31u)", ext & 255)
+        } else {
+            format!("simd_shuffle(v[{}],ushort(from&31u))", ext & 255)
+        };
         let mask = if wave64 { 63 } else { 31 };
-        write!(dpp_setup,"uint from=({index})&{mask}u; bool valid=({valid}) && ({}||((s[126+from/32]>>(from%32))&1u)); uint shuffled={read}; uint dpp_src=valid?shuffled:0u;",fetch_inactive).unwrap();
+        write!(dpp_setup, "uint from=({index})&{mask}u;").unwrap();
+        let source_exec = if per_lane && !fetch_inactive {
+            // Vote before applying the destination's bounds condition. A lane
+            // whose destination is out of range can still supply another lane.
+            dpp_setup.push_str("uint source_exec=ballot((s[126]&1u)!=0u);");
+            "((source_exec>>(from&31u))&1u)"
+        } else {
+            "((s[126+from/32]>>(from%32))&1u)"
+        };
+        write!(dpp_setup, " bool valid=({valid}) && ({fetch_inactive}||{source_exec}); uint shuffled={read}; uint dpp_src=valid?shuffled:0u;").unwrap();
         active = format!(
             "({active} && (({}u>>(lane/16))&1u) && (({}u>>((lane%16)/4))&1u) && ({}||valid))",
             ext >> 28,
@@ -1226,7 +1298,11 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         } else {
             "(lane&~15u)"
         };
-        let read = format!("simd_shuffle({},ushort(from&31u))", src(0));
+        let read = if per_lane {
+            format!("lane_fetch({},from&31u)", src(0))
+        } else {
+            format!("simd_shuffle({},ushort(from&31u))", src(0))
+        };
         return Ok(format!(
             "uint from={row}|(((lane&8u?{}:{})>>(4*(lane&7u)))&15u); uint result={read}; if({active}) {{ if({}||((s[126+from/32]>>(from%32))&1u)) v[{d}]=result; else if({}) v[{d}]=0u; }}",
             src(2),
@@ -1271,7 +1347,9 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         } else {
             i.sdwa_sdst().unwrap_or(106)
         };
-        let vote = if wave64 {
+        let vote = if per_lane {
+            format!("uint({active} && ({condition}))")
+        } else if wave64 {
             format!("wave_ballot({active} && ({condition}),exchange,tid)")
         } else {
             format!("ballot({active} && ({condition}))")
@@ -1298,7 +1376,11 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
             } else {
                 format!("{}&{}u", src(1), if wave64 { 63 } else { 31 })
             };
-            let read = if wave64 {
+            let read = if per_lane && n == "v_readfirstlane_b32" {
+                src(0)
+            } else if per_lane {
+                format!("lane_fetch({},({lane})&31u)", src(0))
+            } else if wave64 {
                 format!("wave_read({},({lane}),exchange,tid)", src(0))
             } else {
                 format!("simd_shuffle({},ushort({lane}))", src(0))
@@ -1339,7 +1421,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
             | "v_subbrev_co_u32"
     ) {
         let dest = if v3 { i.vop3_sdst() } else { 106 };
-        let cin = format!("s[{}+lane/32]", if v3 { i.src(2) } else { 106 });
+        let cin = format!("s[{}+{}]", if v3 { i.src(2) } else { 106 }, if per_lane { "0" } else { "lane/32" });
         let (expr, carry) = match n {
             "v_add_co_u32" => ("ulong(a)+b", "r>>32!=0"),
             "v_addc_co_u32" => ("ulong(a)+b+cin", "r>>32!=0"),
@@ -1350,7 +1432,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         };
         let uses_cin = matches!(n, "v_addc_co_u32" | "v_subb_co_u32" | "v_subbrev_co_u32");
         let setup = if uses_cin {
-            format!("uint cin=({cin}>>(lane%32))&1u;")
+            format!("uint cin=({cin}>>{})&1u;", if per_lane { "0" } else { "(lane%32)" })
         } else {
             String::new()
         };
@@ -1375,7 +1457,9 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         } else {
             String::new()
         };
-        let vote = if wave64 {
+        let vote = if per_lane {
+            format!("uint({active}&&carry)")
+        } else if wave64 {
             format!("wave_ballot({active}&&carry,exchange,tid)")
         } else {
             format!("ballot({active}&&carry)")
@@ -1553,6 +1637,10 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         "v_bfi_b32" => (3, "(a&b)|(~a&c)"),
         "v_bfm_b32" => (2, "((1u<<(a&31u))-1u)<<(b&31u)"),
         "v_bcnt_u32_b32" => (2, "popcount(a)+b"),
+        "v_mbcnt_lo_u32_b32" if per_lane && !(129..=208).contains(&i.src(0)) && i.src(0) != 255 =>
+            (2, "popcount((a<=1u?0u:a)&(lane>=32?~0u:((1u<<(lane%32))-1u)))+b"),
+        "v_mbcnt_hi_u32_b32" if per_lane && !(129..=208).contains(&i.src(0)) && i.src(0) != 255 =>
+            (2, "popcount((a<=1u?0u:a)&(lane<32?0u:((1u<<(lane%32))-1u)))+b"),
         "v_mbcnt_lo_u32_b32" => (2, "popcount(a&(lane>=32?~0u:((1u<<(lane%32))-1u)))+b"),
         "v_mbcnt_hi_u32_b32" => (2, "popcount(a&(lane<32?0u:((1u<<(lane%32))-1u)))+b"),
         "v_alignbit_b32" => (3, "uint(((ulong(a)<<32)|b)>>(c&31u))"),
@@ -1610,7 +1698,7 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
     let expr = expr.replace("DST", &d.to_string());
     let mut prefix = args(count);
     if v3 && n == "v_cndmask_b32" && wave64 {
-        write!(prefix, "c=s[{}+lane/32];", i.src(2)).unwrap();
+        write!(prefix, "c=s[{}+{}];", i.src(2), if per_lane { "0" } else { "lane/32" }).unwrap();
     }
     let float_result =
         n.ends_with("_f32") || n.starts_with("v_cvt_f32_") || n == "v_cvt_off_f32_i4";

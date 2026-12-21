@@ -1,5 +1,16 @@
-//! Record independent compute chunks on workers and commit in guest order.
+//! Split synchronization-free recording into contiguous chunks.
+
 use super::*;
+
+const MIN_CHUNK: usize = 16;
+
+pub(super) fn chunk_size(records: usize) -> usize {
+    if records < MIN_CHUNK * 2 {
+        return records.max(1);
+    }
+    let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+    records.div_ceil(workers).max(MIN_CHUNK)
+}
 
 struct RecordedCommand(Command);
 
@@ -38,7 +49,6 @@ impl MetalGpu {
     pub(super) fn record_parallel_dispatches(
         &self, span: &mut Span, list: &WorkList, work: Range<usize>,
     ) -> bool {
-        const MIN_CHUNK: usize = 16;
         if work.len() < MIN_CHUNK * 2 || span.render.is_some()
             || span.guest_wait.is_some() || span.gate.is_some()
         {
@@ -95,8 +105,7 @@ impl MetalGpu {
         }
         let Some(table) = regions.table(&self.device, &self.profile) else { return false };
         let resources: Vec<_> = regions.entries.values().map(|r| r.buffer.clone()).collect();
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
-        let chunk_size = records.len().div_ceil(workers).max(MIN_CHUNK);
+        let chunk_size = chunk_size(records.len());
         let commands = std::thread::scope(|scope| {
             let recordings: Vec<_> = records.chunks(chunk_size).map(|chunk| {
                 let recording = Recording {

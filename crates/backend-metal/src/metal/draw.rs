@@ -34,7 +34,7 @@ struct Target {
 /// Hash once when the guest program is read, with exact equality on collisions.
 #[derive(Clone)]
 pub(super) struct Program {
-    hash: u64,
+    pub(super) hash: u64,
     pub(super) words: Arc<[u32]>,
     resources: Arc<Mutex<ProgramResources>>,
 }
@@ -148,19 +148,16 @@ impl Attachment {
 
 pub(super) struct Pass {
     targets: [Option<Target>; 10],
-    encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    desc: Retained<MTLRenderPassDescriptor>,
+    draws: Vec<DrawRecord>,
+    resources: Option<(Buffer, Arc<DrawResources>)>,
     attachments: [Option<Attachment>; 10],
     depth_stencil_written: [bool; 2],
     ownership_marked: [bool; 10],
-    dynamic: Option<Dynamic>,
-    pipeline: Option<RenderPipeline>,
     pipeline_key: Option<Key>,
     compiled: Option<Compiled>,
     depth_key: Option<[u32; 4]>,
     depth: Option<DepthState>,
-    bound_regions: Option<Buffer>,
-    state: Option<guest_gpu::worklist::StateId>,
-    code_bases: Option<[u64; 2]>,
     generations: [Option<u64>; 10],
     htile: Option<(metadata::Htile, Target, Option<Target>)>,
 }
@@ -204,9 +201,151 @@ impl Dynamic {
     }
 }
 
+/// Resolved register values and resources at a draw's position in the work list.
+struct DrawRecord {
+    dynamic: Dynamic,
+    pipeline: RenderPipeline,
+    depth: DepthState,
+    stencil: Option<[u32; 2]>,
+    table: Buffer,
+    resources: Arc<DrawResources>,
+    snapshot: Option<Buffer>,
+    images: [Option<Arc<image::Bound>>; 2],
+    user: [[u32; 32]; 2],
+    bases: [u64; 2],
+    args: Args,
+    vertex: bool,
+    groups: u32,
+    instances: u32,
+    mesh_threads: u32,
+}
+
+struct DrawResources {
+    _buffers: Vec<Buffer>,
+    pointers: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+}
+
+type RenderEncoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
+
+struct DrawChunk<'a> {
+    encoder: RenderEncoder,
+    draws: &'a [DrawRecord],
+}
+
+// Each worker exclusively owns its child encoder. Draw records and retained
+// Metal resources are read-only for the duration of the scoped recording.
+unsafe impl Send for DrawChunk<'_> {}
+
+impl DrawChunk<'_> {
+    fn record(self) {
+        autoreleasepool(|_| {
+            let enc = &self.encoder;
+            let mut previous: Option<&DrawRecord> = None;
+            for draw in self.draws {
+                let stages = if draw.vertex { MTLRenderStages::Vertex } else { MTLRenderStages::Mesh };
+                let route_changed = previous.is_none_or(|p| p.vertex != draw.vertex);
+                draw.dynamic.bind(enc, previous.map(|p| &p.dynamic));
+                if previous.is_none_or(|p| !std::ptr::eq(&*p.pipeline, &*draw.pipeline)) {
+                    enc.setRenderPipelineState(&draw.pipeline);
+                }
+                if previous.is_none_or(|p| !std::ptr::eq(&*p.depth, &*draw.depth)) {
+                    enc.setDepthStencilState(Some(&draw.depth));
+                }
+                if let Some([front, back]) = draw.stencil
+                    && previous.is_none_or(|p| p.stencil != draw.stencil)
+                {
+                    enc.setStencilFrontReferenceValue_backReferenceValue(front, back);
+                }
+                if route_changed || previous.is_none_or(|p| !std::ptr::eq(&*p.table, &*draw.table)) {
+                    unsafe {
+                        if let Some(first) = draw.resources.pointers.first() {
+                            enc.useResources_count_usage_stages(
+                                NonNull::from(first), draw.resources.pointers.len(),
+                                MTLResourceUsage::Read | MTLResourceUsage::Write,
+                                stages | MTLRenderStages::Fragment,
+                            );
+                        }
+                        if draw.vertex {
+                            enc.setVertexBuffer_offset_atIndex(Some(&draw.table), 0, REGION_BUFFER);
+                        } else {
+                            enc.setMeshBuffer_offset_atIndex(Some(&draw.table), 0, REGION_BUFFER);
+                        }
+                        enc.setFragmentBuffer_offset_atIndex(Some(&draw.table), 0, REGION_BUFFER);
+                    }
+                }
+                if let Some(snapshot) = &draw.snapshot {
+                    enc.useResource_usage_stages(ProtocolObject::from_ref(&**snapshot),
+                        MTLResourceUsage::Read, stages | MTLRenderStages::Fragment);
+                }
+                for (images, stages) in draw.images.iter().zip([stages, MTLRenderStages::Fragment]) {
+                    if let Some(images) = images {
+                        images.bind_render(enc, stages);
+                    }
+                }
+                unsafe {
+                    let geometry_bytes = |pointer, size, index| {
+                        if draw.vertex {
+                            enc.setVertexBytes_length_atIndex(pointer, size, index);
+                        } else {
+                            enc.setMeshBytes_length_atIndex(pointer, size, index);
+                        }
+                    };
+                    if route_changed || previous.is_none_or(|p| p.user[0] != draw.user[0]) {
+                        geometry_bytes(NonNull::from(&draw.user[0]).cast(), 128, USER_BUFFER);
+                    }
+                    if previous.is_none_or(|p| p.user[1] != draw.user[1]) {
+                        enc.setFragmentBytes_length_atIndex(NonNull::from(&draw.user[1]).cast(), 128, USER_BUFFER);
+                    }
+                    if route_changed || previous.is_none_or(|p| p.bases[0] != draw.bases[0]) {
+                        geometry_bytes(NonNull::from(&draw.bases[0]).cast(), 8, CODE_BASE_BUFFER);
+                    }
+                    if previous.is_none_or(|p| p.bases[1] != draw.bases[1]) {
+                        enc.setFragmentBytes_length_atIndex(NonNull::from(&draw.bases[1]).cast(), 8, CODE_BASE_BUFFER);
+                    }
+                    geometry_bytes(NonNull::from(&draw.args).cast(), std::mem::size_of::<Args>(), 6);
+                    if draw.vertex {
+                        enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                            MTLPrimitiveType::Triangle, 0, draw.args.count as usize, draw.instances as usize,
+                        );
+                    } else {
+                        enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            size([draw.groups, draw.instances, 1]), size([1, 1, 1]), size([draw.mesh_threads, 1, 1]),
+                        );
+                    }
+                }
+                previous = Some(draw);
+            }
+            enc.endEncoding();
+        });
+    }
+}
+
 impl Pass {
+    fn record(&self, command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), String> {
+        let chunk_size = parallel::chunk_size(self.draws.len());
+        if chunk_size < self.draws.len() {
+            let parallel = command.parallelRenderCommandEncoderWithDescriptor(&self.desc)
+                .ok_or("parallel render encoder")?;
+            let result = std::thread::scope(|scope| {
+                for draws in self.draws.chunks(chunk_size) {
+                    // Metal executes children in the order they are created.
+                    let encoder = parallel.renderCommandEncoder().ok_or("render child encoder")?;
+                    let chunk = DrawChunk { encoder, draws };
+                    scope.spawn(move || chunk.record());
+                }
+                Ok(())
+            });
+            parallel.endEncoding();
+            result
+        } else {
+            let encoder = command.renderCommandEncoderWithDescriptor(&self.desc).ok_or("render encoder")?;
+            DrawChunk { encoder, draws: &self.draws }.record();
+            Ok(())
+        }
+    }
+
     pub(super) fn end(self, span: &mut Span) -> Result<(), String> {
-        self.encoder.endEncoding();
+        self.record(span.command_buffer(GpuPurpose::Draw))?;
         let colors = self.targets[..8].iter().zip(self.generations).filter_map(|(target, generation)| {
             let target = target.as_ref()?;
             if target.mip != 0 || target.slice != 0 { return None; }
@@ -1018,7 +1157,6 @@ impl MetalGpu {
         }) {
             return Err("deferred graphics shader registers".into());
         }
-        let has_overrides = !previous.is_empty() || !overrides.is_empty();
         let sh = |i| {
             overrides.iter().rev().find_map(|&(register, value)| (register as usize == i).then_some(value))
                 .or_else(|| previous.iter().find_map(|&(register, value)| (register as usize == i).then_some(value).flatten()))
@@ -1423,7 +1561,6 @@ impl MetalGpu {
             }),
             masks,
         };
-        let geometry_stages = if vertex { MTLRenderStages::Vertex } else { MTLRenderStages::Mesh };
         let compiled = if let Some(pass) = span
             .render
             .as_ref()
@@ -1598,7 +1735,24 @@ impl MetalGpu {
             if let Some(pair) = linear {
                 pair
             } else {
+                // Another queue can still be recording an image that this
+                // GPU work needs. Let its recorder acquire these caches while
+                // we wait for the descriptor contents.
+                drop(image_cache);
+                drop(regions);
                 span.finish("draw descriptor preparation")?;
+                regions = self.regions.lock().unwrap();
+                regions.collect();
+                image_cache = self.images.lock().unwrap();
+                regions.retire_images(&mut image_cache);
+                for (range, generation) in target_ranges.iter().zip(generations.iter().flatten()) {
+                    if regions.find(range.start, range.end - range.start)
+                        .is_none_or(|(_, region)| region.generation != *generation)
+                    {
+                        return Err("render target mapping changed during descriptor preparation".into());
+                    }
+                }
+                let cache = &mut image_cache;
                 split_images = true;
                 let _timer = Timing::start(&self.profile.image_prepare_ns);
                 (
@@ -1639,7 +1793,7 @@ impl MetalGpu {
         {
             (table, Some(snapshot))
         } else {
-            (base_table, None)
+            (base_table.clone(), None)
         };
         if span.render.is_none() {
             let desc = MTLRenderPassDescriptor::new();
@@ -1745,26 +1899,17 @@ impl MetalGpu {
                     image_cache.attachment_loaded(span, &texture, &refill);
                 }
             }
-            let encoder = span
-                .command_buffer(GpuPurpose::Draw)
-                .renderCommandEncoderWithDescriptor(&desc)
-                .ok_or("render encoder")?;
-            if profile_gpu_purposes() {
-                encoder.setLabel(Some(&NSString::from_str(GpuPurpose::Draw.label())));
-            }
+            span.command_buffer(GpuPurpose::Draw);
             self.counts.lock().unwrap().render_passes += 1;
             span.render = Some(Pass {
                 targets,
-                encoder,
+                desc,
+                draws: Vec::new(),
+                resources: None,
                 attachments,
                 depth_stencil_written,
                 ownership_marked: [false; 10],
-                dynamic: None,
-                pipeline: None,
                 depth: None,
-                bound_regions: None,
-                state: None,
-                code_bases: None,
                 generations,
                 htile,
                 pipeline_key: None,
@@ -1773,7 +1918,6 @@ impl MetalGpu {
             });
         }
         let pass = span.render.as_mut().unwrap();
-        let enc = &pass.encoder;
         let (wx, wy) = if mode & (1 << 16) != 0 {
             (wx as f64, wy as f64)
         } else {
@@ -1824,128 +1968,24 @@ impl MetalGpu {
                 MTLDepthClipMode::Clip
             },
         };
-        dynamic.bind(enc, pass.dynamic.as_ref());
-        pass.dynamic = Some(dynamic);
-        if pass
-            .pipeline
-            .as_ref()
-            .is_none_or(|p| !std::ptr::eq(&**p, &*pipeline))
-        {
-            enc.setRenderPipelineState(&pipeline);
-            pass.pipeline = Some(pipeline);
-        }
-        let route_changed = pass.pipeline_key.as_ref().is_none_or(|old| old.vertex != vertex);
+        let observed_programs = [key.gs.hash, key.ps.hash];
         pass.pipeline_key = Some(key);
         pass.compiled = Some(compiled);
-        if pass
-            .depth
-            .as_ref()
-            .is_none_or(|p| !std::ptr::eq(&**p, &*ds))
-        {
-            enc.setDepthStencilState(Some(&ds));
-            pass.depth = Some(ds);
-        }
+        pass.depth = Some(ds.clone());
         pass.depth_key = Some(depth_key);
-        if targets[9].is_some() { enc.setStencilFrontReferenceValue_backReferenceValue(front_ref & 255, back_ref & 255); }
-        if route_changed || pass
-            .bound_regions
-            .as_ref()
-            .is_none_or(|p| !std::ptr::eq(&**p, &*table))
-        {
-            unsafe {
-                if let Some(resources) = regions.resources.first() {
-                    enc.useResources_count_usage_stages(
-                        NonNull::from(resources),
-                        regions.resources.len(),
-                        MTLResourceUsage::Read | MTLResourceUsage::Write,
-                        geometry_stages | MTLRenderStages::Fragment,
-                    );
-                }
-                if vertex {
-                    enc.setVertexBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
-                } else {
-                    enc.setMeshBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
-                }
-                enc.setFragmentBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
-            }
-            pass.bound_regions = Some(table);
+        if pass.resources.as_ref().is_none_or(|(old, _)| !std::ptr::eq(&**old, &*base_table)) {
+            pass.resources = Some((base_table, Arc::new(DrawResources {
+                _buffers: regions.entries.values().map(|r| r.buffer.clone()).collect(),
+                pointers: regions.resources.clone(),
+            })));
         }
-        if let Some(snapshot) = &snapshot {
-            enc.useResource_usage_stages(ProtocolObject::from_ref(&**snapshot), MTLResourceUsage::Read,
-                geometry_stages | MTLRenderStages::Fragment);
-        }
-        if let Some(images) = &mesh_images {
-            images.bind_render(enc, geometry_stages);
-        }
-        if let Some(images) = &fragment_images {
-            images.bind_render(enc, MTLRenderStages::Fragment);
-        }
+        let resources = pass.resources.as_ref().unwrap().1.clone();
         let args = Args {
-            count,
-            group_size,
-            topology,
-            index_size,
-            index_address: address,
-            base_vertex,
-            first_instance,
+            count, group_size, topology, index_size, index_address: address, base_vertex, first_instance,
         };
-        unsafe {
-            let geometry_bytes = |pointer, size, index| {
-                if vertex {
-                    enc.setVertexBytes_length_atIndex(pointer, size, index);
-                } else {
-                    enc.setMeshBytes_length_atIndex(pointer, size, index);
-                }
-            };
-            if route_changed || has_overrides || pass
-                .state
-                .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0x8c..0xac))
-            {
-                geometry_bytes(NonNull::from(&gs_user).cast(), 128, USER_BUFFER);
-            }
-            if has_overrides || pass
-                .state
-                .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0xc..0x2c))
-            {
-                enc.setFragmentBytes_length_atIndex(
-                    NonNull::from(&ps_user).cast(),
-                    128,
-                    USER_BUFFER,
-                );
-            }
-            let bases = [addr(0xc8), addr(8)];
-            if route_changed || pass.code_bases.is_none_or(|previous| previous[0] != bases[0]) {
-                geometry_bytes(NonNull::from(&bases[0]).cast(), 8, CODE_BASE_BUFFER);
-            }
-            if pass.code_bases.is_none_or(|previous| previous[1] != bases[1]) {
-                enc.setFragmentBytes_length_atIndex(NonNull::from(&bases[1]).cast(), 8, CODE_BASE_BUFFER);
-            }
-            pass.code_bases = Some(bases);
-            pass.state = (!has_overrides).then_some(work.state);
-            geometry_bytes(
-                NonNull::from(&args).cast(),
-                std::mem::size_of::<Args>(),
-                6,
-            );
-        }
-        let groups = if topology == 4 {
-            count.div_ceil(group_size)
-        } else {
-            (count - 2).div_ceil(group_size - 2)
-        };
+        let groups = if topology == 4 { count.div_ceil(group_size) } else { (count - 2).div_ceil(group_size - 2) };
         if vertex {
             self.counts.lock().unwrap().vertex_draws += 1;
-            unsafe {
-                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::Triangle, 0, count as usize, instances as usize,
-                );
-            }
-        } else {
-            enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                size([groups, instances, 1]),
-                size([1, 1, 1]),
-                size([mesh_threads, 1, 1]),
-            );
         }
         pass.depth_stencil_written[0] |= d & 6 == 6;
         let writes_stencil = |ops: u32, reference: u32| ops & 0xfff != 0 && reference & 0xff0000 != 0;
@@ -1990,7 +2030,12 @@ impl MetalGpu {
                 image_cache.invalidate(range);
             }
         }
-        span.snapshots.extend(snapshot);
+        if profile_gpu_purposes() && span.observed_shaders.len() < 32 {
+            span.observed_shaders.extend(observed_programs.into_iter().map(|program| ObservedShader {
+                program, threads: mesh_threads, groups: Some([groups, instances, 1]),
+            }));
+        }
+        span.snapshots.extend(snapshot.clone());
         if unknown_writes {
             span.track_buffer_write(0..u64::MAX);
         }
@@ -1998,7 +2043,13 @@ impl MetalGpu {
         for images in [&mut mesh_images, &mut fragment_images].into_iter().flatten() {
             images.store(&mut image_cache, Some(span));
         }
-        span.render_images.extend([mesh_images, fragment_images].into_iter().flatten());
+        let images = [mesh_images.map(Arc::new), fragment_images.map(Arc::new)];
+        span.render_images.extend(images.iter().flatten().cloned());
+        span.render.as_mut().unwrap().draws.push(DrawRecord {
+            dynamic, pipeline, depth: ds, stencil: targets[9].map(|_| [front_ref & 255, back_ref & 255]),
+            table, resources, snapshot, images, user: [gs_user, ps_user], bases: [addr(0xc8), addr(8)],
+            args, vertex, groups, instances, mesh_threads,
+        });
         Ok(())
     }
 }

@@ -1000,6 +1000,15 @@ representation can request the overlapping planes. Render feedback takes a GPU t
 snapshot. Linear buffer-backed textures already share storage. Guest-backed views
 track refresh by plane. Mapping changes retain unrelated image data.
 
+Sampled cube-addressed instructions can also use the legacy 2D view when
+their descriptor selects a 2D surface. Gather and depth comparison taps use
+nearest samplers and apply their own filtering. An unproved clear preserves
+the owned planes. HTILE with an inconclusive clear still allows the draw.
+
+A cross-queue image wait submits the current command buffer first. Keeping
+the signal for that buffer behind the new wait could form a cycle when the
+other queue already depended on one of its image writes.
+
 The splash-skip window matches the 55–90 s per-purpose table above. The first port run
 used write-watch generations for directly mapped textures. The next build kept image
 residency across unrelated mapping changes. The subsequent run also used attachment
@@ -1088,8 +1097,8 @@ The work-list walker already seals preceding work before querying the wait. The 
 prove the same-queue promise from the last submitted write that overlaps the label, because later
 work executes on the same ordered recorder. Shader stores and other writes with unknown values
 remain possible intervening writers. Cross-queue promises require a dependency on the producer,
-and holding publication requires a separate path from the recorder's existing CPU-label event
-gate, which currently blocks the producer's GPU work until publication.
+and the initial implementation held publication behind the recorder's CPU-label event gate.
+That gate blocked the producer's GPU work until publication.
 
 The initial pass checked pending work newest first. A plain `RELEASE_MEM` or literal
 `WRITE_DATA` can supply the value if it covers the wait and follows the list's last shader.
@@ -1164,24 +1173,28 @@ indirect descriptors before taking a snapshot.
 
 The macOS front end uses the legacy submission scan and hold release rules. Its command scan
 reads a guarded copy of the submitted range. A literal release or short write can hold publication
-for a queued waiter of the matching width. The recorder's publication event preserves the order
-of later GPU accesses and the existing retirement path delivers completion items once the write
-is visible. This event can delay the producer's GPU work while a hold is outstanding. The old
-path can continue recording and executing with some of those writes held.
+for a queued waiter of the matching width. A command-buffer completion hands the publication
+to the legacy hold rule. The producer can submit and execute later work while the write is
+held. Ordered retirement keeps the guest mapping alive through publication and delivers the
+EOP after the write is visible. Ordinary CPU label stores still order later GPU accesses
+through the publication event.
 
 The front end uses live labels, ordered literal promises, the legacy recent-write histories,
-and the counter pass.
-A cross-queue promise attaches the producer ticket to the consumer's next work list. Its queue
-commits preceding work before waiting for the ticket. Compute consumers wait on their own
-recorder threads. This port uses the producer ticket as the dependency, which can be coarser
-than the old batch-level dependency.
+and the counter pass. A cross-queue promise attaches a completion point at the producer's
+label packet to the consumer's next work list. The consumer commits preceding work before
+waiting on its recorder thread. The producer's GPU completion releases the dependency while
+the CPU-visible write and EOP follow the hold rule. Command-stream reads still use mapping
+tickets for the memory ranges they read.
 
 ### 5. Parallel recording and reuse
 
 The recorder preflights long, synchronization-free direct compute runs with warm pipelines,
 direct buffer descriptions, and disjoint write footprints. Workers encode separate chunks into
-Metal command buffers and the queue thread submits them in work-list order. Other compute runs
-and graphics runs use the ordered recorder. Parallel recording of graphics runs remains open.
+Metal command buffers and the queue thread submits them in work-list order. Graphics runs
+resolve attachment and descriptor changes in order. Within a pass, each draw retains its
+resolved register values and bindings. Workers start with the first draw's full state and
+record contiguous chunks on Metal child encoders created in program order. Short passes use
+one render encoder.
 
 The program memo keys resource analysis by the program bytes and SGPR layout. Each binding
 resolves the current guest operands. The draw pass reuses the pipeline, depth state, user data,
@@ -1194,16 +1207,18 @@ blends, and write masks. Vertex and mesh descriptors share the fixed-function co
 The cache retains depth and stencil state, samplers, and archive entries. Compatible NGG triangle
 lists that leave primitive assembly to the pipeline use the vertex route. Native primitive
 export, LDS, and inputs requiring per-primitive data keep the mesh route.
+Archive compaction runs at an explicit flush or shutdown. Rebuilding the full index
+from a pipeline miss blocked indexed lookups and cold compiles on other recorders.
 
 ### 7. Shader wave operations
 
 The MSL emitter uses the shared RDNA reduction recognizer. It emits a proved OR reduction with
 dead intermediates as a SIMD-group OR and a two-half combine for wave64. DPP and row permutes
 whose sources stay within one SIMD group use native shuffles. The legacy `PER_LANE_PROGRAMS`
-identifiers select scalar spill-slot lowering where its dataflow proof succeeds. The full
-per-lane EXEC mode, the fog program's subgroup-voted branches, and specialization of the
-waterfall loops remain open. The emitter retains whole-wave behavior for the remaining
-collectives.
+identifiers select one-bit EXEC and compare masks, lane-local light-mask walks and waterfall
+reads, and proved scalar spill slots. The fog program uses SIMD-group votes for EXEC and VCC
+branches. These kernels omit the wave64 exchange and dispatcher barriers. The regular
+compute emitter retains whole-wave behavior for other programs.
 
 ### Offline regressions and intentional changes
 
@@ -1222,5 +1237,8 @@ default features, all 61 required Metal tests, the write-watch and walker regres
 the label history regression, and crate dependencies. The DeS capture harness compiled
 999 of 999 captured pipelines and reopened all 999 from the binary archive.
 
-The gameplay comparison is pending completion of the graphics recorder and per-lane shader work
-described above.
+The final port adds a graphics regression with register changes across child encoders, and
+checks that later GPU work executes while publication of an earlier label is held. A
+cross-queue regression checks that the consumer can retire while a later wait still blocks
+the producer's list. The local shader corpus also checks the seven selected per-lane kernels
+for the absence of wave64 exchange storage and dispatch scheduling.

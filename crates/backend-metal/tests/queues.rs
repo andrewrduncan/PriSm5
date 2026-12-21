@@ -1299,6 +1299,7 @@ fn gfx10_layout_addresses() {
 fn mesh_triangle() {
     for scenario in [
         "solid",
+        "parallel",
         "single_slice_position_export",
         "wave64",
         "ps_wave64",
@@ -1342,6 +1343,7 @@ fn mesh_triangle() {
         "tiled",
         "image",
         "sample",
+        "sample_cube_2d",
         "feedback",
         "kill",
         "position",
@@ -1518,11 +1520,12 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         ps.vop1("v_mov_b32", 0, S(10));
         ps.vop1("v_mov_b32", 1, S(11));
     }
-    if matches!(scenario, "image" | "sample" | "feedback") {
+    if matches!(scenario, "image" | "sample" | "sample_cube_2d" | "feedback") {
         ps.vop1("v_mov_b32", 1, I(0));
         ps.vop1("v_mov_b32", 2, I(0));
-        let op = if scenario == "sample" { 0x20 } else { 0 };
-        ps.raw(&[0xf0000f08 | (op << 18), (2 << 21) | 0x0501]);
+        let op = if matches!(scenario, "sample" | "sample_cube_2d") { 0x20 } else { 0 };
+        let dim = if scenario == "sample_cube_2d" { 3 } else { 1 };
+        ps.raw(&[0xf0000f00 | (op << 18) | (dim << 3), (2 << 21) | 0x0501]);
         ps.sopp("s_waitcnt", 0);
         for k in 0..4 {
             ps.vop1("v_mov_b32", k, V(5 + k));
@@ -1666,7 +1669,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         if scenario == "depth16" {
             std::slice::from_raw_parts_mut(depth as *mut u16, 128 * 64).fill(u16::MAX);
         }
-        if matches!(scenario, "image" | "sample" | "feedback") {
+        if matches!(scenario, "image" | "sample" | "sample_cube_2d" | "feedback") {
             (image as *mut u32).write(0xff0000ff);
         }
         if scenario == "ps_wave64" {
@@ -1747,7 +1750,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
             &[image as u32, (image >> 32) as u32],
         );
     }
-    if matches!(scenario, "image" | "sample" | "feedback") {
+    if matches!(scenario, "image" | "sample" | "sample_cube_2d" | "feedback") {
         set(&mut b, Bank::Shader, 0xb, &[24]);
         set(
             &mut b,
@@ -2045,6 +2048,13 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         }
     };
     b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+    if scenario == "parallel" {
+        for i in 0..32 {
+            let draw_color = if i != 31 { [0, 1.0f32.to_bits(), 0, color[3].to_bits()] } else { color.map(f32::to_bits) };
+            set(&mut b, Bank::Shader, 0xc, &draw_color);
+            b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+        }
+    }
     if matches!(scenario, "blend" | "depth" | "depth16" | "mrtz") {
         set(
             &mut b,
@@ -2054,7 +2064,7 @@ fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
         );
         b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
     }
-    if matches!(scenario, "image" | "sample") {
+    if matches!(scenario, "image" | "sample" | "sample_cube_2d") {
         b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
     }
     if scenario == "boundary" {
@@ -2342,19 +2352,24 @@ fn cross_queue_label_promise_orders_consumer_after_producer() {
         kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
         section_offset: 0, backing: None, name: "promise labels",
     });
-    let producer = backend.submit(QueueId(1), list(&[wait_eq(base, 1), label(base + 4, 17)], &[]));
+    let producer = backend.submit(QueueId(1), list(&[
+        wait_eq(base, 1), label(base + 4, 17), wait_eq(base + 12, 1),
+    ], &[]));
     let Op::Wait(wait) = wait_eq(base + 4, 17).op else { unreachable!() };
     let range = GuestRange { start: base + 4, size: 4 };
-    let promise = backend.cross_queue_promise(QueueId(0), range, &wait);
-    let mut dependencies = gpu_backend::TicketSet::default();
-    dependencies.insert(promise.expect("known literal producer"));
-    let consumer = backend.submit_after(QueueId(0), list(&[label(base + 8, 3)], &[]), &dependencies);
+    let promise = backend.cross_queue_promise(QueueId(0), range, &wait).expect("known literal producer");
+    assert_eq!(promise.ticket, producer);
+    let consumer = backend.submit_after(QueueId(0), list(&[label(base + 8, 3)], &[]), vec![promise]);
     let held = backend.wait(consumer, Duration::from_millis(30));
     mem.0[0].store(1, Ordering::Release);
     let result = backend.wait(consumer, Duration::from_secs(5));
+    let producer_still_waiting = backend.wait(producer, Duration::ZERO);
+    mem.0[3].store(1, Ordering::Release);
+    let finished = backend.wait(producer, Duration::from_secs(5));
     backend.shut_down();
 
-    assert_eq!(promise, Some(producer));
+    assert_eq!(producer_still_waiting, WaitResult::Timeout);
+    assert_eq!(finished, WaitResult::Complete);
     assert_eq!(held, WaitResult::Timeout);
     assert_eq!(result, WaitResult::Complete);
     assert_eq!(mem.0[1].load(Ordering::Acquire), 17);

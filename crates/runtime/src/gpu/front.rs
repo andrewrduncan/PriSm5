@@ -110,7 +110,7 @@ struct Guest {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     wait_reached: std::cell::Cell<Option<Instant>>,
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    promises: std::cell::RefCell<gpu_backend::TicketSet>,
+    promises: std::cell::RefCell<Vec<backend_metal::queue::LabelPromise>>,
 }
 
 impl Guest {
@@ -130,14 +130,13 @@ impl Guest {
         {
             let mut promised = self.promises.borrow_mut();
             let mut pending = super::backend::metal::command_writers(self.queue, range).unwrap_or_default();
-            let mut remaining = gpu_backend::TicketSet::default();
-            for &ticket in promised.tickets() {
-                if self.backend.wait(ticket, Duration::ZERO) == WaitResult::Timeout {
-                    remaining.insert(ticket);
-                    pending.insert(ticket);
+            promised.retain(|promise| {
+                if promise.ready() {
+                    return false;
                 }
-            }
-            *promised = remaining;
+                pending.insert(promise.ticket);
+                true
+            });
             return (!pending.tickets().is_empty()).then_some(pending);
         }
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -216,8 +215,8 @@ impl Host for Guest {
                 // writer can satisfy the wait in queue order.
                 if super::backend::metal::front_end_wait_passes(self.queue, range, w) {
                     true
-                } else if let Some(ticket) = super::backend::metal::cross_queue_promise(self.queue, range, w) {
-                    self.promises.borrow_mut().insert(ticket);
+                } else if let Some(promise) = super::backend::metal::cross_queue_promise(self.queue, range, w) {
+                    self.promises.borrow_mut().push(promise);
                     true
                 } else {
                     cp::metal_missed_wait(w, self.submitted_at.get(), reached)
@@ -289,7 +288,7 @@ impl Host for Guest {
         }
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
+        let ticket = super::backend::metal::submit_after(self.queue, list, self.promises.take());
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         let ticket = self.backend.submit(self.queue, list);
         self.last = Some(ticket);

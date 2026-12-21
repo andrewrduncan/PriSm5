@@ -46,6 +46,8 @@ pub trait Recorder {
     /// Finish prior work whose results a CPU operation can read.
     fn synchronize(&mut self, reason: &'static str);
     fn on_complete(&mut self, complete: Completion);
+    #[cfg(target_os = "macos")]
+    fn on_gpu_complete(&mut self, complete: Completion) { self.on_complete(complete); }
     fn flush(&mut self);
 }
 
@@ -85,19 +87,61 @@ pub struct Shared {
     pub lists: AtomicU64,
     pub gpu_runs: AtomicU64,
     pub waits: AtomicU64,
+    pub waiting_promises: AtomicU64,
     pub wait_ns: AtomicU64,
     pub cp_ops: AtomicU64,
     pub cp_ns: AtomicU64,
 }
 
-type QueuedList = (u64, WorkList, Vec<(Arc<Queue>, u64)>);
+#[derive(Default)]
+struct Dependencies {
+    #[cfg(target_os = "macos")]
+    labels: Vec<LabelPromise>,
+}
+
+type QueuedList = (u64, WorkList, Dependencies, Arc<Writes>);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct LabelPoint {
+    ready: Mutex<bool>,
+    progress: Condvar,
+}
+
+#[cfg(target_os = "macos")]
+impl LabelPoint {
+    fn release(&self) {
+        *self.ready.lock().unwrap() = true;
+        self.progress.notify_all();
+    }
+}
+
+/// GPU completion at the literal write, independent of held CPU publication.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct LabelPromise {
+    pub ticket: Ticket,
+    point: Arc<LabelPoint>,
+}
+
+#[cfg(target_os = "macos")]
+impl LabelPromise {
+    pub fn ready(&self) -> bool { *self.point.ready.lock().unwrap() }
+
+    fn wait(&self, stop: &AtomicBool) {
+        let mut ready = self.point.ready.lock().unwrap();
+        while !*ready && !stop.load(Ordering::Acquire) {
+            ready = self.point.progress.wait_timeout(ready, Duration::from_millis(10)).unwrap().0;
+        }
+    }
+}
 
 pub struct Queue {
     id: QueueId,
     send: Mutex<Option<mpsc::Sender<QueuedList>>>,
     submitted: AtomicU64,
     completed: Mutex<u64>,
-    writers: Mutex<VecDeque<(u64, Writes)>>,
+    writers: Mutex<VecDeque<(u64, Arc<Writes>)>>,
     progress: Condvar,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -114,6 +158,10 @@ struct MemoryWrite {
     literal: Option<u64>,
     #[cfg(target_os = "macos")]
     followed_by_shader: bool,
+    #[cfg(target_os = "macos")]
+    node: usize,
+    #[cfg(target_os = "macos")]
+    point: Option<Arc<LabelPoint>>,
 }
 
 pub(crate) fn cp_write_range(work: &guest_gpu::worklist::Work) -> Option<GuestRange> {
@@ -140,7 +188,7 @@ impl Writes {
     fn of(list: &WorkList) -> Self {
         let mut shaders = false;
         let mut memory = Vec::new();
-        for work in list.work().iter().rev() {
+        for (_node, work) in list.work().iter().enumerate().rev() {
             shaders |= gpu_work(&work.node.op);
             if let Some(range) = cp_write_range(work) {
                 #[cfg(target_os = "macos")]
@@ -160,6 +208,10 @@ impl Writes {
                     literal,
                     #[cfg(target_os = "macos")]
                     followed_by_shader: shaders,
+                    #[cfg(target_os = "macos")]
+                    node: _node,
+                    #[cfg(target_os = "macos")]
+                    point: (literal.is_some() && !shaders).then(Arc::default),
                 });
             }
         }
@@ -227,20 +279,23 @@ impl Queue {
                         // Coalesce lists the front end has already supplied. Bound
                         // the number so a busy producer cannot defer commits.
                         let more = if recorder.is_some() { 15 } else { 0 };
-                        for (seq, list, dependencies) in std::iter::once(first).chain(recv.try_iter().take(more)) {
-                            if !dependencies.is_empty() {
+                        for (seq, list, _dependencies, writes) in std::iter::once(first).chain(recv.try_iter().take(more)) {
+                            #[cfg(target_os = "macos")]
+                            if !_dependencies.labels.is_empty() {
                                 // The producer can depend on work preceding this
                                 // wait. Commit it before blocking this queue.
                                 if let Some(recorder) = &mut recorder { recorder.flush(); }
-                                for (producer, sequence) in dependencies {
-                                    while !stop.load(Ordering::Acquire)
-                                        && producer.wait(sequence, Duration::from_millis(10)) == WaitResult::Timeout
-                                    {}
+                                for promise in _dependencies.labels {
+                                    if !promise.ready() {
+                                        shared.waiting_promises.fetch_add(1, Ordering::Relaxed);
+                                        promise.wait(&stop);
+                                        shared.waiting_promises.fetch_sub(1, Ordering::Relaxed);
+                                    }
                                 }
                                 if stop.load(Ordering::Acquire) { return; }
                             }
                             let context = recorder.as_mut().zip(retirement.as_ref());
-                            run(id, &shared, &list, &stop, context);
+                            run(id, &shared, &list, &stop, context, &writes);
                             let entry = Retire::List(seq);
                             if let Some((recorder, retirement)) = recorder.as_mut().zip(retirement.as_ref()) {
                                 enqueue_retirement(&mut **recorder, retirement, entry, false);
@@ -284,18 +339,23 @@ impl Queue {
     }
 
     pub fn submit(&self, list: WorkList) -> Ticket {
-        self.submit_after(list, Vec::new())
+        self.enqueue(list, Dependencies::default())
     }
 
-    pub(crate) fn submit_after(&self, list: WorkList, dependencies: Vec<(Arc<Queue>, u64)>) -> Ticket {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn submit_after(&self, list: WorkList, labels: Vec<LabelPromise>) -> Ticket {
+        self.enqueue(list, Dependencies { labels })
+    }
+
+    fn enqueue(&self, list: WorkList, dependencies: Dependencies) -> Ticket {
         let send = self.send.lock().unwrap();
         let seq = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = send.as_ref() {
-            let writes = Writes::of(&list);
+            let writes = Arc::new(Writes::of(&list));
             if writes.shaders || !writes.memory.is_empty() {
-                self.writers.lock().unwrap().push_back((seq, writes));
+                self.writers.lock().unwrap().push_back((seq, writes.clone()));
             }
-            let _ = s.send((seq, list, dependencies));
+            let _ = s.send((seq, list, dependencies, writes));
         }
         Ticket { queue: self.id, seq }
     }
@@ -316,9 +376,15 @@ impl Queue {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn label_producer(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<(u64, bool)> {
-        self.writers.lock().unwrap().iter().rev()
-            .find_map(|(seq, writes)| writes.label_pass(range, wait).map(|passes| (*seq, passes)))
+    pub(crate) fn label_producer(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<Option<LabelPromise>> {
+        self.writers.lock().unwrap().iter().rev().find_map(|(seq, writes)| {
+            writes.label_pass(range, wait).map(|passes| {
+                passes.then(|| LabelPromise {
+                    ticket: Ticket { queue: self.id, seq: *seq },
+                    point: writes.last_write(range).unwrap().point.as_ref().unwrap().clone(),
+                })
+            })
+        })
     }
 
     pub fn submitted(&self) -> u64 {
@@ -359,6 +425,7 @@ fn run(
     list: &WorkList,
     stop: &Arc<AtomicBool>,
     mut recording: Option<(&mut Box<dyn Recorder + '_>, &mpsc::SyncSender<Retirement>)>,
+    _writes: &Writes,
 ) {
     s.lists.fetch_add(1, Ordering::Relaxed);
     let cp = Cp { guest: &*s.guest, gds: &s.gds, counts: &s.counts };
@@ -375,6 +442,8 @@ fn run(
             }
         }
     };
+    #[cfg(target_os = "macos")]
+    let mut points = _writes.memory.iter().rev().filter_map(|w| w.point.as_ref().map(|point| (w.node, point))).peekable();
     for (k, w) in work.iter().enumerate() {
         match &w.node.op {
             op if gpu_work(op) => _ = span.get_or_insert(k),
@@ -407,6 +476,16 @@ fn run(
                 } else {
                     run_cp(s, &cp, list, w);
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if points.peek().is_some_and(|(node, _)| *node == k) {
+            let point = points.next().unwrap().1;
+            if let Some((recorder, _)) = recording.as_mut() {
+                let point = point.clone();
+                recorder.on_gpu_complete(Box::new(move || point.release()));
+            } else {
+                point.release();
             }
         }
         while let Some(&&(node, number)) = items.peek() {

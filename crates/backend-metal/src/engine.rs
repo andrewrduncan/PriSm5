@@ -109,6 +109,7 @@ impl MetalBackend {
             cp_ops: AtomicU64::new(0),
             cp_ns: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            waiting_promises: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
         });
         let caps = Caps { backend: BackendKind::Metal, device, gfx_level: None, profile: "metal".into(), available: true, work_lists: true };
@@ -150,32 +151,29 @@ impl MetalBackend {
         self.satisfied(queue, wait)
     }
 
-    /// A promise from another queue carries a producer ticket to the next
+    /// A promise from another queue carries the producer write's GPU completion to the next
     /// list. An overlapping unknown writer defeats the proof.
     #[cfg(target_os = "macos")]
-    pub fn cross_queue_promise(&self, queue: QueueId, range: GuestRange, wait: &WaitCond) -> Option<Ticket> {
+    pub fn cross_queue_promise(&self, queue: QueueId, range: GuestRange, wait: &WaitCond) -> Option<crate::queue::LabelPromise> {
         let queues = self.queues.lock().unwrap();
         if queues.get(&queue).is_some_and(|q| q.own_label_pass(range, wait).is_some()) {
             return None;
         }
         let mut producer = None;
-        for (&id, other) in queues.iter().filter(|(id, _)| **id != queue) {
-            if let Some((seq, passes)) = other.label_producer(range, wait) {
-                if !passes || producer.is_some() {
+        for (_, other) in queues.iter().filter(|(id, _)| **id != queue) {
+            if let Some(candidate) = other.label_producer(range, wait) {
+                if producer.is_some() {
                     return None;
                 }
-                producer = Some(Ticket { queue: id, seq });
+                producer = Some(candidate?);
             }
         }
         producer
     }
 
     #[cfg(target_os = "macos")]
-    pub fn submit_after(&self, queue: QueueId, list: WorkList, dependencies: &TicketSet) -> Ticket {
+    pub fn submit_after(&self, queue: QueueId, list: WorkList, dependencies: Vec<crate::queue::LabelPromise>) -> Ticket {
         let _mappings = self.mappings.lock().unwrap();
-        let dependencies = dependencies.tickets().iter().filter_map(|ticket| {
-            (ticket.queue != queue).then(|| self.known(ticket.queue)).flatten().map(|q| (q, ticket.seq))
-        }).collect();
         self.queue(queue).submit_after(list, dependencies)
     }
 
@@ -329,7 +327,8 @@ impl Backend for MetalBackend {
             s.counts.line()
         );
         #[cfg(target_os = "macos")]
-        let _ = write!(out, "{} same-queue label promises; ", self.label_promises.load(Ordering::Relaxed));
+        let _ = write!(out, "{} same-queue label promises; {} active cross-queue label dependencies; ",
+            self.label_promises.load(Ordering::Relaxed), s.waiting_promises.load(Ordering::Relaxed));
         s.gpu.status(out);
     }
 }

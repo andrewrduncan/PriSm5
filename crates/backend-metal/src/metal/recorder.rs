@@ -7,6 +7,7 @@ pub(super) struct MetalRecorder<'a> {
     span: Span<'a>,
     label_events: Option<LabelEvents>,
     wait_event: Option<(Event, u64)>,
+    held_labels: Vec<(u64, Arc<Completed>)>,
     label_observer: Option<std::sync::mpsc::Sender<Completion>>,
     cp_literals: HashMap<[u32; 2], Buffer>,
     audit: label_audit::Audit,
@@ -18,6 +19,17 @@ struct LabelEvents {
     published: Event,
     listener: Retained<MTLSharedEventListener>,
     sequence: u64,
+}
+
+fn store_label(guest: &dyn cp::Guest, id: QueueId, address: u64, words: usize, value: u64) {
+    for i in 0..words {
+        unsafe { std::sync::atomic::AtomicU32::from_ptr((address as *mut u32).add(i)) }
+            .store((value >> (32 * i)) as u32, Ordering::Release);
+    }
+    if traces_label(address) {
+        trace_label(Instant::now(), id, address, format_args!("listener published {value:#x}"));
+    }
+    guest.label_written(address, value, words);
 }
 
 impl Recorder for MetalRecorder<'_> {
@@ -200,7 +212,9 @@ impl Recorder for MetalRecorder<'_> {
         let cpu_labels = *CPU_LABELS.get_or_init(|| std::env::var_os("DS_METAL_CPU_LABELS").is_some());
         if words.len() <= 2 {
             let value = u64::from(words[0]) | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
-            let hold = guest.would_hold_label(self.span.id, address, value, words.len());
+            self.held_labels.retain(|(_, label)| label.is_pending());
+            let hold = self.held_labels.iter().any(|(old, _)| old & !7 == address & !7)
+                || guest.would_hold_label(self.span.id, address, value, words.len());
             let eop = matches!(work.node.op, Op::Release(release) if release.raises());
             if (embedded || cpu_labels || hold)
                 && self.encode_cpu_label(guest, address, words.len(), hold.then_some(eop), move || value)
@@ -337,8 +351,21 @@ impl Recorder for MetalRecorder<'_> {
         });
     }
 
-    fn on_complete(&mut self, complete: Completion) {
+    fn on_gpu_complete(&mut self, complete: Completion) {
         self.span.on_complete(complete);
+    }
+
+    fn on_complete(&mut self, complete: Completion) {
+        self.held_labels.retain(|(_, label)| label.is_pending());
+        // The GPU reaches completion independently. Keep the ticket (and the
+        // guest mapping) live until label publication, and deliver the EOP
+        // through the same ordered retirement path as the other items.
+        let mut completion = complete;
+        for (_, label) in &self.held_labels {
+            let label = label.clone();
+            completion = Box::new(move || label.subscribe(completion));
+        }
+        self.span.on_complete(completion);
     }
 
     fn flush(&mut self) {
@@ -352,6 +379,7 @@ impl<'a> MetalRecorder<'a> {
             gpu,
             span: Span::new(gpu, queue),
             label_events: None,
+            held_labels: Vec::new(),
             wait_event: None,
             label_observer: None,
             cp_literals: HashMap::new(),
@@ -374,6 +402,31 @@ impl<'a> MetalRecorder<'a> {
         }
         autoreleasepool(|_| {
             if !self.overwrite_buffer(address, bytes) { return false; }
+            if let Some(eop) = hold {
+                self.span.end_encoding();
+                self.span.command_buffer(GpuPurpose::CommandProcessor);
+                let done = Arc::new(Completed::pending(Vec::new()));
+                self.held_labels.push((address, done.clone()));
+                let id = self.span.id;
+                let guest = guest.clone();
+                let progress = self.gpu.label_progress.clone();
+                // As on the old path, hand the CPU publication to labelhold
+                // when preceding GPU work completes. GPU work recorded after
+                // this packet can run while publication is private.
+                self.span.ordered.push(Box::new(move || {
+                    let value = value();
+                    let history = guest.clone();
+                    guest.publish_label(id, address, value, words, eop, Box::new(move || {
+                        store_label(&*history, id, address, words, value);
+                        progress.notify();
+                        done.publish();
+                    }));
+                }));
+                self.note_write(address, bytes);
+                self.span.submit_buffer();
+                self.gpu.counts.lock().unwrap().completion_labels += 1;
+                return true;
+            }
             if self.label_events.is_none() {
                 let (Some(reached), Some(published)) =
                     (self.gpu.device.newSharedEvent(), self.gpu.device.newSharedEvent())
@@ -393,26 +446,9 @@ impl<'a> MetalRecorder<'a> {
             let guest = guest.clone();
             let write: Completion = Box::new(move || {
                 let value = value();
-                let history = guest.clone();
-                let publish: Completion = Box::new(move || {
-                    // The publication event and the queue ticket keep the mapping
-                    // alive through the last store, including a held publication.
-                    for i in 0..words {
-                        unsafe { std::sync::atomic::AtomicU32::from_ptr((address as *mut u32).add(i)) }
-                            .store((value >> (32 * i)) as u32, Ordering::Release);
-                    }
-                    if traces_label(address) {
-                        trace_label(Instant::now(), id, address, format_args!("listener published {value:#x}"));
-                    }
-                    history.label_written(address, value, words);
-                    published.0.setSignaledValue(sequence);
-                    progress.notify();
-                });
-                if let Some(eop) = hold {
-                    guest.publish_label(id, address, value, words, eop, publish);
-                } else {
-                    publish();
-                }
+                store_label(&*guest, id, address, words, value);
+                published.signal(sequence);
+                progress.notify();
             });
             let write = Arc::new(Mutex::new(Some(write)));
             let notify = write.clone();
@@ -426,6 +462,12 @@ impl<'a> MetalRecorder<'a> {
             let cb = self.span.command_buffer(GpuPurpose::CommandProcessor);
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*events.reached), sequence);
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*events.published), sequence);
+            if profile_gpu_purposes() {
+                self.gpu.counts.lock().unwrap().observe_dependency(PendingGpuDependency {
+                    waiter: id, producer: id, event: Fence(events.published.clone()), value: sequence,
+                    submitted: None,
+                });
+            }
             // A device error may prevent the event from reaching the listener.
             self.span.on_complete(Box::new(move || {
                 if let Some(write) = write.lock().unwrap().take() {
@@ -623,9 +665,15 @@ fn held_label_stays_private_until_publication() {
     assert!(recorder.encode_cpu_label(&guest, address, 1, Some(false), || 11));
     recorder.flush();
     let publish = held.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    let before = word.load(Ordering::Acquire);
+    let (ready, retired) = std::sync::mpsc::channel();
+    recorder.on_complete(Box::new(move || ready.send(()).unwrap()));
+    assert!(recorder.encode_cpu_label(&guest, address + 4, 1, None, || 23));
+    recorder.span.finish("GPU progress past held label").unwrap();
+    assert_eq!(word.load(Ordering::Acquire), 0);
+    let later = unsafe { std::sync::atomic::AtomicU32::from_ptr((address as *mut u32).add(1)) };
+    assert_eq!(later.load(Ordering::Acquire), 23);
+    assert!(retired.try_recv().is_err());
     publish();
-    recorder.span.finish("test held label").unwrap();
-    assert_eq!(before, 0);
+    retired.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(word.load(Ordering::Acquire), 11);
 }

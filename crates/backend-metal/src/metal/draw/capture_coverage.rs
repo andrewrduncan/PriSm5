@@ -608,6 +608,11 @@ fn des_capture() {
                         }
                         let start = Instant::now();
                         let source = shader_msl::translate_dispatch(&program.words, &launch);
+                        if shader_msl::per_lane_dispatch(&program.words) {
+                            let source = &source.as_ref().expect("per-lane capture translates").source;
+                            let kernel = source.split_once("kernel void rdna_main").unwrap().1;
+                            assert!(!kernel.contains("wave_pcs") && !kernel.contains("exchange"));
+                        }
                         let t = start.elapsed();
                         if let Ok(s) = &source {
                             stats.note_source("compute", &s.source);

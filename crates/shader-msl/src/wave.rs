@@ -26,17 +26,28 @@ fn program_id(words: &[u32]) -> u64 {
     hash
 }
 
+pub(super) fn per_lane_mode(words: &[u32]) -> Option<bool> {
+    let id = program_id(words);
+    PER_LANE_PROGRAMS.iter().find_map(|&(hash, votes)| (hash == id).then_some(votes))
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     replacements: BTreeMap<usize, String>,
     reductions: BTreeSet<usize>,
     slots: BTreeSet<(u16, u32)>,
     slot_reads: BTreeSet<u32>,
+    pub(super) per_lane: bool,
+    pub(super) lane_votes: bool,
 }
 
 impl Plan {
     pub(super) fn new(words: &[u32], code: &[Inst], wave64: bool) -> Self {
-        let mut plan = Self::default();
+        Self::with_mode(code, wave64, per_lane_mode(words))
+    }
+
+    fn with_mode(code: &[Inst], wave64: bool, mode: Option<bool>) -> Self {
+        let mut plan = Self { per_lane: mode.is_some(), lane_votes: mode == Some(true), ..Self::default() };
         for section in wavered::find(code, wave64) {
             let result = code[section.result].base_name();
             if section.op != RedOp::Or
@@ -49,8 +60,12 @@ impl Plan {
             let input = &code[section.input];
             let mask = if input.enc == rdna::Enc::Vop2 { rdna::OP_VCC_LO } else { input.src(2) };
             let input_register = input.src(1) - rdna::OP_VGPR0;
-            let value = format!("enabled && (((lane<32u?s[{mask}]:s[{}])>>(lane%32u))&1u) ? v[{input_register}] : 0u", mask + 1);
-            let reduced = if wave64 {
+            let value = if plan.per_lane {
+                format!("enabled && (s[{mask}]&1u) ? v[{input_register}] : 0u")
+            } else { format!("enabled && (((lane<32u?s[{mask}]:s[{}])>>(lane%32u))&1u) ? v[{input_register}] : 0u", mask + 1) };
+            let reduced = if plan.per_lane {
+                value
+            } else if wave64 {
                 format!("wave_or({value},exchange,tid)")
             } else {
                 format!("simd_or({value})")
@@ -69,7 +84,7 @@ impl Plan {
                 format!("if(enabled) {{ uint result={temporary}; s[{dst}]=result; {scc} }}"),
             );
         }
-        if PER_LANE_PROGRAMS.iter().any(|(hash, _)| *hash == program_id(words)) {
+        if plan.per_lane {
             plan.slot_reads.extend(wavered::slot_reads(code));
             plan.slots.extend(code.iter().filter(|i| plan.slot_reads.contains(&i.pc))
                 .filter_map(|i| i.const_lane_op().map(|(_, vgpr, lane)| (vgpr, lane))));

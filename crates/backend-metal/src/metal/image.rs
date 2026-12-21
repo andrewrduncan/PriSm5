@@ -2444,11 +2444,17 @@ impl Cache {
                         format_args!("sampled={}", binding.sampler.is_some()));
                 }
                 let words = texture_words(t);
-                let key = (words, binding.dim, binding.written, binding.sampler.is_some());
+                // The old preparation keys a sampled binding by its live
+                // descriptor shape. A 2D binding consumes the first two
+                // coordinates of a cube-addressed sample.
+                let flat_cube = binding.sampled_cube() && t[3] >> 28 == 9;
+                let dim = if flat_cube { 1 } else { binding.dim };
+                let tex_id_base = id_base + if flat_cube { binding.fallback_2d_offset() } else { 0 };
+                let key = (words, dim, binding.written, binding.sampler.is_some());
                 let geometry = if let Some(geometry) = self.views.get(&key) {
                     geometry.clone()
                 } else {
-                    let view = image_view(device, t, binding.dim, binding.written, binding.sampler.is_some())?;
+                    let view = image_view(device, t, dim, binding.written, binding.sampler.is_some())?;
                     let parts = view.subresources();
                     let geometry = Arc::new((view, parts));
                     if self.views.len() >= 4096 {
@@ -2469,6 +2475,7 @@ impl Cache {
                         regions.find(start, end - start)
                             .map(|(base, region)| (start - base, start - view.address, region))
                     });
+                let surface = SurfaceKey::view(view, backing.map_or(u64::MAX, |(_, _, region)| region.generation));
                 let dcc = t[6] & (1 << 21) != 0;
                 let clear = if dcc && backing.is_some() {
                         if access != ImageAccess::Host {
@@ -2480,11 +2487,20 @@ impl Cache {
                             }
                         });
                         self.metadata_clears(regions);
-                        result?
+                        match result {
+                            Err(reason) if matches!(reason.as_str(),
+                                "DCC image clear registers unavailable" | "mipmapped DCC clear registers unavailable")
+                                && self.owned_view(surface, view, subresources, binding.written).is_some() =>
+                            {
+                                // The image already has these planes. An
+                                // unproved metadata clear leaves them intact.
+                                None
+                            }
+                            result => result?,
+                        }
                     } else {
                         None
                     };
-                let surface = SurfaceKey::view(view, backing.map_or(u64::MAX, |(_, _, region)| region.generation));
                 let owner = if clear.is_some() {
                     None
                 } else {
@@ -2706,7 +2722,7 @@ impl Cache {
                     );
                 }
                 ranges.extend(subresources.iter().cloned().map(|range| (range, texture_id, binding.written, private)));
-                ids[id_base + class * slots + entry] =
+                ids[tex_id_base + class * slots + entry] =
                     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) };
                 if let Some(copy) = copy {
                     if let Some((_, _, old)) = copies
@@ -2736,9 +2752,6 @@ impl Cache {
                                 format_args!("sampler={s:08x?}"));
                         }
                         return Err("integer image sampling".into());
-                    }
-                    if binding.point_taps && ((s[2] >> 20) & 3 > 1 || (s[2] >> 22) & 3 > 1) {
-                        return Err("unsupported anisotropic point-tap sampler".into());
                     }
                     let key = (s, binding.point_taps);
                     let pair = if let Some(samplers) = self.samplers.get(&key) {
@@ -3482,4 +3495,29 @@ fn borrowed_refresh(watch: bool) {
     for _ in 0..8 { cache.next_frame(); }
     let cause = if watch { "upload: borrowed refresh" } else { "upload: guest refresh" };
     assert_eq!(read(&mut cache, &mut span, Some(cause)), 0x12345678);
+}
+
+#[cfg(test)]
+#[test]
+fn cross_queue_image_wait_submits_the_prior_signal() {
+    let gpu = MetalGpu::open(None).expect("Metal device");
+    let mut first = Span::new(&gpu, QueueId(0));
+    let mut second = Span::new(&gpu, QueueId(1));
+    first.command_buffer(GpuPurpose::Draw);
+    let first_write = first.mark_image_write();
+    second.wait_for_image(&first_write).unwrap();
+    second.command_buffer(GpuPurpose::Dispatch);
+    let second_write = second.mark_image_write();
+
+    first.wait_for_image(&second_write).unwrap();
+    assert!(first.cb.is_none());
+    assert!(!first.signal_images);
+    first.command_buffer(GpuPurpose::Draw);
+    let (send, receive) = std::sync::mpsc::channel();
+    first.on_complete(Box::new(move || { let _ = send.send(()); }));
+    first.submit_buffer();
+    second.submit_buffer();
+    receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(first_write.event.signaledValue() >= first_write.value);
+    assert!(second_write.event.signaledValue() >= second_write.value);
 }

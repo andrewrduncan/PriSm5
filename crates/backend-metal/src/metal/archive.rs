@@ -22,15 +22,32 @@ pub(super) fn state_key(state: &impl std::fmt::Debug) -> String {
 /// The integer gather lowering changes only programs containing a color
 /// gather. Keep the indexed pipelines of other shaders reusable.
 pub(super) fn program_state_key(state: &impl std::fmt::Debug, programs: &[&[u32]]) -> String {
-    let color_gather = programs.iter().any(|words| {
-        rdna::decode_words(words).is_ok_and(|program| program.iter().any(|i| {
-            matches!(i.base_name(), Some("image_gather4_lz" | "image_gather4_lz_o"))
-        }))
-    });
-    if color_gather {
+    let mut color_gather = false;
+    let mut cube_sample = false;
+    let mut compare_sample = false;
+    for words in programs {
+        if let Ok(program) = rdna::decode_words(words) {
+            cube_sample |= shader_msl::has_cube_sample(&program);
+            color_gather |= program.iter().any(|i| {
+                matches!(i.base_name(), Some("image_gather4_lz" | "image_gather4_lz_o"))
+            });
+            compare_sample |= program.iter().any(|i| i.base_name() == Some("image_sample_c_lz"));
+        }
+    }
+    if cube_sample || compare_sample {
+        state_key(&(state, "descriptor shape and point taps", color_gather, cube_sample, compare_sample))
+    } else if color_gather {
         state_key(&(state, "typed color gather"))
     } else {
         state_key(state)
+    }
+}
+
+pub(super) fn compute_state_key(state: &impl std::fmt::Debug, program: &[u32]) -> String {
+    if shader_msl::per_lane_dispatch(program) {
+        program_state_key(&(state, "per-lane EXEC with source-lane votes"), &[program])
+    } else {
+        program_state_key(state, &[program])
     }
 }
 
@@ -211,7 +228,10 @@ impl Archive {
             self.compact |= replaced;
             self.index_dirty = true;
         }
-        if self.dirty >= 32 {
+        // A compact save rebuilds the whole index. Leave it to an explicit
+        // archive flush or shutdown, where it cannot block another recorder's
+        // pipeline lookup on this archive lock.
+        if self.dirty >= 32 && !self.compact {
             self.save();
         }
     }

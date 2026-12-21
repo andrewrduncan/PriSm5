@@ -182,12 +182,12 @@ pub(in crate::gpu) fn front_end_wait_passes(queue: QueueId, range: GuestRange, w
     BACKEND.get().is_some_and(|backend| backend.front_end_wait_passes(queue, range, wait))
 }
 
-pub(in crate::gpu) fn cross_queue_promise(queue: QueueId, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<gpu_backend::Ticket> {
+pub(in crate::gpu) fn cross_queue_promise(queue: QueueId, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<backend_metal::queue::LabelPromise> {
     BACKEND.get()?.cross_queue_promise(queue, range, wait)
 }
 
 pub(in crate::gpu) fn submit_after(
-    queue: QueueId, list: gpu_backend::WorkList, dependencies: &gpu_backend::TicketSet,
+    queue: QueueId, list: gpu_backend::WorkList, dependencies: Vec<backend_metal::queue::LabelPromise>,
 ) -> gpu_backend::Ticket {
     BACKEND.get().expect("Metal backend installed").submit_after(queue, list, dependencies)
 }

@@ -295,8 +295,14 @@ pub(super) fn metal_would_hold(writer: &str, address: u64, value: u64, words: us
     if hold_mode() == 0 {
         return false;
     }
-    STATE.lock().as_ref().and_then(|state| state.waits.get(&(address & !7))).is_some_and(|waits| {
-        waits.iter().any(|wait| wait.queue != writer && metal_match(wait, address, words) && wait.satisfied_by(value))
+    let aligned = address & !7;
+    STATE.lock().as_ref().is_some_and(|state| {
+        // Route a later literal through the same publication path so it
+        // releases an earlier held write before changing the word again.
+        state.held.iter().any(|held| held.addr == aligned)
+            || state.waits.get(&aligned).is_some_and(|waits| {
+                waits.iter().any(|wait| wait.queue != writer && metal_match(wait, address, words) && wait.satisfied_by(value))
+            })
     })
 }
 
