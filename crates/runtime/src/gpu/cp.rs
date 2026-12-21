@@ -3997,9 +3997,6 @@ impl Cp {
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
-        #[cfg(target_os = "linux")]
-        let _title_reader = super::native_gfx::title_read();
-
         CUR_SUB.with(|c| c.set(self.sub_index));
         if self.held.is_none() || self.past.is_some() || self.past_wait.is_some() {
             super::precache::end_scope(0);
@@ -6474,9 +6471,6 @@ impl Cp {
 
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
-        #[cfg(target_os = "linux")]
-        let _title_reader = super::native_gfx::title_read();
-
         self.sync();
     }
 
@@ -6850,7 +6844,6 @@ impl Cp {
         &mut self,
         args: super::exec::DrawArgs,
         d: crate::native_vm::gfx_shadow::DrawIn,
-        _permit: &super::native_gfx::TitleWritePermit,
     ) -> bool {
         use super::native_gfx::{self, PieceClock, PieceSubmitError};
         use crate::native_vm::gfx_shadow::{early, tally_native};
@@ -7448,9 +7441,6 @@ impl Cp {
     /// GPU-written parts of a home over them are written back first and
     /// waited for.
     fn before_fetch(&mut self, a: u64, bytes: u64) {
-        #[cfg(target_os = "linux")]
-        let _title_reader = super::native_gfx::title_read();
-
         if bytes == 0 {
             return;
         }
@@ -7932,13 +7922,6 @@ impl Cp {
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
     fn packet(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
-        // Drain before reading the next packet. The sole writer is this CP;
-        // release its reader here so an indirect buffer can recurse and its
-        // direct draws can acquire the native permit. Other immediate queues
-        // retain their reader across the whole submission.
-        #[cfg(target_os = "linux")]
-        drop(super::native_gfx::title_read());
-
         let opcode = node.opcode();
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
@@ -8278,11 +8261,8 @@ impl Cp {
                         // The bounded GFX12 route cannot fall through to the legacy substitute.
                         match args {
                             Some(args) if self.main_gfx && matches!(draw, Draw::Auto { .. }) => {
-                                if let Some(permit) = super::native_gfx::try_title_write() {
-                                    self.native_gfx12_title_piece(args, d, &permit)
-                                } else {
-                                    crate::native_vm::gfx_shadow::early("GFX12 piece recorder busy")
-                                }
+                                super::native_gfx::with_title_writer(|| self.native_gfx12_title_piece(args, d))
+                                    .unwrap_or_else(|| crate::native_vm::gfx_shadow::early("GFX12 piece recorder busy"))
                             }
                             _ => crate::native_vm::gfx_shadow::early("GFX12 piece recorder or direct draw unavailable"),
                         }

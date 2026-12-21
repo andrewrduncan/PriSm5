@@ -742,9 +742,12 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
 static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static TITLE_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn title_piece_requested() -> bool {
+    crate::native_vm::gfx_shadow::piece_mode() && !super::front::on()
+}
+
 pub(crate) fn title_piece_enabled() -> bool {
-    crate::native_vm::gfx_shadow::piece_mode()
-        && crate::native_vm::gfx_shadow::gfx12_active() && !super::front::on()
+    title_piece_requested() && crate::native_vm::gfx_shadow::gfx12_active()
 }
 
 pub(crate) fn title_pieces() -> u64 {
@@ -755,52 +758,32 @@ pub(super) fn note_title_piece() {
     TITLE_PIECES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(super) struct TitleReadPermit {
-    _guard: parking_lot::RwLockReadGuard<'static, ()>,
+/// Keep the reader for any recorder that can run concurrently with the main
+/// graphics CP. Use the process configuration even before the mirror exists,
+/// so an early recorder is excluded when the first native draw becomes ready.
+pub(super) fn title_read() -> Option<parking_lot::RwLockReadGuard<'static, ()>> {
+    title_piece_requested().then(|| TITLE_PIECE_GATE.read_recursive())
 }
 
-pub(super) struct TitleWritePermit {
-    _guard: parking_lot::RwLockWriteGuard<'static, ()>,
-}
-
-/// Keep the returned permit for any recorder that can run concurrently
-/// with the main graphics CP. Only the main CP can enter the native arm.
-pub(super) fn title_read() -> Option<TitleReadPermit> {
-    if !title_piece_enabled() {
-        return None;
-    }
-    let permit = TitleReadPermit { _guard: TITLE_PIECE_GATE.read_recursive() };
-    permit.drain();
-    Some(permit)
-}
-
-pub(super) fn try_title_write() -> Option<TitleWritePermit> {
-    let permit = TitleWritePermit { _guard: TITLE_PIECE_GATE.try_write()? };
-    permit.drain();
-    Some(permit)
-}
-
-impl TitleReadPermit {
-    fn drain(&self) {
-        drain_title_piece();
-    }
-}
-
-impl TitleWritePermit {
-    fn drain(&self) {
-        drain_title_piece();
-    }
-}
-
-// Called only by a held read or write permit, before the next cache user.
-fn drain_title_piece() {
-    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
-        crate::fatal_exit(crate::EXIT_DEVICE_LOST, "native gfx12 title piece stopped");
-    }
+/// The main graphics CP calls this around the native draw and its sampled
+/// reference. Retire the receipt before returning to translated work, even
+/// if the graphics packet was the last one in an indirect buffer.
+pub(super) fn with_title_writer(draw: impl FnOnce() -> bool) -> Option<bool> {
+    let _writer = TITLE_PIECE_GATE.try_write()?;
+    let drawn = draw();
+    let start = PieceClock::now();
     if let Err(why) = finish_piece_handbacks() {
         super::exec::lose_device();
         crate::fatal_exit(crate::EXIT_DEVICE_LOST, &format!("native gfx12 title piece handback: {why}"));
     }
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        crate::fatal_exit(crate::EXIT_DEVICE_LOST, "native gfx12 title piece stopped");
+    }
+    if drawn {
+        let (wall, cpu) = start.elapsed_us();
+        crate::info!("native gfx12 title piece {} retirement: wall {wall:.2} us CPU {cpu:.2} us", title_pieces());
+    }
+    Some(drawn)
 }
 
 #[derive(Clone, Copy)]
