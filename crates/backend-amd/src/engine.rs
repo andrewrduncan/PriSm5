@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod host_images;
+mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
 /// Classify a guest code or descriptor source as CPU-current, with no pending
@@ -232,6 +233,8 @@ pub struct NativeBackend {
     /// Standalone (overhaul): work nodes the engine cannot run yet, skipped and counted by
     /// reason class instead of ending the run.
     skipped: Skipped,
+    /// Native draws (standalone).
+    graphics: draw::Gfx,
 }
 
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
@@ -356,6 +359,7 @@ impl NativeBackend {
             lists: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
             skipped: Skipped::default(),
+            graphics: draw::Gfx::default(),
         })
     }
 
@@ -642,6 +646,10 @@ impl NativeBackend {
                         Some(args) => Item::DispatchIndirect { d, args },
                     }));
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
+                }
+                Op::Draw(d) if before_read.is_none() => {
+                    let item = self.draw(list, work, d)?;
+                    out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}", unsupported(&op))),
             }
@@ -1191,7 +1199,8 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            "native: {} draws, {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            self.graphics.draws.load(Ordering::Relaxed),
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),

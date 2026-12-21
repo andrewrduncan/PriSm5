@@ -60,6 +60,9 @@ pub enum Item {
     LabelWait { va: u64, reference: u32, mask: u32, cmp: Cmp, writer: Option<Ticket> },
     /// A guest-visible CPU effect at this point of the queue (EOP interrupt, HLE event).
     Notify,
+    /// Ready PM4 words (a native draw: state, programs, draw packet, colour flush). Graphics
+    /// queue only.
+    Raw(Vec<u32>),
     /// The GPU's 64-bit clock at `va` once earlier work is done (RELEASE_MEM's timestamp; the
     /// host clock, 100 MHz on RDNA like the console's).
     Timestamp { va: u64 },
@@ -305,6 +308,7 @@ impl Queues {
                     ib.acquire_inv();
                 }
                 Item::WriteData { va, data } => ib.write_data(*va, data),
+                Item::Raw(words) => ib.w.extend_from_slice(words),
                 Item::LabelWrite { va, value, wide, when, .. } => match when {
                     When::EndOfPipe => ib.release(*va, Some(*value), *wide, true),
                     When::Immediate if *wide => ib.write_data(*va, &[*value as u32, (*value >> 32) as u32]),
