@@ -5926,6 +5926,7 @@ pub(crate) struct R32ComputeMipBinding {
 pub(crate) fn prepare_r32_compute_mip_binding(
     read: &Tsharp, write: &Tsharp, mapping: &crate::mem::MappingRead,
 ) -> Result<R32ComputeMipBinding, &'static str> {
+    use hal::Backend;
     use backend_amd::device::GfxLevel;
     use backend_amd::program::graphics::{Gfx11SampledTiling, HostImageFormat, QualifiedRadvSampledLayout,
         RadvSampledDimension, RadvSampledLayout, validate_qualified_radv_sampled_view};
