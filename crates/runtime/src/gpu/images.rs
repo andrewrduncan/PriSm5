@@ -6981,16 +6981,20 @@ pub(crate) fn native_d32s8_snapshot(
                             .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                             .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 })
                     }).collect::<Vec<_>>();
-                    im.one_shot_after_flush_checked(None, |cmd| {
+                    let restored_copy = im.one_shot_after_flush_checked(None, |cmd| {
                         let cmd = hal::Cmd::raw(cmd);
                         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_WRITE);
                         cmd.barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
                         cmd.copy_buffer_to_image(buffer, image, hal::Layout::General, &regions);
                         let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                         cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-                    })?;
-                    // The fence completed. On error, leave the staging buffer
-                    // allocated until the terminal path tears down the device.
+                    });
+                    if let Err(error) = restored_copy {
+                        // Set the terminal flag before releasing the image
+                        // guard. The staging buffer may still be in flight.
+                        super::exec::lose_device();
+                        return Err(error);
+                    }
                     hal::free_buffer(buffer, memory);
                     let restored = [read(im, &mut readback, aspects[0])?, read(im, &mut readback, aspects[1])?];
                     current(im)?;
