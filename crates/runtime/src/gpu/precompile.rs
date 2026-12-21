@@ -646,20 +646,7 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     use super::shaders::PrebuildTranslation;
 
     super::trcache::open_prebuild(store)?;
-    // Normal GPU setup creates the mirror before settling the fixed addresses
-    // that participate in the live translation key.
-    if !super::exec::enabled() {
-        return Err("--prebuild-translations requires GPU execution to be enabled".into());
-    }
-    if let Some(addresses) = rdna::translate::fixed_addresses() {
-        crate::info!("translation prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
-    } else if super::fixedva::wanted()
-        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
-    {
-        return Err("translation prebuild could not establish the requested fixed addresses".into());
-    } else {
-        crate::info!("translation prebuild: dynamic addresses");
-    }
+    init_prebuild_profile("translation prebuild")?;
 
     let began = std::time::Instant::now();
     let mut work = exact_work();
@@ -703,6 +690,124 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
         return Ok(2);
     }
     Ok(i32::from(refused != 0 || missing_code != 0))
+}
+
+#[cfg(unix)]
+fn init_prebuild_profile(mode: &str) -> Result<(), String> {
+    // Normal GPU setup creates the mirror before settling the fixed addresses
+    // that participate in the live translation key.
+    if !super::exec::enabled() {
+        return Err(format!("{mode} requires GPU execution to be enabled"));
+    }
+    if let Some(addresses) = rdna::translate::fixed_addresses() {
+        crate::info!("{mode}: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if super::fixedva::wanted()
+        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
+    {
+        return Err(format!("{mode} could not establish the requested fixed addresses"));
+    } else {
+        crate::info!("{mode}: dynamic addresses");
+    }
+
+    Ok(())
+}
+
+/// Replays recorded pipeline inputs with their live creation paths. Each driver
+/// handle is released after creation, allowing the normal disk store to serve it later.
+#[cfg(unix)]
+pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
+    use std::sync::atomic::AtomicUsize;
+
+    super::trcache::open_prebuild(shaders.join("translations"))?;
+    super::pcache::open_prebuild(&shaders.join("pipelines"))?;
+    init_prebuild_profile("pipeline prebuild")?;
+
+    let began = std::time::Instant::now();
+    let mut compute = exact_work();
+    let missing_compute = EXACT.lock().as_ref().map_or(0, HashMap::len).saturating_sub(compute.len());
+    compute.sort_unstable_by_key(|(h, code, spec)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(spec)));
+    let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map_or_else(Default::default, |m| m.keys().copied().collect());
+    let (graphics, missing_graphics) = gfx_learned(|g| {
+        let mut missing = 0;
+        let recipes = g.recipes.iter().filter_map(|(_, recipe)| {
+            if codes.contains(&recipe.vs) && (recipe.ps == 0 || codes.contains(&recipe.ps)) {
+                Some(recipe.clone())
+            } else {
+                missing += 1;
+                None
+            }
+        }).collect::<Vec<_>>();
+        (recipes, missing)
+    });
+
+    let total = compute.len() + graphics.len();
+    let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
+    let workers = bounded_translation_workers(requested).min(total);
+    crate::info!("pipeline prebuild: {} exact compute variants and {} graphics recipes on {workers} workers; {missing_compute} compute and {missing_graphics} graphics without code", compute.len(), graphics.len());
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let succeeded: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
+    let failed: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
+    let stopped = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if stopped.lock().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let (kind, result) = if let Some((hash, code, spec)) = compute.get(i) {
+                    let result = super::shaders::translate_code_for_pipeline(code, *hash, spec.clone())
+                        .and_then(|translation| super::exec::store_compute_pipeline(&translation).map(|_| ()))
+                        .map_err(|e| format!("cs {hash:016x}/{:016x}: {e}", spec_hash_of(spec)));
+                    (0, result)
+                } else if let Some(recipe) = graphics.get(i - compute.len()) {
+                    (1, prebuild_graphics_recipe(recipe).map_err(|e| format!("vs {:016x} ps {:016x}: {e}", recipe.vs, recipe.ps)))
+                } else {
+                    break;
+                };
+                match result {
+                    Ok(()) => { succeeded[kind].fetch_add(1, Ordering::Relaxed); }
+                    Err(e) => {
+                        if e.contains("DEVICE_LOST") {
+                            stopped.lock().get_or_insert_with(|| e.clone());
+                        }
+                        if failed[kind].fetch_add(1, Ordering::Relaxed) < 12 {
+                            crate::warn!("pipeline prebuild: {e}");
+                        }
+                    }
+                }
+                if super::pcache::store_full() || super::pcache::store_unwritable() {
+                    stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                }
+                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if completed % 512 == 0 {
+                    crate::info!("pipeline prebuild: {completed}/{total} attempted");
+                }
+            });
+        }
+    });
+    let [cs, gfx] = succeeded.map(|n| n.into_inner());
+    let [cs_failed, gfx_failed] = failed.map(|n| n.into_inner());
+    let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
+    crate::info!("pipeline prebuild: {cs} compute and {gfx} graphics created or replayed; {cs_failed} compute and {gfx_failed} graphics failed; {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    if let Some(reason) = stopped.into_inner() {
+        crate::error!("pipeline prebuild stopped: {reason}");
+        return Ok(2);
+    }
+    Ok(i32::from(cs_failed + gfx_failed + missing_compute + missing_graphics != 0 || write_failures != 0))
+}
+
+#[cfg(unix)]
+fn prebuild_graphics_recipe(recipe: &GfxRecipe) -> Result<(), String> {
+    let Some((vs_spec, ps_spec)) = gfx_specs(recipe, 0, 0) else { return Err("unsupported vertex stage".into()) };
+    let stage = |hash, spec| {
+        let code = code_of(hash).ok_or("no recorded shader code")?;
+        super::shaders::translate_code_for_pipeline(&code, hash, spec)
+    };
+    let vs = stage(recipe.vs, vs_spec)?;
+    let ps = ps_spec.map(|spec| stage(recipe.ps, spec)).transpose()?;
+    super::exec::store_recorded_gfx((&vs, 0), ps.as_ref().map(|tr| (tr, 0)), &recipe.state)
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words

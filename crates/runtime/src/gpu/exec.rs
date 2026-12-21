@@ -4973,6 +4973,8 @@ pub(crate) fn compute_pipe_in_flight(tr: &super::shaders::Translated) -> bool {
 
 /// The graphics pipeline of a draw scanned ahead of its use (`draw`).
 pub(crate) use draw::{gfx_ahead_rank, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
+#[cfg(unix)]
+pub(super) use draw::store_recorded_gfx;
 
 /// Creates the compute pipeline of a stage prepared ahead of its use
 /// (`gpu::compile` workers): Some(true) when it was created here,
