@@ -1251,12 +1251,21 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let tp1 = Instant::now();
     // The exact attachment the translated lookup selected (prepared before the seal), else
     // the image at the base, which fails when several cached images start there.
-    let lease = unsafe {
-        match (d.colour_target, d.queued) {
+    let export = |queued: Option<u64>| unsafe {
+        match (d.colour_target, queued) {
             (Some(t), q) if t.guest_range().0 == base => images::export_draw_exact_why(t, &d.samples, &d.storage, depth_request, q),
             (_, Some(point)) => images::export_draw_with_storage_queued_why(base, span, &d.samples, &d.storage, depth_request, point),
             (_, None) => images::export_draw_with_storage_why(base, span, &d.samples, &d.storage, depth_request),
         }
+    };
+    // An overlapping sample is ordered only by completed work: wait for the sealed batch and
+    // export again without the queued point.
+    let lease = match (export(d.queued), d.queued) {
+        (Err("sample overlap has uncompleted batch"), Some(point)) => {
+            crate::gpu::exec::wait_done(point);
+            export(None)
+        }
+        (r, _) => r,
     }.map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
