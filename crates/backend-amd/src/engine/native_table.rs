@@ -70,25 +70,38 @@ fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
 
 impl NativeBackend {
     /// A flip: shadows older than the previous flip leave the cache (in-flight users keep them).
+    ///
+    /// Written shadows go back into the guest's bytes lazily (unless
+    /// DS_NATIVE_SHADOW_WRITEBACK=1, every flip): when another view's shadow reads their range,
+    /// and when they leave the cache. Until then the shadow is the surface's only current copy
+    /// and every reader of that exact view uses it. (A guest CPU read in between sees old bytes.)
     pub(super) fn table_flip(&self) {
-        let dirty: Vec<_> = std::mem::take(&mut self.table.lock().unwrap().dirty).into_values().collect();
-        for image in dirty {
-            let t0 = Instant::now();
-            let range = image.guest_range();
-            self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
-                if let Some(bytes) = bytes {
-                    if let Err(e) = image.write_back_all(bytes) {
-                        eprintln!("native shadow write-back {:#x}: {e}", range.start);
+        static EVERY_FLIP: OnceLock<bool> = OnceLock::new();
+        let every_flip = *EVERY_FLIP.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WRITEBACK").as_deref() == Ok("1"));
+        let flush: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            t.generation += 1;
+            // (Views unused for a few flips leave; their in-flight users keep them alive.)
+            let keep_from = t.generation.saturating_sub(4);
+            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
+            if every_flip {
+                std::mem::take(&mut t.dirty).into_values().collect()
+            } else {
+                let mut out = Vec::new();
+                for image in leaving {
+                    let base = image.guest_range().start;
+                    if t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, &image)) {
+                        t.dirty.remove(&base);
+                        out.push(image);
                     }
                 }
-            });
-            let mut t = self.table.lock().unwrap();
-            t.stats[6] += 1;
-            t.stats[7] += t0.elapsed().as_micros() as u64;
+                out
+            }
+        };
+        for image in flush {
+            self.write_back(&image);
         }
         let mut t = self.table.lock().unwrap();
-        t.generation += 1;
-        // (Views unused for a few flips leave; their in-flight users keep them alive.)
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
         if t.tables.len() > 4096 {
@@ -214,6 +227,22 @@ impl NativeBackend {
         Ok((va, slots))
     }
 
+    /// Retile a written shadow into the guest's bytes.
+    fn write_back(&self, image: &NativeImage) {
+        let t0 = Instant::now();
+        let range = image.guest_range();
+        self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
+            if let Some(bytes) = bytes {
+                if let Err(e) = image.write_back_all(bytes) {
+                    eprintln!("native shadow write-back {:#x}: {e}", range.start);
+                }
+            }
+        });
+        let mut t = self.table.lock().unwrap();
+        t.stats[6] += 1;
+        t.stats[7] += t0.elapsed().as_micros() as u64;
+    }
+
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
     fn shadow(&self, words: [u32; 8]) -> Result<Arc<NativeImage>, String> {
@@ -250,6 +279,19 @@ impl NativeBackend {
             format!("shadow: {e}")
         })?;
         let range = plan.guest_range();
+        // Another view's written shadow over these bytes goes back first.
+        let mine = known.as_ref().map(|(image, _)| image.clone());
+        let others: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            let hit: Vec<u64> = t.dirty.iter().filter(|(_, d)| {
+                let r = d.guest_range();
+                r.start < range.end && range.start < r.end && !mine.as_ref().is_some_and(|m| Arc::ptr_eq(m, d))
+            }).map(|(b, _)| *b).collect();
+            hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
+        };
+        for image in others {
+            self.write_back(&image);
+        }
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
         let mut timing = [0u64; 3];
@@ -300,11 +342,22 @@ impl NativeBackend {
                 left.push((ticket, keeps));
                 continue;
             }
-            let mut t = self.table.lock().unwrap();
-            for keep in keeps {
-                if let Keep::Image(image, true) = keep {
-                    t.dirty.insert(image.guest_range().start, image);
+            let mut displaced = Vec::new();
+            {
+                let mut t = self.table.lock().unwrap();
+                for keep in keeps {
+                    if let Keep::Image(image, true) = keep {
+                        // (Another view's written shadow at the same base goes back first.)
+                        if let Some(old) = t.dirty.insert(image.guest_range().start, image.clone()) {
+                            if !Arc::ptr_eq(&old, &image) {
+                                displaced.push(old);
+                            }
+                        }
+                    }
                 }
+            }
+            for old in displaced {
+                self.write_back(&old);
             }
         }
         self.table.lock().unwrap().retiring.extend(left);
