@@ -21819,6 +21819,11 @@ impl Exec {
     /// Submits recorded work and waits for all of this queue's GPU work and
     /// deferred effects.
     #[track_caller]
+    /// Synchronized native diagnostics must run on the immediate executor.
+    pub fn native_gfx12_ok(&self) -> bool {
+        !self.deferred && !self.held && !self.stopped
+    }
+
     pub fn flush(&mut self) {
         if self.deferred {
             let why = if self.flush_why.is_empty() { "flush" } else { self.flush_why };

@@ -11,15 +11,18 @@
 //! run.
 
 use super::*;
-use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES, GFX12_RING_BYTES};
 use backend_amd::pm4::reemit::{self, ColorTarget, Program, State};
 use backend_amd::pm4::Ib;
 use backend_amd::program::{aco, graphics};
 use backend_amd::queue::{Engine, GpuBuf, Queue};
 use parking_lot::Mutex;
-use rdna::reenc::{DescriptorSnapshots, Descriptors, GraphicsLaunch};
+use rdna::reenc::{DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsStage, NativeGfx};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+mod gfx12_verify;
+pub use gfx12_verify::{verify_after, verify_pending};
 
 /// One stage's inputs, as the census read them at the draw.
 pub struct StageIn {
@@ -29,6 +32,8 @@ pub struct StageIn {
     pub buffers: Vec<Option<[u32; 4]>>,
     pub samplers: Vec<Option<[u32; 4]>>,
     pub images: Vec<Option<[u32; 8]>>,
+    /// Read-only buffers whose descriptor words are fixed user data or constants.
+    pub color_only: bool,
 }
 
 /// The draw: guest registers (nonzero ctx/SH/UCONFIG), stages, colour targets (index, INFO,
@@ -49,6 +54,7 @@ pub struct DrawIn {
 
 struct Shadow {
     q: Queue,
+    gfx12: bool,
     code: GpuBuf,
     code_slots: graphics::CodeSlots,
     ring: GpuBuf,
@@ -95,7 +101,17 @@ fn stage(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<aco::Lifted, St
     let bridge = aco::bridge().map_err(|e| format!("STOP ACO bridge: {e}"))?;
     let snap = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
     let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
-    let p = graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, Descriptors::Guest(snap), read)?;
+    let mut launch = s.launch;
+    let p = if gfx.is_gfx12() {
+        launch.host = NativeGfx::Gfx12;
+        if matches!(launch.stage, GraphicsStage::Primitive) {
+            graphics::prepare_gfx12_passthrough_cached(e2_prepare::program_store(), bridge, &s.words, launch, Descriptors::Guest(snap), read)?
+        } else {
+            graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, launch, Descriptors::Guest(snap), read)?
+        }
+    } else {
+        graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, launch, Descriptors::Guest(snap), read)?
+    };
     Ok(p.program)
 }
 
@@ -124,6 +140,9 @@ pub fn draw(d: DrawIn) {
 }
 
 fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+    if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()) {
+        return Err("GFX12 draw requires the synchronized color verifier".into());
+    }
     let es = stage(m, &d.es, &d.regs)?;
     let ps = stage(m, &d.ps, &d.regs)?;
     let mut g = shadow_state(m)?;
@@ -231,7 +250,13 @@ fn place(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Res
     let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
     let mut es_user = d.es.user.clone();
     es_user.resize(ring_info.user_sgpr as usize, 0);
-    let mut ring_desc = attr_ring_descriptor(sh.ring.va, ATTR_RING_BYTES as u32);
+    let mut ring_desc = attr_ring_descriptor(sh.ring.va, if sh.gfx12 { 0xa80000 } else { ATTR_RING_BYTES as u32 });
+    if sh.gfx12 {
+        if ring_info.param_exports != 1 || ring_info.user_sgpr != 8 || ring_info.host_user_sgprs != 12 {
+            return Err("GFX12 attribute ring ABI is outside the proved class".into());
+        }
+        sh.code.write(0x200a0, &bytes(&ring_desc));
+    }
     ring_desc[1] |= (ring_info.param_exports * 16) << 16;
     es_user.extend_from_slice(&ring_desc);
     let ps_n = ((d.ps.launch.rsrc2 >> 1) & 31) as usize;
@@ -246,11 +271,13 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
     if g.is_none() {
         let q = Queue::new(&m.dev, GFX_QUEUE, Engine::Gfx)?;
         let _ = GFX_HANDLE.set(q.handle());
+        let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
         *g = Some(Shadow {
             q,
+            gfx12,
             code: GpuBuf::shader_data(&m.dev, 256 << 10, true)?,
             code_slots: graphics::CodeSlots::default(),
-            ring: GpuBuf::new(&m.dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false)?,
+            ring: GpuBuf::new(&m.dev, if gfx12 { GFX12_RING_BYTES } else { ATTR_RING_BYTES.next_multiple_of(2 << 20) }, false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,
             rts: Vec::new(),
             done: 0,
@@ -260,6 +287,10 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 }
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+pub fn gfx12_active() -> bool {
+    matches!(MIRROR.get(), Some(Some(m)) if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()))
+}
 
 fn replace_max() -> u64 {
     std::env::var("DS_NATIVE_GFX_REPLACE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
@@ -282,11 +313,18 @@ pub fn replace(d: DrawIn) -> bool {
         return false;
     }
     let t0 = Instant::now();
-    match replace_run(m, &d) {
+    let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
+    let result = if gfx12 { gfx12_verify::run(m, &d) } else { replace_run(m, &d) };
+    match result {
         Ok(note) => {
             let n = REPLACED.fetch_add(1, Relaxed) + 1;
-            crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
-            true
+            if gfx12 {
+                crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
+                false
+            } else {
+                crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
+                true
+            }
         }
         Err(e) => {
             let stop = e.starts_with("STOP");
@@ -297,7 +335,7 @@ pub fn replace(d: DrawIn) -> bool {
             if stop {
                 STOPPED.store(true, Relaxed);
             }
-            false
+            gfx12 && crate::gpu::exec::DEVICE_LOST.load(Relaxed)
         }
     }
 }

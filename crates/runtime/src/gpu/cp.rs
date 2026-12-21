@@ -8057,14 +8057,41 @@ impl Cp {
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 #[cfg(target_os = "linux")]
-                let replaced = {
+                let (replaced, verify_gfx12) = {
                     let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                    native.is_some_and(|d| {
-                        if let Some(e) = self.exec.as_mut() {
-                            e.flush();
+                    if let Some(d) = native {
+                        if crate::native_vm::gfx_shadow::gfx12_active() {
+                            let surface = match d.targets.as_slice() {
+                                &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
+                                _ => None,
+                            };
+                            if let (Some(e), Some(s)) = (self.exec.as_mut(), surface) {
+                                if e.native_gfx12_ok() && s.meta == 0 {
+                                    e.flush();
+                                    if !e.native_gfx12_ok() {
+                                        (false, false)
+                                    } else if let Ok(t) = super::images::target(&s) {
+                                        e.claim_meta(t.key, s.meta, s.clear);
+                                        let replaced = crate::native_vm::gfx_shadow::replace(d);
+                                        (replaced, crate::native_vm::gfx_shadow::verify_pending())
+                                    } else {
+                                        (false, false)
+                                    }
+                                } else {
+                                    (false, false)
+                                }
+                            } else {
+                                (false, false)
+                            }
+                        } else {
+                            if let Some(e) = self.exec.as_mut() {
+                                e.flush();
+                            }
+                            (crate::native_vm::gfx_shadow::replace(d), false)
                         }
-                        crate::native_vm::gfx_shadow::replace(d)
-                    })
+                    } else {
+                        (false, false)
+                    }
                 };
                 #[cfg(not(target_os = "linux"))]
                 let replaced = false;
@@ -8072,6 +8099,13 @@ impl Cp {
                     Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
+                        #[cfg(target_os = "linux")]
+                        if verify_gfx12 {
+                            if let Some(e) = self.exec.as_mut() {
+                                e.flush();
+                            }
+                            crate::native_vm::gfx_shadow::verify_after();
+                        }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
                             if let Some(e) = self.exec.as_mut() {

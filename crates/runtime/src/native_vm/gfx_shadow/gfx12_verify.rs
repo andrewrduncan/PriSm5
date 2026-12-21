@@ -1,0 +1,307 @@
+//! Synchronized verification of the calibrated GFX12 six-vertex colour draw.
+
+use super::*;
+use backend_amd::pm4::gfx::{flush_cb_gfx12, preamble_gfx12};
+use backend_amd::pm4::gfx12_state::{LinearColor, preallocated_state};
+use backend_amd::queue::{ImportedBuf, ImportedSyncobj};
+use crate::gpu::{hal, images, tiling};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+const FILL: u32 = 0x5a5a_a5a5;
+static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
+static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
+static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
+
+struct Scratch {
+    save: GpuBuf,
+    native: GpuBuf,
+    before_native: GpuBuf,
+    before_translated: GpuBuf,
+    dir: PathBuf,
+}
+
+struct Verify {
+    base: u64,
+    span: u64,
+    backing_id: u64,
+    size: u64,
+    scratch: Scratch,
+    note: String,
+}
+
+fn verify_n() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn verify_every() -> u32 {
+    static K: OnceLock<u32> = OnceLock::new();
+    *K.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+
+fn verify_fill() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_FILL").ok().as_deref() == Some("1"))
+}
+
+fn dump(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::File::create(dir.join(name)).map_err(|e| format!("STOP verify dump: {e}"))?;
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("STOP verify dump: {e}"))
+}
+
+pub fn verify_pending() -> bool {
+    PENDING.lock().is_some()
+}
+
+pub(super) fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+    let &[(0, info, dims, base, view)] = d.targets.as_slice() else {
+        return Err("GFX12 requires one colour target at slot zero".into());
+    };
+    let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
+    let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
+    if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
+        || d.count != 6 || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
+        || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
+        || !d.es.color_only || !d.ps.color_only || verify_n() == 0
+    {
+        return Err("GFX12 draw is outside the proved direct RGBA16F class".into());
+    }
+    let root = PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?);
+    let verify = {
+        let mut g = VERIFIED.lock();
+        let count = g.get_or_insert_with(Default::default).entry((d.es.launch.code_base, d.ps.launch.code_base, base)).or_insert(0);
+        *count += 1;
+        let k = verify_every();
+        *count % k == 0 && *count / k <= verify_n()
+    };
+    if !verify || verify_pending() {
+        return Err("GFX12 draw is outside the requested verification window".into());
+    }
+    let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
+    let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
+    let span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
+    let es = stage(m, &d.es, &d.regs)?;
+    let ps = stage(m, &d.ps, &d.regs)?;
+    let mut g = shadow_state(m)?;
+    let sh = g.as_mut().unwrap();
+    let (es_p, ps_p) = place(sh, d, &es, &ps)?;
+    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    if mapping.phys_run(base, span).is_none() {
+        return Err("guest colour target span is not mapped".into());
+    }
+    // The cache export owns the colour image through the native work, including
+    // the restore, and refuses asynchronous or pending translated use.
+    let lease = unsafe { images::export_with_span(base, span) }.ok_or("no exportable colour image")?;
+    let prepared = (|| -> Result<_, String> {
+        if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
+            || lease.vk_format != hal::vulkan::format(format) || lease.backing.modifier != 0
+            || lease.backing.offset != 0 || lease.backing.row_pitch != u64::from(w) * b
+            || lease.backing.size != u64::from(h) * lease.backing.row_pitch
+        {
+            return Err("GFX12 requires the proved tightly packed linear colour backing".into());
+        }
+        let buf = ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
+        let sync = ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
+        let size = lease.backing.size;
+        if size > buf.size {
+            return Err("GFX12 colour plane exceeds imported allocation".into());
+        }
+        let state = preallocated_state(&d.regs, LinearColor { va: buf.va, width: w, height: h },
+            &es_p, &ps_p, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
+        let mk = || GpuBuf::new(&m.dev, size.next_multiple_of(1 << 16), false, false);
+        std::fs::create_dir_all(&root).map_err(|e| format!("verify dump directory: {e}"))?;
+        let dir = root.join(format!("{}-{:08}", std::process::id(), NEXT_DUMP.fetch_add(1, Relaxed)));
+        std::fs::create_dir(&dir).map_err(|e| format!("verify dump directory: {e}"))?;
+        let scratch = Scratch { save: mk()?, native: mk()?, before_native: mk()?, before_translated: mk()?, dir };
+        let mut ib = Ib::new(true);
+        ib.dma_copy(buf.va, scratch.save.va, size);
+        if verify_fill() {
+            ib.dma_fill(buf.va, size, FILL);
+        }
+        ib.dma_copy(buf.va, scratch.before_native.va, size);
+        preamble_gfx12(&mut ib, sh.code.va, sh.code.va + 0x20000, sh.ring.va);
+        ib.acquire_cache(backend_amd::pm4::CacheInvalidate {
+            instruction: sh.code_slots.instruction_invalidate(),
+            ..backend_amd::pm4::CacheInvalidate::CONSERVATIVE
+        });
+        state.emit(&mut ib);
+        ib.draw_auto(d.count, 1);
+        flush_cb_gfx12(&mut ib);
+        Ok((buf, sync, scratch, ib))
+    })();
+    let (buf, sync, scratch, mut ib) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
+            return Err(e);
+        }
+    };
+    let size = lease.backing.size;
+    let backing_id = lease.backing.id;
+    sh.done += 1;
+    let n = sh.done as u64;
+    sh.label.write(0, &[0; 8]);
+    ib.release(sh.label.va, Some(n), false, true);
+    let waits = [(sync.handle, lease.ready.1)];
+    let submit = match m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+        Ok(submit) => submit,
+        Err(e) => {
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
+            return Err(format!("bo list: {e}"));
+        }
+    };
+    let completed = (|| -> Result<(OwnedFd, u64), String> {
+        let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
+        sh.code_slots.submitted();
+        GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
+        if !matches!(sh.q.wait(t.seq, Duration::from_secs(2)), Ok(true))
+            || sh.label.read_u64(0) != n || m.dev.new_fault().is_some()
+        {
+            return Err("STOP GFX12 verified draw did not complete cleanly".into());
+        }
+        let mut post = Ib::new(true);
+        post.dma_copy(buf.va, scratch.native.va, size);
+        if verify_fill() {
+            post.dma_fill(buf.va, size, FILL);
+        } else {
+            post.dma_copy(scratch.save.va, buf.va, size);
+        }
+        post.dma_copy(buf.va, scratch.before_translated.va, size);
+        sh.done += 1;
+        let n2 = sh.done as u64;
+        post.release(sh.label.va, Some(n2), false, true);
+        let t2 = m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut post, &[], l))
+            .map_err(|e| format!("STOP verify bo list: {e}"))?.map_err(|e| format!("STOP verify submit: {e:?}"))?;
+        GFX_SUBMITTED.store(t2.seq, std::sync::atomic::Ordering::Release);
+        if !matches!(sh.q.wait(t2.seq, Duration::from_secs(2)), Ok(true))
+            || sh.label.read_u64(0) != n2 || m.dev.new_fault().is_some()
+        {
+            return Err("STOP GFX12 verify restore did not complete cleanly".into());
+        }
+        let len = size as usize;
+        let a = unsafe { std::slice::from_raw_parts(scratch.before_native.cpu, len) };
+        let b = unsafe { std::slice::from_raw_parts(scratch.before_translated.cpu, len) };
+        dump(&scratch.dir, "before-native.raw", a)?;
+        dump(&scratch.dir, "before-translated.raw", b)?;
+        dump(&scratch.dir, "original.raw", unsafe { std::slice::from_raw_parts(scratch.save.cpu, len) })?;
+        dump(&scratch.dir, "native.raw", unsafe { std::slice::from_raw_parts(scratch.native.cpu, len) })?;
+        if a != b || (verify_fill() && !a.chunks_exact(4).all(|word| word == FILL.to_le_bytes())) {
+            return Err("STOP GFX12 native and translated pre-draw images differ".into());
+        }
+        crate::info!("native gfx verify: {len} pre-draw bytes identical before translated replay");
+        let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, t2.seq))
+    })();
+    let (fd, point) = match completed {
+        Ok(v) => v,
+        Err(e) => {
+            // An uncertain native submission can still reference these mappings.
+            // Dropping the unfinished lease marks the translated device lost.
+            std::mem::forget((buf, sync, scratch));
+            return Err(e);
+        }
+    };
+    let outcome = images::native_wrote(lease, fd, point).map_err(|e| format!("STOP handback: {e}"))?;
+    drop((buf, sync, mapping));
+    if outcome != images::NativeWriteOutcome::Current {
+        crate::gpu::exec::lose_device();
+        return Err("STOP colour target remapped during guarded handoff".into());
+    }
+    let len = size as usize;
+    let before = unsafe { std::slice::from_raw_parts(scratch.before_native.cpu, len) };
+    let after = unsafe { std::slice::from_raw_parts(scratch.native.cpu, len) };
+    let changed = before.iter().zip(after).filter(|(x, y)| x != y).count();
+    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed");
+    *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone() });
+    Ok(note)
+}
+
+/// Compare the translated draw after the immediate executor has flushed it.
+pub fn verify_after() {
+    let Some(v) = PENDING.lock().take() else { return };
+    let Some(Some(m)) = MIRROR.get() else { return };
+    let result = (|| -> Result<String, String> {
+        let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+        let mut g = SHADOW.lock();
+        let sh = g.as_mut().ok_or("no shadow state")?;
+        let lease = unsafe { images::export_with_span(v.base, v.span) }.ok_or("no exportable image after the translated draw")?;
+        let prepare = (|| -> Result<_, String> {
+            if lease.backing.id != v.backing_id || lease.backing.modifier != 0
+                || lease.backing.offset != 0 || lease.backing.size != v.size {
+                return Err("GFX12 colour backing changed during verification".into());
+            }
+            let buf = ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
+            if v.size > buf.size {
+                return Err("GFX12 verification allocation is shorter than the colour plane".into());
+            }
+            let sync = ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
+            let translated = GpuBuf::new(&m.dev, v.size.next_multiple_of(1 << 16), false, false)?;
+            Ok((buf, sync, translated))
+        })();
+        let (buf, sync, translated) = match prepare {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { lease.cancel() }.map_err(|why| format!("STOP verify cancel: {why}"))?;
+                return Err(e);
+            }
+        };
+        let mut ib = Ib::new(true);
+        ib.dma_copy(buf.va, translated.va, v.size);
+        if verify_fill() {
+            ib.dma_copy(v.scratch.save.va, buf.va, v.size);
+        }
+        sh.done += 1;
+        let n = sh.done as u64;
+        ib.release(sh.label.va, Some(n), false, true);
+        let waits = [(sync.handle, lease.ready.1)];
+        let submit = match m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+            Ok(submit) => submit,
+            Err(e) => {
+                unsafe { lease.cancel() }.map_err(|why| format!("STOP verify cancel: {why}"))?;
+                return Err(format!("verify bo list: {e}"));
+            }
+        };
+        let t = match submit {
+            Ok(t) => t,
+            Err(e) => {
+                std::mem::forget((buf, sync, translated, v.scratch));
+                return Err(format!("STOP verify submit: {e:?}"));
+            }
+        };
+        GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
+        if !matches!(sh.q.wait(t.seq, Duration::from_secs(2)), Ok(true))
+            || sh.label.read_u64(0) != n || m.dev.new_fault().is_some()
+        {
+            std::mem::forget((buf, sync, translated, v.scratch));
+            return Err("STOP verify copy did not complete cleanly".into());
+        }
+        let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+        let outcome = images::native_wrote(lease, unsafe { OwnedFd::from_raw_fd(fd) }, t.seq).map_err(|e| format!("STOP verify handback: {e}"))?;
+        if outcome != images::NativeWriteOutcome::Current {
+            return Err("STOP verify colour backing retired during handback".into());
+        }
+        drop((buf, sync, mapping));
+        let len = v.size as usize;
+        let a = unsafe { std::slice::from_raw_parts(v.scratch.native.cpu, len) };
+        let b = unsafe { std::slice::from_raw_parts(translated.cpu, len) };
+        dump(&v.scratch.dir, "translated.raw", b)?;
+        let diff = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        let detail = format!("{}: {diff} of {len} bytes differ", v.note);
+        if diff != 0 {
+            return Err(format!("STOP {detail}"));
+        }
+        Ok(detail)
+    })();
+    match result {
+        Ok(s) => crate::info!("native gfx verify: {s}"),
+        Err(e) => {
+            STOPPED.store(true, Relaxed);
+            // A failed translated verification may leave the diagnostic fill
+            // in the image. Stop the translated device as well as native work.
+            crate::gpu::exec::lose_device();
+            crate::info!("native gfx verify: failed: {e}");
+        }
+    }
+}
