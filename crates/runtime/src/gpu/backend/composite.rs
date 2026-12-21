@@ -523,6 +523,12 @@ impl Composite {
             if let Some(&(start, size)) = union.iter().find(|&&(a, n)| live && !crate::gpu::cp::valid(a, n)) {
                 return Err(format!("native range {start:#x}+{size:#x} is not a valid guest range"));
             }
+            if live && !union.is_empty() {
+                let mapping = crate::mem::try_mapping_read().ok_or("native access mappings busy")?;
+                if !union.iter().all(|&(base, len)| mapping.has_unique_section_backing(base, len)) {
+                    return Err("native access contains a physical alias or lacks section backing".into());
+                }
+            }
             for &(start, size) in &union {
                 let range = GuestRange { start, size };
                 // A GPU edge orders GPU work only: Vulkan writes still in flight to these ranges
@@ -571,17 +577,17 @@ impl Composite {
                     .ok_or("native access reservation unavailable")?;
                 // Recorder reservation precedes the mapping mutex. The
                 // snapshot and any writeback were done without the mutex.
-                let guard = crate::mem::try_mapping_read();
-                let current = guard.is_some() && registered.iter().all(|&(a, n)| {
-                    !crate::mem::repaged_since(a, a + n, repage)
-                });
-                if !current {
+                let Some(guard) = crate::mem::try_mapping_read() else {
                     pending.cancel();
-                    return Err("native access mapping changed or is busy".into());
+                    return Err("native access mappings busy".into());
+                };
+                if registered.iter().any(|&(a, n)| crate::mem::repaged_since(a, a + n, repage)) {
+                    pending.cancel();
+                    return Err("native access mapping changed".into());
                 }
                 // Direct/AMM alias creation checks receipts on the existing
                 // physical backing before it can publish any new alias.
-                if !registered.iter().all(|&(base, len)| guard.as_ref().unwrap().has_unique_section_backing(base, len)) {
+                if !registered.iter().all(|&(base, len)| guard.has_unique_section_backing(base, len)) {
                     pending.cancel();
                     return Err("native access contains a physical alias or lacks section backing".into());
                 }
@@ -590,7 +596,7 @@ impl Composite {
                     pending.cancel();
                     return Err("native access mapping reservation failed".into());
                 }
-                mapping = guard;
+                mapping = Some(guard);
                 reservation = Some(pending);
             }
             self.counts.made_current.fetch_add(union.len() as u64, Relaxed);
