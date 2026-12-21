@@ -12,7 +12,7 @@ use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
 use backend_amd::sync::QueueId;
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const WIDTH: u32 = 1920;
@@ -22,6 +22,21 @@ const PIXEL_PAIR: usize = 2176;
 const PRODUCER_CLEAR: [u8; 8] = [0, 60, 0, 64, 0, 66, 0, 68];
 const CONSUMER_CLEAR: [u8; 8] = [0, 68, 0, 66, 0, 64, 0, 60];
 const CONSUMER_PIXEL: [u8; 8] = [0, 0, 0, 0, 0, 66, 0, 68];
+
+fn retry_dry_lookup<T>(mut lookup: impl FnMut() -> Result<T, NativeImageAdmissionError>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lookup() {
+            Ok(value) => return value,
+            Err(NativeImageAdmissionError::Refused("image cache busy"))
+                if Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Err(error) => panic!("fixture dry lookup: {error:?}"),
+        }
+    }
+}
 
 // GFX12 wave64. Read exactly two adjacent RGBA16F texels via the linear
 // image's byte view. Export RG from texel 0 and BA from texel 1 unchanged.
@@ -124,21 +139,32 @@ fn gfx1201_leased_dependent_piece() {
 
     let target_a = prepare_native_colour_target(&producer, view_span).unwrap();
     let target_b = prepare_native_colour_target(&consumer, view_span).unwrap();
-    native_colour_fill(target_a, [1.0, 2.0, 3.0, 4.0]).unwrap();
-    native_colour_fill(target_b, [4.0, 3.0, 2.0, 1.0]).unwrap();
+    for (target, colour) in [
+        (target_a, [1.0, 2.0, 3.0, 4.0]),
+        (target_b, [4.0, 3.0, 2.0, 1.0]),
+    ] {
+        native_colour_transaction(target, Instant::now() + Duration::from_secs(2), |access| {
+            access.fill(colour)
+        })
+        .unwrap();
+    }
     with(|im| {
         im.view_full(&texture, false, 0, Some(hal::ViewDim::D2), None)
             .unwrap();
         im.reap(0, 0);
     });
     flush_uploads();
-    let sample = prepare_native_sample_dry(&texture, Some(hal::ViewDim::D2)).unwrap();
+    let sample = retry_dry_lookup(|| prepare_native_sample_dry(&texture, Some(hal::ViewDim::D2)));
     let expected_image_range = [(producer.base, view_span)];
     let sample_ranges: Vec<_> = sample.guest_ranges().collect();
     assert_eq!(sample_ranges, expected_image_range);
-    let a = prepare_native_colour_target_dry(&producer, view_span).unwrap();
-    let b = prepare_native_colour_target_dry(&consumer, view_span).unwrap();
+    let a = retry_dry_lookup(|| prepare_native_colour_target_dry(&producer, view_span));
+    let b = retry_dry_lookup(|| prepare_native_colour_target_dry(&consumer, view_span));
     assert_eq!(a.image_use().guest_ranges, expected_image_range);
+    assert_eq!(
+        (a.key, a.id, a.generation, a.unsequenced),
+        (sample.key, sample.id, sample.generation, sample.unsequenced)
+    );
     let requests = [
         NativePieceDrawImages {
             colors: std::slice::from_ref(&a),
@@ -159,9 +185,21 @@ fn gfx1201_leased_dependent_piece() {
     ];
     // The isolated test owns the recorder. Keep mapping exclusion through BO
     // selection, Vulkan release, native submit and receipt registration.
-    let mapping = crate::mem::try_mapping_read().unwrap();
-    let point = exec::next_seq().saturating_sub(1);
-    let mut lease = prepare_native_piece_lease(&requests, &mapping, point).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut mapping;
+    let mut lease = loop {
+        mapping = crate::mem::mapping_read_for(deadline.saturating_duration_since(Instant::now()))
+            .expect("fixture mapping exclusion");
+        let point = exec::next_seq().saturating_sub(1);
+        match prepare_native_piece_lease(&requests, &mapping, point) {
+            Ok(lease) => break lease,
+            Err("image cache busy") if Instant::now() < deadline => {
+                drop(mapping);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Err(error) => panic!("fixture piece lease: {error}"),
+        }
+    };
     let [first, second] = lease.draws() else {
         unreachable!()
     };
@@ -324,8 +362,8 @@ fn gfx1201_leased_dependent_piece() {
         );
     }
 
-    let actual_a = prepare_native_colour_target_dry(&producer, view_span).unwrap();
-    let actual_b = prepare_native_colour_target_dry(&consumer, view_span).unwrap();
+    let actual_a = retry_dry_lookup(|| prepare_native_colour_target_dry(&producer, view_span));
+    let actual_b = retry_dry_lookup(|| prepare_native_colour_target_dry(&consumer, view_span));
     assert_eq!(
         LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire),
         lookup_gen + 2
@@ -347,12 +385,15 @@ fn gfx1201_leased_dependent_piece() {
             _ => panic!("unexpected stock pixel {pixel:?}"),
         })
         .collect();
-    let mapping = crate::mem::try_mapping_read().unwrap();
     for (name, target, expected) in [
         ("producer", actual_a, stock),
         ("consumer", actual_b, expected_b),
     ] {
-        let actual = native_colour_snapshot(target).unwrap();
+        let actual =
+            native_colour_transaction(target, Instant::now() + Duration::from_secs(2), |access| {
+                access.snapshot()
+            })
+            .unwrap();
         assert_eq!(actual.len(), expected.len());
         let differences = actual
             .iter()
@@ -362,7 +403,6 @@ fn gfx1201_leased_dependent_piece() {
         eprintln!("leased gfx1201 {name}: {differences}/{BYTES} typed bytes differ");
         assert_eq!(differences, 0);
     }
-    drop(mapping);
     eprintln!(
         "leased gfx1201: one IB, producer backing {}, consumer backing {}, two draw labels and graphics receipt {}",
         a.id, b.id, receipt.seq
