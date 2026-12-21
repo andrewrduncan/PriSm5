@@ -94,6 +94,7 @@ struct DirectPlanKey {
     rsrc2: u32,
     wave: u8,
     stage: u8,
+    slots: usize,
 }
 
 static DIRECT_PLANS: Mutex<Option<std::collections::HashMap<DirectPlanKey, Vec<usize>>>> = Mutex::new(None);
@@ -102,7 +103,7 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     use rdna::analysis::{Prov, ResKind};
     use rdna::Enc;
     let key = DirectPlanKey { words: stage.words.clone(), code_base: stage.launch.code_base,
-        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, stage: stage.launch.stage as u8 };
+        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, stage: stage.launch.stage as u8, slots };
     if let Some(plan) = DIRECT_PLANS.lock().as_ref().and_then(|cache| cache.get(&key)) {
         return Ok(plan.clone());
     }
@@ -155,10 +156,11 @@ fn normalize_direct_buffers(stage: &StageIn, order: &[usize]) -> Result<Vec<[u32
         let raw = stage.buffers.get(i).copied().flatten().ok_or("GFX12 certificate descriptor missing")?;
         let v = crate::gpu::desc::Vsharp::decode(&raw);
         // No swizzle/add-thread-ID, no unbounded range check, and no raw
-        // descriptor with a nonzero stride. These are hardware V# fields.
+        // descriptor with a nonzero stride. Index-only checks also refuse
+        // because the instruction offset could exceed the record bounds.
         if &stage.user[slot * 4..slot * 4 + 4] != raw.as_slice()
             || raw[1] & 0xc000_0000 != 0 || raw[3] & 0xc000_0000 != 0 || v.add_tid
-            || !matches!((v.oob_select, v.stride), (0 | 1, 1..) | (3, 0))
+            || !matches!((v.oob_select, v.stride), (0, 1..) | (3, 0))
             || v.base == 0 || v.extent() == 0 || v.base.checked_add(v.extent()).is_none() {
             return Err("GFX12 certificate descriptor has an unsupported or unbounded extent".into());
         }
