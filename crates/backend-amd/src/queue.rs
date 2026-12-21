@@ -182,6 +182,16 @@ unsafe impl Sync for ImportedBuf {}
 impl ImportedBuf {
     /// Imports dma-buf `fd` (the caller keeps and closes its fd) and maps all of it read-write.
     pub fn import(dev: &Arc<Device>, fd: std::os::fd::RawFd) -> Result<ImportedBuf, String> {
+        Self::import_with_va_flags(dev, fd, drm::VA_RANGE_HIGH)
+    }
+
+    /// Imports the same DMA-BUF in the 32-bit GPU VA range for consumers with
+    /// narrower address fields than the device's high VA range.
+    pub fn import_32bit(dev: &Arc<Device>, fd: std::os::fd::RawFd) -> Result<ImportedBuf, String> {
+        Self::import_with_va_flags(dev, fd, drm::VA_RANGE_32_BIT)
+    }
+
+    fn import_with_va_flags(dev: &Arc<Device>, fd: std::os::fd::RawFd, va_flags: u32) -> Result<ImportedBuf, String> {
         let f = &dev.drm.f;
         let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
         // SAFETY: valid device and out pointer; the fd is the caller's open dma-buf.
@@ -198,7 +208,7 @@ impl ImportedBuf {
         let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
         // SAFETY: the imported BO and out pointers.
         let r = unsafe { (f.amdgpu_bo_export)(bo, drm::HANDLE_KMS, &mut kms) };
-        let r = if r == 0 { unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) } } else { r };
+        let r = if r == 0 { unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_size, 1 << 16, 0, &mut va, &mut va_handle, u64::from(va_flags)) } } else { r };
         if r != 0 {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("imported BO handle or VA range: {}", drm::errno_text(r)));
