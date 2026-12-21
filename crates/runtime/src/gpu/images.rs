@@ -20,6 +20,10 @@ use parking_lot::Mutex;
 use super::fx::Map as HashMap;
 #[cfg(target_os = "linux")]
 mod lease;
+#[cfg(target_os = "linux")]
+mod piece;
+#[cfg(target_os = "linux")]
+pub use piece::NativePieceImages;
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links, a depth
@@ -5289,6 +5293,7 @@ pub struct NativeImageUse {
     pub backing_id: u64,
     pub generation: u64,
     pub unsequenced: bool,
+    pub repage: u64,
     pub view: hal::ImageView,
     pub subresources: hal::Subresources,
     pub guest_ranges: Vec<(u64, u64)>,
@@ -5337,7 +5342,7 @@ impl PreparedNativeSample {
     pub fn image_use(&self) -> NativeImageUse {
         let (_, _, base_level, levels, base_layer, layers, _, _) = self.view_key;
         NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
-            unsequenced: self.unsequenced, view: self.view,
+            unsequenced: self.unsequenced, repage: self.repage, view: self.view,
             subresources: hal::Subresources { aspects: if self.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR },
                 base_level, levels, base_layer, layers },
             guest_ranges: self.guest_ranges().collect(),
@@ -6074,7 +6079,7 @@ pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequ
         return Err("depth target remapped".into());
     }
     let image_use = NativeImageUse { key, backing_id: img.mem.export_id().ok_or("depth export id")?,
-        generation: img.write_gen, unsequenced: img.unsequenced_write, view: target.view,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, repage, view: target.view,
         subresources: hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: 1, base_layer: 0, layers: 1 },
         guest_ranges: ranges, metadata };
     Ok(PreparedNativeDepthTarget { request, image_use, repage })
@@ -6151,7 +6156,7 @@ impl PreparedNativeColourTarget {
     pub fn backing_id(&self) -> u64 { self.id }
     pub fn image_use(&self) -> NativeImageUse {
         NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
-            unsequenced: self.unsequenced, view: self.attachment_view,
+            unsequenced: self.unsequenced, repage: self.repage, view: self.attachment_view,
             subresources: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
             guest_ranges: self.guest_ranges().collect(),
             metadata: self.dcc.iter().map(|dcc| (dcc.meta.base, Some(dcc.meta.span))).collect() }
