@@ -6869,11 +6869,14 @@ impl Cp {
                 .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece requires an immediate executor".into()))?;
             let point = e.seal_for_native()
                 .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece translated batch not sealed".into()))?;
-            if !super::exec::queued_image_handoff_ready(point) {
-                return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
-            }
+            // A sampled draw needs a retired predecessor for its snapshots.
+            // The seal can leave CPU completion work pending, so wait before
+            // checking readiness. Unsampled draws keep the queued path.
             if sample && !super::exec::wait_done_for(point, Duration::from_millis(300)) {
                 return Err(PieceSubmitError::Refused("GFX12 comparison translated point not retired".into()));
+            }
+            if !super::exec::queued_image_handoff_ready(point) {
+                return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
             }
             let target = *prepared.colour.first().ok_or_else(|| PieceSubmitError::Refused("GFX12 piece colour missing".into()))?;
             let snapshot = |target| super::images::native_colour_transaction(
