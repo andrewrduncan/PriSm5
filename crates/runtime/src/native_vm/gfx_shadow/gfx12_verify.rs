@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
 static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mutex::new(None);
 
@@ -50,6 +51,11 @@ impl CodePair {
             optimal,
         }
     }
+}
+
+fn note_skipped(why: &str) {
+    let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+    crate::info!("native gfx verify skipped ({n}): {why}");
 }
 
 struct TypedScratch {
@@ -93,9 +99,14 @@ impl TypedScratch {
         Ok(Self { target, original, before_native, native: Vec::new(), dir })
     }
 
+    fn restore_original(&self) -> Result<(), String> {
+        images::native_colour_restore(self.target, &self.original)
+            .map_err(|e| format!("STOP cannot restore original typed colour: {e}"))
+    }
+
     fn restore_pre_submit(&self) -> Result<(), String> {
         if verify_fill() {
-            images::native_colour_restore(self.target, &self.original).map_err(|e| format!("STOP typed pre-submit restore: {e}"))?;
+            self.restore_original()?;
         }
         Ok(())
     }
@@ -118,30 +129,28 @@ impl TypedScratch {
     }
 
     fn finish_translated(self, note: &str) -> Result<Comparison, String> {
-        // The translated executor has flushed and no image-cache guard or
-        // external lease is held. A mapping writer for an unrelated allocation
-        // can briefly own the table here; the sentinel is already in the image,
-        // so a pre-submit-style refusal cannot simply fall back. Bound the wait
-        // in case a writer is waiting for work on this executor.
-        let deadline = Instant::now() + std::time::Duration::from_millis(50);
-        let _mapping = loop {
-            if let Some(mapping) = crate::mem::try_mapping_read() {
-                break mapping;
-            }
-            if Instant::now() >= deadline {
-                return Err("STOP guest mappings busy after translated verification".into());
-            }
-            std::thread::sleep(std::time::Duration::from_micros(100));
+        // CP has flushed the translated ticket. No image-cache guard or
+        // external lease is held while waiting for the guest mapping table.
+        let Some(_mapping) = crate::mem::mapping_read_for(Duration::from_secs(2)) else {
+            // A busy table alone does not invalidate the exact target. The
+            // remap/arming lock is a separate exclusion over actual remaps;
+            // take it only without the table, and recheck exact token ownership
+            // and repage sequence in the typed restore. If exclusion or restore
+            // fails we cannot safely replay the real draw.
+            let _remap = crate::gpu::resident::try_arm_guard_for(Duration::from_millis(10))
+                .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
+            self.restore_original()?;
+            return Ok(Comparison::Dropped("guest mapping table timed out".into()));
         };
         let translated = match images::native_colour_snapshot(self.target) {
             Ok(bytes) => bytes,
             Err(e) => {
-                images::native_colour_restore(self.target, &self.original).map_err(|why| format!("STOP failed restoring after translated snapshot: {why}"))?;
+                self.restore_original()?;
                 return Ok(Comparison::Dropped(e));
             }
         };
         if verify_fill() {
-            images::native_colour_restore(self.target, &self.original)?;
+            self.restore_original()?;
         }
         if translated.len() != self.native.len() {
             return Err("STOP GFX12 typed translated snapshot has unexpected texel size".into());
@@ -153,7 +162,7 @@ impl TypedScratch {
         if diff != 0 { return Err(format!("STOP {detail}")); }
         if let Err(e) = dumped {
             if !verify_fill() {
-                images::native_colour_restore(self.target, &self.original)?;
+                self.restore_original()?;
             }
             return Ok(Comparison::Dropped(e));
         }
@@ -440,7 +449,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
             if e.starts_with("STOP") || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
                 return Err(e);
             }
-            images::native_colour_restore(target, &scratch.original).map_err(|why| format!("STOP recover native verification: {why}"))?;
+            scratch.restore_original()?;
+            note_skipped(&e);
             super::REPLACED.fetch_add(1, Relaxed);
             return Err(format!("GFX12 verification dropped after native draw: {e}"));
         }
@@ -463,7 +473,7 @@ pub fn verify_after() -> bool {
     let result = v.scratch.finish_translated(&v.note);
     match result {
         Ok(Comparison::Dropped(why)) => {
-            crate::info!("native gfx verify: dropped after restoring original: {why}");
+            note_skipped(&why);
             true
         }
         Ok(Comparison::Matched(s)) => {
