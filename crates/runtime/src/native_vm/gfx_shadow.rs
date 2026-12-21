@@ -1015,7 +1015,7 @@ fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu:
 /// The leased depth export, imported as the re-emitted depth target: RADV's OPAQUE_FD
 /// image, plain 64KB_Z_X (the BO's own tiling metadata says so), at the guest's size.
 /// The depth target's guest footprint (depth plane, and stencil plane when bound).
-pub fn depth_request(d: &DrawIn) -> Result<Option<crate::gpu::images::NativeDepthRequest>, &'static str> {
+pub fn depth_footprint(d: &DrawIn) -> Result<Option<crate::gpu::images::NativeDepthRequest>, &'static str> {
     use crate::gpu::tiling;
     let Some((zbase, zw, zh, zsw, stencil)) = d.depth_target else { return Ok(None) };
     let zspan = tiling::layout(zsw, 2, zw, zh, 1, false).ok_or("guest depth tiling")?.size(1);

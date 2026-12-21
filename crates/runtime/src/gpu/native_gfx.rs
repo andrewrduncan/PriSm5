@@ -635,7 +635,7 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
         let span = crate::native_vm::gfx_shadow::target_span(&d, k).ok_or(Why::Refused("colour target layout"))?;
         colour.push(images::prepare_native_colour_target_dry(&s, span)?);
     }
-    let depth = match crate::native_vm::gfx_shadow::depth_request(&d).map_err(Why::Refused)? {
+    let depth = match crate::native_vm::gfx_shadow::depth_footprint(&d).map_err(Why::Refused)? {
         Some(request) => {
             let z = super::exec::draw::depth_surface(regs).ok_or(Why::Refused("no depth surface"))?;
             if z.meta != 0 {

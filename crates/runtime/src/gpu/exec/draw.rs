@@ -1283,7 +1283,7 @@ pub(crate) fn depth_surface(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized)
 
 /// Intersection of the enabled scissors (screen, window, generic, viewport 0),
 /// clipped to the render area. Empty (unprogrammed) scissors are ignored.
-pub(crate) fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
+pub(crate) fn scissor(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), area: (u32, u32)) -> (i32, i32, i32, i32) {
     scissor_of(&|r| ctx_reg(cp, r), area)
 }
 
