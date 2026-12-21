@@ -5739,7 +5739,7 @@ fn gfx12_rg32_storage_address(bytes: &[u8]) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64) -> Option<PreparedNativeSample> {
     use std::sync::atomic::Ordering;
-    if !(c.gfx11_image_export || c.sampled_export_gfx12 && key.width == 2560 && key.height == 1440) || alias.format != hal::Format::R32_SFLOAT || t.ty != 9 || t.sw_mode != 24
+    if !(c.gfx11_image_export || c.sampled_export_gfx12) || alias.format != hal::Format::R32_SFLOAT || t.ty != 9 || t.sw_mode != 24
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 || t.min_lod != 0
         || want.is_some_and(|dim| dim != hal::ViewDim::D2) || alias.layers != 1 || alias.levels != 1 { return None; }
     let original = im.map.get(&key)?;
@@ -5768,7 +5768,7 @@ fn native_sample_depth_planes(im: &Images, img: &Image, span: u64) -> Option<Nat
     Some(NativeDepthRequest { depth_base: key.base, depth_span, stencil_base, stencil_span })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn depth_sample_descriptor_address(c: &super::vk::Ctx, bytes: &[u8]) -> Option<u64> {
     if !c.sampled_export_gfx12 { return super::vk::image_export::descriptor_address(bytes); }
     if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
@@ -5780,6 +5780,29 @@ fn depth_sample_descriptor_address(c: &super::vk::Ctx, bytes: &[u8]) -> Option<u
         || words[4] != 0 || words[5] != 0x00400000 || words[6] != 0x00208000 || words[7] != 0 { return None; }
     let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
     (address != 0).then_some(address)
+}
+
+/// Both depth and stencil planes are already qualified by the cache token.
+/// Compare the sampled depth aspect and the actual canonical view to the
+/// computed whole D32S8 allocation layout before native relocation.
+#[cfg(target_os = "linux")]
+fn sampled_depth_layout(
+    c: &super::vk::Ctx, key: ImageKey, backing: &super::vk::image_export::SampledBacking,
+    desc: &[u8], allocation: &[u8], dst_sel: u16,
+) -> Option<u64> {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::graphics::{HostImageFormat, RadvSampledLayout,
+        validate_gfx11_radv_depth_stencil_sampled, validate_gfx12_radv_depth_stencil_sampled};
+    if key.format != hal::Format::D32_SFLOAT_S8_UINT || key.layers != 1 || key.levels != 1 || key.ty3d || key.cube || backing.modifier.is_some() {
+        return None;
+    }
+    let layout = RadvSampledLayout { format: HostImageFormat::R32Float,
+        width: key.width, height: key.height, levels: 1, base_level: 0, level_count: 1, dst_sel };
+    if c.sampled_export_gfx12 {
+        validate_gfx12_radv_depth_stencil_sampled(desc, allocation, backing.size, backing.alignment, layout)
+    } else if c.gfx11_image_export {
+        validate_gfx11_radv_depth_stencil_sampled(GfxLevel::Gfx11_5, desc, allocation, backing.size, backing.alignment, layout)
+    } else { None }
 }
 
 #[cfg(target_os = "linux")]
@@ -7091,7 +7114,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         if generic_mips || complete_mip_chain || volume_pure_hit { pure_hit?; }
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
-            if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
+            if !(c.gfx11_image_export || c.sampled_export_gfx12) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
                 || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span).ok_or("sample stencil overflow")?, sample.repage) { return Err("sample depth plane mismatch or remap"); }
         }
         if tex.mem.export_id() != Some(sample.id) { return Err("sample changed backing"); }
@@ -7181,13 +7204,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 hal::B::destroy_view(view);
                 let base_desc = base_desc.ok_or("sample allocation descriptor")?;
                 if sample.depth.is_some() {
-                    let depth_bytes = u64::from(key.width.div_ceil(128)) * u64::from(key.height.div_ceil(128)) * (64 << 10);
-                    let stencil_bytes = u64::from(key.width.div_ceil(256)) * u64::from(key.height.div_ceil(256)) * (64 << 10);
-                    let address = depth_sample_descriptor_address(c, &base_desc).ok_or("sample allocation address")?;
-                    let mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-                    if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? || address % backed.alignment != 0
-                        || (c.sampled_export_gfx12 && (backed.alignment < 65536 || u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) & 0xfff != 0x204))
-                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) >> 20) & 31) != mode { return Err("sample depth layout"); }
+                    sampled_depth_layout(c, key, &backed, &base_desc, &base_desc, 0x204)
+                        .ok_or("sample depth allocation layout")?;
                 }
                 let i = sampled_backings.len();
                 ids.insert(sample.id, (i, base_desc.clone()));
@@ -7205,10 +7223,9 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             r32_mip_shapes.push(sample.key);
         }
         if sample.depth.is_some() {
-            let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
-            let expected_mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-            if depth_sample_descriptor_address(c, &desc).ok_or("sample descriptor address")? != depth_sample_descriptor_address(c, &allocation_descriptor).ok_or("sample allocation address")?
-                || mode(&desc).ok_or("sample descriptor mode")? != expected_mode { return Err("sample depth mode or address mismatch"); }
+            let dst_sel = gfx11_host_dst_sel(sample.view_key.6, 1);
+            sampled_depth_layout(c, sample.key, &sampled_backings[index], &desc, &allocation_descriptor, dst_sel)
+                .ok_or("sample depth actual descriptor layout")?;
         }
         if c.gfx11_image_export && (matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK)
             || matches!(sample.key.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R8G8B8A8_SRGB | hal::Format::R32_UINT) && sampled_backings[index].modifier.is_none()) {
