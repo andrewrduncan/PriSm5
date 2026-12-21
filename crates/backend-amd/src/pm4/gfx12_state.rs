@@ -558,7 +558,7 @@ pub fn prepare_bringup_draw(
                   read, target, count, false, true)
 }
 
-fn warn_bringup(message: String) {
+pub(crate) fn warn_bringup(message: String) {
     static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
     if seen.len() < 128 && seen.insert(message.clone()) {
@@ -925,7 +925,7 @@ pub fn encode_preallocated_piece(
 pub fn encode_preallocated_piece_for_rings(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], rings: Gfx12Rings,
 ) -> Result<(Ib, u32), String> {
-    encode_preallocated_piece_with_depth(ctx, draws, None, rings)
+    encode_preallocated_piece_with_depth(ctx, draws, None, rings, None)
 }
 
 /// Emit the scoped depth-only draw without a colour allocation.
@@ -936,7 +936,7 @@ pub fn encode_preallocated_d32s8_piece(
     let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
     let template = prepare_observing(guest, geometry, count, true, |_| {})?;
     encode_preallocated_piece_with_depth(ctx,
-        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth), Gfx12Rings::NAVI48)
+        &[PreallocatedPieceDraw { template: &template, target: geometry, es, ps, es_bytes, ps_bytes }], Some(depth), Gfx12Rings::NAVI48, None)
 }
 
 fn gfx12_va_span(start: u64, bytes: u64) -> bool {
@@ -946,9 +946,58 @@ fn gfx12_va_span(start: u64, bytes: u64) -> bool {
         .is_some_and(|end| canonical(start) && canonical(end) && (start >> 47) == (end >> 47))
 }
 
+/// Native bindings for a single best-effort draw. Missing attachments have
+/// no base or write mask, including guest targets with quarantined DCC.
+pub(crate) struct BringupBindings {
+    pub colours: [Option<ColorTarget>; 8],
+    pub target_mask: u32,
+    pub shader_mask: u32,
+    pub exports: u32,
+    pub instances: u32,
+    pub index: Option<(u64, u32, u32)>,
+}
+
+impl BringupBindings {
+    fn bind_colours(&self, state: &mut State) {
+        let mut writable = 0;
+        for (slot, target) in self.colours.iter().enumerate() {
+            let slot = slot as u32;
+            let cb = CB0_BASE + 0x24 * slot;
+            let (va, dims, attr, info) = match target {
+                Some(target) => {
+                    writable |= 15 << (4 * slot);
+                    let info = match target.layout {
+                        ColorLayout::Linear => 0x0006_070c,
+                        ColorLayout::LinearRgb10 => 0x0000_8009,
+                        ColorLayout::LinearColour { info, .. } => info,
+                        _ => unreachable!("bring-up only binds linear targets"),
+                    };
+                    (target.va, pair(target.height - 1, target.width - 1), 0x0100_0000, info)
+                }
+                None => (0, 0, 0, 0),
+            };
+            state.set(cb, &[(va >> 8) as u32, 0, 0, 0, 0x1000_0004]);
+            state.set(cb + 0x18, &[dims, attr]);
+            state.set(CB0_BASE_HI + 4 * slot, &[(va >> 40) as u32 & 255]);
+            state.set(0x28ec0 + 4 * slot, &[info]);
+        }
+        // Shader exports remain live with a zero target mask, including
+        // depth-only draws and draws whose colour storage is quarantined.
+        state.set(0x28654, &[self.exports]);
+        state.set(0x28850, &[self.target_mask & writable, self.shader_mask]);
+    }
+}
+
+pub(crate) fn encode_bringup_draw(
+    ctx: PreallocatedPieceContext, draw: PreallocatedPieceDraw<'_>,
+    rings: Gfx12Rings, bindings: &BringupBindings,
+) -> Result<(Ib, u32), String> {
+    encode_preallocated_piece_with_depth(ctx, &[draw], None, rings, Some(bindings))
+}
+
 fn encode_preallocated_piece_with_depth(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
-    rings: Gfx12Rings,
+    rings: Gfx12Rings, bringup: Option<&BringupBindings>,
 ) -> Result<(Ib, u32), String> {
     const MAX_DRAWS: usize = 16;
     if draws.is_empty() || draws.len() > MAX_DRAWS {
@@ -984,7 +1033,7 @@ fn encode_preallocated_piece_with_depth(
             ColorLayout::OptimalDcc64Kb(_) => draws.len() == 1 && depth.is_none(),
             ColorLayout::Optimal64Kb => false,
         };
-        let colour_range_valid = if depth.is_some() {
+        let colour_range_valid = if bringup.is_some() || depth.is_some() {
             true
         } else {
             let surface_bytes = match draw.target.layout {
@@ -1003,10 +1052,21 @@ fn encode_preallocated_piece_with_depth(
         if let Some(depth) = depth {
             depth.bind(&mut state)?;
         }
+        if let Some(bindings) = bringup {
+            bindings.bind_colours(&mut state);
+        }
         preamble_gfx12_with_rings(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va, rings);
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
         state.emit(&mut ib);
-        ib.draw_auto(draw.template.count, 1);
+        if let Some(bindings) = bringup {
+            if let Some((va, max, size)) = bindings.index {
+                ib.draw_indexed(va, max, draw.template.count, size, bindings.instances);
+            } else {
+                ib.draw_auto(draw.template.count, bindings.instances);
+            }
+        } else {
+            ib.draw_auto(draw.template.count, 1);
+        }
         if depth.is_some() {
             flush_d32s8_gfx12(&mut ib);
         } else {
@@ -1086,6 +1146,39 @@ mod tests {
         assert_eq!(draw.state.regs[&0x28654], 9);
         assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
         assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
+    }
+
+    #[test]
+    fn bringup_masks_quarantined_slot_and_emits_indexed_instances() {
+        let guest = [(0x28714, 0x44), (0x28238, 0xff), (0x2823c, 0xff)];
+        let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let template = prepare_bringup_draw(&guest, target, 6).unwrap();
+        let bindings = BringupBindings {
+            colours: [None, Some(target), None, None, None, None, None, None],
+            target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
+            instances: 3, index: Some((0x9000_0000, 8, 2)),
+        };
+        let ctx = PreallocatedPieceContext {
+            code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,
+            label_va: 0x5000_0000, first_label: 1,
+        };
+        let es = Program { va: ctx.code_va, rsrc1: 0, rsrc2: 24, user: vec![0; 12] };
+        let ps = Program { va: ctx.code_va + 256, rsrc1: 0, rsrc2: 8, user: vec![0; 4] };
+        let mut state = template.bind(target, &es, &ps, 64, 64).unwrap();
+        bindings.bind_colours(&mut state);
+        assert_eq!(state.regs[&0x28850], 0xf0);
+        assert_eq!(state.regs[&0x28854], 0xff);
+        assert_eq!(state.regs[&0x28c60], 0);
+        assert_eq!(state.regs[&0x28c84], (target.va >> 8) as u32);
+        assert_eq!(state.regs[&0x28c94] & (3 << 26), 0);
+
+        let draw = PreallocatedPieceDraw {
+            template: &template, target, es: &es, ps: &ps, es_bytes: 64, ps_bytes: 64,
+        };
+        let (ib, _) = encode_bringup_draw(ctx, draw, Gfx12Rings::NAVI48, &bindings).unwrap();
+        let mut expected = Ib::new(true);
+        expected.draw_indexed(0x9000_0000, 8, 6, 2, 3);
+        assert!(ib.w.windows(expected.w.len()).any(|words| words == expected.w));
     }
 
     #[test]
