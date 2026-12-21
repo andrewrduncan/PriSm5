@@ -26,7 +26,7 @@ use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
 use rdna::analysis::{Prov, Ptr, ResKind};
 use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -129,6 +129,7 @@ struct Code {
     next_plan: u64,
     class_hits: u64,
     class_us: u64,
+    unknown_read_causes: HashSet<(u64, &'static str)>,
     /// Placed host code by its bytes' hash: programs that differ only in what their descriptors
     /// say (not in their code) share one copy.
     placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
@@ -163,8 +164,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     drop(code);
     // Diagnostic join from a Composite admission's process-local plan id to
     // the guest code identity across runs. Never use the hash for admission.
-    static AUDIT: OnceLock<bool> = OnceLock::new();
-    if *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1")) {
+    if audit_programs() {
         let mut hash = Fnv::new();
         hash.add(&info.words);
         eprintln!("native plan audit: id {} hash {:016x} words {} base {:#x} rsrc1 {:#x} rsrc2 {:#x} wave {}",
@@ -173,6 +173,22 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     Ok(info)
 }
 
+
+fn audit_programs() -> bool {
+    static AUDIT: OnceLock<bool> = OnceLock::new();
+    *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1"))
+}
+
+fn audit_unknown_reads(code: &mut Code, id: u64, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>]) {
+    for (r, d) in resources.iter().zip(descriptors) {
+        if r.kind == ResKind::Sampler || (!r.read && r.kind == ResKind::Buffer) { continue; }
+        if let Err(cause) = resource_extent(r, d.as_deref()) {
+            if code.unknown_read_causes.insert((id, cause)) {
+                eprintln!("native unknown read audit: id {id} cause {cause}");
+            }
+        }
+    }
+}
 
 pub struct NativeBackend {
     caps: Caps,
@@ -375,6 +391,9 @@ impl NativeBackend {
             if !self.bypass_descriptor_class && let Some(placed) = code.programs.get(&key).cloned() {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
+                if access.reads.is_none() && audit_programs() {
+                    audit_unknown_reads(&mut code, info.id, resources, &descriptors);
+                }
                 return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
         }
@@ -389,6 +408,9 @@ impl NativeBackend {
         let mut code = self.code.lock().unwrap();
         code.stats[4] += t_new.elapsed().as_micros() as u64;
         code.programs.insert(key, placed.clone());
+        if placed.is_ok() && access.reads.is_none() && audit_programs() {
+            audit_unknown_reads(&mut code, info.id, resources, &descriptors);
+        }
         drop(code);
         let (va, vgprs) = placed?;
         Ok((Arc::new(Placed { va, vgprs, access }), info.id))
@@ -650,22 +672,34 @@ impl NativeBackend {
 
 /// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
 /// written is not a buffer with a known V#, or a range is empty or implausible.
+/// The exact raw extent or the reason that it cannot be declared from this snapshot.
+fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>) -> Result<(u64, u64), &'static str> {
+    match (r.kind, d) {
+        (ResKind::Buffer, _) if r.runtime || r.open || r.picked => Err("buffer resource is dynamic or open"),
+        (ResKind::Buffer, Some(&[w0, w1, w2, _])) => {
+            let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
+            let stride = ((w1 >> 16) & 0x3fff) as u64;
+            let bytes = if stride == 0 { w2 as u64 } else { stride * w2 as u64 };
+            if base == 0 { return Err("buffer base is null"); }
+            if bytes == 0 { return Err("buffer extent is zero"); }
+            if bytes > 1 << 32 { return Err("buffer extent exceeds 4 GiB"); }
+            Ok((base, bytes))
+        }
+        (ResKind::Buffer, _) => Err("buffer descriptor is unresolved"),
+        (ResKind::Global, _) if r.written => Err("global write extent is unproved"),
+        (ResKind::Global, Some(&[lo, hi])) => r.extent.map(|n| (lo as u64 | (hi as u64) << 32, n as u64)).ok_or("global read extent is unproved"),
+        (ResKind::Global, _) => Err("global pointer is unresolved"),
+        (ResKind::Image, _) => Err("image backing has no raw extent"),
+        (ResKind::ImageTable, _) => Err("image descriptor table has no raw extent"),
+        (ResKind::Sampler, _) => Err("sampler has no raw extent"),
+    }
+}
+
 fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
     for (r, d) in resources.iter().zip(descriptors) {
-        // The extent the resource covers; None when it is not declared by its descriptor: an
-        // image, a V# known only at run time or partly, a global base read at a dynamic offset.
-        let extent = match (r.kind, d.as_deref()) {
-            (ResKind::Sampler, _) => continue,
-            (ResKind::Buffer, Some(&[w0, w1, w2, _])) if !r.runtime && !r.open && !r.picked => {
-                let base = w0 as u64 | ((w1 & 0xffff) as u64) << 32;
-                let stride = ((w1 >> 16) & 0x3fff) as u64;
-                let bytes = if stride == 0 { w2 as u64 } else { stride * w2 as u64 };
-                (base != 0 && bytes != 0 && bytes <= 1 << 32).then_some((base, bytes))
-            }
-            (ResKind::Global, Some(&[lo, hi])) if !r.written => r.extent.map(|n| (lo as u64 | (hi as u64) << 32, n as u64)),
-            _ => None,
-        };
+        if r.kind == ResKind::Sampler { continue; }
+        let extent = resource_extent(r, d.as_deref()).ok();
         let reading = r.read || !matches!(r.kind, ResKind::Buffer);
         for (set, yes) in [(&mut reads, reading), (&mut writes, r.written)] {
             if yes {
@@ -1148,6 +1182,19 @@ mod access_tests {
         let a = access(&[res(ResKind::Buffer, true, false), res(ResKind::Buffer, false, true), res(ResKind::Sampler, false, false)], &[raw, strided, None]);
         assert_eq!(a.reads, Some(vec![(0x1_2345_6000, 0x100)]));
         assert_eq!(a.writes, Some(vec![(0x2_8000_0000, 128)]));
+    }
+
+    #[test]
+    fn unknown_raw_read_causes_match_extent_admission() {
+        let buffer = res(ResKind::Buffer, true, false);
+        assert_eq!(resource_extent(&buffer, None), Err("buffer descriptor is unresolved"));
+        assert_eq!(resource_extent(&buffer, Some(&[0, 0, 16, 0])), Err("buffer base is null"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 0, 0, 0])), Err("buffer extent is zero"));
+        assert_eq!(resource_extent(&buffer, Some(&[0x1000, 16 << 16, u32::MAX, 0])), Err("buffer extent exceeds 4 GiB"));
+        let mut global = res(ResKind::Global, true, false);
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3])), Err("global read extent is unproved"));
+        global.extent = Some(32);
+        assert_eq!(resource_extent(&global, Some(&[0x5000, 3])), Ok((0x3_0000_5000, 32)));
     }
 
     #[test]
