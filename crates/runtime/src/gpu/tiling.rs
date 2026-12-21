@@ -131,7 +131,7 @@ pub fn dcc_layout_from_color_regs(
     // linear metadata. CB_COLOR_ATTRIB3 selects SW_64K_R_X and 2D.
     if info & (1 << 28) == 0 || attrib & (0x1f << 12) != 0
         || attrib2 >> 28 != 0 || attrib3 & 0x3fff != 0 || (attrib3 >> 14) & 31 != 27
-        || (attrib3 >> 24) & 3 != 1 || view != 0
+        || (attrib3 >> 24) & 3 != 1 || (attrib3 >> 27) & 7 != 1 || view != 0
         || (dcc_control >> 2) & 3 != 2 || dcc_control & (1 << 22) != 0
     {
         return None;
@@ -1026,6 +1026,7 @@ mod tests {
         assert_eq!(proof.layout().bytes, 0x48000);
         assert!(cb(1 << 12, 0x4dc6_c000, 0x180028).is_none());
         assert!(cb(0, 0x4dc6_e000, 0x180028).is_none()); // META_LINEAR
+        assert!(cb(0, 0x45c6_c000, 0x180028).is_none()); // RESOURCE_LEVEL
         assert!(cb(0, 0x4dc6_c000, 0x180024).is_none()); // 128B blocks
         let t = super::super::desc::Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf,
             0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
