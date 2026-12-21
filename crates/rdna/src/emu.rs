@@ -340,7 +340,12 @@ fn to_component(v: u32, w: u32, num: Num) -> u32 {
         Num::Uint if w < 32 => v.min(mask),
         Num::Sint if w < 32 => (v as i32).clamp(-(1i32 << (w - 1)), (1i32 << (w - 1)) - 1) as u32,
         Num::Uint | Num::Sint => v,
-        Num::Unorm | Num::Srgb | Num::Uscaled => {
+        Num::Unorm => {
+            // Preserve the exact product before conversion to the integer component.
+            let k = ((1u64 << w) - 1) as f64;
+            (f(v).clamp(0.0, 1.0) as f64 * k).round_ties_even() as u32
+        }
+        Num::Srgb | Num::Uscaled => {
             let k = ((1u64 << w) - 1) as f32;
             (f(v).clamp(0.0, 1.0) * k).round_ties_even() as u32
         }
@@ -3334,6 +3339,17 @@ mod volume_tests {
         }
         drop(g);
         assert_eq!(env.0, [0xff, 0x80, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0x7f, 0xff]);
+    }
+
+    #[test]
+    fn unorm_store_rounds_the_exact_product() {
+        // Captured packed store value is just below the halfway point;
+        // f32 multiplication would round it to 641.5 and then to 642.
+        assert_eq!(to_component(0x3f20_8822, 10, Num::Unorm), 641);
+        assert_eq!(to_component(0x3f20_8823, 10, Num::Unorm), 642);
+        assert_eq!(to_component(0.5f32.to_bits(), 10, Num::Unorm), 512);
+        assert_eq!(to_component(0.5f32.to_bits(), 8, Num::Unorm), 128);
+        assert_eq!(to_component(f32::NAN.to_bits(), 10, Num::Unorm), 0);
     }
 
     /// Formatted-store components: integers saturate to the width, scaled formats store as
