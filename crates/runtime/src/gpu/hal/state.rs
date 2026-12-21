@@ -5,7 +5,7 @@
 //! VGT_PRIMITIVE_TYPE, S#, T# swizzles) into these; backends map them onto their own enums.
 
 /// How vertices assemble into primitives.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Topology {
     PointList,
     LineList,
@@ -18,7 +18,7 @@ pub enum Topology {
     PatchList,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum BlendFactor {
     Zero,
     One,
@@ -41,7 +41,7 @@ pub enum BlendFactor {
     OneMinusConstantAlpha,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum BlendOp {
     Add,
     Subtract,

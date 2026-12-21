@@ -22,6 +22,7 @@ fn shutdown(code: i32) -> ! {
     gpu::pcache::clear_crash_suspects();
     gpu::precompile::exact_flush();
     gpu::trcache::flush();
+    gpu::hal::gfx_replay::flush();
     if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     info!("Linux shutdown complete: status {code}; process-lifetime workers end together");
     log::flush();
@@ -248,7 +249,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-pipelines N fills the driver pipeline store from recorded graphics recipes and exact compute variants between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-pipelines N fills the driver pipeline store from resolved graphics captures and exact compute variants between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -525,6 +526,11 @@ fn run() -> Result<(), String> {
         gpu::pcache::background_process();
         let code = gpu::compbench::precompile_all(&game.source, threads as usize, progress.as_deref(), Some(&shaders.join("prepared.txt")));
         shutdown(code);
+    }
+    if !headless && !load_only && !relay
+        && let Err(e) = gpu::hal::gfx_replay::enable(&shaders)
+    {
+        warn!("graphics replay capture: {e}");
     }
     let load = |name: &str, main: bool| {
         let rel = game::join(&game.code_dir, name);

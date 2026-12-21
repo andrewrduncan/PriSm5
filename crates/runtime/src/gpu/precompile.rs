@@ -727,24 +727,12 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
     let mut compute = exact_work();
     let missing_compute = EXACT.lock().as_ref().map_or(0, HashMap::len).saturating_sub(compute.len());
     compute.sort_unstable_by_key(|(h, code, spec)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(spec)));
-    let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map_or_else(Default::default, |m| m.keys().copied().collect());
-    let (graphics, missing_graphics) = gfx_learned(|g| {
-        let mut missing = 0;
-        let recipes = g.recipes.iter().filter_map(|(_, recipe)| {
-            if codes.contains(&recipe.vs) && (recipe.ps == 0 || codes.contains(&recipe.ps)) {
-                Some(recipe.clone())
-            } else {
-                missing += 1;
-                None
-            }
-        }).collect::<Vec<_>>();
-        (recipes, missing)
-    });
+    let graphics = super::hal::gfx_replay::work(shaders)?;
 
     let total = compute.len() + graphics.len();
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
     let workers = bounded_translation_workers(requested).min(total);
-    crate::info!("pipeline prebuild: {} exact compute variants and {} graphics recipes on {workers} workers; {missing_compute} compute and {missing_graphics} graphics without code", compute.len(), graphics.len());
+    crate::info!("pipeline prebuild: {} exact compute variants and {} live graphics captures on {workers} workers; {missing_compute} compute without code", compute.len(), graphics.len());
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let succeeded: [AtomicUsize; 2] = std::array::from_fn(|_| AtomicUsize::new(0));
@@ -758,13 +746,13 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
                     break;
                 }
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let (kind, result) = if let Some((hash, code, spec)) = compute.get(i) {
+                let (kind, result) = if let Some(path) = graphics.get(i) {
+                    (1, super::hal::gfx_replay::replay(path).map_err(|e| format!("{}: {e}", path.display())))
+                } else if let Some((hash, code, spec)) = compute.get(i - graphics.len()) {
                     let result = super::shaders::translate_code_for_pipeline(code, *hash, spec.clone())
                         .and_then(|translation| super::exec::store_recorded_compute(&translation))
                         .map_err(|e| format!("cs {hash:016x}/{:016x}: {e}", spec_hash_of(spec)));
                     (0, result)
-                } else if let Some(recipe) = graphics.get(i - compute.len()) {
-                    (1, prebuild_graphics_recipe(recipe).map_err(|e| format!("vs {:016x} ps {:016x}: {e}", recipe.vs, recipe.ps)))
                 } else {
                     break;
                 };
@@ -800,22 +788,7 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) ->
         crate::error!("pipeline prebuild stopped: {reason}");
         return Ok(2);
     }
-    Ok(i32::from(cs_failed + gfx_failed + cs_quarantined + gfx_quarantined + missing_compute + missing_graphics != 0 || write_failures != 0))
-}
-
-#[cfg(unix)]
-fn prebuild_graphics_recipe(recipe: &GfxRecipe) -> Result<bool, String> {
-    if (recipe.ps != 0) != recipe.ps_seen.is_some() {
-        return Err("fragment stage does not match its recorded code hash".into());
-    }
-    let Some((vs_spec, ps_spec)) = gfx_specs(recipe, 0, 0) else { return Err("unsupported vertex stage".into()) };
-    let stage = |hash, spec| {
-        let code = code_of(hash).ok_or("no recorded shader code")?;
-        super::shaders::translate_code_for_pipeline(&code, hash, spec)
-    };
-    let vs = stage(recipe.vs, vs_spec)?;
-    let ps = ps_spec.map(|spec| stage(recipe.ps, spec)).transpose()?;
-    super::exec::store_recorded_gfx((&vs, 0), ps.as_ref().map(|tr| (tr, 0)), &recipe.state)
+    Ok(i32::from(cs_failed + gfx_failed + cs_quarantined + gfx_quarantined + missing_compute != 0 || write_failures != 0))
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words

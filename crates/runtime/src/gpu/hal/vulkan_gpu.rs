@@ -829,6 +829,25 @@ const fn stage_flag(k: StageKind) -> vk::ShaderStageFlags {
 /// (`pcache`), as exec/draw.rs built it before the contract: the same Vulkan structures, so stored
 /// pipelines keep their fingerprints.
 fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+    build_graphics_checked(b, #[cfg(unix)] None)
+}
+
+#[cfg(unix)]
+pub(super) fn replay_graphics(b: &GfxBuild, expected: &super::gfx_replay::Contract) -> Result<(), String> {
+    let built = build_graphics_checked(b, Some(expected))?;
+    let device = &ctx().device;
+    unsafe {
+        device.destroy_pipeline(built.pipeline, None);
+        device.destroy_pipeline_layout(built.layout, None);
+        device.destroy_descriptor_set_layout(built.set_layout, None);
+    }
+    Ok(())
+}
+
+fn build_graphics_checked(
+    b: &GfxBuild,
+    #[cfg(unix)] expected: Option<&super::gfx_replay::Contract>,
+) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
     let c = ctx();
     let hkey = b.cache_key;
     // (A pipeline whose compile crashed this driver: refused before its layouts and modules are
@@ -988,7 +1007,30 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
             v
         });
         let fp = crate::gpu::pcache::creation_fingerprint(b.code_fingerprint, &bindings, &ranges, flags, gpci.flags, c.subgroup32 & (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT));
-        let r = crate::gpu::pcache::create_with('g', hkey, fp, |via| {
+        #[cfg(unix)]
+        let contract = || super::gfx_replay::Contract {
+            fingerprint: fp,
+            module_hashes: b.stages.iter().map(|s| crate::gpu::shaders::hash_words(&crate::gpu::exec::module_code(s.spirv))).collect(),
+            stage_subgroups: b.stages.iter().zip(&wave64).map(|(s, &wide)| {
+                if !c.wants_subgroup32(stage_flag(s.kind)) { 0 } else if wide { 64 } else { 32 }
+            }).collect(),
+            layout_flags: flags.as_raw(),
+            create_flags: gpci.flags.as_raw(),
+            color_formats: vk_formats.iter().map(|f| f.as_raw()).collect(),
+            depth_stencil_formats: [vk_depth.as_raw(), if b.depth.has_stencil() { vk_depth.as_raw() } else { 0 }],
+            topology: ia.topology.as_raw(),
+            polygon_mode: rs.polygon_mode.as_raw(),
+            depth_clamp: rs.depth_clamp_enable != 0,
+            range_clamp,
+            sample_count: ms.rasterization_samples.as_raw(),
+            vertex_input: [vi.vertex_binding_description_count, vi.vertex_attribute_description_count],
+            dynamic_states: dyns.iter().map(|state| state.as_raw()).collect(),
+            blend: atts.iter().map(|a| [a.blend_enable, a.src_color_blend_factor.as_raw() as u32,
+                a.dst_color_blend_factor.as_raw() as u32, a.color_blend_op.as_raw() as u32,
+                a.src_alpha_blend_factor.as_raw() as u32, a.dst_alpha_blend_factor.as_raw() as u32,
+                a.alpha_blend_op.as_raw() as u32, a.color_write_mask.as_raw()]).collect(),
+        };
+        let create = || crate::gpu::pcache::create_with('g', hkey, fp, |via| {
             let mut gpci = gpci;
             if via.fail_on_compile {
                 gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
@@ -1011,6 +1053,24 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
                 Err((_, e)) => Err(format!("graphics pipeline: {e}")),
             }
         });
+        #[cfg(unix)]
+        let r = if let Some(expected) = expected {
+            let actual = contract();
+            if &actual == expected {
+                create()
+            } else {
+                Err(format!("g{hkey:016x}: creation contract changed: recorded {expected:?}; actual {actual:?}"))
+            }
+        } else {
+            let began = std::time::Instant::now();
+            let r = create();
+            if r.is_ok() && began.elapsed().as_millis() >= 200 && super::gfx_replay::active() {
+                super::gfx_replay::capture(b, contract());
+            }
+            r
+        };
+        #[cfg(not(unix))]
+        let r = create();
         for (_, m) in modules {
             c.device.destroy_shader_module(m, None);
         }

@@ -1505,22 +1505,6 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
 
-/// Replay or compile an offline recipe through the same fingerprinted store as a draw.
-#[cfg(unix)]
-pub(crate) fn store_recorded_gfx(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<bool, String> {
-    let (key, hkey, push_mode) = recorded_pipeline_key(vs, ps, state);
-    let _key_guard = crate::gpu::pcache::lock_prebuild_key(hkey);
-    if crate::gpu::pcache::crashed_skip('g', hkey) {
-        return Ok(false);
-    }
-    let p = graphics_pipeline(&key, hkey, vs, ps, push_mode).map_err(|e| format!("g{hkey:016x}: {e}"))?;
-    let raw = hal::AsRaw::as_raw(p.pipeline);
-    TESS_PIPELINES.lock().remove(&raw);
-    MESH_PIPELINES.lock().remove(&raw);
-    super::destroy_pipeline_parts((p.pipeline, p.layout, p.set_layout));
-    Ok(true)
-}
-
 /// The place among the pipelines the last sessions used (`pipeuse::ahead_rank`) of the graphics
 /// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the

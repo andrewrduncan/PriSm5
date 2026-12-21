@@ -7,7 +7,7 @@
 //! they are; the Metal backend's are its own.
 
 /// The kind of descriptor a binding holds.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DescKind {
     StorageBuffer,
     UniformBuffer,
