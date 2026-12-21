@@ -348,12 +348,12 @@ fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
     Some(words)
 }
 
-/// Logical properties common to same-format, noncompressed sampled views.
+/// Logical properties common to same-format sampled views.
 /// The caller derives these from the actual Vulkan image and view, after
 /// matching the guest resource's format and subresource range.
 #[derive(Clone, Copy, Debug)]
-pub struct RadvSampledLayout {
-    pub format: HostImageFormat,
+pub struct RadvSampledLayout<F = HostImageFormat> {
+    pub format: F,
     pub width: u32,
     pub height: u32,
     pub levels: u32,
@@ -369,6 +369,60 @@ pub enum RadvSampledDimension {
     D2,
     D2Array { layers: u32, base_layer: u32, layer_count: u32 },
     D3 { depth: u32 },
+}
+
+/// Qualified GFX11 driver tiling for ordinary same-format sampled views.
+#[derive(Clone, Copy, Debug)]
+pub enum Gfx11SampledTiling {
+    Optimal4KiB,
+    Optimal64KiB,
+    Linear { row_pitch: u64 },
+}
+
+/// Block-compressed hardware format values independently sampled from actual
+/// GFX11 RADV allocations. Each block is 4x4 texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RadvBcFormat {
+    Bc1Unorm = 109,
+    Bc1Srgb = 110,
+    Bc3Unorm = 113,
+    Bc3Srgb = 114,
+    Bc4Unorm = 115,
+    Bc5Unorm = 117,
+    Bc7Unorm = 121,
+    Bc7Srgb = 122,
+}
+
+struct SampledFormatLayout {
+    code: u8,
+    allocation_code: u8,
+    block_extent: u32,
+    block_bytes: u64,
+    identity: u16,
+    mode_2d: u32,
+    minimum_alignment: u64,
+}
+
+impl SampledFormatLayout {
+    fn texels(format: HostImageFormat) -> Self {
+        let identity = match format {
+            HostImageFormat::R8Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
+            HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
+            _ => 0xfac,
+        };
+        Self { code: format as u8, allocation_code: format as u8, block_extent: 1, block_bytes: format.texel_bytes(), identity, mode_2d: 27, minimum_alignment: 65536 }
+    }
+
+    fn blocks(format: RadvBcFormat) -> Self {
+        let (block_bytes, identity) = match format {
+            RadvBcFormat::Bc1Unorm | RadvBcFormat::Bc1Srgb => (8, 0xfac),
+            RadvBcFormat::Bc4Unorm => (8, 0x204),
+            RadvBcFormat::Bc5Unorm => (16, 0x22c),
+            _ => (16, 0xfac),
+        };
+        Self { code: format as u8, allocation_code: format as u8, block_extent: 4, block_bytes, identity, mode_2d: 22, minimum_alignment: 4096 }
+    }
 }
 
 /// Check the driver's actual GFX11 optimal 64KB_R_X sampled descriptors
@@ -392,8 +446,129 @@ pub fn validate_gfx11_radv_optimal_sampled(
     gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
     size: u64, alignment: u64, layout: RadvSampledLayout, dimension: RadvSampledDimension,
 ) -> Option<u64> {
+    let format = SampledFormatLayout::texels(layout.format);
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, dimension, format, None)
+}
+
+/// Compare actual driver descriptors for the selected qualified tiling.
+/// 4 KiB D_X and S_X cover independently sampled 2D/array and 3D views;
+/// the ordinary 64 KiB modes match the default optimal validator. Linear
+/// covers one tight 2D level only, with real driver row pitch and zero-offset
+/// backing required by the caller.
+pub fn validate_gfx11_radv_sampled_with_tiling(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout, dimension: RadvSampledDimension,
+    tiling: Gfx11SampledTiling,
+) -> Option<u64> {
+    let mut format = SampledFormatLayout::texels(layout.format);
+    let mode = match tiling {
+        Gfx11SampledTiling::Optimal4KiB => {
+            format.minimum_alignment = 4096;
+            Some(if matches!(dimension, RadvSampledDimension::D3 { .. }) { 21 } else { 22 })
+        }
+        Gfx11SampledTiling::Optimal64KiB => None,
+        Gfx11SampledTiling::Linear { row_pitch } => {
+            if !matches!(dimension, RadvSampledDimension::D2) || layout.levels != 1
+                || row_pitch != u64::from(layout.width).checked_mul(format.block_bytes)?
+            {
+                return None;
+            }
+            format.minimum_alignment = 256;
+            Some(0)
+        }
+    };
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, dimension, format, mode)
+}
+
+/// Compare a qualified mutable R8_UINT or R8G8_UINT allocation's actual
+/// full identity UINT descriptor with its read-only UNORM view. These formats
+/// share the same component widths and 64 KiB R_X tiling. The caller proves the
+/// driver created both views of the same mutable-format, dedicated allocation,
+/// with no compression/auxiliary storage, binding offset or tile XOR, and
+/// holds its complete lease. Only the physically qualified single-level D2
+/// class is admitted; the dimensions are derived from the actual layout.
+/// `layout.format` is the normalized view format (R8Unorm or Rg8Unorm).
+pub fn validate_gfx11_radv_uint_unorm_alias(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout,
+) -> Option<u64> {
+    if layout.levels != 1 {
+        return None;
+    }
+    let mut format = SampledFormatLayout::texels(layout.format);
+    format.allocation_code = match layout.format {
+        HostImageFormat::R8Unorm => 5,  // GFX11 8_UINT
+        HostImageFormat::Rg8Unorm => 18, // GFX11 8_8_UINT
+        _ => return None,
+    };
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
+}
+
+/// Check a same-format BC 2D allocation's actual 4KB_D_X RADV descriptors.
+/// Block bytes, the full mip footprint and selectors are computed, with the
+/// same allocation and view proof as the uncompressed class.
+pub fn validate_gfx11_radv_optimal_bc2d_sampled(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout<RadvBcFormat>,
+) -> Option<u64> {
+    let format = SampledFormatLayout::blocks(layout.format);
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
+}
+
+/// Check a qualified BC 2D allocation's actual 64 KiB D_X RADV
+/// descriptors, with the same format and physical requirements as the
+/// 4 KiB D_X class. This class has separate physical layout qualification;
+/// the mode is never inferred from image dimensions or allocation size.
+pub fn validate_gfx11_radv_optimal_bc2d_sampled_64k(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout<RadvBcFormat>,
+) -> Option<u64> {
+    if !matches!(layout.format, RadvBcFormat::Bc1Unorm | RadvBcFormat::Bc1Srgb | RadvBcFormat::Bc4Unorm | RadvBcFormat::Bc7Unorm | RadvBcFormat::Bc7Srgb) {
+        return None;
+    }
+    let mut format = SampledFormatLayout::blocks(layout.format);
+    format.mode_2d = 26;
+    format.minimum_alignment = 65536;
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
+}
+
+/// Read-only depth-aspect view of a qualified GFX11.5 D32S8 optimal
+/// allocation. Both planes must be dedicated, leased and free of auxiliary
+/// metadata/reinterpretation. The full allocation size is checked using the
+/// calibrated 64KB_Z_X depth/stencil block geometry, independently of extent.
+/// The format in `layout` describes the actual sampled R32_FLOAT depth view;
+/// the caller proves the backing format is D32S8 and no attachment feedback.
+pub fn validate_gfx11_radv_depth_stencil_sampled(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout,
+) -> Option<u64> {
+    if gfx != GfxLevel::Gfx11_5 || layout.format != HostImageFormat::R32Float
+        || layout.levels != 1 || !matches!(layout.dst_sel, 0x204 | 0x924)
+    {
+        return None;
+    }
+    if size != depth_stencil_allocation_bytes(layout.width, layout.height)? {
+        return None;
+    }
+    let format = SampledFormatLayout { code: layout.format as u8, allocation_code: layout.format as u8, block_extent: 1, block_bytes: 4, identity: 0x204, mode_2d: 24, minimum_alignment: 65536 };
+    validate_gfx11_radv_sampled_layout(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2, format, None)
+}
+
+fn depth_stencil_allocation_bytes(width: u32, height: u32) -> Option<u64> {
+    // A 64 KiB depth block holds 128x128 four-byte elements; the stencil
+    // plane's 64 KiB block holds 256x256 one-byte elements.
+    let plane_size = |block| u64::from(width.div_ceil(block))
+        .checked_mul(u64::from(height.div_ceil(block)))?.checked_mul(65536);
+    plane_size(128)?.checked_add(plane_size(256)?)
+}
+
+fn validate_gfx11_radv_sampled_layout<F>(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout<F>, dimension: RadvSampledDimension,
+    format: SampledFormatLayout, mode_override: Option<u32>,
+) -> Option<u64> {
     let (image_type, mode, base_word4, view_word4, layers, depth) = match dimension {
-        RadvSampledDimension::D2 => (9, 27, 0, 0, 1, 1),
+        RadvSampledDimension::D2 => (9, format.mode_2d, 0, 0, 1, 1),
         RadvSampledDimension::D2Array { layers, base_layer, layer_count } => {
             if !(1..=8192).contains(&layers) || layer_count == 0 || base_layer.checked_add(layer_count)? > layers {
                 return None;
@@ -407,20 +582,21 @@ pub fn validate_gfx11_radv_optimal_sampled(
             (10, 25, depth - 1, depth - 1, 1, depth)
         }
     };
+    let mode = mode_override.unwrap_or(mode);
     if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5)
         || !(1..=16384).contains(&layout.width) || !(1..=16384).contains(&layout.height)
         || !(1..=16).contains(&layout.levels) || layout.levels > layout.width.max(layout.height).max(depth).ilog2() + 1
         || layout.level_count == 0 || layout.base_level.checked_add(layout.level_count)? > layout.levels
         || layout.dst_sel > 0xfff || (0..4).any(|i| matches!((layout.dst_sel >> (i * 3)) & 7, 2 | 3))
-        || alignment < 65536 || !alignment.is_power_of_two() || size % alignment != 0
+        || alignment < format.minimum_alignment || !alignment.is_power_of_two() || size % alignment != 0
     {
         return None;
     }
     let minimum = (0..layout.levels).try_fold(0u64, |sum, mip| {
-        let w = u64::from((layout.width >> mip).max(1));
-        let h = u64::from((layout.height >> mip).max(1));
+        let w = u64::from((layout.width >> mip).max(1).div_ceil(format.block_extent));
+        let h = u64::from((layout.height >> mip).max(1).div_ceil(format.block_extent));
         let d = u64::from((depth >> mip).max(1));
-        sum.checked_add(w.checked_mul(h)?.checked_mul(d)?.checked_mul(u64::from(layers))?.checked_mul(layout.format.texel_bytes())?)
+        sum.checked_add(w.checked_mul(h)?.checked_mul(d)?.checked_mul(u64::from(layers))?.checked_mul(format.block_bytes)?)
     })?;
     if size < minimum {
         return None;
@@ -429,22 +605,17 @@ pub fn validate_gfx11_radv_optimal_sampled(
     let base = radv_texture_words(allocation_descriptor)?;
     let width = layout.width - 1;
     let height = layout.height - 1;
-    let word1 = ((width & 3) << 30) | (u32::from(layout.format as u8) << 20) | ((layout.levels - 1) << 16);
+    let word1 = ((width & 3) << 30) | ((layout.levels - 1) << 16);
     let word2 = (width >> 2) | (height << 14);
-    let identity = match layout.format {
-        HostImageFormat::R8Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
-        HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
-        _ => 0xfac,
-    };
-    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16, word4: u32| {
-        t[1] & !0xff == word1 && t[2] == word2
+    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16, word4: u32, code: u8| {
+        t[1] & !0xff == (word1 | (u32::from(code) << 20)) && t[2] == word2
             && t[3] >> 28 == image_type && (t[3] >> 20) & 31 == mode
             && (t[3] >> 25) & 7 <= 5
             && t[3] & 0xfffff == (u32::from(swizzle) | (first << 12) | ((first + count - 1) << 16))
             && t[4] == word4 && t[5] & !(7 << 20) == 0 && t[6] == 0 && t[7] == 0
     };
-    if !check(&base, 0, layout.levels, identity, base_word4)
-        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel, view_word4)
+    if !check(&base, 0, layout.levels, format.identity, base_word4, format.allocation_code)
+        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel, view_word4, format.code)
         || descriptor[3] & !0xfffff != base[3] & !0xfffff || descriptor[5] != base[5]
     {
         return None;
@@ -452,6 +623,245 @@ pub fn validate_gfx11_radv_optimal_sampled(
     let address = |t: &[u32; 8]| ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
     let source = address(&descriptor);
     (source != 0 && source % alignment == 0 && source == address(&base) && source.checked_add(size).is_some()).then_some(source)
+}
+
+/// Actual GFX12 2D layout identified from the producer's driver allocation
+/// and, for linear exports, its subresource row pitch in bytes.
+#[derive(Clone, Copy, Debug)]
+pub enum Gfx12Sampled2dTiling {
+    Optimal256B,
+    Optimal4KiB,
+    Optimal64KiB,
+    Linear { row_pitch: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Gfx12SampledView {
+    D2(Gfx12Sampled2dTiling),
+    D3 { depth: u32 },
+}
+
+/// Check an actual GFX12 same-format 2D read-only RADV descriptor and its
+/// allocation view. The caller proves the qualified real image layout and
+/// external import preserve the producer's compression PTE, ownership and
+/// complete lifetime. Read compression is retained, write compression and
+/// auxiliary/reinterpreted views are refused.
+pub fn validate_gfx12_radv_sampled_2d(
+    descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    layout: RadvSampledLayout, tiling: Gfx12Sampled2dTiling,
+) -> Option<u64> {
+    let format = SampledFormatLayout::texels(layout.format);
+    validate_gfx12_radv_sampled_layout(descriptor, allocation_descriptor, size, alignment, layout, Gfx12SampledView::D2(tiling), format)
+}
+
+/// Same proof for block-compressed optimal 2D views with a full allocation
+/// descriptor. BC mip sizes are computed in blocks, not texels.
+pub fn validate_gfx12_radv_bc_sampled_2d(
+    descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    layout: RadvSampledLayout<RadvBcFormat>, tiling: Gfx12Sampled2dTiling,
+) -> Option<u64> {
+    let format = SampledFormatLayout::blocks(layout.format);
+    validate_gfx12_radv_sampled_layout(descriptor, allocation_descriptor, size, alignment, layout, Gfx12SampledView::D2(tiling), format)
+}
+
+/// Check a qualified GFX12 3D SRV allocation. The actual driver view must be
+/// type 10, SW_MODE 0, unsliced and read-only, with the same base and full
+/// mip-zero depth as its allocation descriptor. The caller proves the
+/// exported allocation and originating compression PTE remain intact.
+pub fn validate_gfx12_radv_sampled_3d(
+    descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    layout: RadvSampledLayout, depth: u32,
+) -> Option<u64> {
+    let format = SampledFormatLayout::texels(layout.format);
+    validate_gfx12_radv_sampled_layout(descriptor, allocation_descriptor, size, alignment, layout, Gfx12SampledView::D3 { depth }, format)
+}
+
+/// Check the read-only depth-aspect view of a qualified GFX12 optimal D32S8
+/// allocation with the driver's real 64 KiB layout and both planes leased.
+/// As with other GFX12 views, the caller proves the shared BO's compression
+/// PTE semantics are preserved, with no feedback or hidden plane alias.
+pub fn validate_gfx12_radv_depth_stencil_sampled(
+    descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    layout: RadvSampledLayout,
+) -> Option<u64> {
+    if layout.format != HostImageFormat::R32Float || layout.levels != 1
+        || !matches!(layout.dst_sel, 0x204 | 0x924)
+        || size != depth_stencil_allocation_bytes(layout.width, layout.height)?
+    {
+        return None;
+    }
+    validate_gfx12_radv_sampled_2d(descriptor, allocation_descriptor, size, alignment, layout, Gfx12Sampled2dTiling::Optimal64KiB)
+}
+
+fn validate_gfx12_radv_sampled_layout<F>(
+    descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    layout: RadvSampledLayout<F>, view: Gfx12SampledView, format: SampledFormatLayout,
+) -> Option<u64> {
+    let (image_type, depth) = match view {
+        Gfx12SampledView::D2(_) => (9, 1),
+        Gfx12SampledView::D3 { depth } if (1..=16384).contains(&depth) => (10, depth),
+        Gfx12SampledView::D3 { .. } => return None,
+    };
+    if !(1..=65536).contains(&layout.width) || !(1..=65536).contains(&layout.height)
+        || !(1..=17).contains(&layout.levels) || layout.levels > layout.width.max(layout.height).max(depth).ilog2() + 1
+        || layout.level_count == 0 || layout.base_level.checked_add(layout.level_count)? > layout.levels
+        || layout.dst_sel > 0xfff || (0..4).any(|i| matches!((layout.dst_sel >> (i * 3)) & 7, 2 | 3))
+    {
+        return None;
+    }
+    let minimum = (0..layout.levels).try_fold(0u64, |sum, mip| {
+        let w = u64::from((layout.width >> mip).max(1).div_ceil(format.block_extent));
+        let h = u64::from((layout.height >> mip).max(1).div_ceil(format.block_extent));
+        let d = u64::from((depth >> mip).max(1));
+        sum.checked_add(w.checked_mul(h)?.checked_mul(d)?.checked_mul(format.block_bytes)?)
+    })?;
+    let (mode, minimum_alignment, word4, minimum) = match view {
+        Gfx12SampledView::D3 { depth } => (0, 256, depth - 1, minimum),
+        Gfx12SampledView::D2(Gfx12Sampled2dTiling::Optimal256B) => (1, 256, 0, minimum),
+        Gfx12SampledView::D2(Gfx12Sampled2dTiling::Optimal4KiB) => (2, 4096, 0, minimum),
+        Gfx12SampledView::D2(Gfx12Sampled2dTiling::Optimal64KiB) => (3, 65536, 0, minimum),
+        Gfx12SampledView::D2(Gfx12Sampled2dTiling::Linear { row_pitch }) => {
+            let pitch = row_pitch / format.block_bytes;
+            if layout.levels != 1 || format.block_extent != 1 || row_pitch % format.block_bytes != 0
+                || pitch < u64::from(layout.width) || pitch > 65536
+            {
+                return None;
+            }
+            (0, 256, (pitch - 1) as u32, row_pitch.checked_mul(u64::from(layout.height))?)
+        }
+    };
+    if alignment < minimum_alignment || !alignment.is_power_of_two() || size % alignment != 0 || size < minimum {
+        return None;
+    }
+    let descriptor = radv_descriptor_words(descriptor)?;
+    let base = radv_descriptor_words(allocation_descriptor)?;
+    let width = layout.width - 1;
+    let height = layout.height - 1;
+    let word1 = ((width & 3) << 30) | (u32::from(format.code) << 17) | ((layout.levels - 1) << 12);
+    let word2 = (width >> 2) | (height << 14);
+    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16| {
+        t[1] & !0xff == (word1 | (first << 25)) && t[2] == word2
+            && t[3] >> 28 == image_type && (t[3] >> 20) & 31 == mode && (t[3] >> 25) & 7 <= 5
+            && t[3] & 0xfffff == (u32::from(swizzle) | ((first + count - 1) << 15))
+            && t[4] == word4 && t[5] & !(7 << 20) == 0 && t[7] == 0
+            // MAX_UNCOMPRESSED_BLOCK_SIZE=256B, read COMPRESSION_EN, valid
+            // MAX_COMPRESSED_BLOCK_SIZE, and no write or alternate access mode.
+            && t[6] & ((1 << 21) | (1 << 15)) == ((1 << 21) | (1 << 15))
+            && (t[6] >> 17) & 3 <= 2
+            && t[6] & !((1 << 21) | (1 << 15) | (3 << 17)) == 0
+    };
+    if !check(&base, 0, layout.levels, format.identity)
+        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel)
+        || descriptor[3] & !0xfffff != base[3] & !0xfffff || descriptor[5..] != base[5..]
+    {
+        return None;
+    }
+    let address = |t: &[u32; 8]| ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
+    let source = address(&descriptor);
+    (source != 0 && source % alignment == 0 && source == address(&base) && source.checked_add(size).is_some()).then_some(source)
+}
+
+/// Descriptor proof for the physically calibrated GFX12 single-sample,
+/// single-layer, mip-zero RG32_UINT optimal storage layout, with both read
+/// and write compression enabled. The caller proves the real dedicated
+/// Vulkan allocation, its write-compressed PTE on the imported BO, no
+/// separate host metadata or tile XOR, and the complete writable lease.
+/// Guest DCC metadata ownership is independent and must be qualified by
+/// the caller. The supplied size/alignment are the real allocation requirement.
+pub fn validate_gfx12_radv_rg32uint_storage(
+    descriptor: &[u8], size: u64, alignment: u64, width: u32, height: u32,
+) -> Option<u64> {
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height)
+        || alignment < 65536 || !alignment.is_power_of_two()
+    {
+        return None;
+    }
+    // GFX12 64 KiB 2D swizzle, one eight-byte element per pixel, sample=1:
+    // AddrLib's log2 width=7 and height=6, giving 128x64 elements per block.
+    let bytes = u64::from(width.div_ceil(128)).checked_mul(u64::from(height.div_ceil(64)))?.checked_mul(65536)?;
+    let required = bytes.checked_add(alignment - 1)? & !(alignment - 1);
+    if size != required {
+        return None;
+    }
+    let t = radv_descriptor_words(descriptor)?;
+    let width = width - 1;
+    let height = height - 1;
+    let word1 = ((width & 3) << 30) | (48 << 17); // GFX12 32_32_UINT, mip0.
+    let word2 = (width >> 2) | (height << 14);
+    // Identity RG view, SW_MODE 3 (64 KiB 2D), actual read/write compression
+    // and block mode from the qualified driver descriptor. No alternate access
+    // mode, pitch, slice or auxiliary metadata.
+    if t[1] & !0xff != word1 || t[2..] != [word2, 0x9030022c, 0, 0x00400000, 0x00348000, 0] {
+        return None;
+    }
+    let address = ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
+    (address != 0 && address % alignment == 0 && address.checked_add(size).is_some()).then_some(address)
+}
+
+/// Relocate the whole qualified storage view; both actual source descriptors
+/// describe the identical allocation view. This is a writable-only contract
+/// separate from sampled-read layout validation.
+pub fn relocate_gfx12_qualified_rg32uint_storage(
+    gfx: GfxLevel, view: RadvImageView<'_>, width: u32, height: u32,
+) -> Option<[u32; 8]> {
+    if !gfx.is_gfx12() {
+        return None;
+    }
+    validate_gfx12_radv_rg32uint_storage(view.descriptor, view.size, view.alignment, width, height)?;
+    validate_gfx12_radv_rg32uint_storage(view.allocation_descriptor, view.size, view.alignment, width, height)?;
+    relocate_radv_words(view, 65536, radv_descriptor_words(view.descriptor)?, radv_descriptor_words(view.allocation_descriptor)?)
+}
+
+/// Expected image and view properties carried by a qualified cache token.
+/// The producer derives these from the actual image/create and view state,
+/// including the appropriate mutable format or depth plane. The consumer must
+/// retain the same allocation qualification and complete lease, and on GFX12
+/// prove that the imported BO retains the producer's compression PTE semantics.
+#[derive(Clone, Copy, Debug)]
+pub enum QualifiedRadvSampledLayout {
+    Gfx11 { layout: RadvSampledLayout, dimension: RadvSampledDimension, tiling: Gfx11SampledTiling },
+    Gfx11Bc { layout: RadvSampledLayout<RadvBcFormat> },
+    Gfx11Bc64KiB { layout: RadvSampledLayout<RadvBcFormat> },
+    Gfx11Depth { layout: RadvSampledLayout },
+    Gfx11UintUnorm { layout: RadvSampledLayout },
+    Gfx12 { layout: RadvSampledLayout, tiling: Gfx12Sampled2dTiling },
+    Gfx12Bc { layout: RadvSampledLayout<RadvBcFormat>, tiling: Gfx12Sampled2dTiling },
+    Gfx12Volume { layout: RadvSampledLayout, depth: u32 },
+    Gfx12Depth { layout: RadvSampledLayout },
+}
+
+/// Validate the actual view/allocation descriptors against the same expected
+/// layout the cache qualified. No title dimensions or source addresses are
+/// inferred from the descriptors themselves.
+pub fn validate_qualified_radv_sampled_view(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
+    expected: QualifiedRadvSampledLayout,
+) -> Option<u64> {
+    use QualifiedRadvSampledLayout::*;
+    match expected {
+        Gfx11 { layout, dimension, tiling } => validate_gfx11_radv_sampled_with_tiling(gfx, descriptor, allocation_descriptor, size, alignment, layout, dimension, tiling),
+        Gfx11Bc { layout } => validate_gfx11_radv_optimal_bc2d_sampled(gfx, descriptor, allocation_descriptor, size, alignment, layout),
+        Gfx11Bc64KiB { layout } => validate_gfx11_radv_optimal_bc2d_sampled_64k(gfx, descriptor, allocation_descriptor, size, alignment, layout),
+        Gfx11Depth { layout } => validate_gfx11_radv_depth_stencil_sampled(gfx, descriptor, allocation_descriptor, size, alignment, layout),
+        Gfx11UintUnorm { layout } => validate_gfx11_radv_uint_unorm_alias(gfx, descriptor, allocation_descriptor, size, alignment, layout),
+        Gfx12 { layout, tiling } if gfx.is_gfx12() => validate_gfx12_radv_sampled_2d(descriptor, allocation_descriptor, size, alignment, layout, tiling),
+        Gfx12Bc { layout, tiling } if gfx.is_gfx12() => validate_gfx12_radv_bc_sampled_2d(descriptor, allocation_descriptor, size, alignment, layout, tiling),
+        Gfx12Volume { layout, depth } if gfx.is_gfx12() => validate_gfx12_radv_sampled_3d(descriptor, allocation_descriptor, size, alignment, layout, depth),
+        Gfx12Depth { layout } if gfx.is_gfx12() => validate_gfx12_radv_depth_stencil_sampled(descriptor, allocation_descriptor, size, alignment, layout),
+        _ => None,
+    }
+}
+
+/// Relocate a sampled descriptor after repeating its computed cache-layout
+/// validation against the actual imported allocation size and alignment.
+/// Only the native allocation base is changed. The caller proves the new
+/// address belongs to that imported allocation and all cache ownership and
+/// compression qualifications remain valid through native retirement.
+pub fn relocate_qualified_radv_sampled_view(
+    gfx: GfxLevel, view: RadvImageView<'_>, expected: QualifiedRadvSampledLayout,
+) -> Option<[u32; 8]> {
+    validate_qualified_radv_sampled_view(gfx, view.descriptor, view.allocation_descriptor, view.size, view.alignment, expected)?;
+    relocate_radv_words(view, 256, radv_descriptor_words(view.descriptor)?, radv_descriptor_words(view.allocation_descriptor)?)
 }
 
 /// Relocate a verified actual RADV image view into the native VM, preserving
@@ -782,6 +1192,318 @@ mod tests {
         let volume = [0x01002000, 0x03910080, 0x00010002, 0xa1910fac, 7, 0x00400000, 0, 0];
         let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 9, height: 5, levels: 2, base_level: 0, level_count: 2, dst_sel: 0xfac };
         assert!(validate(volume, volume, 65536, layout, RadvSampledDimension::D3 { depth: 8 }).is_some());
+    }
+
+    #[test]
+    fn gfx12_rg32uint_storage_checks_computed_writable_footprint_and_pte_fields() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Actual gfx1201 stock/native full clear and writable lease proof.
+        let raw = [0x01002000, 0xc0600080, 0x0167c27f, 0x9030022c, 0, 0x00400000, 0x00348000, 0];
+        let size = 30_146_560;
+        assert_eq!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size, 65536, 2560, 1440), Some(0x800100200000));
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size - 65536, 65536, 2560, 1440).is_none());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size + 65536, 65536, 2560, 1440).is_none());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size, 65536, 2559, 1440).is_none());
+        let mut read_only = raw;
+        read_only[6] &= !(1 << 20);
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(read_only), size, 65536, 2560, 1440).is_none());
+        // Independent odd extent requires four complete 128x64 blocks.
+        let odd = [0x01002000, 0x00600080, 0x00100020, 0x9030022c, 0, 0x00400000, 0x00348000, 0];
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(odd), 4 * 65536, 65536, 129, 65).is_some());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(odd), 3 * 65536, 65536, 129, 65).is_none());
+        let raw_bytes = bytes(raw);
+        let view = RadvImageView { descriptor: &raw_bytes, allocation_descriptor: &raw_bytes, va: 0x123456780000, size, alignment: 65536 };
+        let mut relocated = raw;
+        relocated[0] = (view.va >> 8) as u32;
+        relocated[1] = (relocated[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx12_qualified_rg32uint_storage(GfxLevel::Gfx12, view, 2560, 1440), Some(relocated));
+        assert!(relocate_gfx12_qualified_rg32uint_storage(GfxLevel::Gfx11_5, view, 2560, 1440).is_none());
+    }
+
+    #[test]
+    fn qualified_sampled_relocation_rechecks_layout_and_preserves_view_fields() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let va = 0x123456780000;
+        let base = [0x01002000, 0xc1680080, 0x00b3c13f, 0x93b80204, 0, 0x00400000, 0, 0];
+        let mut sampled = base;
+        sampled[3] = 0x93b80924;
+        let layout = RadvSampledLayout { format: HostImageFormat::R32Float, width: 1280, height: 720, levels: 9, base_level: 0, level_count: 9, dst_sel: 0x924 };
+        let expected = QualifiedRadvSampledLayout::Gfx11 { layout, dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB };
+        let base_bytes = bytes(base);
+        let sampled_bytes = bytes(sampled);
+        let view = RadvImageView { descriptor: &sampled_bytes, allocation_descriptor: &base_bytes, va, size: 5_570_560, alignment: 65536 };
+        let mut relocated = sampled;
+        relocated[0] = (va >> 8) as u32;
+        relocated[1] = (relocated[1] & !0xff) | ((va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, expected), Some(relocated));
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx12, view, expected).is_none());
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, RadvImageView { va: va + 256, ..view }, expected).is_none());
+        let wrong = QualifiedRadvSampledLayout::Gfx11 { layout: RadvSampledLayout { width: 1279, ..layout }, dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB };
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, wrong).is_none());
+
+        let base = [0x01002000, 0xc0dcb080, 0x01ffc1ff, 0x90358fac, 0, 0x00400000, 0x00248000, 0];
+        let mut mip = base;
+        mip[1] |= 2 << 25;
+        mip[3] = 0x90310fac;
+        let base_bytes = bytes(base);
+        let mip_bytes = bytes(mip);
+        let layout = RadvSampledLayout { format: RadvBcFormat::Bc1Srgb, width: 2048, height: 2048, levels: 12, base_level: 2, level_count: 1, dst_sel: 0xfac };
+        let expected = QualifiedRadvSampledLayout::Gfx12Bc { layout, tiling: Gfx12Sampled2dTiling::Optimal64KiB };
+        let view = RadvImageView { descriptor: &mip_bytes, allocation_descriptor: &base_bytes, va, size: 2_818_048, alignment: 65536 };
+        let mut relocated = mip;
+        relocated[0] = (va >> 8) as u32;
+        relocated[1] = (relocated[1] & !0xff) | ((va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx12, view, expected), Some(relocated));
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, expected).is_none());
+        let mut compressed_write = mip;
+        compressed_write[6] |= 1 << 20;
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx12, RadvImageView { descriptor: &bytes(compressed_write), ..view }, expected).is_none());
+    }
+
+    #[test]
+    fn gfx11_uint_unorm_alias_validates_both_actual_formats() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, layout| validate_gfx11_radv_uint_unorm_alias(GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, 65536, layout);
+        // Actual stock/native physically qualified mutable-format allocations.
+        for (format, width, height, uint_word, unorm_word, extent, word3, size, dst_sel) in [
+            (HostImageFormat::R8Unorm, 3840, 2160, 0xc0500080, 0xc0100080, 0x021bc3bf, 0x93b00204, 8_847_360, 0x204),
+            (HostImageFormat::Rg8Unorm, 1920, 1080, 0xc1200080, 0xc0e00080, 0x010dc1df, 0x91b0022c, 4_718_592, 0x22c),
+        ] {
+            let base = [0x01002000, uint_word, extent, word3, 0, 0x00400000, 0, 0];
+            let mut view = base;
+            view[1] = unorm_word;
+            let layout = RadvSampledLayout { format, width, height, levels: 1, base_level: 0, level_count: 1, dst_sel };
+            assert_eq!(validate(view, base, size, layout), Some(0x800100200000));
+            assert!(validate(view, view, size, layout).is_none());
+            assert!(validate(base, base, size, layout).is_none());
+            let mut wrong = base;
+            wrong[0] += 256;
+            assert!(validate(view, wrong, size, layout).is_none());
+            wrong = base;
+            wrong[2] ^= 1;
+            assert!(validate(view, wrong, size, layout).is_none());
+            wrong = base;
+            wrong[6] = 1;
+            assert!(validate(view, wrong, size, layout).is_none());
+            assert!(validate(view, base, 65536, layout).is_none());
+        }
+        // Different dimensions and allocation size exercise computed admission.
+        let layout = RadvSampledLayout { format: HostImageFormat::Rg8Unorm, width: 129, height: 65, levels: 1, base_level: 0, level_count: 1, dst_sel: 0x22c };
+        let base = [0x01002000, 0x01200080, 0x00100020, 0x91b0022c, 0, 0x00400000, 0, 0];
+        let mut view = base;
+        view[1] = 0x00e00080;
+        assert!(validate(view, base, 65536, layout).is_some());
+        let mut wrong = view;
+        wrong[3] ^= 1 << 20;
+        assert!(validate(wrong, base, 65536, layout).is_none());
+    }
+
+    #[test]
+    fn gfx11_optimal_sampled_bc_layout_counts_blocks_across_mips() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, layout| validate_gfx11_radv_optimal_bc2d_sampled(GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, 4096, layout);
+        // Actual 8x8 three-level individual mip descriptors. The canonical
+        // full allocation descriptor has the same fields with last level 2.
+        for (format, word1, word3, dst_sel) in [
+            (RadvBcFormat::Bc1Srgb, 0xc6e20080, 0x91622fac, 0xfac),
+            (RadvBcFormat::Bc4Unorm, 0xc7320080, 0x93622204, 0x204),
+            (RadvBcFormat::Bc5Unorm, 0xc7520080, 0x9162222c, 0x22c),
+        ] {
+            let mip = [0x01000400, word1, 0x0001c001, word3, 0, 0x00400000, 0, 0];
+            let mut base = mip;
+            base[3] &= !(15 << 12);
+            let layout = RadvSampledLayout { format, width: 8, height: 8, levels: 3, base_level: 2, level_count: 1, dst_sel };
+            assert!(validate(mip, base, 4096, layout).is_some());
+            assert!(validate(base, base, 4096, layout).is_none());
+        }
+        // Odd dimensions force block rounding at the first level. The full
+        // logical BC7 chain occupies 8976 + 2048 + 512 bytes.
+        let layout = RadvSampledLayout { format: RadvBcFormat::Bc7Unorm, width: 129, height: 65, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
+        let base = [0x01000400, 0x07920080, 0x00100020, 0x91620fac, 0, 0x00400000, 0, 0];
+        assert!(validate(base, base, 12288, layout).is_some());
+        assert!(validate(base, base, 8192, layout).is_none());
+        let mut bad = base;
+        bad[3] = (bad[3] & !(31 << 20)) | (27 << 20);
+        assert!(validate(bad, bad, 12288, layout).is_none());
+    }
+
+    #[test]
+    fn gfx11_sampled_bc_64k_layout_uses_actual_full_view_and_mip_range() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        for (format, word1, word3, dst_sel, size) in [
+            (RadvBcFormat::Bc1Unorm, 0xc6db0080, 0x91ab0fac, 0xfac, 2_818_048),
+            (RadvBcFormat::Bc1Srgb, 0xc6eb0080, 0x91ab0fac, 0xfac, 2_818_048),
+            (RadvBcFormat::Bc4Unorm, 0xc73b0080, 0x93ab0204, 0x204, 2_818_048),
+            (RadvBcFormat::Bc7Unorm, 0xc79b0080, 0x91ab0fac, 0xfac, 5_636_096),
+            (RadvBcFormat::Bc7Srgb, 0xc7ab0080, 0x91ab0fac, 0xfac, 5_636_096),
+        ] {
+            let base = [0x01002000, word1, 0x01ffc1ff, word3, 0, 0x00400000, 0, 0];
+            let base_bytes = bytes(base);
+            for mip in [0, 3, 11] {
+                let mut sampled = base;
+                sampled[3] |= mip << 12;
+                let sampled_bytes = bytes(sampled);
+                let layout = RadvSampledLayout { format, width: 2048, height: 2048, levels: 12, base_level: mip, level_count: 12 - mip, dst_sel };
+                let expected = QualifiedRadvSampledLayout::Gfx11Bc64KiB { layout };
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 65536, expected).is_some());
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 4096, expected).is_none());
+                assert!(validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, &sampled_bytes, &base_bytes, size, 65536, QualifiedRadvSampledLayout::Gfx11Bc { layout }).is_none());
+                let va = 0x123456780000;
+                let view = RadvImageView { descriptor: &sampled_bytes, allocation_descriptor: &base_bytes, va, size, alignment: 65536 };
+                let mut relocated = sampled;
+                relocated[0] = (va >> 8) as u32;
+                relocated[1] = (relocated[1] & !0xff) | ((va >> 40) as u32 & 0xff);
+                assert_eq!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, expected), Some(relocated));
+            }
+        }
+        // A non-captured extent with independently computed BC block count.
+        let layout = RadvSampledLayout { format: RadvBcFormat::Bc7Unorm, width: 129, height: 65, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
+        let raw = [0x01002000, 0x07920080, 0x00100020, 0x91a20fac, 0, 0x00400000, 0, 0];
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(raw), &bytes(raw), 65536, 65536, layout).is_some());
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx12, &bytes(raw), &bytes(raw), 65536, 65536, layout).is_none());
+        let mut wrong = raw;
+        wrong[3] = (wrong[3] & !(31 << 20)) | (22 << 20);
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(wrong), &bytes(wrong), 65536, 65536, layout).is_none());
+        for (format, code, selectors) in [(RadvBcFormat::Bc3Unorm, 113, 0xfac), (RadvBcFormat::Bc5Unorm, 117, 0x22c)] {
+            let mut unqualified = raw;
+            unqualified[1] = (unqualified[1] & !(0xff << 20)) | (code << 20);
+            unqualified[3] = (unqualified[3] & !0xfff) | selectors;
+            let layout = RadvSampledLayout { format, dst_sel: selectors as u16, ..layout };
+            assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(unqualified), &bytes(unqualified), 65536, 65536, layout).is_none());
+        }
+    }
+
+    #[test]
+    fn gfx11_sampled_small_tiled_and_linear_layouts_use_qualified_driver_tiling() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, alignment, layout, dimension, tiling| validate_gfx11_radv_sampled_with_tiling(
+            GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, alignment, layout, dimension, tiling);
+        // Actual RG8 three mip views; canonical full allocation includes last mip 2.
+        let base = [0x01000400, 0xc0e20080, 0x0001c001, 0x9162022c, 0, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rg8Unorm, width: 8, height: 8, levels: 3, base_level: 0, level_count: 3, dst_sel: 0x22c };
+        let tiling = Gfx11SampledTiling::Optimal4KiB;
+        assert!(validate(base, base, 4096, 4096, layout, RadvSampledDimension::D2, tiling).is_some());
+        assert!(validate(base, base, 65536, 65536, layout, RadvSampledDimension::D2, Gfx11SampledTiling::Optimal64KiB).is_none());
+        // Actual qualified R32 storage-origin array layout, four layers.
+        let base = [0x01000400, 0xc1400080, 0x000fc00f, 0xd3600204, 3, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::R32Uint, width: 64, height: 64, levels: 1, base_level: 0, level_count: 1, dst_sel: 0x204 };
+        assert!(validate(base, base, 65536, 4096, layout, RadvSampledDimension::D2Array { layers: 4, base_layer: 0, layer_count: 4 }, tiling).is_some());
+        // Actual small RGBA8 volume, canonical full range descriptor.
+        let base = [0x01000400, 0xc2a20080, 0x0000c000, 0xa1520fac, 3, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba8Unorm, width: 4, height: 4, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
+        assert!(validate(base, base, 4096, 4096, layout, RadvSampledDimension::D3 { depth: 4 }, tiling).is_some());
+        // Actual tightly packed linear modifier zero RGBA16F allocation.
+        let base = [0x01002000, 0xc3900080, 0x0086c1df, 0x90000fac, 0, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 1920, height: 540, levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let tiling = Gfx11SampledTiling::Linear { row_pitch: 15360 };
+        assert!(validate(base, base, 8_294_400, 256, layout, RadvSampledDimension::D2, tiling).is_some());
+        assert!(validate(base, base, 8_294_400, 256, layout, RadvSampledDimension::D2, Gfx11SampledTiling::Linear { row_pitch: 15616 }).is_none());
+        assert!(validate(base, base, 8_294_144, 256, layout, RadvSampledDimension::D2, tiling).is_none());
+    }
+
+    #[test]
+    fn gfx11_depth_stencil_sampled_layout_computes_both_plane_extents() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, layout| validate_gfx11_radv_depth_stencil_sampled(GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, 65536, layout);
+        // Actual GFX1151 D32S8 dedicated OPAQUE depth-aspect allocation.
+        let base = [0x01002000, 0xc1600080, 0x0167c27f, 0x93800204, 0, 0x00400000, 0, 0];
+        let mut view = base;
+        view[3] = 0x93800924;
+        let layout = RadvSampledLayout { format: HostImageFormat::R32Float, width: 2560, height: 1440, levels: 1, base_level: 0, level_count: 1, dst_sel: 0x924 };
+        assert!(validate(view, base, 19_660_800, layout).is_some());
+        assert!(validate(view, base, 19_660_800 - 65536, layout).is_none());
+        assert!(validate(view, base, 19_660_800 + 65536, layout).is_none());
+        let mut bad = view;
+        bad[6] = 1 << 21;
+        assert!(validate(bad, base, 19_660_800, layout).is_none());
+        // A different size derives fifteen depth blocks and six stencil blocks.
+        let base = [0x01002000, 0xc1600080, 0x0059c09f, 0x93800204, 0, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { width: 640, height: 360, dst_sel: 0x204, ..layout };
+        assert!(validate(base, base, 21 * 65536, layout).is_some());
+        assert!(validate(base, base, 15 * 65536, layout).is_none());
+    }
+
+    #[test]
+    fn gfx12_sampled_2d_layout_preserves_read_compression_and_real_pitch() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, alignment, layout, tiling| validate_gfx12_radv_sampled_2d(
+            &bytes(view), &bytes(base), size, alignment, layout, tiling);
+        // Actual optimal GFX1201 RGBA16F sampled storage-origin allocation.
+        let optimal = [0x01002000, 0xc0720080, 0x00b3c13f, 0x90300fac, 0, 0x00400000, 0x00248000, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 1280, height: 720, levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let tiling = Gfx12Sampled2dTiling::Optimal64KiB;
+        assert!(validate(optimal, optimal, 7_864_320, 65536, layout, tiling).is_some());
+        for mask in [1 << 20, 1 << 21, 1 << 22, 1 << 15, 1 << 17] {
+            let mut bad = optimal;
+            bad[6] ^= mask;
+            assert!(validate(bad, bad, 7_864_320, 65536, layout, tiling).is_none());
+        }
+        let mut different = optimal;
+        different[6] ^= 1 << 18;
+        assert!(validate(different, different, 7_864_320, 65536, layout, tiling).is_some());
+        assert!(validate(different, optimal, 7_864_320, 65536, layout, tiling).is_none());
+        // Actual GFX1201 linear DMA_BUF allocation and driver pitch.
+        let linear = [0x01002000, 0xc0720080, 0x0086c1df, 0x90000fac, 0x77f, 0x00400000, 0x00208000, 0];
+        let layout = RadvSampledLayout { width: 1920, height: 540, ..layout };
+        let tiling = Gfx12Sampled2dTiling::Linear { row_pitch: 15360 };
+        assert!(validate(linear, linear, 8_294_400, 256, layout, tiling).is_some());
+        assert!(validate(linear, linear, 8_294_400, 256, layout, Gfx12Sampled2dTiling::Linear { row_pitch: 15352 }).is_none());
+        assert!(validate(linear, linear, 8_294_144, 256, layout, tiling).is_none());
+        // Independently sized 2D allocation with a padded linear pitch.
+        let padded = [0x01002000, 0x002c0080, 0x00048012, 0x92000204, 0x7f, 0x00400000, 0x00208000, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::R32Float, width: 73, height: 19, dst_sel: 0x204, ..layout };
+        assert!(validate(padded, padded, 19 * 512, 256, layout, Gfx12Sampled2dTiling::Linear { row_pitch: 512 }).is_some());
+    }
+
+    #[test]
+    fn gfx12_sampled_bc_layout_uses_actual_mip_range_and_block_footprint() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, layout| validate_gfx12_radv_bc_sampled_2d(
+            &bytes(view), &bytes(base), size, 65536, layout, Gfx12Sampled2dTiling::Optimal64KiB);
+        // Actual GFX1201 12-level BC1 sRGB material descriptor fields.
+        let base = [0x01002000, 0xc0dcb080, 0x01ffc1ff, 0x90358fac, 0, 0x00400000, 0x00248000, 0];
+        let layout = RadvSampledLayout { format: RadvBcFormat::Bc1Srgb, width: 2048, height: 2048, levels: 12, base_level: 0, level_count: 12, dst_sel: 0xfac };
+        assert!(validate(base, base, 2_818_048, layout).is_some());
+        let mut view = base;
+        view[1] |= 2 << 25;
+        view[3] = 0x90310fac;
+        let layout = RadvSampledLayout { base_level: 2, level_count: 1, ..layout };
+        assert!(validate(view, base, 2_818_048, layout).is_some());
+        assert!(validate(base, base, 2_818_048, layout).is_none());
+        assert!(validate(view, base, 1_048_576, layout).is_none());
+    }
+
+    #[test]
+    fn gfx12_sampled_volume_and_depth_layout_compare_full_allocation() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let volume = |view, base, size, layout, depth| validate_gfx12_radv_sampled_3d(
+            &bytes(view), &bytes(base), size, 256, layout, depth);
+        // Actual GFX1201 RGBA8 volume per-mip descriptor fields; canonical
+        // full base view spans all three allocated levels.
+        let base = [0x01000400, 0xc0542080, 0x0000c000, 0xa0010fac, 3, 0x00400000, 0x00208000, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba8Unorm, width: 4, height: 4, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
+        assert!(volume(base, base, 7168, layout, 4).is_some());
+        let mut mip = base;
+        mip[1] = 0xc4542080;
+        let layout = RadvSampledLayout { base_level: 2, level_count: 1, ..layout };
+        assert!(volume(mip, base, 7168, layout, 4).is_some());
+        assert!(volume(mip, base, 7168, layout, 3).is_none());
+        assert!(volume(mip, base, 256, layout, 4).is_none());
+        let mut cut = mip;
+        cut[4] |= 1 << 16;
+        assert!(volume(cut, base, 7168, layout, 4).is_none());
+        // Actual GFX1201 D32S8 depth-aspect allocation, both planes present.
+        let depth = |view, base, size, layout| validate_gfx12_radv_depth_stencil_sampled(
+            &bytes(view), &bytes(base), size, 65536, layout);
+        let base = [0x01002000, 0xc02c0080, 0x0167c27f, 0x92300204, 0, 0x00400000, 0x00208000, 0];
+        let mut view = base;
+        view[3] = 0x92300924;
+        let layout = RadvSampledLayout { format: HostImageFormat::R32Float, width: 2560, height: 1440, levels: 1, base_level: 0, level_count: 1, dst_sel: 0x924 };
+        assert!(depth(view, base, 19_660_800, layout).is_some());
+        assert!(depth(view, base, 19_660_800 - 65536, layout).is_none());
+        let base = [0x01002000, 0xc02c0080, 0x0059c09f, 0x92300204, 0, 0x00400000, 0x00208000, 0];
+        let layout = RadvSampledLayout { width: 640, height: 360, dst_sel: 0x204, ..layout };
+        assert!(depth(base, base, 21 * 65536, layout).is_some());
     }
 
     #[test]
