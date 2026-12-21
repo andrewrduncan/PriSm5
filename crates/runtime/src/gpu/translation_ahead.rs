@@ -297,7 +297,10 @@ pub(super) fn run() {
         add(UNKNOWN, 1);
         return;
     }
-    for (i, spec) in specs.into_iter().enumerate() {
+    // The latest records often already have stored output. Spend the two
+    // attempts on missing variants, including an older recorded shape.
+    let missing = specs.into_iter().filter(|s| shaders::needs_translation_ahead(hash, s)).take(2);
+    for (i, spec) in missing.enumerate() {
         if i > 0 && super::compile::foreground_pending() {
             break;
         }

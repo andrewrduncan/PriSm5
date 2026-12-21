@@ -489,14 +489,15 @@ fn load() {
 /// lines not read (cut short, damaged, unknown words), lines of other preparation rules].
 static EXACT: Mutex<Option<HashMap<(u64, u64), Spec>>> = Mutex::new(None);
 
-type AheadExact = HashMap<u64, [Option<u64>; 2]>;
+const AHEAD_EXACT_HISTORY: usize = 8;
+type AheadExact = HashMap<u64, [Option<u64>; AHEAD_EXACT_HISTORY]>;
 static AHEAD_EXACT: Mutex<Option<AheadExact>> = Mutex::new(None);
 
 fn note_ahead_spec(m: &mut AheadExact, code: u64, spec: u64) {
     let entry = m.entry(code).or_default();
-    if entry[0] != Some(spec) {
-        *entry = [Some(spec), entry[0]];
-    }
+    let last = entry.iter().position(|&old| old == Some(spec)).unwrap_or(entry.len() - 1);
+    entry[..=last].rotate_right(1);
+    entry[0] = Some(spec);
 }
 pub(crate) static EXACT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -650,7 +651,7 @@ pub(crate) fn exact_flush() {
     }
 }
 
-/// The last two distinct exact specs recorded for this code.
+/// Recent distinct exact specs recorded for this code, newest first.
 pub(super) fn translation_ahead_specs(hash: u64) -> Vec<Spec> {
     load();
     if !translation_ahead_known(hash) {

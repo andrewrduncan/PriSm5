@@ -6199,20 +6199,31 @@ fn translate_kept_for_use(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, pla
     )
 }
 
+fn missing_ahead_key(code: u64, spec: &Spec) -> Option<(u64, u64)> {
+    if data_waiter(code) || spec.code_base != 0 || super::trcache::translator_switch().is_some() {
+        return None;
+    }
+    let plan_key = code ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ plan_mode(code);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    let spec_hash = h.finish();
+    let key = (plan_key, spec_hash);
+    if super::translation_ahead::ready(key) || TRANSLATIONS.lock().as_ref().is_some_and(|m| m.contains_key(&key))
+        || super::trcache::written(plan_key, spec_hash) == Some(true)
+    {
+        return None;
+    }
+    Some(key)
+}
+
+pub(super) fn needs_translation_ahead(code: u64, spec: &Spec) -> bool {
+    missing_ahead_key(code, spec).is_some()
+}
+
 /// Speculative translation uses the live flight key but only publishes successful
 /// output to the bounded ready cache. The live path owns failures and bindings.
 pub(super) fn translate_ahead(addr: u64, code: u64, insts: &[rdna::Inst], key_spec: Spec, since: std::time::Instant, current: impl FnOnce() -> bool) -> Option<()> {
-    if data_waiter(code) || key_spec.code_base != 0 || super::trcache::translator_switch().is_some() {
-        return None;
-    }
-    let plan_key = code ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ plan_mode(code);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key_spec.hash(&mut h);
-    let spec_hash = h.finish();
-    let key = (plan_key, spec_hash);
-    if super::trcache::written(plan_key, spec_hash) == Some(true) || super::translation_ahead::ready(key) {
-        return None;
-    }
+    let key @ (plan_key, spec_hash) = missing_ahead_key(code, &key_spec)?;
     let (mine, flight) = enter_flight(&TRANSLATION_FLIGHTS, key, true);
     if !mine {
         return None;
