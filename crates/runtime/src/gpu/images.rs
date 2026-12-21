@@ -5985,7 +5985,7 @@ fn gfx11_bc_sample_layout(
     backing: &super::vk::image_export::SampledBacking, desc: &[u8], allocation: &[u8],
 ) -> Option<backend_amd::program::graphics::QualifiedRadvSampledLayout> {
     use backend_amd::device::GfxLevel;
-    use backend_amd::program::graphics::{QualifiedRadvSampledLayout, RadvSampledLayout, validate_gfx11_radv_optimal_bc2d_sampled};
+    use backend_amd::program::graphics::{QualifiedRadvSampledLayout, RadvSampledLayout, validate_qualified_radv_sampled_view};
     let key = sample.key;
     let (format, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
     if format != key.format || dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1 || flags != 0
@@ -5995,8 +5995,14 @@ fn gfx11_bc_sample_layout(
     let (format, channels) = native_bc_format(format)?;
     let layout = RadvSampledLayout { format, width: key.width, height: key.height, levels: key.levels,
         base_level, level_count, dst_sel: gfx11_host_dst_sel(swizzle, channels) };
-    validate_gfx11_radv_optimal_bc2d_sampled(GfxLevel::Gfx11_5, desc, allocation, backing.size, backing.alignment, layout)?;
-    Some(QualifiedRadvSampledLayout::Gfx11Bc { layout })
+    let mode = (u32::from_le_bytes(desc.get(12..16)?.try_into().ok()?) >> 20) & 31;
+    let expected = match mode {
+        22 => QualifiedRadvSampledLayout::Gfx11Bc { layout },
+        26 => QualifiedRadvSampledLayout::Gfx11Bc64KiB { layout },
+        _ => return None,
+    };
+    validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, desc, allocation, backing.size, backing.alignment, expected)?;
+    Some(expected)
 }
 
 #[cfg(target_os = "linux")]
@@ -7308,16 +7314,16 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             qualified_layout = Some(gfx11_tiled_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor, tiling)
                 .ok_or("sample GFX11 R/RG actual descriptor layout")?);
         }
-        if c.gfx11_image_export && matches!(sample.key.format,
-            hal::Format::BC1_RGBA_UNORM_BLOCK | hal::Format::BC1_RGBA_SRGB_BLOCK |
-            hal::Format::BC3_UNORM_BLOCK | hal::Format::BC3_SRGB_BLOCK |
-            hal::Format::BC4_UNORM_BLOCK | hal::Format::BC5_UNORM_BLOCK |
-            hal::Format::BC7_UNORM_BLOCK | hal::Format::BC7_SRGB_BLOCK)
+        if c.gfx11_image_export && native_bc_format(sample.key.format).is_some()
             && sample.key.layers == 1 && !sample.key.ty3d && !sample.key.cube
-            && sample.view_key.1 == hal::ViewDim::D2 && sampled_backings[index].modifier.is_none()
-            && (u32::from_le_bytes(desc.get(12..16).ok_or("sample descriptor mode")?.try_into().unwrap()) >> 20) & 31 == 22 {
-            qualified_layout = Some(gfx11_bc_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
-                .ok_or("sample GFX11 BC actual descriptor layout")?);
+            && sample.view_key.1 == hal::ViewDim::D2 && sampled_backings[index].modifier.is_none() {
+            let mode = (u32::from_le_bytes(desc.get(12..16).ok_or("sample descriptor mode")?.try_into().unwrap()) >> 20) & 31;
+            if mode == 22 || mode == 26 && matches!(sample.key.format,
+                hal::Format::BC1_RGBA_UNORM_BLOCK | hal::Format::BC1_RGBA_SRGB_BLOCK |
+                hal::Format::BC4_UNORM_BLOCK | hal::Format::BC7_UNORM_BLOCK | hal::Format::BC7_SRGB_BLOCK) {
+                qualified_layout = Some(gfx11_bc_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
+                    .ok_or("sample GFX11 BC actual descriptor layout")?);
+            }
         }
         if c.sampled_export_gfx12 && sample.depth.is_none() {
             qualified_layout = Some(gfx12_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
@@ -17440,6 +17446,15 @@ mod export_lease_tests {
             }
             lease
         }).expect("all captured material formats settled in the same draw");
+        use backend_amd::program::graphics::QualifiedRadvSampledLayout;
+        for view in &lease.sampled_views {
+            let mode = (u32::from_le_bytes(view.descriptor[12..16].try_into().unwrap()) >> 20) & 31;
+            match mode {
+                22 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc { .. }))),
+                26 => assert!(matches!(view.qualified_layout, Some(QualifiedRadvSampledLayout::Gfx11Bc64KiB { .. }))),
+                _ => panic!("unqualified BC material swizzle mode {mode}"),
+            }
+        }
         let allocations = lease.sampled_backings.len();
         let views: Vec<_> = lease.sampled_views.iter().map(|v| (v.backing, v.descriptor.clone(), v.allocation_descriptor.clone())).collect();
         unsafe { lease.cancel() }.unwrap();
