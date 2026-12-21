@@ -359,6 +359,65 @@ pub fn mapping_read_for(d: std::time::Duration) -> Option<MappingRead> {
     MEM.try_lock_for(d).map(MappingRead::new)
 }
 
+/// Counts mapping writers that had to wait for image handback, repeated
+/// mapping-generation changes, and bounded refusals. No wait on the default
+/// path when no image ticket is registered.
+#[cfg(target_os = "linux")]
+static IMAGE_MAPPING_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_wait_counts() -> [u64; 3] {
+    IMAGE_MAPPING_WAITS.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Take the memory-table lock for a fixed-range unmap, remap or protection
+/// change. The image completion ticket is polled under MEM, but waited on
+/// only after releasing MEM. Reacquire and repeat before allowing mutation.
+/// For dynamically selected mappings the caller must choose/revalidate the
+/// final operation's range with the returned guard, and repeat if it changed.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+    lock_image_mapping_write_with(ranges, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut guard = MEM.lock();
+    loop {
+        let generation = repage_seq();
+        let mut tickets = gpu_backend::TicketSet::default();
+        for &(base, size) in ranges {
+            for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
+        }
+        if tickets.tickets().is_empty() { return Ok(guard); }
+        drop(guard);
+        IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
+        for &ticket in tickets.tickets() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || wait(ticket, remaining) != gpu_backend::WaitResult::Complete {
+                IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+                return Err(MemError::Busy);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(next) = MEM.try_lock_for(remaining) else {
+            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+            return Err(MemError::Busy);
+        };
+        guard = next;
+        if repage_seq() != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
+        // Even a completed backend ticket may have raced a new lease or a
+        // remap before reacquisition. The registry query must be empty again.
+        if Instant::now() >= deadline {
+            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+            return Err(MemError::Busy);
+        }
+    }
+}
+
 /// Bounds of the non-reserved guest mapping containing this address, cached by generation.
 pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::vma_bounds(a, &MEM, &VM_OBSERVER)
