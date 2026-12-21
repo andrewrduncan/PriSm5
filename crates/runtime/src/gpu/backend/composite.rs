@@ -69,7 +69,8 @@ enum Side {
 /// as the program's until a per-class key is needed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decision {
-    Refused,
+    /// Not native: the reason's row in the refusal table.
+    Refused(usize),
     Unknown,
     /// Admitted, writing nothing.
     Clean,
@@ -79,8 +80,52 @@ enum Decision {
     ReadsUnknown,
 }
 
+/// One row of the refusal table (MAIN 01:15Z (4)): a reason with its addresses taken out.
+struct Refusal {
+    class: String,
+    programs: u64,
+    dispatches: u64,
+    /// The first program refused for it, with the reason in full.
+    first: String,
+}
+
+/// The reason without its addresses and numbers (`0x316b0030c: compute program 0x3089: 0x30: T#
+/// requires …` → `compute program: T# requires …`).
+fn reason_class(reason: &str) -> String {
+    let mut out = Vec::new();
+    for part in reason.split(": ") {
+        let words: Vec<&str> = part.split(' ').filter(|w| !(w.starts_with("0x") || w.parse::<i64>().is_ok())).collect();
+        if !words.is_empty() {
+            out.push(words.join(" "));
+        }
+    }
+    out.join(": ")
+}
+
+/// The name of a kind of work node the native backend does not run.
+fn op_kind(op: &Op) -> &'static str {
+    use guest_gpu::ir::{Dispatch, Draw};
+    match op {
+        Op::Draw(Draw::Indirect { .. } | Draw::IndirectMulti { .. }) => "indirect draw",
+        Op::Draw(_) => "draw",
+        Op::Dispatch(Dispatch::Indirect { .. }) => "indirect dispatch",
+        Op::Dispatch(_) => "dispatch",
+        Op::Frame(_) => "flip/frame",
+        Op::Memory(Memory::Write { .. }) => "memory write (register or fixed address)",
+        Op::Memory(_) => "memory copy/DMA/fill",
+        Op::Sync(_) => "sync (event with counters)",
+        Op::Release(_) => "release (data kind > 3)",
+        Op::Wait(_) => "wait (register)",
+        Op::Control(_) => "control",
+        Op::Unmodelled | Op::Unknown { .. } => "unmodelled packet",
+        _ => "other",
+    }
+}
+
 #[derive(Default)]
 struct Lane {
+    /// Work nodes by kind that stay on Vulkan because native has no route for them.
+    no_route: HashMap<&'static str, u64>,
     /// Routing decisions of this queue (its walker's lock only, ARCH-SPEC §15 routing cost).
     decisions: HashMap<(u64, u32, u32, u8), Decision>,
     next: u64,
@@ -120,13 +165,17 @@ pub struct Composite {
     counts: Counts,
     /// The first refusal reason of each kind, for the status line.
     first_refusal: Mutex<Option<String>>,
+    /// The refusal table, by reason class.
+    refusals: Mutex<Vec<Refusal>>,
+    /// Programs whose refusal was logged (once each, whatever queue).
+    logged: Mutex<std::collections::HashSet<(u64, u32, u32, u8)>>,
 }
 
 impl Composite {
     pub fn new(native: &'static dyn Routed, vulkan: &'static dyn Backend, stages: Stages) -> Self {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
-        Self { native, vulkan, stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None) }
+        Self { native, vulkan, stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -161,10 +210,7 @@ impl Composite {
                                 Ok(Access { writes: None, .. }) => Decision::Unknown,
                                 Ok(Access { writes: Some(w), .. }) if w.is_empty() => Decision::Clean,
                                 Ok(_) => Decision::Writes,
-                                Err(e) => {
-                                    self.first_refusal.lock().get_or_insert(e);
-                                    Decision::Refused
-                                }
+                                Err(e) => Decision::Refused(self.refusal(key, &e)),
                             };
                             lane.decisions.insert(key, d);
                             d
@@ -187,8 +233,9 @@ impl Composite {
                             self.counts.read_set_unknown.fetch_add(1, Relaxed);
                             Side::Vulkan
                         }
-                        Decision::Refused => {
+                        Decision::Refused(row) => {
                             self.counts.refused.fetch_add(1, Relaxed);
+                            self.refusals.lock()[row].dispatches += 1;
                             Side::Vulkan
                         }
                     }
@@ -196,7 +243,13 @@ impl Composite {
                 // (Flips stay with Vulkan, which presents.)
                 Op::Frame(Frame::Flip { .. }) => Side::Vulkan,
                 ref op if prev == Side::Native && Self::native_runs(op) => Side::Native,
-                _ => Side::Vulkan,
+                ref op if Self::native_runs(op) => Side::Vulkan,
+                ref op => {
+                    if self.stages == Stages::Compute {
+                        *lane.no_route.entry(op_kind(op)).or_default() += 1;
+                    }
+                    Side::Vulkan
+                }
             };
             match (side, w.node.op) {
                 (Side::Native, Op::Dispatch(_)) => self.counts.native_dispatches.fetch_add(1, Relaxed),
@@ -253,6 +306,53 @@ impl Composite {
         let receipts = self.vulkan.gpu_wrote(&ranges, self.native.as_backend(), &by);
         // (The receipt is the ticket of Vulkan's that is not the native one.)
         Ok((t, receipts.tickets().iter().copied().find(|r| *r != t)))
+    }
+
+    /// Notes a program's refusal in the table (and the log, once a program); its row.
+    fn refusal(&self, key: (u64, u32, u32, u8), reason: &str) -> usize {
+        self.first_refusal.lock().get_or_insert_with(|| reason.to_string());
+        if self.logged.lock().insert(key) {
+            crate::info!("native refusal: program {:#x} (rsrc1 {:#x} rsrc2 {:#x} wave{}): {reason}", key.0, key.1, key.2, key.3);
+        }
+        let class = reason_class(reason);
+        let mut rows = self.refusals.lock();
+        let row = match rows.iter().position(|r| r.class == class) {
+            Some(i) => i,
+            None => {
+                crate::info!("native refusal class {}: {class}", rows.len());
+                rows.push(Refusal { class, programs: 0, dispatches: 0, first: format!("{:#x}: {reason}", key.0) });
+                rows.len() - 1
+            }
+        };
+        rows[row].programs += 1;
+        row
+    }
+
+    /// The refusal table: reason classes by dispatches, then the work native has no route for.
+    fn table(&self, out: &mut String) {
+        use std::fmt::Write;
+        let mut rows: Vec<(u64, u64, String, String)> = self.refusals.lock().iter().map(|r| (r.dispatches, r.programs, r.class.clone(), r.first.clone())).collect();
+        let c = &self.counts;
+        for (name, n) in [("admitted, writes: Vulkan gpu_wrote missing", &c.gpu_wrote_missing), ("admitted, write set unknown", &c.write_set_unknown), ("admitted, read set unknown", &c.read_set_unknown)] {
+            let n = n.load(Relaxed);
+            if n > 0 {
+                rows.push((n, 0, name.to_string(), String::new()));
+            }
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let _ = writeln!(out, "    native refusal table (direct dispatches; programs are per queue):");
+        for (d, p, class, first) in &rows {
+            let _ = writeln!(out, "      {d:>9} dispatches {p:>4} programs  {class}{}", if first.is_empty() { String::new() } else { format!("  [first {first}]") });
+        }
+        let mut kinds: HashMap<&'static str, u64> = HashMap::new();
+        for lane in self.lanes.lock().values() {
+            for (k, n) in &lane.lock().no_route {
+                *kinds.entry(k).or_default() += n;
+            }
+        }
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(&a.1));
+        let _ = writeln!(out, "    work native has no route for (stays on Vulkan): {}", kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
     }
 
     /// Waits on the CPU for a piece of the other backend (counted).
@@ -481,6 +581,9 @@ impl Backend for Composite {
             n(&c.late_refusals),
             self.first_refusal.lock().as_deref().unwrap_or("none")
         );
+        if self.stages == Stages::Compute {
+            self.table(out);
+        }
         self.native.status(out);
         out.push('\n');
         self.vulkan.status(out);
@@ -594,6 +697,25 @@ mod tests {
         assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn refusals_are_classed_without_addresses() {
+        assert_eq!(reason_class("0x316b0030c: compute program 0x308956900: 0x30: T# requires a nontrivial host image layout"), "compute program: T# requires a nontrivial host image layout");
+        assert_eq!(reason_class("0x10: RELEASE_MEM data kind 5"), "RELEASE_MEM data kind");
+    }
+
+    #[test]
+    fn refusals_fill_the_table() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |i| i == 0);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        c.submit(QueueId(0), list());
+        c.submit(QueueId(0), list());
+        let mut s = String::new();
+        c.table(&mut s);
+        assert!(s.contains("        2 dispatches    1 programs  refused"), "{s}");
     }
 
     #[test]
