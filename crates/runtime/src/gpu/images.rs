@@ -15835,6 +15835,168 @@ mod export_lease_tests {
         assert_eq!(native_colour_layout(target).unwrap(), layout);
     }
 
+    /// Stock Vulkan rendering between two actual native draws on one exact
+    /// cache token, including full typed restores and independent stock bytes.
+    #[test]
+    #[ignore = "GPU: GFX1201 same exact RGBA16F target token; reviewed stock/native inputs; rig lock required"]
+    fn gfx1201_same_token_native_translated_native() {
+        use ash::vk;
+        use backend_amd::device::Device;
+        use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
+            gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}, Ib};
+        use backend_amd::queue::{Engine, GpuBuf, ImportedBuf, ImportedSyncobj, Queue};
+        use backend_amd::sync::{QueueId, TicketSet};
+        use backend_amd::vm::{VmManager, kernel::SectionFiles, table::Section};
+        use std::{os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, sync::Arc, time::Duration};
+
+        struct Inputs(OwnedFd);
+        impl SectionFiles for Inputs {
+            fn fd(&self, sec: Section) -> Option<RawFd> { (sec == Section(0)).then_some(self.0.as_raw_fd()) }
+            fn size(&self, _: Section) -> u64 { 2 << 20 }
+        }
+        let load = |name| std::fs::read(std::env::var(name).expect("pinned fixture file")).unwrap();
+        let es = load("DES8917_ES");
+        let ps = load("DES8917_PS");
+        let reference = load("DES8917_REF");
+        assert_eq!((es.len(), ps.len(), reference.len()), (280, 412, 1920 * 540 * 8));
+        prepare();
+        let surface = Surface { base: 0x7a20_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let _mapping = crate::mem::try_mapping_read().expect("fixture mapping exclusion");
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        native_colour_fill(target, [1.0, 2.0, 3.0, 4.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert!(original.chunks_exact(8).all(|p| p == [0, 60, 0, 64, 0, 66, 0, 68]));
+
+        // The exact previously validated lifted shaders and captured V# inputs.
+        let c = super::super::vk::ctx();
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drm)) };
+        let dev = Arc::new(Device::open(drm.render_minor).unwrap());
+        assert_eq!(dev.info.device_id, 0x7550);
+        let fd = unsafe { libc::memfd_create(c"gfx12-token-fixture".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let inputs = Arc::new(Inputs(unsafe { OwnedFd::from_raw_fd(fd) }));
+        assert_eq!(unsafe { libc::ftruncate(fd, 2 << 20) }, 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
+        let vm = VmManager::new(dev.clone(), inputs, (0x3_0000_0000, 0x800_0000_0000)).unwrap();
+        let data = [
+            (0x4c7f642a0u64, 0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+            (0x4c7f642f0, 0, "000000000000000000000000000000000000000000000000"),
+            (0x30ec7ff90, 0x10000, "0000803f000000000000000000000000"),
+        ];
+        vm.mapped(0x4c7f60000, 0x10000, Some((Section(0), 0)), || TicketSet::EMPTY);
+        vm.mapped(0x30ec70000, 0x10000, Some((Section(0), 0x10000)), || TicketSet::EMPTY);
+        for (va, off, hex) in data {
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+            assert_eq!(unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), (off + (va & 0xffff)) as i64) }, bytes.len() as isize);
+        }
+        let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+        code.write(0, &es);
+        code.write(es.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        code.write(0x2000, &ps);
+        code.write(0x2000 + ps.len() as u64, &[0, 0, 0x9f, 0xbf].repeat(64));
+        let ring = GpuBuf::new(&dev, GFX12_RING_BYTES, false, false).unwrap();
+        let mut ring_desc = attr_ring_descriptor(ring.va, 0xa80000);
+        code.write(0x80a0, &ring_desc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        ring_desc[1] |= 16 << 16;
+        let es_program = Program { va: code.va, rsrc1: 0x622c0083, rsrc2: 0x30018, user: vec![3354804896, 786436, 3072, 304044, 3354804976, 262148, 3072, 233388, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]] };
+        let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c0001, rsrc2: 8, user: vec![247988112, 1048579, 1, 319404] };
+        let mut guest = reemit::parse_regset(include_str!("../../../backend-amd/tests/data/des-2809-regset15.txt"), 15).unwrap();
+        guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+        let label = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+        let mut draw_native = |number: u64| -> Vec<u8> {
+            let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+            let prepared = (|| -> Result<_, String> {
+                if lease.backing.id != target.backing_id() || lease.backing.modifier() != Some(0) || lease.backing.size != reference.len() as u64 || lease.backing.offset != 0 {
+                    return Err("fixture linear colour backing changed".into());
+                }
+                let buffer = ImportedBuf::import(&dev, lease.backing.fd.as_raw_fd())?;
+                let sync = ImportedSyncobj::import(&dev, lease.ready.0.as_raw_fd())?;
+                let state = preallocated_state(&guest, ColorTarget { va: buffer.va, width: 1920, height: 540, layout: ColorLayout::Linear },
+                    &es_program, &ps_program, es.len() as u32, ps.len() as u32, 4)?;
+                Ok((buffer, sync, state))
+            })();
+            let (buffer, sync, state) = match prepared {
+                Ok(value) => value,
+                Err(error) => { unsafe { lease.cancel() }.unwrap(); panic!("{error}") }
+            };
+            let mut ib = Ib::new(true);
+            preamble_gfx12(&mut ib, code.va, code.va + 0x8000, ring.va);
+            ib.acquire_inv();
+            state.emit(&mut ib);
+            ib.draw_auto(4, 1);
+            flush_cb_gfx12(&mut ib);
+            ib.release(label.va, Some(number), false, true);
+            let ticket = vm.with_bo_list_plus(&[buffer.kms], || {}, |list| q.submit(&mut ib, &[(sync.handle, lease.ready.1)], list)).unwrap().unwrap();
+            assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap());
+            assert_eq!(label.read_u64(0), number);
+            assert!(dev.new_fault().is_none());
+            let completion = unsafe { OwnedFd::from_raw_fd(q.handle().export_fd().unwrap()) };
+            assert_eq!(native_wrote(lease, completion, ticket.seq).unwrap(), NativeWriteOutcome::Current);
+            native_colour_snapshot(target).unwrap()
+        };
+        let first = draw_native(1);
+        assert_eq!(first, reference);
+        native_colour_restore(target, &original).unwrap();
+
+        // Actual stock Vulkan graphics draw using the reference SPIR-V in
+        // the very same cached image, not a byte upload or a different image.
+        let vkd = &c.device;
+        let shader = |file| unsafe {
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(load(file))).unwrap();
+            vkd.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).unwrap()
+        };
+        let vs = shader("DES8917_STOCK_VERT");
+        let fs = shader("DES8917_STOCK_FRAG");
+        let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main")];
+        let layout = unsafe { vkd.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+        let formats = [vk::Format::R16G16B16A16_SFLOAT];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let viewport = [vk::Viewport { x: 0.0, y: 540.0, width: 1920.0, height: -540.0, min_depth: 0.0, max_depth: 1.0 }];
+        let full = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 1920, height: 540 } };
+        let scissors = [full];
+        let blend = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let pipe = unsafe { vkd.create_graphics_pipelines(vk::PipelineCache::null(), &[vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages).layout(layout).push_next(&mut rendering)
+            .vertex_input_state(&vk::PipelineVertexInputStateCreateInfo::default())
+            .input_assembly_state(&vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP))
+            .viewport_state(&vk::PipelineViewportStateCreateInfo::default().viewports(&viewport).scissors(&scissors))
+            .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0))
+            .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1))
+            .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend))], None) }.unwrap()[0];
+        let mut guard = native_colour_verify_guard(target).unwrap();
+        let im = guard.as_mut().unwrap();
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(formats[0]).subresource_range(range), None) }.unwrap();
+        im.one_shot(|cmd| unsafe {
+            let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[before], &[], &[]);
+            let attachments = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+            vkd.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(full).layer_count(1).color_attachments(&attachments));
+            vkd.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+            vkd.cmd_draw(cmd, 4, 1, 0, 0);
+            vkd.cmd_end_rendering(cmd);
+            let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
+            vkd.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        });
+        native_colour_verify_complete(target, im.map[&target.key].span).unwrap();
+        drop(guard);
+        unsafe { vkd.destroy_image_view(view, None); vkd.destroy_pipeline(pipe, None); vkd.destroy_pipeline_layout(layout, None); vkd.destroy_shader_module(vs, None); vkd.destroy_shader_module(fs, None); }
+        assert_eq!(native_colour_snapshot(target).unwrap(), reference);
+        native_colour_restore(target, &original).unwrap();
+        let second = draw_native(2);
+        assert_eq!(second, first);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), super::super::vk::image_export::ColourLayout::DrmModifier(0));
+        eprintln!("same exact backing {}: two native draws and intervening stock Vulkan draw all {} bytes identical, original restored", target.backing_id(), reference.len());
+    }
+
     #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_UPLOAD_BATCH=1; run under GPU lock"]
     fn guarded_mrt_and_depth_only_handoffs() {
