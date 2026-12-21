@@ -6575,21 +6575,23 @@ impl Cp {
         if super::native_cs::on() {
             super::native_cs::dispatch(self, initiator);
         }
-        // G4c: an admitted dispatch runs natively after the translated queue's earlier work
-        // completed; its declared write set is noted as GPU-written (stale CPU-side copies
-        // drop). Verify runs both and compares.
+        // G4c: an admitted dispatch of a trusted program runs natively after the translated
+        // queue's earlier work completed, with descriptors and buffers resolved from guest
+        // memory then; its declared write set is noted as GPU-written. A program is trusted
+        // after clean checks: the translated dispatch runs, then the native one over its
+        // result must change nothing (write-only buffers make a second run idempotent).
         #[cfg(target_os = "linux")]
-        let mut verify = None;
-        #[cfg(target_os = "linux")]
-        if super::native_cs::replace() && e.native_ok() && crate::native_vm::cs_native::wanted() {
-            if let Some(Ok(d)) = super::native_cs::prepare(self, groups, initiator) {
+        if super::native_cs::replace() && e.native_ok() && crate::native_vm::cs_native::wanted() && super::native_cs::admitted(self, initiator) {
+            use crate::native_vm::cs_native::{self, Trust};
+            let trust = cs_native::trust(super::native_cs::code_base(self));
+            if trust != Trust::Banned {
+                if trust == Trust::Checking {
+                    e.dispatch(self, groups, initiator);
+                }
                 e.flush();
-                // GPU-written data still in video-memory homes goes back to guest memory first
-                // (the native dispatch reads and writes the guest pages).
-                let all: Vec<(u64, u64)> = d.writes.iter().chain(&d.reads).copied().collect();
-                e.sync_for(&all, 1);
-                match crate::native_vm::cs_native::run(&d) {
-                    Ok(None) => {
+                if let Some(d) = super::native_cs::prepare_synced(self, &mut e, groups, initiator) {
+                    let r = if trust == Trust::Checking { cs_native::check(&d).map(|_| false) } else { cs_native::run(&d).map(|_| true) };
+                    if let Ok(true) = r {
                         for &(a, n) in &d.writes {
                             e.note_write(a, n);
                             // Homes over the range take the new guest bytes before their next use.
@@ -6602,25 +6604,20 @@ impl Cp {
                             }
                             super::resident::gpu_wrote(&r);
                         }
+                    }
+                    if trust == Trust::Checking || matches!(r, Ok(true)) {
                         self.exec = Some(e);
                         self.split_if_due();
                         return;
                     }
-                    Ok(Some(v)) => verify = Some(v),
-                    Err(_) => {}
+                } else if trust == Trust::Checking {
+                    self.exec = Some(e);
+                    self.split_if_due();
+                    return;
                 }
             }
         }
         e.dispatch(self, groups, initiator);
-        #[cfg(target_os = "linux")]
-        if let Some(v) = verify {
-            e.flush();
-            let homed = v.ranges().iter().any(|&(a, n)| super::homes::overlaps(a, n));
-            let stale = super::homes::any_stale(v.ranges());
-            e.sync_for(v.ranges(), 1);
-            let stale_after = super::homes::any_stale(v.ranges());
-            v.compare_noting(&format!("homes: overlap {homed}, stale {stale} -> {stale_after}"));
-        }
         self.exec = Some(e);
         self.split_if_due();
     }

@@ -4,9 +4,12 @@
 //! declared write set as GPU-written afterwards. The program is prepared with the dispatch's
 //! descriptor snapshots (the program store keys the listing they produce).
 //!
-//! `DS_NATIVE_COMPUTE_VERIFY=N` (with `_EVERY=K`): every K-th dispatch of a program, up to N
-//! per program, keeps the native result, restores the write set and lets the translated
-//! dispatch run too; the caller then compares the two (`Verify::compare`).
+//! Trust (ARCH-SPEC §15 (2) plus a runtime proof): a program is replaced only after
+//! `DS_NATIVE_COMPUTE_CHECKS` (default 3) clean checks. A check runs the translated dispatch,
+//! then the native one over its result: with write-only buffers a second run writes the same
+//! bytes, so any byte the native run changes is a mismatch, and bans the program. Programs
+//! whose written buffers are also read are never checked, so never trusted.
+//! `DS_NATIVE_COMPUTE_CHECKS=0` trusts every admitted program (diagnosis only).
 
 use super::*;
 use crate::gpu::native_cs::CsIn;
@@ -30,27 +33,16 @@ struct Cs {
     used: u64,
     /// (program, descriptor words) hash -> placed (va, vgprs), or why it cannot run.
     programs: HashMap<u64, Result<(u64, u32), String>>,
-    verified: HashMap<u64, u32>,
     done: u64,
 }
 
 static CS: Mutex<Option<Cs>> = Mutex::new(None);
 static STOPPED: AtomicBool = AtomicBool::new(false);
-/// Replaced, refused, verified dispatches, verify mismatches, native µs total.
+/// Replaced, refused, checked dispatches, failed checks, native µs total.
 pub static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
-fn verify_n() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_u32("DS_NATIVE_COMPUTE_VERIFY", 0))
-}
-
-fn verify_every() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_u32("DS_NATIVE_COMPUTE_VERIFY_EVERY", 1).max(1))
 }
 
 fn replace_max() -> u64 {
@@ -62,88 +54,63 @@ pub fn wanted() -> bool {
     !STOPPED.load(Relaxed) && matches!(MIRROR.get(), Some(Some(_))) && COUNTS[0].load(Relaxed) < replace_max()
 }
 
-/// A verified dispatch's native result: the caller runs the translated dispatch, waits for
-/// it, then calls `compare`.
-pub struct Verify {
-    native: GpuBuf,
-    pre: GpuBuf,
-    ranges: Vec<(u64, u64)>,
-    code_base: u64,
-    /// Mismatch dump: guest code and a description of the dispatch.
-    words: std::sync::Arc<Vec<u32>>,
-    about: String,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trust {
+    Checking,
+    Trusted,
+    Banned,
 }
 
-impl Verify {
-    pub fn ranges(&self) -> &[(u64, u64)] {
-        &self.ranges
-    }
+fn checks() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_u32("DS_NATIVE_COMPUTE_CHECKS", 3))
+}
 
-    pub fn compare(self) {
-        self.compare_noting("")
-    }
+/// Per program: clean checks so far, or banned.
+static TRUST: Mutex<Option<HashMap<u64, Result<u32, String>>>> = Mutex::new(None);
 
-    pub fn compare_noting(self, note: &str) {
-        let mut at = 0u64;
-        let (mut differ, mut total, mut first) = (0u64, 0u64, None);
-        // Differing bytes: native left the old value / translated left it / both changed it.
-        let mut classes = [0u64; 3];
-        for &(va, n) in &self.ranges {
-            let mut native = vec![0u8; n as usize];
-            self.native.read(at, &mut native);
-            let mut pre = vec![0u8; n as usize];
-            self.pre.read(at, &mut pre);
-            // SAFETY: guest memory the caller found readable when the dispatch was admitted;
-            // the translated dispatch completed.
-            let guest = unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) };
-            for (k, (a, b)) in native.iter().zip(guest).enumerate() {
-                if a != b {
-                    differ += 1;
-                    classes[if *a == pre[k] { 0 } else if *b == pre[k] { 1 } else { 2 }] += 1;
-                    first.get_or_insert((va + k as u64, *a, *b));
-                }
+pub fn trust(code_base: u64) -> Trust {
+    let n = checks();
+    if n == 0 {
+        return Trust::Trusted;
+    }
+    match TRUST.lock().get_or_insert_with(Default::default).get(&code_base) {
+        Some(Err(_)) => Trust::Banned,
+        Some(Ok(k)) if *k >= n => Trust::Trusted,
+        _ => Trust::Checking,
+    }
+}
+
+fn record(code_base: u64, outcome: Result<(), String>) {
+    let mut g = TRUST.lock();
+    let e = g.get_or_insert_with(Default::default).entry(code_base).or_insert(Ok(0));
+    let msg = match (&mut *e, outcome) {
+        (Err(_), _) => return,
+        (Ok(k), Ok(())) => {
+            *k += 1;
+            if *k != checks() {
+                return;
             }
-            total += n;
-            at += n.next_multiple_of(256);
+            format!("trusted after {k} clean checks")
         }
-        COUNTS[2].fetch_add(1, Relaxed);
-        if differ != 0 {
-            COUNTS[3].fetch_add(1, Relaxed);
+        (_, Err(why)) => {
+            let m = format!("banned: {why}");
+            *e = Err(why);
+            m
         }
-        if differ != 0 {
-            if let Ok(dir) = std::env::var("DS_NATIVE_COMPUTE_DUMP") {
-                let _ = std::fs::create_dir_all(&dir);
-                let bytes: Vec<u8> = self.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(format!("{dir}/cs-{:x}.bin", self.code_base), bytes);
-                let mut diff = String::new();
-                let mut at = 0u64;
-                for &(va, n) in &self.ranges {
-                    let mut native = vec![0u8; n as usize];
-                    self.native.read(at, &mut native);
-                    let mut pre = vec![0u8; n as usize];
-                    self.pre.read(at, &mut pre);
-                    let guest = unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) };
-                    let mut shown = 0;
-                    for k in (0..n as usize).step_by(4) {
-                        let w = |b: &[u8]| u32::from_le_bytes(b[k..(k + 4).min(b.len())].try_into().unwrap_or([0; 4]));
-                        if k + 4 <= n as usize && w(&native) != w(guest) && shown < 24 {
-                            diff += &format!("  {:#x} (+{k:#x}): pre {:#010x} native {:#010x} translated {:#010x}\n", va + k as u64, w(&pre), w(&native), w(guest));
-                            shown += 1;
-                        }
-                    }
-                    at += n.next_multiple_of(256);
-                }
-                let _ = std::fs::write(format!("{dir}/cs-{:x}.txt", self.code_base), format!("{}\n{diff}", self.about));
-            }
-        }
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        let n = LOGGED.fetch_add(1, Relaxed) + 1;
-        if differ != 0 || n <= 32 || n.is_power_of_two() {
-            match first {
-                None => crate::info!("native compute verify: program {:#x}: {total} bytes in {} ranges, all equal", self.code_base, self.ranges.len()),
-                Some((va, a, b)) => crate::info!("native compute verify: program {:#x}: {differ} of {total} bytes differ in {} ranges, first at {va:#x} (native {a:#04x}, translated {b:#04x}); only translated changed {}, only native changed {}, both {} {note}", self.code_base, self.ranges.len(), classes[0], classes[1], classes[2]),
-            }
-        }
+    };
+    crate::info!("native compute check: program {code_base:#x} {msg}");
+}
+
+/// A dispatch that stays translated for `why` (counted, logged per reason).
+pub fn refused(code_base: u64, why: &str) {
+    COUNTS[1].fetch_add(1, Relaxed);
+    static N: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    let mut g = N.lock();
+    let c = g.get_or_insert_with(Default::default).entry(why.to_string()).or_insert(0);
+    *c += 1;
+    if *c <= 2 || c.is_power_of_two() {
+        crate::info!("native compute replace: translated instead ({}x): program {code_base:#x}: {why}", *c);
     }
 }
 
@@ -202,13 +169,12 @@ fn program(cs: &mut Cs, m: &Mirror, d: &CsIn) -> Result<(u64, u32), String> {
     r
 }
 
-/// Runs `d` natively. Ok(None): replaced. Ok(Some(v)): verify, the translated dispatch must
-/// run too, then `v.compare()`. Err: the translated dispatch runs instead (a message starting
-/// with STOP stops further replacement).
-pub fn run(d: &CsIn) -> Result<Option<Verify>, String> {
+/// Runs `d` natively in place of the translated dispatch. Err: the translated dispatch runs
+/// instead (a message starting with STOP stops further replacement).
+pub fn run(d: &CsIn) -> Result<(), String> {
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
     let t0 = Instant::now();
-    let r = run_inner(m, d);
+    let r = run_inner(m, d, false).map(|_| ());
     match &r {
         Ok(_) => {
             COUNTS[0].fetch_add(1, Relaxed);
@@ -220,20 +186,14 @@ pub fn run(d: &CsIn) -> Result<Option<Verify>, String> {
                 STOPPED.store(true, Relaxed);
                 crate::error!("native compute replace stopped: {e}");
             } else {
-                static N: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-                let mut g = N.lock();
-                let c = g.get_or_insert_with(Default::default).entry(e.clone()).or_insert(0);
-                *c += 1;
-                if *c <= 2 || c.is_power_of_two() {
-                    crate::info!("native compute replace: translated instead ({}x): program {:#x}: {e}", *c, d.code_base);
-                }
+                refused(d.code_base, e);
             }
         }
     }
     let n = COUNTS[0].load(Relaxed);
     if r.is_ok() && (n <= 4 || n.is_power_of_two()) {
         crate::info!(
-            "native compute replace: {n} replaced, {} refused, {} verified ({} differ), {:.1} us mean native path; last program {:#x} groups {:?} threads {:?}, writes {:x?}",
+            "native compute replace: {n} replaced, {} refused, {} checked ({} banned), {:.1} us mean native path; last program {:#x} groups {:?} threads {:?}, writes {:x?}",
             COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed), COUNTS[3].load(Relaxed),
             COUNTS[4].load(Relaxed) as f64 / n.max(1) as f64, d.code_base, d.groups, d.threads, d.writes
         );
@@ -241,12 +201,112 @@ pub fn run(d: &CsIn) -> Result<Option<Verify>, String> {
     r
 }
 
-fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
+/// A check, after the translated dispatch completed: the native dispatch over its result must
+/// change no byte of the write set. Records the outcome for the program's trust.
+pub fn check(d: &CsIn) -> Result<(), String> {
+    let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
+    if d.rmw {
+        record(d.code_base, Err("written buffers are also read: not checkable".into()));
+        return Err("not checkable".into());
+    }
+    match run_inner(m, d, true) {
+        Ok(Some((before, after))) => {
+            COUNTS[2].fetch_add(1, Relaxed);
+            let mut at = 0u64;
+            let (mut differ, mut first) = (0u64, None);
+            for &(va, n) in &d.writes {
+                let mut a = vec![0u8; n as usize];
+                let mut b = vec![0u8; n as usize];
+                before.read(at, &mut a);
+                after.read(at, &mut b);
+                for k in 0..n as usize {
+                    if a[k] != b[k] {
+                        differ += 1;
+                        first.get_or_insert((va + k as u64, a[k], b[k]));
+                    }
+                }
+                at += n.next_multiple_of(256);
+            }
+            match first {
+                None => {
+                    record(d.code_base, Ok(()));
+                    Ok(())
+                }
+                Some((va, t, nat)) => {
+                    COUNTS[3].fetch_add(1, Relaxed);
+                    let why = format!("{differ} bytes changed by the native run, first at {va:#x} (translated {t:#04x}, native {nat:#04x})");
+                    if let Ok(dir) = std::env::var("DS_NATIVE_COMPUTE_DUMP") {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let bytes: Vec<u8> = d.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let _ = std::fs::write(format!("{dir}/cs-{:x}.bin", d.code_base), bytes);
+                        let _ = std::fs::write(format!("{dir}/cs-{:x}.txt", d.code_base), format!("program {:#x} rsrc1 {:#x} rsrc2 {:#x} wave{} groups {:?} threads {:?}\nuser {:x?}\nV#s {:x?}\nwrites {:x?}\nreads {:x?}\ndescriptor words {:x?}\n{why}\n", d.code_base, d.rsrc1, d.rsrc2, d.wave, d.groups, d.threads, d.user, d.buffers, d.writes, d.reads, d.desc_reads));
+                    }
+                    // Put the translated bytes back where the native run changed them.
+                    restore(m, d, &before, &after);
+                    record(d.code_base, Err(why.clone()));
+                    Err(why)
+                }
+            }
+        }
+        Ok(None) => Err("no check buffers".into()),
+        Err(e) => {
+            if e.starts_with("STOP") {
+                STOPPED.store(true, Relaxed);
+                crate::error!("native compute replace stopped: {e}");
+            } else {
+                refused(d.code_base, &e);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Copies the translated result back over the spans the native run changed (only those: other
+/// queues may write other parts of a pool).
+fn restore(m: &Mirror, d: &CsIn, before: &GpuBuf, after: &GpuBuf) {
+    let gfx12 = m.dev.info.gfx.is_some_and(|g| g.is_gfx12());
+    let mut ib = Ib::new(gfx12);
+    let mut at = 0u64;
+    for &(va, n) in &d.writes {
+        let mut a = vec![0u8; n as usize];
+        let mut b = vec![0u8; n as usize];
+        before.read(at, &mut a);
+        after.read(at, &mut b);
+        let mut k = 0usize;
+        while k < n as usize {
+            if a[k] == b[k] {
+                k += 1;
+                continue;
+            }
+            let s = k;
+            while k < n as usize && a[k] != b[k] {
+                k += 1;
+            }
+            ib.dma_copy(before.va + at + s as u64, va + s as u64, (k - s) as u64);
+        }
+        at += n.next_multiple_of(256);
+    }
+    let mut g = CS.lock();
+    let Some(cs) = g.as_mut() else { return };
+    cs.done += 1;
+    let n = cs.done;
+    ib.release(cs.label.va, Some(n), true, true);
+    let next = cs.q.submitted() + 1;
+    let ok = m.vm.with_bo_list(|| check::E2_SUBMITTED.store(next, std::sync::atomic::Ordering::Release), |l| cs.q.submit(&mut ib, &[], l)).ok().and_then(|r| r.ok()).is_some_and(|t| cs.q.wait(t.seq, Duration::from_secs(2)).unwrap_or(false));
+    if !ok || cs.label.read_u64(0) != n {
+        STOPPED.store(true, Relaxed);
+        crate::error!("native compute replace stopped: check restore did not complete");
+    }
+}
+
+/// Runs `d` natively; with `check`, the write set is copied before and after the dispatch and
+/// those two copies are returned.
+fn run_inner(m: &Mirror, d: &CsIn, check: bool) -> Result<Option<(GpuBuf, GpuBuf)>, String> {
     let mut g = CS.lock();
     if g.is_none() {
         let q = Queue::new(&m.dev, check::E2_QUEUE, Engine::Compute { ring: 0 })?;
         let _ = check::E2_HANDLE.set(q.handle());
-        *g = Some(Cs { q, label: GpuBuf::new(&m.dev, 4096, false, false)?, blocks: Vec::new(), used: 0, programs: HashMap::new(), verified: HashMap::new(), done: 0 });
+        *g = Some(Cs { q, label: GpuBuf::new(&m.dev, 4096, false, false)?, blocks: Vec::new(), used: 0, programs: HashMap::new(), done: 0 });
     }
     let cs = g.as_mut().unwrap();
     if let Some(why) = crate::gpu::images::native_buffers_alias_images(&d.writes, &d.reads) {
@@ -260,14 +320,11 @@ fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
             return Err("buffer range not mirrored".into());
         }
     }
-    let verify = verify_n() > 0 && {
-        let c = cs.verified.entry(d.code_base).or_insert(0);
-        *c += 1;
-        let k = verify_every();
-        *c % k == 0 && *c / k <= verify_n()
-    };
     let wbytes: u64 = d.writes.iter().map(|w| w.1.next_multiple_of(256)).sum();
-    let scratch = if verify && wbytes <= 64 << 20 {
+    let scratch = if check {
+        if wbytes > 64 << 20 {
+            return Err("write set over 64 MiB: not checkable".into());
+        }
         Some((GpuBuf::new(&m.dev, wbytes.max(4096), false, false)?, GpuBuf::new(&m.dev, wbytes.max(4096), false, false)?))
     } else {
         None
@@ -297,12 +354,11 @@ fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
     }
     ib.dispatch(&disp);
     ib.cs_partial_flush();
-    if let Some((save, native)) = &scratch {
+    if let Some((_, after)) = &scratch {
         ib.acquire_inv();
         let mut at = 0;
         for &(va, n) in &d.writes {
-            ib.dma_copy(va, native.va + at, n);
-            ib.dma_copy(save.va + at, va, n);
+            ib.dma_copy(va, after.va + at, n);
             at += n.next_multiple_of(256);
         }
     }
@@ -323,5 +379,6 @@ fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
         return Err("STOP end label missing".into());
     }
     drop(mapping);
-    Ok(scratch.map(|(pre, native)| Verify { native, pre, ranges: d.writes.clone(), code_base: d.code_base, words: d.words.clone(), about: format!("program {:#x} rsrc1 {:#x} rsrc2 {:#x} wave{} groups {:?} threads {:?} initiator {:#x}\nuser {:x?}\nV#s {:x?}\nwrites {:x?}\nreads {:x?}", d.code_base, d.rsrc1, d.rsrc2, d.wave, d.groups, d.threads, d.initiator, d.user, d.buffers, d.writes, d.reads) }))
+    Ok(scratch)
 }
+

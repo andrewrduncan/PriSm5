@@ -36,6 +36,88 @@ pub struct CsIn {
     /// Byte ranges written (the write set) and read.
     pub writes: Vec<(u64, u64)>,
     pub reads: Vec<(u64, u64)>,
+    /// Guest words the descriptors were resolved from (pointer chains, descriptor tables).
+    pub desc_reads: Vec<(u64, u64)>,
+    /// A written buffer is also read, or overlaps a read range or descriptor words: a second
+    /// run is not idempotent, so the program cannot be checked after the translated dispatch.
+    pub rmw: bool,
+}
+
+fn overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|&(x, n)| b.iter().any(|&(y, m)| x < y + m && y < x + n))
+}
+
+pub fn code_base(cp: &Cp) -> u64 {
+    let sh = |a: u32| cp.reg(Space::Sh, (a - 0xB000) / 4);
+    (sh(0xB830) as u64) << 8 | (sh(0xB834) as u64 & 0xFF) << 40
+}
+
+/// Whether the census admitted the dispatch's program class.
+pub fn admitted(cp: &Cp, initiator: u32) -> bool {
+    let sh = |a: u32| cp.reg(Space::Sh, (a - 0xB000) / 4);
+    let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
+    let g = CENSUS.lock();
+    g.as_ref().is_some_and(|c| matches!(c.verdicts.get(&(code_base(cp), sh(0xB848), sh(0xB84C), wave)), Some(Ok(()))))
+}
+
+/// After the translated queue's flush: resolves the dispatch, writes back video-memory homes
+/// over every range it reads or writes and every descriptor word, and resolves it again; the
+/// two must agree (None: the translated dispatch runs, counted as a refusal).
+pub fn prepare_synced(cp: &Cp, e: &mut super::exec::Exec, groups: [u32; 3], initiator: u32) -> Option<CsIn> {
+    let first = match prepare(cp, groups, initiator)? {
+        Ok(d) => d,
+        Err(why) => {
+            crate::native_vm::cs_native::refused(code_base(cp), why);
+            return None;
+        }
+    };
+    let all: Vec<(u64, u64)> = first.writes.iter().chain(&first.reads).chain(&first.desc_reads).copied().collect();
+    e.sync_for(&all, 1);
+    let d = prepare(cp, groups, initiator)?.ok()?;
+    if d.buffers != first.buffers || d.desc_reads != first.desc_reads {
+        crate::native_vm::cs_native::refused(d.code_base, "descriptors changed when homes were written back");
+        return None;
+    }
+    Some(d)
+}
+
+fn read_u32(a: u64, reads: &mut Vec<(u64, u64)>) -> Option<u32> {
+    if a & 3 != 0 || !super::cp::guest_readable(a, 4) {
+        return None;
+    }
+    reads.push((a, 4));
+    let mut w = [unsafe { std::ptr::read_volatile(a as *const u32) }];
+    super::forward::overlay(a, &mut w);
+    Some(w[0])
+}
+
+fn ptr(p: &rdna::analysis::Ptr, user: &[u32], code_base: u64, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
+    use rdna::analysis::Ptr;
+    let u = |i: u16| user.get(i as usize).copied();
+    match p {
+        Ptr::User(i) => Some(u(*i)? as u64 | (u(*i + 1)? as u64) << 32),
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
+            let b = ptr(inner, user, code_base, reads)? + *off as u64;
+            let v = read_u32(b, reads)? as u64 | (read_u32(b + 4, reads)? as u64) << 32;
+            Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
+        }
+        Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
+        Ptr::Pc(o) => Some(code_base + o),
+    }
+}
+
+fn word(p: &Prov, user: &[u32], code_base: u64, reads: &mut Vec<(u64, u64)>) -> Option<u32> {
+    match p {
+        Prov::Const(c) => Some(*c),
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Mem(q, off) => {
+            let b = ptr(q, user, code_base, reads)?;
+            read_u32(b + *off as u64, reads)
+        }
+        Prov::PtrLo(q, b) => Some((ptr(q, user, code_base, reads)? + *b as u64) as u32),
+        Prov::PtrHi(q, b) => Some(((ptr(q, user, code_base, reads)? + *b as u64) >> 32) as u32),
+        _ => None,
+    }
 }
 
 /// The largest buffer range a replaced dispatch may declare.
@@ -103,12 +185,14 @@ fn prepare_admitted(cp: &Cp, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, g
     let plan = ComputePlan::new(&words, ComputeLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11 }).map_err(|_| "plan")?;
     let resources = &plan.resources().resources;
     let mut buffers = vec![None; resources.len()];
-    let (mut writes, mut reads) = (Vec::new(), Vec::new());
+    let (mut writes, mut reads, mut desc_reads) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rmw = false;
     for (i, r) in resources.iter().enumerate() {
         if r.kind != ResKind::Buffer {
             return Err("not a buffer");
         }
-        let d: Vec<u32> = r.dwords.iter().map(|p| super::native_gfx::word(p, &user, code_base)).collect::<Option<_>>().ok_or("V# not resolvable")?;
+        rmw |= r.written && r.read;
+        let d: Vec<u32> = r.dwords.iter().map(|p| word(p, &user, code_base, &mut desc_reads)).collect::<Option<_>>().ok_or("V# not resolvable")?;
         let v: [u32; 4] = d.try_into().map_err(|_| "V# size")?;
         let range = vsharp_range(&v)?;
         if !super::cp::guest_readable(range.0, range.1) {
@@ -122,7 +206,13 @@ fn prepare_admitted(cp: &Cp, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, g
         buffers[i] = Some(v);
     }
     let threads = [sh(0xB81C), sh(0xB820), sh(0xB824)];
-    Ok(CsIn { code_base, rsrc1, rsrc2, wave, words, user, buffers, threads, groups, initiator, writes, reads })
+    desc_reads.sort_unstable();
+    desc_reads.dedup();
+    if overlap(&writes, &desc_reads) {
+        return Err("writes over its own descriptor words");
+    }
+    rmw |= overlap(&writes, &reads);
+    Ok(CsIn { code_base, rsrc1, rsrc2, wave, words, user, buffers, threads, groups, initiator, writes, reads, desc_reads, rmw })
 }
 
 static WORDS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<Vec<u32>>>>> = parking_lot::Mutex::new(None);
