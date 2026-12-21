@@ -1049,7 +1049,8 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let spans: Vec<(u64, u64)> = want.iter().map(|&(_, base, span, ..)| (base, span)).collect();
     // SAFETY: as replace_run: CP sealed or flushed the earlier Vulkan work and the mapping
     // guard excludes remaps through the handback.
-    let lease = unsafe { images::export_draw_targets_why(&spans, &d.samples, &d.storage, depth_request, d.queued) }
+    let export = |queued: Option<u64>| unsafe { images::export_draw_targets_why(&spans, &d.samples, &d.storage, depth_request, queued) };
+    let lease = retry_completed(export, d.queued)
         .map_err(|why| format!("group of {} targets: export refused: {why}{}{}", want.len(), if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.colors.len() != want.len() {
@@ -1165,6 +1166,23 @@ fn note_split(parts: [Duration; 5]) {
     }
 }
 
+/// An export refused for work not yet complete: an overlapping sample (ordered only by
+/// completed work), or a batch another executor numbered after the seal (the queued point is
+/// no longer the latest). Wait for the latest batch and export once more without the point.
+fn retry_completed<T>(export: impl Fn(Option<u64>) -> Result<T, &'static str>, queued: Option<u64>) -> Result<T, &'static str> {
+    match export(queued) {
+        Err(why @ ("sample overlap has uncompleted batch" | "translated batch not sealed or complete")) => {
+            let latest = crate::gpu::exec::next_seq().saturating_sub(1);
+            if queued.is_none() && crate::gpu::exec::completed_seq() >= latest {
+                return Err(why);
+            }
+            crate::gpu::exec::wait_done(latest);
+            export(None)
+        }
+        r => r,
+    }
+}
+
 /// A replacement submission completed, without a VM fault, and wrote its end label `n`.
 fn check_done(m: &Mirror, sh: &mut Shadow, seq: u64, n: u64, count: u32) -> Result<(), String> {
     if !sh.q.wait(seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
@@ -1260,13 +1278,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     };
     // An overlapping sample is ordered only by completed work: wait for the sealed batch and
     // export again without the queued point.
-    let lease = match (export(d.queued), d.queued) {
-        (Err("sample overlap has uncompleted batch"), Some(point)) => {
-            crate::gpu::exec::wait_done(point);
-            export(None)
-        }
-        (r, _) => r,
-    }.map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
+    let lease = retry_completed(export, d.queued).map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format)
