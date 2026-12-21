@@ -6235,10 +6235,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
                     Err(e) => crate::warn!("translation store: {:?} shader {addr:#x} no longer translates ({e})", spec.stage),
                 }
             }
-            let mut o = o;
-            (o.sampler_images, o.lod_free) = translate::sampled_images(insts, plan);
-            o.hook_loads = if o.guest_reads { translate::hook_loads(insts, plan) } else { Vec::new() };
-            o
+            restore_translation_metadata(o, insts, plan)
         }
         None => {
             let o = translate::translate(insts, plan, spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", spec.stage))?;
@@ -6480,12 +6477,28 @@ fn a_translations_kept_key_follows_from_its_own() {
 /// of which only the pipelines are kept (all translations of the game's
 /// files are ~566 million SPIR-V words).
 pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
+    translate_code_unretained(code, code_hash, key_spec, false)
+}
+
+#[cfg(unix)]
+pub(super) fn translate_code_for_pipeline(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
+    translate_code_unretained(code, code_hash, key_spec, true)
+}
+
+fn translate_code_unretained(code: &[u32], code_hash: u64, key_spec: Spec, read_store: bool) -> Result<Translated, String> {
     let (plan_key, spec_hash) = stored_spec_keys(code_hash, &key_spec);
-    let (insts, plan, out) = translate_stored_code(code, code_hash, plan_key, &key_spec)?;
+    let stored = if read_store { super::trcache::load(plan_key, spec_hash) } else { None };
+    let (insts, plan, out) = translate_stored_code(code, code_hash, plan_key, &key_spec, stored)?;
     Ok(translated(&insts, out, &Arc::new(plan), plan_key, spec_hash, key_spec))
 }
 
-fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
+fn restore_translation_metadata(mut output: Output, insts: &[rdna::Inst], plan: &Plan) -> Output {
+    (output.sampler_images, output.lod_free) = translate::sampled_images(insts, plan);
+    output.hook_loads = if output.guest_reads { translate::hook_loads(insts, plan) } else { Vec::new() };
+    output
+}
+
+fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: &Spec, stored: Option<Output>) -> Result<(Vec<rdna::Inst>, Plan, Output), String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -6494,7 +6507,10 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
-    let out = translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    let out = match stored {
+        Some(output) => restore_translation_metadata(output, &insts, &plan),
+        None => translate::translate(&insts, &plan, key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?,
+    };
     Ok((insts, plan, out))
 }
 
@@ -6511,7 +6527,7 @@ pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec) ->
     if super::trcache::load(plan_key, spec_hash).is_some() {
         return Ok(PrebuildTranslation::Existing);
     }
-    let (_, _, out) = match translate_stored_code(code, code_hash, plan_key, spec) {
+    let (_, _, out) = match translate_stored_code(code, code_hash, plan_key, spec, None) {
         Ok(result) => result,
         Err(e) => return Ok(PrebuildTranslation::Refused(e)),
     };

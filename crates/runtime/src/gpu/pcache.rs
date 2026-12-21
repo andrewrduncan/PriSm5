@@ -502,11 +502,8 @@ pub fn note_module(ns: u64) {
 /// Where the pipeline files live (set once at startup; none: no persistence).
 /// Prunes the directory in the background.
 pub fn set_dir(dir: PathBuf) {
-    if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
-        return;
-    }
     let bin = dir.join("binaries");
-    let bins = std::fs::create_dir_all(&bin).is_ok() && BIN_DIR.set(bin.clone()).is_ok();
+    let Ok(bins) = register_dir(&dir, &bin) else { return };
     // (The probe neither converts nor prunes.)
     if READ_ONLY.load(Ordering::Relaxed) {
         return;
@@ -526,6 +523,23 @@ pub fn set_dir(dir: PathBuf) {
             }
         }
     });
+}
+
+fn register_dir(dir: &Path, bin: &Path) -> Result<bool, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    DIR.set(dir.to_owned()).map_err(|_| "pipeline store already initialized")?;
+    Ok(std::fs::create_dir_all(bin).is_ok() && BIN_DIR.set(bin.to_owned()).is_ok())
+}
+
+/// Offline prebuild uses the live store without racing its own writes against pruning.
+#[cfg(unix)]
+pub(super) fn open_prebuild(dir: &Path) -> Result<(), String> {
+    let bin = dir.join("binaries");
+    if !register_dir(dir, &bin)? {
+        return Err(format!("cannot open pipeline binaries directory {}", bin.display()));
+    }
+    load_blocks(dir);
+    Ok(())
 }
 
 /// Removes the files (extension `ext`) used longest ago while the directory
