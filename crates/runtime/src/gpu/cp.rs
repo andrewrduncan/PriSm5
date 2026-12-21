@@ -6808,6 +6808,130 @@ impl Cp {
         self.split_if_due();
     }
 
+    /// Bounded title arm using the same ownership and queue receipt as the
+    /// graphics piece API. Keep the permit through the optional Vulkan
+    /// recording and comparison. This records directly through Exec without
+    /// walking further CP packets, entering presentation, or fetching an IB.
+    #[cfg(target_os = "linux")]
+    fn native_gfx12_title_piece(
+        &mut self,
+        args: super::exec::DrawArgs,
+        d: crate::native_vm::gfx_shadow::DrawIn,
+    ) -> bool {
+        use super::native_gfx::{self, PieceClock, PieceSubmitError};
+        use crate::native_vm::gfx_shadow::{early, tally_native};
+        use std::time::{Duration, Instant};
+        if args.index.is_some() || args.gpu.is_some() || args.base_vertex.is_some()
+            || args.first_instance != 0 || args.base_inst.is_some() || self.in_parallel_run()
+            || super::upscale::framegen::active() || super::replay_guest::active()
+            || super::tune::par() != 0 || super::tune::par_compute() != 0 || super::tune::async_compute() != 0
+        {
+            return early("GFX12 piece unsupported draw arguments or recorder");
+        }
+        if !crate::native_vm::gfx_shadow::replace_wanted() {
+            return early("GFX12 piece stopped or cap reached");
+        }
+        let total = PieceClock::now();
+        let ordinal = native_gfx::title_pieces() + 1;
+        let sample = crate::native_vm::gfx_shadow::gfx12_piece::sample_due(ordinal);
+        let result = (|| -> Result<_, PieceSubmitError> {
+            let prepare = PieceClock::now();
+            let prepared = native_gfx::admit_draw(self, d)
+                .map_err(|why| PieceSubmitError::Refused(format!("GFX12 dry admission: {why:?}")))?;
+            let e = self.exec.as_mut().filter(|e| e.native_ok())
+                .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece requires an immediate executor".into()))?;
+            let point = e.seal_for_native()
+                .ok_or_else(|| PieceSubmitError::Refused("GFX12 piece translated batch not sealed".into()))?;
+            if !super::exec::queued_image_handoff_ready(point) {
+                return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
+            }
+            if sample && !super::exec::wait_done_for(point, Duration::from_millis(300)) {
+                return Err(PieceSubmitError::Refused("GFX12 comparison translated point not retired".into()));
+            }
+            let target = *prepared.colour.first().ok_or_else(|| PieceSubmitError::Refused("GFX12 piece colour missing".into()))?;
+            let snapshot = |target| super::images::native_colour_transaction(
+                target, Instant::now() + Duration::from_secs(2), |access| access.snapshot());
+            let (original, input) = if sample {
+                let original = snapshot(target).map_err(PieceSubmitError::Refused)?;
+                let repage = crate::mem::repage_seq();
+                let input = super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
+                    .map_err(PieceSubmitError::Refused)?;
+                (Some(original), Some((input, repage)))
+            } else { (None, None) };
+            let admission = prepare.elapsed_us();
+            let submit = PieceClock::now();
+            let ticket = native_gfx::submit_piece(std::slice::from_ref(&prepared), point)?;
+            native_gfx::note_title_piece();
+            let submitted = submit.elapsed_us();
+            let total_native = total.elapsed_us();
+            crate::info!("native gfx12 title piece {ordinal}: admission wall {:.2} us CPU {:.2} us, lease+encode+submit wall {:.2} us CPU {:.2} us, total wall {:.2} us CPU {:.2} us",
+                admission.0, admission.1, submitted.0, submitted.1, total_native.0, total_native.1);
+            if let (Some(original), Some((input, repage))) = (original, input) {
+                if native_gfx::wait_piece_receipt(ticket.seq, Duration::from_secs(2)) != gpu_backend::WaitResult::Complete {
+                    return Err(PieceSubmitError::terminal("GFX12 verifier handback failed".into()));
+                }
+                let native = super::images::native_colour_transaction(
+                    target, Instant::now() + Duration::from_secs(2), |access| {
+                        let native = access.snapshot()?;
+                        access.restore(&original)?;
+                        Ok(native)
+                    }).map_err(PieceSubmitError::terminal)?;
+                let still_current = || super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
+                    .is_ok_and(|current| current == input)
+                    && prepared.buffer_reads.iter().all(|&(base, size)| {
+                        base.checked_add(size).is_some_and(|end| !crate::mem::repaged_since(base, end, repage))
+                    });
+                if !still_current() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison input changed before Vulkan replay".into()));
+                }
+                let reference = PieceClock::now();
+                self.draw(args);
+                let record = reference.elapsed_us();
+                if self.last_draw != "drawn" {
+                    return Err(PieceSubmitError::terminal(format!("GFX12 reference did not record: {}", self.last_draw)));
+                }
+                let ref_point = self.exec.as_mut().and_then(|e| e.seal_for_native())
+                    .ok_or_else(|| PieceSubmitError::terminal("GFX12 reference batch did not seal".into()))?;
+                if !super::exec::wait_done_for(ref_point, Duration::from_secs(2)) {
+                    return Err(PieceSubmitError::terminal("GFX12 reference batch did not retire".into()));
+                }
+                if !still_current() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison input changed during Vulkan replay".into()));
+                }
+                let vulkan = snapshot(target).map_err(PieceSubmitError::terminal)?;
+                if native.len() != vulkan.len() || native.len() != original.len() {
+                    return Err(PieceSubmitError::terminal("GFX12 comparison output length changed".into()));
+                }
+                let differs = native.iter().zip(&vulkan).filter(|(n, v)| n != v).count();
+                let changed = native.iter().zip(&original).filter(|(n, o)| n != o).count();
+                crate::info!("native gfx12 title piece {ordinal} strict: {differs}/{} typed bytes differ, {changed} bytes changed, Vulkan record wall {:.2} us CPU {:.2} us",
+                    vulkan.len(), record.0, record.1);
+                if differs != 0 {
+                    return Err(PieceSubmitError::terminal("GFX12 title piece strict reference mismatch".into()));
+                }
+            } else {
+                tally_native();
+                self.ctx_dirty = true;
+                self.ps_dirty = true;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => true,
+            Err(PieceSubmitError::Refused(why)) => {
+                crate::native_vm::gfx_shadow::tally(&why);
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() { crate::info!("native gfx12 title piece refused ({n}x): {why}"); }
+                false
+            },
+            Err(PieceSubmitError::Terminal(why)) => {
+                crate::error!("native gfx12 title piece STOP: {why}");
+                crate::fatal_exit(crate::EXIT_DEVICE_LOST, &why)
+            }
+        }
+    }
+
     /// Whether a packet leaves the draw state as the last draw had it (a
     /// repeat of that draw stays possible, `tune draw_repeat`): indexed
     /// indirect draws, plain NOPs, and register writes and loads and index
@@ -8087,58 +8211,65 @@ impl Cp {
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 #[cfg(target_os = "linux")]
-                let (replaced, verify_gfx12) = {
-                    let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                    if let Some(mut d) = native {
-                        if crate::native_vm::gfx_shadow::gfx12_active() {
-                            let surface = match d.targets.as_slice() {
-                                &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
-                                _ => None,
-                            };
-                            if let (Some(e), Some(s)) = (self.exec.as_mut(), surface) {
-                                if e.native_gfx12_ok() && s.meta == 0 {
-                                    e.flush();
-                                    if !e.native_gfx12_ok() {
-                                        (false, false)
-                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
-                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
-                                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                            if n <= 4 || n.is_power_of_two() {
-                                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
-                                            }
-                                            (false, false)
-                                        } else {
-                                            let replaced = crate::native_vm::gfx_shadow::replace(d);
-                                            (replaced, crate::native_vm::gfx_shadow::verify_pending())
-                                        }
-                                    } else {
-                                        (false, false)
-                                    }
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                (false, false)
+                let native = if super::native_gfx::on() && h & 1 == 0 {
+                    if super::native_gfx::replace() {
+                        crate::native_vm::gfx_shadow::count_draw();
+                    }
+                    let t = std::time::Instant::now();
+                    let d = super::native_gfx::draw(self, args.as_ref());
+                    crate::native_vm::gfx_shadow::note_cost(0, t.elapsed());
+                    d
+                } else {
+                    None
+                };
+                #[cfg(target_os = "linux")]
+                let t_candidate = std::time::Instant::now();
+                #[cfg(target_os = "linux")]
+                let had_candidate = native.is_some();
+                #[cfg(target_os = "linux")]
+                let replaced = native.is_some_and(|mut d| {
+                    let key = crate::native_vm::gfx_shadow::candidate_key(&d);
+                    if crate::native_vm::gfx_shadow::backoff_skip(&key) {
+                        return false;
+                    }
+                    let ok = if super::native_gfx::title_piece_enabled() {
+                        // The bounded GFX12 route cannot fall through to the legacy substitute.
+                        match args {
+                            Some(args) if self.main_gfx && matches!(draw, Draw::Auto { .. }) => {
+                                super::native_gfx::with_title_writer(|| self.native_gfx12_title_piece(args, d))
+                                    .unwrap_or_else(|| crate::native_vm::gfx_shadow::early("GFX12 piece recorder busy"))
                             }
-                        } else {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.flush();
-                            }
-                            (crate::native_vm::gfx_shadow::replace(d), false)
+                            _ => crate::native_vm::gfx_shadow::early("GFX12 piece recorder or direct draw unavailable"),
                         }
                     } else {
-                        (false, false)
+                        let mut exec = self.exec.take();
+                        let ok = native_replace(&*self, &mut exec, d);
+                        self.exec = exec;
+                        ok
+                    };
+                    if !ok && !crate::native_vm::gfx_shadow::verify_pending() {
+                        crate::native_vm::gfx_shadow::backoff_note(&key);
                     }
-                };
+                    ok
+                });
+                #[cfg(target_os = "linux")]
+                if had_candidate {
+                    crate::native_vm::gfx_shadow::note_cost(if replaced { 1 } else { 2 }, t_candidate.elapsed());
+                }
                 #[cfg(not(target_os = "linux"))]
                 let replaced = false;
                 match args {
                     Some(_) if replaced => {}
                     Some(a) => {
+                        #[cfg(target_os = "linux")]
+                        let t_rec = std::time::Instant::now();
                         self.draw(a);
                         #[cfg(target_os = "linux")]
-                        if verify_gfx12 {
+                        if super::native_gfx::on() {
+                            crate::native_vm::gfx_shadow::note_cost(3, t_rec.elapsed());
+                        }
+                        #[cfg(target_os = "linux")]
+                        if crate::native_vm::gfx_shadow::verify_pending() {
                             if let Some(e) = self.exec.as_mut() {
                                 e.flush();
                             }
@@ -10366,5 +10497,301 @@ mod ir_check_tests {
         let read = |i: u64| words[i as usize];
         cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
+    }
+}
+
+/// G4b: runs an admitted draw natively instead of translating it (the target, sample and
+/// depth preparation, the seal, the handoff and the replacement), or says no (false: the
+/// translated draw runs). Reads only register state and the executor, so a recorded state
+/// (Composite's graphics pieces) can call it as well as the live CP.
+#[cfg(target_os = "linux")]
+fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &mut Option<Box<super::backend::VulkanQueue>>, mut d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+                    // GFX12 (main e289089a): the synchronized colour verifier only; the
+                    // translated draw still runs (verify_after compares after it).
+                    if crate::native_vm::gfx_shadow::gfx12_active() {
+                        let surface = match d.targets.as_slice() {
+                            &[(i, ..)] => super::exec::draw::color_surface(regs, i).ok().flatten(),
+                            _ => None,
+                        };
+                        let (Some(e), Some(s)) = (exec.as_mut(), surface) else { return false };
+                        if !e.native_gfx12_ok() || s.meta != 0 {
+                            return false;
+                        }
+                        e.flush();
+                        if !e.native_gfx12_ok() {
+                            return false;
+                        }
+                        // (main ef4b4ac5: a program-pair certification candidate takes no
+                        // translated target lookup or metadata claim here.)
+                        if !crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) {
+                            let Ok(t) = super::images::target(&s) else { return false };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
+                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
+                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if n <= 4 || n.is_power_of_two() {
+                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
+                            }
+                            return false;
+                        }
+                        return crate::native_vm::gfx_shadow::replace(d);
+                    }
+                    if crate::native_vm::gfx_shadow::piece_mode() {
+                        return native_piece(regs, exec, d);
+                    }
+                    let tc0 = std::time::Instant::now();
+                    // Host image table: the exact sampled views, prepared through the translated
+                    // view lookup before the batch is sealed (`images::prepare_native_sample`).
+                    if d.ps.host_images {
+                        for (slot, t) in d.ps.images.iter().enumerate() {
+                            let Some(words) = t else { continue };
+                            let t = super::desc::Tsharp::decode(words);
+                            // A written resource: MEM's storage view instead (leased writable).
+                            if d.ps.writable.get(slot).copied().unwrap_or(false) {
+                                let Some(p) = super::images::prepare_native_storage(&t) else {
+                                    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    if n <= 4 || n.is_power_of_two() {
+                                        let why = super::images::prepare_native_storage_dry(&t, None, false).err();
+                                        crate::info!("native gfx replace: storage view refused ({n}x) T# {:#x} {}x{} format {}: dry {:?}", t.base, t.width, t.height, t.format, why);
+                                    }
+                                    return crate::native_vm::gfx_shadow::early_view("storage view not prepared", &t);
+                                };
+                                d.storage.push(p);
+                                d.storage_slots.push(slot);
+                                continue;
+                            }
+                            let p = match super::images::prepare_native_sample_why(&t, None) {
+                                Ok(p) => p,
+                                Err(why) => return crate::native_vm::gfx_shadow::early_view(why, &t),
+                            };
+                            d.samples.push(p);
+                            d.sample_slots.push(slot);
+                        }
+                    }
+                    // The translated draw's target bookkeeping, in its order (`images::target`,
+                    // then `Exec::claim_meta`), after the flush: fills and clears it moves to the
+                    // image then make the export refuse, and the translated draw runs instead.
+                    let surface = match d.targets.as_slice() {
+                        &[(i, ..)] => super::exec::draw::color_surface(regs, i).ok().flatten(),
+                        _ => None,
+                    };
+                    // A group draw (depth only, or several targets): every colour surface.
+                    let group: Option<Vec<super::images::Surface>> = if d.targets.len() == 1 { None } else {
+                        let all: Vec<_> = d.targets.iter().map(|&(i, ..)| super::exec::draw::color_surface(regs, i).ok().flatten()).collect();
+                        if all.iter().any(Option::is_none) {
+                            return crate::native_vm::gfx_shadow::early("group colour surface missing");
+                        }
+                        Some(all.into_iter().flatten().collect())
+                    };
+                    let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(regs) } else { None };
+                    if d.depth_target.is_some() && depth_surface.is_none() {
+                        return crate::native_vm::gfx_shadow::early("no depth surface");
+                    }
+                    let t_path = std::time::Instant::now();
+                    let tc1 = t_path;
+                    let Some(e) = exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
+                    if !e.native_ok() {
+                        return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
+                    }
+                    // Sampled images with a pending fast clear: resolved as the translated
+                    // draw would before sampling, inside the batch the export waits for.
+                    // Storage images too: their dry lookup refuses a pending clear as well.
+                    let sample_keys: Vec<super::images::ImageKey> = d.samples.iter().map(|p| p.key()).chain(d.storage.iter().map(|p| p.key())).collect();
+                    if !sample_keys.is_empty() {
+                        e.resolve_fast_clears(&sample_keys);
+                    }
+                    d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
+                    if d.queued.is_none() {
+                        e.flush();
+                    }
+                    // The draw's read-only buffers (V# snapshots): video-memory homes go back to
+                    // guest memory first, and none may lie under a GPU-written image.
+                    let tc2 = std::time::Instant::now();
+                    let mut buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_gfx::vsharp_range(v).ok()).collect();
+                    buffer_ranges.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
+                    if !buffer_ranges.is_empty() {
+                        e.sync_for(&buffer_ranges, 3);
+                        if super::images::native_buffers_alias_images(&[], &buffer_ranges).is_some() {
+                            return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
+                        }
+                    }
+                    let tc3 = std::time::Instant::now();
+                    if let Some(group) = &group {
+                        // Each target's bookkeeping in slot order; the group export takes no DCC
+                        // or CMASK target, so any metadata keeps the draw translated.
+                        for (&(_, info, ..), s) in d.targets.iter().zip(group) {
+                            if s.meta != 0 {
+                                super::native_gfx::note_refused_group_metadata(regs, &d, group);
+                                return crate::native_vm::gfx_shadow::early(if s.cmask {
+                                    "group target with CMASK metadata"
+                                } else if info & (1 << 13) != 0 {
+                                    "group target with DCC and FAST_CLEAR metadata"
+                                } else {
+                                    "group target with DCC metadata"
+                                });
+                            }
+                            let Ok(t) = super::images::prepare_native_dcc_target(s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
+                        d.meta_idle = true;
+                    }
+                    let surface = if group.is_some() { None } else { surface };
+                    if group.is_none() && surface.is_none() {
+                        return crate::native_vm::gfx_shadow::early("no colour surface");
+                    }
+                    if let Some(s) = surface {
+                    // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
+                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
+                    e.claim_meta(t.key, s.meta, s.clear);
+                    d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
+                    // The exact image the translated lookup selected: the export then need not
+                    // choose among images sharing the base (MEM's exact single-target lease).
+                    if let Some(span) = crate::native_vm::gfx_shadow::colour_span(&d) {
+                        d.colour_target = super::images::prepare_native_colour_target(&s, span).ok();
+                    }
+                    // A fast clear pending on the target's metadata: resolve it as the
+                    // translated draw would (an image clear), submit that, and look again.
+                    if !d.meta_idle && s.meta != 0 && e.native_ok() {
+                        e.resolve_fast_clears(&[t.key]);
+                        if e.stopped {
+                            return crate::native_vm::gfx_shadow::early("fast clear resolve stopped the executor");
+                        }
+                        match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                            Some(q) => d.queued = Some(q),
+                            None => {
+                                e.flush();
+                                d.queued = None;
+                            }
+                        }
+                        d.meta_idle = e.meta_idle(s.meta);
+                    }
+                    }
+                    // The depth target's own bookkeeping, as the translated draw does it; its
+                    // HTILE claim must be idle too (the native draw writes no HTILE).
+                    if let Some(z) = depth_surface {
+                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return crate::native_vm::gfx_shadow::early("depth target bookkeeping failed") };
+                        e.claim_meta(t.key, z.meta, z.clear);
+                        if z.meta != 0 && !e.meta_idle(z.meta) {
+                            return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
+                        }
+                        // A fast clear pending on the depth image: resolve it as the translated
+                        // draw would before using it, and submit that first.
+                        if super::images::with(|im| im.clears_pending(&[t.key])) {
+                            e.resolve_fast_clears(&[t.key]);
+                            if e.stopped {
+                                return crate::native_vm::gfx_shadow::early("depth clear resolve stopped the executor");
+                            }
+                            if super::images::with(|im| im.clears_pending(&[t.key])) {
+                                return crate::native_vm::gfx_shadow::early("depth fast clear stays pending after resolve");
+                            }
+                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                                Some(q) => d.queued = Some(q),
+                                None => {
+                                    e.flush();
+                                    d.queued = None;
+                                }
+                            }
+                        }
+                        // Depth a storage view wrote since (`Images::depth_copies`): copy it into
+                        // the depth image as the translated draw would, and submit that first.
+                        if super::images::depth_copies_possible(&[t.key]) && super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                            e.sync_depth_views(&[t.key]);
+                            if e.stopped {
+                                return crate::native_vm::gfx_shadow::early("depth copy stopped the executor");
+                            }
+                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                                Some(q) => d.queued = Some(q),
+                                None => {
+                                    e.flush();
+                                    d.queued = None;
+                                }
+                            }
+                            if super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                                return crate::native_vm::gfx_shadow::early("depth copy still pending");
+                            }
+                        }
+                    }
+                    // Work recorded since the seal (syncs, clear resolves, depth copies) numbered
+                    // a newer batch: seal again, so the export waits on the last one.
+                    if let Some(q) = d.queued
+                        && q != super::exec::next_seq().saturating_sub(1)
+                    {
+                        let Some(e) = exec.as_mut() else { return false };
+                        d.queued = e.seal_for_native();
+                        if d.queued.is_none() {
+                            e.flush();
+                        }
+                    }
+                    let tc4 = std::time::Instant::now();
+                    // The queued handoff also needs the batch's CPU effects, copies and CPU
+                    // waits done; when they are not, wait for the batch instead of refusing.
+                    if let Some(q) = d.queued
+                        && !super::exec::queued_image_handoff_ready(q)
+                    {
+                        super::exec::note_handoff_not_ready(q);
+                        let Some(e) = exec.as_mut() else { return false };
+                        e.flush();
+                        d.queued = None;
+                    }
+                    let tc5 = std::time::Instant::now();
+                    crate::native_vm::gfx_shadow::note_closure([tc1 - tc0, tc2 - tc1, tc3 - tc2, tc4 - tc3, tc5 - tc4]);
+                    let queued = d.queued.is_some();
+                    let run_key = (crate::native_vm::gfx_shadow::targets_key(&d), d.queued);
+                    let ok = crate::native_vm::gfx_shadow::replace(d);
+                    crate::native_vm::gfx_shadow::note_run(ok, run_key);
+                    crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
+                    ok
+}
+
+/// DS_NATIVE_GFX_PIECE=1: the draw as a one-draw Composite piece (dry admission, the piece
+/// lease sealed at the executor's last batch, GPU-side handback, no CPU wait).
+#[cfg(target_os = "linux")]
+fn native_piece(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &mut Option<Box<super::backend::VulkanQueue>>, d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+    use crate::gpu::native_gfx::{admit_draw, submit_piece, PieceSubmitError, Why};
+    use crate::native_vm::gfx_shadow::{early, tally, tally_native};
+    let prepared = match admit_draw(regs, d) {
+        Ok(p) => p,
+        Err(Why::Refused(why)) => return early(why),
+        Err(Why::NeedsResolve(_)) => return early("piece: image needs a fast clear resolve"),
+        Err(Why::Indirect) => return early("piece: indirect draw"),
+    };
+    let Some(e) = exec.as_mut() else { return early("no translated executor") };
+    if !e.native_ok() {
+        return early("translated executor deferred, held or stopped");
+    }
+    let Some(point) = e.seal_for_native() else { return early("piece: translated batch not sealed") };
+    // The batch's CPU effects, copies or CPU waits not done yet: wait for it, as the
+    // single-draw path does (the lease then needs no GPU wait).
+    if !super::exec::queued_image_handoff_ready(point) {
+        super::exec::note_handoff_not_ready(point);
+        e.flush();
+    }
+    match submit_piece(std::slice::from_ref(&prepared), point) {
+        Ok(_) => {
+            // Translated work after this may use the piece's images: the handback first.
+            if let Err(why) = crate::gpu::native_gfx::finish_piece_handbacks() {
+                crate::error!("native gfx piece: {why}");
+                super::exec::lose_device();
+                return true;
+            }
+            tally_native();
+            true
+        }
+        Err(PieceSubmitError::Terminal(why)) => {
+            crate::error!("native gfx piece stopped: {why}");
+            true
+        }
+        Err(PieceSubmitError::Refused(why)) => {
+            let class: String = why.split(|c: char| c.is_ascii_digit()).collect::<Vec<_>>().join("");
+            tally(&class);
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::info!("native gfx piece refused ({n}x): {why}");
+            }
+            false
+        }
     }
 }
