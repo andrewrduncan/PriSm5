@@ -1431,6 +1431,27 @@ mod amm_record_tests {
         assert!(!prt_unbacked(&table, va, 2 * PAGE));
     }
 
+    #[test]
+    fn prt_allocate_keeps_reservation_until_backed() {
+        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        let va = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Reserved, 0, 0, 0, "PRT allocation test").unwrap();
+            va
+        };
+        assert!(amm_map_current(&mut a, va, PAGE, 0, mem::PROT_CPU_READ as i32, None, true).unwrap());
+        {
+            let m = MEM.lock();
+            assert_eq!(m.find(va).unwrap().kind, VmaKind::Direct);
+            assert_eq!(a.owned.get(&va).unwrap().1, PAGE);
+        }
+        amm_unmap(&mut a, va, PAGE, true).unwrap();
+        let mut m = MEM.lock();
+        assert!(prt_unbacked(&m, va, PAGE));
+        m.unmap_range(va, va + PAGE);
+    }
+
     /// Fixed records keep their fields in 16 bytes (the highest address APR accepts included).
     #[test]
     fn fixed_records_round_trip() {
