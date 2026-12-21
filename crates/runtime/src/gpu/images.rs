@@ -5485,6 +5485,48 @@ pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) 
     with(|im| indexed_native_buffers_alias_images_locked(im, writes, reads))
 }
 
+/// Isolate the new raw CP path from the translated cache's separate planes
+/// and auxiliary allocations. Unknown spans cannot establish disjointness
+/// for a range at or above their known base.
+#[cfg(target_os = "linux")]
+pub fn native_cp_alias_aux(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
+    with(|im| {
+        let ranges = || writes.iter().chain(reads).copied();
+        if ranges().any(|(base, len)| im.planes.overlaps(base, len))
+            || im.stencil_of.iter().any(|(&at, &key)| {
+                let span = im.planes.span(at, key, true);
+                ranges().any(|range| aux_range_may_overlap(range, at, span))
+            })
+        {
+            return Some("CP range overlaps a cached depth/stencil plane");
+        }
+        let metadata = im.meta_of.iter().map(|(&at, &(key, _))| (at, key))
+            .chain(im.meta_now.of.iter().filter_map(|(&key, &(at, _))| (at != 0).then_some((at, key))));
+        if metadata.into_iter().any(|(at, key)| {
+            let span = im.dcc_extents.get(&(at, key)).copied();
+            ranges().any(|range| aux_range_may_overlap(range, at, span))
+        }) || im.cmask_meta.iter().any(|&at| ranges().any(|range| aux_range_may_overlap(range, at, None))) {
+            return Some("CP range overlaps cached or unbounded image metadata");
+        }
+        None
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn aux_range_may_overlap((base, len): (u64, u64), at: u64, span: Option<u64>) -> bool {
+    len != 0 && at < base.saturating_add(len)
+        && span.is_none_or(|span| base < at.saturating_add(span))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_cp_aux_checks_interior_and_unbounded_spans() {
+    assert!(aux_range_may_overlap((0x9000, 4), 0x8000, Some(0x4000)));
+    assert!(!aux_range_may_overlap((0xc000, 4), 0x8000, Some(0x4000)));
+    assert!(aux_range_may_overlap((0xc000, 4), 0x8000, None));
+    assert!(!aux_range_may_overlap((0x7ffc, 4), 0x8000, None));
+}
+
 #[cfg(target_os = "linux")]
 fn indexed_native_buffers_alias_images_locked(im: &mut Images, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
     let index = im.native_buffer_spans.get_or_insert_with(|| {

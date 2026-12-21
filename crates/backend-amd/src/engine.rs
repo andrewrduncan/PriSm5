@@ -511,6 +511,16 @@ impl NativeBackend {
                     }
                     out.push(entry(Item::WriteData { va: address, data: body.to_vec() }));
                 }
+                Op::Memory(Memory::Dma(dma)) if lane == sync::QueueId(0) && before_read.is_some() => {
+                    let dma = CpDma::from_guest(dma).ok_or_else(|| format!("{at:#x}: unsupported CP DMA"))?;
+                    let (dst, bytes) = dma.write_range();
+                    access.add(&Access {
+                        reads: Some(dma.read_range().into_iter().collect()),
+                        writes: Some(vec![(dst, bytes)]),
+                    });
+                    out.push(entry(Item::Barrier));
+                    out.push(entry(dma.item()));
+                }
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
                     let mut sources = Vec::new();
@@ -718,6 +728,85 @@ impl NativeBackend {
 
     fn ticket(&self, t: Ticket) -> Option<sync::Ticket> {
         Some(sync::Ticket { queue: self.known_lane(t.queue)?, seq: t.seq })
+    }
+}
+
+/// Contiguous, dword-aligned CP DMA supported by the graphics ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpDma {
+    dst: u64,
+    bytes: u64,
+    source: DmaSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DmaSource {
+    Memory(u64),
+    Immediate(u32),
+}
+
+#[test]
+fn cp_dma_distinguishes_exact_reads_from_fill_data() {
+    let copy = guest_gpu::ir::Dma { control: (3 << 29) | (3 << 20), command: 0x80, from: 0x1000, to: 0x2000 };
+    let cp = CpDma::from_guest(copy).unwrap();
+    assert_eq!(cp.read_range(), Some((0x1000, 0x80)));
+    assert_eq!(cp.write_range(), (0x2000, 0x80));
+    assert!(matches!(cp.item(), Item::DmaCopy { src: 0x1000, dst: 0x2000, bytes: 0x80 }));
+    let fill = guest_gpu::ir::Dma { control: 2 << 29, from: 0xfeed_beef, ..copy };
+    let cp = CpDma::from_guest(fill).unwrap();
+    assert_eq!(cp.read_range(), None);
+    assert!(matches!(cp.item(), Item::DmaFill { dst: 0x2000, bytes: 0x80, value: 0xfeed_beef }));
+    for refused in [
+        guest_gpu::ir::Dma { to: 0x107c, ..copy },
+        guest_gpu::ir::Dma { to: u64::MAX - 3, ..copy },
+        guest_gpu::ir::Dma { command: 0x81, ..copy },
+        guest_gpu::ir::Dma { command: (1 << 29) | 4, ..copy },
+        guest_gpu::ir::Dma { control: 1 << 20, ..copy },
+    ] {
+        assert_eq!(CpDma::from_guest(refused), None);
+    }
+}
+
+impl CpDma {
+    pub fn from_guest(dma: guest_gpu::ir::Dma) -> Option<Self> {
+        let bytes = dma.bytes();
+        if !matches!(dma.destination(), 0 | 3) || dma.to_register() || dma.to_fixed()
+            || dma.from_register() || dma.from_fixed() || bytes == 0 || bytes & 3 != 0
+            || dma.to & 3 != 0
+        {
+            return None;
+        }
+        let dst_end = dma.to.checked_add(bytes)?;
+        let source = match dma.source() {
+            2 => DmaSource::Immediate(dma.from as u32),
+            0 | 3 if dma.from & 3 == 0 => {
+                let src_end = dma.from.checked_add(bytes)?;
+                if dma.from < dst_end && dma.to < src_end {
+                    return None;
+                }
+                DmaSource::Memory(dma.from)
+            }
+            _ => return None,
+        };
+        Some(Self { dst: dma.to, bytes, source })
+    }
+
+    fn read_range(self) -> Option<(u64, u64)> {
+        match self.source {
+            DmaSource::Memory(src) => Some((src, self.bytes)),
+            DmaSource::Immediate(_) => None,
+        }
+    }
+
+    fn write_range(self) -> (u64, u64) {
+        (self.dst, self.bytes)
+    }
+
+    fn item(self) -> Item {
+        match self.source {
+            DmaSource::Memory(src) => Item::DmaCopy { src, dst: self.dst, bytes: self.bytes },
+            DmaSource::Immediate(value) => Item::DmaFill { dst: self.dst, bytes: self.bytes, value },
+        }
     }
 }
 

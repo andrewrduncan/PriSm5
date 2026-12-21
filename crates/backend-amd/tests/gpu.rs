@@ -1898,6 +1898,50 @@ fn depth_export_probe() {
     }
 }
 
+/// Vulkan publishes CPU effects through a host-signalled timeline. The native
+/// CP must see those bytes before copying them, and publish its own EOP label.
+#[test]
+#[ignore = "GPU: RADV shared effects timeline and native graphics ring"]
+fn gfx_cp_after_vulkan_host_effects() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let radv = radv_with(&[ash::khr::external_semaphore_fd::NAME]);
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let opaque = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+    let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(opaque);
+    let timeline = unsafe {
+        radv.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty).push_next(&mut export), None)
+    }.expect("effects timeline");
+    let ext = ash::khr::external_semaphore_fd::Device::new(&radv.instance, &radv.device);
+    let fd = unsafe {
+        ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(timeline).handle_type(opaque))
+            .map(|raw| OwnedFd::from_raw_fd(raw))
+    }.expect("effects timeline fd");
+    let effects = backend_amd::queue::ImportedSyncobj::import(&dev, fd.as_raw_fd()).expect("import effects timeline");
+
+    let data = GpuBuf::new(&dev, 1 << 16, false, false).unwrap();
+    data.write(0, &[0; 32]);
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("graphics queue");
+    let mut commands = ib(&dev);
+    commands.acquire_inv();
+    commands.write_data(data.va + 8, &[0xabcd_1234]);
+    commands.dma_copy(data.va, data.va + 16, 8);
+    commands.dma_fill(data.va + 24, 4, 0x1122_3344);
+    commands.acquire_inv();
+    commands.release(data.va + 28, Some(1), false, true);
+    data.write(0, &0x7654_3210_aabb_ccddu64.to_le_bytes());
+    unsafe { radv.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(timeline).value(1)) }
+        .expect("publish CPU effect");
+    let t = q.submit(&mut commands, &[(effects.handle, 1)], 0).expect("submit native CP piece");
+    assert!(q.wait(t.seq, Duration::from_secs(2)).unwrap(), "CP piece did not retire");
+    assert_eq!(data.read_u64(8), 0x0000_0000_abcd_1234);
+    assert_eq!(data.read_u64(16), 0x7654_3210_aabb_ccdd);
+    assert_eq!(data.read_u64(24), 0x0000_0001_1122_3344);
+    assert!(dev.new_fault().is_none(), "VM fault");
+    unsafe { radv.device.destroy_semaphore(timeline, None) };
+}
+
 /// The appended compute table must not displace guest workgroup IDs. Every
 /// pixel contains its unique 2D index, with the unused allocation tail intact.
 #[test]
