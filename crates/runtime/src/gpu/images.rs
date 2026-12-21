@@ -6027,6 +6027,9 @@ pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> { lease::mapping_ticket_ranges(ticket) }
+
+#[cfg(target_os = "linux")]
 pub(crate) fn image_mapping_tickets_active() -> bool { lease::any() }
 
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil

@@ -90,7 +90,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     }
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
-    let (mut st, chosen) = match mem::lock_image_mapping_plan(
+    let (mut st, chosen) = mem::lock_image_mapping_plan(
         |st| {
             let moved = if kind == VmaKind::Reserved { mirrored_place(st, hint, len, align) } else { None };
             moved.map_or_else(|| choose_addr(st, hint, len, align, flags, kind), Ok)
@@ -99,10 +99,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
             Ok(addr) => mem::image_mapping_tickets_for(&[(*addr, len)]),
             Err(_) => gpu_backend::TicketSet::default(),
         },
-    ) {
-        Ok(value) => value,
-        Err(_) => return sce(EBUSY),
-    };
+    );
     let addr = match chosen {
         Ok(a) => a,
         Err(e) => {
@@ -174,16 +171,10 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
         let mut a = e.start;
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
-            1 => match mem::lock_image_mapping_write(&[(e.start, e.length)]) {
-                Ok(mut st) => { st.unmap_range(e.start, e.start + e.length); 0 }
-                Err(_) => sce(EBUSY),
-            },
-            2 | 4 => match mem::lock_image_mapping_write(&[(e.start, e.length)]) {
-                Ok(mut st) => match st.protect(e.start, e.start + e.length, e.protection as u32) {
-                    Ok(()) => 0,
-                    Err(_) => sce(EINVAL),
-                },
-                Err(_) => sce(EBUSY),
+            1 => { mem::lock_image_mapping_write(&[(e.start, e.length)]).unmap_range(e.start, e.start + e.length); 0 },
+            2 | 4 => match mem::lock_image_mapping_write(&[(e.start, e.length)]).protect(e.start, e.start + e.length, e.protection as u32) {
+                Ok(()) => 0,
+                Err(_) => sce(EINVAL),
             },
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
             op => {
@@ -234,10 +225,12 @@ sysv! {
         sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, len, align, mtype, out)
     }
     fn sceKernelReleaseDirectMemory(start: i64, len: u64) -> i32 {
-        match mem::release_direct_memory_checked(start as u64, len) { Ok(()) => 0, Err(_) => sce(EBUSY) }
+        mem::release_direct_memory_checked(start as u64, len);
+        0
     }
     fn sceKernelCheckedReleaseDirectMemory(start: i64, len: u64) -> i32 {
-        match mem::release_direct_memory_checked(start as u64, len) { Ok(()) => 0, Err(_) => sce(EBUSY) }
+        mem::release_direct_memory_checked(start as u64, len);
+        0
     }
     fn sceKernelAvailableDirectMemorySize(start: i64, end: i64, align: u64, out_start: *mut i64, out_size: *mut u64) -> i32 {
         let (s, n) = MEM.lock().dmem_largest_free(start.max(0) as u64, end.max(0) as u64);
@@ -289,10 +282,8 @@ sysv! {
     }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
         let len = mem::align_up(len, PAGE);
-        match mem::lock_image_mapping_write(&[(addr, len)]) {
-            Ok(mut st) => { st.unmap_range(addr, addr + len); 0 }
-            Err(_) => sce(EBUSY),
-        }
+        mem::lock_image_mapping_write(&[(addr, len)]).unmap_range(addr, addr + len);
+        0
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
@@ -309,18 +300,13 @@ sysv! {
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
         let len = mem::align_up(len, PAGE);
-        match mem::lock_image_mapping_write(&[(addr, len)]) {
-            Ok(mut st) => { st.unmap_range(addr, addr + len); 0 }
-            Err(_) => sce(EBUSY),
-        }
+        mem::lock_image_mapping_write(&[(addr, len)]).unmap_range(addr, addr + len);
+        0
     }
     fn sceKernelMprotect(addr: u64, len: u64, prot: i32) -> i32 {
         let start = mem::align_down(addr, PAGE);
         let end = mem::align_up(addr + len, PAGE);
-        match mem::lock_image_mapping_write(&[(start, end - start)]) {
-            Ok(mut st) => match st.protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) },
-            Err(_) => sce(EBUSY),
-        }
+        match mem::lock_image_mapping_write(&[(start, end - start)]).protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {
         sceKernelMprotect(addr, len, prot)
