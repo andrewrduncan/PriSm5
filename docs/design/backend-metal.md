@@ -781,3 +781,173 @@ a verified full fill and 30 DCC clears needing register values.
 The final run averaged 2.00 flips/s before the attract movie, 2.60 in the
 attract movie, and 1.35 in the intro movie, using complete heartbeat
 intervals and the same splash-skip launch arguments as the baseline rerun.
+
+### GPU timing by command-buffer purpose
+
+Set `DS_METAL_GPU_PURPOSES` to label recorder command buffers and split
+them where their purpose changes. The recorder submits each buffer on its
+original queue, without a CPU wait at the split. The completion handler
+accumulates `GPUEndTime - GPUStartTime` for each purpose. Differences
+between heartbeat snapshots divided by the number of flips give aggregate
+GPU milliseconds per flip. These sums can include overlapping queue work,
+and the extra command-buffer submissions can affect throughput. Presentation
+uses a separate command queue and is outside these recorder counters.
+
+Detile and retile include both the layout kernel and its staging blit.
+DCC and HTILE expansion currently run on the CPU. The corresponding
+`CPU metadata ms` counters time attachment resolves and fills after
+their waits. DCC descriptor resolution is part of image preparation.
+The experimental runs below used an ordered Metal buffer fill for
+recognized byte-uniform fill dispatches and timed it separately. The
+backend retains the synchronous fill path while the visual regression
+is being isolated.
+
+With timing enabled at `109a0c1a`, the ordinary startup reached the
+second movie but did not reach gameplay within 360 seconds. These windows
+show the breakdown for the phases it reached. The earlier 1,086 ms per
+gameplay flip was measured before per-purpose counters were available.
+
+| GPU ms per flip | First logo, 60–120 s | Second movie, 310–350 s |
+| --- | ---: | ---: |
+| Detile and upload | 49.71 | 39.68 |
+| Retile and writeback | 26.90 | 21.33 |
+| Guest draws | 15.59 | 23.79 |
+| Guest dispatches | 81.73 | 41.68 |
+| Command processor | 1.07 | 0.96 |
+| Aggregate recorder GPU time | 175.00 | 127.43 |
+| Flips/s | 2.07 | 2.60 |
+
+The fresh reference replay ran at 27.0 flips/s over 65 seconds in
+gameplay. Its screenshot showed the courtyard floor, masonry, props,
+fire and posed player.
+
+A render pass now tracks whether any draw enables depth or stencil
+writes. A depth or stencil plane used only for tests needs its initial
+upload but can omit the final retile. A read-only sparse image whose
+selected planes are all absent can bind zero-initialized planes, matching
+the reference's first-upload behavior. A mipmapped DCC storage view can
+expand a uniform inline clear when every compatible layout agrees on
+the metadata extent and no attachment owns it. Ambiguous extents still
+require a fill witness. Register clear codes still require the owning
+attachment's registers.
+
+The first changed-build run used the splash-skip replay and timed out at
+330 seconds. Its loading screen showed fog rather than the courtyard.
+During the 160–220 s loading interval it presented 19 flips and skipped
+20 draws and 93 dispatches. Four of those draws reported unmapped images
+and 29 dispatches needed DCC clear registers. That interval averaged
+296 front-end waits and 10,233 write-watch faults per flip. Attachment
+DCC and HTILE expansion took 71.0 and 43.8 CPU ms per flip, excluding
+the waits. Recorder GPU time was 1,636.11 ms per flip.
+
+The image diagnostics showed writable DCC views of 256×256 RGBA8
+textures with 256 KiB tiled payloads and only 64–128 KiB mapped at the
+view base. The follow-up admits these split payloads through the
+fragmented transfer when uniform expanded metadata proves that the
+mapped texels can be used directly. Missing texels read zero and writes
+apply only to mapped texels. Fast-clear and compressed metadata still
+go through the existing resolve checks.
+
+The 55–90 s heartbeat windows cover the intro and its transition with
+the same splash-skip launch settings. The asynchronous-fill run
+predates the fragmented DCC follow-up.
+
+| Metric per flip unless indicated | Baseline | Asynchronous fills | Retained synchronous fills |
+| --- | ---: | ---: | ---: |
+| Detile and upload, GPU ms | 121.63 | 138.22 | 107.30 |
+| Retile and writeback, GPU ms | 41.57 | 30.76 | 28.55 |
+| Guest draws, GPU ms | 19.73 | 19.10 | 17.92 |
+| Guest dispatches, GPU ms | 98.94 | 95.08 | 89.66 |
+| Recognized metadata fills, GPU ms | 0 | 0.33 | 0 |
+| Command processor, GPU ms | 1.10 | 1.14 | 1.06 |
+| Aggregate recorder GPU ms | 282.96 | 284.63 | 244.53 |
+| Attachment DCC and HTILE, CPU ms | 49.86 | 51.49 | 48.42 |
+| Metadata fills, CPU ms | 27.20 | 0 | 26.08 |
+| Recorder waits | 13.20 | 9.51 | 13.40 |
+| Front-end waits | 212.55 | 216.10 | 213.92 |
+| Write-watch faults | 14,539 | 8,512 | 14,576 |
+| Flips/s | 1.40 | 1.46 | 1.51 |
+
+Writable tiled resources still use eager writeback. Linear
+buffer-backed targets already share memory with their sampled views, and
+the GPU regression renders and samples one without staging. A
+demand-driven path for tiled resources needs CPU read protection, a
+queue-safe writeback path, and demand detection for buffer and
+incompatible image views.
+
+The splash-skip baseline reached the courtyard even though its draw
+rate stayed below the harness's gameplay threshold. A manual capture
+confirmed the posed player, equipment, HUD and dark portions of the
+wall and stairs. The floor and fire were absent. During the manually
+timed 210–270 s courtyard window, the baseline presented only four
+flips. Work from queued lists continued during those slow frames, so
+the aggregate 6,424 GPU ms/flip in that window does not reproduce the
+historical 1,086 GPU ms/flip measurement.
+
+Five distinct baseline descriptor refusals involved a read-only BC7
+view over the same completely unmapped 4 MiB span. The next mapping
+began at the end of that span. Both direct and dynamically indexed
+descriptors referred to it. Binding a zero-initialized image for this
+case lets the draw proceed while the texture is absent, and changes
+in residency cause normal texture preparation on the next use.
+
+The first run with fragmented DCC support hit a bus error in the
+graphics command walker before the courtyard. Symbolication placed
+the fault in a direct load of guest command or register-list words.
+The Metal front end now takes fault-safe Mach snapshots of those
+words, including bulk snapshots for prefetched packets. The runtime
+test covers a mapping that loses read permission between snapshots.
+
+The fault-safe retry completed the harness measurement with five
+flips in 65 seconds. The final screenshot still showed the loading
+fog, so the harness threshold was a false positive. The matched
+wall-clock windows below therefore describe different scene states.
+They show where the recorder spent GPU time, but do not establish
+courtyard throughput after the changes.
+
+| 210–270 s window | Baseline courtyard | Changed loading screen |
+| --- | ---: | ---: |
+| Flips | 4 | 5 |
+| Detile and upload, GPU ms/flip | 3,067.25 | 2,689.80 |
+| Retile and writeback, GPU ms/flip | 1,662.25 | 1,052.40 |
+| Guest draws, GPU ms/flip | 1,025.00 | 874.00 |
+| Guest dispatches, GPU ms/flip | 667.00 | 596.80 |
+| Recognized metadata fills, GPU ms/flip | 0 | 0.20 |
+| Command processor, GPU ms/flip | 2.50 | 3.20 |
+| Aggregate recorder GPU ms/flip | 6,424.00 | 5,216.60 |
+| Front-end waits/flip | 422.50 | 412.20 |
+| Write-watch faults/flip | 11,470 | 10,166 |
+| Skipped draws | 72 | 27 |
+| Unmapped-image draw skips | 40 | 0 |
+| Skipped dispatches | 47 | 58 |
+| Dispatches needing DCC clear registers | 6 | 7 |
+
+
+An uninstrumented replay of the asynchronous-fill experiment also
+showed fog after six flips in 65 seconds. Its intro averaged
+1.56 flips/s over 55–80 s.
+
+## 5. Parity first: port the proven path behind the new interface (2026-12-21)
+
+The old Metal play build (`mac-recomp-v0`, `~/Projects/PriSm5-metal/target-hs`) runs DeS at
+31–34 fps on the M4 Max; this backend, rebuilt from first principles, ran 0.4 fps in the same
+place. The first goal is **parity**: the old path's techniques, reworked only as far as the
+Backend trait requires. Restructuring for speed beyond parity (§3) comes after, measured against
+that baseline. Every item: read the source, write down how it works and how it maps here, port,
+measure against the old build at the same spot.
+
+The reference is the runtime's GPU layer (shared, Vulkan-shaped, still on main) plus
+`legacy/hal_metal` (the HAL it ran on, on Metal). Its measured profile is in
+`docs/design/metal-native-frontend.md` ("Where the frame goes", "Critical path, native").
+
+| # | Technique | Source | Maps to | Replaces our |
+|---|---|---|---|---|
+| 1 | **One GPU image per guest surface**, shared by every use as texture, storage image or render target; uploaded on first use as a texture; **GPU-written images owned by the GPU from then on** (no write-back); given back to guest memory only on the listed causes; changed parts re-uploaded (`refresh`, `upload_parts`); aliases by `lookup` / `view_as_format` / `newer_depth` | `runtime/src/gpu/images.rs` (header, `GPU_GEN_CAUSES`, `refresh` :14612, `upload_parts` :11210, give-back :12191) | `metal/image.rs` texture cache | copy in / copy out around passes (~170 GPU ms per flip) |
+| 2 | How CPU writes to textures are noticed **without** a write watch on macOS (FE2 was off there): what `refresh` relies on | same, plus `track.rs`, `ranges.rs` | write-watch use limited to what (1) needs | ~10k faults per flip |
+| 3 | **Buffers in place** from imported guest memory through the GPU page table; **snapshots only for lifetime** (ring memory reused before the GPU reads it; `exec.rs:1559`), ~26 MB a frame | `gpu/pagetable.rs`, `exec.rs` snapshot rule | region table (have) + snapshot rule | — |
+| 4 | **Labels and waits**: label writes held until their queued waiter reaches the wait; completion items; the CP's wait passes. Old path: graphics CP blocked 0.14 ms a flip; compute rings' blocking is idle time, not the critical path | `labelhold.rs`, `retire.rs`, `cp.rs` `Cp::wait` | front end / `queue.rs` / recorder | ~212 front-end waits a flip on the critical path |
+| 5 | **Recording**: parallel recording of sync-free runs; shader preparation memo; draw-state repetition (81% of draws keep the previous context) | `par.rs`, `shaders_lean.rs`, `exec.rs` `draw_inner` | recorder | per-draw CPU cost |
+| 6 | **Pipelines and state**: pipeline states cached by everything they are made from; fixed-function state and samplers; vertex-route vs mesh-route draws | `legacy/hal_metal/store.rs`, `state.rs`, `backend/gpu/render.rs` | `metal/draw.rs`, archive | — |
+| 7 | **Shader cost**: per-lane programs (`PER_LANE_PROGRAMS`, no wave64 barrier emulation where inspection allows), the wave patterns of the title's compiler | `runtime/src/gpu/shaders.rs:3625`, shader-msl | shader-msl | ~95 GPU ms a flip in dispatches |
+
+Acceptance: DeS at the old build's spot within 10% of its fps, same image; every test suite green.
