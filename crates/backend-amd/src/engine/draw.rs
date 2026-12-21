@@ -269,18 +269,12 @@ impl NativeBackend {
         };
         super::time("draw: registers", t_start.elapsed());
         let sh = |i: usize| list.register(state, Bank::Shader, i);
-        let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
-        let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
-        // (Both chips.) R2 23:23: a draw with no effect (no exported colour target, no depth/stencil test,
-        // write or clear, no stream-out or occlusion counting, and stages proved free of
-        // storage writes) completes as a no-op: it needs no S#, PS or rescue. Unknown stage
-        // stores keep the normal path (skipped and counted when it cannot run).
-        if no_effect(&read)
-            && self.stage_stores(GraphicsStage::Primitive, ES, gs_wave, &sh) == Some(false)
-            && self.stage_stores(GraphicsStage::Pixel, PS, ps_wave, &sh) == Some(false)
-        {
-            self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
-            return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) }));
+        if fixed_draw_has_no_effect(&read) {
+            let stage_writes = self.no_attachment_draw_writes(&sh, &read);
+            if empty_storage_writes(stage_writes.as_deref()) {
+                self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
+                return Ok((Item::Raw(Vec::new()), Access { reads: Some(Vec::new()), writes: stage_writes }));
+            }
         }
         if !self.gfx.is_gfx12() {
             if let Some(why) = target_refusal(&read, |a, n| self.queues.vm().gpu_live(a, n)) {
@@ -312,25 +306,20 @@ impl NativeBackend {
                 let mut seen = DISPLAY_LOGGED.get_or_init(Default::default).lock().unwrap();
                 if seen.len() < 128 && seen.insert((base, es, ps, shape, count, outcome.into())) {
                     let words: Vec<_> = [0x28040, 0x28044, 0x28238, 0x2823c, 0x286cc, 0x286d0, 0x286d8,
-                        0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0]
+                        0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0, 0x30908]
                         .into_iter().map(|reg| format!("{reg:x}={:x}", read(reg))).collect();
                     eprintln!("gfx1201 display draw at {at:#x} dst {base:#x} ES {es:#x} PS {ps:#x} count {count}: {outcome} ({})", words.join(" "));
                 }
             }
             return result.map_err(|why| format!("{at:#x}: {why}"));
         }
+        let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
+        let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
         let t0 = Instant::now();
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         super::time("draw: ES stage", t0.elapsed());
         let t0 = Instant::now();
-        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read, None).map_err(|e| {
-            if std::env::var("DS_NATIVE_NOOP_LOG").as_deref() == Ok("1") {
-                eprintln!("native noop check at {at:#x} ({e}): no_effect {} es_stores {:?} ps_stores {:?} mask {:#x}/{:#x}/{:#x} z {:#x} s {:#x} dbc {:#x} count {:#x} so {:#x} render {:#x}",
-                    no_effect(&read), self.stage_stores(GraphicsStage::Primitive, ES, gs_wave, &sh), self.stage_stores(GraphicsStage::Pixel, PS, ps_wave, &sh),
-                    read(0x28238), read(0x2823c), read(0x28714), read(0x28040), read(0x28044), read(0x28800), read(0x28004), read(0x28b94), read(0x28000));
-            }
-            format!("{at:#x}: PS: {e}")
-        })?;
+        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: PS: {e}"))?;
         super::time("draw: PS stage", t0.elapsed());
         let t_state = Instant::now();
         let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
@@ -545,6 +534,32 @@ impl NativeBackend {
         }
     }
 
+    /// A positive empty write set can be established before any descriptor
+    /// reads if neither stage contains a storage-writing instruction.
+    fn no_attachment_draw_writes(&self, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Option<Vec<(u64, u64)>> {
+        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+        for (stage, (lo, rsrc, _), wave) in [
+            (GraphicsStage::Primitive, ES, if read(0x28b54) & (1 << 22) != 0 { 32 } else { 64 }),
+            (GraphicsStage::Pixel, PS, if read(0x286d8) & (1 << 15) != 0 { 32 } else { 64 }),
+        ] {
+            let code_base = u64::from(sh(lo)) << 8 | u64::from(sh(lo + 1) & 255) << 40;
+            if code_base == 0 && matches!(stage, GraphicsStage::Pixel) {
+                continue;
+            }
+            let words = self.host.program(code_base)?;
+            let launch = GraphicsLaunch { code_base, rsrc1: sh(rsrc), rsrc2: sh(rsrc + 1), wave, host, stage };
+            let plan = GraphicsPlan::new(&words, launch).ok()?;
+            let instructions = rdna::decode_words(&words).ok()?;
+            if instructions.is_empty() || rdna::translate::writes_memory(&instructions)
+                || instructions.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
+                || plan.resources().resources.iter().any(|resource| resource.written)
+            {
+                return None;
+            }
+        }
+        Some(Vec::new())
+    }
+
     /// Submit a best-effort draw with only the attachment backing we can bind.
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
         instances: u32, index: Option<(u64, u32, u32)>,
@@ -608,8 +623,6 @@ impl NativeBackend {
                 gfx12_state::warn_bringup("draw aliases colour target and shader input".into());
             }
         }
-        let es_ring = es.ring.filter(|r| r.user_sgpr + 4 == r.host_user_sgprs && r.host_user_sgprs <= 32)
-            .ok_or("GFX12 draw has no executable attribute-ring ABI")?;
         let ps_rsrc2 = sh(PS.1 + 1);
         let ps_count = gfx12_state::ps_user_sgprs(ps_rsrc2);
         if ps.ring.is_some() || ps_count > 32 {
@@ -623,11 +636,10 @@ impl NativeBackend {
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
-        let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
-        let mut ring_desc = backing.ring_desc;
-        ring_desc[1] |= (es_ring.param_exports * 16) << 16;
-        es_user.extend_from_slice(&ring_desc);
-        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_ring.host_user_sgprs as u32 * 2, user: es_user };
+        let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
+        let es_count = es_user.len() as u32;
+        let es_rsrc2 = ((es_count & 31) << 1) | ((es_count & 32) << 22);
+        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_rsrc2, user: es_user };
         let ps_count = ps_user.len() as u32;
         let ps_rsrc2 = ((ps_count & 31) << 1) | ((ps_count & 32) << 22);
         let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2, user: ps_user };
@@ -658,18 +670,6 @@ impl NativeBackend {
     }
 
     /// The prepared, placed program of one stage.
-    /// Whether the stage's program may write memory (storage buffers or images), from its cached
-    /// plan: None when the program or its plan is unavailable (unknown).
-    fn stage_stores(&self, stage: GraphicsStage, (lo, rsrc, _): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32) -> Option<bool> {
-        let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
-        if code_base == 0 {
-            return None;
-        }
-        let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
-        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave).ok()?;
-        Some(resources.iter().any(|r| r.written))
-    }
-
     /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
     /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
     fn plan_resources(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<Vec<rdna::analysis::Resource>>, String> {
@@ -707,7 +707,6 @@ impl NativeBackend {
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
         let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
         let resources = &resources[..];
-        let gfx12_display_ps = gfx12_access.as_ref().is_some_and(|(_, display)| *display);
         let checked_plan = if gfx12_access.is_some() {
             Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
         } else {
@@ -845,7 +844,7 @@ impl NativeBackend {
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
-                && (host == NativeGfx::Gfx11 || (gfx12_display_ps && read(0x286cc) == 2 && read(0x286d0) == 2))
+                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
                 && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
@@ -875,6 +874,44 @@ impl NativeBackend {
     }
 }
 
+fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
+    let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+    let count = read(0x28004);
+    // ZPASS and failure counter enables are independent of DB_DEPTH_CONTROL.
+    let counts_occlusion = count & 0x00ff_f000 != 0
+        || (count & 0x0000_0f00 != 0 && count & 1 == 0);
+    colour == 0 && (read(0x28808) >> 4 & 7) <= 1
+        && read(0x28800) == 0 && read(0x28000) & 0x101f == 0
+        && read(0x28b94) == 0 && !counts_occlusion
+}
+
+fn empty_storage_writes(writes: Option<&[(u64, u64)]>) -> bool {
+    writes.is_some_and(<[_]>::is_empty)
+}
+
+/// The lift omits an attribute binding when the ES exports no parameters.
+fn gfx12_es_user_data(
+    ring: Option<crate::program::AttributeRing>, guest_rsrc2: u32,
+    user: impl Fn(usize) -> u32, mut ring_desc: [u32; 4],
+) -> Result<Vec<u32>, String> {
+    let guest_count = gfx12_state::ps_user_sgprs(guest_rsrc2);
+    if guest_count > 32 {
+        return Err("GFX12 draw has no executable ES user-data ABI".into());
+    }
+    let Some(ring) = ring else {
+        return Ok((0..guest_count).map(user).collect());
+    };
+    if ring.user_sgpr + 4 != ring.host_user_sgprs || ring.host_user_sgprs > 32
+        || (ring.user_sgpr as usize) < guest_count
+    {
+        return Err("GFX12 draw has no executable attribute-ring ABI".into());
+    }
+    let mut data: Vec<_> = (0..ring.user_sgpr as usize).map(user).collect();
+    ring_desc[1] |= (ring.param_exports * 16) << 16;
+    data.extend(ring_desc);
+    Ok(data)
+}
+
 /// Bytes per index from VGT_INDEX_TYPE.
 fn index_size(index_type: u32) -> Result<u32, String> {
     match index_type & 3 {
@@ -888,16 +925,6 @@ fn index_size(index_type: u32) -> Result<u32, String> {
 /// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
 /// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
 /// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
-/// No fixed-function effect: no exported colour target, no depth/stencil test, write or
-/// DB pass, no stream-out, no occlusion counting (DB_COUNT_CONTROL ZPASS/ZFAIL enables).
-fn no_effect(read: &dyn Fn(u32) -> u32) -> bool {
-    let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714)) != 0;
-    let (z, stencil, control) = (read(0x28040), read(0x28044), read(0x28800));
-    let depth = (z & 3 != 0 && control & 0b110 != 0) || (stencil & 1 != 0 && control & 1 != 0) || read(0x28000) & 0x1f != 0;
-    let counting = (read(0x28004) >> 8) & 0xff != 0;
-    !colour && !depth && !counting && read(0x28b94) == 0
-}
-
 fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
     let formatted = (0..8).filter(|i| (col_format >> (4 * i)) & 15 != 0).fold(0, |m, i| m | 15 << (4 * i));
     target & shader & formatted
@@ -1060,25 +1087,6 @@ mod target_tests {
     use super::*;
 
     #[test]
-    fn a_draw_without_effect_is_recognised() {
-        let none: Vec<(u32, u32)> = vec![(0x28238, 0xffff_ffff), (0x2823c, 0xf)];
-        assert!(no_effect(&regs(&none)), "no colour format exported");
-        let colour = [none.clone(), vec![(0x28714, 4)]].concat();
-        assert!(!no_effect(&regs(&colour)));
-        // Depth bound but test and write off: no effect; with Z test on: effect.
-        let depth_off = [none.clone(), vec![(0x28040, 3)]].concat();
-        assert!(no_effect(&regs(&depth_off)));
-        let depth_on = [depth_off.clone(), vec![(0x28800, 2)]].concat();
-        assert!(!no_effect(&regs(&depth_on)));
-        // Depth test enabled but nothing bound: no effect.
-        assert!(no_effect(&regs(&[none.clone(), vec![(0x28800, 0x7007f3)]].concat())));
-        // Stencil bound and enabled, stream-out, occlusion counting: effects.
-        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28044, 1), (0x28800, 1)]].concat())));
-        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28b94, 1)]].concat())));
-        assert!(!no_effect(&regs(&[none.clone(), vec![(0x28004, 1 << 8)]].concat())));
-    }
-
-    #[test]
     fn resummarize_is_a_no_op_without_htile_and_clears_still_need_it() {
         assert_eq!(depth_pass(0), DepthPass::Draw);
         assert_eq!(depth_pass(0x10 | 0x100), DepthPass::Resummarize);
@@ -1192,6 +1200,34 @@ mod target_tests {
 #[cfg(test)]
 mod gfx12_draw_tests {
     use super::*;
+
+    #[test]
+    fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
+        let mut regs = HashMap::from([(0x28238, u32::MAX), (0x28808, 0x00cc_0000), (0x28000, 0x60)]);
+        assert!(fixed_draw_has_no_effect(&|addr| regs.get(&addr).copied().unwrap_or(0)));
+        assert!(empty_storage_writes(Some(&[])));
+        assert!(!empty_storage_writes(None));
+        assert!(!empty_storage_writes(Some(&[(0x1000, 4)])));
+        for (addr, value) in [(0x28800, 1), (0x28000, 1), (0x28b94, 1), (0x28808, 0x20),
+            (0x28004, 0x1100_0100), (0x28004, 0x0000_1001)] {
+            let previous = regs.insert(addr, value);
+            assert!(!fixed_draw_has_no_effect(&|key| regs.get(&key).copied().unwrap_or(0)));
+            if let Some(previous) = previous {
+                regs.insert(addr, previous);
+            } else {
+                regs.remove(&addr);
+            }
+        }
+    }
+
+    #[test]
+    fn gfx12_zero_parameter_exports_keep_the_es_user_data() {
+        use crate::program::AttributeRing;
+        assert_eq!(gfx12_es_user_data(None, 6, |i| 90 + i as u32, [1; 4]).unwrap(), [90, 91, 92]);
+        let ring = AttributeRing { user_sgpr: 4, host_user_sgprs: 8, param_exports: 1 };
+        assert_eq!(gfx12_es_user_data(Some(ring), 6, |i| 90 + i as u32, [1; 4]).unwrap(),
+            [90, 91, 92, 93, 1, 0x0010_0001, 1, 1]);
+    }
 
     #[test]
     fn standalone_gfx12_keeps_dcc_quarantined_and_selects_rgb10() {

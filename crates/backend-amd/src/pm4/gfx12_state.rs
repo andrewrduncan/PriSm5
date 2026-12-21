@@ -696,6 +696,17 @@ fn prepare_fixed(
     };
     state.set(0x28ec0, &[colour_info, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
+    if bringup {
+        for slot in 0..8 {
+            let blend = 0x28780 + 4 * slot;
+            // Stock gfx1201 used one factor pair for both RGB and alpha when
+            // the guest selected the same premultiplied factors separately.
+            if r(blend) == 0x6501_0501 {
+                state.set(blend, &[0x4000_0501]);
+                state.set(0x28760 + 4 * slot, &[0x0151_0151]);
+            }
+        }
+    }
     if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_)) {
         state.set(0x28780, &[0x4000_0501]);
         state.set(0x28760, &[0x0151_0151]);
@@ -838,7 +849,8 @@ impl PreallocatedDraw {
         state.set(0xb224, &[(es.va >> 8) as u32]);
         // The host program's VGPR fields are calculated at lift placement. GFX12
         // RADV leaves the RSRC1.SGPRS field clear and encodes user data in RSRC2.
-        state.set(0xb228, &[0x000c_0000 | es_vgprs, (es.user.len() as u32) << 1]);
+        let es_rsrc2 = if self.bringup { ps_user_rsrc2(es.rsrc2) } else { (es.user.len() as u32) << 1 };
+        state.set(0xb228, &[0x000c_0000 | es_vgprs, es_rsrc2]);
         state.set(0xb220, &[0x007f_0bff | prefetch(es_bytes) << 23]);
         state.set(ES_USER_BASE, &es.user);
         state.set(0xb020, &[(ps.va >> 8) as u32]);
@@ -1203,6 +1215,18 @@ mod tests {
         assert_eq!(draw.state.regs[&0x28654], 9);
         assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
         assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
+    }
+
+    #[test]
+    fn bringup_keeps_calibrated_premultiplied_blend_per_slot() {
+        let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let guest = [(0x28780, 0x6501_0501), (0x28784, 0x6501_0601), (0x28788, 0x6501_0501)];
+        let template = prepare_bringup_draw(&guest, target, 4).unwrap();
+        for slot in [0, 2] {
+            assert_eq!(template.state.regs[&(0x28780 + 4 * slot)], 0x4000_0501);
+            assert_eq!(template.state.regs[&(0x28760 + 4 * slot)], 0x0151_0151);
+        }
+        assert_eq!(template.state.regs[&0x28784], 0);
     }
 
     #[test]
