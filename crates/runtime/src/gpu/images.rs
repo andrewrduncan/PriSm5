@@ -5661,7 +5661,8 @@ fn native_sample_current(img: &Image) -> bool {
 /// record each mip's own generation rather than one common generation.
 #[cfg(target_os = "linux")]
 fn native_rgba16f_four_mip_storage_chain(img: &Image) -> bool {
-    img.key.format == hal::Format::R16G16B16A16_SFLOAT
+    super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export) && img.gpu_written && img.source.is_none()
+        && img.key.format == hal::Format::R16G16B16A16_SFLOAT
         && (img.key.width, img.key.height, img.key.layers, img.key.levels, img.key.ty3d, img.key.cube) == (1280, 720, 1, 4, false, false)
         && img.mip_gens.len() == 4 && img.mip_gens.iter().all(|&generation| generation != 0)
         && img.mip_gens.iter().max() == Some(&img.write_gen)
