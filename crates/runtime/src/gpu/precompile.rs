@@ -715,19 +715,28 @@ fn init_prebuild_profile(mode: &str) -> Result<(), String> {
 /// Replays recorded pipeline inputs with their live creation paths. Each driver
 /// handle is released after creation, allowing the normal disk store to serve it later.
 #[cfg(unix)]
-pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
+pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize, include_compute: bool) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
 
+    let graphics = super::hal::gfx_replay::work(shaders)?;
+    if !include_compute && graphics.is_empty() {
+        return Err("no resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
+    }
     super::pcache::background_process();
-    super::trcache::open_for_pipeline_prebuild(&shaders.join("translations"))?;
+    if include_compute {
+        super::trcache::open_for_pipeline_prebuild(&shaders.join("translations"))?;
+    }
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
     init_prebuild_profile("pipeline prebuild")?;
 
     let began = std::time::Instant::now();
-    let mut compute = exact_work();
-    let missing_compute = EXACT.lock().as_ref().map_or(0, HashMap::len).saturating_sub(compute.len());
+    let mut compute = if include_compute { exact_work() } else { Vec::new() };
+    let missing_compute = if include_compute {
+        EXACT.lock().as_ref().map_or(0, HashMap::len).saturating_sub(compute.len())
+    } else {
+        0
+    };
     compute.sort_unstable_by_key(|(h, code, spec)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(spec)));
-    let graphics = super::hal::gfx_replay::work(shaders)?;
 
     let total = compute.len() + graphics.len();
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);

@@ -199,7 +199,7 @@ fn run() -> Result<(), String> {
             }
             Some("--conformance") => conformance = true,
             Some("--translation-corpus") => translation_corpus = Some(PathBuf::from(args.next().ok_or("--translation-corpus needs an output file")?)),
-            Some(mode @ ("--prebuild-translations" | "--prebuild-pipelines")) => {
+            Some(mode @ ("--prebuild-translations" | "--prebuild-pipelines" | "--prebuild-gfx-pipelines")) => {
                 if prebuild.is_some() {
                     return Err("choose one prebuild mode".into());
                 }
@@ -249,7 +249,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-pipelines N fills the driver pipeline store from resolved graphics captures and exact compute variants between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--prebuild-translations N initializes the GPU profile and fills the disk translation cache from recorded compute variants between runs.\n--prebuild-pipelines N fills the driver pipeline store from resolved graphics captures and exact compute variants between runs.\n--prebuild-gfx-pipelines N fills only the captured graphics pipelines between runs.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -430,10 +430,10 @@ fn run() -> Result<(), String> {
     if let Some((mode, workers)) = prebuild {
         gpu::fixedva::set_dir(shaders.clone());
         gpu::precompile::set_store(shaders.join("shader-specs.txt"));
-        let status = if mode == "--prebuild-pipelines" {
-            gpu::precompile::prebuild_pipelines(&shaders, workers)
-        } else {
+        let status = if mode == "--prebuild-translations" {
             gpu::precompile::prebuild_translations(shaders.join("translations"), workers)
+        } else {
+            gpu::precompile::prebuild_pipelines(&shaders, workers, mode == "--prebuild-pipelines")
         }?;
         shutdown(status);
     }
