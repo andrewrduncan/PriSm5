@@ -14,7 +14,7 @@ use backend_amd::program::store::Store;
 use gpu_backend::{Backend, FlipItem, MemBudget, PresentResult};
 use std::sync::Arc;
 
-struct Host;
+pub(super) struct Host;
 
 /// Keep the mapping alive for the guest read. A single timed shared acquire
 /// parks behind a mapping writer and bounds a failure if this stack holds MEM.
@@ -39,6 +39,11 @@ fn covered(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
         at = v.start + v.size;
     }
     true
+}
+
+pub(super) fn read_mapped_word(mapping: &crate::mem::MappingRead, va: u64) -> Option<u32> {
+    // SAFETY: the guard retains the CPU-readable aligned dword.
+    (va % 4 == 0 && covered(mapping, va, 4)).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
 }
 
 /// s_endpgm.

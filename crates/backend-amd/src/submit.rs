@@ -16,10 +16,11 @@
 //! today, in host terms; it is replaced by `gpu-backend`'s `WorkList` when M5 lands.
 use crate::device::Device;
 use crate::pm4::{CacheInvalidate, Cmp, Dispatch, Ib};
-use crate::queue::{self, Engine, Queue, QueueError, QueueHandle};
+use crate::queue::{self, Engine, ImportedSyncobj, Queue, QueueError, QueueHandle};
 use crate::sync::{QueueId, Ticket, TicketSet, MAX_QUEUES};
 use crate::vm::VmManager;
 use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -391,6 +392,50 @@ impl Queues {
             }
             Err(e) if published => Ok(Err(QueueError::Submit(e))),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Prepare the exact BO list and IB before invoking the external ownership release.
+    /// The caller holds its mapping guard and stops on any failure after release.
+    pub(crate) fn submit_queued_image_dispatch(
+        &self, q: QueueId, dispatch: &Dispatch, release_va: u64, spans: &[(u64, u64)],
+        image_bo: u32, after: &[(u32, u64)],
+        release: &mut dyn FnMut() -> Result<(OwnedFd, u64), String>,
+    ) -> Result<Result<(Ticket, ImportedSyncobj), QueueError>, String> {
+        let s = &self.s;
+        let lane = s.lanes.get(q.0 as usize).ok_or_else(|| format!("no queue {q:?}"))?;
+        let mut queue = lane.q.try_lock().map_err(|_| "native compute queue busy")?;
+        if let Some(error) = queue.lost() { return Ok(Err(error)); }
+        let mut ib = Ib::new(false);
+        ib.acquire_inv();
+        ib.dispatch(dispatch);
+        ib.release(release_va, Some(1), false, true);
+        let reserved = queue.try_reserve(&mut ib).map_err(|e| format!("native image compute reservation: {e:?}"))?;
+        let bo_list = s.vm.prepare_access_bo_list(spans, &[image_bo], false)?;
+        let mut waits = Vec::with_capacity(after.len() + 1);
+        waits.extend_from_slice(after);
+
+        let (fd, point) = release()?;
+        if point == 0 { return Err("external compute image release returned no point".into()); }
+        let dependency = ImportedSyncobj::import(&s.dev, fd.as_raw_fd())?;
+        waits.push((dependency.handle, point));
+        let next = queue.submitted() + 1;
+        let result = s.vm.with_prepared_access_bo_list(&bo_list,
+            || lane.submitted.store(next, Ordering::Release),
+            |list| queue.submit_reserved(reserved, &waits, list));
+        drop(queue);
+        match result {
+            Ok(ticket) => {
+                let (m, cv) = &s.kick;
+                *m.lock().unwrap() += 1;
+                cv.notify_one();
+                Ok(Ok((ticket, dependency)))
+            }
+            Err(error) => {
+                // The ioctl may have consumed the wait handle.
+                std::mem::forget(dependency);
+                Ok(Err(error))
+            }
         }
     }
 

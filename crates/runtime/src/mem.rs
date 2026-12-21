@@ -2981,6 +2981,14 @@ mod tests {
         st.map(alias, PAGE, VmaKind::Direct, 3, physical + PAGE, 3, "physical alias").unwrap();
         assert!(!st.has_unique_section_backing(a, 3 * PAGE));
         assert!(st.has_unique_section_backing(a, PAGE));
+        let mapping = MappingRead::new(st);
+        assert_eq!(mapping.physical_aliases(&[(a + PAGE + 8, 16)]),
+            Some(vec![(a + PAGE + 8, 16), (alias + 8, 16)]));
+        assert_eq!(mapping.physical_aliases(&[(alias + 8, 16), (a + PAGE + 8, 16)]),
+            Some(vec![(a + PAGE + 8, 16), (alias + 8, 16)]));
+        assert_eq!(mapping.physical_aliases(&[(alias, 2 * PAGE)]), None);
+        drop(mapping);
+        let mut st = MEM.lock();
         st.unmap_range(alias, alias + PAGE);
         assert!(st.has_unique_section_backing(a, 3 * PAGE));
         st.dmem_release(physical, 3 * PAGE);

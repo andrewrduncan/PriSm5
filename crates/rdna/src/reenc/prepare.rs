@@ -48,6 +48,14 @@ impl<'a> ComputePlan<'a> {
         &self.plan
     }
 
+    pub fn launch(&self) -> ComputeLaunch {
+        self.launch
+    }
+
+    pub fn instructions(&self) -> &[Inst] {
+        &self.code
+    }
+
     /// Exact original code used by this plan, for validation against a current
     /// guest-code snapshot before using the cached analysis.
     pub fn words(&self) -> &[u32] {

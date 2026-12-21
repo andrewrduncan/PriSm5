@@ -5568,7 +5568,7 @@ fn prepare_native_sample_mode(t: &Tsharp, want: Option<hal::ViewDim>, mode: Look
         if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return Err("sample alias changed"); }
         if img.image != image { return Err("sample aliased image"); }
         if generic_mips {
-            if requested != key || !gfx11_r32_float_mips_current(img) { return Err("sample incomplete R32 float mip ownership"); }
+            if requested != key || !gfx11_complete_float_mips_current(img) { return Err("sample incomplete R32 float mip ownership"); }
         } else {
             native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
         }
@@ -6103,7 +6103,7 @@ fn gfx11_r32_float_mip_class(c: &super::vk::Ctx, key: ImageKey) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn gfx11_r32_float_mips_current(img: &Image) -> bool {
+fn gfx11_complete_float_mips_current(img: &Image) -> bool {
     img.gpu_written && img.source.is_none() && !img.overwritten && !img.unsequenced_write
         && img.layout.is_some() && img.gpu_parts.is_empty() && img.part_gens.is_empty()
         && img.block_gen == 0 && img.write_gen != 0
@@ -6112,6 +6112,216 @@ fn gfx11_r32_float_mips_current(img: &Image) -> bool {
         && img.mip_gens.iter().max() == Some(&img.write_gen)
         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.mem.offset == 0 && img.mem.slab().is_none()
+}
+
+/// Qualified views of one current backing. The caller must still reserve the
+/// entire mapped image and keep the cache identity valid through handback.
+#[cfg(target_os = "linux")]
+pub(crate) struct ComputeMipBinding {
+    pub key: ImageKey,
+    pub image: hal::Image,
+    pub backing: super::vk::image_export::SampledBacking,
+    pub allocation_descriptor: Vec<u8>,
+    pub descriptors: [Vec<u8>; 2],
+    pub layouts: [backend_amd::program::graphics::QualifiedRadvSampledLayout; 2],
+    pub guest_views: [Tsharp; 2],
+    pub guest_span: u64,
+    pub generation: u64,
+    pub repage: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_compute_mip_binding(
+    read: &Tsharp, write: &Tsharp, mapping: &crate::mem::MappingRead,
+) -> Result<ComputeMipBinding, &'static str> {
+    use hal::Backend;
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::graphics::{Gfx11SampledTiling, QualifiedRadvSampledLayout,
+        RadvSampledDimension, RadvSampledLayout, validate_qualified_radv_sampled_view};
+
+    let plain_level = |t: &Tsharp| t.ty == 9 && t.sw_mode == 9 && t.max_mip != 0
+        && t.base_level == t.last_level && t.last_level <= t.max_mip
+        && t.base_array == 0 && t.min_lod == 0 && t.metadata().is_none() && !reserved_texture(t);
+    if !plain_level(read) || !plain_level(write) || read.base_level == write.base_level {
+        return Err("compute mip needs distinct plain mip views");
+    }
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    let key = Images::key_of(write).ok_or("unrecognized compute mip image key")?;
+    let (format, channels) = native_sample_format(key.format).ok_or("unrecognized compute mip host format")?;
+    if !c.gfx11_image_export || key.levels <= 1 || key.layers != 1 || key.ty3d || key.cube
+        || !matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R16G16B16A16_SFLOAT)
+        || Images::key_of(read) != Some(key) || storage_order(key.format, write.dst_sel) != Ok(key.format)
+        || c.compute.is_some() || c.storage_export_size == 0 || super::vk::image_export::active() {
+        return Err("compute mip views cannot share an exportable allocation");
+    }
+
+    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = cache.as_mut().ok_or("image cache absent")?;
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let dim = Some(hal::ViewDim::D2);
+    let (read_view, read_image, _) = im.dry_sample_lookup(read, frame, dim)?;
+    let (write_view, write_image, _) = im.dry_storage_lookup(write, frame, dim).map_err(|_| "compute mip storage view is not a dry hit")?;
+    let image = im.map.get(&key).ok_or("compute mip image absent")?;
+    if !image.layout.is_some_and(|t| t.sw_mode == 9 && Images::key_of(&t) == Some(key) && t.metadata().is_none()) {
+        return Err("compute mip cached guest layout changed");
+    }
+    if image.image != read_image || image.image != write_image || !gfx11_complete_float_mips_current(image)
+        || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key)
+        || im.meta_now.get(&key).is_some_and(|&(base, _)| base != 0)
+        || im.meta_of.values().any(|&(owner, _)| owner == key) {
+        return Err("compute mip backing is not current");
+    }
+    let guest_span = guest_size(read).ok_or("compute mip read span unproved")?
+        .max(guest_size(write).ok_or("compute mip write span unproved")?).max(image.native_overlap_span());
+    if guest_span == 0 || mapping.phys_run(key.base, guest_span).is_none() {
+        return Err("compute mip image backing not fully mapped");
+    }
+
+    let allocation_view = hal::ViewDesc {
+        format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+        range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: key.levels, base_layer: 0, layers: 1 },
+        usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+    };
+    let canonical_view = hal::B::create_view(image.image, &allocation_view).map_err(|_| "compute mip canonical view")?;
+    let allocation_descriptor = super::vk::image_export::sampled_descriptor(c, canonical_view);
+    hal::B::destroy_view(canonical_view);
+    let allocation_descriptor = allocation_descriptor.ok_or("compute mip canonical descriptor")?;
+    let descriptors = [
+        super::vk::image_export::sampled_descriptor(c, read_view).ok_or("compute mip sampled descriptor")?,
+        super::vk::image_export::storage_descriptor(c, write_view).ok_or("compute mip writable descriptor")?,
+    ];
+    let backing = super::vk::image_export::sampled_backing(c, image.mem).ok_or("compute mip opaque backing")?;
+    let layout = |base_level, dst_sel| QualifiedRadvSampledLayout::Gfx11 {
+        layout: RadvSampledLayout { format, width: key.width, height: key.height,
+            levels: key.levels, base_level, level_count: 1, dst_sel },
+        dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB,
+    };
+    let layouts = [
+        layout(read.base_level, gfx11_host_dst_sel(std::array::from_fn(|i| ((read.dst_sel >> (3 * i)) & 7) as u8), channels)),
+        layout(write.base_level, gfx11_host_dst_sel([4, 5, 6, 7], channels)),
+    ];
+    for (descriptor, layout) in descriptors.iter().zip(layouts) {
+        validate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, descriptor, &allocation_descriptor,
+            backing.size, backing.alignment, layout).ok_or("compute mip descriptor layout unqualified")?;
+    }
+    Ok(ComputeMipBinding { key, image: image.image, backing, allocation_descriptor, descriptors, layouts,
+        guest_views: [*read, *write], guest_span, generation: image.write_gen, repage: crate::mem::repage_seq() })
+}
+
+/// Holds cache and mapping stability through export and ticket registration.
+/// Keep the reservation and mapping registration until the GPU has handed the
+/// image back and its written mip has been published in the cache.
+#[cfg(target_os = "linux")]
+pub(crate) struct ReservedComputeMip<'a> {
+    pub binding: ComputeMipBinding,
+    reservation: lease::Reservation,
+    raw_aliases: Vec<(u64, u64)>,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    _mapping: &'a crate::mem::MappingRead,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> ReservedComputeMip<'a> {
+    pub(crate) fn into_piece(self, point: u64) -> Result<NativePieceLease<'a>, &'static str> {
+        if super::exec::next_seq().saturating_sub(1) != point || !super::exec::queued_image_handoff_ready(point) {
+            return Err("compute mip Vulkan prefix is not ready");
+        }
+        let Self { binding, reservation, raw_aliases, cache, _mapping } = self;
+        let ComputeMipBinding { key, image, backing, guest_views, generation, repage, .. } = binding;
+        let data = NativePieceLeaseData {
+            draws: Vec::new(), ranges: vec![super::vk::image_export::ExternalRange::colour(image, key.levels, 1)],
+            raw_mapping_ranges: raw_aliases, written: Vec::new(),
+            compute_mip: Some(ComputeMipWrite { key, id: backing.id, generation, level: guest_views[1].base_level as usize }),
+            reservation: Some(reservation), mapping_registration: None, pending_release: None,
+            released: false, repage, finished: false,
+        };
+        Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping, point })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ComputeMipBinding {
+    /// The recorder must already have sealed earlier translated work and
+    /// resolved pending writers. Raw reads include any code/table bytes the
+    /// prepared dispatch will still consume on the GPU after this call.
+    pub(crate) fn reserve<'a>(
+        self, mapping: &'a crate::mem::MappingRead, raw_reads: &[(u64, u64)],
+    ) -> Result<ReservedComputeMip<'a>, &'static str> {
+        let plane = (self.key.base, self.guest_span);
+        let planes = mapping.physical_aliases(&[plane]).ok_or("compute mip image aliases unproved")?;
+        let raw_aliases = mapping.physical_aliases(raw_reads).ok_or("compute mip raw read aliases unproved")?;
+        if std::iter::once(&plane).chain(&planes).chain(&raw_aliases)
+            .any(|&(base, size)| crate::mem::repaged_since(base, base.saturating_add(size), self.repage)
+                || super::backend::pending_raw_write(base, size)) {
+            return Err("compute mip pending writer or mapping change");
+        }
+        if raw_aliases.iter().any(|&(base, size)| planes.iter().any(|&(p, n)| native_overlap(base, size, p, n))) {
+            return Err("compute mip raw read aliases the image");
+        }
+
+        let cache = IMAGES.try_lock().ok_or("image cache busy")?;
+        let im = cache.as_ref().ok_or("image cache absent")?;
+        let image = im.map.get(&self.key).ok_or("compute mip image absent")?;
+        if image.image != self.image || image.mem.export_id() != Some(self.backing.id)
+            || image.write_gen != self.generation || !gfx11_complete_float_mips_current(image)
+            || image.native_overlap_span() > self.guest_span
+            || !image.layout.is_some_and(|t| t.sw_mode == 9 && Images::key_of(&t) == Some(self.key) && t.metadata().is_none())
+            || im.refreshing.contains_key(&self.key) || im.pending_clears.contains_key(&self.key)
+            || im.meta_now.get(&self.key).is_some_and(|&(base, _)| base != 0)
+            || im.meta_of.values().any(|&(owner, _)| owner == self.key) {
+            return Err("compute mip backing changed before reservation");
+        }
+        if native_image_ranges_conflict(&raw_aliases) || native_buffers_alias_images_locked(im, &[], &raw_aliases).is_some()
+            || im.map.values().any(|other| other.key != self.key && (other.mem.memory == image.mem.memory
+                || planes.iter().any(|&(base, size)| native_overlap(base, size, other.key.base, other.native_overlap_span())))) {
+            return Err("compute mip aliases a cached or reserved image");
+        }
+        if compute_mip_auxiliary_overlap(im, mapping, &planes, &raw_aliases) {
+            return Err("compute mip access aliases foreign stencil or metadata");
+        }
+        let reservation = lease::Reservation::new(lease::Footprint {
+            keys: vec![self.key], images: vec![self.image], planes, metadata: Vec::new(),
+        }).ok_or("compute mip image reservation conflict")?;
+        Ok(ReservedComputeMip { binding: self, reservation, raw_aliases, cache, _mapping: mapping })
+    }
+}
+
+/// These planes live outside `Image::native_overlap_span`. The caller has
+/// expanded both its image and raw ranges to every current physical alias and
+/// holds the mapping and cache guards through receipt publication.
+#[cfg(target_os = "linux")]
+fn compute_mip_auxiliary_overlap(im: &Images, mapping: &crate::mem::MappingRead,
+    planes: &[(u64, u64)], raw: &[(u64, u64)],
+) -> bool {
+    let ranges = || planes.iter().chain(raw).copied();
+    let hit = |base, size| ranges().any(|(a, n)| native_overlap(base, size, a, n));
+    let unknown = |base| ranges().any(|(a, n)| unbounded_metadata_overlap(mapping, base, a, n));
+    im.planes.stencil_ranges().any(|(base, size)| {
+        size.filter(|&size| size != 0 && base.checked_add(size).is_some())
+            .map_or_else(|| unknown(base), |size| hit(base, size))
+    }) || im.stencil_of.iter().any(|(&base, &owner)| {
+        im.planes.span(base, owner, true).is_none_or(|size| size == 0) && unknown(base)
+    }) || im.meta_now.of.iter().map(|(&owner, &(base, _))| (base, owner))
+        .chain(im.meta_of.iter().map(|(&base, &(owner, _))| (base, owner)))
+        .any(|(base, owner)| base != 0 && {
+            im.dcc_extents.get(&(base, owner)).copied().filter(|size| *size != 0 && base.checked_add(*size).is_some())
+                .map_or_else(|| unknown(base), |size| hit(base, size))
+        }) || im.loose_fills.iter().any(|(&base, fill)| hit(base, fill.len))
+}
+
+/// An incomplete metadata footprint cannot qualify a different user's access
+/// in the same contiguous guest mapping. A gap separates the two mapped
+/// ranges. The allocation need not correspond to a single VMA.
+#[cfg(target_os = "linux")]
+fn unbounded_metadata_overlap(mapping: &crate::mem::MappingRead, metadata: u64, base: u64, size: u64) -> bool {
+    if base.saturating_add(size) <= metadata { return false; }
+    let Some(vma) = mapping.find(metadata) else { return true; };
+    let mut end = vma.end();
+    while end <= base {
+        let Some(next) = mapping.starting_at(end) else { return false; };
+        end = next.end();
+    }
+    true
 }
 
 /// Logs each distinct R32 float mip-chain shape (format, extent, levels)
@@ -6239,6 +6449,7 @@ fn native_sample_format(format: hal::Format) -> Option<(backend_amd::program::gr
         hal::Format::R8_UNORM => (HostImageFormat::R8Unorm, 1),
         hal::Format::R8G8_UNORM => (HostImageFormat::Rg8Unorm, 2),
         hal::Format::R32_SFLOAT => (HostImageFormat::R32Float, 1),
+        hal::Format::R32G32_SFLOAT => (HostImageFormat::Rg32Float, 2),
         hal::Format::R32_UINT => (HostImageFormat::R32Uint, 1),
         hal::Format::R8G8B8A8_UNORM => (HostImageFormat::Rgba8Unorm, 4),
         hal::Format::R8G8B8A8_SRGB => (HostImageFormat::Rgba8Srgb, 4),
@@ -6559,6 +6770,14 @@ pub(crate) fn try_image_recording_permit(ranges: Option<&[(u64, u64)]>) -> Optio
 #[cfg(target_os = "linux")]
 pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
     lease::pending_mapping_tickets(base, size)
+}
+
+/// Published image handbacks intersecting the final Vulkan recording scope.
+/// Unknown access waits for all published handbacks. Admission holds the
+/// recorder publication guard until the actual recording is complete.
+#[cfg(target_os = "linux")]
+pub(crate) fn pending_image_recording_tickets(scope: Option<&[(u64, u64)]>) -> gpu_backend::TicketSet {
+    lease::pending_mapping_scope(scope)
 }
 
 #[cfg(target_os = "linux")]
@@ -7863,7 +8082,7 @@ fn collect_native_draw_images(
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
         let uint_unorm_alias = c.gfx11_image_export && title_uint_unorm_alias(requested, sample.key);
         if generic_mips {
-            if requested != sample.key || !gfx11_r32_float_mips_current(tex) { return Err("sample incomplete R32 float mip ownership"); }
+            if requested != sample.key || !gfx11_complete_float_mips_current(tex) { return Err("sample incomplete R32 float mip ownership"); }
         } else {
             native_sample_current_why(tex, uint_unorm_alias)?;
         }
@@ -8305,12 +8524,39 @@ struct NativePieceLeaseData {
     ranges: Vec<super::vk::image_export::ExternalRange>,
     raw_mapping_ranges: Vec<(u64, u64)>,
     written: Vec<ImageKey>,
+    compute_mip: Option<ComputeMipWrite>,
     reservation: Option<lease::Reservation>,
     mapping_registration: Option<lease::MappingRegistration>,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     released: bool,
     repage: u64,
     finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct ComputeMipWrite {
+    key: ImageKey,
+    id: u64,
+    generation: u64,
+    level: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl ComputeMipWrite {
+    fn publish(&self, im: &mut Images) -> Result<(), String> {
+        let image = im.map.get(&self.key).ok_or("compute mip image missing at handback")?;
+        if image.mem.export_id() != Some(self.id) || image.write_gen != self.generation
+            || !gfx11_complete_float_mips_current(image) || self.level >= image.mip_gens.len() {
+            return Err("compute mip ownership changed before handback".into());
+        }
+        let generation = im.write_seq.checked_add(1).ok_or("compute mip write generation overflow")?;
+        mark_native_written(im, self.key, self.id, true)?;
+        im.write_seq = generation;
+        let image = im.map.get_mut(&self.key).unwrap();
+        image.write_gen = generation;
+        image.mip_gens[self.level] = generation;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -8352,7 +8598,7 @@ pub(crate) fn prepare_native_piece_lease<'a>(
         collect_native_piece_locked(c, im, mapping, draws, point, repage)?;
     let reservation = lease::Reservation::new(footprint).ok_or("piece image reservation conflict")?;
     let data = NativePieceLeaseData { draws, ranges, raw_mapping_ranges, written, reservation: Some(reservation),
-        mapping_registration: None, pending_release: None, released: false, repage, finished: false };
+        compute_mip: None, mapping_registration: None, pending_release: None, released: false, repage, finished: false };
     Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping: mapping, point })
 }
 
@@ -8402,15 +8648,23 @@ impl NativePieceLease<'_> {
     /// signal waiting on the release, and supplies its real ticket with
     /// written=false. Before release, dropping the prepared lease is enough.
     pub(crate) fn queue_handback(
-        mut self, ticket: gpu_backend::Ticket,
+        self, ticket: gpu_backend::Ticket,
         timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
         written: bool,
     ) -> Result<QueuedNativePieceHandback, String> {
+        self.queue_handback_with_point(ticket, timeline, ticket.seq, written)
+    }
+
+    pub(crate) fn queue_handback_with_point(
+        mut self, receipt: gpu_backend::Ticket,
+        timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
+        native_point: u64, written: bool,
+    ) -> Result<QueuedNativePieceHandback, String> {
         let data = self.data.as_mut().ok_or("piece lease absent")?;
-        if !data.released || ticket.seq == 0 { return Err("piece release or ticket absent".into()); }
+        if !data.released || receipt.seq == 0 || native_point == 0 { return Err("piece release or ticket absent".into()); }
         let reservation = data.reservation.as_ref().ok_or("piece reservation absent")?;
-        data.mapping_registration = Some(reservation.register_mapping_with_raw(ticket, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
-        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
+        data.mapping_registration = Some(reservation.register_mapping_with_raw(receipt, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
+        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, native_point)?;
         let data = self.data.take().unwrap();
         // Invalidate memoized handles before permitting disjoint recording.
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8447,12 +8701,16 @@ impl QueuedNativePieceHandback {
         let ranges = data.reservation.as_ref().and_then(lease::Reservation::guest_ranges)
             .ok_or("piece image reservation absent")?;
         if ranges.planes.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
+            || data.compute_mip.is_some() && data.raw_mapping_ranges.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
             || ranges.metadata.iter().any(|&(base, span)| span.is_none_or(|span| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))) {
             return Err("native piece lost guest image mapping".into());
         }
         // Keep mapping registration visible until the cache is updated.
         drop(data.reservation.take());
         if written {
+            if let Some(mip) = &data.compute_mip {
+                mip.publish(im)?;
+            }
             // The final writer determines the same ownership bookkeeping as
             // an individual draw. Every key is updated exactly once.
             for &key in &data.written {
@@ -13237,7 +13495,7 @@ impl Images {
         });
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
-        self.planes.drop_image(&old);
+        self.planes.replace_image(old, new_key);
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -16307,6 +16565,8 @@ impl Images {
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
+            #[cfg(target_os = "linux")]
+            self.planes.note_stencil_binding(s.stencil_base, k);
             let old = self.stencil_of.insert(s.stencil_base, k);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -20802,13 +21062,13 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         // Exercise two independent extents and both initial allocation orders.
-        for (i, (width, height, levels)) in [(1280, 720, 9), (1536, 864, 4)].into_iter().enumerate() {
+        for (i, (width, height, levels, guest_sw)) in [(1280, 720, 9, 9), (1536, 864, 4, 9), (512, 256, 9, 27)].into_iter().enumerate() {
             let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
             let t = Tsharp::decode(&[
                 (base >> 8) as u32,
                 ((base >> 40) as u32 & 0xff) | (22 << 20) | (((width - 1) & 3) << 30),
                 ((width - 1) >> 2) | ((height - 1) << 14),
-                0x924 | ((levels - 1) << 16) | (27 << 20) | (9 << 28),
+                0x924 | ((levels - 1) << 16) | (guest_sw << 20) | (9 << 28),
                 0, (levels - 1) << 4, 0, 0,
             ]);
             let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
@@ -20863,6 +21123,90 @@ mod export_lease_tests {
                 va: 0xffff8000_01000000, size: backing.size, alignment: backing.alignment,
             }, expected).is_some());
             unsafe { lease.cancel() }.unwrap();
+            let guest_mip = |level: u32| {
+                let mut words = t.raw;
+                words[3] = (words[3] & !0x01ff_f000) | (9 << 20) | (level << 16) | (level << 12);
+                Tsharp::decode(&words)
+            };
+            let read = guest_mip(2);
+            let write = guest_mip(3);
+            with(|im| {
+                im.view_full(&read, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                im.view_full(&write, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            });
+            flush_uploads();
+            let identity = || with(|im| {
+                let img = &im.map[&key];
+                (img.image, img.mem.export_id().unwrap(), img.write_gen, img.views.len(), img.used.get())
+            });
+            let before = identity();
+            let mapping = crate::mem::try_mapping_read().unwrap();
+            if guest_sw != 9 {
+                assert_eq!(prepare_compute_mip_binding(&read, &write, &mapping).err(), Some("compute mip cached guest layout changed"));
+                assert_eq!(identity(), before);
+                continue;
+            }
+            let pair = prepare_compute_mip_binding(&read, &write, &mapping).unwrap();
+            assert_eq!((pair.key, pair.image, pair.backing.id, pair.generation), (key, before.0, before.1, before.2));
+            assert_eq!(pair.guest_views.map(|t| t.raw), [read.raw, write.raw]);
+            assert_eq!(identity(), before);
+            assert!(pair.guest_span <= span);
+            assert_eq!(pair.repage, crate::mem::repage_seq());
+            assert!(pair.descriptors.iter().all(|t| t.len() >= 32));
+            assert!(!pair.allocation_descriptor.is_empty());
+            for (qualified, level) in pair.layouts.iter().zip([2, 3]) {
+                assert!(matches!(qualified, QualifiedRadvSampledLayout::Gfx11 { layout, .. }
+                    if (layout.base_level, layout.level_count) == (level, 1)));
+            }
+            assert_eq!(pair.reserve(&mapping, &[(key.base, crate::mem::PAGE)]).err(),
+                Some("compute mip raw read aliases the image"));
+            let pair = prepare_compute_mip_binding(&read, &write, &mapping).unwrap();
+            let reserved = pair.reserve(&mapping, &[]).unwrap();
+            assert!(native_image_buffer_writes_conflict(&[(key.base, crate::mem::PAGE)]));
+            assert!(reserved.reservation.guest_ranges().unwrap().planes.iter().any(|&(base, _)| base == key.base));
+            drop(reserved);
+            assert!(!native_image_buffer_writes_conflict(&[(key.base, crate::mem::PAGE)]));
+            assert_eq!(identity(), before);
+            assert_eq!(prepare_compute_mip_binding(&read, &read, &mapping).err(),
+                Some("compute mip needs distinct plain mip views"));
+            let saved = with(|im| std::mem::take(&mut im.map.get_mut(&key).unwrap().mip_gens[1]));
+            assert_eq!(prepare_compute_mip_binding(&read, &write, &mapping).err(), Some("compute mip backing is not current"));
+            with(|im| im.map.get_mut(&key).unwrap().mip_gens[1] = saved);
+            let before_mips = with(|im| im.map[&key].mip_gens.clone());
+            let point = super::super::exec::next_seq().saturating_sub(1);
+            let pair = prepare_compute_mip_binding(&read, &write, &mapping).unwrap();
+            let mut piece = pair.reserve(&mapping, &[]).unwrap().into_piece(point).unwrap();
+            let (_release, first_point) = piece.release().unwrap();
+            assert_eq!(first_point, 1);
+            let c = super::super::vk::ctx();
+            use ash::vk;
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+            let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+            let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+            let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+            // Distinct physical and receipt points. Simulate the native signal
+            // so only the actual Vulkan reacquire and mip publication run here.
+            let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 7 };
+            let receipt = piece.queue_handback_with_point(ticket, &timeline, 1, true).unwrap();
+            drop(mapping);
+            assert!(!receipt.ready().unwrap());
+            assert_eq!(pending_image_mapping_tickets(key.base, span).tickets(), &[ticket]);
+            unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+            std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+            assert!(pending_image_mapping_tickets(key.base, span).tickets().is_empty());
+            with(|im| {
+                let img = &im.map[&key];
+                assert_eq!(img.mem.export_id(), Some(before.1));
+                assert!(img.write_gen > before.2);
+                let mut expected = before_mips;
+                expected[3] = img.write_gen;
+                assert_eq!(img.mip_gens, expected);
+            });
+            drop(timeline);
+            unsafe { c.device.destroy_semaphore(sem, None); }
             for level in 0..levels {
                 let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
                 assert_eq!(raw.len(), ((width >> level).max(1) * (height >> level).max(1) * 4) as usize);
@@ -20874,14 +21218,14 @@ mod export_lease_tests {
             with(|im| {
                 let image = im.map.get_mut(&key).unwrap();
                 image.mip_gens[0] = saved;
-                assert!(gfx11_r32_float_mips_current(image));
+                assert!(gfx11_complete_float_mips_current(image));
                 image.write_gen += 1;
-                assert!(!gfx11_r32_float_mips_current(image));
+                assert!(!gfx11_complete_float_mips_current(image));
                 image.write_gen -= 1;
                 image.unsequenced_write = true;
-                assert!(!gfx11_r32_float_mips_current(image));
+                assert!(!gfx11_complete_float_mips_current(image));
                 image.unsequenced_write = false;
-                assert!(gfx11_r32_float_mips_current(image));
+                assert!(gfx11_complete_float_mips_current(image));
             });
         }
     }
@@ -21213,6 +21557,51 @@ mod export_lease_tests {
     #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn captured_d32s8_depth_sample_handoff() {
         captured_depth_sample_handoff(24);
+    }
+
+    #[test]
+    #[ignore = "stock gfx1151 RADV float mip views, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_NATIVE_R32_MIPS=1; run under GPU lock"]
+    fn gfx1151_sw9_rg32_and_rgba16_mip_bindings() {
+        use backend_amd::program::graphics::{HostImageFormat, QualifiedRadvSampledLayout};
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        for (i, (word1, dst, max_mip, read, format)) in [
+            (0xc400_0000, 0x22c, 8, 0, HostImageFormat::Rg32Float),
+            (0xc470_0000, 0xfac, 5, 4, HostImageFormat::Rgba16Float),
+        ].into_iter().enumerate() {
+            let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
+            let mip = |level: u32| Tsharp::decode(&[(base >> 8) as u32, word1 | ((base >> 40) as u32 & 0xff),
+                0x00b3_c13f, 0x9090_0000 | level << 16 | level << 12 | dst, 0, 0x0070_0000 | max_mip << 4, 0, 0]);
+            let tex = mip(0);
+            let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "SW9 float mip probe").unwrap();
+            let dim = Some(hal::ViewDim::D2);
+            for level in 0..=max_mip {
+                with(|im| {
+                    let (_, image, _) = im.view_full(&mip(level), true, 0, dim, None).unwrap();
+                    im.reap(0, 0);
+                    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: level, levels: 1, base_layer: 0, layers: 1 };
+                    im.one_shot(|cmd| {
+                        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 2.0, 3.0, 4.0]), &[range]);
+                        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                    });
+                });
+            }
+            let (read, write) = (mip(read), mip(read + 1));
+            with(|im| { im.view_full(&read, false, 0, dim, None).unwrap(); });
+            flush_uploads();
+            let mapping = crate::mem::try_mapping_read().unwrap();
+            let binding = prepare_compute_mip_binding(&read, &write, &mapping).unwrap();
+            for (qualified, selected) in binding.layouts.iter().zip([read.base_level, write.base_level]) {
+                assert!(matches!(qualified, QualifiedRadvSampledLayout::Gfx11 { layout, .. }
+                    if (layout.format, layout.base_level, layout.level_count, layout.dst_sel) == (format, selected, 1, dst as u16)));
+            }
+            assert!(binding.reserve(&mapping, &[]).is_ok());
+        }
     }
 
     #[test]
