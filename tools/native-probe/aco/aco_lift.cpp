@@ -1723,6 +1723,13 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             }
          }
          bool valu = in->isVALU();
+         /* LLVM omits op_sel_hi on packed ALU when every high result
+          * source selects the high half. ACO's zero-initialized field
+          * otherwise selects the low half a second time. Mixed FMA
+          * opcodes have different defaults; leave those unchanged.
+          * The explicit modifier parsing below overrides these defaults. */
+         if (in->isVOP3P() && (l.mn.rfind("v_pk_", 0) == 0 || l.mn.rfind("v_dot", 0) == 0))
+            in->valu().opsel_hi = BITFIELD_MASK(std::min(no, 3u));
          /* LLVM omits the old destination on read-modify-write ALU forms (e.g.
           * v_fmac, v_writelane, s_bitset). Use ACO's own tied-definition metadata
           * so its hazard passes see the dependency on the previous register value. */
