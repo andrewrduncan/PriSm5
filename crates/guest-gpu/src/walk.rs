@@ -116,6 +116,12 @@ pub trait Host {
     fn shaders_write(&self, open: &WorkList, r: Range) -> bool;
     /// The queue may go on past `w` (`Backend::satisfied`). A wait on an unreadable address passes.
     fn passes(&self, w: &Wait) -> bool;
+    /// The backend runs a memory wait that the open list's own CP write satisfies in queue order
+    /// (the write comes first on the same ring, so the GPU's poll ends): such a wait stays in
+    /// the list instead of sealing it and waiting on the CPU. Native only.
+    fn in_list_waits(&self) -> bool {
+        false
+    }
     fn shown(&self, handle: i32, buffer: i32) -> bool;
     /// The completion item of `node`, an interrupt or a flip about to enter the list.
     fn item(&mut self, node: &Node) -> Item;
@@ -181,6 +187,9 @@ pub struct Walk {
     held: Option<Node>,
     /// Memory the CP writes in the open list.
     writes: Vec<Range>,
+    /// Values the CP writes last in the open list, with no shader work after them (address,
+    /// value, 8 bytes): what a wait on them will find there ([`Host::in_list_waits`]).
+    labels: Vec<(u64, u64, bool)>,
     /// The open list holds a draw or dispatch.
     shaders: bool,
     longest: usize,
@@ -189,7 +198,7 @@ pub struct Walk {
 impl Walk {
     /// `longest`: the work nodes of a list at most.
     pub fn new(builder: Builder, longest: usize) -> Self {
-        Self { builder, spare: None, buffers: Vec::new(), words: Vec::new(), held: None, writes: Vec::new(), shaders: false, longest: longest.max(1) }
+        Self { builder, spare: None, buffers: Vec::new(), words: Vec::new(), held: None, writes: Vec::new(), labels: Vec::new(), shaders: false, longest: longest.max(1) }
     }
 
     pub fn state(&self) -> &GuestState<TrackedRegisters> {
@@ -292,11 +301,13 @@ impl Walk {
                 return Go::Next;
             }
             Op::Wait(w) if w.at.compares_memory() => {
-                // Satisfaction can come from another queue's submitted promise. Submit earlier
-                // work first so the promise orders only work after this wait, never its writers.
-                self.seal(host, Seal::Wait);
-                if !host.passes(&w) {
-                    return Go::Stop(Stop::Wait(w));
+                if !(host.in_list_waits() && self.proved_in_list(host, &w)) {
+                    // Satisfaction can come from another queue's submitted promise. Submit earlier
+                    // work first so the promise orders only work after this wait, never its writers.
+                    self.seal(host, Seal::Wait);
+                    if !host.passes(&w) {
+                        return Go::Stop(Stop::Wait(w));
+                    }
                 }
             }
             Op::Control(Control::Buffer { address, words, chain }) => {
@@ -389,6 +400,42 @@ impl Walk {
 
     /// What the CP changes when it runs work node `by`: registers, and memory the walk may read.
     fn effects<H: Host>(&mut self, host: &mut H, node: &Node, by: u32, read: &impl Fn(u64) -> u32) {
+        let before = self.writes.len();
+        self.effects_of(host, node, by, read);
+        // Known label values: any other write over one forgets it; shader work forgets them all
+        // (a shader may write a label, unseen).
+        if matches!(node.op, Op::Draw(_) | Op::Dispatch(_)) {
+            self.labels.clear();
+        }
+        for i in before..self.writes.len() {
+            let w = self.writes[i];
+            self.labels.retain(|&(a, _, wide)| !w.overlaps(Range { start: a, bytes: if wide { 8 } else { 4 } }));
+        }
+        match node.op {
+            Op::Release(r) if matches!(r.data_kind(), 1 | 2) => {
+                let wide = r.data_kind() == 2;
+                self.labels.push((r.address, if wide { r.data } else { r.data & 0xffff_ffff }, wide));
+            }
+            Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, data }) => {
+                for i in 0..data.count {
+                    self.labels.push((address + 4 * u64::from(i), u64::from(read(data.word(i))), false));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The open list's last CP write to `w`'s word satisfies it, no shader work came after, and
+    /// no submitted work may still write it: the GPU passes `w` in queue order.
+    fn proved_in_list<H: Host>(&self, host: &H, w: &Wait) -> bool {
+        let address = w.at.address;
+        let Some(&(_, value, _)) = self.labels.iter().rev().find(|&&(a, _, wide)| a == address && wide == w.at.wide) else {
+            return false;
+        };
+        w.test.satisfied(value) && !host.pending(Range { start: address, bytes: if w.at.wide { 8 } else { 4 } })
+    }
+
+    fn effects_of<H: Host>(&mut self, host: &mut H, node: &Node, by: u32, read: &impl Fn(u64) -> u32) {
         let mut writes = |start: u64, bytes: u64| self.writes.push(Range { start, bytes });
         match node.op {
             Op::Draw(d) => {
@@ -478,6 +525,7 @@ impl Walk {
             self.builder.defer(Deferred::EARLIER, &[d.register]);
         }
         self.writes.clear();
+        self.labels.clear();
         self.shaders = false;
         self.spare = host.submit(list, why);
     }
@@ -516,6 +564,7 @@ mod tests {
         shader_writes: Vec<Range>,
         shown: bool,
         full: bool,
+        in_list: bool,
         items: u64,
         lists: Vec<(WorkList, Seal)>,
         problems: Vec<Problem>,
@@ -554,6 +603,9 @@ mod tests {
         }
         fn shown(&self, _: i32, _: i32) -> bool {
             self.shown
+        }
+        fn in_list_waits(&self) -> bool {
+            self.in_list
         }
         fn item(&mut self, node: &Node) -> Item {
             if self.full && matches!(node.op, Op::Frame(_)) {
@@ -623,6 +675,40 @@ mod tests {
         start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw(), wait(DATA, 1)]);
         assert_eq!(w.run(&mut h), Walked::Done);
         assert_eq!(h.seals(), [(2, Seal::Wait), (2, Seal::Wait), (1, Seal::BufferEnd)]);
+    }
+
+    /// Native (in-list waits): a wait the list's own release satisfies stays in the list, with
+    /// no seal and no CPU test; the GPU meets it in queue order.
+    #[test]
+    fn a_wait_the_list_itself_satisfies_stays_in_the_list_on_native() {
+        let in_list = |packets: &[Vec<u32>], pending: bool| {
+            let (mut w, mut h) = (walk(), Fake { in_list: true, ..Fake::default() });
+            if pending {
+                h.pending.push(Range { start: DATA, bytes: 4 });
+            }
+            start(&mut w, &mut h, packets);
+            let _ = w.run(&mut h);
+            h.seals()
+        };
+        // Label 0 in memory (unmet on the CPU), release 1, wait 1: one list.
+        assert_eq!(in_list(&[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()], false), [(4, Seal::BufferEnd)]);
+        // The wait is still in the list, after its release.
+        // A different value: not proved, today's seal (and the CPU wait).
+        assert_eq!(in_list(&[draw(), release(DATA, 1, 0), wait(DATA, 2), draw()], false), [(2, Seal::Wait)]);
+        // Shader work after the release (it may write the label): sealed.
+        assert_eq!(in_list(&[release(DATA, 1, 0), draw(), wait(DATA, 1), draw()], false)[0], (2, Seal::Wait));
+        // Submitted work may still write it: sealed.
+        assert_eq!(in_list(&[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()], true)[0], (2, Seal::Wait));
+        // A later CP write over it forgets the value.
+        let over = packet(op::WRITE_DATA, &[5 << 8, DATA as u32, 0, 7]);
+        assert_eq!(in_list(&[release(DATA, 1, 0), over.clone(), wait(DATA, 1)], false)[0], (2, Seal::Wait));
+        // WRITE_DATA's own value proves it too.
+        assert_eq!(in_list(&[draw(), over, wait(DATA, 7)], false), [(3, Seal::BufferEnd)]);
+        // Without the capability (Vulkan): unchanged.
+        let (mut w, mut h) = (walk(), Fake::default());
+        start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()]);
+        assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
+        assert_eq!(h.seals(), [(2, Seal::Wait)]);
     }
 
     #[test]
