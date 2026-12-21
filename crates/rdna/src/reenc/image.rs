@@ -55,8 +55,15 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// Whether the host implements a gfx10 SW_MODE value as the same mode. gfx11 dropped the
 /// standard (_S) and the non-XOR render/Z forms; it keeps linear, the display (_D) forms and
 /// the XOR render/Z forms (Mesa addrlib gfx11 swizzle mode table). gfx12 renumbers its modes.
+///
+/// The XOR modes (16..=27) are implemented but not with the guest's address equation: the
+/// guest tiled with gfx10.1 non-RB+ patterns and its own pipe count, the host hashes with
+/// RB+ patterns and its own GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass
+/// through only with DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
 fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
-    host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
+    static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
+    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && matches!(mode, 18 | 22 | 24 | 26 | 27))
 }
 
 fn image_user(i: &Inst) -> bool {
