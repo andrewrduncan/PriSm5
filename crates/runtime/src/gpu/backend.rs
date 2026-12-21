@@ -157,6 +157,9 @@ pub(crate) fn install(b: &'static dyn Backend) {
 impl Backend for VulkanBackend {
     fn caps(&self) -> &Caps {
         static UNOPENED: OnceLock<Caps> = OnceLock::new();
+        #[cfg(gpu_metal)]
+        return UNOPENED.get_or_init(|| Caps { backend: BackendKind::Vulkan, device: "Metal (gpu::hal::metal)".into(), gfx_level: None, profile: "auto".into(), available: true, work_lists: true });
+        #[cfg(gpu_vulkan)]
         if let Some(c) = super::vk::try_ctx() {
             self.caps.get_or_init(|| {
                 let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
@@ -320,6 +323,9 @@ impl Backend for VulkanBackend {
     }
 
     fn budget(&self) -> MemBudget {
+        #[cfg(gpu_metal)]
+        return MemBudget::default();
+        #[cfg(gpu_vulkan)]
         super::vk::try_ctx().map_or_else(MemBudget::default, |c| c.backend_budget())
     }
 

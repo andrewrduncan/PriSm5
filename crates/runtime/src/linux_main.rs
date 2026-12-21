@@ -29,6 +29,7 @@ fn shutdown(code: i32) -> ! {
         gpu::pcache::clear_crash_suspects();
         gpu::precompile::exact_flush();
         gpu::trcache::flush();
+        #[cfg(gpu_vulkan)]
         gpu::hal::gfx_replay::flush();
         if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     }
@@ -465,7 +466,10 @@ fn run() -> Result<(), String> {
         let status = if mode == "--prebuild-translations" {
             gpu::precompile::prebuild_translations(shaders.join("translations"), workers)
         } else {
-            gpu::precompile::prebuild_graphics(&shaders, workers)
+            #[cfg(gpu_vulkan)]
+            { gpu::precompile::prebuild_graphics(&shaders, workers) }
+            #[cfg(not(gpu_vulkan))]
+            { Err(format!("{mode} needs the Vulkan backend")) }
         }?;
         shutdown(status);
     }
@@ -576,6 +580,8 @@ fn run() -> Result<(), String> {
         let code = gpu::compbench::precompile_all(&game.source, threads as usize, progress.as_deref(), Some(&shaders.join("prepared.txt")));
         shutdown(code);
     }
+    #[cfg(gpu_vulkan)]
+    #[cfg(gpu_vulkan)]
     if !headless && !load_only && !relay
         && let Err(e) = gpu::hal::gfx_replay::enable(&shaders)
     {

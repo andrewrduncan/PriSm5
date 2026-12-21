@@ -15,9 +15,12 @@ name = "prism5"
 path = "src/main.rs"
 
 [features]
-# Metal is selected on macOS. The dependency is target-specific.
+# macOS: `metal` (default) runs the core on the proven Metal hal (`gpu::hal::metal`);
+# `metal-native` instead selects the work-list Metal backend (crates/backend-metal).
+# Neither changes a Linux or Windows build.
 default = ["metal"]
-metal = ["dep:backend-metal"]
+metal = []
+metal-native = ["dep:backend-metal"]
 
 [dependencies]
 platform = { path = "../platform" }

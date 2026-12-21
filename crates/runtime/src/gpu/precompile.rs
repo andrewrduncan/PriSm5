@@ -727,7 +727,7 @@ fn init_graphics_prebuild_profile() -> Result<(), String> {
 
 /// Replays recorded pipeline inputs with their live creation paths. Each driver
 /// handle is released after creation, allowing the normal disk store to serve it later.
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
 

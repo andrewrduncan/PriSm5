@@ -60,7 +60,7 @@ pub use sync::*;
 pub mod vulkan;
 #[cfg(gpu_vulkan)]
 mod vulkan_gpu;
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 pub(crate) mod gfx_replay;
 
 #[cfg(gpu_vulkan)]
@@ -68,6 +68,14 @@ pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
 #[cfg(gpu_vulkan)]
 pub type B = backend::Vulkan;
+
+#[cfg(gpu_metal)]
+pub mod metal;
+#[cfg(gpu_metal)]
+pub use metal::backend;
+/// The selected backend (`Backend` implementation).
+#[cfg(gpu_metal)]
+pub type B = backend::Metal;
 
 mod cmd;
 pub use cmd::*;
