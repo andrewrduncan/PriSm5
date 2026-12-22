@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng", "imgraw",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
 ];
@@ -1145,6 +1145,20 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         r.map(|_| ())
                     }
                     _ => Err("usage: imgpng <hex address> <name>".into()),
+                }
+            }
+            "imgraw" => {
+                // Diagnosis: `imgraw <name> <hex address>[,...]`: the GPU images at those guest
+                // addresses, all layers and slices of mip 0, as bare texels in the run directory.
+                let name: String = parts.next().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let at: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+                match crate::run_dir() {
+                    Some(dir) if !name.is_empty() && !at.is_empty() => {
+                        let lines = gpu::images::with(|im| at.iter().flat_map(|&a| im.dump_whole(a, dir, &name)).collect::<Vec<_>>());
+                        info!("control: imgraw {name} at flip {flip}:\n    {}", lines.join("\n    "));
+                        Ok(())
+                    }
+                    _ => Err("usage: imgraw <name> <hex address>[,<hex address>...]".into()),
                 }
             }
             "imgprobe" => {

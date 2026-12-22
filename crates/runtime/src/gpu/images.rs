@@ -12850,6 +12850,39 @@ impl Images {
         Ok(format!("{}x{} {:?} {} levels (cached there: {})", k.width, k.height, k.format, k.levels, all.join("; ")))
     }
 
+    /// Diagnosis (`imgraw <name> <address>[,...]`): every image the GPU wrote at `base` (none: every
+    /// one cached there), mip 0 with all its layers or slices, as bare texels in
+    /// `<dir>/<raw_name>`, rows without padding: the native backend's dumps, to compare with.
+    /// What was written, a line each.
+    pub fn dump_whole(&mut self, base: u64, dir: &std::path::Path, name: &str) -> Vec<String> {
+        let mut found: Vec<(ImageKey, hal::Image, bool, u64)> = self.map.iter().filter(|(k, _)| k.base == base).map(|(k, i)| (*k, i.image, i.gpu_written, i.write_gen)).collect();
+        if found.iter().any(|f| f.2) {
+            found.retain(|f| f.2);
+        }
+        // (The one written last first.)
+        found.sort_by_key(|f| std::cmp::Reverse(f.3));
+        if found.is_empty() {
+            return vec![format!("{base:#x}: no image cached there")];
+        }
+        let mut lines = Vec::new();
+        for (n, (k, image, written, _)) in found.into_iter().enumerate() {
+            let what = format!("{base:#x} {}x{}x{} {:?}{}{}", k.width, k.height, k.layers, k.format, if k.ty3d { " 3D" } else { "" }, if written { "" } else { " (not written by the GPU)" });
+            if is_compressed(k.format) || texel_bytes(k.format) == 0 {
+                lines.push(format!("{what}: left out, not plain texels"));
+                continue;
+            }
+            let aspect = if is_depth(k.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+            let (depth, layers) = if k.ty3d { (k.layers, 1) } else { (1, k.layers) };
+            let file = raw_name(name, &k, n);
+            let done = self.read_back_slice(image, k.format, aspect, k.width, k.height, 0, 0, depth, layers).and_then(|raw| std::fs::write(dir.join(&file), raw).map_err(|e| e.to_string()));
+            lines.push(match done {
+                Ok(()) => format!("{what}: {file}"),
+                Err(e) => format!("{what}: {e}"),
+            });
+        }
+        lines
+    }
+
     /// Writes the GPU-written color images (mip 0, layer 0) to `dir` as PNG
     /// files named <address>_<width>x<height>_<format>.png (frame captures).
     pub fn dump_targets(&mut self, dir: &std::path::Path) -> usize {
@@ -13775,3 +13808,15 @@ fn mip0_only() -> bool {
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// `Images::dump_whole`'s file for image `k`, the `nth` last written at its address.
+fn raw_name(name: &str, k: &ImageKey, nth: usize) -> String {
+    format!("{name}-{:x}-{}x{}x{}-{:?}{}.raw", k.base, k.width, k.height, k.layers, k.format, if nth == 0 { String::new() } else { format!("-older{nth}") })
+}
+
+#[test]
+fn whole_dumps_name_address_size_and_age() {
+    let k = ImageKey { base: 0x3b4780000, format: hal::Format::R16G16B16A16_SFLOAT, width: 214, height: 120, layers: 72, levels: 1, ty3d: true, cube: false };
+    assert_eq!(raw_name("s1", &k, 0), "s1-3b4780000-214x120x72-R16G16B16A16_SFLOAT.raw");
+    assert_eq!(raw_name("s1", &k, 2), "s1-3b4780000-214x120x72-R16G16B16A16_SFLOAT-older2.raw");
+}
