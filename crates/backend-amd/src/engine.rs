@@ -475,11 +475,37 @@ pub(crate) fn time(kind: &'static str, d: Duration) {
     e.1 += d;
 }
 
+// Optional cumulative snapshots from a chosen flip. A slow transition
+// can take longer than a run's remaining time to reach the next 300.
+fn report_window(spec: &str) -> Option<(u64, u64)> {
+    let (start, period) = spec.split_once(':')?;
+    let start = start.parse().ok()?;
+    let period = period.parse().ok()?;
+    (period != 0).then_some((start, period))
+}
+
+fn report_due(n: u64, window: Option<(u64, u64)>) -> bool {
+    n % 300 == 0 || window.is_some_and(|(start, period)| n >= start && (n - start) % period == 0)
+}
+
+#[test]
+fn slow_report_preserves_the_default_and_handles_invalid_periods() {
+    assert_eq!(report_window("7:0"), None);
+    assert_eq!(report_window("7:"), None);
+    assert_eq!(report_window("7"), None);
+    assert!(!report_due(7, None));
+    let window = report_window("297:2");
+    let flips: Vec<_> = (290..303).filter(|&n| report_due(n, window)).collect();
+    assert_eq!(flips, [297, 299, 300, 301]);
+    assert!(report_due(300, None));
+}
+
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
 #[derive(Default)]
 pub struct Skipped {
     rows: Mutex<HashMap<String, (u64, String)>>,
     flips: AtomicU64,
+    report_start: OnceLock<Instant>,
     total: AtomicU64,
     unbound_colours: AtomicU64,
 }
@@ -508,11 +534,17 @@ impl Skipped {
 
     fn flip(&self) {
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 300 == 0 {
+        static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+        let window = *WINDOW.get_or_init(|| report_window(&std::env::var("DS_NATIVE_REPORT_AT").ok()?));
+        let start = window.map(|_| self.report_start.get_or_init(Instant::now));
+        if report_due(n, window) {
+            if let Some(start) = start {
+                eprintln!("native flip {n} elapsed since first flip {} us", start.elapsed().as_micros());
+            }
             let mut s = String::new();
             self.table(&mut s);
             eprintln!("native flip {n}: {s}");
-            let t = TIMES.lock().unwrap();
+            let t = TIMES.lock().unwrap().clone();
             let mut v: Vec<_> = t.iter().collect();
             v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
             let line: Vec<String> = v.iter().map(|(k, (c, d))| format!("{k} {c} in {:.0} ms ({:.1} ms/flip, {:.0} us each)", d.as_secs_f64() * 1e3, d.as_secs_f64() * 1e3 / n as f64, d.as_secs_f64() * 1e6 / (*c).max(1) as f64)).collect();
