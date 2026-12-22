@@ -22,9 +22,9 @@
 //!   (`marks_taken`), as do file reads, CP writes the CPU performs and
 //!   mapping changes (`invalidate`).
 //! - Hosted (the default, `hosted::wants_host`): pages quiet for ARM_QUIET flips (doubled each time an
-//!   arming ended in a write, up to ARM_MAX_LEVEL) and found clean by takes
-//!   in ARM_USES epochs since, inside import windows at least SETTLE flips
-//!   old (protecting a new import's pages lost the device: FINDINGS.md
+//!   arming ended in a write, up to ARM_MAX_LEVEL), in words takes looked at
+//!   in ARM_USES epochs since their last fault or invalidation, inside
+//!   import windows at least SETTLE flips old (protecting a new import's pages lost the device: FINDINGS.md
 //!   2026-10-26) are armed read-only through the host; while the host's bit
 //!   stays set (no write fault, disarm or mapping change since) such a page
 //!   needs no take. Pages GPU work writes are armed too (since 2026-11-05:
@@ -64,7 +64,7 @@ const CHUNKS: usize = ((MIRROR_END - MIRROR_BASE) >> CHUNK_SHIFT) as usize;
 /// Flips a page stays unwritten before it is armed the first time.
 const ARM_QUIET: u64 = 30;
 const ARM_MAX_LEVEL: u8 = 6;
-/// Epochs a page must have been found clean in since its last write.
+/// Epochs a page's word must have been looked at in since a fault in it or an invalidation.
 const ARM_USES: u8 = 8;
 /// Faults on armed pages within BURST_MS that disarm a chunk (its own, or
 /// all chunks' together while it had some), the flips its arming then
@@ -203,8 +203,9 @@ struct Chunk {
     /// validation, invalidation, take that found it clean, arming, upload
     /// recorded and upload left to an earlier part's copy (`STAMP_*`).
     stamps: Box<[[AtomicU32; STAMPS]]>,
-    /// Epochs a take looked at the word in since a write to one of its pages
-    /// was last found (at most ARM_USES), and the last epoch counted. (Per
+    /// Epochs a take looked at the word in since a fault in it or an invalidation (at most
+    /// ARM_USES; a write a take found does not count: `note_written`), and the last epoch
+    /// counted. (Per
     /// page until 2026-10-27 late night: every take over a pool of ~113 MB
     /// then updated ~27,000 pages one by one.)
     uses: [AtomicU8; WORDS],
@@ -2456,6 +2457,8 @@ static TAKE_CENSUS: [[AtomicU64; 10]; 2] = [const { [const { AtomicU64::new(0) }
 /// chunk held, too few clean epochs, written lately, outside settled import
 /// windows], by thread kind.
 static TAKE_CENSUS_NOT: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+/// Takes of at most 16 pages, not all armable, with a page not armable for each of those reasons.
+static TAKE_CENSUS_SMALL: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
 
 /// The pages of [a, b) that `try_arm` would arm now (its per-page rules and
 /// the settled import windows), with the others' reasons added to `not`.
@@ -2518,7 +2521,7 @@ fn take_census_line() -> String {
             continue;
         }
         parts.push(format!(
-            "{name}: {} takes ({} pages, {:.1} ms, {} pages found written), all pages armable {} ({} pages, {:.1} ms), pages armable {} (not: no chunk {}, armed {}, chunk held {}, too few clean epochs {}, written lately {}, outside settled windows {}), takes of at most 16 pages {} ({:.1} ms)",
+            "{name}: {} takes ({} pages, {:.1} ms, {} pages found written), all pages armable {} ({} pages, {:.1} ms), pages armable {} (not: no chunk {}, armed {}, chunk held {}, too few clean epochs {}, written lately {}, outside settled windows {}), takes of at most 16 pages {} ({:.1} ms; with a page not armable for each of those reasons {:?})",
             v[0],
             v[1],
             v[2] as f64 / 1e6,
@@ -2534,7 +2537,8 @@ fn take_census_line() -> String {
             n[4],
             n[5],
             v[8],
-            v[9] as f64 / 1e6
+            v[9] as f64 / 1e6,
+            TAKE_CENSUS_SMALL[k].each_ref().map(|x| x.load(Ordering::Relaxed))
         ));
     }
     if parts.is_empty() {
@@ -2550,7 +2554,7 @@ pub fn take_census_reset() {
             x.store(0, Ordering::Relaxed);
         }
     }
-    for t in TAKE_CENSUS_NOT.iter() {
+    for t in TAKE_CENSUS_NOT.iter().chain(TAKE_CENSUS_SMALL.iter()) {
         for x in t.iter() {
             x.store(0, Ordering::Relaxed);
         }
@@ -2657,6 +2661,9 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
             for (j, &v) in not.iter().enumerate() {
                 if v != 0 {
                     TAKE_CENSUS_NOT[k][j].fetch_add(v, Ordering::Relaxed);
+                    if pages <= 16 {
+                        TAKE_CENSUS_SMALL[k][j].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -3776,18 +3783,9 @@ fn try_arm(a: u64, b: u64, frame: u64, armable: &Armable) {
             not[R_USES] += cand.count_ones() as u64;
             cand = 0;
         }
-        let base = w * 64;
-        let mut r = cand;
-        while r != 0 {
-            let k = r.trailing_zeros() as usize;
-            r &= r - 1;
-            let wrote = c.wrote[base + k].load(Ordering::Acquire) as u64;
-            let need = ARM_QUIET << (c.level[base + k].load(Ordering::Acquire) + quiet_shift).min(16);
-            if wrote == 0 || frame.saturating_sub(wrote - 1) < need {
-                not[R_QUIET] += 1;
-                cand &= !(1u64 << k);
-            }
-        }
+        let quiet = quiet_pages(c, w, cand, frame, quiet_shift);
+        not[R_QUIET] += (cand & !quiet).count_ones() as u64;
+        cand = quiet;
         // The word's runs of candidates (a run goes on across words).
         let wa = x & !(64 * PAGE - 1);
         let (mut pos, end) = ((idx(x) % 64) as u32, (idx(x) % 64) as u32 + ((e - x) / PAGE) as u32);
@@ -4816,6 +4814,58 @@ pub fn trace_event(p: u64, what: &str) {
     crate::info!("fe2 trace {p:#x} at flip {} on {}: {what} [{st}]", super::FRAMES.load(Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
 }
 
+/// A take found page `i` of the chunk written (`f`: the flip, plus one): its quiet time before
+/// arming starts again. Its word's other pages keep theirs, and the word its `uses`: no fault ended
+/// an arming here. (Until 2026-12-22 the word's count began again: one page written every flip kept
+/// its 63 neighbours unarmed, and taken every epoch.)
+fn note_written(c: &Chunk, i: usize, f: u32) {
+    c.wgen[i / 64].fetch_add(1, Ordering::AcqRel);
+    c.wrote[i].store(f, Ordering::Release);
+    c.pgen[i].fetch_add(1, Ordering::AcqRel);
+}
+
+/// The pages `cand` of the chunk's word `w` whose quiet time before arming (shifted left by
+/// `shift`) has passed at flip `frame`; none while the word was looked at in too few epochs.
+fn quiet_pages(c: &Chunk, w: usize, cand: u64, frame: u64, shift: u8) -> u64 {
+    if c.uses[w].load(Ordering::Relaxed) < ARM_USES {
+        return 0;
+    }
+    let (mut ok, mut r) = (cand, cand);
+    while r != 0 {
+        let k = r.trailing_zeros() as usize;
+        r &= r - 1;
+        let wrote = c.wrote[w * 64 + k].load(Ordering::Acquire) as u64;
+        let need = ARM_QUIET << (c.level[w * 64 + k].load(Ordering::Acquire) + shift).min(16);
+        if wrote == 0 || frame.saturating_sub(wrote - 1) < need {
+            ok &= !(1u64 << k);
+        }
+    }
+    ok
+}
+
+#[cfg(test)]
+#[test]
+fn a_page_written_every_flip_leaves_its_neighbours_armable() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    // Word 1 (pages 64 to 127), filled at flip 10; page 69 written at every flip since.
+    for i in 64..128 {
+        c.wrote[i].store(11, Ordering::Release);
+    }
+    c.uses[1].store(ARM_USES - 1, Ordering::Relaxed);
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 100, 0), 0);
+    c.uses[1].store(ARM_USES, Ordering::Relaxed);
+    for flip in 11..=100u32 {
+        note_written(c, 69, flip + 1);
+    }
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 10 + ARM_QUIET - 1, 0), 0);
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 100, 0), !(1 << 5));
+    // The armer asks for longer; page 69 follows once it is quiet, later after faults.
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 100, 2), 0);
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 100 + ARM_QUIET, 0), u64::MAX);
+    c.level[69].store(1, Ordering::Release);
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 100 + ARM_QUIET, 0), !(1 << 5));
+}
+
 /// CPU writes to these pages were found (by a take).
 pub fn cpu_written(pages: &[u64]) {
     if !on() || pages.is_empty() {
@@ -4839,10 +4889,7 @@ pub fn cpu_written(pages: &[u64]) {
             c.vgen.fetch_add(1, Ordering::AcqRel);
             moved = true;
         }
-        c.wgen[w].fetch_add(1, Ordering::AcqRel);
-        c.wrote[i].store(f, Ordering::Release);
-        c.pgen[i].fetch_add(1, Ordering::AcqRel);
-        c.uses[w].store(0, Ordering::Relaxed);
+        note_written(c, i, f);
         n += 1;
         if traced(p, p + PAGE).is_some() {
             trace_event(p, "a take found it written (cpu_written)");
