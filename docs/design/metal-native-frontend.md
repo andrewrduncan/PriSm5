@@ -464,3 +464,50 @@ One gameplay frame per run showed consistent scene geometry. At 480x270,
 the mean absolute RGB differences across arms ranged from 0.54 to 1.39
 on a 0–255 scale. The two 12-slot frames differed by 1.06. All captures
 were deleted after comparison.
+
+### Graphics worker handoff
+
+The Metal `cpu-profile-now` report splits normal and held collection into
+chunks already ready and chunks whose readiness flag the graphics CP still
+had to wait for. The worker samples its post time under the existing
+result lock just before storing the result. For a chunk that was still
+unposted, the report splits collection time at that timestamp, beginning
+at the CP's first readiness check. It also reports the time to take all
+results, including the result-lock acquisition. The pre-post time can
+include worker scheduling, recording and, for normal chunks, waiting for
+the chunk's turn and submitting its batches.
+
+The committed baseline ran at 35.5 fps with 20.60 ms of scheduled
+`gpu-gfx` CPU per flip. Its before- and after-profile captures showed the
+expected colors. The first final-binary run at the default split matched
+those captures with mean absolute RGB differences of 0.76 and 0.69 at
+480x270 on a 0–255 scale. The earlier yellow-green tint did not recur in
+that comparison.
+
+The split test used the same native arm64 release binary, save and 720p
+MetalFX settings in 1/2/2/1 order. Gameplay FPS windows of 40–50 seconds
+preceded separate 10-second CPU profiles.
+
+| `DS_PAR_SPLIT` | Gameplay FPS | Scheduled `gpu-gfx` CPU (ms/flip) | Before post (ms/flip) | Post to observation (ms/flip) | Taking results (ms/flip) |
+|---:|---:|---:|---:|---:|---:|
+| 1 (default) | 35.0 / 35.5 | 21.07 / 20.52 | 2.09 / 2.65 | 0.46 / 0.47 | 0.011 / 0.011 |
+| 2 | 33.0 / 34.6 | 20.56 / 19.39 | 5.17 / 4.50 | 1.16 / 0.81 | 0.022 / 0.019 |
+
+The timings sum normal and held collection. At the default, 82–85% of
+collection time elapsed before the worker posted. Split 2 increased
+collections from about 68 to 108 per flip. Normal-chunk wait increased
+from 1.93–2.52 to 4.54–5.17 ms/flip, and held-chunk wait increased from
+0.62–0.64 to 0.80–1.20 ms/flip. Scheduled graphics CPU fell by 0.82 ms/flip
+on average, while mean FPS fell by 1.45, close to the established run
+variation. Keep the default split of 1.
+
+All sampled frames showed the expected scene geometry. The first split-2
+run was brighter both before and after profiling, with RGB differences
+of 7.96 and 9.91 against the corresponding baseline frames. The second
+split-2 run and the second default run were within 1.52 of the
+corresponding baseline frames. The brightness change did not reproduce,
+and its source and the source of the earlier tint remain unknown. These
+stills sample discrete times. The comparison images were deleted.
+
+The default Metal release build, Vulkan and `metal-native` release
+checks, 19 command processor tests and crate dependency rules all passed.
