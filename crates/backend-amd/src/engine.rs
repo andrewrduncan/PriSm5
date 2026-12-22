@@ -38,6 +38,7 @@ mod movie;
 mod submitted_wait;
 mod host_images;
 mod native_table;
+mod table_recipes;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
@@ -234,6 +235,10 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, indexed_buffers, scalar_loads, stray_writes });
     code.plans.insert(key, info.clone());
     drop(code);
+    // (Its image-table classes from earlier runs, prepared ahead: B4.)
+    if info.plan.is_ok() {
+        table_recipes::code_seen(&info.words, launch);
+    }
     // Diagnostic join from a Composite admission's process-local plan id to
     // the guest code identity across runs. Never use the hash for admission.
     if audit_programs() {

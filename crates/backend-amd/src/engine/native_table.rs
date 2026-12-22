@@ -610,8 +610,32 @@ impl NativeBackend {
                     }
                 }
                 let t_miss = Instant::now();
-                let made = self.prepare_host_compute_program(&info.words, launch, snapshot,
-                    reenc::ComputeHostImageTableProof { resources: &is_image, writable_resources: &written }).map(Arc::new);
+                // Prepared ahead from an earlier run's journal (B4), else here and journaled.
+                let made = match super::table_recipes::take(&info.words, launch, class) {
+                    Some(Ok(prepared)) => {
+                        super::time("table: program ahead", std::time::Duration::ZERO);
+                        self.finish_host_compute_program(&info.words, launch, resources.iter().map(|res| res.kind), prepared)
+                    }
+                    _ => {
+                        let made = self.prepare_host_compute_program(&info.words, launch, snapshot,
+                            reenc::ComputeHostImageTableProof { resources: &is_image, writable_resources: &written });
+                        if made.is_ok() {
+                            use super::table_recipes::{Recipe, Snapshot};
+                            let resources = (0..resources.len()).map(|i| (is_image[i], written[i], match (buffers[i], samplers[i], images[i]) {
+                                (Some(b), _, _) => Snapshot::Buffer(b),
+                                (_, Some(s), _) => Snapshot::Sampler(s),
+                                (_, _, Some(t)) => Snapshot::Image(t),
+                                _ => Snapshot::None,
+                            })).collect();
+                            super::table_recipes::record(&Recipe {
+                                words_hash: super::table_recipes::words_hash(&info.words),
+                                code_base: launch.code_base, rsrc1: launch.rsrc1, rsrc2: launch.rsrc2, wave: launch.wave,
+                                gfx12: launch.host == NativeGfx::Gfx12, class, resources,
+                            });
+                        }
+                        made
+                    }
+                }.map(Arc::new);
                 super::time(if made.is_ok() { "table: program miss" } else { "table: program miss (refused)" }, t_miss.elapsed());
                 self.table.lock().unwrap().programs.insert((info.id, class), made.clone());
                 made?
