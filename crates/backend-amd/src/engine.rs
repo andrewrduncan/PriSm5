@@ -1526,6 +1526,20 @@ fn record_extent(d: &[u32]) -> Option<(u64, u64)> {
     (base != 0 && base.checked_add(bytes).is_some()).then_some((base, bytes))
 }
 
+/// Use the same instruction and descriptor bounds before and after a seal.
+/// The caller separately proves where the descriptor words came from.
+fn write_extent(
+    res: &rdna::analysis::Resource, words: &[u32], bounded: bool, indexed: bool,
+) -> Result<(u64, u64), &'static str> {
+    resource_extent(res, Some(words), bounded).or_else(|why| {
+        if indexed && res.kind == ResKind::Buffer && !res.runtime && !res.open && !res.picked {
+            record_extent(words).ok_or(why)
+        } else {
+            Err(why)
+        }
+    })
+}
+
 /// `settled_word`'s tests, then the read.
 fn settled(va: u64, before: &Option<Vec<(u64, u64)>>, own: bool, pending: &dyn Fn() -> bool, read: &dyn Fn() -> Option<u32>) -> Option<u32> {
     let disjoint = before.as_ref()?.iter().all(|&(a, n)| a >= va.saturating_add(4) || va >= a.saturating_add(n));
@@ -1580,9 +1594,7 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
             read(va)
         }, p, user, base)).collect();
         let Some(words) = words else { return unknown("writes unknown: V# not readable, or a pending list may write it") };
-        let raw = resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false));
-        let records = || (res.kind == ResKind::Buffer && indexed.get(i) == Some(&true)).then(|| record_extent(&words)).flatten();
-        match raw.or_else(|why| records().ok_or(why)) {
+        match write_extent(res, &words, bounded.get(i) == Some(&true), indexed.get(i) == Some(&true)) {
             Ok(range) => all.push(range),
             Err(why) => {
                 static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -1609,7 +1621,7 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
 
 /// Only immutable launch words may establish non-overlap. A guest-memory
 /// descriptor could change between this query and actual list translation.
-fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, user: &[u32], code: u64, range: GuestRange) -> bool {
+fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, indexed: bool, user: &[u32], code: u64, range: GuestRange) -> bool {
     if !res.written && !res.atomic { return false; }
     if res.runtime || res.open || res.picked { return true; }
     let mut words = [0; 8];
@@ -1623,7 +1635,7 @@ fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, user: &[u32], code
             let Ok(r) = crate::native_images::GuestTexture::decode(words).gfx11_data_range() else { return true };
             (r.start, r.end - r.start)
         }
-        _ => match resource_extent(res, Some(d), bounded) {
+        _ => match write_extent(res, d, bounded, indexed) {
             Ok(span) => span,
             Err(_) => return true,
         },
@@ -2112,8 +2124,7 @@ impl Backend for NativeBackend {
         // The walk still checks open CP writes and all submitted work separately.
         // Do not move register reads across interrupts or guest label publication.
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        // The PS Studios workload had no disjoint launch-only descriptors.
-        // Keep this proof available for captures with inline resources.
+        // This proof requires inline descriptors even for indexed stores.
         if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1"))
             || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
             matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
@@ -2135,7 +2146,8 @@ impl Backend for NativeBackend {
                 *value = list.register(work.state, Bank::Shader, sh::USER_DATA_0 + n);
             }
             plan.resources().resources.iter().enumerate().any(|(j, res)| {
-                load_hazard(res, info.bounded_buffers.get(j).copied().unwrap_or(false), user, key.0, range)
+                load_hazard(res, info.bounded_buffers.get(j) == Some(&true),
+                    info.indexed_buffers.get(j) == Some(&true), user, key.0, range)
             })
         }) || !self.queues.vm().unique_load_source(range.start, range.size);
         time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
@@ -2509,18 +2521,35 @@ mod access_tests {
     }
 
     #[test]
+    fn open_load_covers_indexed_store_offset_and_payload() {
+        let mut buffer = res(ResKind::Buffer, false, true);
+        buffer.dwords = (0..4).map(Prov::User).collect();
+        let mut user = [0x07b0_0000, 0x0004_0003, 0x0010_0000, 0x0001_4004];
+        let after = GuestRange { start: 0x3_07f0_0000 + 80, size: 4 };
+        assert!(!load_hazard(&buffer, false, true, &user, 0, after));
+        assert!(load_hazard(&buffer, false, true, &user, 0, GuestRange { start: after.start - 1, ..after }));
+        assert!(load_hazard(&buffer, false, false, &user, 0, after));
+        assert!(load_hazard(&buffer, false, true, &user[..3], 0, after));
+        user[3] |= 1 << 28;
+        assert!(load_hazard(&buffer, false, true, &user, 0, after));
+        user[3] &= !(1 << 28);
+        buffer.dwords[2] = Prov::Table(0, 0);
+        assert!(load_hazard(&buffer, false, true, &user, 0, after));
+    }
+
+    #[test]
     fn open_load_requires_complete_immutable_disjoint_write_bounds() {
         let mut image = res(ResKind::Image, false, true);
         image.dwords = (0..8).map(Prov::User).collect();
         let mut user = [0x0100_0000, (22 << 20) | 0xc000_0000, 15 | (63 << 14), 9 << 28, 0, 0, 0, 0];
         let pairs = GuestRange { start: 0x1_0000_4000, size: 8 };
-        assert!(!load_hazard(&image, false, &user, 0, pairs));
-        assert!(load_hazard(&image, false, &user, 0, GuestRange { start: pairs.start - 4, ..pairs }));
-        assert!(load_hazard(&image, false, &user[..7], 0, pairs));
+        assert!(!load_hazard(&image, false, false, &user, 0, pairs));
+        assert!(load_hazard(&image, false, false, &user, 0, GuestRange { start: pairs.start - 4, ..pairs }));
+        assert!(load_hazard(&image, false, false, &user[..7], 0, pairs));
         user[6] |= 1 << 21;
-        assert!(load_hazard(&image, false, &user, 0, pairs));
-        assert!(load_hazard(&res(ResKind::Global, false, true), false, &[], 0, pairs));
-        assert!(!load_hazard(&res(ResKind::Buffer, true, false), false, &[], 0, pairs));
+        assert!(load_hazard(&image, false, false, &user, 0, pairs));
+        assert!(load_hazard(&res(ResKind::Global, false, true), false, false, &[], 0, pairs));
+        assert!(!load_hazard(&res(ResKind::Buffer, true, false), false, false, &[], 0, pairs));
     }
 
     #[test]
