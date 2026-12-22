@@ -242,6 +242,8 @@ pub(super) fn code_seen(words: &Arc<[u32]>, launch: ComputeLaunch) {
     }
 }
 
+/// Code found different is hashed again at least this often (in watch ticks: 2 s).
+const REHASH_TICKS: u64 = 8;
 /// How often the code watch looks for journaled code that is not yet seen.
 const WATCH_EVERY: Duration = Duration::from_millis(250);
 
@@ -263,8 +265,10 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
         let _ = std::thread::Builder::new().name("native-table-watch".into()).spawn(move || {
             // (The head words of code found different: not read and hashed again until they change.)
             let mut differs = HashMap::new();
+            let mut tick = 0u64;
             loop {
                 std::thread::sleep(WATCH_EVERY);
+                tick += 1;
                 let Some(host) = host.upgrade() else { return };
                 let keys: Vec<_> = {
                     let claimed = recipes().claimed.lock().unwrap();
@@ -275,7 +279,7 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
                 }
                 let t0 = Instant::now();
                 let head = |va: u64| Some((host.read_u32(va)?, host.read_u32(va + 4)?));
-                for (key, words) in loaded(keys, &recipes().claimed, &mut differs, head, |va| host.program(va)) {
+                for (key, words) in loaded(keys, &recipes().claimed, &mut differs, tick, head, |va| host.program(va)) {
                     let Some(launch) = recipes().known.lock().unwrap().get(&key).and_then(|l| l.first()).map(Recipe::launch) else { continue };
                     super::time("table ahead: code found by the watch", Duration::ZERO);
                     code_seen(&words, launch);
@@ -294,11 +298,12 @@ fn claim(claimed: &Mutex<HashSet<CodeKey>>, key: CodeKey) -> bool {
 }
 
 /// Of `keys`, those not yet claimed whose exact code (by its words' hash) is now in guest
-/// memory, with that code (`code_seen` claims them). The whole program is read and hashed only
-/// when its first two words are readable and not those it had when last found different
-/// (`differs`): WRIG 06:10, the watch cost 13-15 ms of thread time a flip re-reading code
-/// that had not changed.
-fn loaded(keys: Vec<CodeKey>, claimed: &Mutex<HashSet<CodeKey>>, differs: &mut HashMap<CodeKey, (u32, u32)>,
+/// memory, with that code (`code_seen` claims them). Code found different is read and hashed
+/// again when its first two words change, and in any case every `REHASH_TICKS` ticks (`tick`)
+/// (WRIG 06:10: 13-15 ms of thread time a flip re-reading unchanged code; R2 06:15: a body
+/// rewritten behind the same first words must still be found). Nothing placed depends on
+/// this: `take` matches the dispatch's own words, so a late find only loses the head start.
+fn loaded(keys: Vec<CodeKey>, claimed: &Mutex<HashSet<CodeKey>>, differs: &mut HashMap<CodeKey, ((u32, u32), u64)>, tick: u64,
           head: impl Fn(u64) -> Option<(u32, u32)>, program: impl Fn(u64) -> Option<Arc<[u32]>>) -> Vec<(CodeKey, Arc<[u32]>)> {
     let mut out = Vec::new();
     for key @ (hash, code_base, ..) in keys {
@@ -306,7 +311,7 @@ fn loaded(keys: Vec<CodeKey>, claimed: &Mutex<HashSet<CodeKey>>, differs: &mut H
             continue;
         }
         let Some(now) = head(code_base) else { continue };
-        if differs.get(&key) == Some(&now) {
+        if differs.get(&key).is_some_and(|&(was, at)| was == now && tick < at + REHASH_TICKS) {
             continue;
         }
         let Some(words) = program(code_base) else { continue };
@@ -314,7 +319,7 @@ fn loaded(keys: Vec<CodeKey>, claimed: &Mutex<HashSet<CodeKey>>, differs: &mut H
             differs.remove(&key);
             out.push((key, words));
         } else {
-            differs.insert(key, now);
+            differs.insert(key, (now, tick));
         }
     }
     out
@@ -392,15 +397,23 @@ mod tests {
         let claimed = Mutex::new(HashSet::new());
         let mut differs = HashMap::new();
         let head = |w: &Arc<[u32]>| (w[0], w[1]);
-        assert!(loaded(vec![key], &claimed, &mut differs, |_| None, |_| None).is_empty(), "not loaded yet");
-        assert!(loaded(vec![key], &claimed, &mut differs, |_| Some(head(&other)), |_| Some(other.clone())).is_empty(), "other code at the address");
+        assert!(loaded(vec![key], &claimed, &mut differs, 0, |_| None, |_| None).is_empty(), "not loaded yet");
+        assert!(loaded(vec![key], &claimed, &mut differs, 0, |_| Some(head(&other)), |_| Some(other.clone())).is_empty(), "other code at the address");
         // (Unchanged different code is not read again.)
-        assert!(loaded(vec![key], &claimed, &mut differs, |_| Some(head(&other)), |_| panic!("read again")).is_empty());
-        let hit = loaded(vec![key], &claimed, &mut differs, |_| Some(head(&code)), |va| (va == 0x1000).then(|| code.clone()));
+        assert!(loaded(vec![key], &claimed, &mut differs, 0, |_| Some(head(&other)), |_| panic!("read again")).is_empty());
+        // (R2 06:15: a body rewritten behind the same first two words is found at the next re-hash.)
+        let body: Arc<[u32]> = vec![0xbe80_0081u32, 0xbf81_0000, 0xbf81_0000].into();
+        let behind = (words_hash(&body), 0x2000, 1, 2, 64, true);
+        let mut d2 = HashMap::new();
+        let stale: Arc<[u32]> = vec![0xbe80_0081u32, 0xbf81_0000, 0x0000_0000].into();
+        assert!(loaded(vec![behind], &claimed, &mut d2, 0, |_| Some((body[0], body[1])), |_| Some(stale.clone())).is_empty());
+        assert!(loaded(vec![behind], &claimed, &mut d2, REHASH_TICKS - 1, |_| Some((body[0], body[1])), |_| Some(body.clone())).is_empty(), "not yet");
+        assert_eq!(loaded(vec![behind], &claimed, &mut d2, REHASH_TICKS, |_| Some((body[0], body[1])), |_| Some(body.clone())).len(), 1);
+        let hit = loaded(vec![key], &claimed, &mut differs, 0, |_| Some(head(&code)), |va| (va == 0x1000).then(|| code.clone()));
         assert_eq!(hit.len(), 1);
         assert_eq!(&*hit[0].1, &*code);
         assert!(claim(&claimed, key), "the watch's code_seen claims it");
-        assert!(loaded(vec![key], &claimed, &mut differs, |_| Some(head(&code)), |_| Some(code.clone())).is_empty(), "found once");
+        assert!(loaded(vec![key], &claimed, &mut differs, 0, |_| Some(head(&code)), |_| Some(code.clone())).is_empty(), "found once");
     }
 
     /// CODEX 05:54: a dispatch's plan sent the code ahead, its job finished and was taken; the
@@ -416,7 +429,7 @@ mod tests {
         jobs.lock().unwrap().insert(7, Job::Done(Err("made".into())));
         assert!(jobs.lock().unwrap().remove(&7).is_some());
         // The watch then finds the same exact code: nothing to send, and no second claim.
-        assert!(loaded(vec![key], &claimed, &mut HashMap::new(), |_| Some((code[0], code[1])), |_| Some(code.clone())).is_empty());
+        assert!(loaded(vec![key], &claimed, &mut HashMap::new(), 0, |_| Some((code[0], code[1])), |_| Some(code.clone())).is_empty());
         assert!(!claim(&claimed, key));
     }
 
