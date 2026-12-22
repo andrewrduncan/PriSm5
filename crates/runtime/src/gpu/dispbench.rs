@@ -110,7 +110,19 @@ fn binds() -> Result<(), String> {
             crate::info!("bind bench: a page bound {what} behind {:.1} ms of work: {:.3} ms (longest {:.3}), done before the work {before} of {ROUNDS} times", work[ROUNDS / 2], took[ROUNDS / 2], took[ROUNDS - 1]);
             waited |= own && c.binds_apart() && before < ROUNDS;
         }
-        if waited { Err("binds on the queue that only binds waited for the main queue's work".into()) } else { Ok(()) }
+        // New written-bit pages are zeroed behind the queued work without waiting for it.
+        let mut longest = 0f64;
+        for _ in 0..ROUNDS {
+            c.submit(cmd, &[], &[], worked)?;
+            let t = std::time::Instant::now();
+            super::resident::one_off_behind(|cb: super::hal::CmdBuffer| super::hal::Cmd::raw(cb).fill_buffer(b, 0, 65536, 0))?;
+            longest = longest.max(t.elapsed().as_secs_f64() * 1e3);
+            waited |= d.get_fence_status(worked).map_err(|e| format!("fence status: {e}"))?;
+            d.wait_for_fences(&[worked], true, 10_000_000_000).map_err(|e| format!("work's wait: {e}"))?;
+            d.reset_fences(&[worked]).map_err(|e| format!("reset: {e}"))?;
+        }
+        crate::info!("bind bench: a page zeroed behind the work: longest {longest:.3} ms");
+        if waited { Err("a bind or a zeroing waited for the main queue's work".into()) } else { Ok(()) }
     }
 }
 

@@ -553,17 +553,62 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
 }
 
 
-/// Zeroes the maps' bit pages `pages` (just bound), on the copy queue when
-/// there is one (the main queue would wait for the batches queued there),
-/// and waits.
+/// Zeroes the maps' bit pages `pages` (just bound). With only a main queue it goes there and
+/// nothing waits: the batches that mark or gather these bits are recorded, so submitted, after
+/// it, and its barrier puts them behind the fills. (Waited for, it waited for all work queued
+/// before it, as the binds did: `Ctx::bind_sparse`.) Else on the copy queue, and waited for.
 fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
-    one_off_side(|cmd: hal::CmdBuffer| {
+    let fill = |cmd: hal::CmdBuffer| {
         for &b in &sm.bufs {
             for &k in pages {
                 hal::Cmd::raw(cmd).fill_buffer(b, k * sm.page, sm.page.min(MARK_BYTES - k * sm.page), 0);
             }
         }
-    })
+    };
+    if zero_waits(hal::timelines().copied.is_some(), hal::timelines().compute.is_some()) { one_off_side(fill) } else { one_off_behind(fill) }
+}
+
+/// Whether zeroing new bit pages is waited for: when batches may run on a queue the main queue's
+/// order says nothing about.
+fn zero_waits(copy: bool, compute: bool) -> bool {
+    copy || compute
+}
+
+/// A one-off command buffer on the main queue, not waited for: everything submitted there later
+/// sees its writes. Its pool and fence are freed by a later call once it has run.
+pub(super) fn one_off_behind(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
+    static RUNNING: Mutex<Vec<(hal::CmdPool, hal::Fence)>> = Mutex::new(Vec::new());
+    let mut running = RUNNING.lock();
+    running.retain(|&(pool, fence)| {
+        let done = hal::fence_status(fence).unwrap_or(false);
+        if done {
+            hal::destroy_fence(fence);
+            hal::destroy_cmd_pool(pool);
+        }
+        !done
+    });
+    let pool = hal::create_cmd_pool(hal::Queue::Main, false).map_err(|e| format!("pool: {e}"))?;
+    let made = (|| {
+        let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
+        hal::begin(cmd, true).map_err(|e| format!("begin: {e}"))?;
+        record(cmd);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        hal::end(cmd).map_err(|e| format!("end: {e}"))?;
+        let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
+        hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).inspect_err(|_| hal::destroy_fence(fence))?;
+        Ok(fence)
+    })();
+    match made {
+        Ok(fence) => {
+            running.push((pool, fence));
+            Ok(())
+        }
+        Err(e) => {
+            hal::destroy_cmd_pool(pool);
+            Err(e)
+        }
+    }
 }
 
 /// A one-off command buffer on the copy queue when there is one (the main
@@ -927,7 +972,15 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             // The maps' new bit pages zeroed before their mirror pages count
             // as backed (no shader marks them before that).
             match (r, sm) {
-                (Ok(()), Some(sm)) if !mnew.is_empty() => zero_mark_pages(sm, &mnew),
+                (Ok(()), Some(sm)) if !mnew.is_empty() => {
+                    let tz = std::time::Instant::now();
+                    let r = zero_mark_pages(sm, &mnew);
+                    #[cfg(gpu_vulkan)]
+                    super::vk::mem_time("bind, its new bit pages zeroed", 0, tz);
+                    #[cfg(not(gpu_vulkan))]
+                    let _ = tz;
+                    r
+                }
                 (r, _) => r,
             }
         });
@@ -3478,5 +3531,18 @@ mod tests {
         assert_eq!(page(a + PAGE), Page::Upload);
         disarm_range(a, a + n);
         unsafe { VirtualFree(a as _, n as usize, MEM_DECOMMIT) };
+    }
+}
+
+#[cfg(test)]
+mod zero_waits_tests {
+    /// New written-bit pages are zeroed in the main queue's order when it is the only one (RADV
+    /// here); another queue's work, which that order says nothing about, has them waited for.
+    #[test]
+    fn only_other_queues_wait_for_the_zeroing() {
+        assert!(!super::zero_waits(false, false));
+        assert!(super::zero_waits(true, false));
+        assert!(super::zero_waits(false, true));
+        assert!(super::zero_waits(true, true));
     }
 }
