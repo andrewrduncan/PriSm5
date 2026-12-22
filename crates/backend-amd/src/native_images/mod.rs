@@ -369,6 +369,12 @@ impl LinearImagePlan {
         self.guest.range()
     }
 
+    /// For refusal logs: extent, host format, how BC is held, levels and layers.
+    pub fn describe(&self) -> String {
+        let bc = if self.blocks { " (BC blocks)" } else if self.bc.is_some() { " (BC decoded)" } else { "" };
+        format!("{}x{} {:?}{bc} {} levels {} layers", self.host.width, self.host.height, self.host.format, self.layout.mips.len(), self.layers)
+    }
+
     pub fn size(&self) -> u64 {
         self.host.size
     }
@@ -692,6 +698,8 @@ mod tests {
         let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(bc7), Some(4), true).unwrap();
         assert!(kept.blocks && kept.bc.is_none() && !decoded.blocks && decoded.bc.is_some());
         assert_eq!(kept.host.format, HostImageFormat::Bc7Unorm);
+        assert_eq!(kept.describe(), "2048x2048 Bc7Unorm (BC blocks) 12 levels 1 layers");
+        assert!(decoded.describe().contains("Rgba8Unorm (BC decoded)"));
         // 2048x2048 BC7: 512x512 blocks of 16 bytes, rows 8192 bytes (already 128-aligned).
         assert_eq!(kept.host.row_pitch, 512 * 16);
         assert_eq!(kept.layout.mips[0].pitch, 512);

@@ -59,7 +59,15 @@ impl NativeImagePool {
     pub fn upload(&self, plan: LinearImagePlan, guest: &[u8]) -> Result<Arc<NativeImage>, String> {
         // GpuBuf's GTT allocation granularity, including unused end padding.
         let bytes = plan.size().next_multiple_of(1 << 16);
-        let allocation = self.budget.reserve(bytes).ok_or("native image GTT budget")?;
+        let Some(allocation) = self.budget.reserve(bytes) else {
+            // The first refusals, with what the pool holds: the next pin's budget owner reads them.
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                eprintln!("native image GTT budget: refused {} MiB for {} (pool {} of {} MiB used, {} in flight)",
+                    bytes >> 20, plan.describe(), self.used() >> 20, self.budget.limit >> 20, self.in_flight.len());
+            }
+            return Err("native image GTT budget".into());
+        };
         let mut image = plan.upload(&self.device, guest)?;
         assert_eq!(image.allocation_size(), bytes);
         image.allocation = Some(allocation);
