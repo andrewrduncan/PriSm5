@@ -432,7 +432,12 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         if facts.saved.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
             facts.saved = None;
         }
-        if facts.full && mov && i.ssrc0() == OP_EXEC_LO && i.sdst() < 106 && i.sdst() % 2 == 0 {
+        // Programs can move the snapshot through VCC between two guarded
+        // regions. Follow only exact pair copies. The old copy is forgotten
+        // and any subsequent write to either half invalidates the new one.
+        if mov && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO)
+            && i.sdst() <= crate::OP_VCC_LO && i.sdst() % 2 == 0
+        {
             facts.saved = Some(i.sdst());
         }
         if narrow || complement || restore {
@@ -1089,6 +1094,27 @@ mod tests {
         assert!(check(true, true, false).is_err());
         assert!(check(false, false, false).is_err());
         assert!(check(false, true, true).unwrap_err().0.contains("entry v1"));
+    }
+
+    #[test]
+    fn gfx12_passthrough_follows_saved_exec_through_vcc_until_overwritten() {
+        use crate::{OP_EXEC_LO, OP_VCC_LO, asm::{Asm, Src::{Code, I, S}}};
+        for clobber in [false, true] {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b64", 44, Code(OP_EXEC_LO));
+            a.vopc("v_cmpx_eq_u32", I(0), 5);
+            a.sop1("s_mov_b64", OP_VCC_LO, S(44));
+            if clobber {
+                a.sop1("s_mov_b32", OP_VCC_LO, I(0));
+            }
+            a.sop1("s_mov_b64", OP_EXEC_LO, Code(OP_VCC_LO));
+            a.sop1("s_mov_b64", 52, Code(OP_VCC_LO));
+            a.vopc("v_cmpx_eq_u32", I(0), 5);
+            a.sop1("s_mov_b64", OP_EXEC_LO, S(52));
+            a.end();
+            let body = crate::decode_words(&a.words()).unwrap();
+            assert_eq!(prove_gfx12_passthrough_body(&body, Gfx12InstanceInput::Unused).is_ok(), !clobber);
+        }
     }
 
     #[test]
