@@ -359,12 +359,18 @@ impl Queues {
                 lane.submitted.store(next, Ordering::Release);
                 *published = true;
             };
-            let submit = |handle| queue.submit_reserved(r, waits, handle);
+            let mut publication = std::time::Duration::ZERO;
+            let submit = |handle| {
+                publication = t0.elapsed();
+                queue.submit_reserved(r, waits, handle)
+            };
             let t = match &access_list {
                 Some(list) => s.vm.with_prepared_access_bo_list(list, publish, submit),
                 None => s.vm.with_bo_list(publish, submit).map_err(QueueError::Submit)?,
             }?;
-            crate::engine::time("submit: ioctl (+bo list)", t0.elapsed());
+            let elapsed = t0.elapsed();
+            crate::engine::time("submit: ioctl (+bo list)", elapsed);
+            crate::engine::time("submit: BO list and publication", publication);
             debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {

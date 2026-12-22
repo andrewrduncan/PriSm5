@@ -29,6 +29,11 @@ pub fn note_flip(n: u64, us: u64) {
     }
     s.last = Some((us, n));
     drop(s);
+    if super::backend::native() {
+        let playing = crate::thread::movie_playing();
+        super::front::movie_sample(playing, n);
+        super::backend::active().movie_sample(playing, n, us);
+    }
     crate::perfhud::note_flip(us);
     super::hitch::flip(n, us);
     super::fe2::census_sample();

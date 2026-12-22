@@ -39,6 +39,8 @@ pub fn on() -> bool {
 /// write the pairs.
 static SEALED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static NODES: AtomicU64 = AtomicU64::new(0);
+// Aggregate time across queue threads, excluding translation and submission.
+static PAUSE_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_os = "macos", feature = "metal-native"))]
@@ -87,6 +89,24 @@ fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), In
             *count += 1;
             *total += ns;
         }
+    }
+}
+
+/// Sum of pause durations across queue threads, not elapsed frame time.
+pub(super) fn movie_sample(playing: bool, flip: u64) {
+    static WINDOW: std::sync::Mutex<Option<(u64, [u64; 5], [u64; 5])>> = std::sync::Mutex::new(None);
+    let mut window = WINDOW.lock().unwrap();
+    if playing {
+        let [memory, label, display] = PAUSE_NS.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let sample = [memory, label, display, SEALED[Seal::Wait as usize].load(Ordering::Relaxed),
+            SEALED[Seal::Load as usize].load(Ordering::Relaxed)];
+        window.get_or_insert((flip, sample, sample)).2 = sample;
+    } else if let Some((first, start, end)) = window.take() {
+        let n = flip.saturating_sub(first + 1);
+        if n == 0 { return; }
+        let delta = |i: usize| end[i].saturating_sub(start[i]) as f64 / n as f64;
+        eprintln!("native movie queue pauses per flip (thread ms) memory {:.3}, label {:.3}, display {:.3}. Seals per flip Wait {:.2}, Load {:.2}",
+            delta(0) / 1e6, delta(1) / 1e6, delta(2) / 1e6, delta(3), delta(4));
     }
 }
 
@@ -194,6 +214,17 @@ impl Host for Guest {
         // (What a shader writes is known only once the backend has read its descriptors.)
         FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
         true
+    }
+    fn batch_proved_waits(&self) -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_WAITS").as_deref() != Ok("0"))
+    }
+    fn load_may_change(&self, open: &WorkList, r: Range) -> bool {
+        if self.backend.open_load_may_write(open, GuestRange { start: r.start, size: r.bytes }) {
+            FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
@@ -334,7 +365,14 @@ impl Host for Guest {
             self.last = Some(ticket);
         }
         if ends_frame && !super::shutting_down() {
-            super::FRAMES.fetch_add(1, Ordering::Relaxed);
+            let frame = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+            if frame % 300 == 0 && super::backend::native() {
+                let [memory, label, display] = PAUSE_NS.each_ref().map(|v| v.load(Ordering::Relaxed) / 1_000_000);
+                eprintln!("native flip {frame} {}. Queue pauses in ms, memory {memory}, label {label}, display {display}", status());
+            }
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
+            let _ = frame;
             cp::note_flip_clock();
         }
         None
@@ -432,6 +470,14 @@ impl Front {
                     0
                 }
             };
+            #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+            if super::backend::native() {
+                let kind = match stop { Stop::Memory(_) => 0, Stop::Wait(_) => 1, _ => 2 };
+                let start = Instant::now();
+                self.pause(stop, polls);
+                PAUSE_NS[kind].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                continue;
+            }
             self.pause(stop, polls);
         }
     }

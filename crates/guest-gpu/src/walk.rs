@@ -114,6 +114,10 @@ pub trait Host {
     /// The shaders of `open`, not submitted yet, may write `r`. (What the CP itself writes in it the
     /// walk knows.) Yes costs a shorter list, a wrong no a read of old memory.
     fn shaders_write(&self, open: &WorkList, r: Range) -> bool;
+    /// Allow narrow label proofs and already satisfied comparisons on capable hosts.
+    fn batch_proved_waits(&self) -> bool { true }
+    /// Register loads can use a more precise proof than waits or indirect command fetches.
+    fn load_may_change(&self, open: &WorkList, r: Range) -> bool { self.shaders_write(open, r) }
     /// The queue may go on past `w` (`Backend::satisfied`). A wait on an unreadable address passes.
     fn passes(&self, w: &Wait) -> bool;
     /// The backend runs a memory wait that the open list's own CP write satisfies in queue order
@@ -311,7 +315,7 @@ impl Walk {
                 if native_waits && self.builder.list().work().len() >= self.longest {
                     self.seal(host, Seal::Length);
                 }
-                let in_list = native_waits && self.proved_in_list(host, &w);
+                let mut in_list = native_waits && self.proved_in_list(host, &w);
                 if native_waits && !in_list {
                     let range = Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } };
                     if self.builder.list().items().is_empty()
@@ -319,6 +323,14 @@ impl Walk {
                         && !(self.shaders && host.shaders_write(self.builder.list(), range))
                     {
                         writer = host.submitted_wait(&w);
+                        // With no possible writer, an already satisfied wait needs only
+                        // the backend barrier. Never speculate past an earlier receipt
+                        // that can still fall back to a CPU wait at submission.
+                        if writer.is_none() && host.batch_proved_waits() && !self.builder.list().is_empty()
+                            && self.builder.list().submitted_waits().is_empty() && !host.pending(range)
+                        {
+                            in_list = host.passes(&w);
+                        }
                     }
                 }
                 if !in_list && writer.is_none() {
@@ -452,10 +464,22 @@ impl Walk {
     /// no submitted work may still write it: the GPU passes `w` in queue order.
     fn proved_in_list<H: Host>(&self, host: &H, w: &Wait) -> bool {
         let address = w.at.address;
-        let Some(&(_, value, _)) = self.labels.iter().rev().find(|&&(a, _, wide)| a == address && wide == w.at.wide) else {
+        let Some(value) = self.label_value(w, host.batch_proved_waits()) else {
             return false;
         };
         w.test.satisfied(value) && !host.pending(Range { start: address, bytes: if w.at.wide { 8 } else { 4 } })
+    }
+
+    /// What the open list's last CP writes leave in `w`'s word: an exact label, or a 32-bit wait
+    /// on either half of a 64-bit one.
+    fn label_value(&self, w: &Wait, halves: bool) -> Option<u64> {
+        let a = w.at.address;
+        self.labels.iter().rev().find_map(|&(l, v, wide)| match (wide, w.at.wide) {
+            (x, y) if x == y && l == a => Some(v),
+            (true, false) if halves && l == a => Some(v & 0xffff_ffff),
+            (true, false) if halves && l.checked_add(4) == Some(a) => Some(v >> 32),
+            _ => None,
+        })
     }
 
     fn effects_of<H: Host>(&mut self, host: &mut H, node: &Node, by: u32, read: &impl Fn(u64) -> u32) {
@@ -529,7 +553,10 @@ impl Walk {
     fn current<H: Host>(&mut self, host: &mut H, r: Range, why: Seal) -> Option<Stop> {
         if !self.builder.list().submitted_waits().is_empty()
             || self.writes_open(r)
-            || self.shaders && host.shaders_write(self.builder.list(), r)
+            || self.shaders && match why {
+                Seal::Load => host.load_may_change(self.builder.list(), r),
+                _ => host.shaders_write(self.builder.list(), r),
+            }
         {
             // A deferred wait may fall back to a CPU comparison when this list
             // submits. Resolve that boundary before fetching more guest memory.
@@ -735,6 +762,18 @@ mod tests {
     }
 
     #[test]
+    fn met_wait_does_not_bypass_an_earlier_submitted_receipt() {
+        let (mut w, mut h) = (walk(), Fake::default());
+        h.in_list = true;
+        h.submitted_label = Some((DATA, 7, SubmittedWait { queue: 2, seq: 17 }));
+        h.put(DATA + 8, &[9]);
+        start(&mut w, &mut h, &[wait(DATA, 7), wait(DATA + 8, 9), draw()]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        assert_eq!(h.seals(), [(1, Seal::Wait), (2, Seal::BufferEnd)]);
+        assert_eq!(h.lists[0].0.submitted_waits().len(), 1);
+    }
+
+    #[test]
     fn a_cpu_register_load_submits_an_open_wait_receipt_first() {
         let (mut w, mut h) = (walk(), Fake::default());
         h.in_list = true;
@@ -802,6 +841,24 @@ mod tests {
         assert_eq!(in_list(&[release(DATA, 1, 0), over.clone(), wait(DATA, 1)], false)[0], (2, Seal::Wait));
         // WRITE_DATA's own value proves it too.
         assert_eq!(in_list(&[draw(), over, wait(DATA, 7)], false), [(3, Seal::BufferEnd)]);
+        // Met in memory already, no CP, shader or submitted writer: no seal either.
+        let (mut w, mut h) = (walk(), Fake { in_list: true, ..Fake::default() });
+        h.put(DATA, &[1]);
+        start(&mut w, &mut h, &[release(DATA + 8, 1, 0), wait(DATA, 1), draw()]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        assert_eq!(h.seals(), [(3, Seal::BufferEnd)]);
+        // ... but shader work the front end can't rule out writing it: sealed.
+        let (mut w, mut h) = (walk(), Fake { in_list: true, ..Fake::default() });
+        h.put(DATA, &[1]);
+        h.shader_writes.push(Range { start: DATA, bytes: 4 });
+        start(&mut w, &mut h, &[draw(), wait(DATA, 1), draw()]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        assert_eq!(h.seals()[0], (1, Seal::Wait));
+        // A 32-bit wait on either half of a 64-bit release.
+        let wide = |value: u64| packet(op::RELEASE_MEM, &[0x528, 2 << 29, DATA as u32, 0, value as u32, (value >> 32) as u32, 9]);
+        assert_eq!(in_list(&[draw(), wide(5 << 32 | 1), wait(DATA, 1), draw()], false), [(4, Seal::BufferEnd)]);
+        assert_eq!(in_list(&[draw(), wide(5 << 32 | 1), wait(DATA + 4, 5), draw()], false), [(4, Seal::BufferEnd)]);
+        assert_eq!(in_list(&[draw(), wide(5 << 32 | 1), wait(DATA + 4, 1), draw()], false)[0], (2, Seal::Wait));
         // Without the capability (Vulkan): unchanged.
         let (mut w, mut h) = (walk(), Fake::default());
         start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()]);

@@ -60,6 +60,56 @@ pub fn pattern(sw: u32, elem_log2: u32, pipes_log2: u32) -> Option<[u64; 20]> {
     Some(p)
 }
 
+/// The host's own GFX11 colour swizzle: GB_ADDR_CONFIG's NUM_PIPES and NUM_PKRS (log2). Memory
+/// a native target or storage view wrote in an XOR mode holds this equation, not the guest's
+/// (the evo's 64KB_R_X fixture: Mesa's "8 pipes (8 PKRs)" row bit for bit, no gfx10 row at all).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Gfx11Swizzle {
+    pub pipes_log2: u32,
+    pub pkrs_log2: u32,
+}
+
+impl Gfx11Swizzle {
+    /// From the device's GB_ADDR_CONFIG; None for a topology addrlib does not tabulate.
+    pub fn from_gb_addr_config(value: u32) -> Option<Self> {
+        let (pipes_log2, pkrs_log2) = (value & 7, (value >> 8) & 7);
+        (pipes_log2 <= 6 && pkrs_log2 <= pipes_log2 && pipes_log2 - pkrs_log2 <= 2).then_some(Self { pipes_log2, pkrs_log2 })
+    }
+
+    /// addrlib `Gfx11Lib::HwlInitGlobalParams` m_colorBaseIndex, in rows of five element sizes.
+    fn group(self) -> u32 {
+        self.pipes_log2 + if self.pkrs_log2 >= 2 { 2 * self.pkrs_log2 - 2 } else { 0 }
+    }
+
+    /// The 20-bit pattern of a 2D single-sample surface in XOR mode `sw` (4KB_D_X, 64KB_Z_X,
+    /// 64KB_D_X, 64KB_R_X; `Gfx11Lib::GetSwizzlePatternInfo`), in this crate's bit encoding.
+    pub fn pattern(self, sw: u32, elem_log2: u32) -> Option<[u64; 20]> {
+        use super::surface_patterns_gfx11 as g;
+        let table = match sw {
+            22 => g::GFX11_SW_4K_D_X_PATINFO,
+            24 | 27 => g::GFX11_SW_64K_ZR_X_1xaa_PATINFO,
+            26 => g::GFX11_SW_64K_D_X_PATINFO,
+            _ => return None,
+        };
+        let info = table.get((self.group() * 5 + elem_log2) as usize).filter(|_| elem_log2 < 5)?;
+        let mut p = [0u64; 20];
+        p[..8].copy_from_slice(g::GFX11_SW_PATTERN_NIBBLE01.get(info[1] as usize)?);
+        p[8..12].copy_from_slice(g::GFX11_SW_PATTERN_NIBBLE2.get(info[2] as usize)?);
+        p[12..16].copy_from_slice(g::GFX11_SW_PATTERN_NIBBLE3.get(info[3] as usize)?);
+        p[16..20].copy_from_slice(g::GFX11_SW_PATTERN_NIBBLE4.get(info[4] as usize)?);
+        Some(p)
+    }
+}
+
+/// Which address equation a surface's bytes follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Equation {
+    /// The guest's: gfx10.1 non-RB+ patterns with the guest pipe count (log2).
+    Guest(u32),
+    /// The host's own (memory a native GFX11 view wrote in an XOR mode).
+    Gfx11(Gfx11Swizzle),
+}
+
 /// Offset contribution of coordinate `v` through the masks of field `field`
 /// (0 x, 1 y, 2 z, 3 sample) for the first `bits` address bits.
 fn field_offset(p: &[u64; 20], bits: u32, field: u32, v: u32) -> u32 {
@@ -381,6 +431,12 @@ fn shift_ceil(v: u32, s: u32) -> u32 {
 /// are blocks). Padding follows addrlib (ceil-shifted element sizes); the
 /// logical mip sizes are max(1, size >> mip) texels.
 pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, block: bool, pipes_log2: u32) -> Option<Layout> {
+    layout_in(sw, elem_log2, texel_w, texel_h, levels, block, Equation::Guest(pipes_log2))
+}
+
+/// `layout` in either equation. The host's (GFX11) is single-mip only: its mip tail is not
+/// checked against addrlib here.
+pub fn layout_in(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, block: bool, equation: Equation) -> Option<Layout> {
     let elems = |t: u32| if block { t.div_ceil(4) } else { t };
     let (width, height) = (elems(texel_w.max(1)), elems(texel_h.max(1)));
     let logical = |i: u32| {
@@ -391,7 +447,11 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     if sw == 0 {
         return Some(linear(elem_log2, width, height, levels, &logical));
     }
-    let p = pattern(sw, elem_log2, pipes_log2)?;
+    let p = match equation {
+        Equation::Guest(pipes_log2) => pattern(sw, elem_log2, pipes_log2)?,
+        Equation::Gfx11(host) if levels <= 1 => host.pattern(sw, elem_log2)?,
+        Equation::Gfx11(_) => return None,
+    };
     // Thin block dimensions (1 sample): width takes the extra bit.
     let log2_num = block_log2 - elem_log2;
     let log2_w = (log2_num + 1) / 2;
