@@ -12,12 +12,19 @@ use std::ptr;
 
 const SURFACES: usize = 17;
 
-// On Radeon 8060S the driver reports success even when these pictures
-// are corrupt. FFmpeg VA-API and Vulkan produce the same wrong pixels.
+// Both verified devices return success with identical wrong pixels on
+// weighted 4K AVC with 16 references. The 15-reference weighted and
+// 16-reference unweighted controls decode correctly on both cards.
+fn has_weighted_avc_quirk(uevent: &str) -> bool {
+    uevent
+        .lines()
+        .any(|line| matches!(line, "PCI_ID=1002:1586" | "PCI_ID=1002:7550"))
+}
+
 // AvPlayer caps level_idc for OpenH264, so check the actual reference
-// requirements rather than the level signalled in the SPS.
-pub(super) fn corrupt_reference_path(strix_halo: bool, sps: &Sps, pps: &Pps) -> bool {
-    strix_halo
+// requirements of the stream.
+pub(super) fn corrupt_reference_path(affected_radeon: bool, sps: &Sps, pps: &Pps) -> bool {
+    affected_radeon
         && sps.profile_idc == 100
         && sps.coded_size() == (3840, 2160)
         && sps.max_num_ref_frames == 16
@@ -29,7 +36,7 @@ struct Device {
     api: va::Api,
     display: va::Display,
     _render_node: File,
-    strix_halo: bool,
+    affected_radeon: bool,
 }
 
 // The display owns its DRM file, and the decoder exclusively uses its
@@ -51,19 +58,20 @@ impl Device {
         if display.is_null() {
             return Err("vaGetDisplayDRM returned no display".into());
         }
-        let strix_halo = path
+        let affected_radeon = path
             .file_name()
             .and_then(|node| {
                 let path = Path::new("/sys/class/drm").join(node).join("device/uevent");
                 std::fs::read_to_string(path).ok()
             })
-            .is_some_and(|info| info.lines().any(|line| line == "PCI_ID=1002:1586"));
+            .as_deref()
+            .is_some_and(has_weighted_avc_quirk);
         // Own the display before initialization so an error also terminates it.
         let device = Self {
             api,
             display,
             _render_node: file,
-            strix_halo,
+            affected_radeon,
         };
         let mut major = 0;
         let mut minor = 0;
@@ -495,8 +503,8 @@ impl Decoder {
         let sh = &slices[0].0;
         let pps = self.pps.get(&sh.pps_id).ok_or("missing H.264 PPS")?;
         let sps = self.sps.get(&pps.sps_id).ok_or("missing H.264 SPS")?;
-        if corrupt_reference_path(self.device.strix_halo, sps, pps) {
-            return Err("unreliable 4K 16-reference weighted AVC on Radeon 8060S".into());
+        if corrupt_reference_path(self.device.affected_radeon, sps, pps) {
+            return Err("unreliable 4K 16-reference weighted AVC on this Radeon".into());
         }
         let profile = match sps.profile_idc {
             66 if sps.constraints & 2 != 0 => 13, // VAProfileH264ConstrainedBaseline
@@ -891,6 +899,23 @@ fn slice_parameters(header: &SliceHeader, bytes: usize) -> Result<H264Slice, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_avc_guard_matches_only_confirmed_pci_devices() {
+        for id in ["1002:1586", "1002:7550"] {
+            let info = format!("DRIVER=amdgpu\nPCI_ID={id}\nPCI_SLOT_NAME=0000:01:00.0\n");
+            assert!(has_weighted_avc_quirk(&info));
+        }
+        for info in [
+            "",
+            "PCI_ID=8086:7550",
+            "PCI_ID=1002:7551",
+            "PCI_ID=1002:75500",
+            "SUBPCI_ID=1002:1586",
+        ] {
+            assert!(!has_weighted_avc_quirk(info));
+        }
+    }
 
     #[test]
     fn copies_cropped_nv12_planes_with_independent_source_strides() {

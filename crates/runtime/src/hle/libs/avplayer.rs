@@ -1789,13 +1789,13 @@ mod tests {
         assert_eq!(m.duration_us, 10_000_000);
     }
 
-    /// Run on the affected PCI 1002:1586 with DS_TEST_MP4 pointing at the
+    /// Run on PCI 1002:1586 or 1002:7550 with DS_TEST_MP4 pointing at the
     /// local 2955-frame opening. Compare the first 100 NV12 hashes against
     /// a second run with DS_VIDEO_DECODE=software. No media is bundled.
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
-    #[ignore = "requires the 4K High Profile opening and a Strix Halo render node"]
-    fn strix_halo_opening_hashes() {
+    #[ignore = "requires the 4K High Profile opening and an affected Radeon render node"]
+    fn affected_radeon_opening_hashes() {
         fn hash(bytes: &[u8]) -> u64 {
             bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100000001b3)

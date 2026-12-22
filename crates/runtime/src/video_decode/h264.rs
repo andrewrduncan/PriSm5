@@ -1507,7 +1507,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
-    fn strix_halo_rejects_corrupt_weighted_4k_but_keeps_main_profile() {
+    fn affected_radeon_rejects_corrupt_weighted_4k_but_keeps_main_profile() {
         use crate::video_decode::vaapi::corrupt_reference_path;
         let (mut sm, mut pm) = sets(OT_SPS, OT_PPS);
         let s = sm.get_mut(&0).unwrap();
@@ -1519,6 +1519,11 @@ mod tests {
         p.weighted_pred = false;
         assert!(!corrupt_reference_path(true, s, p));
         p.weighted_pred = true;
+        p.num_ref_idx_l0_default_minus1 = 14;
+        assert!(!corrupt_reference_path(true, s, p));
+        p.num_ref_idx_l0_default_minus1 = 15;
+        s.max_num_ref_frames = 15;
+        assert!(!corrupt_reference_path(true, s, p));
         s.max_num_ref_frames = 4;
         p.num_ref_idx_l0_default_minus1 = 3;
         assert!(!corrupt_reference_path(true, s, p));
