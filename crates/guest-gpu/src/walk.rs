@@ -598,6 +598,10 @@ mod tests {
         lists: Vec<(WorkList, Seal)>,
         problems: Vec<Problem>,
         entered: std::cell::RefCell<Vec<Range>>,
+        /// Strict: a word read outside every range announced first (entering, pending,
+        /// passes: where the front end calls Backend::make_current) panics.
+        strict: bool,
+        current: std::cell::RefCell<Vec<Range>>,
     }
 
     impl Fake {
@@ -614,20 +618,28 @@ mod tests {
     impl Host for Fake {
         fn entering(&self, r: Range) {
             self.entered.borrow_mut().push(r);
+            self.current.borrow_mut().push(r);
         }
         fn readable(&self, r: Range) -> bool {
             r.start >= 0x1000 && r.start + r.bytes < 1 << 32
         }
         fn word(&self, at: u64) -> u32 {
+            if self.strict {
+                let w = Range { start: at, bytes: 4 };
+                assert!(self.current.borrow().iter().any(|c| c.start <= w.start && w.start + 4 <= c.start + c.bytes),
+                    "{at:#x} read before it was made current");
+            }
             self.memory.get(&at).copied().unwrap_or(0)
         }
         fn pending(&self, r: Range) -> bool {
+            self.current.borrow_mut().push(r);
             self.pending.iter().any(|p| p.overlaps(r))
         }
         fn shaders_write(&self, _: &WorkList, r: Range) -> bool {
             self.shader_writes.iter().any(|p| p.overlaps(r))
         }
         fn passes(&self, w: &Wait) -> bool {
+            self.current.borrow_mut().push(Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } });
             w.test.satisfied(u64::from(self.word(w.at.address)))
         }
         fn submitted_wait(&self, w: &Wait) -> Option<SubmittedWait> {
@@ -795,6 +807,27 @@ mod tests {
         start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()]);
         assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
         assert_eq!(h.seals(), [(2, Seal::Wait)]);
+    }
+
+    /// Lazy write-back (R2 00:06 (b)): every guest word the walk reads (command words, a called
+    /// buffer, LOAD pairs, a wait label, a COND_EXEC word, a branch compare) is in a range it gave
+    /// the host first (entering / pending / passes: the front end's Backend::make_current), so a
+    /// backend that writes back dirty shadows there is never read stale. Both capabilities.
+    #[test]
+    fn every_guest_word_the_walk_reads_was_made_current_first() {
+        for in_list in [false, true] {
+            let (mut w, mut h) = (walk(), Fake { strict: true, in_list, ..Fake::default() });
+            h.put(DATA, &[0x8c, 1, 1, 0]);
+            h.put(DATA + 0x40, &[1, 0]);
+            h.put(B, &draw());
+            let load = packet(op::LOAD_SH_REG_INDEX, &[DATA as u32, 0, 1]);
+            let cond = packet(op::COND_EXEC, &[DATA as u32 + 8, 0, 0, draw().len() as u32]).into_iter().chain(draw()).collect::<Vec<_>>();
+            let call = packet(op::INDIRECT_BUFFER, &[B as u32, 0, draw().len() as u32]);
+            let branch = packet(op::INDIRECT_BUFFER, &[3 << 8, DATA as u32 + 0x40, 0, u32::MAX, 0, 1, 0, B as u32, 0, draw().len() as u32, 0, 0, 0]);
+            start(&mut w, &mut h, &[draw(), load, wait(DATA + 8, 1), cond, call, draw(), branch]);
+            assert_eq!(w.run(&mut h), Walked::Done);
+            assert!(h.problems.is_empty(), "{:?}", h.problems);
+        }
     }
 
     #[test]
