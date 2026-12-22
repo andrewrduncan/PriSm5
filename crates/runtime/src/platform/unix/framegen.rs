@@ -1252,7 +1252,7 @@ pub fn present_pair(src: &vk::present::Source) -> bool {
             }
             let ok = vk::present::present(vk::present::Source::Image {
                 image: g.output.image(),
-                format: COLOR,
+                format: COLOR, shown_as: None,
                 layout: v::ImageLayout::GENERAL,
                 width,
                 height,
