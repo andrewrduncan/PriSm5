@@ -6423,6 +6423,8 @@ struct GateProbes {
     words: *const std::sync::atomic::AtomicU32,
     at: usize,
     open: Vec<GateProbe>,
+    /// Reloads not followed: the slot's last answer had not come yet.
+    skipped: u64,
     /// By image and user: [gates found closed, found open].
     seen: std::collections::BTreeMap<String, [u64; 2]>,
 }
@@ -6440,6 +6442,42 @@ impl GateProbes {
     }
 }
 
+impl GateProbes {
+    /// The next slot, for `what`. None while the GPU still owes the slot's last answer: written
+    /// late, it would count for `what`.
+    fn next(&mut self, what: &str) -> Option<usize> {
+        let i = self.at % self.open.len();
+        self.at += 1;
+        self.take(i);
+        if self.open[i].is_some() {
+            self.skipped += 1;
+            return None;
+        }
+        unsafe { &*self.words.add(i) }.store(GATE_UNANSWERED, std::sync::atomic::Ordering::Release);
+        self.open[i] = Some(what.to_string());
+        Some(i)
+    }
+}
+
+#[test]
+fn a_gate_answer_counts_only_for_the_reload_that_asked() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let words = [const { AtomicU32::new(0) }; 2];
+    let mut p = GateProbes { buf: hal::Buffer::default(), words: words.as_ptr(), at: 0, open: vec![None; 2], skipped: 0, seen: Default::default() };
+    assert_eq!((p.next("a"), p.next("b")), (Some(0), Some(1)));
+    words[1].store(0, Relaxed);
+    // The ring is around: a's answer is still to come, b's has.
+    assert_eq!((p.next("c"), p.next("d")), (None, Some(1)));
+    words[0].store(7, Relaxed);
+    assert_eq!(p.next("e"), Some(0));
+    words[0].store(0, Relaxed);
+    words[1].store(3, Relaxed);
+    (0..2).for_each(|i| p.take(i));
+    let seen: Vec<_> = p.seen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    assert_eq!(seen, [("a", [0, 1]), ("b", [1, 0]), ("d", [0, 1]), ("e", [1, 0])]);
+    assert_eq!(p.skipped, 1);
+}
+
 /// What a followed gate's word holds before the GPU writes the first dispatch's groups there, as
 /// opened: 0 when nothing is reloaded.
 const GATE_UNANSWERED: u32 = u32::MAX;
@@ -6455,14 +6493,10 @@ fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, what: &str) {
     let mut g = GATE_PROBE.lock();
     if g.is_none() {
         let Ok((buf, _, ptr)) = hal::host_buffer(4 * GATE_PROBES as u64, hal::BufUsage::TRANSFER_DST) else { return };
-        *g = Some(GateProbes { buf, words: ptr as *const _, at: 0, open: vec![None; GATE_PROBES], seen: Default::default() });
+        *g = Some(GateProbes { buf, words: ptr as *const _, at: 0, open: vec![None; GATE_PROBES], skipped: 0, seen: Default::default() });
     }
     let Some(p) = g.as_mut() else { return };
-    let i = p.at % GATE_PROBES;
-    p.take(i);
-    p.at += 1;
-    unsafe { &*p.words.add(i) }.store(GATE_UNANSWERED, std::sync::atomic::Ordering::Release);
-    p.open[i] = Some(what.to_string());
+    let Some(i) = p.next(what) else { return };
     let c = hal::Cmd::raw(cmd);
     let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     c.barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[m], &[]);
@@ -6480,7 +6514,7 @@ fn gates_line() -> String {
     v.sort_by_key(|(_, c)| std::cmp::Reverse((c[1], c[0])));
     let total = v.iter().fold([0; 2], |a, (_, c)| [a[0] + c[0], a[1] + c[1]]);
     let list: String = v.iter().take(40).map(|(k, c)| format!("      {} stored, {} left out: {k}\n", c[1], c[0])).collect();
-    format!("    reloads asked of the GPU: {} stored, {} left out (no page written, or a clear follows)\n{list}", total[1], total[0])
+    format!("    reloads asked of the GPU: {} stored, {} left out (no page written, or a clear follows), {} not followed\n{list}", total[1], total[0], p.skipped)
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
