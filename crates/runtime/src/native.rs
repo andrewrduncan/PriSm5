@@ -254,6 +254,13 @@ pub fn bind_hle() {
         }
     }
     crate::info!("{n} host functions bound for translated code");
+    if crate::hle::LENIENT_IMPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let stubs = crate::hle::UNRESOLVED_STUBS.read().clone();
+        for &a in &stubs {
+            recomp::native::bind_host(a, crate::hle::lenient_native as usize as u64);
+        }
+        crate::info!("{} unresolved imports return 0 (`DS_LENIENT_IMPORTS`)", stubs.len());
+    }
 }
 
 /// A thread's state for running title code.

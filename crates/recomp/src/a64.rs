@@ -876,6 +876,16 @@ impl Asm {
     pub fn uqsub_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
         self.v3(0x2e20_2c00, q, size, d, n, m);
     }
+    /// `crc32c{b,h,w,x}` (`size` 0-3): d = CRC-32C of n (the running value) and m's low
+    /// 8 << size bits; x86's `crc32` polynomial.
+    pub fn crc32c(&mut self, size: u32, d: u32, n: u32, m: u32) {
+        let sf = if size == 3 { 1u32 << 31 } else { 0 };
+        self.emit(sf | 0x1ac0_5000 | size << 10 | m << 16 | n << 5 | d);
+    }
+    /// `urhadd`: (n + m + 1) >> 1 per unsigned element, without overflow (x86 `pavgb`/`pavgw`).
+    pub fn urhadd_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x2e20_1400, q, size, d, n, m);
+    }
     /// `sshl`/`ushl`: shift each element by the signed count in m's element (negative: right).
     pub fn sshl_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
         self.v3(0x0e20_4400, q, size, d, n, m);

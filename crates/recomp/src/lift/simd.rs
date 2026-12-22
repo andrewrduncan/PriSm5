@@ -290,6 +290,15 @@ impl Lifter<'_> {
             M::Vpaddsw => self.binop(i, |a, d, x, y| a.sqadd_v(true, 1, d, x, y)),
             M::Vpaddusw => self.binop(i, |a, d, x, y| a.uqadd_v(true, 1, d, x, y)),
             M::Vpsubusw => self.binop(i, |a, d, x, y| a.uqsub_v(true, 1, d, x, y)),
+            M::Vpaddsb => self.binop(i, |a, d, x, y| a.sqadd_v(true, 0, d, x, y)),
+            M::Vpaddusb => self.binop(i, |a, d, x, y| a.uqadd_v(true, 0, d, x, y)),
+            M::Vpsubsb => self.binop(i, |a, d, x, y| a.sqsub_v(true, 0, d, x, y)),
+            M::Vpsubsw => self.binop(i, |a, d, x, y| a.sqsub_v(true, 1, d, x, y)),
+            M::Vpsubusb => self.binop(i, |a, d, x, y| a.uqsub_v(true, 0, d, x, y)),
+            M::Vpavgb => self.binop(i, |a, d, x, y| a.urhadd_v(true, 0, d, x, y)),
+            M::Vpavgw => self.binop(i, |a, d, x, y| a.urhadd_v(true, 1, d, x, y)),
+            // (movhlps: the low quadword from the second source's high one, the high from the first's.)
+            M::Vmovhlps => self.binop(i, |a, d, x, y| a.zip2(true, 3, d, y, x)),
             M::Vpmulld => self.binop(i, |a, d, x, y| a.mul_v(true, 2, d, x, y)),
             M::Vpmullw => self.binop(i, |a, d, x, y| a.mul_v(true, 1, d, x, y)),
             M::Vpcmpeqb => self.binop(i, |a, d, x, y| a.cmeq_v(true, 0, d, x, y)),
@@ -423,6 +432,7 @@ impl Lifter<'_> {
             M::Vshufpd => self.vshufpd(i),
             M::Vpermilpd => self.vpermilpd(i),
             M::Vpmuludq => self.vpmuludq(i),
+            M::Vpmuldq => self.vpmuldq(i),
             M::Vpsllvd => self.vshift_var(i, 2, 0),
             M::Vpsllvq => self.vshift_var(i, 3, 0),
             M::Vpsrlvd => self.vshift_var(i, 2, 1),
@@ -1428,6 +1438,21 @@ impl Lifter<'_> {
             self.a.xtn(false, 3, V3, x);
             self.a.xtn(false, 3, V4, y);
             self.a.umull_v(false, 2, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// `vpmuldq`: each quadword the signed product of the two sources' even doublewords.
+    fn vpmuldq(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.xtn(false, 3, V3, x);
+            self.a.xtn(false, 3, V4, y);
+            self.a.smull_v(false, 2, V2, V3, V4);
             self.vdst(i, h, V2)?;
         }
         self.clear_upper(i);

@@ -48,6 +48,28 @@ pub fn vblank_events(count: u64) {
 }
 
 sysv! {
+    // (Madden 27.) Temporary data has room; every PlayGo language is present; `select` sees no
+    // descriptor ready (no sockets connect offline).
+    fn sceAppContentTemporaryDataGetAvailableSpaceKb(mount: *const u8, kb: *mut u64) -> i32 {
+        if !kb.is_null() { *kb = 1 << 20; }
+        0
+    }
+    fn scePlayGoGetLanguageMask(handle: i32, mask: *mut u64) -> i32 {
+        if !mask.is_null() { *mask = u64::MAX; }
+        0
+    }
+    fn select(n: i32, r: *mut u8, w: *mut u8, e: *mut u8, timeout: *const [i64; 2]) -> i32 {
+        if !timeout.is_null() {
+            let [s, us] = *timeout;
+            std::thread::sleep(std::time::Duration::from_micros((s.max(0) as u64) * 1_000_000 + us.max(0) as u64));
+        }
+        let words = ((n.max(0) as usize) + 63) / 64 * 8;
+        for set in [r, w, e] {
+            if !set.is_null() { std::ptr::write_bytes(set, 0, words); }
+        }
+        0
+    }
+
     /// Registers a vblank event on equeue `eq` (`vblank_events`).
     fn sceVideoOutAddVblankEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
         let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) else { return 0x8029_0001u32 as i32 };
@@ -258,6 +280,52 @@ fixed! {
     sceNpSessionSignalingGetConnectionInfo => 0x8055_2C04u32,
     sceNpSessionSignalingDeactivate => 0,
     sceNpSessionSignalingGetLocalNetInfo => 0x8055_2C04u32,
+    // Madden 27's imports. Recording, live streaming, the web browser and the store: none here.
+    sceVideoRecordingOpen => 0,
+    sceVideoRecordingClose => 0,
+    sceVideoRecordingStart => 0,
+    sceVideoRecordingStop => 0,
+    sceVideoRecordingSetInfo => 0,
+    sceVideoRecordingGetStatus => 0,
+    sceVideoRecordingQueryMemSize => 0x1000,
+    sceGameLiveStreamingTerminate => 0,
+    sceWebBrowserDialogInitialize => 0,
+    sceWebBrowserDialogTerminate => 0,
+    sceWebBrowserDialogOpen => 0,
+    sceWebBrowserDialogClose => 0,
+    sceWebBrowserDialogUpdateStatus => 3,
+    sceWebBrowserDialogGetResult => 0,
+    sceNpCommerceDialogClose => 0,
+    sceNpCommerceDialogGetStatus => 3,
+    sceNpCommerceDialogGetResult => 0,
+    sceNpCommerceShowPsStoreIcon => 0,
+    sceNpCommerceHidePsStoreIcon => 0,
+    sceMsgDialogClose => 0,
+    // Signed out, offline: reachability unchanged, no account lookups, no address resolution.
+    sceNpCheckNpReachability => 0,
+    sceNpUnregisterNpReachabilityStateCallback => 0,
+    sceNpGetUserIdByAccountId => 0x8055_0003u32,
+    sceNpAuthAbortRequest => 0,
+    sceNetResolverAbort => 0,
+    sceNetResolverGetError => 0x8041_0101u32,
+    sceNetGetSockInfo => 0x8041_0116u32,
+    sceNetGetpeername => 0x8041_0116u32,
+    sceNetCtlGetResult => 0x8041_2102u32,
+    sceHttpGetLastErrno => 0,
+    sceHttpSetResolveRetry => 0,
+    sceHttpSetResolveTimeOut => 0,
+    sceHttpsSetSslVersion => 0,
+    sceHttpsUnloadCert => 0,
+    // No add-on content is installed; the save icon is never there.
+    sceAppContentAddcontMount => 0x80D9_0005u32,
+    sceAppContentAddcontUnmount => 0,
+    sceAppContentTemporaryDataFormat => 0,
+    sceSaveDataLoadIcon => 0x809F_0008u32,
+    scePlayGoPrefetchOptionalChunk => 0,
+    sceSystemServiceLoadExec => 0,
+    sceVoiceGetPortAttr => 0x8080_0000u32 as i64 + 0x0a,
+    sceVoiceGetResourceInfo => 0,
+    sceVoiceSetThreadsParams => 0,
 }
 
 pub fn register(r: &mut Registry) {
@@ -282,6 +350,22 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceLibcInternalExt", [sceLibcInternalBacktraceForGame, sceLibcInternalHeapErrorReportForGame]);
     reg!(r, "libSceConvertKeycode", [sceConvertKeycodeGetImeKeyboardType, sceConvertKeycodeGetVirtualKeycode]);
     reg!(r, "libSceRemoteplay", [sceRemoteplayTerminate]);
+    reg!(r, "libSceVideoRecordingP", [sceVideoRecordingOpen, sceVideoRecordingClose, sceVideoRecordingStart, sceVideoRecordingStop, sceVideoRecordingSetInfo, sceVideoRecordingGetStatus, sceVideoRecordingQueryMemSize]);
+    reg!(r, "libSceGameLiveStreaming", [sceGameLiveStreamingTerminate]);
+    reg!(r, "libSceWebBrowserDialog", [sceWebBrowserDialogInitialize, sceWebBrowserDialogTerminate, sceWebBrowserDialogOpen, sceWebBrowserDialogClose, sceWebBrowserDialogUpdateStatus, sceWebBrowserDialogGetResult]);
+    reg!(r, "libSceNpCommerce", [sceNpCommerceDialogClose, sceNpCommerceDialogGetStatus, sceNpCommerceDialogGetResult, sceNpCommerceShowPsStoreIcon, sceNpCommerceHidePsStoreIcon]);
+    reg!(r, "libSceMsgDialog", [sceMsgDialogClose]);
+    reg!(r, "libSceNpManager", [sceNpCheckNpReachability, sceNpUnregisterNpReachabilityStateCallback, sceNpGetUserIdByAccountId]);
+    reg!(r, "libSceNpAuth", [sceNpAuthAbortRequest]);
+    reg!(r, "libSceNet", [sceNetResolverAbort, sceNetResolverGetError, sceNetGetSockInfo, sceNetGetpeername]);
+    reg!(r, "libSceNetCtl", [sceNetCtlGetResult]);
+    reg!(r, "libSceHttp", [sceHttpGetLastErrno, sceHttpSetResolveRetry, sceHttpSetResolveTimeOut, sceHttpsSetSslVersion, sceHttpsUnloadCert]);
+    reg!(r, "libSceAppContent", [sceAppContentAddcontMount, sceAppContentAddcontUnmount, sceAppContentTemporaryDataFormat, sceAppContentTemporaryDataGetAvailableSpaceKb]);
+    reg!(r, "libSceSaveData", [sceSaveDataLoadIcon]);
+    reg!(r, "libScePlayGo", [scePlayGoPrefetchOptionalChunk, scePlayGoGetLanguageMask]);
+    reg!(r, "libScePosix", [select]);
+    reg!(r, "libSceSystemService", [sceSystemServiceLoadExec]);
+    reg!(r, "libSceVoice", [sceVoiceGetPortAttr, sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
     reg!(r, "libSceSharePlay", [sceSharePlayTerminate]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,

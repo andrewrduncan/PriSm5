@@ -548,7 +548,7 @@ impl<'a> Lifter<'a> {
             return r;
         }
         match i.mnemonic() {
-            M::Nop => Ok(()),
+            M::Nop | M::Endbr64 => Ok(()),
             // (Privileged: in user code, a fault.)
             M::Hlt => {
                 self.a.brk(crate::translate::BRK_GP);
@@ -564,7 +564,8 @@ impl<'a> Lifter<'a> {
                 }
                 Ok(())
             }
-            M::Mov => self.mov(i),
+            // (movnti: a store without caching hints, a plain store here.)
+            M::Mov | M::Movnti => self.mov(i),
             M::Movzx => self.movx(i, false),
             M::Movsx | M::Movsxd => self.movx(i, true),
             M::Lea => self.lea(i),
@@ -600,6 +601,7 @@ impl<'a> Lifter<'a> {
             M::Bswap => self.bswap(i),
             M::Andn => self.andn(i),
             M::Popcnt => self.popcnt(i),
+            M::Crc32 => self.crc32(i),
             M::Mulx => self.mulx(i),
             M::Bextr => self.bextr(i),
             M::Bzhi => self.bzhi(i),
@@ -1755,6 +1757,18 @@ impl<'a> Lifter<'a> {
         self.a.fmov_from_v(false, T0, v);
         self.write_reg(d, T0);
         self.flags_zero_test(false, T0);
+        Ok(())
+    }
+
+    /// crc32: op0's low 32 bits folded with op1 (8-64 bits) by CRC-32C, zero-extended; no flags.
+    fn crc32(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("crc32".into()))?;
+        let size = match Self::op_bits(i, 1) { 8 => 0, 16 => 1, 32 => 2, _ => 3 };
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        let acc = self.read(i, 0, None, T2)?;
+        self.a.crc32c(size, T1, acc, s);
+        self.write_reg(d, T1);
         Ok(())
     }
 

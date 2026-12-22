@@ -671,8 +671,10 @@ sysv! {
     fn scePthreadMutexattrDestroy(attr: *mut u64) -> i32 {
         if let Some(a) = mattr_ref(attr) { a.magic = 0; drop(Box::from_raw(a as *mut MutexAttr)); *attr = 0; 0 } else { sce(EINVAL) }
     }
+    // (The console's thread library refuses a type outside 1-4, the attribute keeping its type:
+    // Madden sets 0 and then relocks its error-checking mutexes.)
     fn scePthreadMutexattrSettype(attr: *mut u64, kind: i32) -> i32 {
-        match mattr_ref(attr) { Some(a) => { a.kind = kind; 0 } None => sce(EINVAL) }
+        match mattr_ref(attr) { Some(_) if !(MUTEX_ERRORCHECK..=MUTEX_ADAPTIVE).contains(&kind) => sce(EINVAL), Some(a) => { a.kind = kind; 0 } None => sce(EINVAL) }
     }
     fn scePthreadMutexattrGettype(attr: *mut u64, kind: *mut i32) -> i32 {
         match mattr_ref(attr) { Some(a) => { *kind = a.kind; 0 } None => sce(EINVAL) }
@@ -752,7 +754,7 @@ sysv! {
         if let Some(a) = mattr_ref(attr) { a.magic = 0; drop(Box::from_raw(a as *mut MutexAttr)); *attr = 0; 0 } else { EINVAL }
     }
     fn pthread_mutexattr_settype(attr: *mut u64, kind: i32) -> i32 {
-        match mattr_ref(attr) { Some(a) => { a.kind = kind; 0 } None => EINVAL }
+        match mattr_ref(attr) { Some(_) if !(MUTEX_ERRORCHECK..=MUTEX_ADAPTIVE).contains(&kind) => EINVAL, Some(a) => { a.kind = kind; 0 } None => EINVAL }
     }
     fn pthread_mutexattr_setprotocol(attr: *mut u64, p: i32) -> i32 {
         match mattr_ref(attr) { Some(a) => { a.protocol = p; 0 } None => EINVAL }

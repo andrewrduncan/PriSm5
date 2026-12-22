@@ -1036,6 +1036,29 @@ pub fn truncate(path: &str, len: u64) -> i32 {
     }
 }
 
+/// `writev`/`pwritev`: each buffer of the `iovec` array written in turn (a short write ends it);
+/// the bytes written, or the kernel error.
+unsafe fn writev_fd(fd: i32, iov: *const [u64; 2], n: i32, off: Option<u64>) -> i64 {
+    let mut done = 0usize;
+    for i in 0..n.max(0) as usize {
+        let [base, len] = unsafe { *iov.add(i) };
+        if len == 0 {
+            continue;
+        }
+        let data = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        match pwrite_fd(fd, data, off.map(|o| o + done as u64)) {
+            Ok(w) => {
+                done += w;
+                if w < len as usize {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return ret_len(Err(e)),
+            Err(_) => break,
+        }
+    }
+    done as i64
+}
 fn ret_len(r: Result<usize, i32>) -> i64 {
     match r {
         Ok(n) => n as i64,
@@ -1068,6 +1091,8 @@ sysv! {
     fn sceKernelPwrite(fd: i32, buf: *const u8, n: u64, off: i64) -> i64 {
         ret_len(pwrite_fd(fd, std::slice::from_raw_parts(buf, n as usize), Some(off as u64)))
     }
+    fn sceKernelWritev(fd: i32, iov: *const [u64; 2], n: i32) -> i64 { writev_fd(fd, iov, n, None) }
+    fn sceKernelPwritev(fd: i32, iov: *const [u64; 2], n: i32, off: i64) -> i64 { writev_fd(fd, iov, n, Some(off as u64)) }
     fn sceKernelLseek(fd: i32, off: i64, whence: i32) -> i64 { vfs_lseek(fd, off, whence) }
     fn sceKernelStat(path: *const u8, st: *mut Stat) -> i32 { stat_path(cstr(path), st) }
     fn sceKernelFstat(fd: i32, st: *mut Stat) -> i32 { fstat_fd(fd, st) }
@@ -1124,7 +1149,7 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
-        sceKernelOpen, sceKernelClose, sceKernelRead, sceKernelWrite, sceKernelPread, sceKernelPwrite, sceKernelLseek,
+        sceKernelOpen, sceKernelClose, sceKernelRead, sceKernelWrite, sceKernelPread, sceKernelPwrite, sceKernelWritev, sceKernelPwritev, sceKernelLseek,
         sceKernelStat, sceKernelFstat, sceKernelMkdir, sceKernelRmdir, sceKernelUnlink, sceKernelRename,
         sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync,
         sceKernelCheckReachability, _open, _close, _read, _write,

@@ -1159,6 +1159,13 @@ sysv! {
         if param == 0 { return ERR_INVALID_PARAM; }
         0
     }
+    /// What a user's contexts and ports may set: no context attribute, the port's PCM one.
+    fn sceAudioOut2UserGetSupportedAttributes(user: u32, ctx_attrs: *mut u32, port_attrs: *mut u32) -> i32 {
+        if ctx_attrs.is_null() || port_attrs.is_null() { return ERR_INVALID_PARAM; }
+        *ctx_attrs = 0;
+        *port_attrs = 1 << ATTR_PCM;
+        0
+    }
     fn sceAudioOut2GetSystemState(st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_PARAM; }
         std::ptr::write_bytes(st, 0, 64);
@@ -1173,7 +1180,7 @@ pub fn register(r: &mut Registry) {
         sceAudioOut2ContextCreate, sceAudioOut2ContextDestroy, sceAudioOut2ContextSetAttributes,
         sceAudioOut2ContextAdvance, sceAudioOut2ContextPush, sceAudioOut2ContextGetQueueLevel,
         sceAudioOut2UserCreate, sceAudioOut2UserDestroy, sceAudioOut2PortCreate, sceAudioOut2PortDestroy,
-        sceAudioOut2PortSetAttributes, sceAudioOut2PortGetState, sceAudioOut2GetSpeakerInfo, sceAudioOut2GetSystemState,
+        sceAudioOut2PortSetAttributes, sceAudioOut2PortGetState, sceAudioOut2GetSpeakerInfo, sceAudioOut2GetSystemState, sceAudioOut2UserGetSupportedAttributes,
         sceAudioOut2GetSpeakerArrayMemorySize, sceAudioOut2SpeakerArrayCreate, sceAudioOut2SpeakerArrayDestroy,
         sceAudioOut2MasteringInit, sceAudioOut2MasteringInitEx, sceAudioOut2MasteringTerm, sceAudioOut2MasteringSetParam,
     ]);
