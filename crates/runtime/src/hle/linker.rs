@@ -43,7 +43,9 @@ impl Registry {
     fn canonical(lib: &str) -> &str {
         match lib {
             "libScePosix" | "libkernel_unity" | "libkernel_cpumode_platform" | "libkernel_pre250mmap"
-            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" | "libkernel_module_info" => "libkernel",
+            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" | "libkernel_module_info"
+            // (Spider-Man 2 asks for sceKernelGetOperationMode from it.)
+            | "libkernel_low_energy_mode" => "libkernel",
             "libSceSaveData_native" => "libSceSaveData",
             "libSceSaveDataDialog.native" => "libSceSaveDataDialog",
             "libSceMsgDialog.native" => "libSceMsgDialog",
@@ -225,3 +227,40 @@ pub fn unresolved_stub_code(index: u64) -> [u8; 24] {
     c
 }
 
+
+/// Missing imports already implemented under another library's name: `IMPORTS_TSV=<lib \t nid \t
+/// games> cargo test --release -p prism5 imports_elsewhere -- --ignored --nocapture` prints, for
+/// each (library, NID) the registry does not resolve, the libraries that do export that NID.
+#[cfg(test)]
+mod elsewhere {
+    #[test]
+    #[ignore]
+    fn imports_elsewhere() {
+        crate::hle::kernel::time::init();
+        let r = super::registry();
+        let tsv = std::fs::read_to_string(std::env::var("IMPORTS_TSV").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../imports-missing.tsv").into())).unwrap();
+        let (mut total, mut found) = (0, 0);
+        for line in tsv.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 3 || r.lookup(f[0], f[1]).is_some() {
+                continue;
+            }
+            total += 1;
+            let mut libs: Vec<(&str, &str)> = r.by_lib.iter().filter_map(|(l, m)| m.get(f[1]).map(|e| (l.as_str(), e.name.as_str()))).collect();
+            libs.sort();
+            if !libs.is_empty() {
+                found += 1;
+                println!("ELSEWHERE {}\t{}\t{:?}\t{}", f[0], f[1], libs, f[2]);
+            }
+        }
+        println!("ELSEWHERE missing {total}, of which {found} exported by another library");
+    }
+
+    /// libkernel_low_energy_mode is libkernel's (Spider-Man 2's first stop, 2026-12-22).
+    #[test]
+    fn the_low_energy_mode_library_is_the_kernel_s() {
+        crate::hle::kernel::time::init();
+        let nid = sce_elf::nid::nid_for_name("sceKernelGetOperationMode");
+        assert!(super::registry().lookup("libkernel_low_energy_mode", &nid).is_some());
+    }
+}
