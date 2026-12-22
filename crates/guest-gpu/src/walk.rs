@@ -376,12 +376,13 @@ impl Walk {
                     self.seal(host, Seal::Length);
                 }
                 let mut in_list = native_waits && self.proved_in_list(host, &w);
+                // (Asked once: the host counts each question, B0 reports the answer.)
+                let mut shaders_block = false;
                 if native_waits && !in_list {
                     let range = Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } };
-                    if self.builder.list().items().is_empty()
-                        && !self.writes.iter().any(|r| r.overlaps(range))
-                        && !(self.shaders && host.shaders_write(self.builder.list(), range))
-                    {
+                    let open_clear = self.builder.list().items().is_empty() && !self.writes.iter().any(|r| r.overlaps(range));
+                    shaders_block = open_clear && self.shaders && host.shaders_write(self.builder.list(), range);
+                    if open_clear && !shaders_block {
                         writer = host.submitted_wait(&w);
                         // With no possible writer, an already satisfied wait needs only
                         // the backend barrier. Never speculate past an earlier receipt
@@ -402,7 +403,7 @@ impl Walk {
                             Refusal::WaitItems
                         } else if self.writes_open(range) {
                             Refusal::WaitOpenWrite
-                        } else if self.shaders && host.shaders_write(self.builder.list(), range) {
+                        } else if shaders_block {
                             Refusal::WaitShaders
                         } else {
                             Refusal::WaitNoProducer
@@ -721,6 +722,7 @@ mod tests {
         items: u64,
         lists: Vec<(WorkList, Seal)>,
         refusals: Vec<Refusal>,
+        shader_questions: std::cell::Cell<usize>,
         problems: Vec<Problem>,
         entered: std::cell::RefCell<Vec<Range>>,
         /// Strict: a word read outside every range announced first (entering, pending,
@@ -763,6 +765,7 @@ mod tests {
             self.pending.iter().any(|p| p.overlaps(r))
         }
         fn shaders_write(&self, _: &WorkList, r: Range) -> bool {
+            self.shader_questions.set(self.shader_questions.get() + 1);
             self.shader_writes.iter().any(|p| p.overlaps(r))
         }
         fn passes(&self, w: &Wait) -> bool {
@@ -1045,6 +1048,8 @@ mod tests {
             h.put(DATA, &[0x8c, 1]);
             start(&mut w, &mut h, packets);
             let _ = w.run(&mut h);
+            // (One question per wait: CODEX 04:22, the front end counts each one.)
+            assert!(h.shader_questions.get() <= 1, "shaders asked {} times", h.shader_questions.get());
             h.refusals
         };
         use Refusal::*;
