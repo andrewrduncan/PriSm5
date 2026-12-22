@@ -4744,7 +4744,7 @@ impl Cp {
         // label's writer wrote before (`past_conflicts_hit`).
         if held_run {
             let a = self.past_wait.as_deref().map_or(0, |w| w.a);
-            let skip = super::images::with(|im| !im.pending_clear_keys().is_empty())
+            let skip = super::images::with(|im| !im.run_start_clears().is_empty())
                 || (!args.is_empty() && (past_conflicts_hit(a, &args) || self.exec.as_ref().is_some_and(|e| e.held_writes_now().overlaps_any(&args))));
             if skip {
                 self.par_skip = (end, run_end);
@@ -4803,8 +4803,11 @@ impl Cp {
         // Pending fast clears are applied now (a worker cannot apply one at
         // the image's first use in program order, so each stopped its chunk:
         // ~4 times per frame in the courtyard). The run's start is a
-        // synchronization point; the clear lands before every use in it.
-        let clears = super::images::with(|im| im.pending_clear_keys());
+        // synchronization point; the clear lands before every use in it. (Not one the GPU must
+        // decide of an image buffer writes covered too: deciding it gives the image its guest
+        // bytes first, a full-screen target's worth of them, for a run that may never use it.
+        // Its first use settles both, and stops a worker that gets there.)
+        let clears = super::images::with(|im| im.run_start_clears());
         if !clears.is_empty() {
             if let Some(e) = self.exec.as_mut() {
                 e.resolve_fast_clears(&clears);

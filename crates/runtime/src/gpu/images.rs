@@ -2654,6 +2654,25 @@ pub struct FastClear {
 /// layers or levels, writes that mark no stores.
 pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// `DS_CLEARS_AT_USE=0`: a parallel run's start applies every pending clear, as before 2026-12-22.
+fn clears_at_use() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLEARS_AT_USE").ok().as_deref() != Some("0"))
+}
+
+/// Whether a parallel run's start applies a pending clear (`Images::run_start_clears`): `known`
+/// its value is, `overwritten` buffer writes covered its image. A known one drops the reload.
+fn clear_at_run_start(known: bool, overwritten: bool) -> bool {
+    known || !overwritten
+}
+
+#[test]
+fn a_run_starts_with_the_clears_that_reload_nothing() {
+    assert!(clear_at_run_start(true, true), "a known clear replaces the reload");
+    assert!(clear_at_run_start(true, false) && clear_at_run_start(false, false));
+    assert!(!clear_at_run_start(false, true), "deciding it would reload the image first");
+}
+
 /// The most attachment clears a gated clear records for one image (`gated_parts`).
 const GATED_VIEWS_MAX: u32 = 64;
 
@@ -10370,6 +10389,17 @@ impl Images {
     /// The images with a fast clear pending.
     pub fn pending_clear_keys(&self) -> Vec<ImageKey> {
         self.pending_clears.keys().copied().collect()
+    }
+
+    /// Those of `pending_clear_keys` a parallel run's start applies: a clear whose value is not
+    /// known waits for its image's use when the image has a reload pending as well.
+    pub fn run_start_clears(&self) -> Vec<ImageKey> {
+        let later = clears_at_use();
+        self.pending_clears
+            .iter()
+            .filter(|&(k, c)| !later || clear_at_run_start(c.1.is_some(), self.map.get(k).is_some_and(|i| i.overwritten)))
+            .map(|(k, _)| *k)
+            .collect()
     }
 
     /// Whether any of `keys` has a fast clear pending.
