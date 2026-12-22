@@ -837,7 +837,7 @@ impl NativeBackend {
     /// `DS_NATIVE_DUMP_TARGETS=FLIP[,FLIP...]:DIR` (diagnosis): the bytes of every private colour
     /// and depth surface at those flips, as DIR/FLIP-colour-BASE-WxHxBYTES.raw (rows without
     /// padding) and DIR/FLIP-depth-BASE-WxHxFORMATxLAYERS.raw (64 KiB 2D). Draws still running
-    /// may be half in them. `draws>N` for the flips: the 2nd, 8th and 16th flip of more than N
+    /// may be half in them. `heavy=N` for the flips: the 2nd, 8th and 16th flip of more than N
     /// draws (a level's first frames, whose flip numbers differ from run to run).
     pub(super) fn dump_private_targets(&self, flip: u64) {
         static AT: OnceLock<Option<(DumpFlips, std::path::PathBuf)>> = OnceLock::new();
@@ -1476,7 +1476,7 @@ enum DumpFlips {
 
 impl DumpFlips {
     fn parse(text: &str) -> Self {
-        match text.strip_prefix("draws>").and_then(|n| n.parse().ok()) {
+        match text.strip_prefix("heavy=").and_then(|n| n.parse().ok()) {
             Some(n) => Self::Heavy(n, Mutex::new((0, 0))),
             None => Self::At(text.split(',').filter_map(|f| f.parse().ok()).collect()),
         }
@@ -2367,7 +2367,7 @@ mod stage_plan_tests {
     fn target_dumps_come_at_named_flips_or_at_a_levels_first_heavy_ones() {
         let at = DumpFlips::parse("5,9");
         assert_eq!((1..12).filter(|&f| at.due(f, 0)).collect::<Vec<_>>(), [5, 9]);
-        let heavy = DumpFlips::parse("draws>1000");
+        let heavy = DumpFlips::parse("heavy=1000");
         // Flips 1..10 of 100 draws, then 3,000 each.
         let mut draws = 0;
         let due: Vec<u64> = (1..40).filter(|&f| { draws += if f <= 10 { 100 } else { 3000 }; heavy.due(f, draws) }).collect();
