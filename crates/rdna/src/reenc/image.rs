@@ -19,6 +19,9 @@ pub struct TsharpUse {
     /// all dynamic formats have this uncompressed texel byte size. Otherwise the
     /// caller proves that the host's default storage layout matches the backing.
     pub guest_pitch_bpe: Option<u8>,
+    /// Load the host's T# instead of converting the guest's: (first SGPR of the pair holding
+    /// the table's address, which the program never touches; byte offset in the table).
+    pub table: Option<(u16, u32)>,
 }
 
 fn host_image_format(guest: u16) -> Option<u32> {
@@ -277,7 +280,7 @@ pub fn linear_image_uses(
                 }
             }
         }
-        uses.push(TsharpUse { pc: i.pc, guest_format, host, guest_pitch_bpe });
+        uses.push(TsharpUse { pc: i.pc, guest_format, host, guest_pitch_bpe, table: None });
     }
     Ok(uses)
 }
@@ -386,6 +389,19 @@ pub(super) fn image_prefix(
     Ok((a.words(), desc))
 }
 
+/// The image instruction with its T# loaded from a table of host descriptors. Changes no SCC.
+fn image_table_load((pointer, offset): (u16, u32), pc: u32, free: &mut u128) -> Result<(Vec<u32>, u16), Refusal> {
+    if pointer % 2 != 0 || offset % 32 != 0 || offset > 0xf_ffff {
+        return Err(Refusal(format!("{pc:#x}: host image table address is not encodable")));
+    }
+    let desc = take_sgprs(free, 8, 4).ok_or_else(|| Refusal(format!("{pc:#x}: no scalar scratch registers for T# table load")))?;
+    let mut a = Asm::new();
+    // s_load_dwordx8 desc, [pointer], offset (SOFFSET null).
+    a.raw(&[0xf400_0000 | 3 << 18 | u32::from(desc) << 6 | u32::from(pointer) >> 1, 0xfa00_0000 | offset]);
+    a.sopp("s_waitcnt", 0xc07f); // LGKMCNT 0
+    Ok((a.words(), desc))
+}
+
 pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Option<SamplerUse>, free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     if !image_user(i) || raw.len() < 2 {
         return Err(Refusal(format!("{:#x}: instruction has no admitted image to convert", i.pc)));
@@ -396,7 +412,11 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if samp.is_some_and(|s| s.host != use_info.host) {
         return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
-    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && !i.base_name().is_some_and(integer_atomic))?;
+    let mut left = free;
+    let (mut out, desc) = match use_info.table {
+        Some(at) => image_table_load(at, i.pc, &mut left)?,
+        None => image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && !i.base_name().is_some_and(integer_atomic))?,
+    };
     let mut raw = raw.to_vec();
     raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
     if let Some(use_info) = samp {

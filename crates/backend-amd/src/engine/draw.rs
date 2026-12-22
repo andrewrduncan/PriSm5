@@ -315,17 +315,37 @@ fn image_reads(code: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Option<Vec<(
     }).collect()
 }
 
-/// Whether a stage reads at least one 2D array, and every image it reads is a 2D or 2D-array
-/// view the image table can produce, read with that view's own dimension.
-fn gfx12_reads_arrays(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -> bool {
-    reads.iter().any(|&(_, dim)| dim == 5) && reads.iter().all(|&(slot, dim)| {
+/// Whether every image a stage reads is a 2D, volume or 2D-array view the image table can
+/// produce, read with that view's own dimension (a volume also as 2D, its first slice).
+fn gfx12_table_views(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -> bool {
+    !reads.is_empty() && reads.iter().all(|&(slot, dim)| {
         let words = descriptors.get(slot).and_then(|d| d.as_deref());
         match dim {
             1 => gfx12_static_view(words),
+            2 => words.is_some_and(|w| w.get(3).is_some_and(|w| w >> 28 == 10)) && gfx12_static_view(words),
             5 => words.and_then(|w| w.try_into().ok()).is_some_and(gfx12_sampled_array),
             _ => false,
         }
     })
+}
+
+/// As `gfx12_table_views`, with at least one view that has no in-place form on GFX12.
+fn gfx12_reads_arrays(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -> bool {
+    reads.iter().any(|&(_, dim)| dim != 1) && gfx12_table_views(reads, descriptors)
+}
+
+/// Puts the image table's address in the user SGPR pair the primitive stage reads it from:
+/// after the guest's own user data, and before the attribute ring's V# when there is one.
+fn put_es_table(user: &mut Vec<u32>, guest: usize, ring: Option<u32>, at: u16, host_user: u16, va: u64) -> Result<(), String> {
+    let at = at as usize;
+    if at < guest || at + 2 != host_user as usize || ring.is_some_and(|ring| (ring as usize) < at + 2) {
+        return Err("GFX12 draw has no executable ES image-table ABI".into());
+    }
+    if ring.is_none() {
+        user.resize(at + 2, 0);
+    }
+    user[at..at + 2].copy_from_slice(&[va as u32, (va >> 32) as u32]);
+    Ok(())
 }
 
 fn ps_storage_surface(words: [u32; 8]) -> Option<std::ops::Range<u64>> {
@@ -984,7 +1004,13 @@ s_endpgm
         }
         lap("draw12: PS table");
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
-        let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
+        let mut es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
+        if let Some(table) = &es.table {
+            let (ptr, _) = self.table_for_gfx12_draw(&table.views, table.slots, &render_targets)
+                .map_err(|e| format!("GFX12 display ES table: {e}"))?;
+            put_es_table(&mut es_user, gfx12_state::ps_user_sgprs(sh(ES.1 + 1)) as usize, es.ring.map(|r| r.user_sgpr),
+                table.user_sgpr, table.host_user, ptr)?;
+        }
         let es_count = es_user.len() as u32;
         let es_rsrc2 = ((es_count & 31) << 1) | ((es_count & 32) << 22);
         let es_p = reemit::Program { va: es.va, rsrc1: vgpr_blocks(es.vgprs, 64), rsrc2: es_rsrc2, user: es_user };
@@ -1318,6 +1344,27 @@ s_endpgm
                         Ok(Stage {
                             va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
                             ring: p.graphics.program.attribute_ring, table: Some(table),
+                        })
+                    })
+            }
+            // A primitive stage likewise: the vertex shaders of a level sample wind and light volumes.
+            Err(e) if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && gfx12_access_checked
+                && !crate::watchdog::diag_off("es-table")
+                && (e.contains("nontrivial host image layout") || e.contains("is not converted for Gfx12"))
+                && resources.iter().all(|resource| !resource.written)
+                && plan.image_reads.as_ref().is_some_and(|reads| gfx12_table_views(reads, &descriptors)) => {
+                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate().filter_map(|(i, w)| w.map(|w| (i, w, false))).collect();
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                graphics::prepare_gfx12_single_instance_host_images_cached(&self.store, self.bridge, &words, launch, snap, &is_image, read)
+                    .map_err(|t| format!("{e}; image table: {t}"))
+                    .and_then(|p| {
+                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                        crate::watchdog::note_program(placed.va, || format!("{stage:?} guest {:#x} (image table)", launch.code_base));
+                        Ok(Stage {
+                            va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
+                            ring: p.graphics.program.attribute_ring,
+                            table: Some(PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views }),
                         })
                     })
             }
@@ -2089,10 +2136,30 @@ mod stage_plan_tests {
         assert!(!gfx12_reads_arrays(&mixed, &views(&flat, &flat)));
         assert!(!gfx12_reads_arrays(&mixed, &[None, None]));
         assert!(!gfx12_reads_arrays(&mixed[..1], &views(&flat, &array)));
+        // Volumes: read as volumes or as 2D, never a 2D view read as a volume.
+        let volume = vec![0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x47, 0x700000, 0, 0];
+        assert!(gfx12_reads_arrays(&[(0, 2), (1, 1)], &[Some(volume.clone()), Some(flat.clone())]));
+        assert!(!gfx12_reads_arrays(&[(0, 2)], &[Some(flat.clone())]));
+        assert!(gfx12_table_views(&[(0, 1)], &[Some(volume)]) && !gfx12_table_views(&[], &[]));
         // A store is not a read.
         let mut store = words;
         store[2] = 0xf020_0128;
         assert_eq!(reads(&store), None);
+    }
+
+    #[test]
+    fn the_primitive_image_table_pointer_sits_between_user_data_and_the_ring() {
+        let ring = vec![1, 2, 3, 0, 0, 0, 0, 0, 90, 91, 92, 93];
+        let mut user = ring.clone();
+        put_es_table(&mut user, 3, Some(8), 4, 6, 0x1_0000_2000).unwrap();
+        assert_eq!(user, [1, 2, 3, 0, 0x2000, 1, 0, 0, 90, 91, 92, 93]);
+        let mut plain = vec![1, 2, 3];
+        put_es_table(&mut plain, 3, None, 4, 6, 0x1_0000_2000).unwrap();
+        assert_eq!(plain, [1, 2, 3, 0, 0x2000, 1]);
+        // Over the guest's data, over the ring, or a count that does not end at the pointer.
+        assert!(put_es_table(&mut ring.clone(), 5, Some(8), 4, 6, 0).is_err());
+        assert!(put_es_table(&mut ring.clone(), 3, Some(4), 4, 6, 0).is_err());
+        assert!(put_es_table(&mut ring.clone(), 3, Some(8), 4, 8, 0).is_err());
     }
 
     #[test]

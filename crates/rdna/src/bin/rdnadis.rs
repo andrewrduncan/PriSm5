@@ -367,7 +367,7 @@ fn main() {
                 if sampler {
                     samplers.push(rdna::reenc::SamplerUse { pc, host });
                 }
-                images.push(rdna::reenc::TsharpUse { pc, guest_format, host, guest_pitch_bpe });
+                images.push(rdna::reenc::TsharpUse { pc, guest_format, host, guest_pitch_bpe, table: None });
             }
             assert!(!images.is_empty(), "at least one T# shim PC required");
             rdna::reenc::common_subset_with_image_uses(

@@ -94,6 +94,28 @@ pub fn prepare_gfx12_single_instance_cached(
     lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
 }
 
+/// As above, with every image read through a host image table whose address the draw appends
+/// to the guest's user data. The key's RSRC2 holds the enlarged user-data count.
+pub fn prepare_gfx12_single_instance_host_images_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: reenc::DescriptorSnapshots<'_>,
+    resources: &[bool],
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedHostImageGraphics, String> {
+    let gfx = GfxLevel::Gfx12;
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let result = reenc::prepare_gfx12_single_instance_host_images(&plan, descriptors, resources).map_err(|e| e.0)?;
+    let n = u32::from(result.host_user_sgprs);
+    let host = GraphicsLaunch { rsrc2: launch.rsrc2 & !(0x3e | 1 << 27) | (n & 31) << 1 | (n >> 5 & 1) << 27, ..launch };
+    let graphics = lookup_prepared(store, bridge, gfx, words, host, result.host_user_sgprs, plan.pixel_writes_memory(), result.prepared, start, read_guest_register)?;
+    Ok(PreparedHostImageGraphics { graphics, table_user_sgpr: result.table_user_sgpr, host_user_sgprs: result.host_user_sgprs, table_slots: result.table_slots })
+}
+
 /// Cache a preallocated GFX12 instanced draw with the calibrated physical v4
 /// instance input and checked guest start-instance user-data and host packet.
 pub fn prepare_gfx12_instanced_cached(

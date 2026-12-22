@@ -1378,9 +1378,11 @@ pub fn common_subset_with_image_uses(
             let sampler = sampler_uses.get(&i.pc).copied();
             match image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_image_formats) {
                 Ok(mut rewritten) => {
-                    let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
-                    last_copy = Some(copy);
-                    st.descriptor_reuses += reused as u32;
+                    if use_info.table.is_none() {
+                        let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+                        last_copy = Some(copy);
+                        st.descriptor_reuses += reused as u32;
+                    }
                     st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("T# shim decode: {}", e.0)))?.len() as u32;
                     st.tsharp_shims += 1;
                     st.sampler_shims += sampler.is_some() as u32;
@@ -2708,7 +2710,7 @@ mod tests {
         let guest = [0x1234_5678, 0x8000_0012 | (56 << 20) | (min_lod << 8), 0x807f_003f,
             0x9003_2fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
         for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
-            let use_info = TsharpUse { pc: 0, guest_format: 56, host, guest_pitch_bpe: None };
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host, guest_pitch_bpe: None, table: None };
             let mut a = Asm::new();
             for (idx, word) in guest.into_iter().enumerate() {
                 a.sop1("s_mov_b32", 8 + idx as u16, L(word));
@@ -2792,7 +2794,7 @@ mod tests {
         // A 2D array (TYPE 13) with DEPTH 5 and BASE_ARRAY 2, and a 3D volume (TYPE 10, DEPTH 63).
         for (ty, word4) in [(13u32, 5 | 2 << 16), (10, 63), (11, 5), (8, 0), (12, 7 | 1 << 16)] {
             let guest = [0x1234_5678, 0x8000_0012 | (56 << 20), 0x807f_003f, (ty << 28) | 0x0003_2fac, word4, 0x0071_2330, 0x0008_0000, 0x1234];
-            let use_info = TsharpUse { pc: 0, guest_format: 56, host: NativeGfx::Gfx11, guest_pitch_bpe: None };
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host: NativeGfx::Gfx11, guest_pitch_bpe: None, table: None };
             let mut a = Asm::new();
             for (idx, word) in guest.into_iter().enumerate() {
                 a.sop1("s_mov_b32", 8 + idx as u16, L(word));
@@ -2857,7 +2859,7 @@ mod tests {
     fn dynamic_image_copy_matches_static_formats() {
         use crate::asm::Src::{I, L};
         for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
-            let (dynamic, desc) = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format: 0, host, guest_pitch_bpe: None }, true).unwrap();
+            let (dynamic, desc) = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format: 0, host, guest_pitch_bpe: None, table: None }, true).unwrap();
             for guest_format in 0..512u16 {
                 let guest = [0x1234_5678, 0x8000_0012 | ((guest_format as u32) << 20) | (0xab3 << 8),
                     0x807f_003f, 0x9003_2fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
@@ -2875,7 +2877,7 @@ mod tests {
                 let actual = execute(&dynamic);
                 assert_eq!(&actual[8..16], &guest);
                 assert_eq!(actual[47], 1);
-                let static_prefix = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format, host, guest_pitch_bpe: None }, false);
+                let static_prefix = image::image_prefix(8, 0xffff_ffff_0000, TsharpUse { pc: 0, guest_format, host, guest_pitch_bpe: None, table: None }, false);
                 if let Ok((prefix, static_desc)) = static_prefix {
                     let expected = execute(&prefix);
                     assert_eq!(&actual[desc as usize..desc as usize + 8], &expected[static_desc as usize..static_desc as usize + 8], "format {guest_format}");
@@ -2891,7 +2893,7 @@ mod tests {
     fn gfx12_image_copy_preserves_guest_linear_row_pitch() {
         use crate::asm::Src::{I, L};
         for (guest_format, bpe) in [(5, 1), (11, 2), (20, 4), (62, 8), (75, 16)] {
-            let use_info = TsharpUse { pc: 0, guest_format, host: NativeGfx::Gfx12, guest_pitch_bpe: Some(bpe) };
+            let use_info = TsharpUse { pc: 0, guest_format, host: NativeGfx::Gfx12, guest_pitch_bpe: Some(bpe), table: None };
             for dynamic in [false, true] {
                 let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info, dynamic).unwrap();
                 for width in [1u32, 80, 128, 160, 16384] {

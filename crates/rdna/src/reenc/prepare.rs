@@ -306,7 +306,51 @@ fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descr
     if program.launch.host != NativeGfx::Gfx12 || program.launch.wave != 64 || !matches!(program.launch.stage, GraphicsStage::Primitive) {
         return Err(Refusal("preallocated passthrough requires GFX12 wave64 NGG".into()));
     }
-    let mut prepared = prepare_graphics(program, descriptors)?;
+    let prepared = prepare_graphics(program, descriptors)?;
+    finish_gfx12_passthrough(program, prepared, instance)
+}
+
+/// The single-instance passthrough with every image read through a table of host T#s: a
+/// vertex shader's volumes, arrays and tiled views have no in-place form on GFX12. The table's
+/// address arrives in a user SGPR pair the guest program never names, after its own user data,
+/// so an ordinary scalar load reaches it anywhere in the body. `table_user_sgpr` and
+/// `host_user_sgprs` count from the first user SGPR; the attribute ring follows them.
+pub fn prepare_gfx12_single_instance_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, resources: &[bool]) -> Result<PreparedHostImages, Refusal> {
+    let launch = program.launch;
+    if launch.host != NativeGfx::Gfx12 || !matches!(launch.stage, GraphicsStage::Primitive) {
+        return Err(Refusal("primitive host image table requires GFX12 NGG".into()));
+    }
+    if program.plan.resources.iter().any(|r| r.written) {
+        return Err(Refusal("primitive host image table does not admit storage writes".into()));
+    }
+    // User data starts at s8 of a merged stage; 28 leaves room for the attribute ring's V#.
+    const FIRST: u16 = 8;
+    let named = |r: u16| program.code.iter().any(|i| crate::wavered::reads_sgpr(i, r) || crate::translate::may_write_sgpr(i, r));
+    let slot = (program.user.next_multiple_of(2)..=26).step_by(2)
+        .find(|&s| !named(FIRST + s) && !named(FIRST + s + 1))
+        .ok_or_else(|| Refusal("no user SGPR pair the primitive shader leaves alone for its image table".into()))?;
+    let host_user = slot + 2;
+    let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, resources, &[])?;
+    let mut uses = descriptor_uses(&program.code, &program.plan, &descriptors, launch.host, true)?;
+    uses.images = program.code.iter().filter(|i| i.enc == crate::Enc::Mimg).zip(offsets).map(|(i, offset)| super::TsharpUse {
+        pc: i.pc, guest_format: 0, host: launch.host, guest_pitch_bpe: None, table: Some((FIRST + slot, offset as u32)),
+    }).collect();
+    let reserved = (1u128 << 32.max(u32::from(FIRST + host_user.next_multiple_of(4)) + 4)) - 1;
+    let opts = Opts {
+        code_base: Some(launch.code_base),
+        float_mode: Some(((launch.rsrc1 >> 12) & 255) as u8),
+        guest_vgprs: Some((((launch.rsrc1 & 63) + 1) * 4).min(256) as u16),
+        guest_wave: Some(launch.wave),
+        dynamic_vsharp_formats: descriptors.dynamic_vsharp_formats,
+        ..Opts::default()
+    };
+    let (common_words, stats) = common_subset_with_image_uses(program.words, &opts, &uses.buffers, &uses.samplers, &uses.images, reserved)?;
+    let listing = listing(&common_words, launch.code_base, launch.wave)?;
+    let prepared = finish_gfx12_passthrough(program, Prepared { common_words, listing, stats, decoder_id: listing_decoder_id()? }, Gfx12InstanceInput::Zero)?;
+    Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
+}
+
+fn finish_gfx12_passthrough(program: &GraphicsPlan<'_>, mut prepared: Prepared, instance: Gfx12InstanceInput) -> Result<Prepared, Refusal> {
     prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing, instance)?;
     let mut common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     // The listing intentionally omits these non-executing hints. Count the
@@ -846,8 +890,9 @@ pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'
         class.extend([pc, u32::from(host == NativeGfx::Gfx12)]);
     }
     class.push(count(uses.images.len())?);
-    for super::TsharpUse { pc, guest_format, host, guest_pitch_bpe } in uses.images {
-        class.extend([pc, u32::from(guest_format), u32::from(host == NativeGfx::Gfx12), guest_pitch_bpe.map_or(u32::MAX, u32::from)]);
+    for super::TsharpUse { pc, guest_format, host, guest_pitch_bpe, table } in uses.images {
+        class.extend([pc, u32::from(guest_format), u32::from(host == NativeGfx::Gfx12), guest_pitch_bpe.map_or(u32::MAX, u32::from),
+            table.map_or(u32::MAX, |t| u32::from(t.0)), table.map_or(u32::MAX, |t| t.1)]);
     }
     Ok(class)
 }
@@ -1063,6 +1108,49 @@ mod tests {
         assert!(!host.contains("MSG_GS_ALLOC_REQ"));
         assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
         assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)"), Gfx12InstanceInput::Unused).is_err());
+    }
+
+    #[test]
+    fn a_primitive_stage_loads_its_volume_from_the_table_through_an_untouched_pair() {
+        // The guest names s0..s19 (T# s[8:15], S# s[16:19]) and has 12 user SGPRs, s8..s19;
+        // s20 is written, so the pointer goes to s[22:23], user SGPR 14.
+        let mut a = crate::asm::Asm::new();
+        a.sop1("s_mov_b32", 20, crate::asm::Src::I(1));
+        // image_sample_lz v[1:4], v[1:3], s[8:15], s[16:19] dmask:0xf dim:3D
+        a.raw(&[0xf09c_0f10, 2 << 16 | 4 << 21 | 1 << 8 | 1]);
+        a.end();
+        let words = a.words();
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 12 << 1, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let resources: Vec<bool> = program.resources().resources.iter().map(|r| r.kind == analysis::ResKind::Image).collect();
+        let image = resources.iter().position(|&i| i).unwrap();
+        let samplers: Vec<_> = resources.iter().map(|&i| (!i).then_some([0x92, 0x00ff_f000, 0x0500_0000, 0])).collect();
+        let images = vec![None; resources.len()];
+        let proof = || DescriptorSnapshots { samplers: &samplers, images: &images, ..Default::default() };
+        let named = |r| program.code.iter().any(|i| crate::wavered::reads_sgpr(i, r) || crate::translate::may_write_sgpr(i, r));
+        assert!(named(20) && !named(22) && !named(23));
+        // (This body has no NGG prologue: the passthrough step refuses it, after the rewrite.)
+        let refused = prepare_gfx12_single_instance_host_images(&program, proof(), &resources).err().unwrap();
+        assert!(!refused.0.contains("SGPR pair") && !refused.0.contains("host image"), "{}", refused.0);
+        let use_info = super::super::TsharpUse { pc: 4, guest_format: 0, host: NativeGfx::Gfx12, guest_pitch_bpe: None, table: Some((22, image as u32 * 32)) };
+        let opts = Opts { guest_wave: Some(64), guest_vgprs: Some(8), ..Opts::default() };
+        let samplers = plain_sampler_uses(&program.code, &program.plan, &samplers, NativeGfx::Gfx12, false).unwrap();
+        let (common, stats) = common_subset_with_image_uses(&words, &opts, &[], &samplers, &[use_info], (1 << 32) - 1).unwrap();
+        assert_eq!(stats.tsharp_shims, 1);
+        let code = crate::decode_words(&common).unwrap();
+        let load = code.iter().position(|i| i.base_name() == Some("s_load_dwordx8")).unwrap();
+        assert_eq!(code[load].smem_sbase(), 22);
+        assert_eq!(code[load + 1].base_name(), Some("s_waitcnt"));
+        let sample = code.iter().find(|i| i.enc == crate::Enc::Mimg).unwrap();
+        assert!(sample.mimg_srsrc() >= 32 && sample.mimg_dim() == 2);
+        assert_eq!(sample.mimg_srsrc(), ((code[load].w0 >> 6) & 127) as u16);
+        // Every pair in reach named by the program: refused, never shared.
+        let mut full = crate::asm::Asm::new();
+        (20..36).for_each(|r| full.sop1("s_mov_b32", r, crate::asm::Src::I(1)));
+        full.raw(&words[1..]);
+        let full = full.words();
+        let program = GraphicsPlan::new(&full, launch).unwrap();
+        assert!(prepare_gfx12_single_instance_host_images(&program, proof(), &resources).err().unwrap().0.contains("SGPR pair"));
     }
 
     #[test]
