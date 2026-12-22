@@ -896,6 +896,10 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     if d.block_views {
         flags |= vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
     }
+    // A 3D image drawn into through a view of its slices (`Images::target_layers`).
+    if matches!(d.dim, super::ImageDim::D3) && d.usage.contains(super::ImageUsage::COLOR_TARGET) && crate::gpu::shaders::gs_mesh_on() {
+        flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+    }
     let (ty, extent, layers) = match d.dim {
         super::ImageDim::D3 => (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.depth_or_layers }, 1),
         super::ImageDim::D2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: d.width, height: d.height, depth: 1 }, d.depth_or_layers),

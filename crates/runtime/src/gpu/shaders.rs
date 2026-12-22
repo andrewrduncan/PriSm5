@@ -4952,6 +4952,9 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
     spec.fused_back = back;
+    if back != 0 && spec.ngg_mesh {
+        spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    }
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -4962,9 +4965,31 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// on (VGT_SHADER_STAGES_EN.GS_EN), the program at GS_PGM_LO/HI when it is another than the
 /// front half's at ES_PGM_LO/HI and within 2 GiB of it.
 fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
-    if cp.ctx(VGT_SHADER_STAGES_EN) & 1 << 5 == 0 {
+    if NO_MESH.with(|c| c.get()) || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) {
         return None;
     }
+    fused_pair(cp)
+}
+
+/// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
+/// front half (`link_fused`): GS_EN set, and `DS_GS_MESH=1` (off by default, 2026-12-22, until
+/// the titles that have such draws are compared).
+pub fn geometry_stage(stages: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    stages & 1 << 5 != 0 && *ON.get_or_init(gs_mesh_on)
+}
+
+pub fn gs_mesh_on() -> bool {
+    std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader
+}
+
+/// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
+/// mesh stage can run: instanced geometry stages (VGT_GS_INSTANCE_CNT) are not supported.
+pub fn draws_fused<R: RegRead + ?Sized>(cp: &R) -> bool {
+    geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) && cp.ctx(0x28B90) & 1 == 0 && fused_pair(cp).is_some()
+}
+
+fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
     let front = ngg_addr_of(cp);
     let back = ((cp.sh(GS_PGM_LO) as u64) | ((cp.sh(GS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let off = back.wrapping_sub(front) as i64;
