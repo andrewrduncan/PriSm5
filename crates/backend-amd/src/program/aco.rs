@@ -60,6 +60,8 @@ pub struct Bridge {
     lift: LiftFn,
     lift_graphics: Option<GraphicsLiftFn>,
     free: FreeFn,
+    /// Source build id and SHA-256 of the bridge binary, shared by the
+    /// program store and runtime refusal cache.
     pub build_id: String,
     pub path: String,
 }
@@ -90,6 +92,11 @@ pub fn default_path() -> String {
     })
 }
 
+fn bridge_identity(source_id: &str, binary: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{source_id}+sha256:{:x}", Sha256::digest(binary))
+}
+
 impl Bridge {
     /// Loads the bridge at `path` and checks its ABI.
     pub fn load(path: &str) -> Result<Bridge, String> {
@@ -111,7 +118,21 @@ impl Bridge {
                 return Err(format!("ACO bridge {path}: ABI {have}, this build needs {ABI} (rebuild drivers/aco-bridge)"));
             }
             let id: IdFn = std::mem::transmute::<*mut c_void, IdFn>(sym(c"prism_aco_build_id")?);
-            let build_id = CStr::from_ptr(id()).to_string_lossy().into_owned();
+            // Resolve the actual loaded path even when DS_NATIVE_ACO is a
+            // bare soname. The bridge build id alone omits compiler options
+            // and library changes. Hash once at load, never per shader.
+            let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+            if libc::dladdr(id as *const libc::c_void, info.as_mut_ptr()) == 0 {
+                return Err(format!("ACO bridge {path}: cannot locate loaded library"));
+            }
+            let filename = info.assume_init().dli_fname;
+            if filename.is_null() {
+                return Err(format!("ACO bridge {path}: missing library filename"));
+            }
+            use std::os::unix::ffi::OsStrExt;
+            let resolved = std::ffi::OsStr::from_bytes(CStr::from_ptr(filename).to_bytes());
+            let binary = std::fs::read(resolved).map_err(|e| format!("ACO bridge {resolved:?}: {e}"))?;
+            let build_id = bridge_identity(&CStr::from_ptr(id()).to_string_lossy(), &binary);
             Ok(Bridge {
                 lift: std::mem::transmute::<*mut c_void, LiftFn>(sym(c"prism_aco_lift")?),
                 lift_graphics: sym(c"prism_aco_lift_graphics_v1").ok().map(|p|
@@ -223,6 +244,14 @@ pub fn bridge() -> Result<&'static Bridge, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_cache_identity_includes_binary_and_source() {
+        let id = bridge_identity("mesa", b"abc");
+        assert_eq!(id, "mesa+sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_ne!(id, bridge_identity("mesa", b"abd"));
+        assert_ne!(id, bridge_identity("other", b"abc"));
+    }
 
     #[test]
     fn missing_bridge_is_refused() {
