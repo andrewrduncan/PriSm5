@@ -4444,6 +4444,10 @@ fn describe_code(rip: u64) -> String {
 /// armed pages are disarmed and arming there waits CHUNK_HOLD flips (twice
 /// as long for each burst within HOLD_MEMORY flips of the last hold's end).
 fn burst(k: usize, n: u32, total: u32, frame: u64, rip: u64) {
+    if wbr::on() {
+        // (It would end the watch of the chunk's other pages.)
+        return;
+    }
     let base = MIRROR_BASE + ((k as u64) << CHUNK_SHIFT);
     let Some(c) = chunk(base, false) else { return };
     let until = c.hold_until.load(Ordering::Acquire);
@@ -5552,6 +5556,7 @@ fn note_wb_lazy_fault(page: u64, write: bool, rip: u64) {
     if !wb_buckets() || !(MIRROR_BASE..MIRROR_END).contains(&page) {
         return;
     }
+    wbr::fault(page, write, rip);
     let k = ((page - MIRROR_BASE) >> (rdna::kernels::WB_BUCKET_SHIFT as u64 + 12)) as usize;
     if wb_lazy_bits()[k / 64].load(Ordering::Relaxed) & (1 << (k % 64)) == 0 {
         return;
@@ -5568,6 +5573,212 @@ fn note_wb_lazy_fault(page: u64, write: bool, rip: u64) {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
         crate::info!("fe2: wbb lazy: a {} of {page:#x} by {} ({}; this kind's {} so far)", if write { "write" } else { "read" }, ["the title", "ours", "other code"][origin], describe_code(rip), n + 1);
+    }
+}
+
+/// `DS_WB_READS=1` with `DS_WB_BUCKETS=1` (diagnosis): which written-back pages a processor
+/// reads. At each status report the 1 MiB buckets with the most dwords written back since the
+/// last (95% of the volume) are made no-access in the title's own mapping (the GPU writes them through their alias
+/// views, and every store stays); each first access faults, is counted by page and code, and
+/// runs again. A page is quiet only when the kernel's own map still has it no-access at the
+/// next report; one that lost its protection without a fault we saw counts as unknown.
+mod wbr {
+    use super::*;
+
+    const MAX_BUCKETS: usize = 2048;
+    /// Mappings left free for the title and the driver when the watch starts.
+    const SPARE_MAPS: usize = 20_000;
+    const BUCKET: u64 = 1 << (rdna::kernels::WB_BUCKET_SHIFT + 12);
+    const NAMES: [&str; 6] = ["read by the title", "read by other code", "read by us", "only written by a processor", "no access at all", "unknown (watch lost)"];
+
+    /// Pages read by [the title, us, other code], and written, since the watch began.
+    static SEEN: [std::sync::OnceLock<Box<[AtomicU64]>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    static RUNS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+    static BY_CODE: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| wb_buckets() && std::env::var("DS_WB_READS").ok().as_deref() == Some("1"))
+    }
+
+    pub fn fault(page: u64, write: bool, rip: u64) {
+        if !on() {
+            return;
+        }
+        let (b, e) = crate::exception::host_image();
+        let k = if write {
+            3
+        } else if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&rip) {
+            0
+        } else if (b..e).contains(&rip) {
+            1
+        } else {
+            2
+        };
+        note_wb_pages(&SEEN[k], page, PAGE);
+        if !write {
+            *BY_CODE.lock().entry(rip).or_insert(0) += 1;
+        }
+    }
+
+    /// The ranges of `/proc/self/maps` whose protection starts with `prot`, and the line count.
+    pub(super) fn ranges(maps: &str, prot: &str) -> (Vec<(u64, u64)>, usize) {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut n = 0;
+        for l in maps.lines() {
+            n += 1;
+            let mut it = l.split_ascii_whitespace();
+            let (Some(r), Some(p)) = (it.next(), it.next()) else { continue };
+            let Some((a, b)) = r.split_once('-') else { continue };
+            let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else { continue };
+            if p.starts_with(prot) {
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+        }
+        (out, n)
+    }
+
+    /// The parts of [lo, hi) inside `ranges` (sorted, apart).
+    pub(super) fn inside(ranges: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let i = ranges.partition_point(|r| r.1 <= lo);
+        ranges[i..].iter().take_while(|r| r.0 < hi).map(|r| (r.0.max(lo), r.1.min(hi))).collect()
+    }
+
+    /// A page's class (`NAMES`): who read it, else written, else still protected, else unknown.
+    pub(super) fn class(title: bool, ours: bool, other: bool, written: bool, protected: bool) -> usize {
+        match () {
+            _ if title => 0,
+            _ if other => 1,
+            _ if ours => 2,
+            _ if written => 3,
+            _ if protected => 4,
+            _ => 5,
+        }
+    }
+
+    fn has(b: &[AtomicU64], p: u64) -> bool {
+        let i = ((p - MIRROR_BASE) / PAGE) as usize;
+        b[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0
+    }
+
+    /// The watch since the last report, then a new one over `dw`'s largest buckets (dwords
+    /// written back by bucket); `cp`: pages our command processors read.
+    pub fn report(dw: &[u64], cp: &[AtomicU64], flips: f64) -> String {
+        if !on() {
+            return String::new();
+        }
+        let _readers = crate::mem::guest_readers_recursive();
+        let _arming = super::super::resident::arm_guard();
+        let maps = || std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let (held, _) = ranges(&maps(), "---");
+        let seen: Vec<&[AtomicU64]> = SEEN.iter().map(wb_bits).collect();
+        let total: u64 = dw.iter().sum();
+        let mut runs = RUNS.lock();
+        // Per bucket: watched pages by class; the bucket's dwords shared out by them.
+        let mut by: std::collections::BTreeMap<u64, [u64; 6]> = std::collections::BTreeMap::new();
+        for &(a, n) in runs.iter() {
+            let mut p = a;
+            while p < a + n {
+                let c = class(has(seen[0], p), has(seen[1], p) || has(cp, p), has(seen[2], p), has(seen[3], p), !inside(&held, p, p + PAGE).is_empty());
+                by.entry((p - MIRROR_BASE) / BUCKET).or_default()[c] += 1;
+                p += PAGE;
+            }
+        }
+        let mut share = [0f64; 6];
+        // Neighbouring buckets as one range: (first, last, dwords, pages by class).
+        let mut spans: Vec<(u64, u64, u64, [u64; 6])> = Vec::new();
+        for (&k, c) in &by {
+            let (d, all) = (dw[k as usize], c.iter().sum::<u64>().max(1));
+            for i in 0..6 {
+                share[i] += d as f64 * c[i] as f64 / all as f64;
+            }
+            match spans.last_mut() {
+                Some(s) if s.1 + 1 == k => {
+                    s.1 = k;
+                    s.2 += d;
+                    (0..6).for_each(|i| s.3[i] += c[i]);
+                }
+                _ => spans.push((k, k, d, *c)),
+            }
+        }
+        let watched: f64 = share.iter().sum();
+        spans.sort_by_key(|s| std::cmp::Reverse(s.2));
+        let mut code: Vec<(u64, u64)> = std::mem::take(&mut *BY_CODE.lock()).into_iter().collect();
+        code.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let mut out = String::new();
+        if !runs.is_empty() {
+            let parts: Vec<String> = (0..6).map(|i| format!("{} {:.1}%", NAMES[i], 100.0 * share[i] / watched.max(1.0))).collect();
+            out += &format!("    write-back reads (`DS_WB_READS`, over {flips:.0} flips): {} buckets watched, {:.0}% of {:.2} M dwords a flip; of those {}\n", by.len(), 100.0 * watched / total.max(1) as f64, total as f64 / flips / 1e6, parts.join(", "));
+            for (a, b, d, c) in spans.iter().take(16) {
+                out += &format!("      {:#x}+{:#x}: {:.3} M dwords a flip; pages {}\n", MIRROR_BASE + a * BUCKET, (b + 1 - a) * BUCKET, *d as f64 / flips / 1e6, (0..6).filter(|&i| c[i] > 0).map(|i| format!("{} {}", NAMES[i], c[i])).collect::<Vec<_>>().join(", "));
+            }
+            for (rip, n) in code.iter().take(12) {
+                out += &format!("      {n} pages first read at {}\n", describe_code(*rip));
+            }
+        }
+        // The next watch.
+        for &(a, n) in runs.iter() {
+            crate::hosted::disarm_if_armed(a, n);
+        }
+        runs.clear();
+        let mut top: Vec<(u64, u64)> = dw.iter().enumerate().filter(|x| *x.1 > 0).map(|(k, &d)| (d, k as u64)).collect();
+        top.sort_by_key(|t| std::cmp::Reverse(t.0));
+        // (Those holding 95% of the volume: small pages with labels stay out, where a system call
+        // on a no-access page would fail instead of faulting.)
+        let mut left = total * 95 / 100;
+        top.retain(|t| {
+            let keep = left > 0;
+            left = left.saturating_sub(t.0);
+            keep
+        });
+        top.truncate(MAX_BUCKETS);
+        let mut ks: Vec<u64> = top.iter().map(|t| t.1).collect();
+        ks.sort_unstable();
+        for &k in &ks {
+            crate::hosted::disarm_if_armed(MIRROR_BASE + k * BUCKET, BUCKET);
+        }
+        // (Only plain read-write pages: an answered fault makes its page that.)
+        let (rw, lines) = ranges(&maps(), "rw-");
+        let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65_530);
+        if lines + SPARE_MAPS > limit {
+            return out + &format!("    write-back reads: not watched, {lines} of {limit} mappings in use\n");
+        }
+        for b in &seen {
+            b.iter().for_each(|x| x.store(0, Ordering::Relaxed));
+        }
+        let mut failed = 0;
+        for &k in &ks {
+            let lo = MIRROR_BASE + k * BUCKET;
+            for (a, e) in inside(&rw, lo, lo + BUCKET) {
+                match crate::hosted::arm_noaccess(a, e - a) {
+                    Ok(()) => runs.push((a, e - a)),
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        out + &format!("    write-back reads: watching {} buckets in {} runs from here ({failed} failed; {lines} of {limit} mappings in use)\n", ks.len(), runs.len())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_page_is_quiet_only_while_the_kernel_still_protects_it() {
+            let maps = "1000-3000 rw-s 0 00:01 1 /memfd:a\n3000-4000 ---s 0 00:01 1 /memfd:a\n4000-5000 ---p 0 00:00 0\n5000-6000 r--p 0 00:00 0\n6000-7000 rwxp 0 00:00 0\n";
+            assert_eq!(ranges(maps, "---"), (vec![(0x3000, 0x5000)], 5));
+            assert_eq!(ranges(maps, "rw-").0, vec![(0x1000, 0x3000)], "code pages are left alone");
+            let r = [(0x1000, 0x3000), (0x5000, 0x9000)];
+            assert_eq!(inside(&r, 0x2000, 0x6000), vec![(0x2000, 0x3000), (0x5000, 0x6000)]);
+            assert!(inside(&r, 0x3000, 0x5000).is_empty());
+            assert_eq!(class(false, false, false, false, true), 4);
+            assert_eq!(class(false, false, false, false, false), 5, "protection lost without a fault: unknown, not quiet");
+            assert_eq!(class(false, true, false, true, true), 2, "a read counts even when armed again since");
+            assert_eq!(class(true, true, true, true, false), 0);
+        }
     }
 }
 
@@ -5737,6 +5948,7 @@ pub fn wb_buckets_line() -> String {
             pages_mixed += 1 << rdna::kernels::WB_BUCKET_SHIFT;
         }
     }
+    let reads = wbr::report(&gpu[..nb], rd, flips);
     for b in [cpu, rd] {
         for x in b.iter() {
             x.store(0, Ordering::Relaxed);
@@ -5775,7 +5987,7 @@ pub fn wb_buckets_line() -> String {
     let owners = owners + &if recs.is_empty() { String::new() } else { format!("    write-backs by engine allocation (the record holding each MiB's first page): {}\n", recs.join("; ")) };
     let sites = crate::engine::sites_weighted(&weighted, 24, flips);
     let owners = owners + &if sites.is_empty() { String::new() } else { format!("    write-back dwords a flip by call site (each MiB's first page): {sites}\n") };
-    owners + &format!(
+    reads + &owners + &format!(
         "    write-back buckets (`DS_WB_BUCKETS`, 1 MiB, over {flips:.0} flips): {:.2} M dwords and {:.0} pages a flip; {}; the CPU wrote {:.1}% of the pages of the buckets it wrote; untouched by mapping: {}; `wbb lazy` pages armed no-access {} ({} runs failed), faults on them so far: the title {} reads / {} writes, ours {} / {}, other code {} / {}\n",
         dw_all as f64 / flips / 1e6,
         pg_all as f64 / flips,
