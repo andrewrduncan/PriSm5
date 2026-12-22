@@ -373,20 +373,38 @@ fn memory_slot_file(user: i32, slot: u32) -> PathBuf {
 /// Sizes save data memory slot `slot` to at least `size` bytes; returns the size it had (0: new).
 fn memory_setup(user: i32, slot: u32, size: u64) -> Result<u64, i32> {
     let f = memory_slot_file(user, slot);
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let cur = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-    if cur < size {
-        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&f).map_err(|_| ERR_INTERNAL)?;
-        file.set_len(size).map_err(|_| ERR_INTERNAL)?;
-    }
+    let cur = memory_file_setup(&f, size).map_err(|e| {
+        crate::warn!("save data memory: user {user} slot {slot}: {} not set up at {size:#x} bytes: {e}", f.display());
+        ERR_INTERNAL
+    })?;
     crate::info!("save data memory: user {user} slot {slot} size {size:#x} (had {cur:#x})");
+    Ok(cur)
+}
+
+/// The file of a save data memory slot made at least `size` bytes, keeping its contents; the
+/// size it had (0: new).
+fn memory_file_setup(f: &Path, size: u64) -> std::io::Result<u64> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let cur = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+    if cur < size {
+        std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(f)?.set_len(size)?;
+    }
     Ok(cur)
 }
 
 /// Reads `size` bytes at `offset` of save data memory slot `slot` into guest `buf`.
 unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64) -> i32 {
     use crate::platform::files::FileExt;
-    let f = match std::fs::File::open(memory_slot_file(user, slot)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+    let path = memory_slot_file(user, slot);
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::warn!("save data memory read (user {user} slot {slot}, {size:#x} at {offset:#x}): {} not opened: {e} -> not found", path.display());
+            return ERR_NOT_FOUND;
+        }
+    };
     let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
     let _w = crate::platform::file_hooks::host_write(buf as u64, size);
     out.fill(0);
@@ -403,10 +421,51 @@ unsafe fn memory_write(user: i32, slot: u32, buf: *const u8, size: u64, offset: 
     use crate::platform::files::FileExt;
     let path = memory_slot_file(user, slot);
     if let Some(d) = path.parent() { backup_once(d); }
-    let f = match std::fs::OpenOptions::new().write(true).open(&path) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+    let f = match std::fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::warn!("save data memory write (user {user} slot {slot}, {size:#x} at {offset:#x}): {} not opened: {e} -> not found", path.display());
+            return ERR_NOT_FOUND;
+        }
+    };
     let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
-    if crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(unsafe { std::slice::from_raw_parts(buf, size as usize) }, offset as u64)).is_err() { return ERR_INTERNAL; }
+    if let Err(e) = crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(unsafe { std::slice::from_raw_parts(buf, size as usize) }, offset as u64)) {
+        crate::warn!("save data memory write (user {user} slot {slot}, {size:#x} at {offset:#x}) to {} failed: {e:?}", path.display());
+        return ERR_INTERNAL;
+    }
+    note_memory_write(user, slot, size, offset);
     0
+}
+
+/// How many memory descriptors a Set2 request writes: `data_num` of them, or one when it gives a
+/// descriptor with a count of 0 (Astro Bot saves so: the console takes the descriptor; read as
+/// zero descriptors nothing was ever written, and the call answered success). A count without
+/// descriptors, or over 5, is a parameter error.
+fn set2_count(has_data: bool, data_num: u32) -> Result<u32, &'static str> {
+    match (has_data, data_num) {
+        (false, 0) => Ok(0),
+        (false, _) => Err("a count without descriptors"),
+        (true, 0) => Ok(1),
+        (true, n) if n <= 5 => Ok(n),
+        (true, _) => Err("more than 5 descriptors"),
+    }
+}
+
+/// Save data memory writes so far: (user, slot) -> (writes, bytes). The first of each slot and
+/// every 64th are logged, so a save that never reaches the file shows (`note_memory_write`).
+static MEMORY_WRITES: Mutex<Option<std::collections::HashMap<(i32, u32), (u64, u64)>>> = Mutex::new(None);
+
+fn note_memory_write(user: i32, slot: u32, size: u64, offset: i64) {
+    let (n, b) = {
+        let mut g = MEMORY_WRITES.lock();
+        let e = g.get_or_insert_with(Default::default).entry((user, slot)).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += size;
+        *e
+    };
+    if n == 1 || n % 64 == 0 {
+        crate::info!("save data memory: user {user} slot {slot} written {size:#x} at {offset:#x} ({n} writes, {b:#x} bytes this session)");
+    }
 }
 
 sysv! {
@@ -596,7 +655,10 @@ sysv! {
                 if !result.is_null() { *(result as *mut u64) = had; }
                 0
             }
-            Err(e) => e,
+            Err(e) => {
+                crate::warn!("sceSaveDataSetupSaveDataMemory2 user {user} slot {slot} size {size:#x} -> {e:#x}");
+                e
+            }
         }
     }
     fn sceSaveDataGetSaveDataMemory2(get: *const u8) -> i32 {
@@ -606,19 +668,41 @@ sysv! {
         let slot = *(get.add(32) as *const u32);
         if data.is_null() { return 0; }
         let (buf, size, offset) = (*(data as *const u64) as *mut u8, *(data.add(8) as *const u64), *(data.add(16) as *const i64));
-        if buf.is_null() { return ERR_PARAMETER; }
-        memory_read(user, slot, buf, size, offset)
+        if buf.is_null() {
+            crate::warn!("sceSaveDataGetSaveDataMemory2 (user {user} slot {slot}): a descriptor without a buffer: parameter error");
+            return ERR_PARAMETER;
+        }
+        let r = memory_read(user, slot, buf, size, offset);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if r != 0 || LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("sceSaveDataGetSaveDataMemory2 user {user} slot {slot}: {size:#x} at {offset:#x} -> {r:#x}");
+        }
+        r
     }
     fn sceSaveDataSetSaveDataMemory2(set: *const u8) -> i32 {
         if set.is_null() { return ERR_PARAMETER; }
         let user = *(set as *const i32);
         let data = *(set.add(8) as *const u64) as *const u8;
-        let count = *(set.add(32) as *const u32);
+        let data_num = *(set.add(32) as *const u32);
         let slot = *(set.add(36) as *const u32);
+        let count = match set2_count(!data.is_null(), data_num) {
+            Ok(n) => n,
+            Err(why) => {
+                crate::warn!("sceSaveDataSetSaveDataMemory2 (user {user} slot {slot}, data_num {data_num}): {why}: parameter error");
+                return ERR_PARAMETER;
+            }
+        };
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("sceSaveDataSetSaveDataMemory2 user {user} slot {slot}: data_num {data_num} -> {count} descriptor(s)");
+        }
         for i in 0..count as usize {
             let d = data.add(i * 64);
             let (buf, size, offset) = (*(d as *const u64) as *const u8, *(d.add(8) as *const u64), *(d.add(16) as *const i64));
-            if buf.is_null() { return ERR_PARAMETER; }
+            if buf.is_null() {
+                crate::warn!("sceSaveDataSetSaveDataMemory2 (user {user} slot {slot}): descriptor {i} without a buffer: parameter error");
+                return ERR_PARAMETER;
+            }
             let r = memory_write(user, slot, buf, size, offset);
             if r != 0 { return r; }
         }
@@ -1347,6 +1431,36 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    /// Set2's descriptors: a descriptor with a count of 0 is one (Astro Bot), a count without
+    /// descriptors or over 5 a parameter error, neither nothing at all.
+    #[test]
+    fn save_data_memory_set2_counts() {
+        assert_eq!(set2_count(true, 0), Ok(1));
+        assert_eq!(set2_count(true, 3), Ok(3));
+        assert_eq!(set2_count(true, 5), Ok(5));
+        assert!(set2_count(true, 6).is_err());
+        assert_eq!(set2_count(false, 0), Ok(0));
+        assert!(set2_count(false, 2).is_err());
+    }
+
+    /// Setup creates the slot's file at its size and keeps what is there; a larger setup grows it.
+    #[test]
+    fn save_data_memory_setup_keeps_contents() {
+        let base = std::env::temp_dir().join(format!("dsport-sdmemory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let f = base.join("1").join("sdmemory").join("memory2.dat");
+        assert_eq!(memory_file_setup(&f, 0x100).unwrap(), 0);
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), 0x100);
+        let mut bytes = std::fs::read(&f).unwrap();
+        bytes[0x10] = 0x5a;
+        std::fs::write(&f, &bytes).unwrap();
+        assert_eq!(memory_file_setup(&f, 0x80).unwrap(), 0x100);
+        assert_eq!(memory_file_setup(&f, 0x200).unwrap(), 0x100);
+        let after = std::fs::read(&f).unwrap();
+        assert_eq!((after.len(), after[0x10]), (0x200, 0x5a));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
