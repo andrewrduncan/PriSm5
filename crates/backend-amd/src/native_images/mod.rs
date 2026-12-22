@@ -451,7 +451,7 @@ impl LinearImagePlan {
 
     // Array slices contain complete mip chains, including shared tails.
     // Refresh every level of each touched slice, never split a tail.
-    fn refresh_slices(&self, guest: &[u8], host: &mut [u8], pages: &[u64]) -> Result<bool, &'static str> {
+    pub(crate) fn refresh_slices(&self, guest: &[u8], host: &mut [u8], pages: &[u64]) -> Result<bool, &'static str> {
         let GuestLayout::Planes(layout, layers) = &self.guest.layout else { return Ok(false) };
         if *layers < 2 || self.bc.is_some() || pages.is_empty() || pages.len() > 64 {
             return Ok(false);
@@ -471,7 +471,7 @@ impl LinearImagePlan {
         Ok(changed)
     }
 
-    fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
+    pub(crate) fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
         let host = host.get_mut(..self.size() as usize).ok_or("native image output size")?;
         if let Some(bc) = self.bc {
             let texel = bc.texel_bytes();
