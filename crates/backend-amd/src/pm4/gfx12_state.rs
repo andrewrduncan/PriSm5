@@ -955,7 +955,11 @@ impl DepthTarget {
         if self.stencil.is_none() { control &= !1; }
         let z_info = if self.z.is_some() { self.z_format | 3 << 4 } else { 0 };
         let stencil_info = 0x2000_0000 | if self.stencil.is_some() { 1 | 3 << 4 } else { 0 };
-        state.set(0x28004, &[0, 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
+        // A pixel shader can read this same private plane while Z testing.
+        // DB_DEPTH_VIEW1 must describe the read-only binding on GFX12.
+        let read_only = self.z.is_some() && !self.writes_z();
+        if read_only { control &= !4; }
+        state.set(0x28004, &[0, u32::from(read_only) << 24]);
         state.set(0x2800c, &[0x1000, 0x0800_0000]); // DB_RENDER_OVERRIDE, the stock draw's
         state.set(0x28014, &[pair(self.width - 1, self.height - 1), z_info, stencil_info]);
         for (address, va) in [(0x28020, self.z), (0x28028, self.z), (0x28030, self.stencil), (0x28038, self.stencil)] {
@@ -1410,6 +1414,12 @@ mod tests {
         {
             assert_eq!(state.regs.get(&a), Some(&value), "{a:#x}");
         }
+        assert_eq!(state.regs[&0x28008], 0);
+        depth.control &= !4;
+        depth.bind(&mut state);
+        assert_eq!(state.regs[&0x28008], 1 << 24);
+        assert_eq!(state.regs[&0x28070] & 6, 2);
+        depth.control |= 4;
         (depth.stencil, depth.z_format) = (None, 1);
         depth.bind(&mut state);
         assert_eq!([state.regs[&0x28018], state.regs[&0x2801c], state.regs[&0x28070]], [0x31, 0x2000_0000, 0x0010_0776]);
