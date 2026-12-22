@@ -46,6 +46,11 @@ impl Budget {
         }
     }
 
+    /// Whether `reserve` would admit `bytes` now (it may still fail if others reserve first).
+    fn fits(&self, bytes: u64, usage: ImageUse) -> bool {
+        self.used.load(Ordering::Acquire).checked_add(bytes).is_some_and(|next| next <= self.cap(usage))
+    }
+
     // Keep fetch_update for the workspace MSRV. try_update requires a newer toolchain.
     #[allow(deprecated)]
     fn reserve(self: &Arc<Self>, bytes: u64, usage: ImageUse) -> Option<Allocation> {
@@ -120,6 +125,12 @@ impl NativeImagePool {
             device, budget: Arc::new(Budget { limit, used: AtomicU64::new(0) }),
             in_flight: HashMap::new(),
         }
+    }
+
+    /// Whether `plan`'s shadow would be admitted now: a miss that cannot be is refused before
+    /// its guest bytes are read and hashed (MEM 08:05Z).
+    pub fn fits(&self, plan: &LinearImagePlan) -> bool {
+        self.budget.fits(plan.size().next_multiple_of(1 << 16), plan.usage)
     }
 
     pub fn used(&self) -> u64 {

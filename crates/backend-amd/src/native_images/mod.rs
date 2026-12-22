@@ -923,6 +923,11 @@ impl NativeImage {
         self.buffer.va
     }
 
+    /// The plan's `describe` (extent, host format, BC held how, levels, layers).
+    pub fn describe(&self) -> String {
+        self.plan.describe()
+    }
+
     pub fn allocation_size(&self) -> u64 {
         self.buffer.size
     }
