@@ -1928,6 +1928,7 @@ impl Backend for NativeBackend {
             if seq != 0 { narrowed.insert(Ticket { queue: t.queue, seq }); }
         }
         if !changed || !self.queues.vm().unique_load_source(range.start, range.size) {
+            time(if changed { "CP: waits for all (aliased source)" } else { "CP: waits for all (last writer unknown or overlapping)" }, Duration::ZERO);
             return Some(pending);
         }
         drop(labels);
@@ -2279,6 +2280,44 @@ mod access_tests {
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
         assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+    }
+
+    /// What clears a later command read: each kind of write that has no proved range keeps it waiting.
+    #[test]
+    fn a_dispatchs_writes_are_known_only_from_its_launch_registers() {
+        let user = [0x1000, 0, 64, 0x30014204];
+        let launch: Vec<Prov> = (0..4).map(Prov::User).collect();
+        let buffer = |dwords: Vec<Prov>, written, atomic| rdna::analysis::Resource { dwords, atomic, ..res(ResKind::Buffer, true, written) };
+        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &user, 0x10000, images);
+        let known = Some(vec![(0x1000, 67)]);
+        assert_eq!(writes(&buffer(launch.clone(), true, false), false, None), known);
+        assert_eq!(writes(&buffer(launch.clone(), false, true), false, None), known, "an atomic writes");
+        assert_eq!(writes(&buffer(launch.clone(), false, false), false, None), Some(vec![]), "a read");
+        assert_eq!(writes(&buffer(launch.clone(), false, false), true, None), None, "a store without a resource");
+        // The GPU reads this V# again from guest memory: it may have changed.
+        let mut loaded = launch.clone();
+        loaded[2] = Prov::Mem(rdna::analysis::Ptr::User(0), 8);
+        assert_eq!(writes(&buffer(loaded, true, false), false, None), None);
+        let picked = rdna::analysis::Resource { picked: true, ..buffer(launch.clone(), true, false) };
+        assert_eq!(writes(&picked, false, None), None);
+        assert_eq!(writes(&res(ResKind::Global, false, true), false, None), None);
+        let image = res(ResKind::Image, false, true);
+        assert_eq!(writes(&image, false, None), None, "bound in place");
+        assert_eq!(writes(&image, false, Some(vec![(0x8000, 64)])), Some(vec![(0x8000, 64)]));
+        assert_eq!(writes(&res(ResKind::ImageTable, false, true), false, Some(vec![])), None);
+    }
+
+    #[test]
+    fn a_store_the_analysis_did_not_resolve_is_a_stray_write() {
+        use rdna::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let code = rdna::decode_words(&a.words()).unwrap();
+        let mut plan = rdna::analysis::analyze(&code, 8, 0);
+        assert!(!code.iter().any(|i| stray_write(&plan, i)));
+        plan.inst_res.clear();
+        assert!(code.iter().any(|i| stray_write(&plan, i)));
     }
 
     #[test]
