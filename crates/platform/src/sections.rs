@@ -148,8 +148,11 @@ pub fn dmem_allocated(start: u64, len: u64) {
 /// pages go back to the system unless it is allocated again soon (`give_back`).
 pub fn dmem_released(start: u64, len: u64) {
     #[cfg(target_os = "linux")]
-    if let Some(st) = STATE.lock().as_mut() {
-        rs_add(&mut st.released[0], start, start + len);
+    {
+        ahead::released(start, start + len);
+        if let Some(st) = STATE.lock().as_mut() {
+            rs_add(&mut st.released[0], start, start + len);
+        }
     }
     let _ = (start, len);
 }
@@ -848,8 +851,66 @@ pub mod ahead {
         Mapped(u64),
     }
 
-    /// Ranges mapped and not made yet, and all ranges mapped so far (each is made once).
-    static RANGES: parking_lot::Mutex<(std::collections::VecDeque<(u64, u64)>, std::collections::BTreeMap<u64, u64>)> = parking_lot::Mutex::new((std::collections::VecDeque::new(), std::collections::BTreeMap::new()));
+    /// `Plan::Mapped`'s ranges.
+    #[derive(Default)]
+    pub(super) struct Ranges {
+        /// Mapped and not made yet, the first mapped first.
+        queue: std::collections::VecDeque<(u64, u64)>,
+        /// Mapped and not released since: each part is queued once.
+        seen: std::collections::BTreeMap<u64, u64>,
+    }
+
+    impl Ranges {
+        /// [a, e) is mapped: whether any of it was queued.
+        pub(super) fn map(&mut self, a: u64, e: u64) -> bool {
+            let new = unseen(&mut self.seen, a, e);
+            self.queue.extend(&new);
+            !new.is_empty()
+        }
+
+        /// The title released [a, e): not made any more, but made again once it is mapped again
+        /// (`give_back` lets go of its pages).
+        pub(super) fn release(&mut self, a: u64, e: u64) {
+            super::rs_take(&mut self.seen, a, e);
+            self.queue = std::mem::take(&mut self.queue).into_iter().flat_map(|(s, t)| [(s, t.min(a)), (s.max(e), t)]).filter(|r| r.0 < r.1).collect();
+        }
+
+        /// The next piece to make, at most `STEP` bytes.
+        pub(super) fn next(&mut self) -> Option<(u64, u64)> {
+            let (a, e) = self.queue.pop_front()?;
+            if e - a > STEP {
+                self.queue.push_front((a + STEP, e));
+            }
+            Some((a, e.min(a + STEP)))
+        }
+
+        /// No room for `piece` and what is queued: queued again if mapped again later.
+        pub(super) fn give_up(&mut self, piece: (u64, u64)) {
+            for (a, e) in std::iter::once(piece).chain(std::mem::take(&mut self.queue)) {
+                super::rs_take(&mut self.seen, a, e);
+            }
+        }
+    }
+
+    static RANGES: parking_lot::Mutex<Ranges> = parking_lot::Mutex::new(Ranges { queue: std::collections::VecDeque::new(), seen: std::collections::BTreeMap::new() });
+
+    /// The title released direct memory [a, e).
+    pub(super) fn released(a: u64, e: u64) {
+        RANGES.lock().release(a, e);
+    }
+
+    /// `Plan::Mapped`: [bytes of mapped ranges gone through, stops at the store's limit, stops for
+    /// want of memory, the store's bytes at the last stop].
+    static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// Status: what was made ahead of the title's use (empty when not by its mappings).
+    pub fn status() -> String {
+        let [n, full, short, at] = MADE.each_ref().map(|x| x.load(Relaxed));
+        if n + full + short == 0 {
+            return String::new();
+        }
+        format!("; pages of mapped guest memory made ahead of use: {} MiB gone through, stopped {full} times with the store at its limit of {} MiB and {short} times for want of memory (the store at {} MiB the last time)", n >> 20, MAPPED_MOST >> 20, at >> 20)
+    }
 
     /// The parts of [a, e) not in `seen`, which has all of it from now on.
     pub(super) fn unseen(seen: &mut std::collections::BTreeMap<u64, u64>, a: u64, e: u64) -> Vec<(u64, u64)> {
@@ -884,12 +945,9 @@ pub mod ahead {
                 }
             }
             Plan::Mapped(_) => {
-                let mut r = RANGES.lock();
-                let new = unseen(&mut r.1, off, end);
-                if new.is_empty() {
+                if !RANGES.lock().map(off, end) {
                     return;
                 }
-                r.0.extend(new);
             }
         }
         let _g = WAKE.0.lock();
@@ -940,30 +998,31 @@ pub mod ahead {
         let fd = h as usize as i32 - 1;
         loop {
             let mut g = WAKE.0.lock();
-            let Some((a, e)) = RANGES.lock().0.pop_front() else {
+            // (A piece at a time: what is released meanwhile leaves the queue.)
+            let Some((a, e)) = RANGES.lock().next() else {
                 WAKE.1.wait(&mut g);
                 continue;
             };
             drop(g);
-            let mut at = a;
-            while at < e {
-                let mut s: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(fd, &mut s) } != 0 || s.st_blocks as u64 * 512 >= most || available() < SPARE + STEP {
-                    // (The rest is made at its first use.)
-                    break;
-                }
-                let n = STEP.min(e - at);
-                // (Pages that exist keep their bytes.)
-                if unsafe { libc::fallocate(fd, 0, at as libc::off_t, n as libc::off_t) } != 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            let held = if unsafe { libc::fstat(fd, &mut s) } == 0 { s.st_blocks as u64 * 512 } else { u64::MAX };
+            let short = available() < SPARE + STEP;
+            if held >= most || short {
+                // (The rest is made at its first use.)
+                RANGES.lock().give_up((a, e));
+                MADE[if held >= most { 1 } else { 2 }].fetch_add(1, Relaxed);
+                MADE[3].store(held, Relaxed);
+                continue;
+            }
+            // (Pages that exist keep their bytes.)
+            while unsafe { libc::fallocate(fd, 0, a as libc::off_t, (e - a) as libc::off_t) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
                     warn(&format!("mem: direct memory not made ahead of use: {e}"));
                     return;
                 }
-                at += n;
             }
+            MADE[0].fetch_add(e - a, Relaxed);
         }
     }
 
@@ -1011,6 +1070,34 @@ pub mod ahead {
             assert_eq!(plan(62 << 30, None), Plan::Past(AHEAD));
             assert_eq!(plan(31 << 30, Some(0)), Plan::Off);
             assert_eq!(plan(31 << 30, Some(1024)), Plan::Past(1 << 30));
+        }
+
+        #[test]
+        fn released_ranges_are_not_made_until_mapped_again() {
+            use super::{Ranges, STEP};
+            let mut r = Ranges::default();
+            assert!(r.map(0, 3 * STEP));
+            assert_eq!(r.next(), Some((0, STEP)));
+            r.release(STEP, 2 * STEP);
+            assert_eq!(r.next(), Some((2 * STEP, 3 * STEP)), "the released part left the queue");
+            assert_eq!(r.next(), None);
+            assert!(!r.map(0, STEP), "made and still mapped");
+            assert!(r.map(0, 3 * STEP));
+            assert_eq!(r.next(), Some((STEP, 2 * STEP)), "released, mapped again: made again");
+            assert_eq!(r.next(), None);
+        }
+
+        #[test]
+        fn a_range_without_room_is_made_when_mapped_again() {
+            use super::{Ranges, STEP};
+            let mut r = Ranges::default();
+            r.map(0, 2 * STEP);
+            r.map(4 * STEP, 5 * STEP);
+            let p = r.next().unwrap();
+            r.give_up(p);
+            assert_eq!(r.next(), None);
+            assert!(r.map(4 * STEP, 5 * STEP));
+            assert_eq!(r.next(), Some((4 * STEP, 5 * STEP)));
         }
 
         #[test]
