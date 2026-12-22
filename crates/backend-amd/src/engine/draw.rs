@@ -33,8 +33,8 @@ pub(super) struct Gfx {
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
     /// largest share of a draw's CPU time).
     states: Mutex<reemit::StateCache>,
-    /// What a program does, by (stage, code base, rsrc1, rsrc2, wave, code hash).
-    plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<StagePlan>, String>>>,
+    /// Analysis and placed stages share the same program identity.
+    plans: Mutex<HashMap<ProgramKey, Result<Arc<StagePlan>, String>>>,
     /// Draws whose PS reads its images through a host image table.
     pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
@@ -79,7 +79,32 @@ fn monitor(cpu: usize) {
     }).ok();
 }
 
-type StageKey = (u8, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
+// Titles can replace a shader in place with the same launch registers
+// and descriptors. Compare the entire snapshot in both caches. Compute
+// its hash once and share the plan's copy among descriptor variants.
+#[derive(Clone, Eq, PartialEq)]
+struct ProgramKey {
+    launch: (u8, u64, u32, u32, u8),
+    hash: u64,
+    words: Arc<[u32]>,
+}
+
+impl std::hash::Hash for ProgramKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+fn program_key(words: Arc<[u32]>, launch: GraphicsLaunch) -> ProgramKey {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let launch = (launch.stage as u8, launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+    launch.hash(&mut h);
+    words.hash(&mut h);
+    ProgramKey { launch, hash: h.finish(), words }
+}
+
+type StageKey = (ProgramKey, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
 
 #[derive(Clone)]
 struct Stage {
@@ -810,28 +835,19 @@ s_endpgm
         Ok((Item::Raw(ib.w), spans))
     }
 
-    /// The prepared, placed program of one stage.
-    /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
-    /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
-    /// The facts of the program `words`, worked out once for each program and launch.
-    fn stage_plan(&self, words: &[u32], launch: GraphicsLaunch) -> Result<Arc<StagePlan>, String> {
-        let code_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut h);
-            h.finish()
-        };
-        let key = (launch.stage as u8, launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave, code_hash);
-        if let Some(r) = self.graphics.plans.lock().unwrap().get(&key).cloned() {
-            return r;
+    /// Keep a single snapshot per cached launch, including on a plan hit.
+    fn stage_plan(&self, words: Arc<[u32]>, launch: GraphicsLaunch) -> Result<(ProgramKey, Arc<StagePlan>), String> {
+        let key = program_key(words, launch);
+        if let Some((stored, r)) = self.graphics.plans.lock().unwrap().get_key_value(&key) {
+            return r.clone().map(|plan| (stored.clone(), plan));
         }
-        let r = StagePlan::new(words, launch).map(Arc::new);
+        let r = StagePlan::new(&key.words, launch).map(Arc::new);
         let mut plans = self.graphics.plans.lock().unwrap();
         if plans.len() > 16384 {
             plans.clear();
         }
-        plans.insert(key, r.clone());
-        r
+        plans.insert(key.clone(), r.clone());
+        r.map(|plan| (key, plan))
     }
 
     fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
@@ -856,7 +872,7 @@ s_endpgm
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
         lap("snapshot");
-        let plan = self.stage_plan(&words, launch)?;
+        let (program, plan) = self.stage_plan(words.clone(), launch)?;
         let resources = &plan.resources[..];
         let scalar_loads = if gfx12_access.is_some() { plan.scalar_loads.as_deref() } else { None };
         lap("plan");
@@ -953,7 +969,7 @@ s_endpgm
                     .filter_map(gfx12_colour_sample_key)
                     .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
             };
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
+        let key: StageKey = (program, owned_colour_input, descriptors.clone(), key_regs);
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -1563,6 +1579,24 @@ mod stage_plan_tests {
         build(&mut a);
         a.end();
         StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    #[test]
+    fn rewritten_shader_cannot_hit_a_placed_stage_or_cached_refusal() {
+        let key = |words: [u32; 2]| -> StageKey {
+            (program_key(Arc::from(words), launch()), false, vec![None], vec![])
+        };
+        let original = key([1, 2]);
+        let mut replacement = key([1, 3]);
+        let mut cache = HashMap::new();
+        cache.insert(original.clone(), 1);
+        assert_eq!(cache.get(&key([1, 2])), Some(&1));
+        assert!(!cache.contains_key(&replacement));
+        // Even a hash collision cannot pair a new plan with old program bytes.
+        replacement.0.hash = original.0.hash;
+        assert!(!cache.contains_key(&replacement));
+        cache.insert(replacement, 2);
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
