@@ -284,7 +284,28 @@ fn delta_mismatch(kind: usize, vs: u64, ps: u64) {
 /// Draws recorded that change nothing: [all draws seen, no colour target, depth or stencil
 /// written and no memory stored by their stages, of those with a depth test (a read-only depth
 /// draw: another emulator skips them, `KYTY_READONLY_DEPTH_DRAW_ELISION`)]. Census only.
-static INERT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static INERT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `DS_SKIP_INERT_DRAWS=1`: draws that change nothing (`inert`) are not recorded; `INERT[3]`
+/// counts them. Off by default until a pair shows the picture unchanged.
+fn skip_inert() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SKIP_INERT_DRAWS").ok().as_deref() == Some("1"))
+}
+
+/// Whether a stage's translation binds GDS (its operations change memory that is no resource of
+/// the stage's: a draw using it is never skipped).
+fn uses_gds(bindings: &[rdna::translate::Binding]) -> bool {
+    bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Gds))
+}
+
+#[test]
+fn draws_binding_gds_are_never_skipped() {
+    use rdna::translate::{Binding, BindingKind};
+    assert!(!skip_inert(), "off unless DS_SKIP_INERT_DRAWS=1");
+    assert!(!uses_gds(&[Binding { binding: 0, kind: BindingKind::SgprData }]));
+    assert!(uses_gds(&[Binding { binding: 0, kind: BindingKind::SgprData }, Binding { binding: 1, kind: BindingKind::Gds }]));
+}
 /// The vertex programs of inert draws, most frequent first in `inert_line`.
 static INERT_BY_VS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
 
@@ -335,7 +356,8 @@ pub(super) fn inert_line() -> String {
     let mut v: Vec<_> = g.iter().flatten().collect();
     v.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
     let top: Vec<String> = v.iter().take(6).map(|(a, c)| format!("{a:#x} {c}")).collect();
-    format!("    draws that change nothing (no colour target, depth or stencil written, no memory stored): {} of {} recorded, {} of them with a depth test; by vertex program [{}]\n", n[1], n[0], n[2], top.join(", "))
+    let skipped = if skip_inert() { format!(", {} not recorded (DS_SKIP_INERT_DRAWS=1)", n[3]) } else { String::new() };
+    format!("    draws that change nothing (no colour target, depth or stencil written, no memory stored): {} of {} recorded, {} of them with a depth test{skipped}; by vertex program [{}]\n", n[1], n[0], n[2], top.join(", "))
 }
 
 pub(super) fn delta_line() -> String {
@@ -4198,6 +4220,16 @@ impl Exec {
         }
         // (Census: draws that change nothing, `inert_line`.)
         note_inert(&fixed, vs.addr);
+        // `DS_SKIP_INERT_DRAWS=1`: such a draw is not recorded (its targets were looked up above,
+        // so what a lookup does, such as a pending clear taken, has happened). Nothing reads what
+        // it would rasterize: our occlusion dumps never count samples (`cp::zpass_dump`). It
+        // leaves no state for a buffer-delta draw after it (`delta.at` was taken), as a draw of
+        // count 0 doesn't. Not with GDS, whose operations change memory outside the stages'
+        // resources. Another emulator skips such draws with a depth test in Astro Bot (its 0137).
+        if skip_inert() && inert(&fixed) && !uses_gds(&vs.tr.out.bindings) && !ps.as_ref().is_some_and(|p| uses_gds(&p.tr.out.bindings)) {
+            INERT[3].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {
