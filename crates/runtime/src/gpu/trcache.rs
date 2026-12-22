@@ -375,22 +375,28 @@ pub fn set_dir(base: PathBuf) {
         }
     };
     FRESH.store(!dir.exists(), Ordering::Relaxed);
-    if let Err(e) = generations::enter(&dir) {
-        crate::warn!("translation store unavailable: {e}");
-        return;
-    }
+    let prune = match generations::enter(&dir) {
+        Ok(enabled) => enabled,
+        Err(e) => {
+            crate::warn!("translation store unavailable: {e}");
+            return;
+        }
+    };
     if DIR.set(dir.clone()).is_err() {
         return;
     }
     preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
-        let removed = generations::prune(&dir);
+        let removed = if prune { generations::prune(&dir) } else { 0 };
         let (mut n, mut bytes) = (0u64, 0u64);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                // Another process may still be writing a temporary file.
                 // (The lists of loads, `preload`, are not translations.)
-                if e.path().extension().is_none_or(|x| x != "tr") {
+                let path = e.path();
+                if path.extension().is_none_or(|x| x != "tr") {
+                    if prune && generations::writer_temp(&path) {
+                        generations::request_sweep(&dir);
+                    }
                     continue;
                 }
                 if let Ok(m) = e.metadata() {
