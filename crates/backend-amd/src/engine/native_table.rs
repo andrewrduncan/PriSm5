@@ -523,6 +523,17 @@ impl NativeBackend {
         }
     }
 
+    /// The written shadow that holds the surface at guest `base`'s latest bytes (`shadowed`):
+    /// a native draw targeting `base` renders into it, so shadow readers see the draw too.
+    pub(super) fn written_shadow_at(&self, base: u64) -> Option<Arc<NativeImage>> {
+        if !reenc::shadowed(base) {
+            return None;
+        }
+        let t = self.table.lock().unwrap();
+        t.dirty.get(&base).cloned()
+            .or_else(|| t.images.values().map(|(image, _, _)| image).find(|image| image.guest_range().start == base).cloned())
+    }
+
     /// The front end (or the host) reads `[start, end)` next: dirty shadows over it go back to
     /// the guest's bytes first (ARCH 00:05, R2 00:06 (b)). Lists still running are
     /// `pending_writer`'s; completed ones are retired here first.
@@ -555,6 +566,8 @@ impl NativeBackend {
         let t0 = Instant::now();
         let range = image.guest_range();
         reenc::unmark_shadowed(range.start, range.end);
+        // (Retiled in the guest's equation: in-place readers must not take the host's.)
+        reenc::unmark_host_tiled(range.start, range.end - range.start);
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
                 if let Err(e) = image.write_back_all(bytes) {

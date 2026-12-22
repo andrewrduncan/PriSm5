@@ -416,6 +416,14 @@ impl NativeBackend {
                 }
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
+                // A surface whose latest bytes are in a written native shadow (a compute pass
+                // wrote it through the image table): render into the shadow, linear, so its
+                // readers (which take the shadow) see this draw too.
+                if let Some(image) = self.written_shadow_at(base) {
+                    let va = image.colour_target_va().ok_or_else(|| format!("{at:#x}: colour target {i} is a written shadow that cannot be rendered"))?;
+                    *t = Some(reemit::ColorTarget { va, attrib3: attrib3 & (3 << 24 | 0x1fff) });
+                    super::native_table::PENDING.with(|p| p.borrow_mut().push(super::native_table::Keep::Image(image, true)));
+                }
             }
         }
         super::time("draw: state targets", t0.elapsed());
@@ -452,7 +460,13 @@ impl NativeBackend {
         {
             let regs: Vec<String> = [0x28c70u32, 0x28c74, 0x28ee0, 0x28780, 0x28784, 0x28788, 0x28714, 0x2823c, 0x28238, 0x28808, 0x28b54, 0x286d8, 0x286cc]
                 .iter().map(|a| format!("{a:x}={:x}/{:x}", read(*a), s.regs.get(a).copied().unwrap_or(0))).collect();
-            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
+            let table = ps.1.table.as_ref().map(|t| t.views.iter().map(|&(slot, w, written)| {
+                let base = rdna::reenc::tsharp_base(&w);
+                let sw = (w[3] >> 20) & 31;
+                format!("slot {slot} {base:#x} sw {sw} written {written} shadowed {} host_tiled {} in_place {}",
+                    rdna::reenc::shadowed(base), rdna::reenc::host_tiled(base, sw), rdna::reenc::in_place_view(NativeGfx::Gfx11, &w, written))
+            }).collect::<Vec<_>>().join("; "));
+            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} table {table:?} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
         }
         static LOG: OnceLock<bool> = OnceLock::new();
         if *LOG.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1")) {
