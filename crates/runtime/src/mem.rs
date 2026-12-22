@@ -2917,6 +2917,8 @@ mod tests {
             return;
         }
         use crate::sections::Sec;
+        // (The events carry a time stamp: the clock a run starts first.)
+        crate::hle::kernel::time::init();
         reserve_guest_range().unwrap();
         assert!(crate::sections::on());
         let a = MMAP_BASE;
