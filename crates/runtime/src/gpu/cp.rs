@@ -1568,13 +1568,6 @@ fn cpu_timestamp(a: u64) -> Option<u64> {
 /// The title's timestamps written (`cpu_timestamp`, COPY_DATA from a clock).
 pub static TS_CPU: AtomicU64 = AtomicU64::new(0);
 
-/// COPY_DATA from the GPU clock or a performance counter written when the command processor
-/// meets it (default; `DS_TS_COPY_NOW=0`: a CPU effect after the work before it).
-fn ts_copy_now() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_TS_COPY_NOW").ok().as_deref() != Some("0"))
-}
-
 /// The device's clock (the console's 100 MHz ticks) at a moment of the host's, so that the
 /// title's timestamps and its shaders' `s_memrealtime` are one clock (None: shaders read no
 /// clock, and timestamps count from the start).
@@ -8777,8 +8770,8 @@ impl Cp {
                 // its batch, and the next found that batch's effects pending and became one
                 // too: STAR WARS Galactic Racer's per-pass timestamps (draw, label, wait on
                 // the label, clock copy) made one batch per pass, ~370 a frame, 75 ms frames
-                // at the logos where the GPU was busy 27 ms. `DS_TS_COPY_NOW=0` reverts.
-                if matches!(src, 4 | 9) && ts_copy_now() {
+                // at the logos where the GPU was busy 27 ms.
+                if matches!(src, 4 | 9) {
                     let n = if wide { 8 } else { 4 };
                     super::fe2::c4_cp_target(dst_a, n);
                     let value = read();
