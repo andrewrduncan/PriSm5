@@ -572,8 +572,41 @@ pub(crate) fn time(kind: &'static str, d: Duration) {
     e.1 += d;
 }
 
+// Extra CPU counters for the table path only. Keep these off the
+// timeline and out of ordinary runs without a diagnostic report window.
+fn proof_cost<T>(measure: bool, name: &'static str, work: impl FnOnce() -> T) -> T {
+    if !measure { return work(); }
+    let start = Instant::now();
+    let result = work();
+    let elapsed = start.elapsed();
+    let mut times = TIMES.lock().unwrap();
+    let entry = times.entry(name).or_default();
+    entry.0 += 1;
+    entry.1 += elapsed;
+    result
+}
+
+#[test]
+fn proof_measurement_preserves_refusal_and_counts_only_enabled_work() {
+    let mut calls = 0;
+    for enabled in [false, true] {
+        let result = proof_cost(enabled, "test: table proof", || {
+            calls += 1;
+            None::<u32>
+        });
+        assert_eq!(result, None);
+    }
+    assert_eq!(calls, 2);
+    assert_eq!(TIMES.lock().unwrap().remove("test: table proof").unwrap().0, 1);
+}
+
 // Optional cumulative snapshots from a chosen flip. A slow transition
 // can take longer than a run's remaining time to reach the next 300.
+fn report_schedule() -> Option<(u64, u64)> {
+    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *WINDOW.get_or_init(|| report_window(&std::env::var("DS_NATIVE_REPORT_AT").ok()?))
+}
+
 fn report_window(spec: &str) -> Option<(u64, u64)> {
     let (start, period) = spec.split_once(':')?;
     let start = start.parse().ok()?;
@@ -631,8 +664,7 @@ impl Skipped {
 
     fn flip(&self) {
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
-        static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-        let window = *WINDOW.get_or_init(|| report_window(&std::env::var("DS_NATIVE_REPORT_AT").ok()?));
+        let window = report_schedule();
         let start = window.map(|_| self.report_start.get_or_init(Instant::now));
         if report_due(n, window) {
             if let Some(start) = start {
@@ -1299,7 +1331,7 @@ impl NativeBackend {
                         let info = self.code.lock().unwrap().same_plan(&key, id)?;
                         let plan = info.plan.as_ref().ok()?;
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
-                            &mut |va| self.settled_word(va, &before))
+                            &mut |va| self.settled_word(va, &before, false))
                     });
                     note_shader_writes(writes.as_deref());
                     for &(va, bytes) in writes.iter().flatten() {
@@ -1356,20 +1388,21 @@ impl NativeBackend {
     /// list still running may write it, nor this list before the node (`before`), no written
     /// shadow holds a newer one, and no other address reaches it. All of that is tested before the
     /// read: a writer that finished in between would leave the old word with nothing pending.
-    fn settled_word(&self, va: u64, before: &Option<Vec<(u64, u64)>>) -> Option<u32> {
+    fn settled_word(&self, va: u64, before: &Option<Vec<(u64, u64)>>, measure: bool) -> Option<u32> {
         // A V# can require four adjacent words. Reuse only the VM's uniqueness
         // proof, never a descriptor value or a pending-writer result.
         static PAGES: OnceLock<bool> = OnceLock::new();
         let end = va.checked_add(4)?;
         settled(va, before, || {
-            let unique = if *PAGES.get_or_init(|| std::env::var("DS_NATIVE_DESCRIPTOR_PAGES").as_deref() == Ok("1")) {
+            let unique = proof_cost(measure, "proof: unique VM source", || if *PAGES.get_or_init(|| std::env::var("DS_NATIVE_DESCRIPTOR_PAGES").as_deref() == Ok("1")) {
                 self.queues.vm().unique_load_source(va, 4)
             } else {
                 self.queues.vm().unaliased(va, 4)
-            };
-            unique && !rdna::reenc::shadowed_overlap(va, end)
+            });
+            unique && proof_cost(measure, "proof: written shadow", || !rdna::reenc::shadowed_overlap(va, end))
         },
-            &|| self.pending_command_writer(GuestRange { start: va, size: 4 }).is_some(), &|| self.host.read_u32(va))
+            &|| proof_cost(measure, "proof: pending writer", || self.pending_command_writer(GuestRange { start: va, size: 4 }).is_some()),
+            &|| proof_cost(measure, "proof: host word", || self.host.read_u32(va)))
     }
 
     /// The placed program of dispatch `index` of `list` and its launch registers.

@@ -973,8 +973,11 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
-        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
-            &mut |va| self.settled_word(va, before));
+        let measure = super::report_schedule().is_some_and(|(start, _)| self.skipped.flips.load(Ordering::Relaxed) >= start);
+        let writes = super::proof_cost(measure, "table: launch write proof", || {
+            super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
+                &mut |va| self.settled_word(va, before, measure))
+        });
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
         }
