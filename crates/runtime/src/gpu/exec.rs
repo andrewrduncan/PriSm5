@@ -23639,10 +23639,11 @@ impl Exec {
     }
 
     /// Whether guest memory holds the final words of [src, src + bytes): readable, and written by
-    /// no GPU work of any queue that has not completed (nor by a forwarded copy's).
+    /// no GPU work of any queue that has not completed (nor by a forwarded copy's), nor by a label
+    /// held back (`late_label`), which no list of written ranges has yet.
     fn source_settled(&mut self, src: u64, bytes: u64) -> bool {
         let r = [(src, bytes)];
-        super::cp::guest_readable(src, bytes) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
+        super::cp::guest_readable(src, bytes) && !self.late_labels_overlap(&r) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
     }
 
     /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as
