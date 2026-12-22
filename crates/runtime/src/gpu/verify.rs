@@ -211,6 +211,11 @@ fn inline_fill_word(i: &[rdna::Inst]) -> Option<u32> {
         return None;
     }
     let (ix, st) = (&i[0], &i[5]);
+    // (The index must survive the four moves: computed into one of v0..v3, it is overwritten by
+    // the constant before the store uses it.)
+    if ix.vdst() <= 3 {
+        return None;
+    }
     let src = i[1].src(0);
     if !matches!(src, 128 | 193) || !(0..4).all(|k| i[1 + k].src(0) == src && i[1 + k].vdst() == k as u16) {
         return None;
@@ -765,6 +770,11 @@ mod tests {
         let mut other = INLINE_FILL_CODE;
         other[7] |= 1 << 16;
         assert_eq!(inline_fill_word(&code(&other)), None);
+        // The index computed into v1 (one of the four the constant then goes to) and stored at.
+        let mut low = INLINE_FILL_CODE;
+        low[0] = low[0] & !0xff | 1;
+        low[7] = low[7] & !0xff | 1;
+        assert_eq!(inline_fill_word(&code(&low)), None);
     }
 
     #[test]
