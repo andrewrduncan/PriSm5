@@ -209,7 +209,7 @@ pub fn validate_child(root: &Path, paths: &dsconfig::paths::Paths) -> Result<(),
 // already applied diagnostics.txt, with explicit environment variables taking precedence.
 const POLICY_ENV: &[&str] = &[
     "DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "DS_SG_APPENDS",
-    "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
+    "DS_MARKS_PART", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
     "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
     "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
 ];
