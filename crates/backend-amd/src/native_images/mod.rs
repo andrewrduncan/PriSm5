@@ -248,7 +248,7 @@ impl SharedBytes {
     }
 }
 
-fn host_format(guest: u16) -> Option<HostImageFormat> {
+pub(crate) fn host_format(guest: u16) -> Option<HostImageFormat> {
     use HostImageFormat::*;
     Some(match guest {
         1 => R8Unorm,

@@ -140,11 +140,14 @@ fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Opt
     let width = (colour.attrib2 >> 14 & 0x3fff) + 1;
     let height = (colour.attrib2 & 0x3fff) + 1;
     let info = colour.info & !(1 << 28);
-    let (bytes, layout) = match (info, info >> 2 & 31, info >> 8 & 7) {
-        (0x0004_0730, _, _) => (8, ColorLayout::Linear),
-        (_, 10, 0 | 6) if info & 3 == 0 => (4, ColorLayout::LinearColour {
-            info: 10 | (info & 0x0007_9f00), bytes: 4,
-        }),
+    let (bytes, layout) = match (info, info >> 2 & 31) {
+        (0x0004_0730, _) => (8, ColorLayout::Linear),
+        // Every single-plane colour format (GFX11/12 keep the GFX10 CB format numbers): its
+        // number type, swap and clamp bits move as for 8_8_8_8.
+        (_, format) if info & 3 == 0 => {
+            let bytes = cb_format_bytes(format)?;
+            (bytes, ColorLayout::LinearColour { info: format | (info & 0x0007_9f00), bytes: bytes as u8 })
+        }
         _ => return None,
     };
     // The raster and sampler can share these aligned, single-plane rows.
@@ -1112,6 +1115,18 @@ s_endpgm
     }
 }
 
+/// Bytes per element of a single-plane CB colour format (COLOR_*), None for the rest.
+fn cb_format_bytes(format: u32) -> Option<u64> {
+    Some(match format {
+        1 => 1,                         // 8
+        2 | 3 => 2,                     // 16, 8_8
+        4..=10 => 4,                    // 32, 16_16, 10_11_11, 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8
+        11 | 12 => 8,                   // 32_32, 16_16_16_16
+        14 => 16,                       // 32_32_32_32
+        _ => return None,
+    })
+}
+
 fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
     let texture = crate::native_images::GuestTexture::decode(words);
     if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
@@ -1119,12 +1134,10 @@ fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics:
     {
         return None;
     }
-    let (bytes, format) = match texture.format() {
-        56 => (4, graphics::HostImageFormat::Rgba8Unorm),
-        71 => (8, graphics::HostImageFormat::Rgba16Float),
-        130 => (4, graphics::HostImageFormat::Rgba8Srgb),
-        _ => return None,
-    };
+    // (Any format the native shadows map: a reader of an owned backing keys by its bytes per
+    // texel, as the CB does.)
+    let format = crate::native_images::host_format(texture.format())?;
+    let bytes = format.texel_bytes();
     let (width, height) = texture.dimensions();
     Some(((texture.base(), width, height, bytes), format))
 }
@@ -1420,12 +1433,36 @@ mod target_tests {
             ColorLayout::LinearColour { info: 0x0000_860a, bytes: 4 })));
         let untiled = crate::native_images::attachments::ColorRegs { attrib3: 0, ..srgb };
         assert_eq!(gfx12_colour_key(untiled), None);
+        // Other single-plane formats: 11_11_10 float, 16_16 float, 32_32_32_32, 8 (1024 wide).
+        for (format, number, bytes) in [(7u32, 7u32, 4u64), (5, 7, 4), (14, 4, 16), (1, 0, 1)] {
+            let info = format << 2 | number << 8;
+            let regs = crate::native_images::attachments::ColorRegs { info, dcc_base: 0, attrib2: (1023 << 14) | 511, ..colour };
+            assert_eq!(gfx12_colour_key(regs), Some(((colour.base, 1024, 512, bytes),
+                ColorLayout::LinearColour { info: format | number << 8, bytes: bytes as u8 })), "format {format}");
+        }
+        // A row that is not 256-byte aligned stays unbound (160 x 1 byte).
+        let narrow = crate::native_images::attachments::ColorRegs { info: 1 << 2, dcc_base: 0, attrib2: (159 << 14) | 89, ..colour };
+        assert_eq!(gfx12_colour_key(narrow), None);
+        // 5_6_5 and other packed formats are not mapped.
+        assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs { info: 16 << 2, dcc_base: 0, ..colour }), None);
         assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
             view: 1, ..colour
         }), None);
         assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
             dcc_base: 0, info: 0x00040730, attrib3: 0, ..colour
         }), None);
+    }
+
+    #[test]
+    fn sampled_readers_key_by_bytes_per_texel() {
+        // 1024x512 2D, guest formats R11G11B10_FLOAT (36), RG16_FLOAT (29), RGBA8 (56), R8 (1).
+        for (format, bytes) in [(36u32, 4u64), (29, 4), (56, 4), (1, 1), (71, 8)] {
+            let words = [0x0300_0000, 0xc000_0000 | format << 20, 0x007f_c0ff, 0x91b0_0fac, 0, 0, 0, 0];
+            let ((base, w, h, b), _) = gfx12_colour_sample_key(words).unwrap_or_else(|| panic!("format {format}"));
+            assert_eq!((base, w, h, b), (0x3_0000_0000, 1024, 512, bytes), "format {format}");
+        }
+        // BC1 (169) has no single-plane owned backing.
+        assert!(gfx12_colour_sample_key([0x0300_0000, 0xc000_0000 | 169 << 20, 0x007f_c0ff, 0x91b0_0fac, 0, 0, 0, 0]).is_none());
     }
 
     #[test]

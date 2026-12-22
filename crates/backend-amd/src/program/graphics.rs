@@ -244,7 +244,7 @@ pub enum HostImageFormat {
 }
 
 impl HostImageFormat {
-    fn texel_bytes(self) -> u64 {
+    pub(crate) fn texel_bytes(self) -> u64 {
         match self {
             Self::R8Unorm | Self::R8Uint => 1,
             Self::R16Unorm | Self::R16Uint | Self::R16Float | Self::Rg8Unorm | Self::Rg8Uint => 2,
