@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_TABLE_CENSUS.iter()).chain(PS_USER_DIFF.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_TABLE_CENSUS.iter()).chain(PS_USER_DIFF.iter()).chain(TABLE_CENSUS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -3284,7 +3284,7 @@ pub fn fmt_census_lines() -> String {
 
 pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
-    let mut s = lean::status() + &tmpl_census_line() + &ps_full_line(hz);
+    let mut s = lean::status() + &tmpl_census_line() + &ps_full_line(hz) + &table_census_line(hz);
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -4708,6 +4708,64 @@ fn ps_table_census(ok: &PsFullKey, op: &Prepared, nk: &PsFullKey, np: &Prepared)
         worst = worst.max(k);
     }
     PS_TABLE_CENSUS[worst].fetch_add(1, Relaxed);
+}
+
+/// `DS_STEP_LAPS` census of the texture tables full preparations resolve, keyed by the table
+/// itself (its base, the entry offsets picked and every entry's T# words, whichever program reads
+/// it): [tables resolved, cycles resolving them, seen before in the same flip (any thread), seen
+/// in the flip before only, distinct tables in finished flips, finished flips, cycles until the
+/// entries were picked (records walked), entries].
+static TABLE_CENSUS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static TABLE_SEEN: Mutex<Option<(u64, HashMap<u64, u64>, u64)>> = Mutex::new(None);
+
+fn table_census(k: u64, entries: usize, cycles: u64, pick_cycles: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TABLE_CENSUS[0].fetch_add(1, Relaxed);
+    TABLE_CENSUS[1].fetch_add(cycles, Relaxed);
+    TABLE_CENSUS[6].fetch_add(pick_cycles, Relaxed);
+    TABLE_CENSUS[7].fetch_add(entries as u64, Relaxed);
+    let mut g = TABLE_SEEN.lock();
+    // (The flip read under the lock: a thread that read it before could come after a newer one.)
+    let flip = super::FRAMES.load(Relaxed);
+    let (cur, m, distinct) = g.get_or_insert_with(|| (flip, HashMap::new(), 0));
+    if flip > *cur {
+        // (A flip ended: its distinct tables counted; entries older than the flip before go.)
+        TABLE_CENSUS[4].fetch_add(*distinct, Relaxed);
+        TABLE_CENSUS[5].fetch_add(1, Relaxed);
+        *distinct = 0;
+        *cur = flip;
+        m.retain(|_, f| *f + 1 >= flip);
+    }
+    match m.insert(k, flip) {
+        Some(f) if f == flip => {
+            TABLE_CENSUS[2].fetch_add(1, Relaxed);
+        }
+        Some(f) if f + 1 == flip => {
+            TABLE_CENSUS[3].fetch_add(1, Relaxed);
+            *distinct += 1;
+        }
+        _ => *distinct += 1,
+    }
+}
+
+fn table_census_line(hz: f64) -> String {
+    let v: Vec<u64> = TABLE_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!(
+        "    texture tables resolved by full preparations (keyed by every entry address and words read, refused ones too): {} ({:.0} ns each, {:.0} of it until the entries were picked; {:.1} entries each); seen before in the same flip {} ({:.1}%), in the flip before only {} ({:.1}%); distinct a flip {:.0} over {} flips\n",
+        v[0],
+        v[1] as f64 * 1e9 / hz / v[0] as f64,
+        v[6] as f64 * 1e9 / hz / v[0] as f64,
+        v[7] as f64 / v[0] as f64,
+        v[2],
+        100.0 * v[2] as f64 / v[0] as f64,
+        v[3],
+        100.0 * v[3] as f64 / v[0] as f64,
+        v[4] as f64 / v[5].max(1) as f64,
+        v[5]
+    )
 }
 
 /// The cache's profile line ("" unused).
@@ -8175,6 +8233,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 picks.push((i, at));
             }
             ResKind::ImageTable => {
+                let table_t0 = if prep_laps_on() { crate::hostarch::cycles() } else { 0 };
                 // Entries of 32 bytes (T#s) from the table's base: a V#'s
                 // range, or from a pointer (a T#-sized s_load at a run-time
                 // offset) as many as the analysis saw loaded at constant
@@ -8260,6 +8319,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     p => p,
                 };
+                let table_t1 = if table_t0 != 0 { crate::hostarch::cycles() } else { 0 };
+                // (The census's key: every entry's address and words as read, before any is refused.)
+                let mut table_words = super::fx::FxHasher::default();
                 let n = picked.as_ref().map_or(n, |p| p.len() as u64);
                 if picked.is_some() {
                     tbase = Vsharp::decode(&w).base;
@@ -8286,6 +8348,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     let mut d = [0u32; 8];
                     let ok = rd.read_into(a, &mut d);
+                    if table_t0 != 0 {
+                        (a, ok, d).hash(&mut table_words);
+                    }
                     null &= ok && d == [0; 8];
                     let t = Tsharp::decode(&d);
                     if ok {
@@ -8328,6 +8393,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
                     (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
+                if table_t0 != 0 {
+                    table_census(table_words.finish(), entries.len(), crate::hostarch::cycles().wrapping_sub(table_t0), table_t1.wrapping_sub(table_t0));
+                }
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
                 match picked {
