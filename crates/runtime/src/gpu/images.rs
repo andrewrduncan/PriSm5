@@ -3607,14 +3607,27 @@ fn combined_room_short() -> bool {
     false
 }
 
-/// The first level of `key`'s texture any layer of which `readable` (address, bytes) finds whole in
-/// guest memory, laid out as `t` says; its level count when none is, 0 when the layout isn't known.
-fn first_level_mapped(key: &ImageKey, t: &Tsharp, readable: impl Fn(u64, u64) -> bool) -> u32 {
+/// The first level a view reaches (its base level, its MIN_LOD in 4.8 fixed point) of an image of
+/// `levels`: both kept within the image's levels, as the view itself is made.
+fn first_level_reached(base_level: u32, min_lod: u32, levels: u32) -> u32 {
+    base_level.max(min_lod >> 8).min(levels.saturating_sub(1))
+}
+
+/// The first level of `key`'s texture with a page of any layer that `mapped` (address, bytes) finds
+/// in guest memory, laid out as `t` says: a level mapped in part counts as mapped. Its level count
+/// when no level has one, 0 when the layout isn't known.
+fn first_level_mapped(key: &ImageKey, t: &Tsharp, mapped: impl Fn(u64, u64) -> bool) -> u32 {
+    /// The console's page.
+    const PAGE: u64 = 16 << 10;
     let Some(el) = elem_log2(t.format) else { return 0 };
     let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return 0 };
     let mapped = |mip: u32| (0..key.layers.max(1)).any(|layer| {
         let (s, n) = part_range(&lay, 1 << el, mip as usize, layer);
-        readable(t.base + s, n)
+        let (from, end) = (t.base + s, t.base + s + n);
+        (from / PAGE..end.div_ceil(PAGE)).any(|p| {
+            let a = (p * PAGE).max(from);
+            mapped(a, ((p + 1) * PAGE).min(end) - a)
+        })
     });
     (0..key.levels).find(|&mip| mapped(mip)).unwrap_or(key.levels)
 }
@@ -3649,9 +3662,22 @@ fn a_streamed_textures_first_mapped_level_is_found() {
     assert_eq!(first_level_mapped(&key, &t, |_, _| true), 0);
     assert_eq!(first_level_mapped(&key, &t, |a, n| a + n <= t.base + top), 1);
     assert_eq!(first_level_mapped(&key, &t, |_, _| false), 9);
+    // (One page of the first level mapped, or all but one: mapped in part.)
+    let page = t.base + top + 0x4000;
+    assert_eq!(first_level_mapped(&key, &t, |a, _| a < t.base + top || a == page), 0);
+    assert_eq!(first_level_mapped(&key, &t, |a, _| a != page), 0);
     // (An array whose second layer alone has its first level.)
     key.layers = 2;
     assert_eq!(first_level_mapped(&key, &t, |a, _| a >= t.base + lay.slice_size), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_view_reaches_a_level_of_its_image_whatever_its_least_level_of_detail() {
+    assert_eq!(first_level_reached(0, 0x100, 1), 0, "a single level");
+    assert_eq!(first_level_reached(0, 0x400, 4), 3, "the last of four");
+    assert_eq!(first_level_reached(1, 0x2ff, 9), 2);
+    assert_eq!(first_level_reached(3, 0x100, 9), 3);
 }
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
@@ -10904,7 +10930,7 @@ impl Images {
         let mut bare = [0u64; 3];
         let mut most: Vec<(u64, String)> = Vec::new();
         for (k, i) in self.map.iter().filter(|(k, i)| !k.ty3d && !i.views.is_empty()) {
-            let first = i.views.keys().map(|v| v.2.max((v.7 >> 8) >> 8)).min().unwrap_or(0);
+            let first = i.views.keys().map(|v| first_level_reached(v.2, v.7 >> 8, k.levels)).min().unwrap_or(0);
             let mut seen = vec![false; k.layers.max(1) as usize];
             for v in i.views.keys() {
                 seen.iter_mut().skip(v.4 as usize).take(v.5 as usize).for_each(|s| *s = true);
@@ -10913,7 +10939,7 @@ impl Images {
             let a = if i.gpu_written { 0 } else { level_share(k.width, k.height, k.levels, first, i.bytes) };
             let b = (i.bytes - a) / seen.len() as u64 * layers;
             if let Some(t) = i.layout.as_ref().filter(|_| !i.gpu_written && k.levels > 1) {
-                let mapped = first_level_mapped(k, t, |a, n| crate::mem::rg_page_readable(a, n) != Some(false));
+                let mapped = first_level_mapped(k, t, |a, n| crate::mem::rg_page_readable(a, n) != Some(false)); // (Not known: mapped.)
                 if mapped > 0 {
                     bare[0] += level_share(k.width, k.height, k.levels, mapped, i.bytes);
                     bare[1] += 1;
