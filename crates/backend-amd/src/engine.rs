@@ -615,6 +615,7 @@ impl NativeBackend {
         let rings = dev.info.compute_rings.max(1);
         let mut engines = vec![Engine::Gfx];
         engines.extend((0..COMPUTE_LANES as u32).map(|i| Engine::Compute { ring: i % rings }));
+        let index_vm = Arc::downgrade(&vm);
         let label_vm = vm.clone();
         let queues = Queues::new(&dev, vm, &engines)?;
         let sink = Arc::new(SinkAdapter { lanes: RwLock::new(vec![QueueId(0)]), sink: RwLock::new(None) });
@@ -622,6 +623,7 @@ impl NativeBackend {
         let reader = host.clone();
         queues.set_guest_reader(Arc::new(move |va| reader.read_u32(va)));
         // (Rig R1: what a stalled IB's labels hold at the dump, and their pages' VM state.)
+        crate::watchdog::set_index_probe(Box::new(move |va, len| index_vm.upgrade()?.try_gpu_live(va, len)));
         let label_host = host.clone();
         crate::watchdog::set_label_reader(Box::new(move |va| {
             let value = label_host.read_u32(va).map_or("unreadable".to_string(), |v| format!("{v:#010x}"));
