@@ -89,13 +89,14 @@ fn detile_min(device: &Device) -> u64 {
     *MIN.get_or_init(|| conversion_min(std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok().as_deref(), device.info.has_dedicated_vram))
 }
 
-/// Whether the CPU never has to read this shadow: it is never written back (decoded blocks), or the
+/// Whether the CPU never has to read this shadow: it is never written back (BC, decoded or kept as
+/// blocks: only sampled), or the
 /// GPU writes it back in both equations.
 fn cpu_never_reads(plan: &LinearImagePlan, retile_min: u64) -> bool {
     use super::detile::Axes;
     let range = plan.guest_range();
     let bytes = range.end - range.start;
-    plan.bc.is_some() || (retile_min > 0 && (retile_min..=RETILE_MAX).contains(&bytes)
+    plan.bc.is_some() || plan.blocks || (retile_min > 0 && (retile_min..=RETILE_MAX).contains(&bytes)
         && [false, true].into_iter().all(|for_cpu| Axes::write_back(plan, for_cpu).is_some()))
 }
 
@@ -329,5 +330,9 @@ mod placement_tests {
         assert!(!cpu_never_reads(&plan(56, 3), 1));
         // Decoded blocks are never written back.
         assert!(cpu_never_reads(&plan(169, 1), 0));
+        // Nor are kept ones, with every mip (WRIG 09:09Z: a level's textures sat in system memory).
+        let words = [0x0400_0000, 181 << 20 | 3 << 30, 63 | 255 << 14, 9 << 28 | 9 << 20 | 2 << 16 | 0xfac, 0, 2 << 4, 0, 0];
+        let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(words), Some(4), true).unwrap();
+        assert!(kept.blocks && kept.bc.is_none() && cpu_never_reads(&kept, 0) && cpu_never_reads(&kept, 1));
     }
 }
