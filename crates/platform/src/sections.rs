@@ -817,7 +817,7 @@ unsafe fn zero(at: u64, n: u64) {
 /// Racer maps its new 928 MiB heap at the start of a race (2 ms each once the pages exist). Titles
 /// take direct memory from the bottom up, so a helper keeps the pages up to `AHEAD` past the
 /// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off, as
-/// on a 16 GB machine, where the pages a title never touches are missed elsewhere).
+/// on machines under `SMALL_IMPORTS`, where the pages a title never touches are missed elsewhere).
 #[cfg(target_os = "linux")]
 pub mod ahead {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -842,7 +842,7 @@ pub mod ahead {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
+            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| default_ahead(meminfo("MemTotal:")), |m| m << 20);
             if ahead > 0 {
                 let _ = std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn));
             }
@@ -851,9 +851,21 @@ pub mod ahead {
         WAKE.1.notify_one();
     }
 
-    /// RAM under which no pages are made ahead: between a 16 GB machine's and a 24 GB one's, whose
-    /// `MemTotal` is a little less than what is installed.
+    /// RAM under which released pages always go back (`want_back`): between a 16 GB machine's and
+    /// a 24 GB one's, whose `MemTotal` is a little less than what is installed.
     pub(super) const SMALL_MACHINE: u64 = 20 << 30;
+
+    /// RAM under which the GPU imports guest memory in 32 MiB chunks instead of 256 MiB ones
+    /// (`dmabuf::chunk_bytes`), and no pages are made ahead: a chunk's pages take at most ~2.6 ms
+    /// at its import, not the ~21 ms they were made ahead for, and made ahead they were all of
+    /// the store up to the highest mapping: Demon's Souls held 13.0 GiB of guest pages two
+    /// seconds after its start, before the GPU had used any (31 GB machine, 2026-12-22).
+    pub const SMALL_IMPORTS: u64 = 40 << 30;
+
+    /// How far past the highest mapping pages are made on a machine with `total` bytes of RAM.
+    pub(super) fn default_ahead(total: u64) -> u64 {
+        if total < SMALL_IMPORTS { 0 } else { AHEAD }
+    }
 
     /// Memory the kernel can give without swapping, bytes.
     fn available() -> u64 {
@@ -900,6 +912,15 @@ pub mod ahead {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn no_pages_are_made_ahead_where_imports_are_small() {
+            use super::{AHEAD, default_ahead};
+            for gb in [16, 24, 31, 32] {
+                assert_eq!(default_ahead(gb << 30), 0, "{gb} GB");
+            }
+            assert_eq!(default_ahead(62 << 30), AHEAD);
+        }
+
         #[test]
         fn pages_are_made_a_stretch_past_the_highest_mapping() {
             use super::{STEP, target};
