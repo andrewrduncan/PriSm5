@@ -4284,10 +4284,15 @@ const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
 const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
-/// `DS_DUAL_SOURCE=0` (diagnosis): dual-source blending not translated (`MrtSpec::apply_dual_source`).
+/// Dual-source blending translated (`MrtSpec::apply_dual_source`): off by default for now,
+/// `DS_DUAL_SOURCE=1` turns it on. With it, Madden 27's volumetric fog pass runs (its pipeline
+/// was refused before) and covers the whole field in flat grey: the translation matches the
+/// program (source 1 = (0, 0, 0, transmittance)), so an input of the fog (its froxel volumes or
+/// the depth it reads) is wrong and is being traced. Until then the passes stay refused, as
+/// before, rather than greying the picture.
 fn dual_source_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() == Some("1"))
 }
 
 /// Whether the draw's state lets the depth and stencil tests run before a
@@ -4669,7 +4674,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
     }
     // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
     // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).
-    // (`DS_DUAL_SOURCE=0`, diagnosis: as before, those passes' pipelines refused on Metal.)
+    // (Off unless `DS_DUAL_SOURCE=1` for now: `dual_source_on`.)
     if dual_source_on() {
         MrtSpec::apply_dual_source(&mut mrt, ctx(CB_BLEND0_CONTROL));
     }
