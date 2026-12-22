@@ -11316,6 +11316,31 @@ pub fn spans_guard() -> SpansGuard {
     SpansGuard(gy, spans_read())
 }
 
+/// Samples the writer's progress at entry to a Metal input wait. The batch
+/// can already be off the queue while the completion thread retires it.
+#[cfg(gpu_metal)]
+fn profile_input_wait(seq: u64, why: usize) -> Option<String> {
+    if !super::cpu_profile::active() {
+        return None;
+    }
+    let writer = BATCHES.try_lock().and_then(|q| {
+        q.iter().find(|b| b.seq == seq).map(|b| (b.name.clone(), b.on_c, b.fence != hal::Fence::default()))
+    });
+    let phase = if done_seq() >= seq {
+        "retired"
+    } else if SUBMITTED.try_lock().is_some_and(|s| *s < seq) {
+        "awaiting submission"
+    } else if let Some((_, compute, has_gpu_work)) = writer.as_ref() {
+        let completed = if *compute { batch_value_c() } else { batch_value() };
+        if !has_gpu_work || completed >= seq { "awaiting retirement" } else { "awaiting GPU" }
+    } else {
+        "progress unavailable"
+    };
+    let reader = SYNC_NAMES.get(why).unwrap_or(&"read");
+    let writer = writer.as_ref().map_or("unlisted writer", |(name, _, _)| name.as_str());
+    Some(format!("wait: batch writing inputs for {reader} from {writer} [{phase}] #{seq}"))
+}
+
 /// Blocks until batch `seq` and all earlier ones completed (with their actions).
 /// (A wait of more than 3 s is logged once, with its caller.)
 #[track_caller]
@@ -22962,10 +22987,18 @@ impl Exec {
             if s > done_seq() {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(gpu_metal)]
+                let profile = profile_input_wait(s, self.sync_why);
                 let tw = super::timeline::wait_start();
                 let t = std::time::Instant::now();
                 wait_done(s);
-                tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
+                tw.end(&self.name, || {
+                    #[cfg(gpu_metal)]
+                    if let Some(label) = profile {
+                        return label;
+                    }
+                    format!("wait: batch #{s} writing inputs")
+                });
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
             }
         }
