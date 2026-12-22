@@ -1036,11 +1036,9 @@ s_endpgm
         // (858d445e): every later end-of-pipe event then never landed. =0 refuses them.
         static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
         let ps_arrays = *PS_ARRAYS.get_or_init(|| ps_arrays_admitted(std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").ok().as_deref()));
-        let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
-            && images.iter().flatten().count() == 1
-            && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
-            && resources.iter().all(|resource| !resource.written)
-            && gfx12_access_checked && plan.samples_only_arrays;
+        let array_refusal = gfx12_array_refusal(ps_arrays, &images, resources.iter().any(|r| r.written),
+            gfx12_access_checked, plan.samples_only_arrays, [read(0x286cc), read(0x286d0)] == [2; 2]);
+        let sampled_array_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel) && array_refusal.is_none();
         let prepared = if shadowed {
             Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
         } else if owned_colour_input {
@@ -1084,6 +1082,13 @@ s_endpgm
                             ring: p.graphics.program.attribute_ring, table: Some(table),
                         })
                     })
+            }
+            // (Why an array view stays refused, in the skip table's words.)
+            Err(e) if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel) && e.contains("is not converted for Gfx12") => {
+                Err(match array_refusal {
+                    Some(why) => format!("{e}; array table: {why}"),
+                    None => e,
+                })
             }
             r => r,
         };
@@ -1136,12 +1141,48 @@ fn ps_arrays_admitted(switch: Option<&str>) -> bool {
 
 /// Admit a 2D-array sample when the table can produce matching guest and host
 /// layouts, including the view's actual mip and layer windows.
-fn gfx12_sampled_array(words: [u32; 8]) -> bool {
+/// Why a GFX12 pixel stage's 2D-array view can't go through the host image table (None: it can),
+/// first reason first (pure).
+fn gfx12_array_refusal(
+    switched_on: bool, images: &[Option<[u32; 8]>], written: bool, access_checked: bool,
+    samples_only_arrays: bool, prim_mask_inputs_only: bool,
+) -> Option<String> {
+    let views: Vec<[u32; 8]> = images.iter().flatten().copied().collect();
+    if !switched_on {
+        return Some("switched off".into());
+    }
+    if views.len() != 1 {
+        return Some(format!("{} image views, the table path takes one", views.len()));
+    }
+    if let Err(e) = gfx12_array_plan(views[0]) {
+        return Some(format!("view: {e}"));
+    }
+    if written {
+        return Some("a resource the stage writes".into());
+    }
+    if !access_checked {
+        return Some("access not proved".into());
+    }
+    if !samples_only_arrays {
+        return Some("image ops other than 2D-array samples".into());
+    }
+    if !prim_mask_inputs_only {
+        return Some("PS inputs other than PRIM_MASK".into());
+    }
+    None
+}
+
+fn gfx12_array_plan(words: [u32; 8]) -> Result<(), &'static str> {
     if words[3] >> 28 != 13 {
-        return false;
+        return Err("not a 2D array");
     }
     let texture = crate::native_images::GuestTexture::decode(words);
-    crate::native_images::LinearImagePlan::new(GfxLevel::Gfx12, texture, Some(super::native_table::GUEST_PIPES_LOG2)).is_ok()
+    crate::native_images::LinearImagePlan::new(GfxLevel::Gfx12, texture, Some(super::native_table::GUEST_PIPES_LOG2)).map(|_| ())
+}
+
+#[cfg(test)]
+fn gfx12_sampled_array(words: [u32; 8]) -> bool {
+    gfx12_array_plan(words).is_ok()
 }
 
 fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
@@ -1508,6 +1549,17 @@ mod gfx12_draw_tests {
         assert!(ps_arrays_admitted(None));
         assert!(ps_arrays_admitted(Some("1")));
         assert!(!ps_arrays_admitted(Some("0")));
+    }
+
+    /// A refused array view says which condition failed, first first.
+    #[test]
+    fn a_refused_array_view_names_its_first_failed_condition() {
+        let plain = [0u32; 8]; // type 0: not an array
+        let why = |on, images: &[Option<[u32; 8]>], written, checked, samples, inputs| gfx12_array_refusal(on, images, written, checked, samples, inputs);
+        assert_eq!(why(false, &[Some(plain)], false, true, true, true).as_deref(), Some("switched off"));
+        assert_eq!(why(true, &[Some(plain), Some(plain)], false, true, true, true).as_deref(), Some("2 image views, the table path takes one"));
+        assert_eq!(why(true, &[None], false, true, true, true).as_deref(), Some("0 image views, the table path takes one"));
+        assert_eq!(why(true, &[Some(plain)], false, true, true, true).as_deref(), Some("view: not a 2D array"));
     }
 
     #[test]
