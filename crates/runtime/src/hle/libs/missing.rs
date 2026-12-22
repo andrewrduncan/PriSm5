@@ -385,6 +385,7 @@ mod tests {
         super::register(&mut r);
         // (_umtx_op, 04AjkP0jO9U, is the kernel's futex now: `kernel::sync`.)
         crate::hle::kernel::sync::register(&mut r);
+        crate::hle::kernel::addrsync::register(&mut r);
         for (lib, nid) in [
             ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
@@ -392,6 +393,7 @@ mod tests {
             ("libSceShare", "QNop2YAtIDE"), ("libSceErrorDialog", "M2ZF-ClLhgY"), ("libScePlayerInvitationDialog", "rKPTlHwGa4k"),
             ("libSceNpManager", "e-ZuhGEoeC4"), ("libSceNpManager", "P6piso307SE"), ("libSceNpUniversalDataSystem", "lbPlT4+QVcE"),
             ("libSceNetCtl", "0cBgduPRR+M"), ("libSceWebBrowserDialog", "FraP7debcdg"), ("libScePsml_mfsr2", "o+NM86gEwFE"),
+            ("libkernel", "Hc4CaR6JBL0"), ("libkernel", "B2n8aDorSH4"), ("libkernel", "PZQhiiLXRFs"), ("libkernel", "q2y-wDIVWZA"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
         }
