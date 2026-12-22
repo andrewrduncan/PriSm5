@@ -235,7 +235,7 @@ thread_local! {
 /// not claim.
 static REAL: OnceLock<ash::Device> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against
+/// `DS_RECORD_CHECK=1`: attachments checked at replay (`Attachments`), and claims of every thread (`ANY`) checked against
 /// the commands sent to the driver.
 static CHECK: AtomicBool = AtomicBool::new(false);
 static ANY: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
@@ -353,6 +353,121 @@ unsafe extern "system" fn destroy_sampler(device: vk::Device, sampler: vk::Sampl
     unsafe { (real().fp_v1_0().destroy_sampler)(device, sampler, allocator) }
 }
 
+/// `DS_RECORD_CHECK=1`: images and views by handle, for the attachments of a replayed rendering
+/// pass. A list names them from its recording to its replay; the driver reads one destroyed in
+/// between without a word (2026-12-22: Galactic Racer's load with video memory full, a fault in
+/// RADV's framebuffer state, an attachment's image without memory).
+#[derive(Default)]
+struct Attachments {
+    /// Image: what it was made as.
+    images: std::collections::HashMap<u64, String>,
+    /// View: its image.
+    views: std::collections::HashMap<u64, u64>,
+    /// Destroyed since, and not made again under the same handle: who and when.
+    dead_images: std::collections::HashMap<u64, String>,
+    dead_views: std::collections::HashMap<u64, String>,
+    /// Images memory was bound to (sparse ones count from their creation).
+    bound: std::collections::HashSet<u64>,
+}
+
+impl Attachments {
+    fn image_made(&mut self, image: u64, what: String, sparse: bool) {
+        self.dead_images.remove(&image);
+        self.bound.remove(&image);
+        if sparse {
+            self.bound.insert(image);
+        }
+        self.images.insert(image, what);
+    }
+
+    fn view_made(&mut self, view: u64, image: u64) {
+        self.dead_views.remove(&view);
+        self.views.insert(view, image);
+    }
+
+    /// What is wrong with `view` as an attachment now, if anything. (One this never saw made, the
+    /// window's, is taken as good.)
+    fn problem(&self, view: u64) -> Option<String> {
+        let image = self.views.get(&view).copied();
+        let what = image.and_then(|i| self.images.get(&i)).map_or("an unknown image", String::as_str);
+        if let Some(when) = self.dead_views.get(&view) {
+            return Some(format!("view {view:#x} of {what} was destroyed {when}"));
+        }
+        let image = image?;
+        if let Some(when) = self.dead_images.get(&image) {
+            return Some(format!("the image {image:#x} of view {view:#x}, {what}, was destroyed {when}"));
+        }
+        (self.images.contains_key(&image) && !self.bound.contains(&image)).then(|| format!("the image {image:#x} of view {view:#x}, {what}, never got memory"))
+    }
+}
+
+static ATTACHMENTS: Mutex<Option<Attachments>> = Mutex::new(None);
+
+fn attachments(f: impl FnOnce(&mut Attachments)) {
+    f(ATTACHMENTS.lock().get_or_insert_with(Default::default));
+}
+
+fn now_here() -> String {
+    format!("at flip {} on {}", super::super::FRAMES.load(Ordering::Relaxed), crate::log::thread_name())
+}
+
+unsafe extern "system" fn checked_create_image(device: vk::Device, ci: *const vk::ImageCreateInfo<'_>, allocator: *const vk::AllocationCallbacks<'_>, image: *mut vk::Image) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().create_image)(device, ci, allocator, image) };
+    if r == vk::Result::SUCCESS {
+        let (ci, image) = unsafe { (&*ci, *image) };
+        let what = format!("{}x{}x{} {:?} made {}", ci.extent.width, ci.extent.height, ci.array_layers, ci.format, now_here());
+        attachments(|a| a.image_made(image.as_raw(), what, ci.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING)));
+    }
+    r
+}
+
+unsafe extern "system" fn checked_bind_image_memory(device: vk::Device, image: vk::Image, memory: vk::DeviceMemory, at: vk::DeviceSize) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().bind_image_memory)(device, image, memory, at) };
+    if r == vk::Result::SUCCESS {
+        attachments(|a| {
+            a.bound.insert(image.as_raw());
+        });
+    }
+    r
+}
+
+unsafe extern "system" fn checked_create_image_view(device: vk::Device, ci: *const vk::ImageViewCreateInfo<'_>, allocator: *const vk::AllocationCallbacks<'_>, view: *mut vk::ImageView) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().create_image_view)(device, ci, allocator, view) };
+    if r == vk::Result::SUCCESS {
+        attachments(|a| unsafe { a.view_made((*view).as_raw(), (*ci).image.as_raw()) });
+    }
+    r
+}
+
+// (Noted before the driver destroys it: its handle may come back at once on another thread.)
+unsafe extern "system" fn checked_destroy_image(device: vk::Device, image: vk::Image, allocator: *const vk::AllocationCallbacks<'_>) {
+    attachments(|a| {
+        a.dead_images.insert(image.as_raw(), now_here());
+    });
+    unsafe { destroy_image(device, image, allocator) }
+}
+
+unsafe extern "system" fn checked_destroy_image_view(device: vk::Device, view: vk::ImageView, allocator: *const vk::AllocationCallbacks<'_>) {
+    attachments(|a| {
+        a.dead_views.insert(view.as_raw(), now_here());
+    });
+    unsafe { destroy_image_view(device, view, allocator) }
+}
+
+/// Reports attachments of a pass about to be replayed that no longer stand (`Attachments`).
+#[cold]
+fn check_attachments<'a>(views: impl Iterator<Item = &'a vk::RenderingAttachmentInfo<'a>>) {
+    let g = ATTACHMENTS.lock();
+    let Some(a) = g.as_ref() else { return };
+    for (k, v) in views.enumerate() {
+        for view in [v.image_view, v.resolve_image_view].into_iter().filter(|v| *v != vk::ImageView::null()) {
+            if let Some(why) = a.problem(view.as_raw()) {
+                crate::error!("record_defer: a replayed rendering pass has an attachment ({k}) that does not stand: {why}; now {}", now_here());
+            }
+        }
+    }
+}
+
 /// The device to record with: `device` with its command functions replaced
 /// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
 pub fn install(device: ash::Device) -> ash::Device {
@@ -369,6 +484,13 @@ pub fn install(device: ash::Device) -> ash::Device {
         f0.destroy_image = destroy_image;
         f0.destroy_image_view = destroy_image_view;
         f0.destroy_sampler = destroy_sampler;
+    }
+    if CHECK.load(Ordering::Relaxed) {
+        f0.create_image = checked_create_image;
+        f0.bind_image_memory = checked_bind_image_memory;
+        f0.create_image_view = checked_create_image_view;
+        f0.destroy_image = checked_destroy_image;
+        f0.destroy_image_view = checked_destroy_image_view;
     }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
@@ -1096,6 +1218,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     ri.p_color_attachments = at(colors).cast();
                     ri.p_depth_attachment = one(depth).cast();
                     ri.p_stencil_attachment = one(stencil).cast();
+                    if CHECK.load(Ordering::Relaxed) {
+                        let colors = if colors.n == 0 { &[] } else { std::slice::from_raw_parts(ri.p_color_attachments, colors.n as usize) };
+                        check_attachments(colors.iter().chain(ri.p_depth_attachment.as_ref()).chain(ri.p_stencil_attachment.as_ref()));
+                    }
                     (f3.cmd_begin_rendering)(cb, &ri);
                 }
                 Op::EndRendering => (f3.cmd_end_rendering)(cb),
@@ -1742,6 +1868,27 @@ mod tests {
     use super::*;
 
     const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
+
+    #[test]
+    fn an_attachment_stands_while_its_view_image_and_memory_do() {
+        let mut a = Attachments::default();
+        assert_eq!(a.problem(7), None, "one this never saw made");
+        a.image_made(1, "a target".into(), false);
+        a.view_made(7, 1);
+        assert!(a.problem(7).unwrap().contains("never got memory"));
+        a.bound.insert(1);
+        assert_eq!(a.problem(7), None);
+        a.dead_images.insert(1, "then".into());
+        assert!(a.problem(7).unwrap().contains("a target, was destroyed then"));
+        // The handles made again: good once the new image has memory.
+        a.image_made(1, "another".into(), false);
+        assert!(a.problem(7).unwrap().contains("never got memory"));
+        a.dead_views.insert(7, "later".into());
+        assert!(a.problem(7).unwrap().contains("destroyed later"));
+        a.image_made(2, "sparse".into(), true);
+        a.view_made(7, 2);
+        assert_eq!(a.problem(7), None);
+    }
 
     fn barrier(l: &mut List, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, to: vk::AccessFlags) {
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(to);
