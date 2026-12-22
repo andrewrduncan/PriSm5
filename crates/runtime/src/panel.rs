@@ -519,7 +519,10 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
             *c = (None, false);
         }
     }
-    if pressed & GUIDE_BIT != 0 {
+    // The PS / Guide button toggles the panel when it is let go after a tap, not when it goes
+    // down: holding it is how a controller is switched off (and the pad then goes away without
+    // a release), which must not open the panel.
+    if guide_tapped(was, held, &mut GUIDE_DOWN.lock(), now) {
         toggle("PS / Guide button");
         return true;
     }
@@ -566,6 +569,24 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
         );
     }
     true
+}
+
+/// When the PS / Guide button went down (`pad_input`), and the longest press that still toggles
+/// the panel when it is let go: longer is a hold (switching the controller off), not a tap.
+static GUIDE_DOWN: Mutex<Option<Instant>> = Mutex::new(None);
+const GUIDE_TAP: Duration = Duration::from_millis(600);
+
+/// One poll of the PS / Guide button (the buttons held before and now, `GUIDE_BIT`): true when
+/// it was let go now, no later than `GUIDE_TAP` after it went down (`down`, kept here).
+fn guide_tapped(was: u32, held: u32, down: &mut Option<Instant>, now: Instant) -> bool {
+    if held & GUIDE_BIT != 0 && was & GUIDE_BIT == 0 {
+        *down = Some(now);
+        false
+    } else if held & GUIDE_BIT == 0 && was & GUIDE_BIT != 0 {
+        down.take().is_some_and(|t| now - t < GUIDE_TAP)
+    } else {
+        false
+    }
 }
 
 /// The PS / Guide button's bit in `pad_input`'s buttons (past the 16 of `input::PAD_BUTTONS`).
@@ -931,6 +952,30 @@ pub fn placed(x: u32, y: u32) {
     }
 }
 
+/// The panel's colours: PriSm5 OS's (crates/os/src/app.rs), so the two look like one system.
+#[cfg(unix)]
+mod look {
+    /// The card (the OS's dialogs) and its edge.
+    pub const BACK: [u8; 3] = [22, 26, 34];
+    pub const EDGE: [u8; 3] = [58, 66, 82];
+    /// A row not selected, the rules between parts, a button not lit.
+    pub const ROW: [u8; 3] = [32, 37, 48];
+    pub const LINE: [u8; 3] = [46, 52, 64];
+    pub const BUTTON: [u8; 3] = [48, 55, 70];
+    /// The selection (the OS's ACCENT).
+    pub const ACCENT: [u8; 3] = [0, 112, 209];
+    pub const INK: [u8; 3] = [255, 255, 255];
+    /// The OS's DIM: tabs not shown, notes.
+    pub const MUTED: [u8; 3] = [170, 176, 190];
+    pub const TEXT: [u8; 3] = [214, 219, 228];
+    pub const HINT: [u8; 3] = [150, 158, 174];
+    /// A change not applied yet, a warning; a done status.
+    pub const CHANGED: [u8; 3] = [255, 196, 92];
+    pub const GOOD: [u8; 3] = [130, 206, 160];
+    /// The rows' and buttons' rounded corners (points).
+    pub const RADIUS: f32 = 10.0;
+}
+
 /// The panel at scale `s`: top-down BGRA pixels (alpha 255), its size and layout.
 #[cfg(unix)]
 fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
@@ -938,25 +983,21 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     let shown = rows_shown(p);
     let geo = Geometry { rows: shown, scroll: p.tab == Tab::Settings && p.rows.len() > p.visible };
     let (w, h) = ((W * s).round() as u32, (geo.height() * s).round() as u32);
-    const BACK: [u8; 3] = [14, 13, 16];
-    const BRONZE: [u8; 3] = [150, 134, 104];
-    const INK: [u8; 3] = [226, 216, 194];
-    const MUTED: [u8; 3] = [150, 144, 132];
-    const CHANGED: [u8; 3] = [236, 196, 110];
+    use look::*;
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale: s };
     let hd = h as f32 / s;
-    // The frame: a bronze edge and a darker line inside it (the system boxes' look).
-    c.fill((0.0, 0.0, W, 2.0), BRONZE);
-    c.fill((0.0, hd - 2.0, W, 2.0), BRONZE);
-    c.fill((0.0, 0.0, 2.0, hd), BRONZE);
-    c.fill((W - 2.0, 0.0, 2.0, hd), BRONZE);
-    // The tabs: the one shown lit and underlined.
+    // PriSm5 OS's look (crates/os): a dark card with a fine edge, the selection in its blue.
+    c.fill((0.0, 0.0, W, 1.0), EDGE);
+    c.fill((0.0, hd - 1.0, W, 1.0), EDGE);
+    c.fill((0.0, 0.0, 1.0, hd), EDGE);
+    c.fill((W - 1.0, 0.0, 1.0, hd), EDGE);
+    // The tabs: the one shown white and underlined.
     for (i, t) in TABS.iter().enumerate() {
         let r = tab_rect(i);
         let on = *t == p.tab;
-        c.label(t.title(), (r.0, r.1, r.2, r.3 - 6.0), 32.0, if on { [236, 226, 200] } else { MUTED }, Align::Left);
+        c.label(t.title(), (r.0, r.1, r.2, r.3 - 6.0), 32.0, if on { INK } else { MUTED }, Align::Left);
         if on {
-            c.fill((r.0, r.1 + r.3 - 4.0, c.label_width(t.title(), 32.0).min(r.2), 3.0), BRONZE);
+            c.fill_round((r.0, r.1 + r.3 - 4.0, c.label_width(t.title(), 32.0).min(r.2), 3.0), 1.5, INK);
         }
     }
     let platform = match crate::pcsettings::Platform::this() {
@@ -965,7 +1006,7 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
         crate::pcsettings::Platform::Linux => "Linux",
     };
     c.label(&format!("PriSm5 \u{00B7} {platform}"), (W - SIDE - 300.0, 24.0, 300.0, 32.0), 21.0, MUTED, Align::Right);
-    c.fill((SIDE, 72.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    c.fill((SIDE, 72.0, W - 2.0 * SIDE, 1.0), LINE);
     if p.tab == Tab::Quit {
         render_quit(p, &mut c, &geo);
         return (c.pixels, w, h, geo);
@@ -974,15 +1015,15 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
         let top = ROW_TOP + i as f32 * ROW_PITCH;
         let selected = p.top + i == p.sel;
         let changed = r.pending != r.value;
-        let (back, ink, dim) = if selected { (BRONZE, [12, 11, 10], [104, 92, 70]) } else { ([24, 23, 26], INK, [62, 58, 52]) };
-        c.fill((SIDE, top, W - 2.0 * SIDE, ROW_H), back);
+        let (back, ink, dim) = if selected { (ACCENT, INK, [120, 170, 225]) } else { (ROW, INK, [74, 80, 94]) };
+        c.fill_round((SIDE, top, W - 2.0 * SIDE, ROW_H), RADIUS, back);
         c.label(&r.label, (SIDE + 18.0, top, VALUE_X - SIDE - 30.0, ROW_H), 26.0, ink, Align::Left);
         let arrow_h = 22.0;
         let ay = top + (ROW_H - arrow_h) / 2.0;
         c.arrow((VALUE_X + 8.0, ay, ARROW_W, arrow_h), false, if r.can_step(-1) { ink } else { dim });
         c.arrow((VALUE_X + VALUE_W - 8.0 - ARROW_W, ay, ARROW_W, arrow_h), true, if r.can_step(1) { ink } else { dim });
         let value = if changed { format!("{} \u{2022}", r.text(r.pending)) } else { r.text(r.pending) };
-        let vcolor = if !changed { ink } else if selected { [96, 40, 0] } else { CHANGED };
+        let vcolor = if !changed { ink } else if selected { [255, 226, 160] } else { CHANGED };
         c.label(&value, (VALUE_X + 36.0, top, VALUE_W - 72.0, ROW_H), 26.0, vcolor, Align::Center);
     }
     if geo.scroll {
@@ -998,11 +1039,11 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     }
     // The selected setting's description.
     let desc_top = geo.desc_top();
-    c.fill((SIDE, desc_top - 8.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    c.fill((SIDE, desc_top - 8.0, W - 2.0 * SIDE, 1.0), LINE);
     if let Some(r) = p.rows.get(p.sel) {
         let max = W - 2.0 * SIDE - 8.0;
         for (i, line) in wrap(&r.tooltip, max, DESC_LINES, |t| c.label_width(t, 23.0)).iter().enumerate() {
-            c.label(line, (SIDE + 4.0, desc_top + i as f32 * DESC_LINE, max, DESC_LINE), 23.0, [206, 198, 182], Align::Left);
+            c.label(line, (SIDE + 4.0, desc_top + i as f32 * DESC_LINE, max, DESC_LINE), 23.0, TEXT, Align::Left);
         }
     }
     let pending = p.pending();
@@ -1011,21 +1052,20 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
         let what = if pending == 1 { "1 change not applied: {ok} or Enter applies it, {back} or Esc drops it.".to_string() } else { format!("{pending} changes not applied: {{ok}} or Enter applies them, {{back}} or Esc drops them.") };
         (what.replace("{ok}", ok).replace("{back}", back), CHANGED)
     } else {
-        (p.status.clone(), [170, 196, 150])
+        (p.status.clone(), GOOD)
     };
     c.label(&status, (SIDE + 4.0, geo.status_top(), W - 2.0 * SIDE - 8.0, STATUS_H), 21.0, scolor, Align::Left);
     let ft = geo.footer_top();
-    c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), LINE);
     let hint_w = geo.button(true).0 - SIDE - 16.0;
     for (i, line) in hints(p).iter().enumerate() {
-        c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, [168, 160, 146], Align::Left);
+        c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, HINT, Align::Left);
     }
     for (apply, text) in [(true, "Apply"), (false, "Close")] {
         let b = geo.button(apply);
         let lit = apply && pending > 0;
-        c.fill(b, if lit { BRONZE } else { [66, 61, 52] });
-        c.fill((b.0 + 2.0, b.1 + 2.0, b.2 - 4.0, b.3 - 4.0), if lit { BRONZE } else { [28, 27, 30] });
-        c.label(text, b, 23.0, if lit { [12, 11, 10] } else { INK }, Align::Center);
+        c.fill_round(b, b.3 / 2.0, if lit { ACCENT } else { BUTTON });
+        c.label(text, b, 23.0, INK, Align::Center);
     }
     (c.pixels, w, h, geo)
 }
@@ -1035,42 +1075,38 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
 #[cfg(unix)]
 fn render_quit(p: &Panel, c: &mut crate::platform::text::Canvas, geo: &Geometry) {
     use crate::platform::text::Align;
-    const BRONZE: [u8; 3] = [150, 134, 104];
-    const INK: [u8; 3] = [226, 216, 194];
-    const WARN: [u8; 3] = [236, 196, 110];
+    use look::*;
     let items = quit_items(launched_by_os());
     for (i, (label, _)) in items.iter().enumerate() {
         let top = ROW_TOP + i as f32 * ROW_PITCH;
         let selected = i == p.quit_sel;
-        let (back, ink) = if selected { (BRONZE, [12, 11, 10]) } else { ([24, 23, 26], INK) };
-        c.fill((SIDE, top, W - 2.0 * SIDE, ROW_H), back);
-        c.label(label, (SIDE + 18.0, top, W - 2.0 * SIDE - 36.0, ROW_H), 26.0, ink, Align::Left);
+        c.fill_round((SIDE, top, W - 2.0 * SIDE, ROW_H), RADIUS, if selected { ACCENT } else { ROW });
+        c.label(label, (SIDE + 18.0, top, W - 2.0 * SIDE - 36.0, ROW_H), 26.0, INK, Align::Left);
     }
     let desc_top = geo.desc_top();
-    c.fill((SIDE, desc_top - 8.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    c.fill((SIDE, desc_top - 8.0, W - 2.0 * SIDE, 1.0), LINE);
     let max = W - 2.0 * SIDE - 8.0;
     let (text, color) = if p.confirm {
         let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
-        (format!("Quit now? Progress since the game's last save is lost. {ok} or Enter quits, {back} or Esc goes back."), WARN)
+        (format!("Quit now? Progress since the game's last save is lost. {ok} or Enter quits, {back} or Esc goes back."), CHANGED)
     } else {
-        (items[p.quit_sel.min(QUIT_ITEMS - 1)].1.to_string(), [206, 198, 182])
+        (items[p.quit_sel.min(QUIT_ITEMS - 1)].1.to_string(), TEXT)
     };
     for (i, line) in wrap(&text, max, DESC_LINES, |t| c.label_width(t, 23.0)).iter().enumerate() {
         c.label(line, (SIDE + 4.0, desc_top + i as f32 * DESC_LINE, max, DESC_LINE), 23.0, color, Align::Left);
     }
     let ft = geo.footer_top();
-    c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), LINE);
     let hint_w = geo.button(true).0 - SIDE - 16.0;
     for (i, line) in hints(p).iter().enumerate() {
-        c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, [168, 160, 146], Align::Left);
+        c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, HINT, Align::Left);
     }
     let (ok_text, back_text) = if p.confirm { ("Quit", "Back") } else { ("Select", "Close") };
     for (apply, text) in [(true, ok_text), (false, back_text)] {
         let b = geo.button(apply);
         let lit = apply && p.confirm;
-        c.fill(b, if lit { BRONZE } else { [66, 61, 52] });
-        c.fill((b.0 + 2.0, b.1 + 2.0, b.2 - 4.0, b.3 - 4.0), if lit { BRONZE } else { [28, 27, 30] });
-        c.label(text, b, 23.0, if lit { [12, 11, 10] } else { INK }, Align::Center);
+        c.fill_round(b, b.3 / 2.0, if lit { ACCENT } else { BUTTON });
+        c.label(text, b, 23.0, INK, Align::Center);
     }
 }
 
@@ -1129,6 +1165,25 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
 
 #[cfg(test)]
 mod tests {
+    /// The PS / Guide button opens the panel on a tap's release; a hold (switching the
+    /// controller off) does not, and neither does a pad that went away while it was held.
+    #[test]
+    fn the_guide_button_toggles_on_a_tap_not_a_hold() {
+        use super::{GUIDE_BIT, GUIDE_TAP, guide_tapped};
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let mut down = None;
+        assert!(!guide_tapped(0, GUIDE_BIT, &mut down, t0), "down: nothing yet");
+        assert!(!guide_tapped(GUIDE_BIT, GUIDE_BIT, &mut down, ms(100)), "held");
+        assert!(guide_tapped(GUIDE_BIT, 0, &mut down, ms(200)), "a tap's release");
+        assert!(!guide_tapped(0, GUIDE_BIT, &mut down, ms(1000)));
+        assert!(!guide_tapped(GUIDE_BIT, 0, &mut down, ms(1000) + GUIDE_TAP), "a hold's release");
+        // Held, then the pad goes away (its polls stop) and comes back without the button.
+        assert!(!guide_tapped(0, GUIDE_BIT, &mut down, ms(5000)));
+        assert!(!guide_tapped(GUIDE_BIT, 0, &mut down, ms(15000)));
+        assert!(!guide_tapped(0, 0, &mut down, ms(15100)), "nothing held");
+    }
+
     use super::*;
 
     fn choice(key: &str, opts: &[&str], v: u32) -> Row {
