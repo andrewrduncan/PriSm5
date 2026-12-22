@@ -664,6 +664,9 @@ impl Queue {
             Engine::Compute { ring } => (drm::HW_IP_COMPUTE, ring),
         };
         // (The same check as every called IB: executable, inside the arena, sized.)
+        if bytes % 4 != 0 {
+            return Err(QueueError::Submit(format!("IB of {bytes} bytes is not whole dwords")));
+        }
         let target = self.arena.ib_target(at, bytes / 4).map_err(QueueError::Submit)?;
         let mut cib = drm::ChunkIb { va_start: target.va, ib_bytes: bytes as u32, ip_type, ring, ..Default::default() };
         let mut signal = drm::ChunkSyncobj { handle: self.syncobj, flags: 0, point: seq };
