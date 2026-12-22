@@ -516,8 +516,12 @@ fn run() -> Result<(), String> {
         crate::gpu::hal::init()?;
         shutdown(gpu::precompile::translation_corpus(out));
     }
-    gpu::precompile::translate_ahead();
-    gpu::precompile::pipelines_ahead();
+    // (Not in a preparation's compile step: it sets the address mode itself before translating,
+    // or prepares nothing; work started here could key programs before that, STEWARD 2026-12-22.)
+    if precompile.is_none() {
+        gpu::precompile::translate_ahead();
+        gpu::precompile::pipelines_ahead();
+    }
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());

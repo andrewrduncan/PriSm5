@@ -177,42 +177,86 @@ fn apply(a: rdna::translate::FixedAddresses, from: &str) {
 }
 
 /// Beside the kept opaque addresses, the device addresses a start resolved them to
-/// (`fixed-addresses-<uuid>.resolved`), with the opaque ones they came from: what a preparation
-/// translates with, as it makes no mirror of its own (ARCH-IR, VULKAN and STEWARD 2026-12-22: the
-/// opaque addresses are replay tokens, not the addresses).
+/// (`fixed-addresses-<uuid>.resolved`), with the device and driver and the opaque ones they came
+/// from: what a preparation translates with, as it makes no mirror of its own (ARCH-IR, VULKAN and
+/// STEWARD 2026-12-22: the opaque addresses are replay tokens, not the addresses).
 fn resolved_file() -> Option<PathBuf> {
-    file().map(|f| PathBuf::from(format!("{}.resolved", f.display())))
+    file().map(|f| f.with_extension("resolved"))
 }
 
-fn resolved_text(a: rdna::translate::FixedAddresses, tokens: &[Opaque; 3]) -> String {
-    format!("zero {:x}\ntable {:x}\nmirror {:x}\ntokens {}\n", a.zero, a.table, a.mirror, tokens.iter().map(|(m, b)| format!("{m:x}/{b:x}")).collect::<Vec<_>>().join(" "))
+/// The device and driver a record holds for, beside the cache uuid in its name.
+fn device_line() -> String {
+    let id = super::hal::identity();
+    let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} / driver {:x} / {uuid}", id.name, id.driver)
 }
 
-fn parse_resolved(text: &str) -> Option<(rdna::translate::FixedAddresses, [Opaque; 3])> {
-    let mut a = rdna::translate::FixedAddresses { zero: 0, table: 0, mirror: 0 };
-    let mut tokens = None;
+fn resolved_text(a: rdna::translate::FixedAddresses, tokens: &[Opaque; 3], device: &str) -> String {
+    let t: Vec<String> = tokens.iter().map(|(m, b)| format!("{m:x}/{b:x}")).collect();
+    format!("device {device}\nzero {:x}\ntable {:x}\nmirror {:x}\ntokens {}\n", a.zero, a.table, a.mirror, t.join(" "))
+}
+
+/// A record read strictly: every field there and well formed, or none.
+fn parse_resolved(text: &str) -> Option<(String, rdna::translate::FixedAddresses, [Opaque; 3])> {
+    let (mut device, mut zero, mut table, mut mirror, mut tokens) = (None, None, None, None, None);
+    let hex = |v: &str| u64::from_str_radix(v, 16).ok();
     for l in text.lines() {
         let (k, v) = l.split_once(' ')?;
         match k {
-            "zero" => a.zero = u64::from_str_radix(v, 16).ok()?,
-            "table" => a.table = u64::from_str_radix(v, 16).ok()?,
-            "mirror" => a.mirror = u64::from_str_radix(v, 16).ok()?,
+            "device" => device = Some(v.to_string()),
+            "zero" => zero = Some(hex(v)?),
+            "table" => table = Some(hex(v)?),
+            "mirror" => mirror = Some(hex(v)?),
             "tokens" => {
-                let mut t = [(0, 0); 3];
-                let words: Vec<&str> = v.split_whitespace().collect();
+                let words: Vec<&str> = v.split(' ').collect();
                 if words.len() != 3 {
                     return None;
                 }
+                let mut t = [(0, 0); 3];
                 for (o, w) in t.iter_mut().zip(words) {
                     let (m, b) = w.split_once('/')?;
-                    *o = (u64::from_str_radix(m, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
+                    *o = (hex(m)?, hex(b)?);
                 }
                 tokens = Some(t);
             }
-            _ => {}
+            _ => return None,
         }
     }
-    (a.zero != 0 && a.table != 0 && a.mirror != 0).then_some((a, tokens?))
+    let a = rdna::translate::FixedAddresses { zero: zero?, table: table?, mirror: mirror? };
+    (a.zero != 0 && a.table != 0 && a.mirror != 0).then_some((device?, a, tokens?))
+}
+
+/// The kept file read strictly (`parse` takes what it can for a start, which asks again; a
+/// preparation takes nothing it cannot read whole): three lines of two hex words each.
+fn parse_strict(text: &str) -> Option<[Opaque; 3]> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 3 {
+        return None;
+    }
+    let mut out = [(0, 0); 3];
+    for (o, l) in out.iter_mut().zip(lines) {
+        let w: Vec<&str> = l.split(' ').collect();
+        if w.len() != 2 {
+            return None;
+        }
+        *o = (u64::from_str_radix(w[0], 16).ok()?, u64::from_str_radix(w[1], 16).ok()?);
+    }
+    Some(out)
+}
+
+/// What a preparation takes from the kept file and the record (both texts) on `device`: the
+/// record's addresses, when it is of this device and driver and of the tokens kept now.
+fn restore_from(kept: Option<&str>, resolved: Option<&str>, device: &str) -> Result<rdna::translate::FixedAddresses, String> {
+    let play_first = "the game has not started on this device and driver since its addresses were recorded: play it once first";
+    let kept = parse_strict(kept.ok_or(play_first)?).ok_or("the kept fixed addresses cannot be read")?;
+    let (on, a, tokens) = parse_resolved(resolved.ok_or(play_first)?).ok_or("the record of the resolved fixed addresses cannot be read")?;
+    if on != device {
+        return Err(format!("the resolved fixed addresses are of {on}, not {device}: play it once first"));
+    }
+    if tokens != kept {
+        return Err("the game's last start on this device was given other addresses than those recorded with them: play it once first".into());
+    }
+    Ok(a)
 }
 
 fn keep_resolved(a: rdna::translate::FixedAddresses) {
@@ -220,11 +264,11 @@ fn keep_resolved(a: rdna::translate::FixedAddresses) {
     let Some(f) = resolved_file() else { return };
     // (Written only when it changed: its date tells the launcher the mode changed, `setup_core::
     // shaders::play_wants_preparing`.)
-    let text = resolved_text(a, &tokens);
+    let text = resolved_text(a, &tokens, &device_line());
     if std::fs::read_to_string(&f).is_ok_and(|t| t == text) {
         return;
     }
-    let tmp = f.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = f.with_extension(format!("resolved.{}.tmp", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &f)) {
         crate::warn!("gpu: fixed addresses: {}: {e}", f.display());
     }
@@ -260,16 +304,10 @@ fn restore_for_preparation() -> Result<(), String> {
         crate::info!("gpu: programs load their addresses (the device does not offer addresses asked for), as the game's do");
         return Ok(());
     }
-    let kept = file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse(&t));
-    let resolved = resolved_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| parse_resolved(&t));
-    match (kept, resolved) {
-        (Some(kept), Some((a, tokens))) if kept == tokens => {
-            apply(a, " (as the game's last start on this device resolved them)");
-            Ok(())
-        }
-        (Some(_), Some(_)) => Err("the game's last start on this device was given other addresses than those recorded with them".into()),
-        _ => Err("the game has not started on this device and driver since its addresses were recorded: play it once first".into()),
-    }
+    let read = |f: Option<PathBuf>| f.and_then(|f| std::fs::read_to_string(f).ok());
+    let a = restore_from(read(file()).as_deref(), read(resolved_file()).as_deref(), &device_line())?;
+    apply(a, " (as the game's last start on this device resolved them)");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -284,14 +322,68 @@ mod tests {
         assert_eq!(parse("12 zz\n\nff"), [(0x12, 0), (0, 0), (0xff, 0)]);
     }
 
+    const DEVICE: &str = "AMD Radeon 8060S Graphics (RADV STRIX_HALO) / driver 6802004 / af8e72e870b804eed3004620025917c1";
+    const A: rdna::translate::FixedAddresses = rdna::translate::FixedAddresses { zero: 0xffff_bfff_ffbc_0000, table: 0xffff_bfea_f300_0000, mirror: 0xffff_ffea_ffa0_0000 };
+    // (A memory token of 0 is legitimate: the mirror's, on RADV.)
+    const TOKENS: [Opaque; 3] = [(0xffff_bfff_ffbc_0000, 0xffff_bfff_ffbc_0000), (0xffff_bfea_f300_0000, 0xffff_bfea_f300_0000), (0, 0xffff_ffea_ffa0_0000)];
+
     #[test]
-    fn resolved_addresses_keep_their_tokens() {
-        let a = rdna::translate::FixedAddresses { zero: 0xffff_bfff_ffbc_0000, table: 0xffff_bfea_f300_0000, mirror: 0xffff_ffea_ffa0_0000 };
-        let tokens = [(0xffff_bfff_ffbc_0000, 0xffff_bfff_ffbc_0000), (0xffff_bfea_f300_0000, 0xffff_bfea_f300_0000), (0, 0xffff_ffea_ffa0_0000)];
-        let t = resolved_text(a, &tokens);
-        assert_eq!(parse_resolved(&t), Some((a, tokens)));
-        // (A record without its tokens, or with an address missing, is no record.)
-        assert_eq!(parse_resolved("zero 1\ntable 2\nmirror 3\n"), None);
-        assert_eq!(parse_resolved(&t.replace("mirror ffffffeaffa00000", "mirror 0")), None);
+    fn a_preparation_takes_only_a_whole_record_of_this_device_and_tokens() {
+        let kept = text(&TOKENS);
+        let rec = resolved_text(A, &TOKENS, DEVICE);
+        assert_eq!(parse_resolved(&rec), Some((DEVICE.to_string(), A, TOKENS)));
+        assert_eq!(restore_from(Some(&kept), Some(&rec), DEVICE), Ok(A));
+        // Missing either file: nothing.
+        assert!(restore_from(None, Some(&rec), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), None, DEVICE).is_err());
+        // Another device or driver.
+        assert!(restore_from(Some(&kept), Some(&rec), &DEVICE.replace("6802004", "6802005")).is_err());
+        // Stale: a later start was given other addresses (the kept tokens moved on).
+        let mut moved = TOKENS;
+        moved[1].1 += 0x1000;
+        assert!(restore_from(Some(&text(&moved)), Some(&rec), DEVICE).is_err());
+        // Malformed: a field missing, a word not hex, an address 0, a token cut short.
+        assert!(restore_from(Some(&kept), Some(&rec.replace("table ffffbfeaf3000000\n", "")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace("zero ffffbfffffbc0000", "zero x")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace("mirror ffffffeaffa00000", "mirror 0")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace(" 0/ffffffeaffa00000", " /ffffffeaffa00000")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept.replace("0 ffffffeaffa00000", "ffffffeaffa00000")), Some(&rec), DEVICE).is_err());
+        assert!(restore_from(Some(&kept.lines().take(2).map(|l| format!("{l}\n")).collect::<String>()), Some(&rec), DEVICE).is_err());
+    }
+
+    /// The game's start and a preparation, each in a process of its own (the translator's
+    /// addresses are set once a process): the same spec hashes the same, and without the
+    /// addresses (the bug of 2026-12-22) it does not.
+    #[test]
+    fn a_preparation_keys_programs_as_the_game_does() {
+        const CHILD: &str = "PRISM5_TEST_FIXEDVA_PATH";
+        let spec = || rdna::translate::Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
+        if let Ok(path) = std::env::var(CHILD) {
+            match path.as_str() {
+                // (`init_inner`'s end, its addresses resolved by the device.)
+                "game" => apply(A, ""),
+                "preparation" => apply(restore_from(Some(&text(&TOKENS)), Some(&resolved_text(A, &TOKENS, DEVICE)), DEVICE).unwrap(), " (restored)"),
+                _ => {}
+            }
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec().hash(&mut h);
+            println!("spec-hash={:016x}", h.finish());
+            return;
+        }
+        let hash = |path: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["a_preparation_keys_programs_as_the_game_does", "--nocapture"]).env(CHILD, path);
+            for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',') {
+                cmd.env_remove(key);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{path}: {log}");
+            log.lines().find_map(|l| l.split_once("spec-hash=").map(|(_, h)| h.to_owned())).unwrap_or_else(|| panic!("{path}: {log}"))
+        };
+        let (game, preparation, none) = (hash("game"), hash("preparation"), hash("none"));
+        assert_eq!(game, preparation);
+        assert_ne!(game, none);
     }
 }
