@@ -71,7 +71,7 @@ impl NativeImagePool {
     /// Try only inside the contiguous guest read guard, after retiring prior
     /// writers. None keeps the plan intact for the CPU path and its full hash.
     pub fn try_gpu_upload(
-        &self, vm: &crate::vm::VmManager, plan: &mut Option<LinearImagePlan>, guest: &[u8],
+        &self, vm: &crate::vm::VmManager, plan: &mut Option<LinearImagePlan>, guest: &[u8], before_read: impl FnOnce(),
     ) -> Result<Option<Arc<NativeImage>>, String> {
         use super::detile::{Axes, Converter};
         static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -94,10 +94,11 @@ impl NativeImagePool {
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
         let buffer = crate::queue::GpuBuf::new(&self.device, p.size(), false, false)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
+        before_read();
         if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
             return Ok(None);
         }
-        Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation) })))
+        Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into() })))
     }
 
     /// Record a successful submission while the caller still owns its image.
