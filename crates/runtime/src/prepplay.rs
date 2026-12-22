@@ -164,6 +164,9 @@ pub const EXIT_UNWRITABLE: i32 = 16;
 /// by its part's fifth level, its allocations refused and the part hung), and how many levels a
 /// card holds depends on it and on the other programs beside the game.
 pub const EXIT_CONTINUE: i32 = 17;
+/// A preparation's compile step cannot have the address mode the game's next start will have
+/// (`fixedva::init_for_preparation`): nothing was prepared; the game is played first.
+pub const EXIT_NO_ADDRESSES: i32 = 18;
 /// The progress file and the driver's last text for it (`Play::write_progress`).
 static PROGRESS: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 
