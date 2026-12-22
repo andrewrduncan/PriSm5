@@ -1196,8 +1196,8 @@ s_endpgm
         if self.logging_dumped() {
             for &base in render_targets.iter().filter(|&&base| native_table::dumped(base)) {
                 let code = |at: usize| u64::from(sh(at)) << 8 | u64::from(sh(at + 1) & 255) << 40;
-                eprintln!("native draw onto {base:#x}: es {:#x} ps {:#x} count {count} x {instances} indirect {} blend0 {:#x} mask {target_mask:#x} into shadow {}\n  {}",
-                    code(ES.0), code(PS.0), indirect.is_some(), read(0x28780), !into_shadows.is_empty(), LAST_PS.with(|l| l.borrow().clone()));
+                eprintln!("native draw onto {base:#x}: es {:#x} ps {:#x} count {count} x {instances} blend0 {:#x} mask {target_mask:#x} into shadow {}\n  {}",
+                    code(ES.0), code(PS.0), read(0x28780), !into_shadows.is_empty(), LAST_PS.with(|l| l.borrow().clone()));
             }
         }
         if let Some(va) = *TARGET_LOG.get_or_init(|| (std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))

@@ -2392,6 +2392,8 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
 /// exactly as it samples the same blocks decoded to RGBA8 on the CPU (the shadow's existing
 /// path). BC7 and BC1 at 64x64 (texel centres) and 40x40 (padded rows), point sampled by a
 /// guest compute program through the host image table, both arms on this GPU.
+/// (R2 07:28Z: BC7 is exact, and so are BC1's endpoint colours, alpha and transparent texels.
+/// The hardware's rounding of BC1's interpolated colours may differ by 2/255.)
 /// Rig: `DS_NATIVE_ACO=<bridge> gpu --ignored --exact gfx12_linear_bc_samples_as_decoded`.
 #[test]
 #[ignore = "GPU: GFX1201 only (the rig), compute ring, serialize under the GPU locks"]
@@ -2426,8 +2428,8 @@ fn gfx12_linear_bc_samples_as_decoded() {
         let m = size - 1;
         [0x1000_0000, (format << 20) | ((m & 3) << 30), (m >> 2) | (m << 14), 0x9000_0fac, 0, 0, 0, 0]
     };
-    let cases = [(181u32, "BC7", 0.0f32, 64u32), (169, "BC1", 1.0 / 255.0, 64), (181, "BC7", 0.0, 40), (169, "BC1", 1.0 / 255.0, 40)];
-    for (format, _, _, size) in cases {
+    let cases = [(181u32, "BC7", 64u32), (169, "BC1", 64), (181, "BC7", 40), (169, "BC1", 40)];
+    for (format, _, size) in cases {
         let texture = GuestTexture::decode(words(format, size));
         let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, true).unwrap();
         let decoded = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, false).unwrap();
@@ -2474,7 +2476,8 @@ fn gfx12_linear_bc_samples_as_decoded() {
         let bytes = unsafe { std::slice::from_raw_parts(output.cpu, 64 * 64 * 16) };
         bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     };
-    for (format, name, tolerance, size) in cases {
+    let mut failed = Vec::new();
+    for (format, name, size) in cases {
         // Guest T#: one mip, linear (sw 0), the format and size given.
         let texture = GuestTexture::decode(words(format, size));
         let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, true).unwrap();
@@ -2494,14 +2497,37 @@ fn gfx12_linear_bc_samples_as_decoded() {
         let kept_image = kept.upload(&dev, &guest_bytes).unwrap();
         let decoded_image = decoded.upload(&dev, &guest_bytes).unwrap();
         let (a, b) = (sample(kept_image.descriptor()), sample(decoded_image.descriptor()));
-        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        let differ = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > tolerance + 1e-6).count();
+        // Whether a sampled texel is one of BC1's interpolated colours.
+        let pitch = guest_bytes.len() / (size as usize / 4);
+        let interpolated = |pixel: usize| {
+            let texel = |k: usize| (2 * k + 1) * size as usize / 128;
+            let (x, y) = (texel(pixel % 64), texel(pixel / 64));
+            let block = &guest_bytes[y / 4 * pitch + x / 4 * 8..][..8];
+            let four = u16::from_le_bytes([block[0], block[1]]) > u16::from_le_bytes([block[2], block[3]]);
+            let index = block[4 + y % 4] >> (2 * (x % 4)) & 3;
+            format == 169 && (index == 2 || index == 3 && four)
+        };
+        let (mut exact, mut near, mut wrong, mut worst) = (0, 0, 0, 0.0f32);
+        for (channel, (x, y)) in a.iter().zip(&b).enumerate() {
+            let off = (x - y).abs();
+            worst = worst.max(off);
+            let allowed = if channel % 4 < 3 && interpolated(channel / 4) { 2.0 / 255.0 } else { 0.0 };
+            if off <= 1e-6 { exact += 1 } else if off <= allowed + 1e-6 { near += 1 } else {
+                wrong += 1;
+                if wrong <= 4 {
+                    eprintln!("  pixel {},{} channel {}: kept {} decoded {} interpolated {}", channel / 4 % 64, channel / 256, channel % 4, x * 255.0, y * 255.0, interpolated(channel / 4));
+                }
+            }
+        }
         let lit = b.iter().filter(|v| **v != 0.0).count();
-        eprintln!("{name} {size}x{size} linear blocks vs decoded RGBA8: {differ} of 16384 channels differ beyond {tolerance}, worst {worst}, {lit} channels nonzero");
+        eprintln!("{name} {size}x{size} linear blocks vs decoded RGBA8: {exact} exact, {near} interpolated within 2/255, {wrong} wrong, worst {}/255, {lit} channels nonzero", worst * 255.0);
         assert!(lit > 4096, "{name}: the decoded arm sampled nothing");
-        assert_eq!(differ, 0, "{name}: kept blocks sample differently");
+        if wrong != 0 {
+            failed.push(format!("{name} {size}x{size}: {wrong}"));
+        }
         drop((kept_image, decoded_image));
     }
+    assert!(failed.is_empty(), "kept blocks sample differently: {failed:?}");
     eprintln!("gfx12 linear BC sampling: PASS");
 }
 
