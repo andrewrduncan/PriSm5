@@ -2509,10 +2509,12 @@ pub(super) fn import_missed(a: u64) -> Missed {
 /// a valid import window there is mapped into the table again (its entries may have been
 /// cleared). Returns the bytes imported, the windows mapped again, and whether nothing was found.
 pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
+    note_table_read(start, end);
     let (mut bytes, mut remapped, mut found) = (0u64, 0u64, false);
     let mut a = start;
     while a < end {
         if let Some((s, e, _, buf, _)) = window_buffer_of(a) {
+            super::pagetable::note_window_met(a);
             super::pagetable::map(s, e - s, hal::buffer_address(buf));
             remapped += 1;
             found = true;
@@ -2546,6 +2548,52 @@ pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
         }
     }
     (bytes, remapped, !found)
+}
+
+/// Guest ranges shaders were found reading through the guest page table (`page_in_range`), merged.
+/// Such reads leave no use stamp on their windows (`note_window_use` is the bindings'), so the
+/// idle trim (`DS_IMPORT_TRIM`) dropped them again and again: 2,820 windows, 72 GiB, in a run of
+/// Ratchet & Clank whose ray trees then read as zeros each time (2026-12-22).
+static TABLE_READS: parking_lot::RwLock<Vec<(u64, u64)>> = parking_lot::RwLock::new(Vec::new());
+
+fn note_table_read(start: u64, end: u64) {
+    let mut g = TABLE_READS.write();
+    merge_range(&mut g, start, end);
+}
+
+/// Adds [start, end) to sorted, disjoint `v`, merging what it touches.
+fn merge_range(v: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    let i = v.partition_point(|r| r.1 < start);
+    let mut j = i;
+    let (mut s, mut e) = (start, end);
+    while j < v.len() && v[j].0 <= e {
+        s = s.min(v[j].0);
+        e = e.max(v[j].1);
+        j += 1;
+    }
+    v.splice(i..j, [(s, e)]);
+}
+
+fn table_read(start: u64, end: u64) -> bool {
+    let g = TABLE_READS.read();
+    let i = g.partition_point(|r| r.1 <= start);
+    i < g.len() && g[i].0 < end
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_read_through_the_table_merge() {
+    let mut v = Vec::new();
+    merge_range(&mut v, 0x10, 0x20);
+    merge_range(&mut v, 0x40, 0x50);
+    assert_eq!(v, vec![(0x10, 0x20), (0x40, 0x50)]);
+    merge_range(&mut v, 0x20, 0x40);
+    assert_eq!(v, vec![(0x10, 0x50)]);
+    merge_range(&mut v, 0x60, 0x70);
+    merge_range(&mut v, 0x5, 0x8);
+    assert_eq!(v, vec![(0x5, 0x8), (0x10, 0x50), (0x60, 0x70)]);
+    merge_range(&mut v, 0x0, 0x100);
+    assert_eq!(v, vec![(0x0, 0x100)]);
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -4015,7 +4063,9 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
-    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
+    // (Not trimmed for idleness: windows shaders read through the guest page table, which leaves
+    // no use stamp, `table_read`. Short of memory they go as others do.)
+    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b) && !(trimming && table_read(s.start, s.end));
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
     let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {

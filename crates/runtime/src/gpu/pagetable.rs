@@ -446,12 +446,14 @@ pub fn map(guest: u64, len: u64, dev: u64) {
 }
 
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
+#[track_caller]
 pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
     let Some((first, n, _)) = pages(guest, len) else { return };
+    note_clear(first, n);
     let mut p = PENDING.lock();
     p.push(Run::table(first, n, 0));
     not_mirrored(first, n);
@@ -463,9 +465,15 @@ pub fn unmap(guest: u64, len: u64) {
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
+#[track_caller]
 pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
+    }
+    if len > 0 {
+        if let Some((first, n, _)) = pages(guest, len) {
+            note_clear(first, n);
+        }
     }
     // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
     let mut l = LEAVES.lock();
@@ -1028,6 +1036,84 @@ pub fn page_in_line() -> String {
     let v: Vec<u64> = PAGED_IN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (n, last) = misses();
     format!("    guest page table misses: {n} reads (last {last:#x}); missed regions paged in: {} (256 KiB each), {} MiB imported, {} windows mapped again, {} regions with nothing to import (unmapped, reserved or no access)\n", v[0], v[1] >> 20, v[2], v[3])
+}
+
+/// The last clears of entries (`unmap`, `repoint`): [first page, end page) and the flip, with the
+/// source line that asked (`#[track_caller]`), the newest last; for `cleared_by`.
+static CLEARS: Mutex<std::collections::VecDeque<(u64, u64, u64, &'static std::panic::Location<'static>)>> = Mutex::new(std::collections::VecDeque::new());
+const CLEARS_KEPT: usize = 16384;
+
+/// Clears by source line: [calls, pages].
+static CLEAR_SITES: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+#[track_caller]
+fn note_clear(first: u64, n: u64) {
+    let at = std::panic::Location::caller();
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    {
+        let mut c = CLEARS.lock();
+        if c.len() >= CLEARS_KEPT {
+            c.pop_front();
+        }
+        c.push_back((first, first + n, flip, at));
+    }
+    let mut s = CLEAR_SITES.lock();
+    match s.iter_mut().find(|x| std::ptr::eq(x.0, at)) {
+        Some(x) => {
+            x.1 += 1;
+            x.2 += n;
+        }
+        None => s.push((at, 1, n)),
+    }
+}
+
+/// Valid windows page-in met over missed pages (`note_window_met`): their entry there present
+/// (the miss read by a batch from before a map, or no miss), absent with the last clear by source
+/// line, or absent with no clear kept over it (never mapped into the table, or cleared long ago).
+static MET: Mutex<(u64, Vec<(String, u64)>, u64, u64)> = Mutex::new((0, Vec::new(), 0, 0));
+
+/// Page-in met a listed, valid window over missed guest page `guest`.
+pub(super) fn note_window_met(guest: u64) {
+    if !(PT_BASE..PT_END).contains(&guest) {
+        return;
+    }
+    let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
+    let entry = ENTRIES.try_lock().and_then(|e| e.get(page as usize).copied());
+    let mut m = MET.lock();
+    match entry {
+        None => {
+            m.3 += 1;
+            return;
+        }
+        Some(e) if e != 0 => {
+            m.0 += 1;
+            return;
+        }
+        _ => {}
+    }
+    let by = CLEARS.lock().iter().rev().find(|c| c.0 <= page && page < c.1).map(|c| (c.3, c.2));
+    match by {
+        Some((at, flip)) => {
+            let key = format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line());
+            let ago = super::FRAMES.load(Ordering::Relaxed).saturating_sub(flip);
+            if m.1.iter().map(|x| x.1).sum::<u64>() < 16 {
+                crate::info!("gpu: guest page table: page-in met a valid window without its entry at {guest:#x}; last cleared by {key}, {ago} flips ago");
+            }
+            match m.1.iter_mut().find(|x| x.0 == key) {
+                Some(x) => x.1 += 1,
+                None => m.1.push((key, 1)),
+            }
+        }
+        None => m.2 += 1,
+    }
+}
+
+/// The status line's clear causes (`note_clear`, `note_window_met`).
+pub fn clears_line() -> String {
+    let sites: Vec<String> = CLEAR_SITES.lock().iter().map(|(at, calls, pages)| format!("{}:{} {calls}x/{pages}p", at.file().rsplit('/').next().unwrap_or(""), at.line())).collect();
+    let m = MET.lock();
+    let by: Vec<String> = m.1.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    format!("    guest page table clears by caller: {}; valid windows page-in met: entry there {}, absent and last cleared by [{}], absent with no clear kept {}, not looked at (entries busy) {}\n", sites.join(", "), m.0, by.join(", "), m.2, m.3)
 }
 
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
