@@ -165,6 +165,11 @@ impl NativeHost for Host {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn shadow_scan(&self, va: u64, len: u64, token: Option<u64>) -> Option<(u64, bool)> {
+        crate::platform::write_watch::shadow_scan(va, len, token)
+    }
+
     fn copy_guest_bytes_sparse(&self, va: u64, len: u64) -> Option<Vec<u8>> {
         let end = va.checked_add(len)?;
         let size = usize::try_from(len).ok()?;

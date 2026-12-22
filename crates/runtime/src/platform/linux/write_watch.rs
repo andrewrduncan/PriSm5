@@ -108,7 +108,7 @@ fn unlocked_scan() -> bool {
 }
 
 /// `take` with the kernel scans outside the watch mutex (`Watch::plan`, `scan_fd`).
-fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
+fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, require_full: bool) -> Option<()> {
     if size == 0 { return Some(()); }
     let (lo, hi) = (base & !(PAGE-1), base.checked_add(size)?.checked_next_multiple_of(PAGE)?);
     if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END { return None; }
@@ -135,6 +135,12 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
             if let Err(e) = w.plan(lo, hi, parts, dirty) {
                 w.mark_dirty(lo, hi-lo);
                 if STATS[5].fetch_add(1, Relaxed) < 8 { crate::warn!("Linux async write watch: {lo:#x}..{hi:#x}: {e}"); }
+                return None;
+            }
+            // plan skips uncommitted regions. A shadow must be able to observe
+            // every page on every scan, including after a failed registration.
+            if require_full && !fully_scanned(lo, hi, parts) {
+                w.mark_dirty(lo, hi-lo);
                 return None;
             }
             (w.pagemap_fd(), lock_ns, w.gauges())
@@ -176,8 +182,102 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
     })
 }
 
+// plan emits non-overlapping committed parts in descending order.
+fn fully_scanned(lo: u64, hi: u64, parts: &[(u64, u64)]) -> bool {
+    let mut end = hi;
+    for &(a, b) in parts {
+        if b != end || a >= b { return false; }
+        end = a;
+    }
+    end == lo
+}
+
+// A scan resets whole pages. A token can therefore be used only once, for
+// exactly the same span, provided no overlapping take consumed its dirty bits.
+// Ordinary takes can run concurrently. A shadow never waits for one.
+#[derive(Default)]
+struct ShadowScans {
+    next: u64,
+    epoch: u64,
+    spans: Vec<(u64, u64, u64)>,
+}
+
+impl ShadowScans {
+    fn begin(&mut self, token: Option<u64>, lo: u64, hi: u64, epoch: u64) -> bool {
+        if self.epoch != epoch {
+            self.spans.clear();
+            self.epoch = epoch;
+        }
+        let mut hit = false;
+        self.spans.retain(|&(id, a, b)| {
+            hit |= Some(id) == token && a == lo && b == hi;
+            b <= lo || hi <= a
+        });
+        hit
+    }
+
+    fn arm(&mut self, lo: u64, hi: u64) -> u64 {
+        if self.spans.len() >= 1024 { self.spans.clear(); }
+        self.next += 1;
+        self.spans.push((self.next, lo, hi));
+        self.next
+    }
+}
+
+static SHADOW_SCANS: Mutex<ShadowScans> = Mutex::new(
+    ShadowScans { next: 0, epoch: 0, spans: Vec::new() },
+);
+// Do not hold a new lock across normal takes, which may already hold a
+// mapping guard. Reject a proof if a foreign take is active or starts
+// during the scan, including failed and partially completed takes.
+static OTHER_TAKES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TAKES: AtomicU64 = AtomicU64::new(0);
+struct OtherTake;
+impl Drop for OtherTake {
+    fn drop(&mut self) {
+        ACTIVE_TAKES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn shadow_scan(base: u64, size: u64, token: Option<u64>) -> Option<(u64, bool)> {
+    if !enabled() || !unlocked_scan() || size == 0 { return None; }
+    let lo = base & !(PAGE - 1);
+    let hi = base.checked_add(size)?.checked_next_multiple_of(PAGE)?;
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut scans = SHADOW_SCANS.try_lock()?;
+    let epoch = OTHER_TAKES.load(SeqCst);
+    if ACTIVE_TAKES.load(SeqCst) != 0 { return None; }
+    let prior = scans.begin(token, lo, hi, epoch);
+    let mut pages = Vec::new();
+    take_unlocked(base, size, &mut pages, true)?;
+    if OTHER_TAKES.load(SeqCst) != epoch { return None; }
+    Some((scans.arm(lo, hi), prior && pages.is_empty()))
+}
+
+#[test]
+fn native_shadow_scans_require_full_coverage_and_exclusive_dirty_bits() {
+    let mut s = ShadowScans::default();
+    assert!(fully_scanned(0, 3*PAGE, &[(PAGE, 3*PAGE), (0, PAGE)]));
+    assert!(!fully_scanned(0, 3*PAGE, &[]));
+    assert!(!fully_scanned(0, 3*PAGE, &[(2*PAGE, 3*PAGE), (0, PAGE)]));
+    let old = s.arm(0, 3*PAGE);
+    // Another view consumes a shared page. Even if its scan then fails
+    // on an unarmable page, a later write cannot reuse the old token.
+    assert!(!s.begin(None, PAGE, 2*PAGE, 0));
+    assert!(!s.begin(Some(old), 0, 3*PAGE, 0));
+    let current = s.arm(0, PAGE);
+    assert!(!s.begin(None, PAGE, 2*PAGE, 0));
+    assert!(s.begin(Some(current), 0, PAGE, 0));
+    assert!(!s.begin(Some(current), 0, PAGE, 0));
+    let previous = s.arm(0, PAGE);
+    assert!(!s.begin(Some(previous), 0, PAGE, 1));
+}
+
 pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
-    if unlocked_scan() { return take_unlocked(base, size, out); }
+    ACTIVE_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _other = OtherTake;
+    OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if unlocked_scan() { return take_unlocked(base, size, out, false); }
     if size == 0 { return Some(()); }
     let (lo, hi) = (base & !(PAGE-1), base.checked_add(size)?.checked_next_multiple_of(PAGE)?);
     if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END { return None; }
@@ -216,6 +316,7 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
 
 /// Called under the memory manager's exclusive mapping guard, after its OS operation.
 pub fn remapped(base: u64, size: u64) {
+    OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(Some(w)) = WATCH.get() { w.lock().forget(base & !(PAGE-1), base.saturating_add(size).next_multiple_of(PAGE)); }
 }
 

@@ -28,12 +28,46 @@ thread_local! {
 /// next use, after that write completes.
 const STALE: u64 = u64::MAX;
 
+// Mapping changes can introduce an alias even outside the sampled VA. Invalidate
+// all proofs without taking the image-table lock under the guest mapping lock.
+static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn mapping_changed() {
+    MAP_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Clone)]
+struct ShadowWatch {
+    range: std::ops::Range<u64>,
+    epoch: u64,
+    token: u64,
+    hashed: u64,
+}
+
+impl ShadowWatch {
+    fn valid(&self, range: &std::ops::Range<u64>, epoch: u64, generation: u64) -> bool {
+        // A CPU watch does not see unreported GPU stores. Keep a periodic
+        // full comparison as a backstop in addition to known write barriers.
+        self.range == *range && self.epoch == epoch && generation.saturating_sub(self.hashed) < 32
+    }
+}
+
+#[test]
+fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
+    let w = ShadowWatch { range: 0x1040..0x2800, epoch: 1, token: 42, hashed: 3 };
+    assert!(w.valid(&w.range, 1, 7));
+    assert!(!w.valid(&w.range, 2, 7));
+    assert!(!w.valid(&(0x1040..0x2801), 1, 7));
+    assert!(!w.valid(&w.range, 1, 35));
+}
+
 #[derive(Default)]
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
     /// Per exact T#: its shadow, the guest bytes' hash it was uploaded from, and the flip it
     /// was last checked in (checked again once per flip).
     images: HashMap<[u32; 8], (Arc<NativeImage>, u64, u64)>,
+    watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
     pool: Option<Arc<NativeImagePool>>,
@@ -394,6 +428,8 @@ impl NativeBackend {
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
+        let TableState { images, watches, .. } = &mut *t;
+        watches.retain(|key, _| images.contains_key(key));
         if t.tables.len() > 4096 {
             t.tables.clear();
         }
@@ -847,6 +883,38 @@ impl NativeBackend {
         self.finish_writing(others, "overlapping view");
         self.wait_writing(range.start, range.end);
         super::time("shadow: overlap write-back", t_wb.elapsed());
+        // Only skip the old periodic full hash after an armed, exclusive,
+        // unchanged watch. Known GPU/host invalidations (STALE) still force
+        // a read. The VM check and scan must run outside the table lock.
+        static WATCH: OnceLock<bool> = OnceLock::new();
+        let epoch = MAP_EPOCH.load(Ordering::Acquire);
+        let len = range.end - range.start;
+        let mut arm = None;
+        if self.gfx.is_gfx12() && len >= 65536
+            && *WATCH.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() != Ok("0"))
+        {
+            let start = Instant::now();
+            let prior = self.table.lock().unwrap().watches.remove(&words)
+                .filter(|w| w.valid(&range, epoch, generation));
+            if self.queues.vm().unaliased(range.start, len)
+                && let Some((token, clean)) = self.host.shadow_scan(range.start, len, prior.as_ref().map(|w| w.token))
+            {
+                if clean && let (Some(old), Some((image, hash))) = (prior, &known) {
+                    let mut t = self.table.lock().unwrap();
+                    if let Some((current, current_hash, checked)) = t.images.get_mut(&words)
+                        && *checked != STALE && Arc::ptr_eq(current, image) && current_hash == hash
+                        && epoch == MAP_EPOCH.load(Ordering::Acquire)
+                    {
+                        *checked = generation;
+                        t.watches.insert(words, ShadowWatch { token, ..old });
+                        super::time("shadow: clean watch hit", start.elapsed());
+                        return Ok(image.clone());
+                    }
+                }
+                arm = Some(ShadowWatch { range: range.clone(), epoch, token, hashed: generation });
+            }
+            super::time(if arm.is_some() { "shadow: watch dirty or cold" } else { "shadow: watch unavailable" }, start.elapsed());
+        }
         let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
@@ -910,6 +978,10 @@ impl NativeBackend {
             t.stats[3] += 1;
             t.stats[4] += timing[1];
             t.stats[5] += timing[2];
+        }
+        t.watches.remove(&words);
+        if contiguous && let Some(watch) = arm && epoch == MAP_EPOCH.load(Ordering::Acquire) {
+            t.watches.insert(words, watch);
         }
         t.images.insert(words, (image.clone(), hash, generation));
         Ok(image)

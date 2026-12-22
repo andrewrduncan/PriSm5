@@ -93,6 +93,9 @@ pub trait NativeHost: Send + Sync {
     fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         f(None)
     }
+    /// Return a new CPU write-watch token and whether the prior token proves the
+    /// entire range clean. Unsupported hosts keep hashing on every refresh.
+    fn shadow_scan(&self, _va: u64, _len: u64, _token: Option<u64>) -> Option<(u64, bool)> { None }
     /// A copy of guest bytes `[va, va + len)` with unreadable pages (reserved, not yet
     /// committed: partly resident streamed textures) as zeros; None if nothing is readable.
     fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
@@ -1572,6 +1575,7 @@ impl Backend for NativeBackend {
     }
 
     fn mapped(&self, ev: &MapEvent<'_>) {
+        native_table::mapping_changed();
         let Some((b, off)) = ev.backing else { return };
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
@@ -1579,6 +1583,7 @@ impl Backend for NativeBackend {
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
+        native_table::mapping_changed();
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
         let r = ev.mapping.range;
