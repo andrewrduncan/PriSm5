@@ -6365,7 +6365,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // and answer (Wolverine's draws: whether hidden pixels run the program; MAIN 14:30Z).
     if spec.stage == translate::Stage::Fragment && trace_early() {
         let mem = translate::writes_memory(&insts);
-        let answer = early_answer(out.writes_depth, spec.early_tests, spec.early_ok, mem);
+        let answer = early_answer(out.writes_depth, spec.depth_side, spec.early_tests, spec.early_ok, mem);
         static SEEN: Mutex<Option<std::collections::HashSet<(u64, &'static str)>>> = Mutex::new(None);
         if SEEN.lock().get_or_insert_with(Default::default).insert((addr, answer)) {
             crate::info!("depth tests: pixel shader {addr:#x}: {answer}");
@@ -8330,9 +8330,14 @@ fn trace_early() -> bool {
 
 /// Where a pixel program's depth and stencil tests run, as `translate` declares it: early (before
 /// the program, hidden pixels skip it) or late, with the reason.
-fn early_answer(exports_depth: bool, early_tests: bool, early_ok: bool, writes_memory: bool) -> &'static str {
+fn early_answer(exports_depth: bool, side: translate::DepthSide, early_tests: bool, early_ok: bool, writes_memory: bool) -> &'static str {
+    // (A promised side, CONSERVATIVE_Z_EXPORT, lets the card keep its coarse test: `depth_side`.)
     match (exports_depth, early_tests, early_ok, writes_memory) {
-        (true, _, _, _) => "late: exports depth",
+        (true, ..) => match side {
+            translate::DepthSide::Any => "late: exports depth, no side promised",
+            translate::DepthSide::Less => "late: exports depth, promised at or below (coarse test kept)",
+            translate::DepthSide::Greater => "late: exports depth, promised at or above (coarse test kept)",
+        },
         (false, true, _, _) => "early: the title asks for it",
         (false, false, true, false) => "early: the title's state allows it",
         (false, false, true, true) => "late: writes memory",
@@ -8345,10 +8350,13 @@ mod early_answer_tests {
     use super::early_answer;
     #[test]
     fn each_reason() {
-        assert_eq!(early_answer(true, true, true, false), "late: exports depth");
-        assert_eq!(early_answer(false, true, false, true), "early: the title asks for it");
-        assert_eq!(early_answer(false, false, true, false), "early: the title's state allows it");
-        assert_eq!(early_answer(false, false, true, true), "late: writes memory");
-        assert!(early_answer(false, false, false, false).starts_with("late by declaration"));
+        use rdna::translate::DepthSide::{Any, Greater, Less};
+        assert_eq!(early_answer(true, Any, true, true, false), "late: exports depth, no side promised");
+        assert!(early_answer(true, Less, false, false, false).contains("at or below"));
+        assert!(early_answer(true, Greater, false, false, false).contains("at or above"));
+        assert_eq!(early_answer(false, Less, true, false, true), "early: the title asks for it");
+        assert_eq!(early_answer(false, Any, false, true, false), "early: the title's state allows it");
+        assert_eq!(early_answer(false, Any, false, true, true), "late: writes memory");
+        assert!(early_answer(false, Any, false, false, false).starts_with("late by declaration"));
     }
 }
