@@ -44,6 +44,7 @@ mod table_recipes;
 mod draw;
 mod colour_dcc;
 mod depth;
+mod page_owner;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
 struct PreparedWait {
