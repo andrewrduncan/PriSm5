@@ -429,6 +429,11 @@ fn note_ps_storage_writes(views: &[(usize, [u32; 8], bool)]) {
     }
 }
 
+/// A non-display stage that loads descriptors from memory without a proof of those loads.
+fn memory_loads_unproved(display: bool, plan: &StagePlan) -> bool {
+    !display && plan.loads_memory && plan.scalar_loads.is_none()
+}
+
 fn ps_storage_enabled() -> bool {
     static PS_STORAGE: OnceLock<bool> = OnceLock::new();
     *PS_STORAGE.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_STORAGE").as_deref() == Ok("1"))
@@ -509,7 +514,9 @@ impl StagePlan {
         let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
         let code = rdna::decode_words(words).map_err(|e| e.0)?;
         let mut buffer_ends = Vec::new();
-        let scalar_loads = if launch.host == NativeGfx::Gfx12 && ps_storage_enabled() {
+        // (CODEX 07:01: the load proof on every GFX12 draw, storage on or off: a vertex
+        // stage whose descriptor is loaded from memory keeps its known ranges.)
+        let scalar_loads = if launch.host == NativeGfx::Gfx12 {
             buffer_ends.resize(plan.resources().resources.len(), 0);
             storage_draw_loads(plan.resources(), &code, &mut buffer_ends)
         } else {
@@ -987,6 +994,7 @@ impl NativeBackend {
         let target_mask = read(0x28238) & shader_mask;
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut rendered_shadows = Vec::new();
+        let mut into_shadows = Vec::new();
         let mut render_targets = Vec::new();
         let mut unbound_colours = Vec::new();
         let array = array_cb::ArrayCb::find(&read, target_mask)
@@ -1006,16 +1014,15 @@ impl NativeBackend {
                     // table) is rendered there, as on GFX11: a blend adds to the compute's result,
                     // and the shadow's readers see the draw. The private backing is then outdated,
                     // so samplers take the shadow too. (Without such a shadow: the private backing.)
+                    // (Its write is a shader write published after encoding, as an array colour's,
+                    // not a raw guest write: that would write the shadow back and leave it
+                    // clean before this draw runs. MEM/R2 07:16.)
                     if !crate::watchdog::diag_off("colour-into-shadow")
-                        && let Some(image) = self.written_shadow_at(base)
+                        && let Some(image) = self.latest_written_shadow(base)
                         && let Some(va) = image.linear_colour_va(width, height, bytes)
                     {
-                        super::time("draw: colour rendered into its shadow", Duration::ZERO);
-                        let size = u64::from(width) * u64::from(height) * bytes;
-                        self.invalidate_gfx12_colours(base, base + size);
-                        super::native_table::PENDING.with(|p| p.borrow_mut().push(super::native_table::Keep::Image(image, true)));
                         render_targets.push(base);
-                        spans.writes.as_mut().unwrap().push((base, size));
+                        into_shadows.push(image);
                         return Some(ColorTarget { va, width, height, layout });
                     }
                     if self.graphics.gfx12_colours.lock().unwrap().get(&key).is_some_and(|c| !c.rendered) {
@@ -1182,6 +1189,10 @@ s_endpgm
         if let Some(image) = array_image {
             self.publish_array_colour(image);
         }
+        for image in into_shadows {
+            super::time("draw: colour rendered into its shadow", Duration::ZERO);
+            self.publish_array_colour(image);
+        }
         if let Some(table) = &ps.table {
             note_ps_storage_writes(&table.views);
         }
@@ -1272,7 +1283,7 @@ s_endpgm
         } else { None };
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                if (plan.pixel_writes_memory && storage.is_none()) || (!display && plan.loads_memory && !ps_storage_enabled()) {
+                if (plan.pixel_writes_memory && storage.is_none()) || memory_loads_unproved(display, &plan) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
@@ -2499,6 +2510,25 @@ mod stage_plan_tests {
         assert_eq!(check(0xfa00_0030), Some((1, 0x50)));
         assert_eq!(check(0xfa00_0031), None);
         assert_eq!(check(0x0c00_0030), None); // s6 offset
+    }
+
+    /// CODEX 07:01: a vertex stage whose V# is loaded from memory (s_load_dwordx4 through a
+    /// user-data pointer) has a proved scalar load with the storage switch off.
+    #[test]
+    fn a_descriptor_loaded_from_memory_is_a_proved_read_with_storage_off() {
+        assert!(!ps_storage_enabled());
+        let mut a = rdna::asm::Asm::new();
+        a.mubuf("buffer_load_dword", 1, 0, 3, rdna::asm::Src::I(0), 0, true, false);
+        a.end();
+        // (NGG user data starts at s8.) s_load_dwordx4 s[12:15], s[8:9], 0x0; then
+        // buffer_load_dword v1, v0, s[12:15].
+        let mut words = vec![0xf408_0304, 0xfa00_0000];
+        words.extend(a.words());
+        let launch = GraphicsLaunch { stage: GraphicsStage::Primitive, ..launch() };
+        let plan = StagePlan::new(&words, launch).unwrap();
+        assert!(plan.loads_memory, "the gate this test is for");
+        assert_eq!(plan.scalar_loads.as_ref().map(Vec::len), Some(1), "the descriptor load is proved");
+        assert!(!memory_loads_unproved(false, &plan), "a vertex stage keeps its known ranges");
     }
 
     #[test]
