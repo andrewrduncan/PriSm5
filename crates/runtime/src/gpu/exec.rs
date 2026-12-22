@@ -3859,13 +3859,11 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     }
 }
 
-/// Frees the dma-buf chunks kept without a window for long enough, or `all` of them (memory is
-/// short; until a call without it none is kept either); their bytes.
+/// Frees the dma-buf chunks kept without a window for long enough, or `all` of them; their bytes.
 fn free_unused_chunks(all: bool) -> u64 {
     #[cfg(all(target_os = "linux", gpu_vulkan))]
     if let Some(c) = super::vk::try_ctx() {
         use super::vk::FreeTracked;
-        super::vk::hostmem::dmabuf::set_memory_short(all);
         let (chunks, bytes) = super::vk::hostmem::dmabuf::unused_chunks(all);
         for m in chunks {
             // SAFETY: unlisted, and no window (so no buffer or batch) uses it since its last one was freed.
@@ -3896,7 +3894,10 @@ fn give_back_guest() {
             }
             *l = Some(std::time::Instant::now());
         }
-        if crate::sections::want_back() {
+        use super::vk::hostmem::dmabuf::{Short, set_memory_short};
+        let wanted = crate::sections::want_back();
+        set_memory_short(Short::WantedBack, wanted);
+        if wanted {
             free_unused_chunks(true);
             super::vk::hostmem::dmabuf::give_back(64 << 20);
         }
@@ -3945,7 +3946,10 @@ fn evict_cold_imports() {
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
     let (room, target, urgent) = host_margins(budget);
     // (The chunks no window uses first: all of them when the heap runs short.)
-    let used = used.saturating_sub(free_unused_chunks(used.saturating_add(room) > budget));
+    let near = used.saturating_add(room) > budget;
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    super::vk::hostmem::dmabuf::set_memory_short(super::vk::hostmem::dmabuf::Short::Heap, near);
+    let used = used.saturating_sub(free_unused_chunks(near));
     let short = used.saturating_add(room) > budget;
     let trim = import_trim_flips();
     let trimming = !short && over_count == 0 && trim != 0;

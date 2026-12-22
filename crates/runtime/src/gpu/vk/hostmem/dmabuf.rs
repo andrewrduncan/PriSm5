@@ -194,17 +194,23 @@ struct Chunks {
 const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 fn keep_bytes() -> u64 {
     static K: OnceLock<u64> = OnceLock::new();
-    if MEMORY_SHORT.load(Ordering::Acquire) {
+    if MEMORY_SHORT.iter().any(|s| s.load(Ordering::Acquire)) {
         return 0;
     }
     *K.get_or_init(|| std::env::var("DS_DMABUF_KEEP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20)
 }
 
-/// Memory is short (the pass that drops cold imports found the heap near its budget, or released
-/// memory is wanted back): no chunk is kept, what that pass drops leaves the heap at once.
-static MEMORY_SHORT: AtomicBool = AtomicBool::new(false);
-pub fn set_memory_short(short: bool) {
-    MEMORY_SHORT.store(short, Ordering::Release);
+/// Memory is short, each said and taken back by its own pass: the heap near its budget
+/// (`exec::evict_cold_imports`), released memory wanted back (`exec::give_back_guest`). Meanwhile no
+/// chunk is kept: what those passes drop leaves the heap at once.
+#[derive(Clone, Copy)]
+pub enum Short {
+    Heap,
+    WantedBack,
+}
+static MEMORY_SHORT: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+pub fn set_memory_short(which: Short, short: bool) {
+    MEMORY_SHORT[which as usize].store(short, Ordering::Release);
 }
 
 impl Chunks {
@@ -573,9 +579,10 @@ fn a_chunk_without_windows_is_kept_for_the_next_one() {
     assert_eq!(c.release(1, 0, at(34)), None, "nothing kept: the caller frees it");
     assert!(c.by_key.is_empty() && c.by_mem.is_empty() && c.idle.is_empty());
     // While memory is short nothing is kept.
-    set_memory_short(true);
-    assert_eq!(keep_bytes(), 0);
-    set_memory_short(false);
+    set_memory_short(Short::WantedBack, true);
+    set_memory_short(Short::Heap, false);
+    assert_eq!(keep_bytes(), 0, "one pass does not take back what the other said");
+    set_memory_short(Short::WantedBack, false);
 }
 
 // --- Sparse windows ---------------------------------------------------------------------------
