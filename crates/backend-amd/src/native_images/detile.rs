@@ -1,5 +1,5 @@
 //! Full, contiguous shadow uploads. Layout::offset already accounts for the
-//! guest or host pipe equation. Factor it into two small lookup tables rather
+//! guest or host pipe equation. Factor it into small axis lookup tables rather
 //! than reading one guest element per output texel on the CPU.
 use super::{GuestLayout, LinearImagePlan};
 use crate::{
@@ -13,9 +13,10 @@ use crate::{
 use std::{sync::Arc, time::Duration};
 
 // s0:1 source, s2:3 destination, s4:5 tables, s6 width, s7 row bytes,
-// s8 block mask, s9 Y table byte offset, s10:11 workgroup X/Y.
-const RSRC2: u32 = (10 << 1) | (3 << 7);
-const TABLE_BYTES: u64 = 2 * 16384 * 4;
+// s8 block mask, s9:10 Y/Z table byte offsets, s11 host slice stride,
+// s12:14 workgroup X/Y/Z. Z addresses array slices, never volume depth.
+const RSRC2: u32 = (12 << 1) | (7 << 7);
+const TABLE_BYTES: u64 = (2 * 16384 + 8192) * 4;
 
 fn shader(shift: u32) -> String {
     let (load, store, v) = match shift {
@@ -27,25 +28,34 @@ fn shader(shift: u32) -> String {
         _ => unreachable!(),
     };
     format!("\
-s_lshl_b32 s12, s10, 6
-v_add_nc_u32 v0, s12, v0
+s_lshl_b32 s15, s12, 6
+v_add_nc_u32 v0, s15, v0
 v_cmpx_gt_u32_e32 s6, v0
-s_mul_i32 s12, s11, s7
-s_lshl_b32 s13, s11, 2
-s_add_u32 s13, s13, s9
-v_mov_b32_e32 v1, s13
+s_lshl_b32 s15, s13, 2
+s_add_u32 s15, s15, s9
+v_mov_b32_e32 v1, s15
+s_lshl_b32 s15, s14, 2
+s_add_u32 s15, s15, s10
+v_mov_b32_e32 v4, s15
 v_lshlrev_b32 v2, 2, v0
 global_load_dword v1, v1, s[4:5]
 global_load_dword v2, v2, s[4:5]
+global_load_dword v4, v4, s[4:5]
+s_mul_i32 s15, s13, s7
+s_mul_i32 s16, s14, s11
+s_add_u32 s15, s15, s16
 v_lshlrev_b32 v0, {shift}, v0
-v_add_nc_u32 v0, s12, v0
+v_add_nc_u32 v0, s15, v0
 s_waitcnt vmcnt(0)
 v_xor_b32 v3, v1, v2
+v_xor_b32 v3, v3, v4
 v_and_b32 v1, s8, v1
 v_and_b32 v2, s8, v2
-s_not_b32 s14, s8
-v_and_b32 v3, s14, v3
+v_and_b32 v4, s8, v4
+s_not_b32 s15, s8
+v_and_b32 v3, s15, v3
 v_add_nc_u32 v1, v1, v2
+v_add_nc_u32 v1, v1, v4
 v_or_b32 v1, v1, v3
 global_load_{load} {v}, v1, s[0:1]
 s_waitcnt vmcnt(0)
@@ -58,6 +68,8 @@ pub(super) struct Axes {
     width: u32,
     height: u32,
     pitch: u32,
+    layers: u32,
+    stride: u32,
     shift: u32,
     mask: u32,
     offsets: Vec<u32>,
@@ -65,24 +77,30 @@ pub(super) struct Axes {
 
 impl Axes {
     pub(super) fn new(plan: &LinearImagePlan) -> Option<Self> {
-        let GuestLayout::Planes(layout, 1) = &plan.guest.layout else { return None };
+        let GuestLayout::Planes(layout, layers) = &plan.guest.layout else { return None };
         let [m] = layout.mips.as_slice() else { return None };
-        let (width, height) = (m.width, m.height);
+        let (width, height, layers) = (m.width, m.height, *layers);
+        let stride = u32::try_from(plan.layout.slice_size).ok()?;
         let pitch = u32::try_from(plan.host.row_pitch).ok()?;
         let shift = plan.guest.element_bytes.trailing_zeros();
-        if plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || plan.layers != 1
+        if plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || layers != plan.layers
+            || !(1..=8192).contains(&layers)
             || width == 0 || height == 0 || width > 16384 || height > 16384
-            || plan.size() > u32::MAX.into() || layout.slice_size > u32::MAX.into()
-            || pitch < width << shift || u64::from(pitch) * u64::from(height) > plan.size()
+            || plan.size() > u32::MAX.into() || layout.size(layers) > u32::MAX.into()
+            || pitch < width << shift || u64::from(pitch) * u64::from(height) > u64::from(stride)
         {
             return None;
         }
         // Block indices add (including non-power-of-two pitches). Within
-        // each block the X and Y bit contributions combine by XOR.
+        // each block the X, Y and slice bit contributions combine by XOR.
         let mask = u32::MAX << layout.block_log2;
+        if layout.slice_size & u64::from(!mask) != 0 {
+            return None;
+        }
         let offsets = (0..width).map(|x| layout.offset(0, 0, x, 0) as u32)
-            .chain((0..height).map(|y| layout.offset(0, 0, 0, y) as u32)).collect();
-        Some(Self { width, height, pitch, shift, mask, offsets })
+            .chain((0..height).map(|y| layout.offset(0, 0, 0, y) as u32))
+            .chain((0..layers).map(|z| layout.offset(0, z, 0, 0) as u32)).collect();
+        Some(Self { width, height, pitch, layers, stride, shift, mask, offsets })
     }
 }
 
@@ -127,24 +145,29 @@ impl Converter {
         let height = a.height as usize;
         // SAFETY: fresh output allocation, before submission, sized by the plan.
         let out = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, buffer.size as usize) };
-        if used < pitch {
-            for row in out[..pitch * height].chunks_exact_mut(pitch) {
-                row[used..].fill(0);
+        let stride = a.stride as usize;
+        let slices = stride * a.layers as usize;
+        for slice in out[..slices].chunks_exact_mut(stride) {
+            if used < pitch {
+                for row in slice[..pitch * height].chunks_exact_mut(pitch) {
+                    row[used..].fill(0);
+                }
             }
+            slice[pitch * height..].fill(0);
         }
-        out[pitch * height..].fill(0);
+        out[slices..].fill(0);
         let offsets: Vec<_> = a.offsets.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.tables.write(0, &offsets);
         let table = self.tables.va;
-        let mut ib = Ib::new(gfx.is_gfx12());
+        let mut ib = Ib::for_ring(gfx.is_gfx12(), true);
         ib.acquire_inv();
         ib.dispatch(&Dispatch {
             code_va: self.code.va + u64::from(a.shift) * 4096,
             rsrc1: self.vgprs[a.shift as usize] | (0xc0 << 12) | (1 << 25),
             rsrc2: RSRC2, rsrc3: 0, tmpring: 0, initiator: 1,
-            threads: [64, 1, 1], groups: [a.width.div_ceil(64), a.height, 1],
+            threads: [64, 1, 1], groups: [a.width.div_ceil(64), a.height, a.layers],
             user: vec![src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32,
-                table as u32, (table >> 32) as u32, a.width, a.pitch, a.mask, a.width * 4],
+                table as u32, (table >> 32) as u32, a.width, a.pitch, a.mask, a.width * 4, (a.width + a.height) * 4, a.stride],
         });
         ib.release(table + TABLE_BYTES, Some(1), false, true);
         let reserved = self.queue.reserve(&mut ib).map_err(|e| format!("detile reserve: {e:?}"))?;
@@ -173,27 +196,35 @@ mod tests {
     use super::*;
     use crate::native_images::{GuestTexture, Gfx11Swizzle};
 
-    fn plan(gfx: GfxLevel, format: u32, sw: u32, host: bool) -> LinearImagePlan {
+    fn plan(gfx: GfxLevel, format: u32, sw: u32, host: bool, layers: u32) -> LinearImagePlan {
         let (w, h) = (513u32, 277u32);
         let words = [0x0400_0000, (format << 20) | ((w - 1) << 30),
-            ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (sw << 20) | 0xfac, 0, 0, 0, 0];
+            ((w - 1) >> 2) | ((h - 1) << 14), (if layers == 1 { 9 } else { 13 } << 28) | (sw << 20) | 0xfac, layers - 1, 0, 0, 0];
         LinearImagePlan::new_with(gfx, GuestTexture::decode(words), Some(4),
             host.then(|| Gfx11Swizzle::from_gb_addr_config(0x343).unwrap())).unwrap()
+    }
+
+    fn cases() -> impl Iterator<Item = (u32, bool, u32)> {
+        [(0, false), (9, false), (27, false), (27, true)].into_iter()
+            .flat_map(|(sw, host)| [1, 3].map(|layers| (sw, host, layers)))
     }
 
     #[test]
     fn upload_axes_match_every_element() {
         for format in [1, 14, 56, 71, 77] {
-            for (sw, host) in [(0, false), (9, false), (27, false), (27, true)] {
-                let p = plan(GfxLevel::Gfx11_5, format, sw, host);
+            for (sw, host, layers) in cases() {
+                let p = plan(GfxLevel::Gfx11_5, format, sw, host, layers);
                 let a = Axes::new(&p).unwrap();
                 let GuestLayout::Planes(layout, _) = &p.guest.layout else { unreachable!() };
-                for y in 0..a.height {
-                    for x in 0..a.width {
-                        let (u, v) = (a.offsets[x as usize], a.offsets[(a.width + y) as usize]);
-                        let actual = ((u & a.mask) + (v & a.mask)) | ((u ^ v) & !a.mask);
-                        assert_eq!(u64::from(actual), layout.offset(0, 0, x, y));
-                        assert!(u64::from(actual) + (1 << a.shift) <= layout.slice_size);
+                for z in 0..a.layers {
+                    let w = a.offsets[(a.width + a.height + z) as usize];
+                    for y in 0..a.height {
+                        for x in 0..a.width {
+                            let (u, v) = (a.offsets[x as usize], a.offsets[(a.width + y) as usize]);
+                            let actual = ((u & a.mask) + (v & a.mask) + (w & a.mask)) | ((u ^ v ^ w) & !a.mask);
+                            assert_eq!(u64::from(actual), layout.offset(0, z, x, y));
+                            assert!(u64::from(actual) + (1 << a.shift) <= layout.size(layers));
+                        }
                     }
                 }
             }
@@ -207,8 +238,8 @@ mod tests {
         let gfx = dev.info.gfx.unwrap();
         let mut converter = Converter::new(&dev).unwrap();
         for format in [1, 14, 56, 71, 77] {
-            for (sw, host) in [(0, false), (9, false), (27, false), (27, true)] {
-                let p = plan(gfx, format, sw, host);
+            for (sw, host, layers) in cases() {
+                let p = plan(gfx, format, sw, host, layers);
                 let a = Axes::new(&p).unwrap();
                 let n = p.guest_range().end - p.guest_range().start;
                 let src = GpuBuf::new(&dev, n, false, false).unwrap();
@@ -222,7 +253,7 @@ mod tests {
                 assert!(converter.run(gfx, &a, src.va, &dst, None).unwrap());
                 dst.read(0, &mut got);
                 let bad = got.iter().zip(&expected).position(|(x, y)| x != y);
-                assert_eq!(bad, None, "format {format} sw {sw} host {host}");
+                assert_eq!(bad, None, "format {format} sw {sw} host {host} layers {layers}");
                 assert!(dev.new_fault().is_none());
             }
         }
