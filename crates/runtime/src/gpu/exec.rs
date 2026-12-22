@@ -9640,7 +9640,9 @@ const OP_CP_WRITES_WAITED: usize = 13;
 const OP_IMAGE_RELOADS: usize = 14;
 const OP_BLOCK_COPIES: usize = 15;
 const OP_DEPTH_COPIES: usize = 16;
-const OPS: usize = 17;
+/// Clears the GPU decides on (`clear_on_gpu`), whether it makes them or not.
+const OP_GPU_CLEARS: usize = 17;
+const OPS: usize = 18;
 
 fn ops_line(ops: &[u64; OPS]) -> String {
     let kib = |b: u64| b.div_ceil(1024);
@@ -9669,7 +9671,7 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     if ops[OP_FAST_CLEARS] > 0 {
         parts.push(format!("{} fast clears", ops[OP_FAST_CLEARS]));
     }
-    for (op, what) in [(OP_IMAGE_RELOADS, "image reloads"), (OP_BLOCK_COPIES, "block copies"), (OP_DEPTH_COPIES, "depth copies")] {
+    for (op, what) in [(OP_IMAGE_RELOADS, "image reloads"), (OP_BLOCK_COPIES, "block copies"), (OP_DEPTH_COPIES, "depth copies"), (OP_GPU_CLEARS, "clears the GPU decides")] {
         if ops[op] > 0 {
             parts.push(format!("{} {what}", ops[op]));
         }
@@ -12690,7 +12692,8 @@ static WB_SIZES: Mutex<([[u64; 4]; 7], [f64; 9])> = Mutex::new(([[0; 4]; 7], [0.
 
 /// What a segment without commands recorded (its operation counts' change).
 fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
-    const KINDS: [(usize, &str); 13] = [
+    const KINDS: [(usize, &str); 14] = [
+        (OP_GPU_CLEARS, "clears the GPU decides"),
         (OP_IMAGE_RELOADS, "image reloads"),
         (OP_BLOCK_COPIES, "block copies"),
         (OP_DEPTH_COPIES, "depth copies"),
@@ -21160,6 +21163,10 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        // (The profile's segments: the reload's time is not the clears'.)
+        if seg_stamps() {
+            self.barrier();
+        }
         let cmd = hal::Cmd::raw(self.cmd());
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
@@ -21179,7 +21186,17 @@ impl Exec {
                 cmd.end_conditional();
             }
         }
+        self.ops[OP_GPU_CLEARS] += list.len() as u64;
         self.barrier();
+        if profiling() {
+            for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
+                for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
+                    let k = &g.key;
+                    let what = format!("clear {:#x} {}x{} {:?} code {:#x}, by {}", k.base, k.width, k.height, k.format, c.1, self.name);
+                    super::images::gate_probe(self.cmd(), buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64), &what);
+                }
+            }
+        }
         // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));

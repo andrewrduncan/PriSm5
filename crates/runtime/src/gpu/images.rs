@@ -6503,9 +6503,9 @@ const GATE_UNANSWERED: u32 = u32::MAX;
 
 static GATE_PROBE: parking_lot::Mutex<Option<GateProbes>> = parking_lot::Mutex::new(None);
 
-/// `DS_PROFILE_GPU=1`: what gate `gb` opened is copied out, for `gates_line` to say how many
-/// reloads really stored something.
-fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, what: &str) {
+/// `DS_PROFILE_GPU=1`: the word at `at` of gate `gb` (0: it stayed closed) is copied out, for
+/// `gates_line` to say how many reloads, and clears, really stored something.
+pub(crate) fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, at: u64, what: &str) {
     if what.is_empty() {
         return;
     }
@@ -6519,7 +6519,7 @@ fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, what: &str) {
     let c = hal::Cmd::raw(cmd);
     let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     c.barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[m], &[]);
-    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: 4 * rdna::kernels::GATE_OPEN_AT as u64, dst_offset: 4 * i as u64, size: 4 }]);
+    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: at, dst_offset: 4 * i as u64, size: 4 }]);
 }
 
 /// The gated reloads by image and user, those that stored something first.
@@ -6533,7 +6533,7 @@ fn gates_line() -> String {
     v.sort_by_key(|(_, c)| std::cmp::Reverse((c[1], c[0])));
     let total = v.iter().fold([0; 2], |a, (_, c)| [a[0] + c[0], a[1] + c[1]]);
     let list: String = v.iter().take(40).map(|(k, c)| format!("      {} stored, {} left out: {k}\n", c[1], c[0])).collect();
-    format!("    reloads asked of the GPU: {} stored, {} left out (no page written, or a clear follows), {} not followed\n{list}", total[1], total[0], p.skipped)
+    format!("    reloads and clears asked of the GPU: {} stored, {} left out (no page written, or a clear follows), {} not followed\n{list}", total[1], total[0], p.skipped)
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -6631,7 +6631,7 @@ impl GpuReload {
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE | hal::Access::MEMORY_READ);
             c.barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[m], &[]);
         }
-        gate_probe(cmd, gb, &self.what);
+        gate_probe(cmd, gb, 4 * GATE_OPEN_AT as u64, &self.what);
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 
