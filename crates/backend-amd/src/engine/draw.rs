@@ -1031,11 +1031,11 @@ s_endpgm
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        // Off by default: with 2D-array pixel inputs admitted, the gfx1201 graphics ring stops in
-        // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
-        // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
+        // 2D-array pixel inputs: on by default. R1 (the gfx1201 ring stopping at logo_intro with
+        // them admitted) was the geometry engine wedged by a primitive shader's second wave
+        // (858d445e): every later end-of-pipe event then never landed. =0 refuses them.
         static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
-        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() == Ok("1"));
+        let ps_arrays = *PS_ARRAYS.get_or_init(|| ps_arrays_admitted(std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").ok().as_deref()));
         let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
             && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
@@ -1127,6 +1127,11 @@ fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics:
     };
     let (width, height) = texture.dimensions();
     Some(((texture.base(), width, height, bytes), format))
+}
+
+/// Whether GFX12 pixel shaders may sample 2D arrays through the host table (the switch's value).
+fn ps_arrays_admitted(switch: Option<&str>) -> bool {
+    switch != Some("0")
 }
 
 /// Admit a 2D-array sample when the table can produce matching guest and host
@@ -1496,6 +1501,14 @@ mod target_tests {
 #[cfg(test)]
 mod gfx12_draw_tests {
     use super::*;
+
+    /// R1 closed by 858d445e: 2D-array pixel inputs are admitted unless the switch is 0.
+    #[test]
+    fn gfx12_ps_arrays_are_admitted_unless_switched_off() {
+        assert!(ps_arrays_admitted(None));
+        assert!(ps_arrays_admitted(Some("1")));
+        assert!(!ps_arrays_admitted(Some("0")));
+    }
 
     #[test]
     fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
