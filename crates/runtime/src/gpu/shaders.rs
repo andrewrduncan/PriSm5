@@ -4363,20 +4363,16 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         if let Some(p) = ps_full_take(slot, addr, tkey, &user) {
             // (`DS_PS_PARTIAL=2`: one taken with other user words, compared with a full one.)
             if PARTIAL_USED.with(|u| u.replace(false)) && ps_partial() == 2 {
+                // (The full one is used, failed or not.)
                 let mut s = spec.clone();
                 s.resources.clear();
-                if let Ok(full) = prepare_stage(addr, insts.clone(), code_hash, &user, &mut s, id, tkey) {
-                    PREP_KEPT.with(|k| k.borrow_mut().take());
-                    partial_stat(4, 1);
-                    let diffs = lean::differences(&p, &full);
-                    if !diffs.is_empty() && PARTIAL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                        crate::warn!("partial preparation check: pixel {addr:#x}: taken with other user words, differs from the full one in {}", diffs.join(", "));
-                    }
-                    spec_vecs_back(spec);
-                    spec_vecs_back(s);
-                    prep_lap_end();
-                    return Ok(full);
-                }
+                let full = prepare_stage(addr, insts.clone(), code_hash, &user, &mut s, id, tkey);
+                PREP_KEPT.with(|k| k.borrow_mut().take());
+                partial_note_check(addr, "taken with other user words", &partial_check(&Ok(p), &full, lean::differences));
+                spec_vecs_back(spec);
+                spec_vecs_back(s);
+                prep_lap_end();
+                return full;
             }
             spec_vecs_back(spec);
             prep_lap_end();
@@ -4397,19 +4393,14 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         let mut s = spec.clone();
         s.resources.clear();
         let full = prepare_stage(addr, insts, code_hash, &user, &mut s, id, tkey);
-        if let (Ok(a), Ok(b)) = (&r, &full) {
-            partial_stat(4, 1);
-            let diffs = lean::differences(a, b);
-            if !diffs.is_empty() && PARTIAL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                crate::warn!("partial preparation check: pixel {addr:#x}: differs from the full one in {}", diffs.join(", "));
-            }
+        partial_note_check(addr, "resources kept", &partial_check(&r, &full, lean::differences));
+        // (The full one is used, failed or not; what it kept goes with it.)
+        if full.is_err() {
+            drop(kept);
+            PREP_KEPT.with(|k| k.borrow_mut().take());
         }
-        if full.is_ok() {
-            spec_vecs_back(std::mem::replace(&mut spec, s));
-            r = full;
-        } else {
-            PREP_KEPT.with(|k| *k.borrow_mut() = kept);
-        }
+        spec_vecs_back(std::mem::replace(&mut spec, s));
+        r = full;
     }
     if cache {
         if let Ok(p) = &r {
@@ -4685,6 +4676,26 @@ fn ps_full_find(ways: &[Option<&PsFullKey>], key: &PsFullKey) -> Result<usize, u
     Err(why)
 }
 
+/// `DS_PS_PARTIAL=2`: how a partial preparation `partial` differs from the full one `full`,
+/// failures included (empty: the same).
+fn partial_check<T, E: std::fmt::Display>(partial: &Result<T, E>, full: &Result<T, E>, differences: impl Fn(&T, &T) -> Vec<String>) -> Vec<String> {
+    match (partial, full) {
+        (Ok(a), Ok(b)) => differences(a, b),
+        (Ok(_), Err(e)) => vec![format!("the full one failed ({e}) where the partial one did not")],
+        (Err(e), Ok(_)) => vec![format!("the partial one failed ({e}) where the full one did not")],
+        (Err(a), Err(b)) if a.to_string() == b.to_string() => Vec::new(),
+        (Err(a), Err(b)) => vec![format!("both failed, differently ({a} / {b})")],
+    }
+}
+
+/// Counts a check (`partial_check`'s answer) and its mismatches, the first 40 logged.
+fn partial_note_check(addr: u64, how: &str, diffs: &[String]) {
+    partial_stat(4, 1);
+    if !diffs.is_empty() && PARTIAL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        crate::warn!("partial preparation check: pixel {addr:#x}: {how}, differs from the full one in {}", diffs.join(", "));
+    }
+}
+
 fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<Prepared> {
     let t0 = crate::hostarch::cycles();
     let key = PsFullKey::now(addr, tkey, user);
@@ -4692,6 +4703,9 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
         ps_full_census(&key);
     }
     let base = slot * PS_FULL_WAYS;
+    // (Taken with other user words: counted and told to the caller only once its words and
+    // depth views have held, below.)
+    let mut partial_taken = false;
     let found = PS_FULL.with(|c| {
         let c = c.borrow();
         let ways: [Option<&PsFullKey>; PS_FULL_WAYS] = std::array::from_fn(|i| c.get(base + i).and_then(|e| e.as_ref()).map(|e| &e.key));
@@ -4705,8 +4719,7 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
             (0..PS_FULL_WAYS)
                 .find(|&i| ps_partial_parts() & 1 != 0 && c.get(base + i).and_then(|e| e.as_ref()).is_some_and(|e| e.key.same_stage(&key) && differs_only_outside(e.deps, &e.key.user, &key.user)))
                 .map(|i| {
-                    partial_stat(7, 1);
-                    PARTIAL_USED.with(|u| u.set(true));
+                    partial_taken = true;
                     let mut p = c[base + i].as_ref().map(|e| e.p.clone());
                     if let Some(p) = &mut p {
                         p.user = UserData::new(user);
@@ -4769,6 +4782,10 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
             e.used = tmpl_tick();
         }
     });
+    if partial_taken {
+        partial_stat(7, 1);
+        PARTIAL_USED.with(|u| u.set(true));
+    }
     ps_full_stat(0, 1);
     ps_full_stat(7, crate::hostarch::cycles().wrapping_sub(t0));
     Some(p)
@@ -4863,6 +4880,19 @@ fn words_match(reads: &[(u64, u64)], words: &[u32], now: &mut Vec<u32>, readable
 
 #[cfg(test)]
 mod ps_partial_tests {
+    #[test]
+    fn a_check_counts_a_failure_on_either_side_as_a_mismatch() {
+        let same = |a: &u32, b: &u32| if a == b { Vec::new() } else { vec![format!("{a} vs {b}")] };
+        let ok = |v: u32| -> Result<u32, String> { Ok(v) };
+        let err = |e: &str| -> Result<u32, String> { Err(e.to_string()) };
+        assert!(super::partial_check(&ok(1), &ok(1), same).is_empty());
+        assert_eq!(super::partial_check(&ok(1), &ok(2), same), vec!["1 vs 2".to_string()]);
+        assert_eq!(super::partial_check(&ok(1), &err("no table"), same).len(), 1);
+        assert_eq!(super::partial_check(&err("no table"), &ok(1), same).len(), 1);
+        assert!(super::partial_check(&err("x"), &err("x"), same).is_empty());
+        assert_eq!(super::partial_check(&err("x"), &err("y"), same).len(), 1);
+    }
+
     use super::res_user_deps;
     use rdna::analysis::{BufLoad, Expr, Plan, Prov, Ptr, RecordWord, ResKind, Resource, ScalarLoad, Shared};
 
