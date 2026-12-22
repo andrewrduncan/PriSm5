@@ -784,13 +784,18 @@ fn scalar_buffer_offset_aligned(code: &[Inst], load: &Inst) -> bool {
 fn scalar_vsharp_shim(code: &[Inst], i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::{Asm, Src::{I, L, S}};
     let source = i.smem_sbase();
+    // A register offset not proved dword-aligned: the guest's scalar loads ignore an address's
+    // two low bits, RDNA4's do not, so the load goes through a copy with them cleared.
+    let align_offset = !scalar_buffer_offset_aligned(code, i);
     if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
-        || !scalar_buffer_offset_aligned(code, i)
+        || align_offset && !scalar_offset_alignable(i)
         || source % 4 != 0 || source + 4 > OP_VCC_LO
     {
         return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
     }
-    free &= !(1u128 << i.smem_soffset());
+    if i.smem_soffset() < 128 {
+        free &= !(1u128 << i.smem_soffset());
+    }
     let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for scalar V# shim", i.pc));
     let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
@@ -808,10 +813,23 @@ fn scalar_vsharp_shim(code: &[Inst], i: &Inst, mut free: u128, byte_stride: bool
     }
     a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!((0xff << 12) | (0xf << 24))));
     a.sop2("s_or_b32", descriptor + 3, S(descriptor + 3), L(20 << 12));
+    let mut w1 = i.w1;
+    if align_offset {
+        let offset = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+        a.sop2("s_and_b32", offset, S(i.smem_soffset()), L(!3));
+        w1 = (w1 & !(0x7f << 25)) | u32::from(offset) << 25;
+    }
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
     let mut words = a.words();
-    words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), i.w1]);
+    words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), w1]);
     Ok(words)
+}
+
+/// A scalar buffer load whose offset `scalar_buffer_offset_aligned` cannot prove aligned, but
+/// which the GFX12 shim can align as the guest's hardware does: a nonnegative dword-aligned
+/// immediate and an SGPR (or VCC) register offset.
+pub(crate) fn scalar_offset_alignable(load: &Inst) -> bool {
+    load.smem_offset() >= 0 && load.smem_offset() % 4 == 0 && load.smem_soffset() <= OP_VCC_LO + 1
 }
 
 /// Runs `shim` with an aligned block of 8 borrowed SGPRs as its scratch (none being dead at
@@ -1725,6 +1743,33 @@ mod tests {
             0x9308_ff05, 160, 0x8686_0600, 0xf42c_020c, 0x1000_0000, end,
         ]).unwrap();
         assert!(!scalar_buffer_offset_aligned(&unknown, &unknown[2]));
+    }
+
+    /// Rig census bf5ff7f8 (30 skipped nodes a flip, CODEXDEV/ARCH): a GFX12 scalar buffer
+    /// load whose register offset is not proved dword-aligned goes through a copy of the offset
+    /// with its two low bits cleared, as the guest's scalar loads ignore them; the guest's
+    /// register keeps its value. A negative or unaligned immediate, or M0, still refuses.
+    #[test]
+    fn a_gfx12_scalar_load_aligns_an_unproved_register_offset() {
+        // s_mul_i32 vcc_lo, s14, 3; s_add_i32 s14, s14, 1; s_buffer_load_dwordx2 vcc_lo, s[8:11], 16 + vcc_lo.
+        let add = 0x810e_810e;
+        let load = [0xf424_1a84, 0xd400_0010];
+        let code = crate::decode_words(&[0x936a_830e, add, load[0], load[1], 0xbf81_0000]).unwrap();
+        assert!(!scalar_buffer_offset_aligned(&code, &code[2]));
+        assert!(scalar_offset_alignable(&code[2]));
+        let rewritten = scalar_vsharp_shim(&code, &code[2], u128::MAX, false).unwrap();
+        let out = crate::decode_words(&rewritten).unwrap();
+        let new_load = out.last().unwrap();
+        let copy = new_load.smem_soffset();
+        assert_ne!(copy, OP_VCC_LO, "the load reads a copy, not the guest's register");
+        let and = out.iter().find(|x| x.base_name() == Some("s_and_b32") && x.sdst() == copy).expect("the copy is made");
+        assert_eq!((and.ssrc0(), and.lit), (OP_VCC_LO, Some(!3)));
+        assert!(!out.iter().any(|x| x.enc != Enc::Smem && x.sdst() == OP_VCC_LO), "vcc_lo itself is not written");
+        assert_eq!(new_load.smem_offset(), 16);
+        // An unaligned immediate stays refused.
+        let odd = crate::decode_words(&[0x936a_830e, add, load[0], (load[1] & !0x1f_ffff) | 18, 0xbf81_0000]).unwrap();
+        assert!(!scalar_offset_alignable(&odd[2]));
+        assert!(scalar_vsharp_shim(&odd, &odd[2], u128::MAX, false).is_err());
     }
 
     #[test]

@@ -196,7 +196,9 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, code: &[Inst], i: &
         {
             return Err(refuse("stride or extent"));
         }
-        if !super::scalar_buffer_offset_aligned(code, i) {
+        // (A register offset not proved aligned: the shim clears its two low bits, as the
+        // guest's scalar loads ignore them.)
+        if !super::scalar_buffer_offset_aligned(code, i) && !super::scalar_offset_alignable(i) {
             return Err(refuse("unaligned or register offset"));
         }
         if i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
@@ -1155,7 +1157,13 @@ mod tests {
         }
         let dynamic_offset = [words[0], 4 << 25, words[2]];
         let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
-        assert!(prepare(&dynamic, proof()).is_err());
+        // (A register offset not proved aligned: loaded through a copy with its low bits
+        // cleared, as the guest's scalar loads ignore them.)
+        let aligned = prepare(&dynamic, proof()).unwrap();
+        let decoded = crate::decode_program(&aligned.common_words).unwrap();
+        let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
+        assert_ne!(load.smem_soffset(), 4);
+        assert!(decoded.iter().any(|i| i.base_name() == Some("s_and_b32") && i.sdst() == load.smem_soffset() && i.ssrc0() == 4 && i.lit == Some(!3)));
         let gfx11 = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx11, ..launch }).unwrap();
         assert_eq!(prepare(&gfx11, proof()).unwrap().common_words, words);
     }
