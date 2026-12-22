@@ -2519,6 +2519,7 @@ pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
     let mut a = start;
     while a < end {
         if let Some((s, e, _, buf, _)) = window_buffer_of(a) {
+            super::pagetable::note_window_met(a);
             super::pagetable::map(s, e - s, hal::buffer_address(buf));
             // (Read, by programs no binding of which names it.)
             note_window_use(s, e);
@@ -2581,7 +2582,6 @@ fn revalidate_spans() {
         // memory imported once: the title's thread changed them already.
         if !super::dmempool::on() {
             super::pagetable::unmap(a, n);
-            super::pagetable::note_cleared(a, a + n, super::pagetable::Cleared::Remap);
         }
     }
     // Imports in progress over the changed pages are dropped when they end
@@ -2648,7 +2648,7 @@ fn revalidate_spans() {
         SPAN_GEN.fetch_add(1, Ordering::AcqRel);
         return;
     }
-    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, super::pagetable::Cleared::Remap);
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, true);
 }
 
 /// A dropped window to import again (`reimport_dropped`): its range, its
@@ -2668,7 +2668,7 @@ struct Reimport {
 /// buried. Batches recorded before the drop and submitted after it read
 /// them through the table (commands bind windows themselves, and keep the
 /// dropped one until they complete).
-fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, why: super::pagetable::Cleared) {
+fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: bool) {
     if super::pagetable::made() && !DEVICE_LOST.load(Ordering::Relaxed) {
         let oldest_open = oldest_open_gen();
         let pool = super::dmempool::on();
@@ -2687,7 +2687,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, why: super:
             // again at once, the old and the new pinned together at a level load: ~12 GB here for
             // a moment, more than a 16 GB PC's graphics share of memory.)
             if window_cold(r.start, r.end, cold_flips, oldest_open) {
-                if why == super::pagetable::Cleared::Remap {
+                if remapped {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
@@ -2737,7 +2737,6 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, why: super:
                         } else {
                             super::pagetable::unmap(x, n - x);
                         }
-                        super::pagetable::note_cleared(x, n, why);
                         x = n;
                     }
                 }
@@ -4160,7 +4159,7 @@ fn evict_cold_imports() {
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
     // (Cold, they are all left to their next use there; one used meanwhile is imported again.)
-    reimport_dropped(ranges_dead, flips, if trimming { super::pagetable::Cleared::Aged } else { super::pagetable::Cleared::Short });
+    reimport_dropped(ranges_dead, flips, false);
 }
 
 /// Whether a listed (not dropped) import covers guest page `addr` (None: the list busy).
@@ -4666,7 +4665,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
-    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, super::pagetable::Cleared::Replaced);
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
 }
 
 /// Import windows replaced by a window over them (`retire_contained`).
