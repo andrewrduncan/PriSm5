@@ -1231,6 +1231,11 @@ pub fn preimport(t: &Tsharp) {
     let (mut x, end) = (t.base, t.base.saturating_add(size));
     while x < end {
         let e = ((x & !(wb - 1)) + wb).min(end);
+        // (Not read by the upload: `choose_2d`'s `empty`.)
+        if skip_untouched() && untouched(x, e - x) {
+            x = e;
+            continue;
+        }
         match super::exec::import_window(x, e - x) {
             Some((_, ws, we)) if ws <= x && e <= we => x = we.min(end),
             _ => break,
@@ -5786,6 +5791,63 @@ fn remap_candidate_queries() -> bool {
 
 static REMAP_PART_QUERIES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Parts of first uploads cleared for memory nobody had touched (`choose_2d`): [parts, their guest
+/// bytes].
+pub static UNTOUCHED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `DS_UPLOAD_UNTOUCHED=1`: first uploads read untouched memory as before (a comparison).
+fn skip_untouched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DS_UPLOAD_UNTOUCHED").is_ok_and(|v| v == "1"))
+}
+
+/// Whether guest [a, a+n) is mapped section memory without one page made yet, which reads as
+/// zeros. (Looked up without making any.)
+fn untouched(a: u64, n: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        return n > 0 && crate::platform::os::section_pieces(a as usize, n as usize).is_some_and(|p| !p.is_empty() && p.iter().all(|p| no_pages(p.fd.as_raw_fd(), p.off, p.len)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (a, n);
+        false
+    }
+}
+
+/// Whether bytes [off, off+len) of a memory file have no page (one swapped out counts as one).
+#[cfg(target_os = "linux")]
+fn no_pages(fd: i32, off: u64, len: u64) -> bool {
+    // SAFETY: a query on a descriptor the caller holds.
+    let at = unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_DATA) };
+    // (No data from there to the file's end: ENXIO. Any other failure: not known.)
+    if at < 0 { std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) } else { at as u64 >= off + len }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn memory_nobody_touched_is_found_without_making_pages() {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::fs::{FileExt, MetadataExt}};
+    // SAFETY: a new descriptor, owned here.
+    let f = unsafe { std::fs::File::from_raw_fd(libc::memfd_create(c"untouched".as_ptr(), 0)) };
+    f.set_len(64 << 20).unwrap();
+    let fd = f.as_raw_fd();
+    assert!(no_pages(fd, 0, 64 << 20) && no_pages(fd, 63 << 20, 1 << 20));
+    assert_eq!(f.metadata().unwrap().blocks(), 0, "asking made no page");
+    f.write_all_at(&[1], (8 << 20) + 5).unwrap();
+    assert!(!no_pages(fd, 0, 64 << 20) && !no_pages(fd, 8 << 20, 1), "its first byte's page is there");
+    assert!(!no_pages(fd, (7 << 20) + 1, 1 << 20), "a page at the range's end");
+    assert!(no_pages(fd, 0, 8 << 20) && no_pages(fd, 16 << 20, 48 << 20), "before and behind it");
+    // Zeros written are pages; memory taken back is untouched again.
+    f.write_all_at(&[0; 4096], 32 << 20).unwrap();
+    assert!(!no_pages(fd, 32 << 20, 4096));
+    // SAFETY: a hole punched into the file made here.
+    assert_eq!(unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 32 << 20, 4096) }, 0);
+    assert!(no_pages(fd, 32 << 20, 4096));
+    assert!(!no_pages(-1, 0, 4096), "a failed query is no answer");
+}
+
 /// Chooses what an upload of a 2D texture reads (`Images::upload_parts`'
 /// first half, without the cache: under its lock for its own uploads, after
 /// it for re-uploads left by `refresh`): `first` (no image yet), `region`
@@ -5950,6 +6012,27 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     }
     // (The mapping table's answers, a step of their own: the import windows' is the next.)
     step_ends(std::time::Instant::now(), "asking what is mapped");
+    // (Parts of a first upload whose memory nobody touched yet hold zeros: cleared in the image as
+    // parts not mapped are, not read. Reading them, or importing them for the GPU to read, makes a
+    // page of zeros for each: 2.5 GB in STAR WARS Galactic Racer, most of it under render targets
+    // the GPU draws over next, 2026-12-22. The title's writes from here on are marked as after any
+    // upload.)
+    let empty: Vec<bool> = if first && skip_untouched() {
+        (0..n_parts)
+            .map(|i| {
+                let (s, n) = range(i / layers as usize, (i % layers as usize) as u32);
+                let e = (table_whole || table_parts[i]) && untouched(t.base + s, n);
+                if e {
+                    UNTOUCHED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    UNTOUCHED[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                e
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_empty = |i: usize| empty.get(i).copied().unwrap_or(false);
     // GPU detiling: the import windows over the mapped parts, made now
     // (making one takes the mapping table's lock, which the guest-reader
     // lock's holders must not: decommits hold it while they wait for
@@ -5957,7 +6040,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let mut windows: Vec<(u64, u64, hal::Buffer)> = Vec::new();
     if gpu {
         for i in 0..n_parts {
-            if !(table_whole || table_parts[i]) {
+            if !(table_whole || table_parts[i]) || is_empty(i) {
                 continue;
             }
             let (s, n) = range(i / layers as usize, (i % layers as usize) as u32);
@@ -5991,6 +6074,9 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     }
     let whole = if held { table_whole } else { super::cp::valid(t.base, size) && crate::mem::os_readable(t.base, size) };
     let mapped = |mip: usize, layer: u32| -> bool {
+        if is_empty(mip * layers as usize + layer as usize) {
+            return false;
+        }
         if whole {
             return true;
         }
@@ -13622,7 +13708,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &format!("    parts of first uploads cleared for memory nobody had touched: {} ({} MiB)\n", UNTOUCHED[0].load(std::sync::atomic::Ordering::Relaxed), UNTOUCHED[1].load(std::sync::atomic::Ordering::Relaxed) >> 20) + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
