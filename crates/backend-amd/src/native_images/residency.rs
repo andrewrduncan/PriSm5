@@ -115,22 +115,23 @@ impl NativeImagePool {
         Ok(Arc::new(image))
     }
 
+    pub(crate) fn gpu_candidate(p: &LinearImagePlan, guest: &[u8]) -> bool {
+        static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min = *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok()
+            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+        let range = p.guest_range();
+        min > 0 && p.size() >= min && guest.as_ptr() as u64 == range.start
+            && guest.len() as u64 == range.end - range.start
+    }
+
     /// Try only inside the contiguous guest read guard, after retiring prior
     /// writers. None keeps the plan intact for the CPU path and its full hash.
     pub fn try_gpu_upload(
         &self, vm: &crate::vm::VmManager, plan: &mut Option<LinearImagePlan>, guest: &[u8], before_read: impl FnOnce(),
     ) -> Result<Option<Arc<NativeImage>>, String> {
         use super::detile::{Axes, Converter};
-        static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let min = *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok()
-            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
         let Some(p) = plan.as_ref() else { return Ok(None) };
-        let range = p.guest_range();
-        if min == 0 || p.size() < min || guest.as_ptr() as u64 != range.start
-            || guest.len() as u64 != range.end - range.start
-        {
-            return Ok(None);
-        }
+        if !Self::gpu_candidate(p, guest) { return Ok(None); }
         let Some(axes) = Axes::new(p) else { return Ok(None) };
         let Some(converter) = self.converter.get_or_init(|| {
             Converter::new(&self.device).map_err(|e| eprintln!("native GPU detile unavailable: {e}"))

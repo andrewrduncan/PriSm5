@@ -205,9 +205,32 @@ fn lanes_hash(bytes: &[u8]) -> u64 {
     out.wrapping_mul(K) ^ (out >> 31)
 }
 
+// Compare only an already layout-checked shadow. A first take records the
+// full guest hash for the next recheck. Never treat two absent hashes as a hit.
+fn detile_check<T: Clone>(bytes: &[u8], known: Option<&(T, Option<u64>)>) -> (u64, Option<T>) {
+    let hash = fast_hash(bytes);
+    let hit = known.filter(|(_, h)| *h == Some(hash)).map(|(image, _)| image.clone());
+    (hash, hit)
+}
+
 #[cfg(test)]
 mod hash_tests {
     use super::fast_hash;
+
+    #[test]
+    fn periodic_detile_check_uses_only_a_matching_full_hash() {
+        let mut guest = [3u8; 4097];
+        let (hash, first) = super::detile_check::<u32>(&guest, None);
+        assert_eq!(first, None);
+        assert_eq!(super::detile_check(&guest, Some(&(7, None))).1, None);
+        let cached = (7, Some(hash));
+        assert_eq!(super::detile_check(&guest, Some(&cached)).1, Some(7));
+        guest[4096] ^= 1;
+        let (new, hit) = super::detile_check(&guest, Some(&cached));
+        assert_eq!(hit, None);
+        assert_ne!(new, hash);
+        assert_eq!(super::detile_check(&guest, Some(&(8, Some(new)))).1, Some(8));
+    }
 
     #[test]
     fn hash_sees_one_changed_byte_anywhere() {
@@ -1406,9 +1429,28 @@ impl NativeBackend {
                 super::time("shadow: partial upload", t0.elapsed());
                 return;
             }
+            // DS_NATIVE_GPU_SHADOW_HASH=1: a periodic check of a read-only
+            // view can reuse its BO before allocating or dispatching again.
+            // Use the same guarded bytes and full hash as the CPU path.
+            static CHECK: OnceLock<bool> = OnceLock::new();
+            let mut checked_hash = None;
+            if !written && !ahead && *CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() == Ok("1"))
+                && NativeImagePool::gpu_candidate(plan.as_ref().unwrap(), bytes)
+            {
+                let (hash, hit) = detile_check(bytes, known.as_ref());
+                timing[0] = t0.elapsed().as_micros() as u64;
+                if let Some(image) = hit {
+                    result = Ok((image, Some(hash)));
+                    super::time("shadow: detile hash hit", t0.elapsed());
+                    return;
+                }
+                super::time("shadow: detile hash miss", t0.elapsed());
+                checked_hash = Some(hash);
+            }
             // A newer shadow must settle before the GPU reads guest memory.
             // Snapshot first-writer pages before dispatch, under the same guard.
             if !ahead {
+                let dispatch = if checked_hash.is_some() { Instant::now() } else { t0 };
                 let upload = pool.try_gpu_upload(self.queues.vm(), &mut plan, bytes, || {
                     if written {
                         self.seen_pages.lock().unwrap().record(range.start, bytes);
@@ -1419,11 +1461,10 @@ impl NativeBackend {
                         if written {
                             image.set_pages_seen();
                         }
-                        // No CPU content sum was calculated.
-                        result = Ok((image, None));
-                        timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                        result = Ok((image, checked_hash));
+                        timing[1] = dispatch.elapsed().as_micros() as u64 + 1;
                         timing[2] = bytes.len() as u64;
-                        super::time("shadow: GPU detile", t0.elapsed());
+                        super::time("shadow: GPU detile", dispatch.elapsed());
                         return;
                     }
                     Ok(None) => {}
@@ -1433,8 +1474,11 @@ impl NativeBackend {
                     }
                 }
             }
-            let hash = fast_hash(bytes);
-            timing[0] = t0.elapsed().as_micros() as u64;
+            let hash = checked_hash.unwrap_or_else(|| {
+                let hash = fast_hash(bytes);
+                timing[0] = t0.elapsed().as_micros() as u64;
+                hash
+            });
             result = match &known {
                 Some((image, h)) if *h == Some(hash) => {
                     if written && !image.pages_seen() {
