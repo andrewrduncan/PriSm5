@@ -470,6 +470,16 @@ impl Queues {
         &self.s.vm
     }
 
+    /// Only reuse a point whose ioctl succeeded. The VM watermark alone
+    /// includes reservations published before the kernel accepted the IB.
+    pub(crate) fn previous_submission(&self, q: QueueId) -> Option<Ticket> {
+        let lane = self.s.lanes.get(q.0 as usize)?;
+        let queue = lane.q.lock().unwrap();
+        let seq = queue.submitted();
+        (seq != 0 && seq == lane.submitted.load(Ordering::Acquire) && !queue.failed(seq))
+            .then_some(Ticket { queue: q, seq })
+    }
+
     /// The submitted point of every queue: the guard VM tombstones are retired on.
     pub fn submitted(&self) -> TicketSet {
         let mut t = TicketSet::EMPTY;
