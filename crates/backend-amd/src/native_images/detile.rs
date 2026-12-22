@@ -1,0 +1,230 @@
+//! Full, contiguous shadow uploads. Layout::offset already accounts for the
+//! guest or host pipe equation. Factor it into two small lookup tables rather
+//! than reading one guest element per output texel on the CPU.
+use super::{GuestLayout, LinearImagePlan};
+use crate::{
+    device::{Device, GfxLevel},
+    pm4::{Dispatch, Ib},
+    program::aco,
+    queue::{Engine, GpuBuf, Queue},
+    sync::QueueId,
+    vm::VmManager,
+};
+use std::{sync::Arc, time::Duration};
+
+// s0:1 source, s2:3 destination, s4:5 tables, s6 width, s7 row bytes,
+// s8 block mask, s9 Y table byte offset, s10:11 workgroup X/Y.
+const RSRC2: u32 = (10 << 1) | (3 << 7);
+const TABLE_BYTES: u64 = 2 * 16384 * 4;
+
+fn shader(shift: u32) -> String {
+    let (load, store, v) = match shift {
+        0 => ("ubyte", "byte", "v4"),
+        1 => ("ushort", "short", "v4"),
+        2 => ("dword", "dword", "v4"),
+        3 => ("dwordx2", "dwordx2", "v[4:5]"),
+        4 => ("dwordx4", "dwordx4", "v[4:7]"),
+        _ => unreachable!(),
+    };
+    format!("\
+s_lshl_b32 s12, s10, 6
+v_add_nc_u32 v0, s12, v0
+v_cmpx_gt_u32_e32 s6, v0
+s_mul_i32 s12, s11, s7
+s_lshl_b32 s13, s11, 2
+s_add_u32 s13, s13, s9
+v_mov_b32_e32 v1, s13
+v_lshlrev_b32 v2, 2, v0
+global_load_dword v1, v1, s[4:5]
+global_load_dword v2, v2, s[4:5]
+v_lshlrev_b32 v0, {shift}, v0
+v_add_nc_u32 v0, s12, v0
+s_waitcnt vmcnt(0)
+v_xor_b32 v3, v1, v2
+v_and_b32 v1, s8, v1
+v_and_b32 v2, s8, v2
+s_not_b32 s14, s8
+v_and_b32 v3, s14, v3
+v_add_nc_u32 v1, v1, v2
+v_or_b32 v1, v1, v3
+global_load_{load} {v}, v1, s[0:1]
+s_waitcnt vmcnt(0)
+global_store_{store} v0, {v}, s[2:3]
+s_endpgm
+")
+}
+
+pub(super) struct Axes {
+    width: u32,
+    height: u32,
+    pitch: u32,
+    shift: u32,
+    mask: u32,
+    offsets: Vec<u32>,
+}
+
+impl Axes {
+    pub(super) fn new(plan: &LinearImagePlan) -> Option<Self> {
+        let GuestLayout::Planes(layout, 1) = &plan.guest.layout else { return None };
+        let [m] = layout.mips.as_slice() else { return None };
+        let (width, height) = (m.width, m.height);
+        let pitch = u32::try_from(plan.host.row_pitch).ok()?;
+        let shift = plan.guest.element_bytes.trailing_zeros();
+        if plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || plan.layers != 1
+            || width == 0 || height == 0 || width > 16384 || height > 16384
+            || plan.size() > u32::MAX.into() || layout.slice_size > u32::MAX.into()
+            || pitch < width << shift || u64::from(pitch) * u64::from(height) > plan.size()
+        {
+            return None;
+        }
+        // Block indices add (including non-power-of-two pitches). Within
+        // each block the X and Y bit contributions combine by XOR.
+        let mask = u32::MAX << layout.block_log2;
+        let offsets = (0..width).map(|x| layout.offset(0, 0, x, 0) as u32)
+            .chain((0..height).map(|y| layout.offset(0, 0, 0, y) as u32)).collect();
+        Some(Self { width, height, pitch, shift, mask, offsets })
+    }
+}
+
+pub(super) struct Converter {
+    queue: Queue,
+    tables: GpuBuf,
+    code: GpuBuf,
+    vgprs: [u32; 5],
+}
+
+impl Converter {
+    pub(super) fn new(dev: &Arc<Device>) -> Result<Self, String> {
+        let gfx = dev.info.gfx.ok_or("unknown detile GPU")?;
+        let bridge = aco::bridge()?;
+        let code = GpuBuf::shader_data(dev, 5 * 4096, true)?;
+        let mut vgprs = [0; 5];
+        for (i, n) in vgprs.iter_mut().enumerate() {
+            let program = bridge.lift(gfx, &shader(i as u32), Some(RSRC2), 0)?;
+            let bytes: Vec<_> = program.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if bytes.is_empty() || bytes.len() > 4096 {
+                return Err("invalid native detile program length".into());
+            }
+            code.write(i as u64 * 4096, &bytes);
+            *n = (program.vgprs.max(1) - 1) / 4;
+        }
+        Ok(Self {
+            queue: Queue::new(dev, QueueId(15), Engine::Compute { ring: 0 })?,
+            tables: GpuBuf::new(dev, TABLE_BYTES + 8, false, false)?,
+            code, vgprs,
+        })
+    }
+
+    // Private queue, synchronously drained while the caller still holds the
+    // guest mapping guard. No internal ticket is published as a guest ticket.
+    pub(super) fn run(&mut self, gfx: GfxLevel, axes: &Axes, src: u64, buffer: &GpuBuf, vm: Option<(&VmManager, u64)>) -> Result<bool, String> {
+        let a = axes;
+        let dst = buffer.va;
+        // The shader only touches logical texels. Keep the CPU path's zero
+        // padding, including GFX12's final slice alignment.
+        let used = (a.width << a.shift) as usize;
+        let pitch = a.pitch as usize;
+        let height = a.height as usize;
+        // SAFETY: fresh output allocation, before submission, sized by the plan.
+        let out = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, buffer.size as usize) };
+        if used < pitch {
+            for row in out[..pitch * height].chunks_exact_mut(pitch) {
+                row[used..].fill(0);
+            }
+        }
+        out[pitch * height..].fill(0);
+        let offsets: Vec<_> = a.offsets.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.tables.write(0, &offsets);
+        let table = self.tables.va;
+        let mut ib = Ib::new(gfx.is_gfx12());
+        ib.acquire_inv();
+        ib.dispatch(&Dispatch {
+            code_va: self.code.va + u64::from(a.shift) * 4096,
+            rsrc1: self.vgprs[a.shift as usize] | (0xc0 << 12) | (1 << 25),
+            rsrc2: RSRC2, rsrc3: 0, tmpring: 0, initiator: 1,
+            threads: [64, 1, 1], groups: [a.width.div_ceil(64), a.height, 1],
+            user: vec![src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32,
+                table as u32, (table >> 32) as u32, a.width, a.pitch, a.mask, a.width * 4],
+        });
+        ib.release(table + TABLE_BYTES, Some(1), false, true);
+        let reserved = self.queue.reserve(&mut ib).map_err(|e| format!("detile reserve: {e:?}"))?;
+        let submit = |list| self.queue.submit_reserved(reserved, &[], list);
+        let result = match vm {
+            Some((vm, len)) => match vm.with_live_bo_list(&[(src, len)], || {}, submit) {
+                Ok(result) => result,
+                Err(_) => return Ok(false),
+            },
+            // Fixture buffers are VM_ALWAYS_VALID, no guest spans.
+            None => submit(0),
+        };
+        let ticket = result.map_err(|e| format!("detile submit: {e:?}"))?;
+        loop {
+            match self.queue.wait(ticket.seq, Duration::from_secs(1)) {
+                Ok(true) => return Ok(true),
+                Ok(false) => continue,
+                Err(e) => return Err(format!("detile completion: {e:?}")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_images::{GuestTexture, Gfx11Swizzle};
+
+    fn plan(gfx: GfxLevel, format: u32, sw: u32, host: bool) -> LinearImagePlan {
+        let (w, h) = (513u32, 277u32);
+        let words = [0x0400_0000, (format << 20) | ((w - 1) << 30),
+            ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (sw << 20) | 0xfac, 0, 0, 0, 0];
+        LinearImagePlan::new_with(gfx, GuestTexture::decode(words), Some(4),
+            host.then(|| Gfx11Swizzle::from_gb_addr_config(0x343).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn upload_axes_match_every_element() {
+        for format in [1, 14, 56, 71, 77] {
+            for (sw, host) in [(0, false), (9, false), (27, false), (27, true)] {
+                let p = plan(GfxLevel::Gfx11_5, format, sw, host);
+                let a = Axes::new(&p).unwrap();
+                let GuestLayout::Planes(layout, _) = &p.guest.layout else { unreachable!() };
+                for y in 0..a.height {
+                    for x in 0..a.width {
+                        let (u, v) = (a.offsets[x as usize], a.offsets[(a.width + y) as usize]);
+                        let actual = ((u & a.mask) + (v & a.mask)) | ((u ^ v) & !a.mask);
+                        assert_eq!(u64::from(actual), layout.offset(0, 0, x, y));
+                        assert!(u64::from(actual) + (1 << a.shift) <= layout.slice_size);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_detile_matches_cpu_upload() {
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let mut converter = Converter::new(&dev).unwrap();
+        for format in [1, 14, 56, 71, 77] {
+            for (sw, host) in [(0, false), (9, false), (27, false), (27, true)] {
+                let p = plan(gfx, format, sw, host);
+                let a = Axes::new(&p).unwrap();
+                let n = p.guest_range().end - p.guest_range().start;
+                let src = GpuBuf::new(&dev, n, false, false).unwrap();
+                let dst = GpuBuf::new(&dev, p.size(), false, false).unwrap();
+                let input: Vec<_> = (0..n).map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8).collect();
+                src.write(0, &input);
+                let mut expected = vec![0; p.size() as usize];
+                let mut got = vec![0xcd; expected.len()];
+                dst.write(0, &got);
+                p.copy_into(&input, &mut expected).unwrap();
+                assert!(converter.run(gfx, &a, src.va, &dst, None).unwrap());
+                dst.read(0, &mut got);
+                let bad = got.iter().zip(&expected).position(|(x, y)| x != y);
+                assert_eq!(bad, None, "format {format} sw {sw} host {host}");
+                assert!(dev.new_fault().is_none());
+            }
+        }
+    }
+}

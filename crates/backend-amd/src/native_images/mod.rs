@@ -4,6 +4,7 @@ pub mod attachments;
 mod gfx11;
 pub mod metadata;
 mod residency;
+mod detile;
 pub use residency::NativeImagePool;
 pub use surface::{Equation, Gfx11Swizzle};
 pub mod sampler;
