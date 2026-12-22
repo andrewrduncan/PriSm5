@@ -1037,6 +1037,10 @@ impl NativeBackend {
                 let mut new = copy.borrow_mut();
                 new.clear();
                 new.extend_from_slice(bytes);
+                if let Some(result) = pool.and_then(|p| p.readback_retile(image, &mut new, for_cpu)) {
+                    result?;
+                    return Ok(publish(bytes, &new));
+                }
                 let start = Instant::now();
                 if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
                 if let Some((width, height)) = image.vram_extent() {
