@@ -125,6 +125,33 @@ impl NativeHost for Host {
         }
     }
 
+    fn copy_guest_bytes_sparse(&self, va: u64, len: u64) -> Option<Vec<u8>> {
+        let end = va.checked_add(len)?;
+        let size = usize::try_from(len).ok()?;
+        guarded(|table| {
+            let mut out = Vec::new();
+            out.try_reserve_exact(size).ok()?;
+            out.resize(size, 0);
+            let (mut at, mut any) = (va, false);
+            while at < end {
+                let Some(v) = table.find(at) else {
+                    // (A hole: on to the next page.)
+                    at = (at | 0xfff) + 1;
+                    continue;
+                };
+                let stop = (v.start + v.size).min(end);
+                if v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0 {
+                    // SAFETY: a CPU-readable guest mapping, kept mapped by the table's lock.
+                    let src = unsafe { std::slice::from_raw_parts(at as *const u8, (stop - at) as usize) };
+                    out[(at - va) as usize..(stop - va) as usize].copy_from_slice(src);
+                    any = true;
+                }
+                at = stop;
+            }
+            any.then_some(out)
+        })
+    }
+
     fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         let mut f = Some(f);
         guarded(|table| {
@@ -244,7 +271,7 @@ impl NativeHost for Host {
         let (w, h, pitch) = (a.width.clamp(1, 8192), a.height.clamp(1, 8192), a.pitch.max(a.width));
         let step = w.div_ceil(1920).max(1);
         let (ow, oh) = (w / step, h / step);
-        let hdr = (a.pixel_format >> 32) & 0xFFFF != 0;
+        let hdr = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
         let bytes = pitch as u64 * h as u64 * 4;
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {
@@ -349,7 +376,7 @@ fn refused_before(title: &str) -> Option<String> {
     })
 }
 
-fn open() -> Result<NativeBackend, String> {
+fn open(standalone: bool) -> Result<NativeBackend, String> {
     if !crate::sections::on() {
         return Err("sections are off (guest memory is not file-backed)".into());
     }
@@ -367,7 +394,9 @@ fn open() -> Result<NativeBackend, String> {
         return Err("the Vulkan device has no DRM render node".into());
     }
     let minor = drm.render_minor;
-    NativeBackend::open(minor, Arc::new(Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)).map_err(|e| format!("renderD{minor}: {e}"))
+    let open = if standalone { NativeBackend::open_standalone } else { NativeBackend::open };
+    open(minor, Arc::new(Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host))
+        .map_err(|e| format!("renderD{minor}: {e}"))
 }
 
 /// Selects the process's backend (after the Vulkan device exists, before the title's GPU work).
@@ -384,7 +413,7 @@ pub fn select(request: Option<&str>) {
             return;
         }
     }
-    let backend = match open() {
+    let backend = match open(stages.is_none()) {
         Ok(b) => b,
         Err(e) if want == "auto" => {
             crate::info!("DS_BACKEND=auto: Vulkan (native backend unavailable: {e})");

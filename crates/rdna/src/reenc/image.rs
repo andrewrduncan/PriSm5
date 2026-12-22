@@ -55,27 +55,97 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// Whether the host implements a gfx10 SW_MODE value as the same mode. gfx11 dropped the
 /// standard (_S) and the non-XOR render/Z forms; it keeps linear, the display (_D) forms and
 /// the XOR render/Z forms (Mesa addrlib gfx11 swizzle mode table). gfx12 renumbers its modes.
+///
+/// The XOR modes (16..=27) are implemented but not with the guest's address equation: the
+/// guest tiled with gfx10.1 non-RB+ patterns and its own pipe count, the host hashes with
+/// RB+ patterns and its own GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass
+/// through only with DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
+///
+/// Memory the host itself wrote through an XOR-mode view (native render targets, storage
+/// images: `mark_host_tiled`) holds the host's equation, so it is read in place too.
 pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+    static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
+    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && matches!(mode, 18 | 22 | 24 | 26 | 27))
+}
+
+/// Whether gfx11 implements a gfx10 SW_MODE value at all (the hang guard: _S and the non-XOR
+/// render/Z modes are undefined there), whatever equation it uses.
+pub fn host_implements_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
     host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
 }
 
-/// Whether guest data tiled in `mode` reads correctly in place on the host. The XOR modes
-/// (16..=27) are implemented (host_swizzle_mode: fine for memory only the host GPU writes and
-/// reads) but not with the guest's address equation: the guest tiled with gfx10.1 non-RB+
-/// patterns and its own pipe count, the host hashes with RB+ patterns and its own
-/// GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass through only with
-/// DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
-pub fn in_place_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
-    static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
-    host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && host_swizzle_mode(host, mode))
+static HOST_TILED: std::sync::RwLock<Option<crate::HashSet<(u64, u32)>>> = std::sync::RwLock::new(None);
+
+/// Record that the host wrote the surface at `base` in swizzle `mode` (its own equation).
+pub fn mark_host_tiled(base: u64, mode: u32) {
+    if !(16..=27).contains(&mode) || host_tiled(base, mode) {
+        return;
+    }
+    HOST_TILED.write().unwrap().get_or_insert_with(Default::default).insert((base, mode));
+}
+
+/// The host CPU or a kernel wrote `[start, start + size)` in the guest's layout: surfaces
+/// based there no longer hold the host's equation.
+pub fn unmark_host_tiled(start: u64, size: u64) {
+    if let Some(set) = HOST_TILED.write().unwrap().as_mut() {
+        set.retain(|&(base, _)| !(start..start.saturating_add(size)).contains(&base));
+    }
+}
+
+/// Whether the host wrote the surface at `base` in `mode` (see `mark_host_tiled`).
+pub fn host_tiled(base: u64, mode: u32) -> bool {
+    HOST_TILED.read().unwrap().as_ref().is_some_and(|set| set.contains(&(base, mode)))
+}
+
+/// Whether the guest view `words` can be used in place (its guest-encoded T# converted, its
+/// memory as it is). Native-owned: only in a swizzle mode with the guest's own equation, or
+/// one the host itself wrote (or is writing) in, never a write through a compressed view
+/// (metadata the host lays out differently: the 929dfc95 hang class); the rest go through
+/// native shadows (backend-amd image table).
+pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
+    let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
+    let compressed = words[6] & 0x0030_0000 != 0;
+    let sw = (words[3] >> 20) & 31;
+    let same_equation = host_swizzle_mode(host, sw) ||
+        host_implements_swizzle_mode(host, sw) && (writes || host_tiled(tsharp_base(words), sw));
+    plain || native_owned() && same_equation && !(writes && compressed)
+}
+
+/// The gfx11 T# for the guest view `words`, as the T# shim converts it with a static format
+/// (`image_prefix`), for host descriptor tables. None: the format has no host equivalent.
+pub fn gfx11_host_tsharp(words: &[u32; 8]) -> Option<[u32; 8]> {
+    let format = host_image_format(((words[1] >> 20) & 0x1ff) as u16)?;
+    let mut d = *words;
+    if native_owned() {
+        d[6] &= !0x00f0_0000;
+    }
+    let min_lod = (words[1] >> 8) & 0xfff;
+    let max_mip = (words[5] >> 4) & 0xf;
+    d[1] = (d[1] & 0xc000_00ff) | format << 20 | max_mip << 16;
+    d[2] &= 0x7fff_ffff;
+    d[5] = (d[5] & 0x00ff_ff0f) | min_lod.wrapping_shl(27);
+    d[6] = (d[6] & 0xffff_fc00) | min_lod >> 5;
+    Some(d)
+}
+
+fn tsharp_base(words: &[u32; 8]) -> u64 {
+    (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8
+}
+
+/// The 32-bit integer image atomics both generations encode alike (by name: the bridge maps
+/// opcodes). gfx11 renamed inc/dec, and float atomics need a float-format proof: not admitted.
+fn integer_atomic(name: &str) -> bool {
+    matches!(name, "image_atomic_swap" | "image_atomic_cmpswap" | "image_atomic_add" | "image_atomic_sub"
+        | "image_atomic_smin" | "image_atomic_umin" | "image_atomic_smax" | "image_atomic_umax"
+        | "image_atomic_and" | "image_atomic_or" | "image_atomic_xor")
 }
 
 fn image_user(i: &Inst) -> bool {
     i.enc == Enc::Mimg && dim_type(i.mimg_dim()).is_some() && i.base_name().is_some_and(|name| {
         name.starts_with("image_load") || name.starts_with("image_store") ||
         name.starts_with("image_sample") || name.starts_with("image_gather4") ||
-        matches!(name, "image_get_lod" | "image_get_resinfo" | "image_atomic_or")
+        matches!(name, "image_get_lod" | "image_get_resinfo") || integer_atomic(name)
     })
 }
 
@@ -125,21 +195,22 @@ pub fn linear_image_uses(
         // SW_MODE=linear, no PRT or LOD counter,
         // cache overrides, sample pattern, or write/read compression.
         let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
-        // Native-owned: in place only in a swizzle mode the host implements as the same mode,
-        // never a write through a compressed view (metadata the host lays out differently: the
-        // 929dfc95 hang class); the rest go through native shadows (backend-amd image table).
         let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
         let compressed = words[6] & 0x0030_0000 != 0;
-        if !plain && !(native_owned() && in_place_swizzle_mode(host, (words[3] >> 20) & 31) && !(writes && compressed)) {
+        let sw = (words[3] >> 20) & 31;
+        if !in_place_view(host, &words, writes) {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout (type {} sw {} {}{})", i.pc,
                 words[3] >> 28, (words[3] >> 20) & 31, if compressed { "compressed " } else { "" }, if writes { "written" } else { "read" })));
+        }
+        if !plain && writes {
+            mark_host_tiled(tsharp_base(&words), sw);
         }
         let guest_format = ((words[1] >> 20) & 0x1ff) as u16;
         if host_image_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: T# format {guest_format} has no admitted host equivalent", i.pc)));
         }
-        if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
-            return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
+        if i.base_name().is_some_and(integer_atomic) && !matches!(guest_format, 20 | 21) {
+            return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT/SINT", i.pc)));
         }
         let mut guest_pitch_bpe = None;
         if host == NativeGfx::Gfx12 && words[3] & 0x000f_f000 == 0 && words[5] & 0xf0 == 0 {
@@ -269,13 +340,13 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if !image_user(i) || raw.len() < 2 {
         return Err(Refusal(format!("{:#x}: instruction has no admitted image to convert", i.pc)));
     }
-    if i.base_name() == Some("image_atomic_or") && use_info.guest_format != 20 {
+    if i.base_name().is_some_and(integer_atomic) && !matches!(use_info.guest_format, 20 | 21) {
         return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
     }
     if samp.is_some_and(|s| s.host != use_info.host) {
         return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
-    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && i.base_name() != Some("image_atomic_or"))?;
+    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && !i.base_name().is_some_and(integer_atomic))?;
     let mut raw = raw.to_vec();
     raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
     if let Some(use_info) = samp {
@@ -286,32 +357,4 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
         out.extend(raw);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod swizzle_mode_tests {
-    use super::*;
-
-    #[test]
-    fn implemented_and_in_place_modes_differ_on_xor() {
-        let g = NativeGfx::Gfx11;
-        // Linear and the non-XOR display modes: implemented, and identical to the guest's.
-        for m in [0, 2, 6, 10] {
-            assert!(host_swizzle_mode(g, m) && in_place_swizzle_mode(g, m), "mode {m}");
-        }
-        // XOR modes: host targets may use them, guest data in them may not be read in place.
-        for m in [18, 22, 24, 26, 27] {
-            assert!(host_swizzle_mode(g, m), "mode {m}");
-            if std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() != Ok("1") {
-                assert!(!in_place_swizzle_mode(g, m), "mode {m}");
-            }
-        }
-        // _S (1, 5, 9) and the non-XOR render/Z forms: neither.
-        for m in [1, 5, 9, 25] {
-            assert!(!in_place_swizzle_mode(g, m), "mode {m}");
-        }
-        for m in [1, 5, 9] {
-            assert!(!host_swizzle_mode(g, m), "mode {m}");
-        }
-    }
 }

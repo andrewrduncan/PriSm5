@@ -4,7 +4,7 @@
 //! compute dispatches with their programs re-encoded and lifted through the ACO bridge, labels,
 //! waits, memory writes, barriers and completion items. Guest memory is the GPU's memory: the VM
 //! manager maps it at the guest addresses, so a label the GPU writes is in guest memory when its
-//! ticket completes and nothing is ever copied back (`make_current`, `host_wrote` do nothing).
+//! ticket completes and there is no copyback.
 //!
 //! Until M7a there is one backend per process (ARCH-SPEC §13). Work the native path cannot run (a
 //! draw, an indirect dispatch, a program the re-encoder or the bridge refuses) is not run another
@@ -24,6 +24,7 @@ use gpu_backend::*;
 use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Memory, Op, Release, Sync as GuestSync};
 use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
+use guest_gpu::worklist::SubmittedWait;
 use rdna::analysis::{Prov, Ptr, ResKind, ScalarLoad};
 use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
 use std::collections::{HashMap, HashSet};
@@ -32,10 +33,19 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod cp;
+mod submitted_wait;
 mod host_images;
 mod native_table;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
+
+struct PreparedWait {
+    entry: usize,
+    condition: WaitCond,
+    writer: Ticket,
+}
+
+type CpuWait<'a> = dyn FnMut(&WaitCond) -> bool + 'a;
 
 /// Classify a guest code or descriptor source as CPU-current, with no pending
 /// GPU writer or unsynchronized GPU write. Refuse on doubt; this callback must
@@ -71,6 +81,11 @@ pub trait NativeHost: Send + Sync {
     /// the call as far as the host's mapping is concerned.
     fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         f(None)
+    }
+    /// A copy of guest bytes `[va, va + len)` with unreadable pages (reserved, not yet
+    /// committed: partly resident streamed textures) as zeros; None if nothing is readable.
+    fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
+        None
     }
     /// As `with_guest_bytes`, writable (None: not all mapped writable).
     fn with_guest_bytes_mut(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
@@ -253,6 +268,17 @@ pub struct NativeBackend {
     /// Native draws (standalone).
     graphics: draw::Gfx,
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
+    submitted_labels: Mutex<submitted_wait::SubmittedLabels>,
+}
+
+/// Standalone CPU time by node kind (count, total), printed with the skip table.
+static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn time(kind: &'static str, d: Duration) {
+    let mut t = TIMES.lock().unwrap();
+    let e = t.entry(kind).or_insert((0, Duration::ZERO));
+    e.0 += 1;
+    e.1 += d;
 }
 
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
@@ -261,11 +287,21 @@ pub struct Skipped {
     rows: Mutex<HashMap<String, (u64, String)>>,
     flips: AtomicU64,
     total: AtomicU64,
+    unbound_colours: AtomicU64,
 }
 
 impl Skipped {
     fn note(&self, reason: &str) {
         self.total.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_unbound_colour(&self, reason: &str) {
+        self.unbound_colours.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_row(&self, reason: &str) {
         let class = skip_class(reason);
         let mut rows = self.rows.lock().unwrap();
         let first = rows.len() < 256 && !rows.contains_key(&class);
@@ -282,16 +318,25 @@ impl Skipped {
             let mut s = String::new();
             self.table(&mut s);
             eprintln!("native flip {n}: {s}");
+            let t = TIMES.lock().unwrap();
+            let mut v: Vec<_> = t.iter().collect();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let line: Vec<String> = v.iter().map(|(k, (c, d))| format!("{k} {c} in {:.0} ms ({:.1} ms/flip, {:.0} us each)", d.as_secs_f64() * 1e3, d.as_secs_f64() * 1e3 / n as f64, d.as_secs_f64() * 1e6 / (*c).max(1) as f64)).collect();
+            eprintln!("native flip {n} CPU time: {}", line.join("; "));
         }
     }
 
     fn table(&self, out: &mut String) {
+        // (Skip table; CPU timings print beside it.)
         use std::fmt::Write;
         let flips = self.flips.load(Ordering::Relaxed).max(1);
         let rows = self.rows.lock().unwrap();
         let mut v: Vec<_> = rows.iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-        let _ = write!(out, "skipped {} nodes ({:.1} per flip) in {} kinds:", self.total.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed) as f64 / flips as f64, v.len());
+        let total = self.total.load(Ordering::Relaxed);
+        let colours = self.unbound_colours.load(Ordering::Relaxed);
+        let _ = write!(out, "skipped {total} nodes ({:.1} per flip), {colours} unbound colour slots ({:.1} per flip), in {} kinds:",
+            total as f64 / flips as f64, colours as f64 / flips as f64, v.len());
         for (class, (n, first)) in v.iter().take(32) {
             let _ = write!(out, "\n    {n:>9} ({:.2}/flip) {class}  [first: {first}]", *n as f64 / flips as f64);
         }
@@ -335,15 +380,21 @@ impl NativeBackend {
     /// `guest` (start, end). Fails with the reason when this host cannot run it: not an admitted
     /// gfx level, no ACO bridge, the bridge's self-test, the VM reservation.
     pub fn open(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, false)
+    }
+
+    /// Standalone guest work on the current render node while the presenter
+    /// still supplies the device during backend separation.
+    pub fn open_standalone(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<Self, String> {
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, true)
     }
 
     /// Starts the standalone backend on a DRM client owned by native.
     pub fn open_owned(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host, true)
     }
 
-    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
+    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>, standalone: bool) -> Result<NativeBackend, String> {
         let dev = Arc::new(dev);
         let gfx = dev.info.gfx.filter(|g| g.admitted()).ok_or_else(|| format!("host gfx level {:?} is not admitted", dev.info.gfx))?;
         if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5 | GfxLevel::Gfx12) {
@@ -351,7 +402,11 @@ impl NativeBackend {
         }
         let bridge = aco::bridge().map_err(|e| format!("ACO bridge: {e}"))?;
         bridge.self_test(gfx).map_err(|e| format!("ACO bridge self-test: {e}"))?;
-        let vm = Arc::new(VmManager::new(dev.clone(), files, guest)?);
+        let vm = Arc::new(if standalone {
+            VmManager::new_standalone(dev.clone(), files, guest)?
+        } else {
+            VmManager::new(dev.clone(), files, guest)?
+        });
         let rings = dev.info.compute_rings.max(1);
         let mut engines = vec![Engine::Gfx];
         engines.extend((0..COMPUTE_LANES as u32).map(|i| Engine::Compute { ring: i % rings }));
@@ -389,6 +444,7 @@ impl NativeBackend {
             table: Mutex::default(),
             graphics: draw::Gfx::default(),
             cp_predicates: Mutex::new([cp::Predicate::Off; MAX_QUEUES]),
+            submitted_labels: Mutex::default(),
         })
     }
 
@@ -571,7 +627,7 @@ impl NativeBackend {
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
-    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Vec<Entry>, String> {
+    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>) -> Result<Vec<Entry>, String> {
         let items: HashMap<u32, u64> = list.items().iter().copied().collect();
         let mut out = Vec::with_capacity(list.work().len());
         let mut ordering_writes = Vec::new();
@@ -579,11 +635,26 @@ impl NativeBackend {
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
+            if receipts.peek().is_some_and(|(at, _)| *at as usize == index) {
+                let &(_, SubmittedWait { queue, seq }) = receipts.next().unwrap();
+                let Op::Wait(condition) = work.node.op else { unreachable!("writer receipt on non-wait node") };
+                waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
+            }
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
+            let t0 = Instant::now();
             let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            if standalone {
+                let kind = match &work.node.op {
+                    Op::Draw(_) => "draw",
+                    Op::Dispatch(_) => "dispatch",
+                    _ => "other node",
+                };
+                time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
+            }
             if standalone && result.is_ok() {
                 // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
                 let vm = self.queues.vm();
@@ -599,6 +670,9 @@ impl NativeBackend {
                     }
                     result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
                 }
+            }
+            if standalone {
+                writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
             }
             match result {
                 Ok(()) => {}
@@ -645,16 +719,16 @@ impl NativeBackend {
                     }
                 }
                 Op::Wait(w) => {
-                    // A memory wait in a list was found satisfied before the list was sealed
-                    // (`walk`): on the GPU it passes at once; it stays as the ordering point.
+                    // A memory wait in a list was either found satisfied on the CPU before the
+                    // list was sealed (`walk`), or is satisfied by this list's own label write
+                    // (`Host::in_list_waits`): poll on the ring only in that proved case, so a
+                    // skipped release can never leave an unbounded poll; else order with a barrier.
                     if !w.at.compares_memory() {
                         return Err(format!("{at:#x}: register wait"));
                     }
-                    let (reference, mask) = narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
-                    let cmp = cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
-                    let high = w.at.wide && w.test.mask & 0xffff_ffff == 0;
-                    let addr = w.at.address + if high { 4 } else { 0 };
-                    out.push(entry(Item::LabelWait { va: addr, reference, mask, cmp, writer: Some(sync::Ticket { queue: lane, seq: 0 }) }));
+                    narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
+                    cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
+                    out.push(entry(cp::in_list_label(out, w, lane).unwrap_or(Item::CpBarrier { instruction: false })));
                 }
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
                     let body = list.body(work);
@@ -675,12 +749,19 @@ impl NativeBackend {
                         };
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
-                        match self.dispatch_program(list, index, &mut None) {
+                        let t0 = Instant::now();
+                        let first = self.dispatch_program(list, index, &mut None);
+                        time(if first.is_ok() { "dispatch: program" } else { "dispatch: program refused" }, t0.elapsed());
+                        match first {
                             Ok(p) => p,
                             // Standalone: an image view the host cannot use in place goes
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
-                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"))?;
+                                let t0 = Instant::now();
+                                let item = self.table_dispatch(list, index);
+                                time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
+                                let (item, table_access) = item.map_err(|t| format!("{e}; image table: {t}"))?;
+                                access.add(&table_access);
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
@@ -719,7 +800,8 @@ impl NativeBackend {
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Op::Draw(d) if before_read.is_none() => {
-                    let item = self.draw(list, work, d)?;
+                    let (item, writes) = self.draw(list, work, d, lane)?;
+                    access.add(&writes);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -807,7 +889,7 @@ impl NativeBackend {
     /// `try_submit_with`, the list waiting GPU-side for `after`: (handle from
     /// [`Self::import_timeline`], timeline point).
     pub fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
-        let result = self.try_submit_after_inner(q, list, before, after, &mut None)?;
+        let result = self.try_submit_after_inner(q, list, before, after, &mut None, None)?;
         Ok(result.unwrap_or_else(|error| self.refuse(&format!("native submit failed: {error:?}"))))
     }
 
@@ -815,13 +897,14 @@ impl NativeBackend {
     /// The caller excludes mapping/writer changes during the reads and through the submission.
     /// The outer error precedes publication; the inner error requires terminal handling.
     pub fn try_submit_after_with_descriptor_reads(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut DescriptorRead<'_>) -> Result<Result<Ticket, QueueError>, String> {
-        self.try_submit_after_inner(q, list, before, after, &mut Some(before_read))
+        self.try_submit_after_inner(q, list, before, after, &mut Some(before_read), None)
     }
 
-    fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<Result<Ticket, QueueError>, String> {
+    fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>, cpu_wait: Option<&mut CpuWait<'_>>) -> Result<Result<Ticket, QueueError>, String> {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
-        let entries = self.translate(lane, list, &mut access, before_read)?;
+        let mut waits = Vec::new();
+        let entries = self.translate(lane, list, &mut access, before_read, &mut waits)?;
         if before_read.is_some() {
             // A memory-backed PM4 wait reads the same guest VM as the shader.
             // Include it in the caller's currentness and mapping receipt.
@@ -835,6 +918,9 @@ impl NativeBackend {
         before(&access)?;
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
         let result = if before_read.is_some() {
+            if !waits.is_empty() {
+                return Err("native submitted-writer receipt requires the standalone backend".into());
+            }
             let (Some(mut spans), Some(writes)) = (access.reads, access.writes) else {
                 return Err("native BO list requires complete access".into());
             };
@@ -849,11 +935,62 @@ impl NativeBackend {
             }));
             self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
         } else {
-            self.queues.submit_after(lane, &entries, cache, after)
+            let t0 = Instant::now();
+            let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, cache, after, cpu_wait);
+            time("queue submit", t0.elapsed());
+            result
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.table_submitted(result.as_ref().ok().copied());
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
+    }
+
+    fn submit_with_label_dependencies(
+        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], waits: &[PreparedWait],
+        cache: crate::pm4::CacheInvalidate, after: &[(u32, u64)], mut cpu_wait: Option<&mut CpuWait<'_>>,
+    ) -> Result<sync::Ticket, QueueError> {
+        let mut start = 0;
+        let mut last = sync::Ticket { queue: lane, seq: 0 };
+        let mut dependencies = after.to_vec();
+        let mut labels = self.submitted_labels.lock().unwrap();
+        for wait in waits {
+            if labels.valid(q, &wait.condition, wait.writer) {
+                let writer = self.ticket(wait.writer).ok_or_else(|| QueueError::Submit("native label writer queue disappeared".into()))?;
+                let (syncobj, point) = self.queues.submitted_dependency(writer).map_err(QueueError::Submit)?;
+                match dependencies.iter_mut().find(|(handle, _)| *handle == syncobj) {
+                    Some((_, existing)) => *existing = (*existing).max(point),
+                    None => dependencies.push((syncobj, point)),
+                }
+                continue;
+            }
+            if start < wait.entry || !dependencies.is_empty() {
+                last = self.submit_label_batch(q, lane, &entries[start..wait.entry], cache, &dependencies, &mut labels)?;
+                dependencies.clear();
+            }
+            // This is the original CPU seal boundary. Release the proof lock so another
+            // front end or a host memory write can satisfy the comparison while we wait.
+            drop(labels);
+            let cpu_wait = cpu_wait.as_deref_mut().ok_or_else(|| QueueError::Submit("stale label receipt needs the guest CPU wait path".into()))?;
+            if !cpu_wait(&wait.condition) {
+                return Ok(last);
+            }
+            start = wait.entry;
+            labels = self.submitted_labels.lock().unwrap();
+        }
+        self.submit_label_batch(q, lane, &entries[start..], cache, &dependencies, &mut labels)
+    }
+
+    fn submit_label_batch(
+        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], cache: crate::pm4::CacheInvalidate,
+        dependencies: &[(u32, u64)], labels: &mut submitted_wait::SubmittedLabels,
+    ) -> Result<sync::Ticket, QueueError> {
+        let completed = self.queues.completed();
+        let result = self.queues.submit_after(lane, entries, cache, dependencies);
+        match result {
+            Ok(ticket) => labels.record(q, ticket, completed, submitted_wait::writes(entries)),
+            Err(_) => labels.submit_failed(),
+        }
+        result
     }
 
     fn release(&self, out: &mut Vec<Entry>, r: Release, item: Option<u64>, at: u64) -> Result<(), String> {
@@ -980,7 +1117,25 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
     }
 }
 
-fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
+/// DS_NATIVE_WRITER_LOG=0x<va>: name each node whose known writes cover `va`, and each
+/// skipped node (whose writes are unknown) in the same flip, to find who should write a surface.
+fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]>) {
+    static TARGET: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(va) = *TARGET.get_or_init(|| std::env::var("DS_NATIVE_WRITER_LOG").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) else { return };
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<(u64, bool)>>> = OnceLock::new();
+    let covers = writes.map(|w| w.iter().any(|&(a, n)| a <= va && va < a + n));
+    let line = match (result, covers) {
+        (Ok(()), Some(true)) => format!("native writer of {va:#x}: {at:#x} (emitted)"),
+        (Ok(()), None) => format!("native writer of {va:#x}?: {at:#x} (emitted, writes unknown)"),
+        (Err(e), _) => format!("native writer of {va:#x}?: {at:#x} skipped: {}", e.chars().take(200).collect::<String>()),
+        _ => return,
+    };
+    if SEEN.get_or_init(Default::default).lock().unwrap().insert((at, result.is_ok())) {
+        eprintln!("{line}");
+    }
+}
+
+pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
     for (index, r) in resources.iter().enumerate() {
         if r.kind == ResKind::Sampler { continue; }
@@ -1097,7 +1252,50 @@ fn word(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Prov, user: &[u32], code_b
         }
         Prov::PtrLo(q, b) => Some(ptr(read, q, user, code_base)?.checked_add(*b as u64)? as u32),
         Prov::PtrHi(q, b) => Some((ptr(read, q, user, code_base)?.checked_add(*b as u64)? >> 32) as u32),
+        // A dword the shader computes from draw-time dwords (s_or of flags, a select, a load at
+        // a computed offset): evaluated here from the same tracked reads.
+        Prov::Expr(e) => e.eval(&mut WordEnv { read, user, code_base }),
         _ => None,
+    }
+}
+
+/// `word`'s sources for an `Expr` evaluation.
+struct WordEnv<'r, 'u> {
+    read: &'r mut dyn FnMut(u64) -> Option<u32>,
+    user: &'u [u32],
+    code_base: u64,
+}
+
+impl<'a> rdna::analysis::ExprEnv<'a> for WordEnv<'_, '_> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        word(self.read, p, self.user, self.code_base)
+    }
+
+    fn load(&mut self, q: &'a Ptr, offset: u32) -> Option<u32> {
+        let va = ptr(self.read, q, self.user, self.code_base)?.checked_add(u64::from(offset))?;
+        (self.read)(va & !3)
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    use rdna::analysis::{BinOp, Expr, Shared};
+
+    #[test]
+    fn a_computed_descriptor_word_is_evaluated_from_its_sources() {
+        // user[0] | (mem[user[2..4] + 8] & 0xff00)
+        let mem = Prov::Mem(Ptr::User(2), 8);
+        let e = Expr::Bin(BinOp::Or, Shared::new(Expr::Leaf(Prov::User(0))),
+            Shared::new(Expr::Bin(BinOp::And, Shared::new(Expr::Leaf(mem)), Shared::new(Expr::Leaf(Prov::Const(0xff00))))));
+        let user = [0x11, 0, 0x1000, 0];
+        let mut reads = Vec::new();
+        let mut read = |va: u64| { reads.push(va); (va == 0x1008).then_some(0xabcd) };
+        assert_eq!(word(&mut read, &Prov::Expr(Shared::new(e)), &user, 0), Some(0xab11));
+        assert_eq!(reads, vec![0x1008]);
+        // An unreadable source leaves the word unresolved.
+        let mut none = |_: u64| None;
+        assert_eq!(word(&mut none, &Prov::Expr(Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(2), 0)))), &user, 0), None);
     }
 }
 
@@ -1235,9 +1433,9 @@ impl Backend for NativeBackend {
         use std::fmt::Write;
         let _ = writeln!(out, "GPU backend: native AMD, {}, ACO bridge {}", self.caps.device, self.bridge.build_id);
         let st = self.table.lock().unwrap().stats;
-        if st[0] != 0 {
-            let _ = writeln!(out, "  image table: {} dispatches; {} hashes {} ms; {} uploads {} ms {} MiB; {} write-backs {} ms; {} tables",
-                st[0], st[1], st[2] / 1000, st[3], st[4] / 1000, st[5] >> 20, st[6], st[7] / 1000, st[8]);
+        if st[0] != 0 || st[9] != 0 {
+            let _ = writeln!(out, "  image table: {} dispatches; {} hashes {} ms; {} uploads {} ms {} MiB; {} write-backs {} ms; {} tables; {} in-place slots; {} PS table draws",
+                st[0], st[1], st[2] / 1000, st[3], st[4] / 1000, st[5] >> 20, st[6], st[7] / 1000, st[8], st[9], self.graphics.table_draws.load(Ordering::Relaxed));
         }
     }
 
@@ -1252,21 +1450,69 @@ impl Backend for NativeBackend {
 
     fn mapped(&self, ev: &MapEvent<'_>) {
         let Some((b, off)) = ev.backing else { return };
+        let mut labels = self.submitted_labels.lock().unwrap();
+        labels.invalidate();
         self.queues.vm().mapped(ev.range.start, ev.range.size, Some((section(b), off)), || self.submitted());
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
+        let mut labels = self.submitted_labels.lock().unwrap();
+        labels.invalidate();
         let r = ev.mapping.range;
         self.queues.vm().unmapping(r.start, r.size, || self.submitted());
     }
 
-    fn host_wrote(&self, _range: GuestRange) {}
+    fn host_wrote(&self, range: GuestRange) {
+        self.submitted_labels.lock().unwrap().host_wrote(range.start, range.size);
+        reenc::unmark_host_tiled(range.start, range.size);
+        self.table_host_wrote(range.start, range.size);
+    }
+
+    fn host_wrote_pages(&self, pages: &[u64]) {
+        self.submitted_labels.lock().unwrap().host_wrote_pages(pages);
+    }
 
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
         self.try_submit(q, &list).unwrap_or_else(|e| self.refuse(&e))
+    }
+
+    fn submit_with_waits(&self, q: QueueId, list: WorkList, cpu_wait: &mut CpuWait<'_>) -> Ticket {
+        let submit = |list: &WorkList, cpu_wait: &mut CpuWait<'_>| {
+            self.try_submit_after_inner(q, list, &mut |_| Ok(()), &[], &mut None, Some(cpu_wait))
+                .and_then(|result| result.map_err(|error| format!("native submit failed: {error:?}")))
+                .unwrap_or_else(|e| self.refuse(&e))
+        };
+
+        // Translation snapshots shader code and descriptors on the CPU. A GPU dependency
+        // cannot order those reads, so keep the ordinary CPU seal before such work.
+        let last_shader = list.work().iter().rposition(|work| matches!(work.node.op, Op::Draw(_) | Op::Dispatch(_)));
+        let mut start = None;
+        let mut last = Ticket { queue: q, seq: 0 };
+        for &(at, _) in list.submitted_waits().iter().take_while(|(at, _)| last_shader.is_some_and(|i| (*at as usize) < i)) {
+            let from = start.unwrap_or(0);
+            if from < at {
+                let mut prefix = list.slice(from..at);
+                if start.is_some() {
+                    prefix.first_wait_passed();
+                }
+                last = submit(&prefix, cpu_wait);
+            }
+            let Op::Wait(condition) = list.work()[at as usize].node.op else { unreachable!("receipt on non-wait node") };
+            if !cpu_wait(&condition) {
+                return last;
+            }
+            start = Some(at);
+        }
+        if let Some(at) = start {
+            let mut suffix = list.slice(at..list.work().len() as u32);
+            suffix.first_wait_passed();
+            submit(&suffix, cpu_wait)
+        } else {
+            submit(&list, cpu_wait)
+        }
     }
 
     fn satisfied(&self, _q: QueueId, cond: &WaitCond) -> bool {
@@ -1288,6 +1534,13 @@ impl Backend for NativeBackend {
             };
         });
         value.is_some_and(|v| cond.test.satisfied(v))
+    }
+
+    fn submitted_wait(&self, q: QueueId, cond: &WaitCond) -> Option<Ticket> {
+        let labels = self.submitted_labels.lock().unwrap();
+        let ticket = labels.writer(q, cond, self.queues.completed())?;
+        let bytes = if cond.at.wide { 8 } else { 4 };
+        self.queues.vm().unaliased(cond.at.address, bytes).then_some(ticket)
     }
 
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
@@ -1343,8 +1596,9 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} draws, {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            "native: {} draws ({} no-ops), {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.graphics.draws.load(Ordering::Relaxed),
+            self.graphics.no_ops.load(Ordering::Relaxed),
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
@@ -1663,6 +1917,21 @@ mod access_tests {
         assert_eq!(packet_name(&Op::Nop, 0x10), "");
     }
 
+
+    #[test]
+    fn skip_census_counts_unbound_slots_separately_from_skipped_nodes() {
+        let skipped = Skipped::default();
+        skipped.flip();
+        skipped.flip();
+        skipped.note("guest fixture omitted");
+        for slot in 0..3 {
+            skipped.note_unbound_colour(&format!("CB slot unbound: tiled target, no private layout, slot {slot}"));
+        }
+        let mut report = String::new();
+        skipped.table(&mut report);
+        assert!(report.starts_with("skipped 1 nodes (0.5 per flip), 3 unbound colour slots (1.5 per flip)"));
+        assert!(report.contains("3 (1.50/flip) CB slot unbound: tiled target, no private layout"));
+    }
 
     #[test]
     fn a_node_touching_memory_outside_the_live_vm_is_found() {

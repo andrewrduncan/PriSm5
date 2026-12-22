@@ -904,6 +904,24 @@ fn is_hdr_format(f: u64) -> bool {
     (f >> 32) & 0xFFFF != 0
 }
 
+/// Whether display pixels of format `f` pack 10:10:10:2 (red in the low bits) rather than
+/// 8:8:8:8: the HDR class, and the 0x81 family (0x8100000022000000, the title's SDR 10-bit
+/// buffer; 0x80 is 8:8:8:8).
+pub fn packs_10_10_10_2(f: u64) -> bool {
+    is_hdr_format(f) || f >> 56 == 0x81
+}
+
+#[cfg(test)]
+mod pixel_format_tests {
+    #[test]
+    fn ten_bit_display_formats_are_told_from_eight_bit_ones() {
+        assert!(super::packs_10_10_10_2(0x8100_0000_2200_0000));
+        assert!(super::packs_10_10_10_2(0x8100_0006_2200_0000));
+        assert!(!super::packs_10_10_10_2(0x8000_0000_2200_0000));
+        assert!(!super::packs_10_10_10_2(0x8000_0000_0000_0000));
+    }
+}
+
 /// The size display buffer `b` is registered with (its set's attribute).
 fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
     display_size(b.set)

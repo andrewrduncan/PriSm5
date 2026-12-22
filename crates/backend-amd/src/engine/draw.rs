@@ -5,15 +5,11 @@
 //! guest's addresses, swizzle modes and metadata stay self-consistent. The backend adds what it
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
+use std::sync::Arc;
 use super::*;
-use crate::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
-
-/// The attribute ring's allocation. SPI_ATTRIBUTE_RING_SIZE (ATTR_RING_BYTES) is per shader
-/// engine, as RADV sizes it (attribute_ring_size_per_se * max_se): one SE's worth let the second
-/// SE's exports run past the buffer (VM fault in the guard gap, then a GFX ring timeout). Sized
-/// for up to 8 SEs, as the device's SE count is not queried here.
-pub(crate) const ATTR_RING_ALLOC: u64 = ATTR_RING_BYTES * 8;
+use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11, Gfx12Rings};
 use crate::pm4::reemit;
+use crate::pm4::gfx12_state::{self, ColorLayout, ColorTarget, PreallocatedPieceContext, PreallocatedPieceDraw};
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
 use rdna::reenc::{GraphicsLaunch, GraphicsPlan, GraphicsStage};
@@ -23,10 +19,26 @@ use rdna::reenc::{GraphicsLaunch, GraphicsPlan, GraphicsStage};
 #[derive(Default)]
 pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
+    gfx12: OnceLock<Result<Gfx12Backing, String>>,
+    gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draws completed as no-ops (no effect: R2 23:23).
+    pub(super) no_ops: AtomicU64,
+    /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
+    /// largest share of a draw's CPU time).
+    states: Mutex<reemit::StateCache>,
+    /// Graphics plan resources by (stage, code base, rsrc1, rsrc2, wave, code hash).
+    plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<Vec<rdna::analysis::Resource>>, String>>>,
+    /// Draws whose PS reads its images through a host image table.
+    pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
     probe: OnceLock<Option<GpuBuf>>,
+}
+
+thread_local! {
+    /// DS_NATIVE_DRAW_LOG=display: the current draw's PS resource line.
+    static LAST_PS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The probe's monitor: issued draws and their descriptions, the probe's CPU address.
@@ -62,13 +74,114 @@ fn monitor(cpu: usize) {
     }).ok();
 }
 
-type StageKey = (u8, u64, u32, u32, u8, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
+type StageKey = (u8, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
 
 #[derive(Clone)]
 struct Stage {
     va: u64,
     vgprs: u32,
+    bytes: u32,
     ring: Option<crate::program::AttributeRing>,
+    table: Option<PsTable>,
+}
+
+/// A PS reading its images through a host image table (views it cannot use in place).
+#[derive(Clone)]
+struct PsTable {
+    /// The table pointer's user SGPR pair and the host's user SGPR count.
+    user_sgpr: u16,
+    host_user: u16,
+    slots: usize,
+    /// (slot, guest T#, written) of each image.
+    views: Vec<(usize, [u32; 8], bool)>,
+}
+
+struct Gfx12Backing {
+    ring: GpuBuf,
+    rings: Gfx12Rings,
+    table: GpuBuf,
+    label: GpuBuf,
+    ring_desc: [u32; 4],
+}
+
+impl Gfx12Backing {
+    fn new(dev: &Arc<Device>) -> Result<Self, String> {
+        let rings = Gfx12Rings::new(dev.info.num_se)
+            .ok_or_else(|| format!("GFX12 ring layout cannot cover {} shader engines", dev.info.num_se))?;
+        let ring = GpuBuf::new(dev, rings.size().next_multiple_of(1 << 20), false, false)?;
+        let table = GpuBuf::shader_data(dev, 4096, true)?;
+        let label = GpuBuf::with(dev, 4096, false, false, true)?;
+        // Matches the descriptor used by the calibrated GFX12 preallocated piece.
+        let ring_desc = attr_ring_descriptor(ring.va, rings.size() as u32);
+        let bytes: Vec<_> = ring_desc.into_iter().flat_map(u32::to_le_bytes).collect();
+        table.write(0xa0, &bytes);
+        label.write(0, &0u32.to_le_bytes());
+        Ok(Self { ring, rings, table, label, ring_desc })
+    }
+}
+
+/// Owned scanout-input storage, retained through every draw and sample using it.
+struct Gfx12ColourShadow {
+    buffer: GpuBuf,
+    rendered: bool,
+    logged_sample: bool,
+}
+
+type Gfx12ColourKey = (u64, u32, u32, u64);
+
+fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Option<(Gfx12ColourKey, ColorLayout)> {
+    let width = (colour.attrib2 >> 14 & 0x3fff) + 1;
+    let height = (colour.attrib2 & 0x3fff) + 1;
+    let info = colour.info & !(1 << 28);
+    let (bytes, layout) = match (info, info >> 2 & 31, info >> 8 & 7) {
+        (0x0004_0730, _, _) => (8, ColorLayout::Linear),
+        (_, 10, 0 | 6) if info & 3 == 0 => (4, ColorLayout::LinearColour {
+            info: 10 | (info & 0x0007_9f00), bytes: 4,
+        }),
+        _ => return None,
+    };
+    // The raster and sampler can share these aligned, single-plane rows.
+    // Guest tiled data and compression metadata never become the host CB.
+    (colour.base != 0 && colour.view == 0 && colour.attrib & (31 << 12) == 0
+        && colour.attrib2 >> 28 == 0 && colour.attrib3 & 0x1fff == 0
+        && (u64::from(width) * bytes) % 256 == 0
+        && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0 || colour.attrib3 >> 14 & 31 != 0))
+        .then_some(((colour.base, width, height, bytes), layout))
+}
+
+fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn(u64) -> bool) -> Result<ColorTarget, String> {
+    let colour = color_regs(read, slot);
+    let guest_info = colour.info;
+    if guest_info & (1 << 28) != 0 || colour.dcc_base != 0 {
+        return Err("GFX12 DCC colour draw quarantined".into());
+    }
+    let va = colour.base;
+    let dims = colour.attrib2;
+    if va == 0 {
+        return Err("GFX12 colour target has no backing".into());
+    }
+    let display = is_display(va);
+    if !display && colour.attrib3 >> 14 & 31 != 0 {
+        return Err("tiled target, no private layout".into());
+    }
+    let layout = if display && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
+        ColorLayout::LinearRgb10
+    } else if guest_info == 0x0004_0730 {
+        ColorLayout::Linear
+    } else {
+        let format = guest_info >> 2 & 31;
+        let bytes = match format {
+            1 => 1,
+            2 | 3 | 16..=19 => 2,
+            4..=10 => 4,
+            11 | 12 => 8,
+            14 => 16,
+            _ => return Err("GFX12 colour target element size is unknown".into()),
+        };
+        let info = format | (guest_info & 0x0007_9f00);
+        ColorLayout::LinearColour { info, bytes }
+    };
+    Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout })
 }
 
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
@@ -76,14 +189,11 @@ const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 
 impl NativeBackend {
-    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw) -> Result<Item, String> {
+    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw, lane: sync::QueueId) -> Result<(Item, super::Access), String> {
         let at = work.node.source.address;
-        if self.gfx.is_gfx12() {
-            // The gfx11 preamble and state emit below are not GFX12's (WCODEX/GTASPEED, G1–G4).
-            return Err(format!("{at:#x}: GFX12 draw (the gfx12 draw variant is not built yet)"));
-        }
         let state = work.state;
         let control = *list.control(state);
+        let mut indirect = None;
         let (count, index) = match draw {
             Draw::Auto { count } => (count, None),
             Draw::Indexed { count, address } => (count, Some((address, control.index_count))),
@@ -91,27 +201,69 @@ impl NativeBackend {
                 let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
                 (count, Some((control.index_base + first as u64 * size as u64, control.index_count.saturating_sub(first))))
             }
+            Draw::Indirect { indexed, offset, locations } if self.gfx.is_gfx12() => {
+                let args = control.draw_indirect_base.checked_add(u64::from(offset)).ok_or("indirect draw base overflow")?;
+                if args & 3 != 0 || !self.queues.vm().gpu_live(args, Draw::record_bytes(indexed)) {
+                    return Err(format!("{at:#x}: indirect draw arguments are outside live VM or unaligned"));
+                }
+                indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: None });
+                (1, indexed.then_some((control.index_base, control.index_count)))
+            }
+            Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride }
+                if self.gfx.is_gfx12() => {
+                if max_count == 0 {
+                    return Err(format!("{at:#x}: empty indirect multi-draw"));
+                }
+                let args = control.draw_indirect_base.checked_add(u64::from(offset)).ok_or("indirect draw base overflow")?;
+                let range = u64::from(stride) * u64::from(max_count - 1) + Draw::record_bytes(indexed);
+                if (args | u64::from(stride)) & 3 != 0 || !self.queues.vm().gpu_live(args, range)
+                    || count_address.is_some_and(|va| va & 3 != 0 || !self.queues.vm().gpu_live(va, 4))
+                {
+                    return Err(format!("{at:#x}: indirect multi-draw arguments are outside live VM or unaligned"));
+                }
+                let multi = gfx12_state::BringupIndirectMulti {
+                    draw_index: draw_index.register(0).map(|(register, _)| register),
+                    max_count, count_address: count_address.unwrap_or(0), stride,
+                };
+                indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: Some(multi) });
+                (1, indexed.then_some((control.index_base, control.index_count)))
+            }
             Draw::Indirect { .. } | Draw::IndirectMulti { .. } => return Err(format!("{at:#x}: indirect draw (not built yet)")),
+
             Draw::MultiAuto | Draw::MultiInstanced => return Err(format!("{at:#x}: multi-draw packet")),
         };
         if count == 0 {
             return Err(format!("{at:#x}: empty draw"));
         }
         // Hang guard D4: the index buffer the draw fetches must be live in the VM.
+        let mut native_index = None;
         if let Some((va, max)) = index {
             let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
-            let bytes = u64::from(max.max(count)) * u64::from(size);
+            let max = if indirect.is_some() { max } else { max.max(count) };
+            let bytes = u64::from(max) * u64::from(size);
+            if indirect.is_some() && bytes == 0 {
+                return Err(format!("{at:#x}: indirect indexed draw has no index range"));
+            }
             if let Some((a, n)) = outside_vm(&[(va, bytes)], |a, n| self.queues.vm().gpu_live(a, n)) {
-                return Err(format!("{at:#x}: index buffer {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+                if !self.gfx.is_gfx12() || indirect.is_some() {
+                    return Err(format!("{at:#x}: index buffer {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+                }
+                gfx12_state::warn_bringup("unbacked index buffer, using auto indices".into());
+            } else {
+                native_index = Some((va, max, size));
             }
         }
         // The guest's graphics registers at the draw (nonzero only): context, graphics SH (below
         // the compute registers) and UCONFIG.
+        let t_start = Instant::now();
         let mut regs: Vec<(u32, u32)> = Vec::with_capacity(512);
-        for (bank, base, words) in [(Bank::Context, 0x28000u32, 0x400usize), (Bank::Shader, 0xB000, 0x200), (Bank::Uconfig, 0x30000, 0x400)] {
+        // Dense copies for `read` (it is called many times a draw): context, SH, UCONFIG.
+        let mut dense = [[0u32; 0x400]; 3];
+        for (k, (bank, base, words)) in [(Bank::Context, 0x28000u32, 0x400usize), (Bank::Shader, 0xB000, 0x200), (Bank::Uconfig, 0x30000, 0x400)].into_iter().enumerate() {
             let mut group = [0u32; guest_gpu::worklist::GROUP_WORDS];
             for g in 0..words / guest_gpu::worklist::GROUP_WORDS {
                 list.copy_register_group(state, bank, g, &mut group);
+                dense[k][g * guest_gpu::worklist::GROUP_WORDS..][..group.len()].copy_from_slice(&group);
                 for (i, &v) in group.iter().enumerate() {
                     if v != 0 {
                         regs.push((base + 4 * (g * guest_gpu::worklist::GROUP_WORDS + i) as u32, v));
@@ -119,18 +271,72 @@ impl NativeBackend {
                 }
             }
         }
-        let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+        let read = |a: u32| {
+            let (k, base, words) = match a {
+                0x28000..0x29000 => (0, 0x28000, 0x400),
+                0xB000..0xB800 => (1, 0xB000, 0x200),
+                0x30000..0x31000 => (2, 0x30000, 0x400),
+                _ => return 0,
+            };
+            let i = ((a - base) / 4) as usize;
+            if i < words { dense[k][i] } else { 0 }
+        };
+        super::time("draw: registers", t_start.elapsed());
+        let sh = |i: usize| list.register(state, Bank::Shader, i);
+        if fixed_draw_has_no_effect(&read) {
+            let stage_writes = self.no_attachment_draw_writes(&sh, &read);
+            if empty_storage_writes(stage_writes.as_deref()) {
+                self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
+                return Ok((Item::Raw(Vec::new()), Access { reads: Some(Vec::new()), writes: stage_writes }));
+            }
+        }
         if !self.gfx.is_gfx12() {
             if let Some(why) = target_refusal(&read, |a, n| self.queues.vm().gpu_live(a, n)) {
                 return Err(format!("{at:#x}: {why} (hang guard)"));
             }
         }
-        let sh = |i: usize| list.register(state, Bank::Shader, i);
+        if self.gfx.is_gfx12() {
+            if lane != sync::QueueId(0) {
+                return Err(format!("{at:#x}: graphics packet on a compute queue"));
+            }
+            if work.node.predicated() {
+                gfx12_state::warn_bringup("draw predication approximated as enabled".into());
+            }
+            if control.num_instances > 1 {
+                gfx12_state::warn_bringup("instanced draw uses bring-up shader ABI".into());
+            }
+            let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, indirect);
+            let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
+            static LOG_DISPLAY: OnceLock<bool> = OnceLock::new();
+            if *LOG_DISPLAY.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
+                && self.host.is_display_buffer(base)
+            {
+                let code = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 0xff) << 40;
+                let (es, ps) = (code(ES.0), code(PS.0));
+                let outcome = result.as_ref().err().map_or("emitted", String::as_str);
+                let shape = read(0x28ec0);
+                // Keep room for title and attract passes after the repeated startup draws.
+                static DISPLAY_LOGGED: OnceLock<Mutex<std::collections::HashSet<(u64, u64, u64, u32, u32, String)>>> = OnceLock::new();
+                let mut seen = DISPLAY_LOGGED.get_or_init(Default::default).lock().unwrap();
+                if seen.len() < 128 && seen.insert((base, es, ps, shape, count, outcome.into())) {
+                    let words: Vec<_> = [0x28040, 0x28044, 0x28238, 0x2823c, 0x286cc, 0x286d0, 0x286d8,
+                        0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0, 0x30908]
+                        .into_iter().map(|reg| format!("{reg:x}={:x}", read(reg))).collect();
+                    eprintln!("gfx1201 display draw at {at:#x} dst {base:#x} ES {es:#x} PS {ps:#x} count {count}: {outcome} ({})", words.join(" "));
+                }
+            }
+            return result.map_err(|why| format!("{at:#x}: {why}"));
+        }
         let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
-        let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read).map_err(|e| format!("{at:#x}: ES: {e}"))?;
-        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| format!("{at:#x}: PS: {e}"))?;
-        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, ATTR_RING_ALLOC, false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
+        let t0 = Instant::now();
+        let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: ES: {e}"))?;
+        super::time("draw: ES stage", t0.elapsed());
+        let t0 = Instant::now();
+        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: PS: {e}"))?;
+        super::time("draw: PS stage", t0.elapsed());
+        let t_state = Instant::now();
+        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
         let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
@@ -142,26 +348,46 @@ impl NativeBackend {
         let (mut es_user, es_rsrc1, mut es_rsrc2) = stage_user(ES);
         if let Some(r) = es.1.ring {
             es_user.resize(r.user_sgpr as usize, 0);
-            let mut d = attr_ring_descriptor(ring.va, ATTR_RING_ALLOC as u32);
+            let mut d = attr_ring_descriptor(ring.va, attr_ring_bytes(self.dev.info.num_se) as u32);
             d[1] |= (r.param_exports * 16) << 16;
             es_user.extend_from_slice(&d);
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
         }
-        let (ps_user, ps_rsrc1, ps_rsrc2) = stage_user(PS);
+        let (mut ps_user, ps_rsrc1, mut ps_rsrc2) = stage_user(PS);
+        if let Some(t) = &ps.1.table {
+            let t0 = Instant::now();
+            let (va, _) = self.table_for(&t.views, t.slots).map_err(|e| format!("{at:#x}: PS image table: {e}"))?;
+            super::time("draw: PS image table", t0.elapsed());
+            ps_user.resize(t.user_sgpr as usize, 0);
+            ps_user.extend_from_slice(&[va as u32, (va >> 32) as u32]);
+            ps_rsrc2 = user_sgprs(ps_rsrc2, u32::from(t.host_user));
+            self.graphics.table_draws.fetch_add(1, Ordering::Relaxed);
+        }
 
         // DB_RENDER_CONTROL depth/stencil clear, copy or RESUMMARIZE: a depth-metadata pass. With no
         // native depth yet it has nothing to do (run with the bits stripped, title draw 13 with its
         // six leftover colour targets hung the GFX ring).
-        if read(0x28000) & 0x1f != 0 {
-            return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {:#x}; no native depth yet)", read(0x28000) & 0x1f));
+        match depth_pass(read(0x28000)) {
+            DepthPass::Draw => {}
+            // HTILE is off for native depth: rebuilding it has nothing to do.
+            DepthPass::Resummarize => return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) })),
+            DepthPass::NeedsHtile(bits) => return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {bits:#x}; no native depth yet)")),
         }
-        let (mut s, report) = reemit::State::from_guest(regs.iter().copied());
         // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
         // path proved, and its overlay: colour targets at their guest addresses with the guest
-        // swizzle but no DCC/CMASK/FMASK, and no depth or stencil yet.
-        report.admit(&s).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        // swizzle but no DCC/CMASK/FMASK. Conversion and admission are memoized (StateCache).
+        let t0 = Instant::now();
+        let mut s = self.graphics.states.lock().unwrap().convert(&regs).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        super::time("draw: state convert", t0.elapsed());
+        let t0 = Instant::now();
+        // Only the targets the PS really writes (R2 21:30: an export-free PS with CB_TARGET_MASK
+        // all ones over six aliased targets hung the GFX ring and forced a MODE2 reset).
+        let effective = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
         let mut targets = [None; 8];
         for (i, t) in targets.iter_mut().enumerate() {
+            if (effective >> (4 * i)) & 15 == 0 {
+                continue;
+            }
             let r = 0x3c * i as u32;
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
@@ -175,9 +401,11 @@ impl NativeBackend {
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
             }
         }
+        super::time("draw: state targets", t0.elapsed());
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
+        s.set(0x28238, &[effective]);
         if let Some(t) = depth_target(&read) {
             s.depth(&t);
         }
@@ -192,6 +420,22 @@ impl NativeBackend {
             return Err("over DS_NATIVE_DRAW_MAX".into());
         }
 
+        // DS_NATIVE_DRAW_LOG=display: draws into a display buffer, with their PS resources (the
+        // first 64 such draws after 20 s, so a menu's composite shows up).
+        static DISPLAY_LOG: OnceLock<(bool, Instant)> = OnceLock::new();
+        static DISPLAY_LOGGED: AtomicU64 = AtomicU64::new(0);
+        let (display_log, started) = *DISPLAY_LOG.get_or_init(|| (std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"), Instant::now()));
+        if display_log && started.elapsed() > Duration::from_secs(20)
+            && targets.iter().flatten().any(|t| match std::env::var("DS_NATIVE_DRAW_LOG_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                Some(va) => t.va == va,
+                None => self.host.is_display_buffer(t.va),
+            })
+            && DISPLAY_LOGGED.fetch_add(1, Ordering::Relaxed) < 64
+        {
+            let regs: Vec<String> = [0x28c70u32, 0x28c74, 0x28ee0, 0x28780, 0x28784, 0x28788, 0x28714, 0x2823c, 0x28238, 0x28808, 0x28b54, 0x286d8, 0x286cc]
+                .iter().map(|a| format!("{a:x}={:x}/{:x}", read(*a), s.regs.get(a).copied().unwrap_or(0))).collect();
+            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
+        }
         static LOG: OnceLock<bool> = OnceLock::new();
         if *LOG.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1")) {
             let n = self.graphics.draws.load(Ordering::Relaxed);
@@ -203,6 +447,8 @@ impl NativeBackend {
                 eprintln!("native draw {n} host regs: {}", regs.join(" "));
             }
         }
+        super::time("draw: state", t_state.elapsed());
+        let t_emit = Instant::now();
         let mut ib = crate::pm4::Ib::new(false);
         reemit::clear_state(&mut ib);
         preamble_gfx11(&mut ib, es.1.va, ring.va);
@@ -240,11 +486,236 @@ impl NativeBackend {
                 }
             }
         }
-        Ok(Item::Raw(ib.w))
+        super::time("draw: emit", t_emit.elapsed());
+        // What the draw writes (for the walker's LOAD_*_REG seals, ARCH): its targets and its
+        // stages' storage. Reads are checked against the VM above, not listed.
+        let writes = target_writes(&read, effective).and_then(|mut w| {
+            w.extend(es.0.as_ref()?);
+            w.extend(ps.0.as_ref()?);
+            Some(w)
+        });
+        Ok((Item::Raw(ib.w), super::Access { reads: Some(Vec::new()), writes }))
+    }
+
+    fn gfx12_colour_shadow(&self, key: Gfx12ColourKey, layout: ColorLayout) -> Result<ColorTarget, String> {
+        let (_, width, height, bytes_per_pixel) = key;
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let shadow = match shadows.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let bytes = u64::from(width) * u64::from(height) * bytes_per_pixel;
+                let buffer = GpuBuf::shader_data(&self.dev, bytes, false)?;
+                // The first draw may blend. Clear the newly allocated backing before binding it.
+                // SAFETY: the CPU mapping has no other users and has not been submitted.
+                unsafe { buffer.cpu.write_bytes(0, buffer.size as usize) };
+                gfx12_state::warn_bringup(format!("binding owned linear {bytes_per_pixel}-byte colour target {:#x}", key.0));
+                entry.insert(Gfx12ColourShadow { buffer, rendered: false, logged_sample: false })
+            }
+        };
+        Ok(ColorTarget { va: shadow.buffer.va, width, height, layout })
+    }
+
+    pub(super) fn gfx12_colour_sample(&self, words: [u32; 8], render_targets: &[u64]) -> Option<[u32; 8]> {
+        let (key @ (base, width, height, bytes), format) = gfx12_colour_sample_key(words)?;
+        if render_targets.contains(&base) {
+            return None;
+        }
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let shadow = shadows.get_mut(&key).filter(|shadow| shadow.rendered)?;
+        let descriptor = graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
+            va: shadow.buffer.va, size: shadow.buffer.size, width, height,
+            row_pitch: u64::from(width) * bytes, modifier: 0,
+            format, dst_sel: (words[3] & 4095) as u16,
+        })?;
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        if !shadow.logged_sample && *TRACE.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display")) {
+            shadow.logged_sample = true;
+            eprintln!("gfx1201 sampled colour {base:#x} from owned linear backing ({width}x{height})");
+        }
+        Some(descriptor)
+    }
+
+    pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
+        if self.gfx.is_gfx12() {
+            for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
+                if start < base.saturating_add(shadow.buffer.size) && base < end {
+                    shadow.rendered = false;
+                }
+            }
+        }
+    }
+
+    /// A positive empty write set can be established before any descriptor
+    /// reads if neither stage contains a storage-writing instruction.
+    fn no_attachment_draw_writes(&self, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Option<Vec<(u64, u64)>> {
+        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+        for (stage, (lo, rsrc, _), wave) in [
+            (GraphicsStage::Primitive, ES, if read(0x28b54) & (1 << 22) != 0 { 32 } else { 64 }),
+            (GraphicsStage::Pixel, PS, if read(0x286d8) & (1 << 15) != 0 { 32 } else { 64 }),
+        ] {
+            let code_base = u64::from(sh(lo)) << 8 | u64::from(sh(lo + 1) & 255) << 40;
+            if code_base == 0 && matches!(stage, GraphicsStage::Pixel) {
+                continue;
+            }
+            let words = self.host.program(code_base)?;
+            let launch = GraphicsLaunch { code_base, rsrc1: sh(rsrc), rsrc2: sh(rsrc + 1), wave, host, stage };
+            let plan = GraphicsPlan::new(&words, launch).ok()?;
+            let instructions = rdna::decode_words(&words).ok()?;
+            if instructions.is_empty() || rdna::translate::writes_memory(&instructions)
+                || instructions.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
+                || plan.resources().resources.iter().any(|resource| resource.written)
+            {
+                return None;
+            }
+        }
+        Some(Vec::new())
+    }
+
+    /// Submit a best-effort draw with only the attachment backing we can bind.
+    fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
+        instances: u32, index: Option<(u64, u32, u32)>,
+        indirect: Option<gfx12_state::BringupIndirect>) -> Result<(Item, Access), String> {
+        let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+        let exports = read(0x28714);
+        let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
+        let target_mask = read(0x28238) & shader_mask;
+        let mut spans = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+        let mut rendered_shadows = Vec::new();
+        let mut render_targets = Vec::new();
+        let mut unbound_colours = Vec::new();
+        let colours = std::array::from_fn(|slot| {
+            if target_mask >> (slot * 4) & 15 == 0 {
+                return None;
+            }
+            let guest = color_regs(&read, slot as u32);
+            if !self.host.is_display_buffer(guest.base) {
+                if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
+                    match self.gfx12_colour_shadow(key, layout) {
+                        Ok(target) => {
+                            rendered_shadows.push(key);
+                            render_targets.push(base);
+                            spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * bytes));
+                            return Some(target);
+                        }
+                        Err(error) => {
+                            gfx12_state::warn_bringup(format!("colour slot {slot} shadow: {error}"));
+                            unbound_colours.push(format!("CB slot unbound: shadow allocation: {error}, slot {slot}"));
+                            return None;
+                        }
+                    }
+                }
+            }
+            let target = match gfx12_linear_target(&read, slot as u32, |va| self.host.is_display_buffer(va)) {
+                Ok(target) => target,
+                Err(error) => {
+                    gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
+                    unbound_colours.push(format!("CB slot unbound: {error}, slot {slot}"));
+                    return None;
+                }
+            };
+            let row_bytes = (u64::from(target.width) * target.bytes_per_pixel()).next_multiple_of(128);
+            let bytes = row_bytes * u64::from(target.height);
+            if !self.queues.vm().gpu_live(target.va, bytes) {
+                gfx12_state::warn_bringup(format!("colour slot {slot}: linear range outside live VM"));
+                unbound_colours.push(format!("CB slot unbound: linear range outside live VM, slot {slot}"));
+                return None;
+            }
+            spans.writes.as_mut().unwrap().push((target.va, bytes));
+            render_targets.push(target.va);
+            Some(target)
+        });
+        let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
+            let dims = read(0x28ec0);
+            ColorTarget { va: 0, width: (dims >> 14 & 0x3fff) + 1,
+                height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
+        });
+        let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?;
+        if let (Some(reads), Some(writes)) = (&spans.reads, &spans.writes) {
+            if writes.iter().any(|&(va, bytes)| reads.iter().any(|&(start, len)| {
+                start < va.saturating_add(bytes) && va < start.saturating_add(len)
+            })) {
+                gfx12_state::warn_bringup("draw aliases colour target and shader input".into());
+            }
+        }
+        let ps_rsrc2 = sh(PS.1 + 1);
+        let ps_count = gfx12_state::ps_user_sgprs(ps_rsrc2);
+        if ps.ring.is_some() || ps_count > 32 {
+            return Err("GFX12 draw has no executable pixel user-data ABI".into());
+        }
+        let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
+        if let Some(table) = &ps.table {
+            let (ptr, _) = self.table_for_gfx12_draw(&table.views, table.slots, &render_targets)
+                .map_err(|e| format!("GFX12 display PS table: {e}"))?;
+            ps_user.resize(table.user_sgpr as usize, 0);
+            ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
+        }
+        let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
+        let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
+        let es_count = es_user.len() as u32;
+        let es_rsrc2 = ((es_count & 31) << 1) | ((es_count & 32) << 22);
+        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_rsrc2, user: es_user };
+        let ps_count = ps_user.len() as u32;
+        let ps_rsrc2 = ((ps_count & 31) << 1) | ((ps_count & 32) << 22);
+        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2, user: ps_user };
+        let n = self.graphics.draws.load(Ordering::Relaxed);
+        let first_label = u32::try_from(n + 1).map_err(|_| "GFX12 draw sequence exhausted")?;
+        let ctx = PreallocatedPieceContext {
+            code_va: es.va, table_va: backing.table.va, ring_va: backing.ring.va,
+            label_va: backing.label.va, first_label,
+        };
+        let draw = PreallocatedPieceDraw { template: &template, target, es: &es_p, ps: &ps_p, es_bytes: es.bytes, ps_bytes: ps.bytes };
+        if indirect.is_some() {
+            // CP reads the records at execution, including records prior GPU work writes.
+            spans.reads = None;
+        }
+        let bindings = gfx12_state::BringupBindings {
+            colours, target_mask, shader_mask, exports, instances, index, indirect,
+            param_exports: es.ring.map_or(0, |ring| ring.param_exports),
+        };
+        let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        for reason in unbound_colours {
+            self.skipped.note_unbound_colour(&reason);
+        }
+        ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        // This queue orders the raster writes before any later draw's sampling.
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        for key in rendered_shadows {
+            shadows.get_mut(&key).unwrap().rendered = true;
+        }
+        drop(shadows);
+        self.graphics.draws.fetch_add(1, Ordering::Relaxed);
+        Ok((Item::Raw(ib.w), spans))
     }
 
     /// The prepared, placed program of one stage.
-    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Result<((), Stage), String> {
+    /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
+    /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
+    fn plan_resources(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<Vec<rdna::analysis::Resource>>, String> {
+        let words = self.host.program(code_base).ok_or("program code not readable")?;
+        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+        let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
+        let code_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            words.hash(&mut h);
+            h.finish()
+        };
+        let plan_key = (stage as u8, code_base, rsrc1, rsrc2, wave, code_hash);
+        if let Some(r) = self.graphics.plans.lock().unwrap().get(&plan_key).cloned() {
+            return r;
+        }
+        let r = GraphicsPlan::new(&words, launch).map(|p| Arc::new(p.resources().resources.clone())).map_err(|e| e.0);
+        let mut plans = self.graphics.plans.lock().unwrap();
+        if plans.len() > 16384 {
+            plans.clear();
+        }
+        plans.insert(plan_key, r.clone());
+        r
+    }
+
+    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -254,9 +725,73 @@ impl NativeBackend {
         let words = self.host.program(code_base).ok_or("program code not readable")?;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
-        let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
-        let resources = &plan.resources().resources;
-        let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
+        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
+        let resources = &resources[..];
+        let checked_plan = if gfx12_access.is_some() {
+            Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
+        } else {
+            None
+        };
+        let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
+        let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
+            .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
+        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        if let Some((access, display)) = gfx12_access {
+            let checked = (|| -> Result<(), String> {
+                let plan = checked_plan.as_ref().unwrap();
+                if plan.pixel_writes_memory() || (!display && !plan.resources().loads.is_empty()) {
+                    return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
+                }
+                let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
+                let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
+                reads.extend(scalar);
+                for (resource, words) in resources.iter().zip(&descriptors) {
+                    if display && !resource.written && !resource.runtime && !resource.picked {
+                        if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
+                            continue;
+                        }
+                        if resource.kind == ResKind::Image {
+                            let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
+                            let texture = crate::native_images::GuestTexture::decode(raw);
+                            let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
+                                .map_err(|why| format!("GFX12 display PS source: {why}"))?;
+                            let range = surface.range();
+                            reads.push((range.start, range.end - range.start));
+                            continue;
+                        }
+                    }
+                    let Some([lo, hi, records, flags]) = words.as_deref() else {
+                        return Err("GFX12 draw needs a direct buffer descriptor".into());
+                    };
+                    let stride = (hi >> 16) & 0x3fff;
+                    if resource.kind != ResKind::Buffer || resource.written || resource.runtime || resource.open || resource.picked
+                        || hi >> 30 != 0 || flags & ((1 << 23) | (3 << 30)) != 0
+                        || !matches!(((flags >> 28) & 3, stride), (0, 1..) | (3, 0))
+                    {
+                        return Err("GFX12 draw needs a closed un-swizzled read-only V#".into());
+                    }
+                    let base = u64::from(*lo) | u64::from(hi & 0xffff) << 32;
+                    let len = u64::from(stride.max(1)) * u64::from(*records) + 15;
+                    if base == 0 || *records == 0 || !self.queues.vm().gpu_live(base, len) {
+                        return Err("GFX12 draw V# lies outside the live VM".into());
+                    }
+                    reads.push((base, len));
+                }
+                for inst in code.as_ref().unwrap() {
+                    if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
+                        return Err("GFX12 draw V# uses an unproved scalar offset".into());
+                    }
+                }
+                if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
+                    return Err("GFX12 draw shader input lies outside the live VM".into());
+                }
+                Ok(())
+            })();
+            if let Err(error) = checked {
+                gfx12_state::warn_bringup(error);
+                *access = Access::default();
+            }
+        }
         if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
             // Hang guard D4 (R2 20:04): every passed-through T# extent is live in the VM, checked
             // per draw (the stage cache below keys on descriptors, not on the VM).
@@ -265,17 +800,34 @@ impl NativeBackend {
                 .collect();
             let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
             if let Some((a, n)) = outside_vm(&extents, |a, n| self.queues.vm().gpu_live(a, n)) {
-                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+                // (The words let MEM check the extent decode; the skip table strips hex words.)
+                let words = extents.iter().position(|e| *e == (a, n)).and_then(|k| images.iter().flatten().nth(k));
+                let words = words.map_or(String::new(), |w| w.iter().map(|w| format!(" {w:#010x}")).collect());
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
             }
         }
         let store_stage = match stage {
             GraphicsStage::Pixel => store::Stage::Pixel,
             GraphicsStage::Primitive => store::Stage::Geometry,
         };
+        // What the stage writes (storage buffers and images), from its descriptors: None when
+        // a written resource's extent is unknown.
+        let stage_writes = super::access(resources, &descriptors, &[]).writes;
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, descriptors.clone(), key_regs);
+        // A guest linear view can still name a target whose current writes
+        // went to private native CB backing. It must bind that allocation too.
+        let owned_colour_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && [read(0x286cc), read(0x286d0)] == [2; 2]
+            && {
+                let colours = self.graphics.gfx12_colours.lock().unwrap();
+                resources.iter().zip(&descriptors).filter(|(res, _)| res.kind == ResKind::Image && !res.written)
+                    .filter_map(|(_, words)| words.as_deref()?.try_into().ok())
+                    .filter_map(gfx12_colour_sample_key)
+                    .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
+            };
+        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
         if let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
-            return v.clone().map(|s| ((), s));
+            return v.clone().map(|s| (stage_writes, s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
@@ -288,7 +840,8 @@ impl NativeBackend {
             }
         }
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-        if std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1") {
+        let log_mode = std::env::var("DS_NATIVE_DRAW_LOG").ok();
+        if matches!(log_mode.as_deref(), Some("1" | "display")) {
             let mut line = format!("native stage {stage:?} code {code_base:#x}:");
             for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
                 let base = match (r.kind, d.as_deref()) {
@@ -299,20 +852,131 @@ impl NativeBackend {
                 let head: Vec<String> = base.map(|b| (0..4).map(|k| self.host.read_u32(b + 4 * k).map_or("--".into(), |v| format!("{v:08x}"))).collect()).unwrap_or_default();
                 line += &format!(" [{i} {:?} {:x?} at {base:x?}: {}]", r.kind, d, head.join(" "));
             }
-            eprintln!("{line}");
+            if log_mode.as_deref() == Some("1") {
+                eprintln!("{line}");
+            } else if matches!(stage, GraphicsStage::Pixel) {
+                LAST_PS.with(|l| *l.borrow_mut() = line);
+            }
         }
-        let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
-            .and_then(|p| {
+        let atlas_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && images.iter().flatten().count() == 1
+            && images.iter().flatten().any(|words| gfx12_atlas_view(*words))
+            && resources.iter().all(|resource| !resource.written)
+            && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
+                .all(|i| i.base_name() == Some("image_sample") && i.mimg_dim() == 5));
+        let prepared = if owned_colour_input {
+            Err("GFX12 draw needs its owned colour input".into())
+        } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
+            graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, &words, launch,
+                Descriptors::Guest(snap), 1, 0, None, &user, read)
+        } else {
+            graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
+        };
+        let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
-                Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring })
+                Ok(Stage {
+                    va: placed.va, vgprs: p.program.vgprs, bytes: (p.program.code.len() * 4) as u32,
+                    ring: p.program.attribute_ring, table: None,
+                })
             });
+        // A PS whose views cannot be used in place reads them through a host image table:
+        // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
+        let result = match result {
+            Err(e) if matches!(stage, GraphicsStage::Pixel)
+                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
+                && (owned_colour_input || e.contains("nontrivial host image layout")
+                    || atlas_input && e.contains("is not converted for Gfx12")) => {
+                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+                let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
+                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
+                    .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snap, proof, read)
+                    .map_err(|t| format!("{e}; image table: {t}"))
+                    .and_then(|p| {
+                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
+                        Ok(Stage {
+                            va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
+                            ring: p.graphics.program.attribute_ring, table: Some(table),
+                        })
+                    })
+            }
+            r => r,
+        };
         let mut stages = self.graphics.stages.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }
         stages.insert(key, result.clone());
-        result.map(|s| ((), s))
+        result.map(|s| (stage_writes, s))
     }
+}
+
+fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
+    let texture = crate::native_images::GuestTexture::decode(words);
+    if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
+        || words[4] != 0 || words[5] & 0xf0 != 0
+    {
+        return None;
+    }
+    let (bytes, format) = match texture.format() {
+        56 => (4, graphics::HostImageFormat::Rgba8Unorm),
+        71 => (8, graphics::HostImageFormat::Rgba16Float),
+        130 => (4, graphics::HostImageFormat::Rgba8Srgb),
+        _ => return None,
+    };
+    let (width, height) = texture.dimensions();
+    Some(((texture.base(), width, height, bytes), format))
+}
+
+/// The captured atlas is one physical sRGB layer with a complete 2D mip
+/// chain. The broad dimension-conversion fallback stays disabled.
+fn gfx12_atlas_view(words: [u32; 8]) -> bool {
+    let texture = crate::native_images::GuestTexture::decode(words);
+    texture.format() == 130 && texture.dimensions() == (2048, 2048)
+        && words[3] >> 28 == 13 && (words[3] >> 20) & 31 == 9
+        && (words[3] >> 12) & 255 == 0xb0
+        && words[4] == 0 && words[5] == 0xb0 && words[6] == 0 && words[7] == 0
+}
+
+fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
+    let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+    let count = read(0x28004);
+    // ZPASS and failure counter enables are independent of DB_DEPTH_CONTROL.
+    let counts_occlusion = count & 0x00ff_f000 != 0
+        || (count & 0x0000_0f00 != 0 && count & 1 == 0);
+    colour == 0 && (read(0x28808) >> 4 & 7) <= 1
+        && read(0x28800) == 0 && read(0x28000) & 0x101f == 0
+        && read(0x28b94) == 0 && !counts_occlusion
+}
+
+fn empty_storage_writes(writes: Option<&[(u64, u64)]>) -> bool {
+    writes.is_some_and(<[_]>::is_empty)
+}
+
+/// The lift omits an attribute binding when the ES exports no parameters.
+fn gfx12_es_user_data(
+    ring: Option<crate::program::AttributeRing>, guest_rsrc2: u32,
+    user: impl Fn(usize) -> u32, mut ring_desc: [u32; 4],
+) -> Result<Vec<u32>, String> {
+    let guest_count = gfx12_state::ps_user_sgprs(guest_rsrc2);
+    if guest_count > 32 {
+        return Err("GFX12 draw has no executable ES user-data ABI".into());
+    }
+    let Some(ring) = ring else {
+        return Ok((0..guest_count).map(user).collect());
+    };
+    if ring.user_sgpr + 4 != ring.host_user_sgprs || ring.host_user_sgprs > 32
+        || (ring.user_sgpr as usize) < guest_count
+    {
+        return Err("GFX12 draw has no executable attribute-ring ABI".into());
+    }
+    let mut data: Vec<_> = (0..ring.user_sgpr as usize).map(user).collect();
+    ring_desc[1] |= (ring.param_exports * 16) << 16;
+    data.extend(ring_desc);
+    Ok(data)
 }
 
 /// Bytes per index from VGT_INDEX_TYPE.
@@ -323,6 +987,14 @@ fn index_size(index_type: u32) -> Result<u32, String> {
         2 => Ok(1),
         t => Err(format!("index type {t}")),
     }
+}
+
+/// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
+/// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
+/// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
+fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
+    let formatted = (0..8).filter(|i| (col_format >> (4 * i)) & 15 != 0).fold(0, |m, i| m | 15 << (4 * i));
+    target & shader & formatted
 }
 
 /// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
@@ -345,8 +1017,8 @@ fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attach
 /// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
 /// size the target, else its base page.
 fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
-    let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
-    let mask = read(0x28238);
+    let host = |sw: u32| rdna::reenc::host_implements_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
+    let mask = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
     for n in 0..8 {
         let c = color_regs(read, n);
         if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
@@ -356,6 +1028,8 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
         if !host(sw) {
             return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
         }
+        // Host-written in its own equation: later in-place reads of this surface match.
+        rdna::reenc::mark_host_tiled(c.base, sw);
         let spans: Vec<(u64, u64)> = match c.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             Err(_) => vec![(c.base, 4096)],
@@ -373,6 +1047,11 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
     }
     if z & 3 != 0 || stencil & 1 != 0 {
         let d = depth_regs(read);
+        for (bases, info, bound) in [(d.depth, z, z & 3 != 0), (d.stencil, stencil, stencil & 1 != 0)] {
+            if bound {
+                bases.iter().for_each(|&b| rdna::reenc::mark_host_tiled(b, (info >> 4) & 31));
+            }
+        }
         let spans: Vec<(u64, u64)> = match d.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             // (HTILE needs its allocation geometry: the plane bases' pages, then.)
@@ -398,6 +1077,47 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
 /// The guest's bound depth/stencil target as a native one: planes at their guest addresses (write
 /// bases; the guest keeps read and write equal), its format and swizzle mode, no HTILE. None when
 /// neither plane is bound. The swizzle mode is checked by `target_refusal` (hang guard D4).
+/// The memory a draw's fixed-function outputs write: the colour targets the PS writes
+/// (`effective` mask), the bound depth/stencil planes, by MEM's footprints. None (unknown) when a
+/// footprint cannot be sized or stream-out is on.
+fn target_writes(read: &dyn Fn(u32) -> u32, effective: u32) -> Option<Vec<(u64, u64)>> {
+    if read(0x28b94) != 0 {
+        return None; // VGT_STRMOUT_CONFIG: stream-out writes buffers this does not size
+    }
+    let mut w = Vec::new();
+    for n in 0..8 {
+        let c = color_regs(read, n);
+        if (effective >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
+            continue;
+        }
+        w.extend(c.footprints(None).ok()?.data.iter().map(|r| (r.start, r.end - r.start)));
+    }
+    let (z, stencil) = (read(0x28040), read(0x28044));
+    if z & 3 != 0 || stencil & 1 != 0 {
+        w.extend(depth_regs(read).footprints(None).ok()?.data.iter().map(|r| (r.start, r.end - r.start)));
+    }
+    Some(w)
+}
+
+#[derive(Debug, PartialEq)]
+enum DepthPass {
+    Draw,
+    /// RESUMMARIZE only: rebuild HTILE from depth.
+    Resummarize,
+    /// Depth/stencil clear (fast, through HTILE) or depth/stencil copy: the DB_RENDER_CONTROL bits.
+    NeedsHtile(u32),
+}
+
+/// What a draw's DB_RENDER_CONTROL asks of the DB (bits 0..4: depth clear, stencil clear,
+/// depth copy, stencil copy, RESUMMARIZE).
+fn depth_pass(db_render_control: u32) -> DepthPass {
+    match db_render_control & 0x1f {
+        0 => DepthPass::Draw,
+        0x10 => DepthPass::Resummarize,
+        bits => DepthPass::NeedsHtile(bits),
+    }
+}
+
 fn depth_target(read: &dyn Fn(u32) -> u32) -> Option<reemit::DepthTarget> {
     let d = depth_regs(read);
     let z_format = d.z_info & 3;
@@ -434,6 +1154,57 @@ mod target_tests {
     use super::*;
 
     #[test]
+    fn resummarize_is_a_no_op_without_htile_and_clears_still_need_it() {
+        assert_eq!(depth_pass(0), DepthPass::Draw);
+        assert_eq!(depth_pass(0x10 | 0x100), DepthPass::Resummarize);
+        assert_eq!(depth_pass(0x1), DepthPass::NeedsHtile(1));
+        assert_eq!(depth_pass(0x11), DepthPass::NeedsHtile(0x11));
+        assert_eq!(depth_pass(0x4), DepthPass::NeedsHtile(4));
+    }
+
+    #[test]
+    fn a_draw_writes_its_exported_targets_and_unknown_with_stream_out() {
+        // Target 0: 8_8_8_8 (format 10), linear, 64x16 at 0x1_0000_0000; exported (mask 0xf).
+        let list = vec![(0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ec0, 63 << 14 | 15), (0x28ee0, 1 << 24)];
+        let read = regs(&list);
+        let w = target_writes(&read, 0xf).expect("sized");
+        assert!(!w.is_empty() && w.iter().all(|&(a, n)| a >= 0x1_0000_0000 && n > 0), "{w:x?}");
+        assert!(w.iter().map(|&(_, n)| n).sum::<u64>() >= 64 * 16 * 4);
+        // Not exported: nothing written.
+        assert_eq!(target_writes(&read, 0), Some(vec![]));
+        // Stream-out on: unknown.
+        let mut so = list.clone();
+        so.push((0x28b94, 1));
+        assert_eq!(target_writes(&regs(&so), 0xf), None);
+    }
+
+    #[test]
+    fn gfx12_colour_shadow_matches_single_layer_tiled_half_float() {
+        let colour = crate::native_images::attachments::ColorRegs {
+            base: 0x382e50000,
+            dcc_base: 0x3ac3f8000,
+            info: 0x10040730,
+            attrib: 0,
+            attrib2: (3839 << 14) | 2159,
+            attrib3: 27 << 14,
+            view: 0,
+            dcc_control: 0x180028,
+        };
+        assert_eq!(gfx12_colour_key(colour), Some(((colour.base, 3840, 2160, 8), ColorLayout::Linear)));
+        let srgb = crate::native_images::attachments::ColorRegs { info: 0x0000_8628, dcc_base: 0, ..colour };
+        assert_eq!(gfx12_colour_key(srgb), Some(((colour.base, 3840, 2160, 4),
+            ColorLayout::LinearColour { info: 0x0000_860a, bytes: 4 })));
+        let untiled = crate::native_images::attachments::ColorRegs { attrib3: 0, ..srgb };
+        assert_eq!(gfx12_colour_key(untiled), None);
+        assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
+            view: 1, ..colour
+        }), None);
+        assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
+            dcc_base: 0, info: 0x00040730, attrib3: 0, ..colour
+        }), None);
+    }
+
+    #[test]
     fn the_guest_depth_target_becomes_a_native_one() {
         let none = |_: u32| 0u32;
         assert!(depth_target(&none).is_none());
@@ -459,17 +1230,32 @@ mod target_tests {
     }
 
     #[test]
+    fn only_targets_the_ps_exports_to_are_enabled() {
+        // MEM's draw #73 / the evo MRT hang: TARGET_MASK all ones, PS exports nothing.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0, 0), 0);
+        // One target exported (format 4 on MRT0), shader writes RGBA there.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0xf, 4), 0xf);
+        // The guest's own mask still limits channels.
+        assert_eq!(effective_target_mask(0x3, 0xff, 0x44), 0x3);
+        // MRT1 exported but MRT0 not formatted.
+        assert_eq!(effective_target_mask(0xff, 0xff, 0x40), 0xf0);
+    }
+
+    #[test]
     fn a_target_in_a_mode_gfx11_lacks_or_outside_the_vm_is_refused() {
         let all = |_: u64, _: u64| true;
         // Target 0 bound, format 10 (8_8_8_8), base 0x1_0000_0000.
-        let bound = |sw: u32| vec![(0x28238, 0xf), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
+        let bound = |sw: u32| vec![(0x28238, 0xf), (0x2823c, 0xf), (0x28714, 4), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
         let ok = bound(27);
         assert_eq!(target_refusal(&regs(&ok), all), None);
         let standard = bound(9);
         assert!(target_refusal(&regs(&standard), all).unwrap().contains("swizzle mode 9"));
         // Masked off, a bad mode doesn't matter.
-        let masked = [(0x28238, 0xf0), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        let masked = [(0x28238, 0xf0), (0x2823c, 0xff), (0x28714, 0x44), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
         assert_eq!(target_refusal(&regs(&masked), all), None);
+        // Not exported by the PS (COL_FORMAT 0): not a bound target either.
+        let unexported = [(0x28238, 0xf), (0x2823c, 0xf), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        assert_eq!(target_refusal(&regs(&unexported), all), None);
         // Not live: refused with the address.
         assert!(target_refusal(&regs(&ok), |_, _| false).unwrap().contains("0x100000000"));
         // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
@@ -484,14 +1270,86 @@ mod target_tests {
 }
 
 #[cfg(test)]
-mod attr_ring_tests {
+mod gfx12_draw_tests {
     use super::*;
 
     #[test]
-    fn the_ring_covers_every_shader_engine() {
-        // Per-SE size times the most SEs a gfx11/gfx12 part has (6), and 64 KiB aligned.
-        assert!(ATTR_RING_ALLOC >= ATTR_RING_BYTES * 6);
-        assert_eq!(ATTR_RING_ALLOC % (1 << 16), 0);
-        assert!(ATTR_RING_ALLOC <= u32::MAX as u64);
+    fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
+        let mut regs = HashMap::from([(0x28238, u32::MAX), (0x28808, 0x00cc_0000), (0x28000, 0x60)]);
+        assert!(fixed_draw_has_no_effect(&|addr| regs.get(&addr).copied().unwrap_or(0)));
+        assert!(empty_storage_writes(Some(&[])));
+        assert!(!empty_storage_writes(None));
+        assert!(!empty_storage_writes(Some(&[(0x1000, 4)])));
+        for (addr, value) in [(0x28800, 1), (0x28000, 1), (0x28b94, 1), (0x28808, 0x20),
+            (0x28004, 0x1100_0100), (0x28004, 0x0000_1001)] {
+            let previous = regs.insert(addr, value);
+            assert!(!fixed_draw_has_no_effect(&|key| regs.get(&key).copied().unwrap_or(0)));
+            if let Some(previous) = previous {
+                regs.insert(addr, previous);
+            } else {
+                regs.remove(&addr);
+            }
+        }
+    }
+
+    #[test]
+    fn gfx12_atlas_fallback_requires_the_captured_single_layer_view() {
+        let words = [0x0445_0000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0xb0, 0, 0];
+        assert!(gfx12_atlas_view(words));
+        for (index, bit) in [(3, 1 << 12), (3, 1 << 20), (4, 1), (5, 1 << 4), (6, 1 << 21)] {
+            let mut variant = words;
+            variant[index] ^= bit;
+            assert!(!gfx12_atlas_view(variant));
+        }
+        let tiled = [0x0382_e500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0003_ac3f];
+        let mut linear = tiled;
+        linear[3] &= !(31 << 20);
+        linear[6] = 0;
+        linear[7] = 0;
+        assert_eq!(gfx12_colour_sample_key(tiled),
+            Some(((0x3_82e5_0000, 3840, 2160, 8), graphics::HostImageFormat::Rgba16Float)));
+        assert_eq!(gfx12_colour_sample_key(tiled), gfx12_colour_sample_key(linear));
+        let mut srgb = tiled;
+        srgb[1] = (srgb[1] & !(511 << 20)) | (130 << 20);
+        assert_eq!(gfx12_colour_sample_key(srgb),
+            Some(((0x3_82e5_0000, 3840, 2160, 4), graphics::HostImageFormat::Rgba8Srgb)));
+    }
+
+    #[test]
+    fn gfx12_zero_parameter_exports_keep_the_es_user_data() {
+        use crate::program::AttributeRing;
+        assert_eq!(gfx12_es_user_data(None, 6, |i| 90 + i as u32, [1; 4]).unwrap(), [90, 91, 92]);
+        let ring = AttributeRing { user_sgpr: 4, host_user_sgprs: 8, param_exports: 1 };
+        assert_eq!(gfx12_es_user_data(Some(ring), 6, |i| 90 + i as u32, [1; 4]).unwrap(),
+            [90, 91, 92, 93, 1, 0x0010_0001, 1, 1]);
+    }
+
+    #[test]
+    fn gfx12_does_not_bind_unsupported_tiled_colour_at_its_guest_base() {
+        let regs = HashMap::from([(0x28c60, 0x0300_0000), (0x28c70, 0x8024),
+            (0x28ec0, (3839 << 14) | 2159), (0x28ee0, 27 << 14)]);
+        let read = |addr| regs.get(&addr).copied().unwrap_or(0);
+        assert_eq!(gfx12_linear_target(&read, 0, |_| false).unwrap_err(), "tiled target, no private layout");
+        assert_eq!(gfx12_linear_target(&read, 0, |_| true).unwrap().layout, ColorLayout::LinearRgb10);
+    }
+
+    #[test]
+    fn standalone_gfx12_keeps_dcc_quarantined_and_selects_rgb10() {
+        let mut regs = HashMap::from([
+            (0x28238, u32::MAX), (0x2823c, 0xf), (0x28714, 4),
+            (0x28c60, 0x0300_0000), (0x28c70, 0x0004_0730), (0x28ec0, (1919 << 14) | 539),
+        ]);
+        let target = gfx12_linear_target(&|addr| regs.get(&addr).copied().unwrap_or(0), 0, |_| false).unwrap();
+        assert!(matches!(target.layout, ColorLayout::Linear));
+        assert_eq!((target.va, target.width, target.height), (0x3_0000_0000, 1920, 540));
+        regs.insert(0x28c70, 0x8024);
+        let display = gfx12_linear_target(&|addr| regs.get(&addr).copied().unwrap_or(0), 0, |_| true).unwrap();
+        assert_eq!(display.layout, ColorLayout::LinearRgb10);
+        assert_eq!(display.bytes_per_pixel(), 4);
+        regs.insert(0x28c70, 1 << 28);
+        assert!(gfx12_linear_target(&|addr| regs.get(&addr).copied().unwrap_or(0), 0, |_| false).unwrap_err().contains("quarantined"));
+        regs.insert(0x28c70, 0x0004_0730);
+        regs.insert(0x28714, 0);
+        assert!(gfx12_linear_target(&|addr| regs.get(&addr).copied().unwrap_or(0), 0, |_| false).is_ok());
     }
 }

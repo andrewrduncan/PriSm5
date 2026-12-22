@@ -176,9 +176,14 @@ pub trait CompletionSink: Send + Sync {
     fn reached(&self, queue: QueueId, item: u64);
 }
 
+/// Decodes whole GDeflate tiles into private host storage.
+pub type GDeflateDecode = fn(&[&[u8]], &mut [u8]) -> std::io::Result<()>;
+
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
+    /// Optional archive accelerator. When absent, APR decodes on the CPU.
+    fn gdeflate_decoder(&self) -> Option<GDeflateDecode> { None }
     fn describe(&self, out: &mut String);
     fn set_sink(&self, sink: Arc<dyn CompletionSink>);
     fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus;
@@ -232,9 +237,18 @@ pub trait Backend: Send + Sync {
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);
     /// May block at M5. A single call consumes the entire list in queue order.
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
+    /// Submit a list carrying writer receipts. Backends issuing receipts must revalidate them
+    /// before submission and use the callback at any stale wait after submitting its prefix.
+    /// False from the callback means shutdown. The backend returns the last submitted ticket.
+    fn submit_with_waits(&self, q: QueueId, list: WorkList, _cpu_wait: &mut dyn FnMut(&WaitCond) -> bool) -> Ticket {
+        self.submit(q, list)
+    }
     /// Poll a condition without waiting for submitted work. The front end first makes a
     /// memory condition's range current if the backend keeps a newer copy elsewhere.
     fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool;
+    /// A successfully submitted writer that proves the memory comparison. A backend that
+    /// returns a ticket must consume the wait receipt carried by the resulting work list.
+    fn submitted_wait(&self, _q: QueueId, _cond: &WaitCond) -> Option<Ticket> { None }
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend
     /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are

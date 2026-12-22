@@ -223,9 +223,12 @@ fn lookup_prepared(
 #[repr(u8)]
 pub enum HostImageFormat {
     R8Unorm = 1,
+    R8Uint = 5,
     R16Unorm = 7,
+    R16Uint = 11,
     R16Float = 13,
     Rg8Unorm = 14,
+    Rg8Uint = 18,
     R32Uint = 20,
     R32Float = 22,
     Rg16Float = 29,
@@ -242,8 +245,8 @@ pub enum HostImageFormat {
 impl HostImageFormat {
     fn texel_bytes(self) -> u64 {
         match self {
-            Self::R8Unorm => 1,
-            Self::R16Unorm | Self::R16Float | Self::Rg8Unorm => 2,
+            Self::R8Unorm | Self::R8Uint => 1,
+            Self::R16Unorm | Self::R16Uint | Self::R16Float | Self::Rg8Unorm | Self::Rg8Uint => 2,
             Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Uint | Self::Rgba8Srgb => 4,
             Self::Rg32Uint | Self::Rg32Float | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,

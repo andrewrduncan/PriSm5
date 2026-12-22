@@ -853,6 +853,28 @@ impl Layout {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn native_and_vulkan_detile_the_same_4k_srgb_sw27_image() {
+    use backend_amd::native_images::{GuestSurface, GuestTexture};
+    let (width, height) = (3840, 2160);
+    let texture = GuestTexture::decode([
+        0x045e_8000, (3 << 30) | (130 << 20), ((height - 1) << 14) | ((width - 1) >> 2),
+        (9 << 28) | (27 << 20) | 0xfac, 0, 0x0070_0000, 0, 0,
+    ]);
+    let native = GuestSurface::plan(texture, Some(pipes_log2())).unwrap();
+    let vulkan = layout(27, 2, width, height, 1, false).unwrap();
+    let range = native.range();
+    assert_eq!(range.end - range.start, vulkan.slice_size);
+    let tiled: Vec<_> = (0..vulkan.slice_size as usize).map(|i| (i ^ (i >> 11) ^ (i >> 19)) as u8).collect();
+    let row = width as usize * 4;
+    let mut native_rows = vec![0; row * height as usize];
+    let mut vulkan_rows = Vec::new();
+    native.detile_plane(&tiled, 0, 0, &mut native_rows, row).unwrap();
+    vulkan.detile(&tiled, 0, 0, &mut vulkan_rows);
+    assert_eq!(native_rows, vulkan_rows);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

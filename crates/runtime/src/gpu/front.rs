@@ -10,7 +10,7 @@ use guest_gpu::ir::{Frame, Node, Op, Wait};
 use guest_gpu::registers::{Bank, Registers};
 use guest_gpu::state::GuestState;
 use guest_gpu::walk::{Host, Item, Problem, Range, Seal, Stop, Walk, Walked};
-use guest_gpu::worklist::{Builder, TrackedRegisters};
+use guest_gpu::worklist::{Builder, SubmittedWait, TrackedRegisters};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -236,6 +236,26 @@ impl Host for Guest {
         self.wait_flag.store(!passed, Ordering::SeqCst);
         passed
     }
+    fn in_list_waits(&self) -> bool {
+        // backend-amd proves such a wait from the list's own label write and polls on the ring
+        // (engine/cp.rs); DS_NATIVE_IN_LIST_WAITS=0 restores the seal and CPU test.
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            super::backend::native() && *ON.get_or_init(|| std::env::var("DS_NATIVE_IN_LIST_WAITS").as_deref() != Ok("0"))
+        }
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
+        false
+    }
+    fn submitted_wait(&self, w: &Wait) -> Option<SubmittedWait> {
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+        if self.in_list_waits() {
+            let t = self.backend.submitted_wait(self.queue, w)?;
+            return Some(SubmittedWait { queue: t.queue.0, seq: t.seq });
+        }
+        let _ = w;
+        None
+    }
     fn shown(&self, handle: i32, buffer: i32) -> bool {
         crate::hle::libs::videoout::buffer_busy(handle, buffer)
     }
@@ -291,9 +311,29 @@ impl Host for Guest {
         #[cfg(all(target_os = "macos", feature = "metal-native"))]
         let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
         #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
-        let ticket = self.backend.submit(self.queue, list);
-        self.last = Some(ticket);
-        if ends_frame {
+        let ticket = if list.submitted_waits().is_empty() {
+            self.backend.submit(self.queue, list)
+        } else {
+            self.backend.submit_with_waits(self.queue, list, &mut |wait| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut warned = false;
+                while !super::shutting_down() {
+                    if self.passes(wait) {
+                        return true;
+                    }
+                    if !warned && Instant::now() >= deadline {
+                        warned = true;
+                        crate::warn!("gpu[{}]: waiting > 3 s for {wait:x?}", self.name);
+                    }
+                    crate::thread::short_sleep(Duration::from_micros(100));
+                }
+                false
+            })
+        };
+        if ticket.seq != 0 {
+            self.last = Some(ticket);
+        }
+        if ends_frame && !super::shutting_down() {
             super::FRAMES.fetch_add(1, Ordering::Relaxed);
             cp::note_flip_clock();
         }
@@ -353,7 +393,7 @@ impl Front {
                 #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
-                return true;
+                return !super::shutting_down();
             };
             if super::shutting_down() {
                 #[cfg(all(target_os = "macos", feature = "metal-native"))]

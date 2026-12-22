@@ -125,7 +125,7 @@ pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> O
         for row in src.chunks_exact(pitch as usize * 4) {
             raw.extend_from_slice(&row[..width as usize * 4]);
         }
-        let format = if (attr.pixel_format >> 32) & 0xFFFF != 0 { hal::Format::A2B10G10R10_UNORM_PACK32 } else { hal::Format::R8G8B8A8_UNORM };
+        let format = if crate::hle::libs::videoout::packs_10_10_10_2(attr.pixel_format) { hal::Format::A2B10G10R10_UNORM_PACK32 } else { hal::Format::R8G8B8A8_UNORM };
         return Ok(DisplayReadback { raw, format, width, height });
     }
     if !ready() || !super::exec::enabled() {

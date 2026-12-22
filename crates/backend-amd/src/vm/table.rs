@@ -174,6 +174,22 @@ impl Table {
         false
     }
 
+    /// Whether a live range has one backing interval and no other GPU view of its bytes.
+    /// A retiring mapping can still be used by an already submitted writer.
+    pub(crate) fn unaliased(&self, va: u64, len: u64) -> bool {
+        let Some(end) = va.checked_add(len).filter(|&end| end > va) else { return false };
+        let Some((&base, iv)) = self.ivs.range(..=va).next_back() else { return false };
+        if end > iv.end || iv.state != State::Live || !self.reclear.is_empty() {
+            return false;
+        }
+        let Some((section, offset)) = iv.src else { return false };
+        let start = offset + (va - base);
+        let overlaps = |(other, at), size| other == section && at < start + len && start < at + size;
+        !self.ivs.iter().any(|(&a, iv)| {
+            a != base && iv.src.is_some_and(|src| overlaps(src, iv.end - a))
+        }) && !self.orphans.iter().any(|old| overlaps(old.src, old.len))
+    }
+
     /// Resolves each byte of each span to the live imported BOs that back it.
     /// Adjacent guest intervals can refer to different sections or alias the same BO.
     pub(super) fn live_bos(&self, spans: &[(u64, u64)]) -> Result<BTreeSet<BoId>, String> {
@@ -650,6 +666,47 @@ mod tests {
         assert!(!t.gpu_live(u64::MAX - 3, 8));
         assert!(!t.gpu_live(0x10_0000_0000, 0));
         agree(&t, &k);
+    }
+
+    #[test]
+    fn larger_imports_coalesce_bos_without_changing_alias_or_retire_order() {
+        let base = 0x10_0000_0000;
+        let alias = 0x20_0000_0000;
+        let offsets = [0, 32 * MB, 64 * MB, 256 * MB - PAGE, 256 * MB];
+        for (chunk, expected_bos) in [(32 * MB, 5), (256 * MB, 2)] {
+            let (mut table, mut kernel) = (Table::new(chunk), FakeVm::default());
+            for (page, offset) in offsets.into_iter().enumerate() {
+                assert_eq!(table.mapped(&mut kernel, base + page as u64 * PAGE, PAGE,
+                    Some((D, offset)), &TicketSet::EMPTY), 0);
+            }
+            assert_eq!(table.mapped(&mut kernel, alias, PAGE, Some((D, offsets[2])), &TicketSet::EMPTY), 0);
+            assert_eq!(table.live_bos(&[(base, 5 * PAGE), (alias, PAGE)]).unwrap().len(), expected_bos);
+            assert_eq!(table.expect_page(base + 2 * PAGE), table.expect_page(alias));
+            let use_through = ts(1, 7);
+            table.unmapping(base, 5 * PAGE, &use_through);
+            assert_eq!(table.retire(&mut kernel, &ts(1, 6)), 0);
+            assert_eq!(kernel.bos.len(), expected_bos);
+            assert!(table.retire(&mut kernel, &use_through) > 0);
+            assert_eq!(kernel.bos.len(), 1);
+            assert!(table.gpu_live(alias, PAGE));
+            agree(&table, &kernel);
+        }
+    }
+
+    #[test]
+    fn label_alias_guard_includes_retiring_mappings() {
+        let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
+        let base = 0x10_0000_0000;
+        let alias = 0x20_0000_0000;
+        let now = TicketSet::EMPTY;
+        assert_eq!(t.mapped(&mut k, base, PAGE, Some((D, 0)), &now), 0);
+        assert!(t.unaliased(base + 4, 4));
+        assert_eq!(t.mapped(&mut k, alias, PAGE, Some((D, 0)), &now), 0);
+        assert!(!t.unaliased(base + 4, 4));
+        t.unmapping(alias, PAGE, &now);
+        assert!(!t.unaliased(base + 4, 4));
+        t.retire(&mut k, &now);
+        assert!(t.unaliased(base + 4, 4));
     }
 
     #[test]

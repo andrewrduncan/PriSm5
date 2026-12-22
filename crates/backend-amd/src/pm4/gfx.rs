@@ -136,6 +136,14 @@ pub fn preamble_gfx11(ib: &mut Ib, code_va: u64, attr_ring_va: u64) {
 /// Attribute ring size RADV programs on gfx1151 (SPI_ATTRIBUTE_RING_SIZE.MEM_SIZE 0x15: 22 x 64 KiB).
 pub const ATTR_RING_BYTES: u64 = 22 << 16;
 
+/// The gfx11 attribute ring's whole size: SPI_ATTRIBUTE_RING_SIZE (the preamble's 0x15) gives
+/// one shader engine's slice and the hardware puts SE n at base + n x slice, so the buffer and
+/// its descriptor span every SE (Mesa: attribute_ring_size_per_se * max_se). A one-slice ring
+/// let SE 1 write past the end: the evo's TCP write faults at exactly ring end, then a gfx hang.
+pub fn attr_ring_bytes(num_se: u32) -> u64 {
+    ATTR_RING_BYTES * u64::from(num_se.max(1))
+}
+
 /// The gfx11 attribute ring's buffer descriptor (Mesa ac_build_attr_ring_descriptor): 32_32_32_32_FLOAT,
 /// 16-byte swizzle, index stride 32 elements, OOB_SELECT structured-with-offset. The NGG program sets
 /// the stride itself (RADV's code ORs 16 into word 1).
@@ -152,14 +160,51 @@ pub const GFX12_ATTR_RING_BYTES: u64 = 0x580000;
 pub const GFX12_POS_RING_BYTES: u64 = 0x400000;
 pub const GFX12_RING_BYTES: u64 = 11 << 20;
 
+/// GFX12 attribute rings are per shader engine. Position and primitive ring
+/// storage covers every producer/consumer SE pair. The register sizes stay per SE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gfx12Rings {
+    pos_offset: u64,
+    prim_offset: u64,
+    size: u64,
+}
+
+impl Gfx12Rings {
+    pub fn new(max_se: u32) -> Option<Self> {
+        let se = u64::from(max_se);
+        let pos_offset = ATTR_RING_BYTES * se;
+        if se == 0 || pos_offset > 16 << 20 {
+            return None;
+        }
+        let pairs = se * se;
+        let prim_offset = pos_offset + ((16384 * 16) * pairs).next_multiple_of(1 << 16);
+        let size = prim_offset + ((16368 * 4) * pairs).next_multiple_of(1 << 16);
+        Some(Self { pos_offset, prim_offset, size })
+    }
+
+    pub const NAVI48: Self = Self {
+        pos_offset: GFX12_ATTR_RING_BYTES,
+        prim_offset: GFX12_ATTR_RING_BYTES + GFX12_POS_RING_BYTES,
+        size: 0xa8_0000,
+    };
+
+    pub fn size(self) -> u64 {
+        self.size
+    }
+}
+
 pub fn preamble_gfx12(ib: &mut Ib, code_va: u64, table_va: u64, ring_va: u64) {
+    preamble_gfx12_with_rings(ib, code_va, table_va, ring_va, Gfx12Rings::NAVI48);
+}
+
+pub(super) fn preamble_gfx12_with_rings(ib: &mut Ib, code_va: u64, table_va: u64, ring_va: u64, rings: Gfx12Rings) {
     assert_eq!(ring_va & 0xffff, 0);
     let code_hi = (code_va >> 40) as u32 & 0xff;
     let table_lo = table_va as u32;
     let table_hi = (table_va >> 32) as u32;
     let attr_base = (ring_va >> 16) as u32;
-    let pos_base = ((ring_va + GFX12_ATTR_RING_BYTES) >> 16) as u32;
-    let prim_base = ((ring_va + GFX12_ATTR_RING_BYTES + GFX12_POS_RING_BYTES) >> 16) as u32;
+    let pos_base = ((ring_va + rings.pos_offset) >> 16) as u32;
+    let prim_base = ((ring_va + rings.prim_offset) >> 16) as u32;
 
     // CONTEXT_CONTROL
     ib.w.extend_from_slice(&[
@@ -287,4 +332,18 @@ pub fn preamble_gfx12(ib: &mut Ib, code_va: u64, table_va: u64, ring_va: u64) {
 pub fn flush_cb_gfx12(ib: &mut Ib) {
     ib.w.extend_from_slice(&[0xc0064900, 0x8040052d, 0, 0, 0, 0, 0, 0]);
     ib.w.extend_from_slice(&[0xc0065800, 0x00022800, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0]);
+}
+
+#[cfg(test)]
+mod attr_ring_tests {
+    use super::*;
+
+    #[test]
+    fn the_attribute_ring_spans_every_shader_engine() {
+        // gfx1151 (2 SEs): 2 x 1400 KiB rounded to 64 KiB, as RADV allocates.
+        assert_eq!(attr_ring_bytes(2), 0x2c0000);
+        assert_eq!(attr_ring_bytes(0), ATTR_RING_BYTES);
+        // The size register stays one slice: MEM_SIZE = slice / 64 KiB - 1 = 0x15.
+        assert_eq!((ATTR_RING_BYTES >> 16) - 1, 0x15);
+    }
 }

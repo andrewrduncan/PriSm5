@@ -117,6 +117,14 @@ pub(crate) fn install(b: &'static dyn Backend) {
 }
 
 impl Backend for VulkanBackend {
+    fn gdeflate_decoder(&self) -> Option<GDeflateDecode> {
+        #[cfg(gpu_vulkan)]
+        if super::vk::gdeflate::enabled() {
+            return Some(super::vk::gdeflate::decode);
+        }
+        None
+    }
+
     fn caps(&self) -> &Caps {
         static UNOPENED: OnceLock<Caps> = OnceLock::new();
         #[cfg(gpu_metal)]
