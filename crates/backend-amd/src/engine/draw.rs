@@ -46,7 +46,11 @@ pub(super) struct Gfx {
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
     /// largest share of a draw's CPU time).
     states: Mutex<reemit::StateCache>,
-    /// What a program does, by (stage, code base, rsrc1, rsrc2, wave, code hash).
+    /// GFX12 fixed-function templates by the registers they are made from.
+    templates: Mutex<gfx12_state::TemplateCache>,
+    /// The guest programs in use, by address.
+    codes: Mutex<ProgramCodes>,
+    /// What a program does, by (stage, code base, rsrc1, rsrc2, wave, code identity).
     plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<StagePlan>, String>>>,
     /// Draws whose PS reads its images through a host image table.
     pub(super) table_draws: AtomicU64,
@@ -93,6 +97,52 @@ fn monitor(cpu: usize) {
             }
         }
     }).ok();
+}
+
+/// Guest programs by address, each with an identity that is new whenever its words are
+/// (REUSE-MAP P10/P11: Vulkan's decoded program by address and registration number). A program
+/// was copied, hashed twice and compared for each stage of each draw.
+/// Vulkan's trap: it does not notice code overwritten in place under one registration. Here the
+/// words are compared again at the first use in each flip, and at every use of a program no
+/// shader object names.
+#[derive(Default)]
+struct ProgramCodes {
+    known: HashMap<u64, ProgramCode>,
+    next: u64,
+}
+
+struct ProgramCode {
+    registration: Option<u64>,
+    flip: u64,
+    id: u64,
+    words: Arc<[u32]>,
+}
+
+impl ProgramCodes {
+    /// The words at `code_base` and their identity (None: not readable).
+    fn get(&mut self, host: &dyn super::NativeHost, code_base: u64, flip: u64) -> Option<(u64, Arc<[u32]>)> {
+        let registration = host.program_registration(code_base);
+        if let Some(code) = self.known.get_mut(&code_base) {
+            let current = registration.is_some() && (code.registration, code.flip) == (registration, flip);
+            if current || host.program_matches(code_base, &code.words) {
+                (code.registration, code.flip) = (registration, flip);
+                return Some((code.id, code.words.clone()));
+            }
+        }
+        let words = host.program(code_base)?;
+        if self.known.len() >= 65536 {
+            self.known.clear();
+        }
+        let id = self.next;
+        self.next += 1;
+        self.known.insert(code_base, ProgramCode { registration, flip, id, words: words.clone() });
+        Some((id, words))
+    }
+}
+
+/// An identity as a stage key's code part.
+fn code_part(id: u64) -> [u32; 2] {
+    [id as u32, (id >> 32) as u32]
 }
 
 type StageKey = (u8, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
@@ -492,6 +542,8 @@ struct StagePlan {
     scalar_loads: Option<Vec<super::ScalarLoad>>,
     pixel_writes_memory: bool,
     array_store: Option<usize>,
+    /// Every instruction is known and none stores, and no resource is written.
+    writes_nothing: bool,
     /// Reads memory through addresses that are not in a descriptor.
     loads_memory: bool,
     /// A buffer access adds a scalar register to its address.
@@ -541,6 +593,9 @@ impl StagePlan {
             buffer_ends,
             pixel_writes_memory: plan.pixel_writes_memory(),
             array_store: ps_array_store(&code, plan.resources()),
+            writes_nothing: !code.is_empty() && !rdna::translate::writes_memory(&code)
+                && !code.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
+                && !plan.resources().resources.iter().any(|resource| resource.written),
             loads_memory: !plan.resources().loads.is_empty(),
             register_offset: code.iter().any(|i| i.enc == rdna::Enc::Mubuf && i.buf_soffset() != rdna::OP_NULL && i.buf_soffset() != 128),
             image_reads: image_reads(&code, plan.resources()),
@@ -668,7 +723,7 @@ impl NativeBackend {
             if control.num_instances > 1 {
                 gfx12_state::warn_bringup("instanced draw uses bring-up shader ABI".into());
             }
-            let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, indirect);
+            let result = self.draw_gfx12(&regs, &read, &sh, count, control.num_instances.max(1), native_index, indirect);
             let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
             let code = |i: usize| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 0xff) << 40;
             let (es, ps) = (code(ES.0), code(PS.0));
@@ -999,14 +1054,9 @@ impl NativeBackend {
             if code_base == 0 && matches!(stage, GraphicsStage::Pixel) {
                 continue;
             }
-            let words = self.host.program(code_base)?;
+            let (id, words) = self.program_code(code_base)?;
             let launch = GraphicsLaunch { code_base, rsrc1: sh(rsrc), rsrc2: sh(rsrc + 1), wave, host, stage };
-            let plan = GraphicsPlan::new(&words, launch).ok()?;
-            let instructions = rdna::decode_words(&words).ok()?;
-            if instructions.is_empty() || rdna::translate::writes_memory(&instructions)
-                || instructions.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
-                || plan.resources().resources.iter().any(|resource| resource.written)
-            {
+            if !self.stage_plan(id, &words, launch).ok()?.writes_nothing {
                 return None;
             }
         }
@@ -1014,17 +1064,14 @@ impl NativeBackend {
     }
 
     /// Submit a best-effort draw with only the attachment backing we can bind.
-    fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
+    fn draw_gfx12(&self, regs: &[(u32, u32)], read: &dyn Fn(u32) -> u32, sh: &dyn Fn(usize) -> u32, count: u32,
         instances: u32, index: Option<(u64, u32, u32)>,
         indirect: Option<gfx12_state::BringupIndirect>) -> Result<(Item, Access), String> {
-        let mut start = super::FINE.with(|fine| fine.get().then(Instant::now));
-        let mut lap = |name: &str| {
-            if let Some(begin) = &mut start {
-                super::step(name, begin.elapsed());
-                *begin = Instant::now();
-            }
+        let mut start = Instant::now();
+        let mut lap = |name: &'static str| {
+            super::time(name, start.elapsed());
+            start = Instant::now();
         };
-        let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
         let exports = read(0x28714);
         let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
         let target_mask = read(0x28238) & shader_mask;
@@ -1037,13 +1084,13 @@ impl NativeBackend {
         let mut dcc_bound: Vec<(u64, u64, u64)> = Vec::new();
         // (MAIN 08:11: a busy video port is no answer; the draw waits for one.)
         let display = self.host.display_buffers().ok_or(DISPLAY_UNKNOWN)?;
-        let array = array_cb::ArrayCb::find(&read, target_mask)
+        let array = array_cb::ArrayCb::find(read, target_mask)
             .filter(|a| !display.contains(&a.base()));
         let mut colours = std::array::from_fn(|slot| {
             if array.as_ref().is_some_and(|a| a.contains(slot)) {
                 return None;
             }
-            let guest = color_regs(&read, slot as u32);
+            let guest = color_regs(read, slot as u32);
             if !colour_slot_bound(target_mask, guest.info, slot as u32) {
                 return None;
             }
@@ -1107,7 +1154,7 @@ impl NativeBackend {
                     }
                 }
             }
-            let target = match gfx12_linear_target(&read, slot as u32, |va| display.contains(&va)) {
+            let target = match gfx12_linear_target(read, slot as u32, |va| display.contains(&va)) {
                 Ok(target) => target,
                 Err(error) => {
                     gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
@@ -1127,7 +1174,7 @@ impl NativeBackend {
             Some(target)
         });
         let depth = if crate::watchdog::diag_off("depth") { None } else {
-            self.gfx12_depth(&read, &depth_regs(&read)).unwrap_or_else(|why| {
+            self.gfx12_depth(read, &depth_regs(read)).unwrap_or_else(|why| {
                 gfx12_state::warn_bringup(why.clone());
                 unbound_colours.push(format!("depth unbound: {why}"));
                 None
@@ -1145,12 +1192,12 @@ impl NativeBackend {
                 ColorTarget { va: 0, width: (dims >> 14 & 0x3fff) + 1,
                     height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
             });
-            let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+            let template = self.graphics.templates.lock().unwrap().get(regs, target, count)?;
             Ok::<_, String>((target, template))
         };
         let prepared = if array.is_none() { Some(prepare(&colours)?) } else { None };
         lap("draw12: targets and state");
-        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, read, Some((&mut spans, false)))?;
         lap("draw12: ES");
         static PROBE_MOVIE_UV: OnceLock<bool> = OnceLock::new();
         static FIRST_MOVIE_DRAW: OnceLock<Instant> = OnceLock::new();
@@ -1183,7 +1230,7 @@ s_endpgm
                     ring: None, table: None })
             }).clone()?
         } else {
-            self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?.1
+            self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, read, Some((&mut spans, true)))?.1
         };
         lap("draw12: PS");
         // Delay the full-array upload until both stages have been admitted.
@@ -1310,18 +1357,17 @@ s_endpgm
         Ok((Item::Raw(ib.w), spans))
     }
 
-    /// The prepared, placed program of one stage.
-    /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
-    /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
+    /// The guest program at `code_base` and its identity (`ProgramCodes`).
+    fn program_code(&self, code_base: u64) -> Option<(u64, Arc<[u32]>)> {
+        let flip = self.skipped.flips.load(Ordering::Relaxed);
+        self.graphics.codes.lock().unwrap().get(self.host.as_ref(), code_base, flip)
+    }
+
+    /// The graphics plan's resources, memoized by launch and code identity (the analysis was most
+    /// of a cached stage's CPU time): code rewritten in place has another identity.
     /// The facts of the program `words`, worked out once for each program and launch.
-    fn stage_plan(&self, words: &[u32], launch: GraphicsLaunch) -> Result<Arc<StagePlan>, String> {
-        let code_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut h);
-            h.finish()
-        };
-        let key = (launch.stage as u8, launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave, code_hash);
+    fn stage_plan(&self, id: u64, words: &[u32], launch: GraphicsLaunch) -> Result<Arc<StagePlan>, String> {
+        let key = (launch.stage as u8, launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave, id);
         if let Some(r) = self.graphics.plans.lock().unwrap().get(&key).cloned() {
             return r;
         }
@@ -1342,21 +1388,26 @@ s_endpgm
         }
         let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
-        let mut start = super::FINE.with(|fine| fine.get().then(Instant::now));
-        let mut lap = |name: &str| {
+        // DS_NATIVE_DRAW_TIMES=1 (diagnosis): the steps of a stage in the CPU report.
+        static TIMES: OnceLock<bool> = OnceLock::new();
+        let times = *TIMES.get_or_init(|| std::env::var("DS_NATIVE_DRAW_TIMES").as_deref() == Ok("1"));
+        let mut start = (times || super::FINE.with(|fine| fine.get())).then(Instant::now);
+        let mut lap = |name: &'static str| {
             if let Some(begin) = &mut start {
                 let elapsed = begin.elapsed();
-                if super::show_step(elapsed) {
+                if times {
+                    super::time(name, elapsed);
+                } else if super::show_step(elapsed) {
                     super::step(&format!("stage {code_base:#x} {name}"), elapsed);
                 }
                 *begin = Instant::now();
             }
         };
-        let words = self.host.program(code_base).ok_or("program code not readable")?;
+        let (code_id, words) = self.program_code(code_base).ok_or("program code not readable")?;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
         lap("snapshot");
-        let plan = self.stage_plan(&words, launch)?;
+        let plan = self.stage_plan(code_id, &words, launch)?;
         let resources = &plan.resources[..];
         let scalar_loads = if gfx12_access.is_some() { plan.scalar_loads.as_deref() } else { None };
         lap("plan");
@@ -1514,7 +1565,7 @@ s_endpgm
                 let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
                 ps_class_key(plan.classes.class(&snap).map_err(|e| e.0), plan.classes.host_image_class(&snap).map_err(|e| e.0), sampled_array_input, table_entry)
             });
-        let key = stage_key((stage as u8, code_base, rsrc1, rsrc2, wave), &words, owned_colour_input, class.or(ps_class), &descriptors, key_regs);
+        let key = stage_key((stage as u8, code_base, rsrc1, rsrc2, wave), &code_part(code_id), owned_colour_input, class.or(ps_class), &descriptors, key_regs);
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -1771,13 +1822,13 @@ fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
 /// A placed stage's key: its launch and exact code (CODEX 06:05: code rewritten at the same
 /// address must not reuse placed instructions or a cached refusal), then its descriptor class
 /// (tag 0x80) or, without one, its descriptor words.
-fn stage_key(launch: (u8, u64, u32, u32, u8), words: &[u32], owned_colour_input: bool, class: Option<Vec<u32>>, descriptors: &[Option<Vec<u32>>], key_regs: Vec<(u32, u32)>) -> StageKey {
+fn stage_key(launch: (u8, u64, u32, u32, u8), code: &[u32], owned_colour_input: bool, class: Option<Vec<u32>>, descriptors: &[Option<Vec<u32>>], key_regs: Vec<(u32, u32)>) -> StageKey {
     let (stage, code_base, rsrc1, rsrc2, wave) = launch;
     let (tag, mut parts) = match class {
         Some(class) => (stage | 0x80, vec![Some(class)]),
         None => (stage, descriptors.to_vec()),
     };
-    parts.push(Some(words.to_vec()));
+    parts.push(Some(code.to_vec()));
     (tag, code_base, rsrc1, rsrc2, wave, owned_colour_input, parts, key_regs)
 }
 
@@ -2628,6 +2679,48 @@ mod stage_plan_tests {
         }
         // (A class key and a word key never meet.)
         assert!(stage_key(launch, &old, false, Some(vec![]), &[], regs.clone()) != stage_key(launch, &old, false, None, &[], regs));
+    }
+
+    /// REUSE-MAP P10 and its trap: one identity while the words stay, another once they change,
+    /// at the latest in the next flip, or at once with a new registration or without one.
+    #[test]
+    fn a_program_keeps_its_identity_until_its_words_change() {
+        use std::sync::atomic::AtomicU64;
+        struct Host { words: Mutex<Arc<[u32]>>, registration: Mutex<Option<u64>>, reads: AtomicU64 }
+        impl super::super::NativeHost for Host {
+            fn read_u32(&self, _: u64) -> Option<u32> { None }
+            fn program(&self, _: u64) -> Option<Arc<[u32]>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Some(self.words.lock().unwrap().clone())
+            }
+            fn program_registration(&self, _: u64) -> Option<u64> { *self.registration.lock().unwrap() }
+            fn present(&self, _: &super::super::FlipItem) -> super::super::PresentResult { unreachable!() }
+            fn budget(&self) -> super::super::MemBudget { unreachable!() }
+            fn refuse(&self, reason: &str) -> ! { panic!("{reason}") }
+        }
+        let host = Host { words: Mutex::new([1, 2].into()), registration: Mutex::new(Some(7)), reads: AtomicU64::new(0) };
+        let mut codes = ProgramCodes::default();
+        let mut id = |flip| codes.get(&host, 0x1000, flip).map(|(id, words)| (id, words[0])).unwrap();
+        let first = id(1);
+        assert_eq!((first, id(1)), (id(1), first));
+        assert_eq!(host.reads.load(Ordering::Relaxed), 1, "read once a flip");
+        // The same words under a new registration, or in a later flip, are the same program.
+        *host.registration.lock().unwrap() = Some(8);
+        assert_eq!((id(1), id(2)), (first, first));
+        // Overwritten in place: seen in the next flip.
+        *host.words.lock().unwrap() = [3, 2].into();
+        let second = id(3);
+        assert!(second.0 != first.0 && second.1 == 3);
+        // Another shader created there: seen at once.
+        *host.words.lock().unwrap() = [4, 2].into();
+        *host.registration.lock().unwrap() = Some(9);
+        let third = id(3);
+        assert!(third.0 != second.0 && third.1 == 4);
+        // No shader object: compared at every use.
+        *host.registration.lock().unwrap() = None;
+        assert_eq!(id(3), third);
+        *host.words.lock().unwrap() = [5, 2].into();
+        assert!(id(3).0 != third.0);
     }
 
     /// WRIG 06:33: a refused primitive class is cached by its reason: the same reason at another

@@ -86,6 +86,9 @@ pub trait NativeHost: Send + Sync {
     fn program_matches(&self, code_base: u64, expected: &[u32]) -> bool {
         self.program(code_base).is_some_and(|words| words.as_ref() == expected)
     }
+    /// The registration number of the shader object whose program starts at `code_base`: a new
+    /// one each time a shader is created there (None: not a registered program).
+    fn program_registration(&self, _code_base: u64) -> Option<u64> { None }
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
     fn present(&self, flip: &FlipItem) -> PresentResult;
     /// The registered display buffers' addresses (the presenter reads them linearly); None

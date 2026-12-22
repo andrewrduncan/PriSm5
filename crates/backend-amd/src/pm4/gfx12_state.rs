@@ -529,7 +529,7 @@ pub fn preallocated_state(
 /// Target extent, layout and guest register proof are held through rebinding.
 #[derive(Clone)]
 pub struct PreallocatedDraw {
-    state: State,
+    state: std::sync::Arc<State>,
     target: ColorTarget,
     count: u32,
     depth_only: bool,
@@ -556,6 +556,40 @@ pub fn prepare_bringup_draw(
     let read = |addr| guest.get(&addr).copied().unwrap_or(0);
     prepare_fixed(guest.iter().filter(|&(a, _)| !host_owned(*a)).map(|(&a, &v)| (a, v)),
                   read, target, count, false, true)
+}
+
+/// `prepare_bringup_draw`, memoized (REUSE-MAP P8/P31: Vulkan's stage templates and pipeline maps,
+/// keyed by the registers they read). The key is every register the conversion can see: the
+/// shader bank (0xB000-0xBFFF: user data and program addresses, new at nearly every draw) is host
+/// owned, so it is left out; the target counts by size and layout, which is what `bind` checks.
+/// Whole keys are compared, a digest alone is no identity.
+#[derive(Default)]
+pub(crate) struct TemplateCache {
+    map: std::collections::HashMap<u64, (Vec<(u32, u32)>, PreallocatedDraw)>,
+}
+
+impl TemplateCache {
+    pub(crate) fn get(&mut self, guest: &[(u32, u32)], target: ColorTarget, count: u32) -> Result<PreallocatedDraw, String> {
+        // (A DCC proof is tied to its address and metadata: never from the cache.)
+        if matches!(target.layout, ColorLayout::OptimalDcc64Kb(_) | ColorLayout::Optimal64Kb) {
+            return prepare_bringup_draw(guest, target, count);
+        }
+        let seen = || guest.iter().copied().filter(|&(a, _)| !(0xb000..=0xbfff).contains(&a));
+        let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let digest = seen().fold(mix(u64::from(target.width), u64::from(target.height)), |h, (a, v)| mix(h, u64::from(a) << 32 | u64::from(v)));
+        if let Some((key, draw)) = self.map.get(&digest)
+            && (draw.target.width, draw.target.height, draw.target.layout) == (target.width, target.height, target.layout)
+            && seen().eq(key.iter().copied())
+        {
+            return Ok(PreallocatedDraw { target, count, ..draw.clone() });
+        }
+        let draw = prepare_bringup_draw(guest, target, count)?;
+        if self.map.len() >= 4096 {
+            self.map.clear();
+        }
+        self.map.insert(digest, (seen().collect(), draw.clone()));
+        Ok(draw)
+    }
 }
 
 pub(crate) fn warn_bringup(message: String) {
@@ -749,7 +783,7 @@ fn prepare_fixed(
         }
         state.set(0x30908, &[r(0x30908)]);
     }
-    Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
+    Ok(PreallocatedDraw { state: std::sync::Arc::new(state), target, count, depth_only, bringup })
 }
 
 /// CB_BLEND_CONTROL and SX_MRT_BLEND_OPT for the guest's blend equation; None when it does not
@@ -892,7 +926,7 @@ impl PreallocatedDraw {
         {
             return Err("GFX12 shader allocation or user data outside validated class".into());
         }
-        let mut state = self.state.clone();
+        let mut state = State::clone(&self.state);
         if !self.depth_only {
             state.set(CB0_BASE, &[(target.va >> 8) as u32]);
             state.set(CB0_BASE_HI, &[(target.va >> 40) as u32 & 0xff]);
@@ -1343,6 +1377,43 @@ mod tests {
         assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
         assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
         assert_eq!(draw.state.regs[&0x3096c], 0xa000_8040); // the guest's one-wave subgroups
+    }
+
+    /// REUSE-MAP P8's trap (a key without COMP_SWAP gave GTA VI blank clipped lists): every
+    /// register that changes the converted state misses, and a hit equals a fresh conversion.
+    #[test]
+    fn a_memoized_template_equals_a_fresh_one_whatever_register_changes() {
+        let base = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let mut cache = TemplateCache::default();
+        let mut check = |guest: &[(u32, u32)], target: ColorTarget, count: u32| {
+            let (got, fresh) = (cache.get(guest, target, count).unwrap(), prepare_bringup_draw(guest, target, count).unwrap());
+            assert_eq!(got.state.regs, fresh.state.regs);
+            assert_eq!((got.target.va, got.target.width, got.target.height, got.target.layout, got.count, got.bringup, got.depth_only),
+                (fresh.target.va, fresh.target.width, fresh.target.height, fresh.target.layout, fresh.count, fresh.bringup, fresh.depth_only));
+        };
+        check(&base, target, 4);
+        for i in 0..base.len() {
+            for flip in [1, 0x100, 0x4000_0000, u32::MAX] {
+                let mut guest = base.clone();
+                guest[i].1 ^= flip;
+                check(&guest, target, 4);
+            }
+            let mut guest = base.clone();
+            guest.remove(i);
+            check(&guest, target, 4);
+        }
+        check(&base, target, 6);
+        check(&base, ColorTarget { va: 0x5000_0000, ..target }, 4);
+        check(&base, ColorTarget { width: 1280, ..target }, 4);
+        check(&base, ColorTarget { layout: ColorLayout::LinearRgb10, ..target }, 4);
+        // (Only user data and program addresses differ: one entry.)
+        let mut guest = base.clone();
+        guest.retain(|&(a, _)| a != 0xb230);
+        guest.push((0xb230, 0x1234));
+        let before = cache.map.len();
+        cache.get(&guest, target, 4).unwrap();
+        assert_eq!(cache.map.len(), before);
     }
 
     #[test]

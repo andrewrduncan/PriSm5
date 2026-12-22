@@ -342,6 +342,10 @@ impl NativeHost for Host {
         }).unwrap_or(false)
     }
 
+    fn program_registration(&self, code_base: u64) -> Option<u64> {
+        crate::hle::libs::agc::shader_registration(code_base)
+    }
+
     fn display_buffers(&self) -> Option<Arc<[u64]>> {
         use crate::hle::libs::videoout;
         static KNOWN: std::sync::RwLock<Option<(u64, Arc<[u64]>)>> = std::sync::RwLock::new(None);
