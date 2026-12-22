@@ -225,6 +225,16 @@ mod tests {
             .flat_map(|(sw, host)| [1, 3].map(|layers| (sw, host, layers)))
     }
 
+    /// Shadows in system memory, and in the card's own where it has any.
+    fn places(dev: &Device) -> impl Iterator<Item = (bool, u32)> {
+        let memories: &[bool] = if dev.info.has_dedicated_vram { &[false, true] } else { &[false] };
+        memories.iter().flat_map(|&vram| [1, 14, 56, 71, 77].map(|format| (vram, format)))
+    }
+
+    fn place(dev: &Arc<Device>, size: u64, vram: bool) -> GpuBuf {
+        if vram { GpuBuf::vram_cpu_visible(dev, size, false) } else { GpuBuf::new(dev, size, false, false) }.unwrap()
+    }
+
     #[test]
     fn upload_axes_match_every_element() {
         for format in [1, 14, 56, 71, 77] {
@@ -266,12 +276,12 @@ mod tests {
         let dev = Arc::new(Device::open_owned(128).unwrap());
         let gfx = dev.info.gfx.unwrap();
         let mut converter = Converter::create(&dev, true).unwrap();
-        for format in [1, 14, 56, 71, 77] {
+        for (vram, format) in places(&dev) {
             for (sw, host, layers) in cases() {
                 let p = plan(gfx, format, sw, host, layers);
                 let a = Axes::write_back(&p, false).unwrap();
                 let n = p.guest_range().end - p.guest_range().start;
-                let src = GpuBuf::new(&dev, p.size(), false, false).unwrap();
+                let src = place(&dev, p.size(), vram);
                 let dst = GpuBuf::new(&dev, n, false, false).unwrap();
                 let input: Vec<_> = (0..p.size()).map(|i| (i ^ (i >> 9) ^ (i >> 16)) as u8).collect();
                 src.write(0, &input);
@@ -282,7 +292,7 @@ mod tests {
                 let mut got = vec![0; n as usize];
                 dst.read(0, &mut got);
                 let bad = got.iter().zip(&expected).position(|(x, y)| x != y);
-                assert_eq!(bad, None, "format {format} sw {sw} host {host} layers {layers}");
+                assert_eq!(bad, None, "vram {vram} format {format} sw {sw} host {host} layers {layers}");
                 assert!(dev.new_fault().is_none());
             }
         }
@@ -294,13 +304,13 @@ mod tests {
         let dev = Arc::new(Device::open_owned(128).unwrap());
         let gfx = dev.info.gfx.unwrap();
         let mut converter = Converter::new(&dev).unwrap();
-        for format in [1, 14, 56, 71, 77] {
+        for (vram, format) in places(&dev) {
             for (sw, host, layers) in cases() {
                 let p = plan(gfx, format, sw, host, layers);
                 let a = Axes::new(&p).unwrap();
                 let n = p.guest_range().end - p.guest_range().start;
                 let src = GpuBuf::new(&dev, n, false, false).unwrap();
-                let dst = GpuBuf::new(&dev, p.size(), false, false).unwrap();
+                let dst = place(&dev, p.size(), vram);
                 let input: Vec<_> = (0..n).map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8).collect();
                 src.write(0, &input);
                 let mut expected = vec![0; p.size() as usize];
@@ -310,7 +320,7 @@ mod tests {
                 assert!(converter.run(gfx, &a, src.va, &dst, None).unwrap());
                 dst.read(0, &mut got);
                 let bad = got.iter().zip(&expected).position(|(x, y)| x != y);
-                assert_eq!(bad, None, "format {format} sw {sw} host {host} layers {layers}");
+                assert_eq!(bad, None, "vram {vram} format {format} sw {sw} host {host} layers {layers}");
                 assert!(dev.new_fault().is_none());
             }
         }

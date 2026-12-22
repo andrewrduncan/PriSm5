@@ -6,6 +6,7 @@ pub mod metadata;
 mod residency;
 mod detile;
 pub use residency::NativeImagePool;
+pub(crate) use residency::retile_min;
 pub use surface::{Equation, Gfx11Swizzle};
 pub mod sampler;
 mod surface;
@@ -410,9 +411,9 @@ impl LinearImagePlan {
     pub fn upload(self, device: &Arc<Device>, guest: &[u8]) -> Result<NativeImage, String> {
         let gfx = device.info.gfx.ok_or("image hardware level")?;
         let bytes = self.size() as usize;
-        let buffer = GpuBuf::new(device, self.size(), false, false)?;
+        let (buffer, vram) = residency::shadow_buffer(device, &self)?;
         let descriptor = self.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
-        // Detiled straight into the new BO (cached GTT, CPU-mapped; no GPU use yet).
+        // Detiled straight into the new BO (CPU-mapped; no GPU use yet).
         // SAFETY: the mapping covers `buffer.size >= bytes`, and nothing else has the BO.
         let host = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, bytes) };
         host.fill(0);
@@ -420,7 +421,7 @@ impl LinearImagePlan {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: sfence has no preconditions.
         unsafe { std::arch::x86_64::_mm_sfence() };
-        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None, pages_seen: false.into() })
+        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None, pages_seen: false.into(), vram })
     }
 
     fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
@@ -657,6 +658,8 @@ pub struct NativeImage {
     allocation: Option<residency::Allocation>,
     /// The guest pages it was uploaded from are recorded, for its write-back.
     pages_seen: std::sync::atomic::AtomicBool,
+    /// In the card's own memory, which the CPU reads very slowly.
+    vram: bool,
 }
 
 impl NativeImage {
@@ -686,11 +689,18 @@ impl NativeImage {
     /// Retiles every level and layer of the image's texels (the GPU done with it) into the
     /// guest's bytes of `guest_range` (standalone overhaul; `write_back` is the proved form).
     pub fn write_back_all(&self, guest: &mut [u8]) -> Result<(), String> {
+        self.count_vram_read();
         // SAFETY: the mapping covers the plan's size; the GPU is done with the BO (the caller's
         // retirement), and only this copy reads it now.
         let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
         self.trace_movie_plane(host);
         self.plan.copy_back(host, guest).map_err(str::to_owned)
+    }
+
+    fn count_vram_read(&self) {
+        if self.vram {
+            crate::engine::time("shadow: CPU read of video memory", std::time::Duration::ZERO);
+        }
     }
 
     fn trace_movie_plane(&self, bytes: &[u8]) {
@@ -748,6 +758,7 @@ impl NativeImage {
     /// `write_back_all` in the equation the guest's CPU reads (a guest-CPU reader's
     /// write-back): the upload's (`host_mode`), not `retile_in_host`'s.
     pub fn write_back_all_for_cpu(&self, guest: &mut [u8]) -> Result<(), String> {
+        self.count_vram_read();
         // SAFETY: as write_back_all.
         let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
         self.plan.copy_back_in(host, guest, false).map_err(str::to_owned)

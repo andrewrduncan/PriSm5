@@ -954,9 +954,7 @@ impl NativeBackend {
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
-        static RETILE_MIN: OnceLock<u64> = OnceLock::new();
-        let min = *RETILE_MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok()
-            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+        let min = crate::native_images::retile_min();
         let publish = |guest: &mut [u8], new: &[u8]| {
             self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
         };

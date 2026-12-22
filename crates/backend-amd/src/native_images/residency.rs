@@ -52,6 +52,44 @@ impl Drop for Allocation {
     }
 }
 
+/// The largest surface `try_retile` takes.
+const RETILE_MAX: u64 = 32 * 1024 * 1024;
+
+/// The smallest surface written back on the GPU (0: none).
+pub(crate) fn retile_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok()
+        .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024))
+}
+
+/// Whether the CPU never has to read this shadow: it is never written back (decoded blocks), or the
+/// GPU writes it back in both equations.
+fn cpu_never_reads(plan: &LinearImagePlan, retile_min: u64) -> bool {
+    use super::detile::Axes;
+    let range = plan.guest_range();
+    let bytes = range.end - range.start;
+    plan.bc.is_some() || (retile_min > 0 && (retile_min..=RETILE_MAX).contains(&bytes)
+        && [false, true].into_iter().all(|for_cpu| Axes::write_back(plan, for_cpu).is_some()))
+}
+
+/// A shadow's memory, and whether it is the card's own: a GPU with its own memory reads system
+/// memory over PCIe, texel by texel. `DS_NATIVE_SHADOW_VRAM=1` places what the CPU never reads there.
+pub(super) fn shadow_buffer(device: &Arc<Device>, plan: &LinearImagePlan) -> Result<(crate::queue::GpuBuf, bool), String> {
+    use crate::queue::GpuBuf;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_VRAM").as_deref() == Ok("1"));
+    if on && device.info.has_dedicated_vram && cpu_never_reads(plan, retile_min()) {
+        match GpuBuf::vram_cpu_visible(device, plan.size(), false) {
+            Ok(buffer) => {
+                crate::engine::time("shadow: placed in video memory", std::time::Duration::ZERO);
+                return Ok((buffer, true));
+            }
+            Err(_) => crate::engine::time("shadow: video memory refused", std::time::Duration::ZERO),
+        }
+    }
+    Ok((GpuBuf::new(device, plan.size(), false, false)?, false))
+}
+
 impl NativeImagePool {
     pub fn new(device: Arc<Device>, limit: u64) -> Self {
         Self {
@@ -101,13 +139,13 @@ impl NativeImagePool {
         let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
         let allocation = self.budget.reserve(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
-        let buffer = crate::queue::GpuBuf::new(&self.device, p.size(), false, false)?;
+        let (buffer, vram) = shadow_buffer(&self.device, p)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
         before_read();
         if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
             return Ok(None);
         }
-        Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into() })))
+        Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into(), vram })))
     }
 
     /// Convert only an already retired shadow, into private memory. The caller
@@ -119,12 +157,13 @@ impl NativeImagePool {
     ) -> Option<Result<R, String>> {
         let bytes = guest.len() as u64;
         let range = image.guest_range();
-        if bytes != range.end - range.start || bytes > 32 * 1024 * 1024 {
+        if bytes != range.end - range.start || bytes > RETILE_MAX {
             return None;
         }
         let axes = super::detile::Axes::write_back(&image.plan, for_cpu)?;
         let gfx = self.device.info.gfx?;
-        let mut state = self.retile.try_lock().ok()?;
+        // (Waiting for another write-back is cheaper than the CPU reading video memory.)
+        let mut state = if image.vram { self.retile.lock().ok()? } else { self.retile.try_lock().ok()? };
         let Retile { converter, staging, disabled } = &mut *state;
         if *disabled { return None; }
         if converter.is_none() {
@@ -189,5 +228,32 @@ mod tests {
         assert!(budget.reserve(2 << 16).is_some());
         drop(second);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::{device::GfxLevel, native_images::GuestTexture};
+
+    fn plan(format: u32, levels: u32) -> LinearImagePlan {
+        let words = [0x0400_0000, format << 20 | 3 << 30, 63 | 255 << 14,
+            9 << 28 | 9 << 20 | (levels - 1) << 16 | 0xfac, 0, (levels - 1) << 4, 0, 0];
+        LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), Some(4)).unwrap()
+    }
+
+    #[test]
+    fn only_shadows_the_cpu_never_reads_go_to_video_memory() {
+        let plain = plan(56, 1);
+        let bytes = plain.guest_range().end - plain.guest_range().start;
+        assert!(cpu_never_reads(&plain, 1));
+        assert!(cpu_never_reads(&plain, bytes));
+        // GPU write-back off, or this surface too small for it: the CPU writes it back.
+        assert!(!cpu_never_reads(&plain, 0));
+        assert!(!cpu_never_reads(&plain, bytes + 1));
+        // The GPU converts one mip level only.
+        assert!(!cpu_never_reads(&plan(56, 3), 1));
+        // Decoded blocks are never written back.
+        assert!(cpu_never_reads(&plan(169, 1), 0));
     }
 }
