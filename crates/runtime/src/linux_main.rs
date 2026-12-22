@@ -483,6 +483,8 @@ fn run() -> Result<(), String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_title(&game.id);
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
+    #[cfg(target_os = "linux")]
+    crate::gpu::backend::removed::check_environment();
     // `--translation-corpus <file>` (ARCH-SPEC M0): every learned spec translated afresh, before
     // anything starts making pipelines ahead.
     #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
