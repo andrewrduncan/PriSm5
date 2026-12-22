@@ -1223,9 +1223,11 @@ s_endpgm
         // passthrough below: prepare_graphics's descriptor uses; no image table), so its
         // placed stage is keyed by that class, not by addresses that move every draw
         // (MEM 06:02: ES 19 ms a flip of re-preparation on successful draws). Stage tag | 0x80.
+        // A refused class refuses the preparation too (the same descriptor_uses call), so it is
+        // keyed by its reason (address stripped): WRIG 06:33, 1,752 ES a flip sampling 3D images
+        // were refused again at every moved V#.
         let class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && !crate::watchdog::diag_off("es-class"))
-            .then(|| plan.classes.class(&DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() }).ok())
-            .flatten();
+            .then(|| es_class_key(plan.classes.class(&DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() }).map_err(|e| e.0)));
         // Off by default: with 2D-array pixel inputs admitted, the gfx1201 graphics ring stops in
         // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
         // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
@@ -1403,6 +1405,26 @@ fn stage_key(launch: (u8, u64, u32, u32, u8), words: &[u32], owned_colour_input:
     };
     parts.push(Some(words.to_vec()));
     (tag, code_base, rsrc1, rsrc2, wave, owned_colour_input, parts, key_regs)
+}
+
+/// The placed-stage key part of a GFX12 primitive stage: its class, or for a refused class the
+/// refusal's reason without its instruction address (each reason keeps its own skip text).
+fn es_class_key(class: Result<Vec<u32>, String>) -> Vec<u32> {
+    match class {
+        Ok(class) => {
+            let mut key = vec![0, class.len() as u32];
+            key.extend(class);
+            key
+        }
+        Err(why) => {
+            use std::hash::{Hash, Hasher};
+            let reason = why.split_once(": ").filter(|(pc, _)| pc.starts_with("0x")).map_or(why.as_str(), |(_, rest)| rest);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            reason.hash(&mut h);
+            let h = h.finish();
+            vec![1, h as u32, (h >> 32) as u32]
+        }
+    }
 }
 
 /// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only
@@ -2100,6 +2122,18 @@ mod stage_plan_tests {
         }
         // (A class key and a word key never meet.)
         assert!(stage_key(launch, &old, false, Some(vec![]), &[], regs.clone()) != stage_key(launch, &old, false, None, &[], regs));
+    }
+
+    /// WRIG 06:33: a refused primitive class is cached by its reason: the same reason at another
+    /// instruction or descriptor address shares a key, another reason or a class does not.
+    #[test]
+    fn a_refused_primitive_class_is_keyed_by_its_reason() {
+        let refused = |pc: u32, why: &str| es_class_key(Err(format!("{pc:#x}: {why}")));
+        let volume = "T# type 10 with dimension 3 is not converted for Gfx12";
+        assert_eq!(refused(0x30, volume), refused(0x7c, volume));
+        assert_ne!(refused(0x30, volume), refused(0x30, "T# requires a nontrivial host image layout (type 9 sw 24 read)"));
+        assert_ne!(es_class_key(Ok(vec![1])), refused(0x30, volume));
+        assert_ne!(es_class_key(Ok(vec![1])), es_class_key(Ok(vec![2])));
     }
 
     /// R2 06:06: a GFX12 pixel stage's refusal is cached by class. Two refusals of the same kind
