@@ -190,6 +190,9 @@ sysv! {
         std::ptr::write_unaligned(info, mi);
         0
     }
+    /// As `sceKernelGetModuleInfo`; the caller's structure is the same 0x160 bytes (NBA 2K27).
+    fn sceKernelGetModuleInfo2(handle: i32, info: *mut ModuleInfo) -> i32 { sceKernelGetModuleInfo(handle, info) }
+    fn sceKernelGetModuleList2(handles: *mut i32, num: u64, actual: *mut u64) -> i32 { sceKernelGetModuleList(handles, num, actual) }
     fn sceKernelGetModuleList(handles: *mut i32, num: u64, actual: *mut u64) -> i32 {
         let mods = loader::MODULES.read();
         let n = mods.len().min(num as usize);
@@ -317,6 +320,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    reg!(r, "libkernel_module_info", [sceKernelGetModuleInfo2, sceKernelGetModuleList2]);
     reg!(r, "libkernel", [
         __error, __tls_get_addr, __stack_chk_fail, sceKernelGetProcParam, _sceKernelRtldSetApplicationHeapAPI,
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
