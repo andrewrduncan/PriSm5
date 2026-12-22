@@ -625,6 +625,13 @@ impl NativeImage {
         self.plan.host_mode()
     }
 
+    /// The address a linear colour target over this shadow renders at: a plain 2D image (not
+    /// an array, volume or block-compressed copy), whose first mip starts the buffer with the
+    /// host's linear pitch (the one the CB derives from the width). None: not renderable.
+    pub fn colour_target_va(&self) -> Option<u64> {
+        (!self.plan.array && !self.plan.volume && self.plan.bc.is_none()).then_some(self.buffer.va)
+    }
+
     pub fn allocation_size(&self) -> u64 {
         self.buffer.size
     }

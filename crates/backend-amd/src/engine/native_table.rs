@@ -534,6 +534,17 @@ impl NativeBackend {
         }
     }
 
+    /// The written shadow that holds the surface at guest `base`'s latest bytes (`shadowed`):
+    /// a native draw targeting `base` renders into it, so shadow readers see the draw too.
+    pub(super) fn written_shadow_at(&self, base: u64) -> Option<Arc<NativeImage>> {
+        if !reenc::shadowed(base) {
+            return None;
+        }
+        let t = self.table.lock().unwrap();
+        t.dirty.get(&base).cloned()
+            .or_else(|| t.images.values().map(|(image, _, _)| image).find(|image| image.guest_range().start == base).cloned())
+    }
+
     /// The front end (or the host) reads `[start, end)` next: dirty shadows over it go back to
     /// the guest's bytes first (ARCH 00:05, R2 00:06 (b)). Lists still running are
     /// `pending_writer`'s; completed ones are retired here first.
@@ -648,7 +659,6 @@ impl NativeBackend {
             Some(_) => Some(self.host_swizzle().ok_or("shadow: host-tiled surface and an unknown host GB_ADDR_CONFIG")?),
             None => None,
         };
-        let known = known.filter(|(image, _)| image.host_mode() == host_mode);
         let t_plan = Instant::now();
         let plan = LinearImagePlan::new_with(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2), host_swizzle);
         super::time("shadow: plan", t_plan.elapsed());
@@ -684,6 +694,19 @@ impl NativeBackend {
         self.finish_writing(others, "overlapping view");
         self.wait_writing(range.start, range.end);
         super::time("shadow: overlap write-back", t_wb.elapsed());
+        // (Those write-backs set the bytes' equation: plan again if it changed.)
+        let host_now = (!self.gfx.is_gfx12() && (16..=27).contains(&sw) && reenc::host_tiled(texture.base(), sw)).then_some(sw);
+        let plan = if host_now == host_mode {
+            plan
+        } else {
+            let host_swizzle = match host_now {
+                Some(_) => Some(self.host_swizzle().ok_or("shadow: host-tiled surface and an unknown host GB_ADDR_CONFIG")?),
+                None => None,
+            };
+            LinearImagePlan::new_with(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2), host_swizzle).map_err(|e| format!("shadow: {e}"))?
+        };
+        // (A cached shadow in the other equation is not reused.)
+        let known = known.filter(|(image, _)| image.host_mode() == host_now);
         let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));

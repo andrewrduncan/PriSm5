@@ -139,7 +139,11 @@ pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
     let sw = (words[3] >> 20) & 31;
     let same_equation = host_swizzle_mode(host, sw) ||
         host_implements_swizzle_mode(host, sw) && (writes || host_tiled(tsharp_base(words), sw));
-    plain || native_owned() && same_equation && !(writes && compressed)
+    // (A compressed write in place is safe native-owned: the T# shim strips COMPRESSION_EN
+    // for every converted use, so no metadata is touched; through a shadow instead, a surface
+    // a native draw wrote in the host's equation was detiled in the guest's: evo run 7.)
+    let _ = compressed;
+    plain || native_owned() && same_equation
 }
 
 /// The gfx11 T# for the guest view `words`, as the T# shim converts it with a static format
