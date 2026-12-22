@@ -2247,12 +2247,19 @@ impl Drop for Optimal8917Colour<'_> {
 #[test]
 #[ignore = "GPU: run on the EVO under the GPU lock"]
 fn host_64kb_r_x_equation() {
+    // (The composite targets are RGBA16F; 2-byte planes too.)
+    host_64kb_r_x_case(vk::Format::R8G8B8A8_UINT, 60, 4, 512, 256);
+    host_64kb_r_x_case(vk::Format::R16G16B16A16_UINT, 69, 8, 512, 256);
+    host_64kb_r_x_case(vk::Format::R8G8_UINT, 18, 2, 256, 256);
+}
+
+/// One element size of `host_64kb_r_x_equation`: `guest_format` is the T# format of `fmt`.
+fn host_64kb_r_x_case(fmt: vk::Format, guest_format: u32, bpe: usize, w: u32, h: u32) {
+    eprintln!("{fmt:?} ({bpe} bytes) {w}x{h}");
     use ash::{ext, khr};
     use backend_amd::native_images::{GuestSurface, GuestTexture};
     let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::image_drm_format_modifier::NAME]);
     let (vkd, inst) = (&radv.device, &radv.instance);
-    let fmt = vk::Format::R8G8B8A8_UINT;
-    let (w, h) = (512u32, 256u32);
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     unsafe { inst.get_physical_device_format_properties2(radv.pd, fmt, &mut vk::FormatProperties2::default().push_next(&mut list)) };
     let mut props = vec![vk::DrmFormatModifierPropertiesEXT::default(); list.drm_format_modifier_count as usize];
@@ -2279,8 +2286,12 @@ fn host_64kb_r_x_equation() {
     let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type).push_next(&mut dedicated), None) }.unwrap();
     unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
     let layout = unsafe { vkd.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT, mip_level: 0, array_layer: 0 }) };
-    // The linear pattern: texel (x, y) = x lo, x hi, y lo, y hi.
-    let linear: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8])).collect();
+    // The linear pattern: each texel its own (x, y): 16-bit lanes x, y (8 bytes), bytes
+    // x lo, x hi, y lo, y hi (4), bytes x, y (2: 256 wide).
+    let linear: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| {
+        let t = [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8, 0, 0, 0, 0];
+        if bpe == 2 { vec![x as u8, y as u8] } else { t[..bpe].to_vec() }
+    })).collect();
     let size = linear.len() as u64;
     let buffer = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC), None) }.unwrap();
     let breq = unsafe { vkd.get_buffer_memory_requirements(buffer) };
@@ -2327,7 +2338,7 @@ fn host_64kb_r_x_equation() {
         std::fs::write(path, &raw).unwrap();
     }
     // Guest-encoded T#: RGBA8_UINT (60), 2D, SW 27.
-    let words = [0x0400_0000, (60 << 20) | ((w - 1) << 30), ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (27 << 20) | 0xfac, 0, 0, 0, 0];
+    let words = [0x0400_0000, (guest_format << 20) | ((w - 1) << 30), ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (27 << 20) | 0xfac, 0, 0, 0, 0];
     let mut results = Vec::new();
     for pipes_log2 in 0..=5 {
         let surface = match GuestSurface::plan(GuestTexture::decode(words), Some(pipes_log2)) {
@@ -2340,11 +2351,11 @@ fn host_64kb_r_x_equation() {
             continue;
         }
         let mut out = vec![0u8; linear.len()];
-        if let Err(e) = surface.detile_plane(&raw[..span], 0, 0, &mut out, (w * 4) as usize) {
+        if let Err(e) = surface.detile_plane(&raw[..span], 0, 0, &mut out, w as usize * bpe) {
             eprintln!("pipes 2^{pipes_log2}: detile: {e}");
             continue;
         }
-        let wrong = out.chunks(4).zip(linear.chunks(4)).filter(|(a, b)| a != b).count();
+        let wrong = out.chunks(bpe).zip(linear.chunks(bpe)).filter(|(a, b)| a != b).count();
         eprintln!("pipes 2^{pipes_log2}: {wrong} of {} texels differ", w * h);
         results.push((pipes_log2, wrong));
     }
@@ -2366,7 +2377,7 @@ fn host_64kb_r_x_equation() {
     let surface = GuestSurface::plan_with(GuestTexture::decode(words), None, Some(host)).unwrap();
     let span = (surface.range().end - surface.range().start) as usize;
     let mut out = vec![0u8; linear.len()];
-    surface.detile_plane(&raw[..span], 0, 0, &mut out, (w * 4) as usize).unwrap();
-    let wrong = out.chunks(4).zip(linear.chunks(4)).filter(|(a, b)| a != b).count();
+    surface.detile_plane(&raw[..span], 0, 0, &mut out, w as usize * bpe).unwrap();
+    let wrong = out.chunks(bpe).zip(linear.chunks(bpe)).filter(|(a, b)| a != b).count();
     assert_eq!(wrong, 0, "host equation: {wrong} of {} texels differ", w * h);
 }
