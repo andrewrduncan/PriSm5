@@ -1098,6 +1098,8 @@ impl OpenGen {
     fn open(&self) {
         if self.shared.load(Ordering::Relaxed) == u64::MAX {
             self.shared.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
+            // (Seen by `no_batch_names_images` before the first lookup after it.)
+            std::sync::atomic::fence(Ordering::SeqCst);
         }
     }
 
@@ -1109,6 +1111,7 @@ impl OpenGen {
             self.work = SPAN_GEN.load(Ordering::SeqCst);
             if self.shared.load(Ordering::Relaxed) == u64::MAX {
                 self.shared.store(self.work, Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
         }
         outer
@@ -3665,6 +3668,27 @@ fn window_idle(start: u64, end: u64) -> u32 {
         .map(|a| (now.wrapping_sub(a.load(Ordering::Acquire)) as i32).max(0) as u32)
         .min()
         .unwrap_or(0)
+}
+
+/// Whether an image can be replaced by a copy of it now: no executor has a batch open or closed and
+/// not submitted (it may name the image), and with a compute queue every submitted batch is done
+/// (the main queue's order says nothing of that queue's). Asked with the image cache locked and its
+/// lookups ended (`Images::promote_image`).
+pub(crate) fn no_batch_names_images() -> bool {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    images_free(oldest_open_gen(), hal::timelines().compute.is_some(), done_seq(), NEXT_SEQ.load(Ordering::SeqCst) - 1)
+}
+
+fn images_free(oldest_open: u64, compute_queue: bool, done: u64, submitted: u64) -> bool {
+    oldest_open == u64::MAX && (!compute_queue || done >= submitted)
+}
+
+#[test]
+fn an_image_moves_only_while_no_batch_can_name_it() {
+    assert!(images_free(u64::MAX, false, 5, 9), "one queue: its order puts the copy after them");
+    assert!(!images_free(7, false, 9, 9), "a batch is open");
+    assert!(!images_free(u64::MAX, true, 5, 9), "the compute queue may still write it");
+    assert!(images_free(u64::MAX, true, 9, 9));
 }
 
 /// SPAN_GEN when the oldest batch not yet submitted began, of every executor (u64::MAX: none).
@@ -21564,6 +21588,11 @@ impl Exec {
             return;
         }
         let Some(key) = super::images::written_to_promote() else { return };
+        // (Another recorder's batch is open: not worth the wait for our own.)
+        if EXEC_GENS.lock().iter().any(|g| !std::sync::Arc::ptr_eq(g, &self.open_gen.shared) && g.load(Ordering::SeqCst) != u64::MAX) {
+            super::images::promote_again();
+            return;
+        }
         self.end_rendering();
         self.flush_for("image to video memory");
         if self.stopped {
