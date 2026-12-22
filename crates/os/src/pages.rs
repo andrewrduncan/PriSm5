@@ -351,15 +351,18 @@ impl App {
             rows.push(Row::toggle("prepare-tour", "Extra: the level tour (an hour or more)", self.sh_options.tour).enabled(!running));
         }
         rows.push(Row::toggle("prepare-after-update", "Prepare automatically after an update", self.sh_options.after_update));
+        rows.push(Row::toggle("prepare-before-play", "Prepare before playing what the last sessions met", self.sh_options.before_play));
         rows.push(Row::action("back", "Back"));
-        let mut note = "Compiles the game's shaders ahead, so it does not stutter the first time a place or effect shows. What is already prepared is skipped, so a stopped preparation goes on where it was. Games cannot be played while it runs.".to_string();
+        let mut note = "Compiles the game's shaders ahead, so it does not stutter the first time a place or effect shows. What is already prepared is skipped, so a stopped preparation goes on where it was. Games cannot be played while it runs. Before playing, PriSm5 OS prepares what the game's last sessions met and no preparation made yet (Skip plays at once); a start from a Steam shortcut or the command line is not prepared first.".to_string();
         if let Some(l) = &self.last_prepare {
             note.push_str(&format!("\n\n{}", l.text()));
         }
         Page { title, note: Some(note), rows }
     }
 
-    pub(crate) fn start_prepare(&mut self, ctx: &egui::Context, why: &str) {
+    /// `for_play`: before a start from here (`play_wants_preparing`): only what the game's
+    /// sessions recorded, no tour, on its own screen with Skip, and the game starts at its end.
+    pub(crate) fn start_prepare(&mut self, ctx: &egui::Context, why: &str, for_play: bool) {
         if self.prepare.is_some() || self.running.is_some() {
             return;
         }
@@ -374,14 +377,24 @@ impl App {
         }
         let (title, path) = self.games.get(self.sel).map(|x| (x.e.title.clone(), x.e.path.clone())).unwrap_or_default();
         let c = ctx.clone();
-        let (paths, request) = match self.cfg.preparation(&self.paths, &path, &g, &self.sh_options) {
+        let (paths, mut request) = match self.cfg.preparation(&self.paths, &path, &g, &self.sh_options) {
             Ok(r) => r,
             Err(e) => { self.toast(e); return; }
         };
+        if for_play {
+            request.recorded_only = true;
+            request.tour = false;
+            request.threads = sh::memory_threads(request.threads);
+        }
         match jobs::Prepare::start(paths, title.clone(), path, request, move || c.request_repaint()) {
             Ok(p) => {
                 self.prepare = Some(p);
-                self.toast(format!("Preparing shaders for {title}{why}."));
+                if for_play {
+                    self.prepare_for_play = true;
+                    self.screen = Screen::PreparingToPlay;
+                } else {
+                    self.toast(format!("Preparing shaders for {title}{why}."));
+                }
             }
             Err(e) => self.toast(format!("Could not start preparing shaders: {e}")),
         }
@@ -393,7 +406,22 @@ impl App {
         if let Some((code, stderr)) = p.poll() {
             let run = p.job.finish(&p.paths, code, &stderr);
             let _ = run.save(&self.paths, &p.build_stamp);
+            if run.result == sh::Result_::Prepared {
+                let _ = sh::note_prepared_build(&p.paths, &p.job.request.program);
+            }
             let title = p.title.clone();
+            if std::mem::take(&mut self.prepare_for_play) {
+                // (Any end, done, skipped, capped or failed, starts the game: never a start held
+                // by a preparation.)
+                self.last_prepare = Some(run);
+                self.prepare = None;
+                self.screen = Screen::Home;
+                if let Some((safe, _)) = self.play_after_prepare.take() {
+                    self.play_checked = true;
+                    self.play(safe);
+                }
+                return;
+            }
             self.toast(match &run.result {
                 sh::Result_::Prepared => format!("The shaders of {title} are prepared."),
                 sh::Result_::Stopped => format!("Preparing {title}'s shaders stopped; Prepare shaders goes on from there."),
@@ -429,7 +457,7 @@ impl App {
             None => {}
             Some(_) => {
                 self.update_checked = true;
-                self.start_prepare(ctx, " (PriSm5 was updated)");
+                self.start_prepare(ctx, " (PriSm5 was updated)", false);
             }
         }
         self.sel = keep;
@@ -731,7 +759,7 @@ impl App {
                 self.row = 0;
             }
             "shaders" => self.go(Screen::Shaders),
-            "prepare-go" => self.start_prepare(ctx, ""),
+            "prepare-go" => self.start_prepare(ctx, "", false),
             "prepare-stop" => {
                 if let Some(p) = self.prepare.as_mut() {
                     p.job.stop(&p.paths);
@@ -925,11 +953,13 @@ impl App {
                 self.cfg.fullscreen = on;
                 self.save_cfg();
             }
-            "prepare-tour" | "prepare-after-update" => {
+            "prepare-tour" | "prepare-after-update" | "prepare-before-play" => {
                 if id == "prepare-tour" {
                     self.sh_options.tour = on;
-                } else {
+                } else if id == "prepare-after-update" {
                     self.sh_options.after_update = on;
+                } else {
+                    self.sh_options.before_play = on;
                 }
                 if let Err(e) = self.sh_options.save(&self.paths) {
                     self.toast(format!("Could not keep the choice ({e})."));

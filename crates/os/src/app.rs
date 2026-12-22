@@ -62,6 +62,8 @@ pub enum Screen {
     /// Add to Steam while Steam is open: "Steam closes and opens again".
     SteamConfirm,
     Playing,
+    /// Before a start: the shaders the last sessions met being prepared (count, Skip).
+    PreparingToPlay,
     /// Convert to .zar asked for: what it does, Convert or Cancel.
     ConvertAsk,
     /// A conversion under way: its progress; Back stops it.
@@ -98,6 +100,7 @@ impl Screen {
             "install" => Screen::Install,
             "shaders" => Screen::Shaders,
             "playing" => Screen::Playing,
+            "preparing" => Screen::PreparingToPlay,
             "convert" => Screen::ConvertAsk,
             "dlss" => Screen::DlssConfirm,
             "cache" => Screen::CacheFolder,
@@ -109,7 +112,7 @@ impl Screen {
 
     /// A list screen (rows from `App::page`).
     fn is_list(self) -> bool {
-        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving)
+        !matches!(self, Screen::Home | Screen::Playing | Screen::PreparingToPlay | Screen::Converting | Screen::Installing | Screen::CacheMoving)
     }
 
     /// The row of the page it was opened from that opens it (chosen again on Back).
@@ -216,6 +219,11 @@ pub struct App {
     pub(crate) installed: Option<(setup_core::install::Installed, u64)>,
     /// A preparation of shaders under way, its choices, and the last one's outcome.
     pub(crate) prepare: Option<crate::jobs::Prepare>,
+    /// The preparation running is one before a start (`start_prepare`'s `for_play`).
+    pub(crate) prepare_for_play: bool,
+    /// A start waiting for that preparation (`safe`), and one that has had its check.
+    pub(crate) play_after_prepare: Option<(bool, Instant)>,
+    pub(crate) play_checked: bool,
     pub(crate) sh_options: setup_core::shaders::Options,
     pub(crate) last_prepare: Option<setup_core::shaders::LastRun>,
     /// Whether "Prepare automatically after an update" was looked at.
@@ -285,6 +293,9 @@ impl App {
             install: None,
             installed: None,
             prepare: None,
+            prepare_for_play: false,
+            play_after_prepare: None,
+            play_checked: false,
             sh_options,
             last_prepare,
             update_checked: false,
@@ -425,6 +436,14 @@ impl App {
         if !g.owned {
             self.safe_asked = safe;
             self.go(Screen::Confirm);
+            return;
+        }
+        // (Shaders the last sessions met and no preparation made: prepared first, on their own
+        // screen with Skip; `prepare_then_play`.)
+        if !std::mem::take(&mut self.play_checked) && self.sh_options.before_play
+            && setup_core::shaders::play_wants_preparing(&self.cfg.game_paths(&self.paths, g.e.stem()), &self.cfg.program_for(&self.paths))
+        {
+            self.play_after_prepare = Some((safe, Instant::now()));
             return;
         }
         match crate::launch::start(&self.cfg, &self.paths, &g.e, true, safe) {
@@ -661,7 +680,10 @@ impl App {
             Screen::PrismUninstall => "uninstall-prism5",
             _ => "",
         };
-        if id.is_empty() {
+        if s == Screen::PreparingToPlay {
+            // (`--shot --screen preparing`: Play, as pressed, its preparation shown.)
+            self.play(false);
+        } else if id.is_empty() {
             self.go(s);
         } else {
             self.activate(&crate::menu::Row::action(id, ""), ctx);
@@ -685,6 +707,13 @@ impl App {
                 if matches!(a, Action::Back | Action::Options | Action::Menu) {
                     if let Some(c) = &self.conversion {
                         c.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            Screen::PreparingToPlay => {
+                if matches!(a, Action::Back | Action::Options | Action::Menu | Action::Accept) {
+                    if let Some(p) = self.prepare.as_mut() {
+                        p.job.stop(&p.paths);
                     }
                 }
             }
@@ -807,6 +836,7 @@ impl eframe::App for App {
         self.poll_steam(&ctx);
         self.poll_windows(&ctx);
         self.prepare_after_update(&ctx);
+        self.prepare_then_play(&ctx);
         // (A later start: this window to the front, unless a game is being played over it.)
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -871,6 +901,7 @@ impl App {
         match self.screen {
             Screen::Converting => self.draw_converting(ui, &p, r, s),
             Screen::Installing => self.draw_installing(ui, &p, r, s),
+            Screen::PreparingToPlay => self.draw_preparing_to_play(ui, &p, r, s),
             Screen::CacheMoving => self.draw_cache_moving(ui, &p, r, s),
             x if x.is_list() => {
                 let page = self.page(&ctx);
@@ -1116,6 +1147,49 @@ impl App {
         }
     }
 
+    /// Before a start: "Preparing shaders", the programs done of those to prepare, Skip.
+    fn draw_preparing_to_play(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
+        let Some(j) = self.prepare.as_mut() else { return };
+        let stopping = j.job.stopping();
+        let (done, total) = j.progress.as_ref().map_or((0, 0), |g| g.measure.filter(|m| m.1 > 0).unwrap_or((g.done, g.all)));
+        let what = if stopping { "Skipping…".to_string() } else { j.status().1 };
+        let title = format!("Preparing shaders for {}", j.title);
+        if progress_card(ui, p, r, s, &title, &what, done, total, "Skip", stopping) {
+            j.job.stop(&j.paths);
+        }
+    }
+
+    /// A start waiting for its preparation (`play`): that preparation begun; a Skip not obeyed
+    /// within seconds, or one past the cap, ends it (VULKAN and R2 2026-12-22: the two never share
+    /// the card, and a hung compile never holds the start). A preparation that cannot begin
+    /// starts the game at once.
+    fn prepare_then_play(&mut self, ctx: &egui::Context) {
+        const CAP: Duration = Duration::from_secs(120);
+        const SKIP_GRACE: Duration = Duration::from_secs(5);
+        if let Some(p) = self.prepare.as_mut().filter(|_| self.prepare_for_play) {
+            if p.job.started.elapsed() >= CAP {
+                p.job.stop(&p.paths);
+            }
+            p.job.enforce_stop(SKIP_GRACE);
+            return;
+        }
+        let Some((safe, asked)) = self.play_after_prepare else { return };
+        if self.prepare.is_some() {
+            return;
+        }
+        // (The game's check runs on a thread: waited for, up to seconds.)
+        if self.check_of_sel(ctx).is_none() && asked.elapsed() < Duration::from_secs(10) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        self.start_prepare(ctx, "", true);
+        if !self.prepare_for_play {
+            self.play_after_prepare = None;
+            self.play_checked = true;
+            self.play(safe);
+        }
+    }
+
     /// An install's progress: its step, a bar, the bytes done, Cancel.
     fn draw_installing(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
         let Some(j) = &self.install else { return };
@@ -1133,6 +1207,7 @@ impl App {
             Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
+            Screen::PreparingToPlay => &[(Glyph::Circle, "Skip")],
             Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
         };
