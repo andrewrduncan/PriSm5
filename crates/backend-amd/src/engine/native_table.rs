@@ -881,6 +881,7 @@ impl NativeBackend {
             }
             partial
         };
+        let pool = self.write_back_pool();
         // Partly covered: the shadow's other bytes are newer than the guest's, the host's
         // bytes newer than the shadow's: write back around them.
         for image in partial {
@@ -889,7 +890,7 @@ impl NativeBackend {
             let cpu = self.cpu_pages(r.start, r.end);
             self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
                 if let Some(bytes) = bytes {
-                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), "partial host overwrite") {
+                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), pool.as_deref(), "partial host overwrite") {
                         eprintln!("native shadow write-back {:#x}: {e}", r.start);
                     }
                 }
@@ -947,9 +948,15 @@ impl NativeBackend {
         }
     }
 
+    /// The pool for `write_back_over`. Taken before the guest's bytes are held, and waited for: a
+    /// write-back without it has the CPU read the shadow, which may be in video memory.
+    fn write_back_pool(&self) -> Option<Arc<NativeImagePool>> {
+        self.table.lock().unwrap().pool.clone()
+    }
+
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
-    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, why: &str) -> Result<usize, String> {
+    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, pool: Option<&NativeImagePool>, why: &str) -> Result<usize, String> {
         // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -961,7 +968,6 @@ impl NativeBackend {
         let mut fallback = "threshold";
         let gpu = if min > 0 && bytes.len() as u64 >= min {
             let t0 = Instant::now();
-            let pool = self.table.try_lock().ok().and_then(|t| t.pool.clone());
             fallback = if pool.is_some() { "converter" } else { "table" };
             let result = pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)).transpose()?;
             if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
@@ -1049,10 +1055,11 @@ impl NativeBackend {
         // (Asked before the copy, whose own stores would count as the CPU's; and outside the
         // guest mapping's guard, which the scan takes itself.)
         let cpu = self.cpu_pages(range.start, range.end);
+        let pool = self.write_back_pool();
         let mut skipped_pages = false;
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref(), why) {
+                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref(), pool.as_deref(), why) {
                     // (With pages left as the CPU wrote them the shadow is not what they hold:
                     // its entry is checked, and taken again, at its next use.)
                     Ok(0) => written_hash = Some(fast_hash(bytes)),
