@@ -116,6 +116,8 @@ pub const VA_RANGE_32_BIT: u32 = 1;
 pub const VA_RANGE_HIGH: u32 = 2;
 
 pub const INFO_DEV_INFO: u32 = 0x16;
+/// struct drm_amdgpu_info_vram_gtt: vram_size, vram_cpu_accessible_size, gtt_size (u64 each).
+pub const INFO_VRAM_GTT: u32 = 0x14;
 pub const INFO_GPUVM_FAULT: u32 = 0x23;
 pub const HW_IP_GFX: u32 = 0;
 pub const HW_IP_COMPUTE: u32 = 1;

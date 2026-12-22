@@ -39,10 +39,11 @@ impl GpuBuf {
     }
 
     /// Shader code and descriptor/host tables prefer CPU-visible device-local
-    /// memory on discrete GPUs. APUs keep the shared GTT backing. Polling
+    /// memory on discrete GPUs and APUs with a large carve-out (`Info::prefers_vram`);
+    /// other APUs keep the shared GTT backing. Polling
     /// labels and command IBs continue to use the ordinary GTT constructors.
     pub fn shader_data(dev: &Arc<Device>, size: u64, exec: bool) -> Result<GpuBuf, String> {
-        if dev.info.has_dedicated_vram {
+        if dev.info.prefers_vram() {
             match Self::vram_cpu_visible(dev, size, exec) {
                 Ok(buf) => return Ok(buf),
                 Err(e) => eprintln!("native shader allocation: CPU-visible VRAM refused ({e}), using GTT"),

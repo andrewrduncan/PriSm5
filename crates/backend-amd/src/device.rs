@@ -38,6 +38,36 @@ impl GfxLevel {
     }
 }
 
+/// An APU whose VRAM carve-out holds at least this much: GPU-only memory goes there, out of the
+/// system memory the guest and the host share (MAIN 09:01Z: the evo's 96 GB carve-out).
+pub const APU_VRAM_MIN: u64 = 8 << 30;
+
+/// Whether an APU's carve-out takes GPU-only memory (`DS_NATIVE_APU_VRAM=0`: never).
+pub fn apu_vram_for(dedicated: bool, cpu_visible: u64, setting: Option<&str>) -> bool {
+    !dedicated && cpu_visible >= APU_VRAM_MIN && setting != Some("0")
+}
+
+impl Info {
+    /// An APU with a large carve-out (`apu_vram_for`).
+    pub fn apu_vram(&self) -> bool {
+        static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        apu_vram_for(self.has_dedicated_vram, self.vram_cpu_visible, SETTING.get_or_init(|| std::env::var("DS_NATIVE_APU_VRAM").ok()).as_deref())
+    }
+
+    /// GPU-read data belongs in VRAM: a discrete card, or an APU with a large carve-out.
+    pub fn prefers_vram(&self) -> bool {
+        self.has_dedicated_vram || self.apu_vram()
+    }
+}
+
+#[test]
+fn a_large_apu_carve_out_takes_gpu_memory_and_a_small_one_does_not() {
+    assert!(apu_vram_for(false, 96 << 30, None), "the evo: 96 GB carve-out");
+    assert!(!apu_vram_for(false, 512 << 20, None), "a 512 MiB carve-out stays in GTT");
+    assert!(!apu_vram_for(false, 96 << 30, Some("0")), "switched off");
+    assert!(!apu_vram_for(true, 16 << 30, None), "a discrete card is not an APU (its own rules)");
+}
+
 /// What the device is.
 #[derive(Clone, Debug)]
 pub struct Info {
@@ -47,6 +77,8 @@ pub struct Info {
     pub gfx: Option<GfxLevel>,
     /// Kernel AMDGPU_IDS_FLAGS_FUSION clear: dedicated VRAM rather than APU UMA.
     pub has_dedicated_vram: bool,
+    /// CPU-visible VRAM bytes (AMDGPU_INFO_VRAM_GTT; an APU's carve-out is all of it).
+    pub vram_cpu_visible: u64,
     pub compute_rings: u32,
     pub gfx_rings: u32,
     /// drm_amdgpu_info_device.num_shader_engines (Mesa's max_se): per-SE rings scale with it.
@@ -211,6 +243,12 @@ fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
         // drm_amdgpu_info_device.ids_flags is a u64 at byte 136.
         // AMDGPU_IDS_FLAGS_FUSION is bit 0 (Mesa uses the same test).
         has_dedicated_vram: buf[34] & 1 == 0,
+        vram_cpu_visible: {
+            let mut v = [0u64; 3];
+            // SAFETY: the buffer is the struct the query fills.
+            let r = unsafe { (drm.f.amdgpu_query_info)(dev, drm::INFO_VRAM_GTT, std::mem::size_of_val(&v) as u32, v.as_mut_ptr() as *mut c_void) };
+            if r == 0 { v[1] } else { 0 }
+        },
         compute_rings: comp.available_rings.count_ones(),
         gfx_rings: gfx.available_rings.count_ones(),
         num_se: buf[5].max(1),

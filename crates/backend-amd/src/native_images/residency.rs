@@ -106,7 +106,14 @@ pub(super) fn shadow_buffer(device: &Arc<Device>, plan: &LinearImagePlan) -> Res
     use crate::queue::GpuBuf;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_VRAM").as_deref() != Ok("0"));
-    if on && device.info.has_dedicated_vram && cpu_never_reads(plan, retile_min(device)) {
+    // (An APU's carve-out is CPU-visible too, so there only what the CPU retiles from stays out:
+    // a written shadow written back on the CPU. MAIN 09:01Z.)
+    let vram = if device.info.has_dedicated_vram {
+        cpu_never_reads(plan, retile_min(device))
+    } else {
+        device.info.apu_vram() && (plan.usage != ImageUse::Output || cpu_never_reads(plan, retile_min(device)))
+    };
+    if on && vram {
         match GpuBuf::vram_cpu_visible(device, plan.size(), false) {
             Ok(buffer) => {
                 crate::engine::time("shadow: placed in video memory", std::time::Duration::ZERO);
@@ -224,6 +231,7 @@ impl NativeImagePool {
         if staging.as_ref().is_none_or(|(buf, _)| buf.size < bytes) {
             *staging = None;
             let allocation = self.budget.reserve(bytes.next_multiple_of(1 << 16), ImageUse::Output)?; // (write-back staging)
+            // (GTT on every card: the CPU reads the retiled bytes back.)
             let buffer = crate::queue::GpuBuf::new(&self.device, bytes, false, false).ok()?;
             *staging = Some((buffer, allocation));
         }

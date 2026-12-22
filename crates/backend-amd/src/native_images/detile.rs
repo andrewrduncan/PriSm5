@@ -227,7 +227,7 @@ mod tests {
 
     /// Shadows in system memory, and in the card's own where it has any.
     fn places(dev: &Device) -> impl Iterator<Item = (bool, u32)> {
-        let memories: &[bool] = if dev.info.has_dedicated_vram { &[false, true] } else { &[false] };
+        let memories: &[bool] = if dev.info.prefers_vram() { &[false, true] } else { &[false] };
         memories.iter().flat_map(|&vram| [1, 14, 56, 71, 77].map(|format| (vram, format)))
     }
 
