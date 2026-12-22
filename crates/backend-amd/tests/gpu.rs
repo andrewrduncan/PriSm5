@@ -1041,13 +1041,57 @@ fn gfx_des_draw_8917_reemit_colour() {
     des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap(), des8917_reemitted);
 }
 
+/// REUSE-MAP P5/S47: a draw that repeats the one before it (its packet, flush and end label after
+/// that draw's, the state left standing) leaves the bytes that a second full draw does (its own
+/// CLEAR_STATE, preamble and state). The draws add to the target, so a second one that is missing
+/// or goes elsewhere shows; its packet differs from the first's (one triangle of the two).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_repeated_draw_matches_two_full_draws() {
+    let attr = "10204080".repeat(6);
+    let once = des_draw_8917_target(&attr, |ib, a, d| des8917_added(ib, a, d, false));
+    let full = des_draw_8917_target(&attr, |ib, a, d| {
+        des8917_added(ib, a, d, false);
+        backend_amd::pm4::reemit::clear_state(ib);
+        backend_amd::pm4::gfx::preamble_gfx11(ib, (a.es_lo as u64) << 8, d.es_user[8] as u64 | (d.es_user[9] as u64 & 0xffff) << 32);
+        des8917_added(ib, a, d, true);
+    });
+    let repeated = des_draw_8917_target(&attr, |ib, a, d| {
+        des8917_added(ib, a, d, false);
+        des8917_draw(ib, a, 3);
+    });
+    let changed = |x: &[u8], y: &[u8]| x.chunks(8).zip(y.chunks(8)).filter(|(p, q)| p != q).count();
+    let untouched = DES8917_SENTINEL.repeat(1920 * 540);
+    let (first, second, differ) = (changed(&untouched, &once), changed(&once, &full), changed(&full, &repeated));
+    eprintln!("repeated draw: the first changes {first} pixels, the second {second}, repeated against full {differ}");
+    assert_eq!(first, 273 * 78);
+    assert!(second > 0 && second < first, "the second draw must add one triangle");
+    assert_eq!(differ, 0);
+}
+
+/// Draw 8917's state, blending ONE/ONE, and the draw (the second: its first triangle only).
+fn des8917_added(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, second: bool) {
+    let mut s = des8917_state_reemitted(a, d, 0x0100_0000);
+    s.set(0x28780, &[1 | 1 << 8 | 1 << 30]); // CB_BLEND0_CONTROL: ONE, ADD, ONE, enabled
+    s.set(0x28760, &[0]); // SX_MRT0_BLEND_OPT: nothing assumed of the blend
+    s.emit(ib);
+    des8917_draw(ib, a, if second { 3 } else { d.count });
+}
+
+/// A draw packet and what ends each draw of the engine: the colour flush and an end-of-pipe label.
+fn des8917_draw(ib: &mut Ib, a: &TriAddrs, count: u32) {
+    ib.draw_auto(count, 1);
+    ib.flush_cb();
+    let target = (a.cb_lo as u64) << 8 | (a.cb_hi as u64) << 40;
+    ib.release(target + 1920 * 540 * 8 + 64, Some(1), false, true);
+}
+
 fn des8917_reemitted(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
     des8917_reemitted_at(ib, a, d, 0x0100_0000); // linear, RESOURCE_TYPE 2D
 }
 
-/// The re-emitted draw with the colour target's CB_COLOR0_ATTRIB3 (its swizzle mode).
-fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
-    use backend_amd::pm4::{pkt3, reemit};
+fn des8917_state_reemitted(a: &TriAddrs, d: &Draw8917, attrib3: u32) -> backend_amd::pm4::reemit::State {
+    use backend_amd::pm4::reemit;
     let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).expect("regset 15");
     let (mut s, r) = reemit::State::from_guest(guest);
     eprintln!("reemit: {} host writes, {} dropped, {} compute, unknown {:x?}, lost {:x?}", r.written, r.dropped, r.compute, r.unknown, r.lost);
@@ -1062,6 +1106,13 @@ fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
     for (a, want) in [(0x2843c, d.viewport[0]), (0x28444, d.viewport[2]), (0x3096c, 0x1f80_8040), (0x28b54, 0x0201_2010)] {
         assert_eq!(s.regs.get(&a), Some(&want), "{a:#x}");
     }
+    s
+}
+
+/// The re-emitted draw with the colour target's CB_COLOR0_ATTRIB3 (its swizzle mode).
+fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
+    use backend_amd::pm4::pkt3;
+    let s = des8917_state_reemitted(a, d, attrib3);
     s.emit(ib);
     ib.draw_auto(d.count, 1);
     ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
@@ -1379,6 +1430,38 @@ fn prepare_des8917() -> (backend_amd::program::aco::Lifted, backend_amd::program
 }
 
 fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, &Draw8917)) {
+    let got = des_draw_8917_target(attr_hex, state);
+    let (w, h, bpp) = (1920u64, 540u64, 8u64);
+    let sentinel = DES8917_SENTINEL;
+    if let Ok(path) = std::env::var("DES8917_REF") {
+        let reference = std::fs::read(path).expect("Vulkan reference");
+        assert_eq!(got.len(), reference.len());
+        let diff = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
+        eprintln!("DeS8917 native vs Vulkan: {} bytes compared, {diff} differ", got.len());
+        assert_eq!(diff, 0);
+    }
+    let (mut zero_in, mut wrong_in, mut changed_out) = (0u64, 0u64, 0u64);
+    let mut first_bad = None;
+    for y in 0..h {
+        for x in 0..w {
+            let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
+            if x < 273 && y < 78 {
+                if p == inside { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
+            } else if p != sentinel {
+                changed_out += 1;
+                first_bad.get_or_insert((x, y, p.to_vec()));
+            }
+        }
+    }
+    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels {inside:02x?}, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
+    assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
+    eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
+}
+
+const DES8917_SENTINEL: [u8; 8] = [0x00, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44]; // half 1, 2, 3, 4
+
+/// The target's bytes after `state`'s draw or draws over the sentinel.
+fn des_draw_8917_target(attr_hex: &str, state: fn(&mut Ib, &TriAddrs, &Draw8917)) -> Vec<u8> {
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     let census = "/data/games/wt/native-session/graphics/census/des";
     let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
@@ -1401,8 +1484,7 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, 
     let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
     let (w, h, bpp) = (1920u64, 540u64, 8u64);
     let rt = GpuBuf::new(&dev, w * h * bpp + (64 << 10), false, false).unwrap();
-    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44]; // half 1, 2, 3, 4
-    rt.write(0, &sentinel.repeat((w * h) as usize));
+    rt.write(0, &DES8917_SENTINEL.repeat((w * h) as usize));
 
     // Guest memory: the three input payloads at their guest addresses (one 64 KiB mapping each).
     let mem = Arc::new(Memfd::new(4 * MB));
@@ -1461,31 +1543,9 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, 
     assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
     assert_eq!(rt.read_u64(w * h * bpp) as u32, 1, "end label missing");
-    let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) };
-    if let Ok(path) = std::env::var("DES8917_REF") {
-        let reference = std::fs::read(path).expect("Vulkan reference");
-        assert_eq!(got.len(), reference.len());
-        let diff = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
-        eprintln!("DeS8917 native vs Vulkan: {} bytes compared, {diff} differ", got.len());
-        assert_eq!(diff, 0);
-    }
-    let (mut zero_in, mut wrong_in, mut changed_out) = (0u64, 0u64, 0u64);
-    let mut first_bad = None;
-    for y in 0..h {
-        for x in 0..w {
-            let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
-            if x < 273 && y < 78 {
-                if p == inside { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
-            } else if p != sentinel {
-                changed_out += 1;
-                first_bad.get_or_insert((x, y, p.to_vec()));
-            }
-        }
-    }
-    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels {inside:02x?}, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
-    assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
-    eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) }.to_vec();
     drop((q, vm, code, ring, rt));
+    got
 }
 
 /// RADV's NGG draw state for a 1920x540 RGBA16F target (g1/big.ib.txt), with the guest's NGG mode

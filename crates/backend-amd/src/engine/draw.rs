@@ -35,6 +35,8 @@ pub(super) struct Gfx {
     /// Stage programs by launch; current while their words are the guest's (`stage_program`).
     programs: Mutex<HashMap<draw_run::Launch, Arc<StageProgram>>>,
     next_program: AtomicU64,
+    /// gfx11 stages by what their descriptors mean to the code: ones that only moved find them.
+    classes: Mutex<HashMap<ClassKey, Result<Stage, String>>>,
     /// The pixel program of draws whose pixel stage the hardware leaves out (wave32, wave64).
     noop_ps: [OnceLock<Result<Stage, String>>; 2],
     /// Draws whose PS reads its images through a host image table.
@@ -94,30 +96,30 @@ pub(super) struct StageProgram {
 }
 
 struct StagePlan {
-    resources: Vec<rdna::analysis::Resource>,
-    code: Vec<rdna::Inst>,
+    plan: GraphicsPlan<'static>,
     scalar_loads: Option<Vec<ScalarLoad>>,
-    pixel_writes_memory: bool,
-    has_loads: bool,
     /// No instruction that stores to memory, as far as every one of them is known.
     stores_nothing: bool,
 }
 
 impl StagePlan {
     fn new(words: &[u32], launch: GraphicsLaunch) -> Result<Self, String> {
-        let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
-        let code = rdna::decode_words(words).map_err(|e| e.0)?;
-        let resources = plan.resources().resources.clone();
-        let stores_nothing = !code.is_empty() && !rdna::translate::writes_memory(&code)
+        let plan = GraphicsPlan::from_owned(words.to_vec(), launch).map_err(|e| e.0)?;
+        let code = plan.code();
+        let stores_nothing = !code.is_empty() && !rdna::translate::writes_memory(code)
             && code.iter().all(|i| i.name().is_some_and(|name| !name.contains("_store") && !name.contains("_atomic")))
-            && resources.iter().all(|resource| !resource.written);
-        Ok(Self {
-            scalar_loads: scalar_read_uses(plan.resources(), &code),
-            pixel_writes_memory: plan.pixel_writes_memory(),
-            has_loads: !plan.resources().loads.is_empty(),
-            stores_nothing, resources, code,
-        })
+            && plan.resources().resources.iter().all(|resource| !resource.written);
+        Ok(Self { scalar_loads: scalar_read_uses(plan.resources(), code), stores_nothing, plan })
     }
+}
+
+/// (program id, `graphics_descriptor_class`, the store's key registers).
+type ClassKey = (u64, Vec<u32>, Vec<(u32, u32)>);
+
+/// `DS_NATIVE_STAGE_CLASS=1`: a stage whose descriptors only moved is not prepared again.
+fn stage_class_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_STAGE_CLASS").as_deref() == Ok("1"))
 }
 
 /// A draw as list items: one of its own, or words to go on with the draw's before it.
@@ -962,15 +964,15 @@ impl NativeBackend {
         let words = &program.words;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
-        let resources = &plan.resources[..];
-        let code = gfx12_access.is_some().then_some(&plan.code);
+        let resources = &plan.plan.resources().resources[..];
+        let code = gfx12_access.is_some().then_some(plan.plan.code());
         let scalar_loads = code.and(plan.scalar_loads.as_deref());
         let t0 = Instant::now();
         let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
         super::time("draw stage: snapshot", t0.elapsed());
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                if plan.pixel_writes_memory || (!display && plan.has_loads) {
+                if plan.plan.pixel_writes_memory() || (!display && !plan.plan.resources().loads.is_empty()) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
@@ -1008,7 +1010,7 @@ impl NativeBackend {
                     }
                     reads.push((base, len));
                 }
-                for inst in &plan.code {
+                for inst in plan.plan.code() {
                     if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
                         return Err("GFX12 draw V# uses an unproved scalar offset".into());
                     }
@@ -1058,7 +1060,7 @@ impl NativeBackend {
                     .filter_map(gfx12_colour_sample_key)
                     .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
             };
-        let key: StageKey = (stage as u8, program.id, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
+        let key: StageKey = (stage as u8, program.id, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs.clone());
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -1110,48 +1112,78 @@ impl NativeBackend {
             && resources.iter().all(|resource| !resource.written)
             && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
                 .all(|i| i.base_name() == Some("image_sample") && i.mimg_dim() == 5));
-        let prepared = if shadowed {
-            Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
-        } else if owned_colour_input {
-            Err("GFX12 draw needs its owned colour input".into())
-        } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
-            graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, words, launch,
-                Descriptors::Guest(snap), 1, 0, None, &user, read)
-        } else {
-            graphics::prepare_cached(&self.store, self.bridge, self.gfx, words, launch, Descriptors::Guest(snap), read)
+        let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+        let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
+        // (Taken by a class hit too: a table names each draw's own views.)
+        let views = || -> Vec<(usize, [u32; 8], bool)> {
+            images.iter().enumerate().filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect()
         };
-        let result = prepared.and_then(|p| {
+        let prepare = || {
+            let snap = || DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+            let prepared = if shadowed {
+                Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
+            } else if owned_colour_input {
+                Err("GFX12 draw needs its owned colour input".into())
+            } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
+                graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, words, launch,
+                    Descriptors::Guest(snap()), 1, 0, None, &user, read)
+            } else {
+                graphics::prepare_cached(&self.store, self.bridge, self.gfx, words, launch, Descriptors::Guest(snap()), read)
+            };
+            let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
                 Ok(Stage {
                     va: placed.va, vgprs: p.program.vgprs, bytes: (p.program.code.len() * 4) as u32,
                     ring: p.program.attribute_ring, table: None,
                 })
             });
-        // A PS whose views cannot be used in place reads them through a host image table:
-        // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
-        let result = match result {
-            Err(e) if matches!(stage, GraphicsStage::Pixel)
-                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
-                && (owned_colour_input || e.contains("nontrivial host image layout")
-                    || atlas_input && e.contains("is not converted for Gfx12")) => {
-                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
-                let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
-                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
-                    .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
-                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
-                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, words, launch, snap, proof, read)
-                    .map_err(|t| format!("{e}; image table: {t}"))
-                    .and_then(|p| {
-                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
-                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
-                        Ok(Stage {
-                            va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
-                            ring: p.graphics.program.attribute_ring, table: Some(table),
+            // A PS whose views cannot be used in place reads them through a host image table:
+            // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
+            match result {
+                Err(e) if matches!(stage, GraphicsStage::Pixel)
+                    && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
+                    && (owned_colour_input || e.contains("nontrivial host image layout")
+                        || atlas_input && e.contains("is not converted for Gfx12")) => {
+                    let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                    graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, words, launch, snap(), proof, read)
+                        .map_err(|t| format!("{e}; image table: {t}"))
+                        .and_then(|p| {
+                            let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                            let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views: views() };
+                            Ok(Stage {
+                                va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
+                                ring: p.graphics.program.attribute_ring, table: Some(table),
+                            })
                         })
-                    })
+                }
+                r => r,
             }
-            r => r,
+        };
+        let class = (host == NativeGfx::Gfx11 && stage_class_on())
+            .then(|| stage_class(plan, stage, shadowed, &snap, &is_image, &written)).flatten()
+            .map(|(tabled, class)| (tabled, (program.id, class, key_regs)));
+        let known = class.as_ref().and_then(|(_, key)| self.graphics.classes.lock().unwrap().get(key).cloned());
+        let result = match known {
+            Some(mut stage) => {
+                if let Ok(Stage { table: Some(table), .. }) = &mut stage {
+                    table.views = views();
+                }
+                super::time("draw stage: class hit", t_prepare.elapsed());
+                stage
+            }
+            None => {
+                let result = prepare();
+                // (Only what was made as its class says: a view can become shadowed in between.)
+                if let (Some((tabled, key)), Ok(made)) = (class, &result) && made.table.is_some() == tabled {
+                    let mut classes = self.graphics.classes.lock().unwrap();
+                    if classes.len() >= 8192 {
+                        classes.clear();
+                    }
+                    classes.insert(key, result.clone());
+                }
+                super::time("draw stage: prepare", t_prepare.elapsed());
+                result
+            }
         };
         let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
@@ -1159,9 +1191,22 @@ impl NativeBackend {
         }
         stages.insert(key, result.clone());
         drop(stages);
-        super::time("draw stage: prepare", t_prepare.elapsed());
         result.map(|s| (stage_writes, s))
     }
+}
+
+/// The class of a gfx11 stage's descriptors and whether its images come from a table, as the
+/// preparation would decide it. None: neither way admits them (the preparation says why).
+fn stage_class(plan: &StagePlan, stage: GraphicsStage, shadowed: bool, snap: &DescriptorSnapshots<'_>, is_image: &[bool], written: &[bool]) -> Option<(bool, Vec<u32>)> {
+    if !shadowed {
+        match rdna::reenc::graphics_descriptor_class(&plan.plan, snap, None) {
+            Ok(class) => return Some((false, class)),
+            Err(e) if !matches!(stage, GraphicsStage::Pixel) || !e.0.contains("nontrivial host image layout") => return None,
+            Err(_) => {}
+        }
+    }
+    let proof = rdna::reenc::HostImageTableProof { resources: is_image, writable_resources: written, ps_system_sgprs: 1 };
+    rdna::reenc::graphics_descriptor_class(&plan.plan, snap, Some(&proof)).ok().map(|class| (true, class))
 }
 
 fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {

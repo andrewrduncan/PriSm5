@@ -64,33 +64,18 @@ thread_local! {
     static RUN: RefCell<Run> = RefCell::new(Run::default());
 }
 
-thread_local! {
-    static GFX12: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether draws share anything: `DS_NATIVE_DRAW_REUSE` (0 or 1), else on gfx11 only (gfx12 waits
-/// for its pictures to be compared). Off with the draw logs, the probe and the draw limit, which
-/// want each draw's own preparation.
+/// `DS_NATIVE_DRAW_REUSE=1`: draws share what a run allows (off until its pictures are proved
+/// equal). Off with the draw logs, the probe and the draw limit too, which want each draw's own
+/// preparation.
 fn on() -> bool {
-    static CHOSEN: OnceLock<(bool, Option<bool>)> = OnceLock::new();
-    let (whole, chosen) = *CHOSEN.get_or_init(|| (
-        ["DS_NATIVE_DRAW_LOG", "DS_NATIVE_DRAW_PROBE", "DS_NATIVE_DRAW_MAX"].iter().all(|v| std::env::var_os(v).is_none()),
-        match std::env::var("DS_NATIVE_DRAW_REUSE").as_deref() {
-            Ok("0") => Some(false),
-            Ok("1") => Some(true),
-            _ => None,
-        },
-    ));
-    whole && chosen.unwrap_or(!GFX12.with(|g| g.get()))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        (cfg!(test) || std::env::var("DS_NATIVE_DRAW_REUSE").as_deref() == Ok("1"))
+            && ["DS_NATIVE_DRAW_LOG", "DS_NATIVE_DRAW_PROBE", "DS_NATIVE_DRAW_MAX"].iter().all(|v| std::env::var_os(v).is_none())
+    })
 }
 
-/// A list begins.
-pub(super) fn begin(gfx12: bool) {
-    GFX12.with(|g| g.set(gfx12));
-    end();
-}
-
-/// Work other than draws and state follows.
+/// Work other than draws and state follows, or a list begins.
 pub(super) fn end() {
     RUN.with(|r| {
         let mut r = r.borrow_mut();
@@ -195,10 +180,10 @@ pub(super) fn ps_runs(target_mask: u32, shader_mask: u32, db_shader: u32, alpha_
     target_mask & shader_mask != 0 || db_shader & 0x7c7 != 0 || alpha_to_mask & 1 != 0
 }
 
-/// `DS_NATIVE_NOOP_PS=0`: such a draw keeps the program its registers name.
+/// `DS_NATIVE_NOOP_PS=1`: such a draw does without the program its registers name.
 pub(super) fn noop_ps_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_NOOP_PS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_NOOP_PS").as_deref() == Ok("1"))
 }
 
 #[cfg(test)]
@@ -238,18 +223,6 @@ mod tests {
         note(DIRECT, &regs, refused());
         end();
         assert!(repeats(&DIRECT, &regs).is_none());
-    }
-
-    #[test]
-    fn gfx12_shares_nothing_unless_told_to() {
-        let regs = [[0u32; 0x400]; 3];
-        begin(true);
-        note(DIRECT, &regs, refused());
-        assert!(repeats(&DIRECT, &regs).is_none());
-        begin(false);
-        note(DIRECT, &regs, refused());
-        assert!(repeats(&DIRECT, &regs).is_some());
-        end();
     }
 
     #[test]
