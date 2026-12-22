@@ -4975,10 +4975,9 @@ pub fn with_tess_pass<T>(tess: u64, f: impl FnOnce() -> T) -> T {
 fn tess_spec(spec: &mut Spec) {
     let v = tess_pass();
     let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
-    let params = if t.mode == rdna::translate::tess::MODE_HS { rdna::translate::tess::HS_PARAMS } else { rdna::translate::tess::DS_PARAMS };
     spec.tess = v;
     spec.user_base = 8;
-    spec.user_sgprs = (t.param_sgpr - 8 + params) as u16;
+    spec.user_sgprs = (t.param_sgpr - 8 + t.params()) as u16;
     spec.batched = false;
     spec.ngg_mesh = false;
 }

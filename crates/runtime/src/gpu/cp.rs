@@ -6998,9 +6998,13 @@ impl Cp {
         }
         let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
         let slot_log2 = tess_slot_log2();
-        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3 };
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false };
         let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
-        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, ..base };
+        // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
+        // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
+        let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
+        let cull = ring != 0 && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
+        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, ..base };
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -7039,7 +7043,7 @@ impl Cp {
         let cs_regs: Vec<u32> = (0x204..0x250).collect();
         let saved_cs: Vec<u32> = cs_regs.iter().map(|&r| self.reg(Space::Sh, r)).collect();
         let ds_param_reg = 0x8C + ds_user;
-        let saved_ds = self.reg(Space::Sh, ds_param_reg);
+        let saved_ds: Vec<u32> = (0..ds.params()).map(|k| self.reg(Space::Sh, ds_param_reg + k)).collect();
         let saved_prim = self.reg(Space::Uc, 0x242);
         let (index_lo, index_hi) = args.index.map_or((0, 0), |(a, _)| (a as u32, (a >> 32) as u32));
         let base_vertex = args.base_vertex.unwrap_or_else(|| (self.reg(Space::Uc, 0x24A).wrapping_add(self.reg(Space::Ctx, 0x102))) as i32);
@@ -7073,13 +7077,17 @@ impl Cp {
                 self.set_reg(Space::Sh, *r, *v);
             }
             // The DS over the pass's patches.
-            self.set_reg(Space::Sh, ds_param_reg, first);
+            for (k, v) in [first, ring as u32, (ring >> 32) as u32].into_iter().take(saved_ds.len()).enumerate() {
+                self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
+            }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
             if tess_passes() & 2 != 0 {
                 super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
             }
-            self.set_reg(Space::Sh, ds_param_reg, saved_ds);
+            for (k, &v) in saved_ds.iter().enumerate() {
+                self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
+            }
             self.set_reg(Space::Uc, 0x242, saved_prim);
             tg += tgs;
         }
@@ -10978,6 +10986,12 @@ pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
 fn tess_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() == Some("1"))
+}
+
+/// Patches the hull stage discards are left out (`DS_TESS_CULL=0`: drawn all the same).
+fn tess_cull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS_CULL").ok().as_deref() != Some("0"))
 }
 
 /// log2 of the hull stage's off-chip slot (`DS_TESS_SLOT_LOG2`, default 15: 32 KiB, where
