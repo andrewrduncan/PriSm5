@@ -3859,11 +3859,13 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     }
 }
 
-/// Frees the dma-buf chunks kept without a window for long enough, or `all` of them; their bytes.
+/// Frees the dma-buf chunks kept without a window for long enough, or `all` of them (memory is
+/// short; until a call without it none is kept either); their bytes.
 fn free_unused_chunks(all: bool) -> u64 {
     #[cfg(all(target_os = "linux", gpu_vulkan))]
     if let Some(c) = super::vk::try_ctx() {
         use super::vk::FreeTracked;
+        super::vk::hostmem::dmabuf::set_memory_short(all);
         let (chunks, bytes) = super::vk::hostmem::dmabuf::unused_chunks(all);
         for m in chunks {
             // SAFETY: unlisted, and no window (so no buffer or batch) uses it since its last one was freed.
