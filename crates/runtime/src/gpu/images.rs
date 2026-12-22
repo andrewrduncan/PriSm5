@@ -11495,6 +11495,10 @@ impl Images {
                 let mut by = RELOADS_BY.lock();
                 let c = by.entry((k.base, k.width, k.height, format!("{:?}", k.format), site, self.marked_only.contains_key(k))).or_default();
                 *c = [c[0] + 1, img.span];
+                // (`DS_TRACE_IMAGE=overwritten`: also the first image reloaded here 100 times.)
+                if c[0] > 100 && std::env::var("DS_TRACE_IMAGE").ok().as_deref() == Some("overwritten") {
+                    let _ = TRACE_FIRST_OVERWRITTEN.compare_exchange(0, k.base, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if traced_image(k.base) {
                 trace_image_event(k, format_args!("reloaded in the command stream (overwritten)"));
@@ -13382,6 +13386,9 @@ impl Images {
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
         let place = place.or_else(|| if storage { None } else { self.twin_of(&key) });
+        if traced_image(key.base) {
+            trace_image_event(&key, format_args!("{} by shader {:#x} (level {}, {} levels, layers {}+{})", if storage { "stored to" } else { "sampled" }, BINDING_SHADER.with(|s| s.get()), t.base_level, levels, base_layer, layer_count));
+        }
         if storage && self.newer_depth(&key).is_some() {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
