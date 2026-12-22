@@ -13,7 +13,16 @@ fn translator_settings(dir: &std::path::Path, keys: &mut std::collections::BTree
         } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("capture.rs") {
             // Include switch literals passed to helpers, too. capture.rs
             // constructs standalone replay specs, outside runtime translation.
-            let src = std::fs::read_to_string(path).unwrap();
+            let src = std::fs::read_to_string(&path).unwrap();
+            // A computed name would escape the literal inventory. Let the
+            // test flag it for review without breaking non-test builds.
+            for call in ["env::var(", "env::var_os("] {
+                for rest in src.split(call).skip(1) {
+                    if !rest.trim_start().starts_with('"') {
+                        keys.insert(format!("nonliteral:{}", path.display()));
+                    }
+                }
+            }
             for key in src.split('"') {
                 if (key.starts_with("DS_") || key.starts_with("RDNA_")) && key != "DS_" && key != "RDNA_"
                     && key.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')

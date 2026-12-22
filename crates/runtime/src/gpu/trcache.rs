@@ -966,6 +966,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keyed_translation_settings_change_the_store_name() {
+        use rdna::translate::{self, FixedAddresses, Spec};
+        use std::hash::{Hash, Hasher};
+        const CHILD: &str = "PRISM5_TEST_STORE_NAMES";
+        if std::env::var_os(CHILD).is_some() {
+            translate::set_fixed_addresses(FixedAddresses { zero: 4096, table: 8192, mirror: 16384 });
+            translate::set_native_float(true);
+            DIR.set(PathBuf::from("translations")).unwrap();
+            let mut spec = Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
+            spec.tr_set = 0;
+            // Test both hardware ray instructions and the arithmetic path.
+            for hardware in [false, true] {
+                spec.bvh_hw = hardware;
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                spec.hash(&mut hash);
+                println!("store-name={}", path(1, hash.finish()).unwrap().display());
+            }
+            return;
+        }
+
+        let names = |setting: Option<(&str, &str)>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["keyed_translation_settings_change_the_store_name", "--nocapture"]).env(CHILD, "1");
+            for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',') {
+                cmd.env_remove(key);
+            }
+            if let Some((key, value)) = setting {
+                cmd.env(key, value);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{setting:?}: {log}");
+            let names: Vec<_> = log.lines().filter_map(|l| l.split_once("store-name=").map(|(_, s)| s.to_owned())).collect();
+            assert_eq!(names.len(), 2, "{log}");
+            names
+        };
+        let defaults = names(None);
+        for (key, value) in [
+            ("DS_ADDRESS_CHECKS", "0"), ("DS_BUF_RUNS", "1"), ("DS_BVH_LIST_END", "1"),
+            ("DS_EXEC_VALUES", "0"), ("DS_FMA_CONTRACT", "1"), ("DS_FRESH_HEADER_INSTS", "1234"),
+            ("DS_INFO_ONCE", "1"), ("DS_MARK_RUNS", "1"), ("DS_NATIVE_MASKS", "1"),
+            ("DS_NATIVE_WAVES", "0"), ("DS_RT_PATHS", "0"), ("DS_RT_PATHS_ARITH", "1"),
+            ("DS_SCALAR_READS", "0"), ("DS_UNDEF_REGS", "0"), ("DS_WATCHDOG_SGPRS", "1"),
+            ("DS_TR_NATIVE_FLOAT", "0"),
+        ] {
+            assert_ne!(defaults, names(Some((key, value))), "{key}={value} reused the default names");
+        }
+    }
+
     // Exercise store_dir in a child so changing the environment cannot affect
     // other tests (or the translator's process-wide OnceLocks).
     #[test]
