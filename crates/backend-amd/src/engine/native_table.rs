@@ -583,6 +583,9 @@ impl NativeBackend {
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
     fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
+        if written && GuestTexture::decode(words).decoded_block_shadow() {
+            return Err("cannot write a decoded block-compressed shadow".into());
+        }
         let t_lookup = Instant::now();
         let (generation, known, pool) = {
             let mut t = self.table.lock().unwrap();

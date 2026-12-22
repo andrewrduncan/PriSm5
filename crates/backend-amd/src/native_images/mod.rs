@@ -38,6 +38,12 @@ impl GuestTexture {
         (((w1 >> 30) | ((w2 & 4095) << 2)) + 1, ((w2 >> 14) & 16383) + 1)
     }
 
+    // Decoded BC shadows are sampled as plain texels. No inverse encoder
+    // exists for publishing a store to the original blocks.
+    pub(crate) fn decoded_block_shadow(self) -> bool {
+        Bc::of(self.format()).is_some()
+    }
+
     pub fn is_compressed(self) -> bool {
         self.words[6] & (1 << 21) != 0
     }
@@ -877,5 +883,14 @@ mod bc_tests {
         assert_eq!(&out[..16], &[255, 255, 255, 255, 0, 0, 0, 255, 170, 170, 170, 255, 85, 85, 85, 255]);
         let texels = Bc::Bc5.decode(&[255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&texels[..2], &[255, 0]);
+    }
+}
+
+#[test]
+fn decoded_shadows_are_read_only_even_without_metadata() {
+    for format in [169, 170, 171, 172, 173, 174, 175, 177, 181, 182, 56] {
+        let texture = GuestTexture::decode([0, format << 20, 0, 0x9000_0fac, 0, 0, 0, 0]);
+        assert!(!texture.is_compressed());
+        assert_eq!(texture.decoded_block_shadow(), format != 56);
     }
 }
