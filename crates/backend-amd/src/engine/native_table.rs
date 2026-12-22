@@ -853,11 +853,17 @@ impl NativeBackend {
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
     fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool) -> Result<usize, String> {
-        // (Retiled over a copy, so bytes between texels stay as they are.)
-        let mut new = bytes.to_vec();
-        if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
+        // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
+        // surfaces are tens of MiB, and fresh pages cost more than the copy.)
+        thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
-        let left = self.seen_pages.lock().unwrap().write_back(range.start, bytes, &new, keep);
+        let left = COPY.with(|copy| {
+            let mut new = copy.borrow_mut();
+            new.clear();
+            new.extend_from_slice(bytes);
+            if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
+            Ok::<_, String>(self.seen_pages.lock().unwrap().write_back(range.start, bytes, &new, keep))
+        })?;
         if left != 0 {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 32 {
