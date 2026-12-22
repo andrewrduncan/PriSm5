@@ -729,7 +729,17 @@ impl NativeBackend {
     fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>) -> Result<(), String> {
         {
             let at = work.node.source.address;
+            let first = out.len();
             if before_read.is_none() && self.append_cp(lane, list, work, item, out)? {
+                for entry in &out[first..] {
+                    let (read, write) = entry.item.cp_access();
+                    if let Some(reads) = &mut access.reads {
+                        reads.extend(read);
+                    }
+                    if let Some(writes) = &mut access.writes {
+                        writes.extend(write);
+                    }
+                }
                 return Ok(());
             }
             let entry = |item: Item| Entry { item_seq: 0, item };
