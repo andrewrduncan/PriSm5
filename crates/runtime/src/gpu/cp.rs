@@ -1542,16 +1542,8 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 }
 
 /// Guest addresses the command processor may touch.
-pub(crate) fn valid(a: u64, len: u64) -> bool {
-    a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
-}
-
-/// Whether guest memory [a, a+len) is mapped and readable.
-/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
-#[track_caller]
-pub fn guest_readable(a: u64, len: u64) -> bool {
-    valid(a, len) && crate::mem::readable(a, len)
-}
+pub(crate) use crate::mem::in_guest_space as valid;
+pub use crate::mem::guest_readable;
 
 /// Compute shaders whose dispatches `DS_TRACE_CS` traces.
 fn trace_cs_list() -> &'static [u64] {

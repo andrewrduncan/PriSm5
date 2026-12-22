@@ -12,7 +12,7 @@ pub fn arm_watch_current_thread(guest: bool) {
 pub fn safe_area() -> Option<f32> { crate::pcsettings::safe_area() }
 pub fn current_guest_frames(n: usize) -> Vec<String> { crate::exception::current_guest_frames(n) }
 pub fn ajm_lock<T>(m: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> { crate::gpu::lockstat::AJM.lock(m) }
-pub fn guest_readable(a: u64, len: u64) -> bool { crate::gpu::cp::guest_readable(a, len) }
+pub fn guest_readable(a: u64, len: u64) -> bool { crate::mem::guest_readable(a, len) }
 pub fn acm_reverb() -> bool { crate::gpu::tune::acm_reverb() }
 
 pub fn desktop_size() -> (i32, i32) { use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN}; unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } }

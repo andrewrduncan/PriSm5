@@ -46,6 +46,8 @@ mod pspad;
 mod pspad;
 mod mem;
 mod vm_observer;
+mod pagetrack;
+mod remapgate;
 mod memlock;
 mod sections;
 mod spatial;

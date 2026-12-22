@@ -91,7 +91,7 @@ fn record_mapping_event(event: impl FnOnce() -> RecordedEvent) {
 
 impl VmObserver for RuntimeVmObserver {
     #[cfg(unix)]
-    type ChangeGuard = crate::gpu::resident::RemapGuard;
+    type ChangeGuard = crate::remapgate::RemapGuard;
     #[cfg(windows)]
     type ChangeGuard = parking_lot::RwLockWriteGuard<'static, ()>;
 
@@ -106,14 +106,14 @@ impl VmObserver for RuntimeVmObserver {
 
     #[track_caller]
     fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
-        let guard = crate::gpu::resident::remap_guard_for(base, len);
+        let guard = crate::remapgate::remap_guard_for(base, len);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::before_remap(base, len);
         guard
     }
 
     fn settled(&self, base: u64, len: u64) {
-        crate::gpu::resident::settled(base, len);
+        crate::pagetrack::settled(base, len);
     }
 
     fn import_in_use(&self, base: u64, len: u64) -> bool {
@@ -155,7 +155,7 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn take_written(&self, base: u64, len: u64, out: &mut Vec<u64>) -> Option<()> {
-        crate::gpu::resident::take_written(base, len, out)
+        crate::pagetrack::take_written(base, len, out)
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {
@@ -264,8 +264,8 @@ impl VmObserver for RuntimeVmObserver {
         }
     }
 
-    fn view_census(&self) -> String { crate::gpu::resident::view_census() }
-    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::gpu::resident::describe(base, len) }
+    fn view_census(&self) -> String { crate::pagetrack::view_census() }
+    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::pagetrack::describe(base, len) }
 
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]

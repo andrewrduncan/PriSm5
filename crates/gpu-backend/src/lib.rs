@@ -204,6 +204,11 @@ pub trait Backend: Send + Sync {
     /// Whether the host pages of `range` are imported or pinned: they are not given back to the
     /// system while they are.
     fn imports(&self, _range: GuestRange) -> bool { false }
+    /// The parts of the guest memory's section files whose pages this backend has pinned, as
+    /// (section, start, end). Asked when pages the title released go back to the system: their
+    /// guest addresses are gone by then, so `imports` cannot say. No import that pins pages runs
+    /// meanwhile.
+    fn pinned_backing(&self) -> Vec<(Backing, u64, u64)> { Vec::new() }
     /// `range` is about to be mapped over section pages at `offset` that work submitted through
     /// an earlier mapping may still write.
     fn reusing(&self, _range: GuestRange, _backing: Backing, _offset: u64) {}

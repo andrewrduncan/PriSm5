@@ -344,7 +344,7 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
     }
     PAIR_LEFT.fetch_sub(1, Relaxed);
     let (rdi, rsi, rdx, rbx) = unsafe { (*regs.add(7), *regs.add(6), *regs.add(2), *regs.add(3)) };
-    let q = |a: u64| if a > 0x10000 && crate::gpu::cp::guest_readable(a, 8) { rdq(a) } else { 0 };
+    let q = |a: u64| if a > 0x10000 && crate::mem::guest_readable(a, 8) { rdq(a) } else { 0 };
     let words: Vec<String> = (0..8u64).map(|i| format!("{:x}", q(rbx + i * 8))).collect();
     crate::info!(
         "pace pair: submit ctx {rdi:#x} esi {:#x} edx {:#x} obj {rbx:#x} [{}] flips queued {} shown {}",
