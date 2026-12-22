@@ -2108,6 +2108,10 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
+        // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
+        // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
+        // its MRT1 export at location 1 where the pipeline blends with source 1.)
+        ps_ctx.push(CB_BLEND0_CONTROL);
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
         let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
@@ -4278,6 +4282,13 @@ const DB_STENCILREFMASK_BF: u32 = 0x28434;
 const DB_ALPHA_TO_MASK: u32 = 0x28B70;
 const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
 const CB_COLOR0_INFO: u32 = 0x28C70;
+const CB_BLEND0_CONTROL: u32 = 0x28780;
+
+/// `DS_DUAL_SOURCE=0` (diagnosis): dual-source blending not translated (`MrtSpec::apply_dual_source`).
+fn dual_source_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() != Some("0"))
+}
 
 /// Whether the draw's state lets the depth and stencil tests run before a
 /// pixel program that writes no memory (`Spec::early_ok`): it exports no
@@ -4655,6 +4666,12 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         };
         // (The target's channel order: COMP_SWAP and the host format's, `images::cb_layout`.)
         *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) };
+    }
+    // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
+    // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).
+    // (`DS_DUAL_SOURCE=0`, diagnosis: as before, those passes' pipelines refused on Metal.)
+    if dual_source_on() {
+        MrtSpec::apply_dual_source(&mut mrt, ctx(CB_BLEND0_CONTROL));
     }
     // A batched draw's pixel stage takes its SGPR data offset at the
     // `BATCH_VARYING` location: not batched when one of its own inputs is

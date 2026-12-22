@@ -144,7 +144,8 @@ pub enum NumClass {
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
-    /// 0 float, 1 sint, 2 uint (render target number type).
+    /// 0 float, 1 sint, 2 uint (render target number type, [`MrtSpec::num_class`]); MRT1 with
+    /// [`MrtSpec::SOURCE1`] set too: dual-source blending.
     pub class: u8,
     /// The export component each output channel takes ([`MrtSpec::perm`]), packed two bits per
     /// channel from R and XORed with the identity's packing, so 0 is the identity. A target's
@@ -157,6 +158,57 @@ pub struct MrtSpec {
 const SWIZZLE_IDENTITY: u8 = 0b11_10_01_00;
 
 impl MrtSpec {
+    /// Dual-source blending, how a runtime asks for it: call [`MrtSpec::apply_dual_source`] on a
+    /// pixel stage's MRT specs with the draw's CB_BLEND0_CONTROL, after filling them from the
+    /// colour registers. Nothing else is needed from the caller; what the translation then gives:
+    ///
+    /// - The MRT1 export is the fragment output at location 0, **index 1** (SPIR-V
+    ///   `Decoration::Index`), in target 0's number type and channel order: the second source of
+    ///   target 0's blend, as on the hardware, where MRT1 is then no render target of its own.
+    /// - A program that exports no MRT1 still has that output, holding zeros (the hardware's
+    ///   second source is undefined then; Vulkan and Metal need the output for the pipeline).
+    /// - `Output::mrt_mask` leaves bit 1 clear, so a runtime binding targets by it binds only
+    ///   target 0 (dual-source blending allows one colour target on Vulkan and Metal).
+    ///
+    /// Without this, the MRT1 export went to location 1 and Metal refused the pipeline ("does not
+    /// write to render target color(0), index(1) that is required for blending": Madden 27's
+    /// volumetric fog and four other passes, every frame); Vulkan's result was undefined.
+    ///
+    /// (Representation: bit [`MrtSpec::SOURCE1`] of MRT1's `class`, so it is part of the spec's
+    /// hash and of the precompile lines' `m` field without a new field; read it with
+    /// [`MrtSpec::source1`], and the number type with [`MrtSpec::num_class`].)
+    pub fn apply_dual_source(mrt: &mut [MrtSpec; 8], cb_blend0_control: u32) -> bool {
+        if !Self::blend_reads_source1(cb_blend0_control) {
+            return false;
+        }
+        mrt[1] = MrtSpec { export_format: mrt[1].export_format, class: mrt[0].num_class() | Self::SOURCE1, swizzle: mrt[0].swizzle };
+        true
+    }
+
+    /// Whether CB_BLENDn_CONTROL `b` blends with a factor of source 1 (SRC1_COLOR,
+    /// ONE_MINUS_SRC1_COLOR, SRC1_ALPHA, ONE_MINUS_SRC1_ALPHA: 15-18; the alpha factors only
+    /// with SEPARATE_ALPHA_BLEND), blending enabled.
+    pub fn blend_reads_source1(b: u32) -> bool {
+        if b & (1 << 30) == 0 {
+            return false;
+        }
+        let s1 = |f: u32| (15..=18).contains(&(f & 0x1F));
+        s1(b) || s1(b >> 8) || (b & (1 << 29) != 0 && (s1(b >> 16) || s1(b >> 24)))
+    }
+
+    /// `class` bit of MRT1 marking it as target 0's second blend source (`apply_dual_source`).
+    pub const SOURCE1: u8 = 4;
+
+    /// The render target number type: 0 float, 1 sint, 2 uint (`class` without its flags).
+    pub fn num_class(&self) -> u8 {
+        self.class & 3
+    }
+
+    /// Whether this is MRT1 exported as target 0's second blend source (`apply_dual_source`).
+    pub fn source1(&self) -> bool {
+        self.class & Self::SOURCE1 != 0
+    }
+
     /// `perm[c]`: the export component (0 R .. 3 A) output channel `c` takes.
     pub fn perm(&self) -> [u8; 4] {
         let p = self.swizzle ^ SWIZZLE_IDENTITY;
@@ -3486,6 +3538,14 @@ impl<'a> T<'a> {
             self.b.decorate(v, Decoration::Location, [Operand::LiteralBit32(l)]);
         }
         self.interface.push(v);
+        v
+    }
+
+    /// A colour output at `location` with blend source `index` (`Decoration::Index`, dual-source
+    /// blending).
+    fn output_indexed(&mut self, ty: Word, location: u32, index: u32) -> Word {
+        let v = self.output(ty, None, Some(location));
+        self.b.decorate(v, Decoration::Index, [Operand::LiteralBit32(index)]);
         v
     }
 
@@ -11491,6 +11551,59 @@ pub(crate) mod tests {
             assert_eq!(out, vec![want], "perm {perm:?}");
         }
         assert_eq!(MrtSpec::pack_perm([0, 1, 2, 3]), 0);
+    }
+
+    /// Dual-source blending (`MrtSpec::SOURCE1`): the MRT1 export is the output at location 0,
+    /// index 1, and no target of its own (`mrt_mask`); without the flag it is location 1.
+    #[test]
+    fn source1_export_is_location0_index1() {
+        // v_mov_b32 v0, 1.0; v_mov_b32 v1, 2.0; v_mov_b32 v2, 0.5; v_mov_b32 v3, 4.0;
+        // exp mrt0 v0, v1, v2, v3; exp mrt1 v0, v1, v2, v3 done vm; s_endpgm
+        let words = [0x7e0002f2, 0x7e0202f4, 0x7e0402f0, 0x7e0602f6, 0xf800000f, 0x03020100, 0xf800181f, 0x03020100, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[]);
+        spec.mrt[0] = MrtSpec { export_format: 4, class: 0, swizzle: 0 };
+        spec.mrt[1] = MrtSpec { export_format: 4, class: 0, swizzle: 0 };
+        // (location, index) of each output variable.
+        let outputs = |spirv: &[u32]| {
+            let mut decs: HashMap<u32, (Option<u32>, u32)> = HashMap::default();
+            let mut vars = Vec::new();
+            let mut i = 5;
+            while i < spirv.len() {
+                let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+                let a = &spirv[i + 1..i + n];
+                match op {
+                    71 if a[1] == 30 => decs.entry(a[0]).or_default().0 = Some(a[2]),
+                    71 if a[1] == 32 => decs.entry(a[0]).or_default().1 = a[2],
+                    59 if a[2] == 3 => vars.push(a[1]),
+                    _ => {}
+                }
+                i += n.max(1);
+            }
+            let mut out: Vec<(u32, u32)> = vars.iter().filter_map(|v| decs.get(v).and_then(|d| d.0.map(|l| (l, d.1)))).collect();
+            out.sort();
+            out
+        };
+        let two = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(outputs(&two.spirv), vec![(0, 0), (1, 0)]);
+        assert_eq!(two.mrt_mask, 0b11);
+        // (Madden 27's fog: ONE + dst * SRC1_ALPHA.)
+        assert!(!MrtSpec::apply_dual_source(&mut spec.mrt, 0x6001_0501));
+        assert!(!MrtSpec::apply_dual_source(&mut spec.mrt, 0x2001_1101));
+        assert!(MrtSpec::apply_dual_source(&mut spec.mrt, 0x6001_1101));
+        assert!(spec.mrt[1].source1() && spec.mrt[1].num_class() == 0 && !spec.mrt[0].source1());
+        let dual = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(outputs(&dual.spirv), vec![(0, 0), (0, 1)]);
+        assert_eq!(dual.mrt_mask, 0b1);
+        // A program exporting only MRT0: the index-1 output still exists (zeros).
+        let words0 = [0x7e0002f2, 0x7e0202f4, 0x7e0402f0, 0x7e0602f6, 0xf800180f, 0x03020100, 0xbf810000];
+        let code0 = crate::decode_program(&words0).unwrap();
+        let plan0 = crate::analysis::analyze(&code0, 0, 0);
+        spec.mrt[1].export_format = 0;
+        let only0 = translate(&code0, &plan0, &spec).unwrap();
+        assert_eq!(outputs(&only0.spirv), vec![(0, 0), (0, 1)]);
+        assert_eq!(only0.mrt_mask, 0b1);
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps
