@@ -3,6 +3,8 @@ s_load_dwordx16 s[20:35], s[0:1], 0x40
 s_load_dwordx8 s[36:43], s[0:1], 0x80
 s_load_dword s44, s[0:1], 0xa0
 s_waitcnt lgkmcnt(0)
+s_load_dword s26, s[10:11], 0x0
+s_waitcnt lgkmcnt(0)
 v_mov_b32_e32 v1, 0
 v_writelane_b32 v1, s29, 0
 v_writelane_b32 v1, s30, 1
@@ -184,9 +186,10 @@ LG0:
 s_cmp_ge_u32 s58, s26
 s_cbranch_scc1 LPROG
 s_mul_i32 s49, s58, 48
+s_add_u32 s49, s49, 4
 s_load_dwordx8 s[72:79], s[10:11], s49
 s_add_u32 s50, s49, 32
-s_load_dword s80, s[10:11], s50
+s_load_dwordx2 s[80:81], s[10:11], s50
 s_waitcnt lgkmcnt(0)
 s_add_u32 s58, s58, 1
 s_cmp_eq_u32 s72, s64
@@ -198,6 +201,8 @@ s_cbranch_scc0 LGN
 s_cmp_eq_u32 s75, s57
 s_cbranch_scc0 LGN
 s_cmp_eq_u32 s76, s67
+s_cbranch_scc0 LGN
+s_cmp_eq_u32 s81, 1
 s_cbranch_scc1 LGF
 LGN:
 s_branch LG0

@@ -320,13 +320,61 @@ pub fn host_template() -> (Vec<u32>, Vec<u32>) {
 
 /// The user SGPRs of the GPU pass (s0:1, its parameter block) and the block, in dwords:
 /// 0-1 the list, 2-3 its return address, 4-5 the register slots, 6-7 the program table (twelve
-/// dwords an entry: guest PGM_LO, PGM_HI, RSRC1, RSRC2, wave32; host PGM_LO, PGM_HI, RSRC1,
-/// RSRC2), 8-9 the live ranges (start, end: four dwords), 10-11 the host list, 12-13 the record
+/// its count, then `program_entry`s; an entry counts only once its valid word is 1), 8-9 the live ranges (start, end: four dwords), 10-11 the host list, 12-13 the record
 /// template, 14-15 its lane map, 16-17 the status (`status`), 18-19 the args base,
-/// 20 the list's dwords, 21 the known user data (a bit each), 22 programs, 23 ranges, 24 the
+/// 20 the list's dwords, 21 the known user data (a bit each), 22 unused (the table holds its count), 23 ranges, 24 the
 /// host list's capacity in dwords, 25-40 the caller's user data.
 pub const PASS_RSRC2: u32 = 2 << 1;
 pub const PASS: &str = include_str!("gpu_list_pass.s");
+
+/// Dwords of a program-table entry, and the one written last: an entry is the pass's only
+/// when that word is 1 (R2 08:46 (3): a half-written entry refuses, never jumps into junk).
+pub const ENTRY_DWORDS: usize = 12;
+pub const ENTRY_VALID: usize = 9;
+
+/// A program-table entry: guest PGM_LO, PGM_HI, RSRC1, RSRC2, wave32; host PGM_LO, PGM_HI,
+/// RSRC1, RSRC2; valid; two spare.
+pub fn program_entry(guest: u64, rsrc1: u32, rsrc2: u32, wave32: bool, host: HostProgram) -> [u32; ENTRY_DWORDS] {
+    [(guest >> 8) as u32, (guest >> 40) as u32 & 0xff, rsrc1, rsrc2, u32::from(wave32),
+        (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 1, 0, 0]
+}
+
+/// Appends entries to the table the pass reads, as the CPU places programs at retire: each
+/// entry's words, a store fence, its valid word, a fence, then the count. A pass running
+/// meanwhile sees an entry complete or not at all (`write` is any store into the table's
+/// memory, by dword).
+pub struct ProgramTable {
+    pub count: u32,
+    pub capacity: u32,
+}
+
+impl ProgramTable {
+    pub fn append(&mut self, entry: [u32; ENTRY_DWORDS], write: &mut dyn FnMut(usize, u32)) -> bool {
+        if self.count >= self.capacity {
+            return false;
+        }
+        let at = 1 + self.count as usize * ENTRY_DWORDS;
+        for (i, &w) in entry.iter().enumerate() {
+            if i != ENTRY_VALID {
+                write(at + i, w);
+            }
+        }
+        store_fence();
+        write(at + ENTRY_VALID, entry[ENTRY_VALID]);
+        store_fence();
+        self.count += 1;
+        write(0, self.count);
+        true
+    }
+}
+
+/// Orders earlier stores (write-combined ones too) before later ones.
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is baseline on x86_64.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 /// The status words of a translation: code, dword, records, then one nonzero word for each
 /// branch the CP takes on it (COND_EXEC): ok, refused.
@@ -497,6 +545,24 @@ mod tests {
         assert_eq!((slots[0x40], slots[0x4f], slots[0x0c], slots[0x13], slots[0x09], slots[0x15], slots[0x0a]), (0, 15, 16, 19, 23, 24, 0xff));
     }
 
+    /// R2 08:46 (3): an entry's valid word is written after all its other words, and the count
+    /// after that; a reader stopping anywhere in between sees the entry whole or not at all.
+    #[test]
+    fn a_program_entry_is_valid_only_once_whole() {
+        let host = HostProgram { va: 0x9_1234_5600, rsrc1: 1, rsrc2: 2 };
+        let entry = program_entry(0x8_071b_e000, 0x402c_0041, 0x90, true, host);
+        assert_eq!(entry[ENTRY_VALID], 1);
+        let mut table = ProgramTable { count: 0, capacity: 2 };
+        let mut order = Vec::new();
+        assert!(table.append(entry, &mut |at, w| order.push((at, w))));
+        let valid = order.iter().position(|&(at, _)| at == 1 + ENTRY_VALID).unwrap();
+        assert!(order[..valid].iter().all(|&(at, _)| (1..1 + ENTRY_DWORDS).contains(&at) && at != 1 + ENTRY_VALID));
+        assert_eq!(valid, ENTRY_DWORDS - 1);
+        assert_eq!(order.last(), Some(&(0, 1)));
+        assert!(table.append(entry, &mut |_, _| {}));
+        assert!(!table.append(entry, &mut |_, _| {}), "full");
+    }
+
     /// The pass's order: a parse refusal before a program not placed, that before capacity.
     #[test]
     fn the_host_translation_refuses_in_the_passs_order() {
@@ -573,10 +639,16 @@ mod tests {
         let words_of = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let mut run = |words: &[u32], placed_too: bool, live: bool, capacity: u32, ok: bool| {
             let ranges: Vec<(u64, u64)> = if live { vec![(mem.va, mem.va + (1 << 20))] } else { vec![] };
-            let table: Vec<u32> = if placed_too {
-                vec![(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
-                    (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 0, 0, 0]
-            } else { vec![] };
+            let mut table = vec![0u32; 1 + ENTRY_DWORDS];
+            if placed_too {
+                let mut t = ProgramTable { count: 0, capacity: 1 };
+                t.append(program_entry(guest_pgm, 0x402c_0041, 0x90, true, host), &mut |at, w| table[at] = w);
+            } else {
+                // (A torn entry: whole but for its valid word, and counted: still not the pass's.)
+                let mut e = program_entry(guest_pgm, 0x402c_0041, 0x90, true, host);
+                e[ENTRY_VALID] = 0;
+                table = std::iter::once(1).chain(e).collect();
+            }
             mem.write(list_at, &words_of(words));
             mem.write(blocks_at, &words_of(&blocks));
             mem.write(slots_at, &words_of(&reg_slots()));
@@ -592,7 +664,7 @@ mod tests {
             params.extend([ret as u32, (ret >> 32) as u32]);
             for off in [slots_at, programs_at, ranges_at, out_at, template_at, map_at, status_at] { params.extend(va(off)); }
             params.extend([args_base as u32, (args_base >> 32) as u32]);
-            params.extend([words.len() as u32, 0, table.len() as u32 / 12, ranges.len() as u32, capacity]);
+            params.extend([words.len() as u32, 0, 0, ranges.len() as u32, capacity]);
             params.extend([0u32; 16]);
             mem.write(params_at, &words_of(&params));
             let mut ib = crate::pm4::Ib::for_ring(gfx.is_gfx12(), false);
@@ -731,8 +803,8 @@ s_endpgm
         list.extend(tail(ret));
         list.resize(41_970, 0xffff_1000);
         let (template, map) = host_template();
-        let entry = [(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
-            (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 0, 0, 0];
+        let mut entry = vec![0u32; 1 + ENTRY_DWORDS];
+        ProgramTable { count: 0, capacity: 1 }.append(program_entry(guest_pgm, 0x402c_0041, 0x90, true, host), &mut |at, w| entry[at] = w);
         let (lo, hi) = (mem.va, mem.va + (1 << 20));
         let live = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
         let args: Vec<u32> = (0..records).flat_map(|_| [1, 1, 1, 0]).collect();
@@ -749,7 +821,7 @@ s_endpgm
             mem.write(list_at, &vec![0xee; list.len() * 4]);
             mem.write(blocks_at, &bytes(&blocks));
             mem.write(slots_at, &bytes(&reg_slots()));
-            mem.write(programs_at, &bytes(if placed { &entry } else { &[] }));
+            mem.write(programs_at, &bytes(if placed { &entry } else { &[0] }));
             mem.write(ranges_at, &bytes(&live));
             mem.write(template_at, &bytes(&template));
             mem.write(map_at, &bytes(&map));
@@ -765,7 +837,7 @@ s_endpgm
             for off in [slots_at, programs_at, ranges_at] { params.extend(two(off)); }
             params.extend([out_va as u32, (out_va >> 32) as u32]);
             for off in [template_at, map_at, status_at, args_at] { params.extend(two(off)); }
-            params.extend([list.len() as u32, 0, u32::from(placed), 1, capacity]);
+            params.extend([list.len() as u32, 0, 0, 1, capacity]);
             params.extend([0u32; 16]);
             mem.write(params_at, &bytes(&params));
             let mut ib = crate::pm4::Ib::for_ring(gfx.is_gfx12(), false);
