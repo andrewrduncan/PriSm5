@@ -1530,10 +1530,11 @@ impl NativeBackend {
         before(&access)?;
         // (Known GPU writes, ordered against the native shadows of those bytes.)
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
-        let mut known_writes = access.writes.clone().unwrap_or_default();
+        // (A private colour target's span is ordered, not written into the guest's bytes. Only
+        // the shader writes are filtered: a CP write of the same span is real, CODEX 07:54.)
+        let mut known_writes = Self::list_raw_writes(access.writes.as_deref().unwrap_or(&[]));
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
-        // (A private colour target's span is ordered, not written into the guest's bytes.)
-        self.table_before_writes(&Self::list_raw_writes(&known_writes));
+        self.table_before_writes(&known_writes);
         if let Some(d) = &mut detail { d.lap("gfx: before writes"); }
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()

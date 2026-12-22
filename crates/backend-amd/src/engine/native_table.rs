@@ -725,6 +725,11 @@ mod spans_tests {
         let (cb, other) = ((0x3815_0000_0u64, 0x10_0000u64), (0x3b36_0000_0u64, 0x1000u64));
         assert_eq!(super::raw_writes(&[cb, other], &[cb]), vec![other]);
         assert_eq!(super::raw_writes(&[cb, other, cb], &[cb]), vec![other, cb], "a real write of the same span stays");
+        // CODEX 07:54: the submit filters the shader writes only, then appends CP writes, so a
+        // CP fill of the same span is never taken out.
+        let mut known = super::raw_writes(&[cb], &[cb]);
+        known.push(cb); // a CP fill
+        assert_eq!(known, vec![cb]);
         super::start_list_private();
         super::private_colour_span(cb);
         super::refuse_node_writes(usize::MAX);
