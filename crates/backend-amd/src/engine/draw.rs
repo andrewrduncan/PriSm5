@@ -175,7 +175,8 @@ fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn
     }
     let display = is_display(va);
     if !display && colour.attrib3 >> 14 & 31 != 0 {
-        return Err("tiled target, no private layout".into());
+        return Err(format!("tiled target, no private layout ({}x{} INFO {guest_info:#x} VIEW {:#x} ATTRIB {:#x} ATTRIB2 {dims:#x} ATTRIB3 {:#x})",
+            (dims >> 14 & 0x3fff) + 1, (dims & 0x3fff) + 1, colour.view, colour.attrib, colour.attrib3));
     }
     let layout = if display && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
         ColorLayout::LinearRgb10
@@ -1833,7 +1834,7 @@ mod gfx12_draw_tests {
         let regs = HashMap::from([(0x28c60, 0x0300_0000), (0x28c70, 0x8024),
             (0x28ec0, (3839 << 14) | 2159), (0x28ee0, 27 << 14)]);
         let read = |addr| regs.get(&addr).copied().unwrap_or(0);
-        assert_eq!(gfx12_linear_target(&read, 0, |_| false).unwrap_err(), "tiled target, no private layout");
+        assert!(gfx12_linear_target(&read, 0, |_| false).unwrap_err().starts_with("tiled target, no private layout"));
         assert_eq!(gfx12_linear_target(&read, 0, |_| true).unwrap().layout, ColorLayout::LinearRgb10);
     }
 
