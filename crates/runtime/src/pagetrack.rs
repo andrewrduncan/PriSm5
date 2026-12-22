@@ -286,6 +286,7 @@ pub(crate) fn tracked_parts(lo: u64, hi: u64) -> Vec<(u64, u64)> {
     out
 }
 
+#[inline]
 pub(crate) fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
     let slot = TABLE.get((addr >> CHUNK_SHIFT) as usize)?;
     let p = slot.load(Ordering::Acquire);
@@ -321,10 +322,12 @@ pub(crate) fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
     }
 }
 
+#[inline]
 pub(crate) fn idx(addr: u64) -> usize {
     ((addr >> 12) as usize) & (CHUNK_PAGES - 1)
 }
 
+#[inline]
 pub(crate) fn slot(c: &Chunk, addr: u64) -> &AtomicU8 {
     &c.pages[idx(addr)]
 }
