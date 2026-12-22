@@ -8936,6 +8936,18 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// one asks the owner to submit, which registers its promise.
 /// Plain labels [held back, written again before that, left to the CPU] (`Exec::late_label`).
 pub static LATE_LABELS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Whether one of `labels` (address, value, bytes) lies in one of `reads` (address, bytes).
+fn late_label_in(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
+    labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r.saturating_add(n) && r < a + b as u64))
+}
+
+#[test]
+fn a_read_of_a_label_held_back_is_seen() {
+    let held = [(0x1000, 0, 4u8), (0x2008, 7, 8)];
+    assert!(late_label_in(&held, &[(0x1000, 4)]) && late_label_in(&held, &[(0xFF0, 0x11)]) && late_label_in(&held, &[(0x3000, 4), (0x200C, 4)]));
+    assert!(!late_label_in(&held, &[(0xFF0, 0x10), (0x1004, 4), (0x2010, 8)]) && !late_label_in(&held, &[]) && !late_label_in(&[], &[(0, u64::MAX)]));
+}
+
 /// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
 /// each written in its place, ending the run).
 pub fn late_labels_on() -> bool {
@@ -23237,7 +23249,7 @@ impl Exec {
         if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
             return None;
         }
-        let late = self.late_labels.iter().any(|l| reads.iter().any(|&(a, n)| l.0 < a + n && a < l.0 + l.2 as u64));
+        let late = self.late_labels_overlap(reads);
         match own_narrow_wait(self.pending.overlaps_any(reads), late || self.closed_overlap(reads), self.inflight.latest(reads, done_seq())) {
             Ok(s) => Some(s),
             Err(k) => {
@@ -23302,10 +23314,11 @@ impl Exec {
     }
 
     /// Whether guest memory holds the final words of [src, src + bytes): readable, and written by
-    /// no GPU work of any queue that has not completed (nor by a forwarded copy's).
+    /// no GPU work of any queue that has not completed (nor by a forwarded copy's), nor by a label
+    /// held back (`late_label`), which no list of written ranges has yet.
     fn source_settled(&mut self, src: u64, bytes: u64) -> bool {
         let r = [(src, bytes)];
-        super::cp::guest_readable(src, bytes) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
+        super::cp::guest_readable(src, bytes) && !self.late_labels_overlap(&r) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
     }
 
     /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as
@@ -23392,7 +23405,7 @@ impl Exec {
 
     /// Whether a label held back (`late_label`) lies in one of `reads`.
     pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
-        self.late_labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
+        late_label_in(&self.late_labels, reads)
     }
 
     /// Whether a label at `a` is held back (`late_label`).
