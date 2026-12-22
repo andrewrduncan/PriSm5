@@ -270,6 +270,12 @@ fn dead_input(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<
     })
 }
 
+/// Why a range is not live: the guest maps it and the GPU VM does not (ours to fix), or the
+/// guest itself has nothing there (or has unmapped it).
+fn dead_why(unbacked: &[(u64, u64)]) -> &'static str {
+    if unbacked.is_empty() { "not mapped by the guest" } else { "mapped by the guest, not in the GPU VM" }
+}
+
 // The table relocates PRIM_MASK in scalar registers. On the direct GFX12
 // path the guest SPI_PS_INPUT masks are emitted unchanged, so interpolants
 // and position retain their VGPRs. Leave room for the aligned table pointer.
@@ -1338,7 +1344,8 @@ s_endpgm
             // (Before the access checks: those stop at the first input they cannot describe.)
             let live = |va, len| self.queues.vm().gpu_live(va, len);
             if let Some((what, va, len)) = dead_input(resources, &descriptors, scalar_reads.as_deref().unwrap_or(&[]), live) {
-                return Err(format!("GFX12 draw input is outside the live GPU VM (hang guard): {stage:?} {what} {va:#x}+{len:#x}, code {code_base:#x}"));
+                let why = dead_why(&self.queues.vm().unbacked_in(va, len));
+                return Err(format!("GFX12 draw input is outside the live GPU VM (hang guard): {stage:?} {what} {va:#x}+{len:#x} ({why}), code {code_base:#x}"));
             }
         }
         let gfx12_access_checked = gfx12_access.is_some();
@@ -1381,7 +1388,8 @@ s_endpgm
                             Some(i) if i < direct => "scalar load",
                             _ => "V# or T# range",
                         };
-                        format!(" ({from} {va:#x}+{len:#x}, code {code_base:#x})")
+                        let why = dead_why(&self.queues.vm().unbacked_in(va, len));
+                        format!(" ({from} {va:#x}+{len:#x}, {why}, code {code_base:#x})")
                     });
                     return Err(format!("GFX12 draw shader input lies outside the live VM{at}"));
                 }
@@ -2717,6 +2725,7 @@ mod stage_plan_tests {
         assert_eq!(check([0; 4], &[]), None);
         assert_eq!(check([0x30_0000, 16 << 16, 0, 0], &[]), None);
         assert_eq!(check([0; 4], &[(0x30_0000, 16)]), Some(("scalar load", 0x30_0000, 16)));
+        assert_ne!(dead_why(&[]), dead_why(&[(0x30_0000, 0x30_1000)]));
     }
 
     #[test]
