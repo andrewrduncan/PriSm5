@@ -2920,6 +2920,11 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
+
+/// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
+pub(super) fn lean_pos_on() -> bool {
+    lean::pos_on()
+}
 pub(super) use lean::{join_content, join_items, join_keys_on, JoinFirst};
 
 /// What a compute stage's template is checked against besides its registers (`tune join`:

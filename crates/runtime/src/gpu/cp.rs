@@ -2314,6 +2314,13 @@ thread_local! {
     /// The title submission the calling command processor runs (`Cp::new_submission`;
     /// the label log's events carry it: `label_dump`).
     static CUR_SUB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The guest address of the packet this thread runs (`DS_LEAN_POS` census only).
+    static PACKET_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The guest address of the packet the calling thread runs (0 unless `DS_LEAN_POS=1`).
+pub(super) fn packet_at() -> u64 {
+    PACKET_AT.with(|c| c.get())
 }
 
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
@@ -7977,6 +7984,9 @@ impl Cp {
     /// names there (`ir::Body`) and for logs.
     fn packet_inner(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
         let (opcode, h, at, n) = (node.opcode(), node.header, node.source.address, node.payload());
+        if super::shaders::lean_pos_on() {
+            PACKET_AT.with(|c| c.set(at));
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::PacketDispatch);
         let _detail = super::timeline::detail(if is_state(opcode) { "record: state tracking" }
             else if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { "record: draw" }

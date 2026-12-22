@@ -419,6 +419,49 @@ thread_local! {
 /// thread, of those with its words read too, of those with its translation too, the words alone].
 static REPEATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// `DS_LEAN_POS=1`: a census of lean preparations against the last one made for the same packet
+/// (guest address) and plan, usually the previous frame's: [made, same user data, and same words
+/// read, and same translation, same words and translation with other user data, first at their
+/// packet]. The title rebuilds nearly the same command stream every frame (`DS_PM4_CENSUS`).
+static POS_REPEATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// (packet address, plan) -> hashes of (user data, words read) and the translation.
+static POS_LAST: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), (u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+
+pub(in crate::gpu) fn pos_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_POS").ok().as_deref() == Some("1"))
+}
+
+fn fnv(words: &[u32]) -> u64 {
+    words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn pos_note(plan: u64, user: &[u32], words: &[u32], tr: u64) {
+    let at = super::super::cp::packet_at();
+    let now = (fnv(user), fnv(words), tr);
+    let mut g = POS_LAST.lock();
+    let m = g.get_or_insert_with(Default::default);
+    POS_REPEATS[0].fetch_add(1, Ordering::Relaxed);
+    match m.insert((at, plan), now) {
+        None => {
+            POS_REPEATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(last) => {
+            if last.0 == now.0 {
+                POS_REPEATS[1].fetch_add(1, Ordering::Relaxed);
+                if last.1 == now.1 {
+                    POS_REPEATS[2].fetch_add(1, Ordering::Relaxed);
+                    if last.2 == now.2 {
+                        POS_REPEATS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if last.1 == now.1 && last.2 == now.2 {
+                POS_REPEATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 fn repeats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_REPEATS").ok().as_deref() == Some("1"))
@@ -728,6 +771,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     }
     drop(trs);
     mark(3);
+    if pos_on() {
+        pos_note(Arc::as_ptr(&lp.plan) as u64, user, &rd.words, Arc::as_ptr(&tr) as u64);
+    }
     if repeats_on() {
         let mut last = lp.last.borrow_mut();
         let same_user = last.0.as_slice() == user;
@@ -1187,6 +1233,16 @@ pub fn status() -> String {
                 "    lean preparations repeating the plan's last one on their thread (`DS_LEAN_REPEATS`): {} made, same user data {}, and same words read {}, and same translation {}; same words with other user data {}
 ",
                 r[0], r[1], r[2], r[3], r[4]
+            )
+    };
+    let p: Vec<u64> = POS_REPEATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let phase_line = if p[0] == 0 {
+        phase_line
+    } else {
+        phase_line
+            + &format!(
+                "    lean preparations against the last one at their packet (`DS_LEAN_POS`): {} made ({} first there), same user data {}, and same words read {}, and same translation {}; same words and translation with other user data {}\n",
+                p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
     let timing = phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}

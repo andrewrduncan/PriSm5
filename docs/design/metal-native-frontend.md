@@ -552,3 +552,56 @@ showed the expected geometry. One arm-1 frame was brighter (6.3 against
 the others, which were within 1.0–1.7 of one another), like the
 unexplained one-off brightness change in the split-2 runs. Forward tests,
 Vulkan and `metal-native` checks and the crate dependency rules passed.
+
+### What repeats between frames (censuses, 2026-12-21 night)
+
+Three censuses ask which translation work could be skipped by recognizing
+repetition. All are off by default.
+
+**Command stream (`DS_PM4_CENSUS=1`).** Compared with the last submission at
+the same address and size, 1.84 M of 44.06 M command dwords differed (4.17%).
+No buffer repeated byte for byte. Almost all differing dwords were in
+`SET_SH_REG` (`0x76`: 1.57 M): user-data registers, mostly pointers and
+per-draw constants. Next were `0x25` (141 k) and `0x49` (52 k). The title
+rebuilds the same skeleton every frame with new user data.
+
+**Per-draw inputs by stream position (`DS_LEAN_POS=1` with `DS_STEP_LAPS=1`;
+new).** Each lean stage preparation is compared with the last one at the same
+packet address and plan, normally the previous frame's. Of 29.4 M with an
+earlier one there:
+
+| Input | Same as last frame |
+|---|---:|
+| User data | 5.08 M (17%) |
+| And the words the preparation read | 1.08 M (3.7%) |
+| And the translation | 0.48 M (1.6%) |
+| Words and translation, other user data | 2.71 M (9%) |
+
+The repeated skeleton does not carry the inputs the preparation reads.
+Replaying a stage preparation by stream position is not viable. Per-program
+structure is already cached (R2 templates). What changes is data.
+
+**Buffer snapshots (`DS_SNAP_CENSUS=1`; new).** Per call site, each snapshot's
+bytes are compared with the last snapshot of the same `(base, size)`:
+
+| Site | Snapshots | MiB | Same as last |
+|---|---:|---:|---:|
+| `cpu_snap`, read-only buffers ≤ 64 KiB (`exec.rs`) | 3.49 M | 24,758 | 2.67 M (76%), 20,031 MiB (81%) |
+| Index buffers (`draw.rs`) | 1.34 M | 2,292 | 1.02 M (76%), 1,620 MiB (71%) |
+
+The run's totals were about 33 MiB of snapshots a frame. About 80% of the bytes
+are what the title already left at that range, yet each batch copies them
+again. Cross-batch reuse needs proof that the range is unchanged:
+
+- The shared batch-start cache (`precache`) uses write watching. On the
+  default Metal build, write watching is unavailable: the native arm64 fault
+  watch is compiled only with `metal-native`. Earlier `metal-native` runs
+  measured ~11-15 k faults a flip, 10-14 ms in the handler, on pages the
+  title rewrites.
+- Comparing the guest bytes with a kept copy (cached shared memory) is exact
+  and needs no faults. A match binds the kept copy without writing a new one.
+
+Next: kept snapshots with byte comparison (`DS_SNAP_KEEP`, Metal only, off by
+default). Batches hold the copies they bind until they complete, as they do
+`precache` chunks. Then write watching on the default Metal build, with
+adaptive disarming of pages rewritten every frame, to skip the comparison too.

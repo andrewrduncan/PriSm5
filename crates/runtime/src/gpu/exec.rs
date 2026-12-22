@@ -1720,6 +1720,52 @@ const IMM_MISS_WHY: [&str; 10] = [
 ];
 static IMM_MISS_LINES: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_SNAP_CENSUS=1` (measurement, Metal): per call site, the snapshots taken and their bytes,
+/// and those whose bytes equal the last snapshot of the same range: data the title left as it was,
+/// which a copy kept from before could serve.
+#[cfg(gpu_metal)]
+static SNAP_CENSUS: parking_lot::Mutex<Option<(HashMap<(u64, u64), u64>, HashMap<&'static std::panic::Location<'static>, [u64; 4]>)>> = parking_lot::Mutex::new(None);
+
+#[cfg(gpu_metal)]
+fn snap_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SNAP_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(gpu_metal)]
+#[track_caller]
+fn snap_census(base: u64, size: u64, al: u64, n: u64) {
+    if !snap_census_on() {
+        return;
+    }
+    let at = std::panic::Location::caller();
+    // FNV-1a over the copied words (only measured).
+    let words = unsafe { std::slice::from_raw_parts(al as *const u32, (n / 4) as usize) };
+    let h = words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3));
+    let mut g = SNAP_CENSUS.lock();
+    let (last, by) = g.get_or_insert_with(Default::default);
+    let same = last.insert((base, size), h) == Some(h);
+    let e = by.entry(at).or_default();
+    e[0] += 1;
+    e[1] += n;
+    e[2] += same as u64;
+    e[3] += if same { n } else { 0 };
+}
+
+/// The census since the last report (`snap_census`), by call site.
+fn snap_census_line() -> String {
+    #[cfg(gpu_metal)]
+    {
+        let Some((_, by)) = SNAP_CENSUS.lock().as_mut().map(|(_, by)| ((), std::mem::take(by))) else { return String::new() };
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+        let parts: Vec<String> = v.iter().map(|(at, e)| format!("{}:{} {} ({} MiB), {} same as last ({} MiB)", at.file().rsplit('/').next().unwrap_or(""), at.line(), e[0], e[1] >> 20, e[2], e[3] >> 20)).collect();
+        return format!("    snapshot census (`DS_SNAP_CENSUS`): {}\n", parts.join("; "));
+    }
+    #[allow(unreachable_code)]
+    String::new()
+}
+
 fn imm_line() -> String {
     let hit = SNAP_PROG_BINDS[1].load(Ordering::Relaxed);
     let miss = SNAP_PROG_BINDS[0].load(Ordering::Relaxed);
@@ -23903,12 +23949,14 @@ impl Exec {
     /// `base` in it), as memory holds it now. None: the range is larger than
     /// `limit` (0: off), GPU work not yet complete (or a deferred CP write)
     /// writes it, or no space.
+    #[track_caller]
     pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(hal::Buffer, u64, u64)> {
         self.snapshot_as(base, size, limit, true, false)
     }
 
     /// A snapshot of [base, base + size) as memory holds it now, never one
     /// taken earlier in the batch (CP writes may have changed it since).
+    #[track_caller]
     pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         DATA_SNAPS.fetch_add(1, Ordering::Relaxed);
         self.snapshot_as(base, size, 65536, false, false)
@@ -23950,6 +23998,7 @@ impl Exec {
         9
     }
 
+    #[track_caller]
     fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool, cpu_data: bool) -> Option<(hal::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow (whose writes a copy taken now would miss). Data
@@ -24016,6 +24065,8 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
+        #[cfg(gpu_metal)]
+        snap_census(base, size, al, n);
         if self.held {
             // (Taken before the stretch settles: checked then, as a shared copy is.)
             self.held_reads.push((base, size));
@@ -29057,6 +29108,7 @@ pub fn status() -> String {
         + &journal_line()
         + &sync_why_status()
         + &imm_line()
+        + &snap_census_line()
         + &match HW_BOUNDS_NARROWED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
