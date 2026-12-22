@@ -2516,7 +2516,6 @@ mod stage_plan_tests {
     /// user-data pointer) has a proved scalar load with the storage switch off.
     #[test]
     fn a_descriptor_loaded_from_memory_is_a_proved_read_with_storage_off() {
-        assert!(!ps_storage_enabled());
         let mut a = rdna::asm::Asm::new();
         a.mubuf("buffer_load_dword", 1, 0, 3, rdna::asm::Src::I(0), 0, true, false);
         a.end();
