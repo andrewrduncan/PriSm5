@@ -22,6 +22,10 @@ pub(super) struct Gfx {
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
+    /// The same, for stages whose views read a written native shadow (prepared through the
+    /// host image table instead of in place): kept apart so the plain key's in-place stage
+    /// stays valid once the shadow goes back.
+    shadowed_stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
     /// Draws completed as no-ops (no effect: R2 23:23).
     pub(super) no_ops: AtomicU64,
@@ -848,7 +852,8 @@ impl NativeBackend {
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
             r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
         });
-        if !shadowed && let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
+        let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
+        if let Some(v) = cache.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -929,10 +934,7 @@ impl NativeBackend {
             }
             r => r,
         };
-        if shadowed {
-            return result.map(|s| (stage_writes, s));
-        }
-        let mut stages = self.graphics.stages.lock().unwrap();
+        let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }
