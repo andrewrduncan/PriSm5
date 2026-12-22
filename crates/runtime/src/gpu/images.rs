@@ -11007,13 +11007,14 @@ impl Images {
     /// shows; images the GPU writes first, the largest first among them and among the textures.
     /// Textures too: one drawn every flip is never `PROMOTE_AGE` flips unused, so `promote`
     /// left it there for as long as it was in sight (Ratchet & Clank: 683 MiB with 3.8 GiB free in
-    /// the slabs, 2026-12-22). Not one without its top levels: its memory is bound sparsely.
+    /// the slabs, 2026-12-22). Not one without its top levels: its memory is bound sparsely. Nor one
+    /// block views are placed in (`holds_block_views`).
     fn written_to_promote(&self, frame: u64, room: u64) -> Vec<ImageKey> {
         let mut v: Vec<(bool, u64, ImageKey)> = self
             .map
             .iter()
             .filter(|(k, i)| {
-                <hal::B as hal::Backend>::in_system(&i.mem) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
+                <hal::B as hal::Backend>::in_system(&i.mem) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k) && !self.holds_block_views(k)
             })
             .map(|(k, i)| (i.gpu_written, i.bytes, *k))
             .collect();
@@ -11028,12 +11029,20 @@ impl Images {
         out
     }
 
+    /// Whether the image of texture `k` is named by a block view: one stored in it (`placed`), or
+    /// one copied to it that may be at its next store (`copied`). Those tables name the image, and
+    /// one made in its place would leave them behind: the view would get an image of its own without
+    /// the blocks stored so far, and its next copy would write those old blocks over the texture.
+    fn holds_block_views(&self, k: &ImageKey) -> bool {
+        self.placed.values().any(|p| p.0 == *k) || self.copied.values().any(|c| c.into == *k)
+    }
+
     /// The images in system memory, largest first, with what decides whether they move back.
     fn system_census(&self, frame: u64, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(_, i)| <hal::B as hal::Backend>::in_system(&i.mem)).collect();
         v.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
         let one = |(k, i): &(&ImageKey, &Image)| {
-            format!("{:#x} {}x{}x{} {:?} {} MiB {}used {} flips ago{}", k.base, k.width, k.height, k.layers, k.format, i.bytes >> 20, if i.gpu_written { "GPU-written " } else if !i.gpu_parts.is_empty() { "GPU-written in part " } else { "" }, frame.saturating_sub(i.used.get()), if self.refreshing.contains_key(*k) { " refreshing" } else if self.shown.contains(*k) { ", shown: stays" } else { "" })
+            format!("{:#x} {}x{}x{} {:?} {} MiB {}used {} flips ago{}", k.base, k.width, k.height, k.layers, k.format, i.bytes >> 20, if i.gpu_written { "GPU-written " } else if !i.gpu_parts.is_empty() { "GPU-written in part " } else { "" }, frame.saturating_sub(i.used.get()), if self.refreshing.contains_key(*k) { " refreshing" } else if self.shown.contains(*k) { ", shown: stays" } else if self.holds_block_views(k) { ", block views in it: stays" } else { "" })
         };
         format!("{} images, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
     }
@@ -11042,8 +11051,8 @@ impl Images {
     /// stays. The caller has completed its own work that used it. False: not moved, as no video
     /// memory was had or a batch that may name the image is open or unfinished.
     pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
-        // (Shown since it was named: `shown`.)
-        if self.shown.contains(&key) {
+        // (Shown, or a block view placed in it, since it was named.)
+        if self.shown.contains(&key) || self.holds_block_views(&key) {
             return Ok(false);
         }
         // (What every thread remembers of its lookups ends before the check that counts: targets go
@@ -13946,6 +13955,29 @@ mod promote_tests {
         }
         let v = im.written_to_promote(100, u64::MAX);
         assert_eq!((v.len(), v[0]), (PROMOTE_FLUSH_IMAGES, small));
+    }
+
+    /// A texture block views are stored in, or were copied to, stays where it is: the tables name its
+    /// image. One nothing names moves, and so does the first once its view has left it.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    fn a_texture_that_holds_block_views_does_not_move() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let put = |im: &mut Images, base: u64, bytes: u64| {
+            let k = key(base, 1, 1, false);
+            im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: false, source: Some(1), source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem: super::super::slab::Mem::test_system(bytes), bytes, used: UseStamp::new(100) });
+            k
+        };
+        let (stored, copied, plain) = (put(&mut im, 0x7600_0000, 8 << 20), put(&mut im, 0x7610_0000, 4 << 20), put(&mut im, 0x7620_0000, 1 << 20));
+        let (view, other) = (key(0x7600_0000, 2, 1, false), key(0x7610_0000, 2, 1, false));
+        im.placed.insert(view, (stored, hal::Image::default()));
+        im.copied.insert(other, Copied { into: copied, image: hal::Image::default(), seq: 0, thread: std::thread::current().id(), ticket: super::super::exec::quiet_ticket(), rec: None });
+        assert_eq!(im.written_to_promote(100, u64::MAX), [plain]);
+        assert_eq!(im.promote_image(stored), Ok(false), "placed since it was named");
+        im.placed.remove(&view);
+        assert_eq!(im.written_to_promote(100, u64::MAX), [stored, plain]);
+        im.copied.remove(&other);
+        assert_eq!(im.written_to_promote(100, u64::MAX), [stored, copied, plain]);
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
