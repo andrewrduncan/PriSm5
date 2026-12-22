@@ -1591,6 +1591,10 @@ impl Backend for NativeBackend {
         self.table_make_current(range.start, range.start.saturating_add(range.size));
     }
 
+    fn fault_memory_status(&self, out: &mut String) {
+        self.table_fault_memory_status(out);
+    }
+
     fn host_wrote_pages(&self, pages: &[u64]) {
         // (Guest CPU stores the write watch found: newer than any shadow of those pages.)
         // (Runs of consecutive pages as one range each.)

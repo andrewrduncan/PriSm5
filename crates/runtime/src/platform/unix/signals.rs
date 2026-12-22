@@ -974,6 +974,13 @@ fn answer(pointer: usize) {
         );
         fault_report::unrecovered(r.address, r.rip, r.pointers);
         if let Some(dir) = crate::run_dir() {
+            if let Some(backend) = crate::gpu::backend::installed() {
+                let mut memory = String::new();
+                backend.fault_memory_status(&mut memory);
+                if !memory.is_empty() {
+                    let _ = std::fs::write(dir.join("fault-backend-memory.txt"), memory);
+                }
+            }
             if let Ok(maps) = std::fs::read("/proc/self/maps") {
                 let _ = std::fs::write(dir.join("fault-maps.txt"), maps);
             }

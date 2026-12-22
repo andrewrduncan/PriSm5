@@ -260,6 +260,9 @@ pub trait Backend: Send + Sync {
     fn budget(&self) -> MemBudget;
     fn device_lost(&self) -> Option<LostInfo>;
     fn status(&self, out: &mut String);
+    /// Diagnostic memory state after an unrecovered CPU fault. Implementations
+    /// must not wait for a backend lock or read guest memory.
+    fn fault_memory_status(&self, _out: &mut String) {}
 }
 
 #[cfg(test)]

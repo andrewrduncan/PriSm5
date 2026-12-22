@@ -329,6 +329,36 @@ fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
 }
 
 impl NativeBackend {
+    pub(super) fn table_fault_memory_status(&self, out: &mut String) {
+        use std::fmt::Write;
+        let Ok(state) = self.table.try_lock() else {
+            out.push_str("native image shadow state unavailable: table lock busy\n");
+            return;
+        };
+        let mut dirty: Vec<_> = state.dirty.values().map(|image| image.guest_range()).collect();
+        dirty.sort_unstable_by_key(|range| range.start);
+        let _ = writeln!(out, "native image shadow generation {}, {} dirty, {} lists retiring, {} writing back",
+            state.generation, dirty.len(), state.retiring.len(), state.writing.len());
+        for range in dirty.iter().take(256) {
+            let _ = writeln!(out, "dirty guest {:#x}..{:#x}", range.start, range.end);
+        }
+        let mut seen = HashSet::new();
+        for (ticket, keeps) in state.retiring.iter().rev() {
+            for keep in keeps {
+                if let Keep::Image(image, true) = keep {
+                    let range = image.guest_range();
+                    if seen.len() < 256 && seen.insert((range.start, range.end)) {
+                        let _ = writeln!(out, "submitted guest {:#x}..{:#x}, queue {} ticket {}",
+                            range.start, range.end, ticket.queue.0, ticket.seq);
+                    }
+                }
+            }
+        }
+        for &(start, end, _) in state.writing.iter().take(256) {
+            let _ = writeln!(out, "write-back guest {start:#x}..{end:#x}");
+        }
+    }
+
     /// A flip: shadows older than the previous flip leave the cache (in-flight users keep them).
     ///
     /// Written shadows go back into the guest's bytes lazily (unless
