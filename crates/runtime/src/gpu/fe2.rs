@@ -5974,6 +5974,7 @@ pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<ha
         hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
         hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, s.layout, set);
         hal::Cmd::raw(cmd).push_constants(s.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+        hal::checkpoint(cmd, hal::mark::OWN, hal::mark::OWN_WRITE_BACK);
         hal::Cmd::raw(cmd).dispatch_indirect(marks, rdna::kernels::MARK_LIST_AT as u64 * 4);
         if SCATTERS_RECORDED.fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
             record_counter_copy(s, cmd);

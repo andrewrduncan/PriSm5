@@ -2689,18 +2689,7 @@ pub fn system_line() -> String {
 }
 
 /// Checkpoint marker kinds (high byte of the marker value).
-pub mod mark {
-    pub const DISPATCH: u64 = 1;
-    pub const DRAW: u64 = 2;
-    pub const SHADOW_IN: u64 = 3;
-    pub const SHADOW_OUT: u64 = 4;
-    pub const UPLOAD: u64 = 5;
-    pub const BATCH: u64 = 6;
-    /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
-    pub const RUN: u64 = 7;
-    /// Where a command buffer begins (value 0) and ends (1).
-    pub const EDGE: u64 = 8;
-}
+pub use crate::gpu::hal::mark;
 
 /// The device offers partitioned subgroup operations
 /// (VK_NV_shader_subgroup_partitioned, enabled when offered): write marks are
@@ -2931,6 +2920,7 @@ pub fn checkpoint_report() -> String {
                 mark::BATCH => "batch",
                 mark::RUN => "GPU-resolved run #",
                 mark::EDGE => "command buffer's start",
+                mark::OWN => mark::OWN_WORK.get((m & ((1 << 56) - 1)) as usize).copied().unwrap_or("the runtime's own work"),
                 _ => "?",
             };
             format!("{at}: {kind} {:#x}", m & ((1 << 56) - 1))
