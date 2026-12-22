@@ -216,6 +216,15 @@ impl ShadowScans {
         hit
     }
 
+    // Consume the old proof before the first read that might reset bits.
+    // An unavailable scan can never advance the baseline, even on retry.
+    fn sample(&mut self, token: Option<u64>, lo: u64, hi: u64, epoch: u64,
+              scan: impl FnOnce() -> Option<bool>) -> Option<(u64, bool)> {
+        let prior = self.begin(token, lo, hi, epoch);
+        let clean = scan()?;
+        Some((self.arm(lo, hi), prior && clean))
+    }
+
     fn arm(&mut self, lo: u64, hi: u64) -> u64 {
         if self.spans.len() >= 1024 { self.spans.clear(); }
         self.next += 1;
@@ -247,11 +256,11 @@ pub(crate) fn shadow_scan(base: u64, size: u64, token: Option<u64>) -> Option<(u
     let mut scans = SHADOW_SCANS.try_lock()?;
     let epoch = OTHER_TAKES.load(SeqCst);
     if ACTIVE_TAKES.load(SeqCst) != 0 { return None; }
-    let prior = scans.begin(token, lo, hi, epoch);
-    let mut pages = Vec::new();
-    take_unlocked(base, size, &mut pages, true)?;
-    if OTHER_TAKES.load(SeqCst) != epoch { return None; }
-    Some((scans.arm(lo, hi), prior && pages.is_empty()))
+    scans.sample(token, lo, hi, epoch, || {
+        let mut pages = Vec::new();
+        take_unlocked(base, size, &mut pages, true)?;
+        (OTHER_TAKES.load(SeqCst) == epoch).then(|| pages.is_empty())
+    })
 }
 
 #[test]
@@ -273,10 +282,30 @@ fn native_shadow_scans_require_full_coverage_and_exclusive_dirty_bits() {
     assert!(!s.begin(Some(previous), 0, PAGE, 1));
 }
 
+#[test]
+fn unarmable_shadow_page_needs_a_new_baseline_after_a_cpu_write() {
+    let mut scans = ShadowScans::default();
+    let mut page = [0u8; PAGE as usize];
+    let (first, clean) = scans.sample(None, 0, PAGE, 0, || Some(false)).unwrap();
+    assert!(!clean);
+    let baseline = page;
+    // The page ceases to be trackable. No new epoch or dirty report follows.
+    assert_eq!(scans.sample(Some(first), 0, PAGE, 0, || None), None);
+    page[42] = 7;
+    let (next, clean) = scans.sample(Some(first), 0, PAGE, 0, || Some(true)).unwrap();
+    let refreshed = if clean { baseline } else { page };
+    assert_eq!(refreshed[42], 7);
+    let (tracked, clean) = scans.sample(Some(next), 0, PAGE, 0, || Some(true)).unwrap();
+    assert!(clean);
+    assert!(!scans.sample(Some(tracked), 0, PAGE, 0, || Some(false)).unwrap().1);
+}
+
 pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
-    ACTIVE_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _other = OtherTake;
-    OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _other = crate::gpu::backend::native().then(|| {
+        ACTIVE_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        OtherTake
+    });
     if unlocked_scan() { return take_unlocked(base, size, out, false); }
     if size == 0 { return Some(()); }
     let (lo, hi) = (base & !(PAGE-1), base.checked_add(size)?.checked_next_multiple_of(PAGE)?);
