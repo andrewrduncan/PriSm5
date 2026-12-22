@@ -367,6 +367,127 @@ fn holes(fd: i32, from: u64, to: u64) -> u64 {
     n
 }
 
+/// The grain of `Asked`: a section file's parts, bytes.
+const PART: u64 = 64 << 10;
+
+/// `DS_IMPORT_PARTS=1` (diagnosis): the parts of each section file that some window asked for since
+/// the start, a bit each, and the file to read them by (device and inode name it).
+#[derive(Default)]
+struct Asked {
+    files: std::collections::HashMap<(u64, u64), (OwnedFd, Vec<u64>)>,
+}
+static ASKED: parking_lot::Mutex<Option<Asked>> = parking_lot::Mutex::new(None);
+
+fn parts_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMPORT_PARTS").is_ok_and(|v| v == "1"))
+}
+
+/// Marks the parts `from..to` touches.
+fn mark_parts(bits: &mut Vec<u64>, from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
+    let (a, e) = (from / PART, to.div_ceil(PART));
+    if bits.len() < e.div_ceil(64) as usize {
+        bits.resize(e.div_ceil(64) as usize, 0);
+    }
+    for p in a..e {
+        bits[(p / 64) as usize] |= 1 << (p % 64);
+    }
+}
+
+/// Notes a window's bytes `from..to` of the section file `fd` (`Asked`); the first starts the
+/// thread that counts every 20 s.
+fn note_asked(file: (u64, u64), fd: i32, from: u64, to: u64) {
+    let mut g = ASKED.lock();
+    if g.is_none() {
+        let _ = crate::thread::spawn_host("import-parts", 1 << 20, Box::new(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            say_parts();
+        }));
+    }
+    let files = &mut g.get_or_insert_with(Asked::default).files;
+    if !files.contains_key(&file) {
+        // SAFETY: a valid descriptor, of which this makes one of its own.
+        let own = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if own < 0 {
+            return;
+        }
+        files.insert(file, (unsafe { OwnedFd::from_raw_fd(own) }, Vec::new()));
+    }
+    mark_parts(&mut files.get_mut(&file).expect("listed").1, from, to);
+}
+
+/// What a section file's pages hold, bytes: [filled, of those in whole parts of zeros, of those in
+/// parts no window asked for, of those in a live chunk]. The last is the most that chunks made of
+/// the asked parts alone would save. Reads filled parts only and fills nothing.
+fn count_parts(fd: i32, asked: &[u64], in_chunk: impl Fn(u64) -> bool) -> [u64; 4] {
+    let mut n = [0u64; 4];
+    let mut buf = vec![0u8; PART as usize];
+    let mut at = 0u64;
+    loop {
+        // SAFETY: a valid descriptor; the buffer is PART bytes.
+        let data = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            return n;
+        }
+        let part = data as u64 / PART;
+        let from = part * PART;
+        let got = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), from as libc::off_t) };
+        if got <= 0 {
+            return n;
+        }
+        let bytes = PART - holes(fd, from, from + PART);
+        n[0] += bytes;
+        if buf[..got as usize].iter().all(|&b| b == 0) {
+            n[1] += bytes;
+            if asked.get((part / 64) as usize).is_none_or(|w| w & (1 << (part % 64)) == 0) {
+                n[2] += bytes;
+                if in_chunk(from) {
+                    n[3] += bytes;
+                }
+            }
+        }
+        at = from + PART;
+    }
+}
+
+fn say_parts() {
+    let t = std::time::Instant::now();
+    let files: Vec<((u64, u64), Option<OwnedFd>, Vec<u64>)> = ASKED.lock().as_ref().map_or(Vec::new(), |a| a.files.iter().map(|(&k, (fd, bits))| (k, fd.try_clone().ok(), bits.clone())).collect());
+    for ((dev, ino), fd, asked) in files {
+        let Some(fd) = fd else { continue };
+        let cb = chunk_bytes().max(1);
+        let live: std::collections::HashSet<u64> = CHUNKS.lock().as_ref().map_or(Default::default(), |c| c.by_key.keys().filter(|k| (k.0, k.1) == (dev, ino)).map(|k| k.2).collect());
+        let n = count_parts(fd.as_raw_fd(), &asked, |off| live.contains(&(off / cb))).map(|b| b >> 20);
+        let ever = asked.iter().map(|w| w.count_ones() as u64).sum::<u64>() * PART >> 20;
+        crate::info!("gpu: import parts of section inode {ino}: {} MiB filled, {} of them zeros in whole parts of {} KiB, {} of those in parts no window asked for, {} of those in the {} live chunks; asked for so far {ever} MiB; counted in {} ms", n[0], n[1], PART >> 10, n[2], n[3], live.len(), t.elapsed().as_millis());
+    }
+}
+
+#[test]
+fn only_zero_parts_nobody_asked_for_count_as_waste() {
+    use std::os::unix::fs::FileExt;
+    // SAFETY: a new descriptor, owned here.
+    let f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"parts".as_ptr(), 0)) });
+    f.set_len(64 * PART).unwrap();
+    // Parts 1..5 zeros, 5 data, 9 one page of zeros in it; the others never touched.
+    f.write_all_at(&vec![0; 4 * PART as usize], PART).unwrap();
+    f.write_all_at(&[7], 5 * PART + 100).unwrap();
+    f.write_all_at(&[0; 4096], 9 * PART + 4096).unwrap();
+    let mut asked = Vec::new();
+    // (Part 2 by its last byte, part 3 whole.)
+    mark_parts(&mut asked, 3 * PART - 1, 4 * PART);
+    mark_parts(&mut asked, 0, 0);
+    assert_eq!(asked, [0b1100]);
+    let page = PART - holes(f.as_raw_fd(), 5 * PART, 6 * PART);
+    let before = holes(f.as_raw_fd(), 0, 64 * PART);
+    let n = count_parts(f.as_raw_fd(), &asked, |off| off < 4 * PART);
+    assert_eq!(n, [4 * PART + page + 4096, 4 * PART + 4096, 2 * PART + 4096, PART]);
+    assert_eq!(holes(f.as_raw_fd(), 0, 64 * PART), before, "nothing filled by counting");
+}
+
 /// The live chunks, the windows bound into them and their bytes (diagnostics).
 pub fn chunk_census() -> (usize, u64, u64) {
     let g = CHUNKS.lock();
@@ -495,6 +616,9 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
 /// Makes the chunk `key` (`chunk_len` bytes of the section file `fd` from `chunk_off`) unless it is
 /// listed: false when no memory type of `bits` takes the dma-buf. Its refs are the caller's.
 fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (window, asked, locked): ((u64, u64), std::time::Instant, std::time::Instant)) -> Result<bool, String> {
+    if parts_on() {
+        note_asked((key.0, key.1), fd, window.0.max(chunk_off), window.1.min(chunk_off + chunk_len));
+    }
     if chunks.by_key.contains_key(&key) {
         return Ok(true);
     }
