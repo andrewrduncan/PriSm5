@@ -654,6 +654,19 @@ mod tests {
     #[test]
     #[ignore = "native AMD GPU under gpu.lock with DS_NATIVE_ACO"]
     fn gpu_a_list_the_gpu_writes_runs_on_the_host_list_or_the_cpu_path() {
+        gpu_list_end_to_end(false);
+    }
+
+    /// The same, ok arm only and nothing that waits on the CPU, with probes that tell its parts
+    /// apart: (a) the record program dispatched directly, (b) an unconditional call of a one-packet
+    /// IB, (c) COND_EXEC on the ok word and on the refused word, (d) the host list read back.
+    #[test]
+    #[ignore = "native AMD GPU under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_list_probes() {
+        gpu_list_end_to_end(true);
+    }
+
+    fn gpu_list_end_to_end(probe: bool) {
         use crate::queue::GpuBuf;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -721,7 +734,9 @@ s_endpgm
             let d = mem.read_u64(a & !7);
             if a % 8 == 0 { d as u32 } else { (d >> 32) as u32 }
         }).collect::<Vec<u32>>();
-        for placed in [true, false] {
+        let probe_at = 0x3_c000u64;
+        for placed in if probe { vec![true] } else { vec![true, false] } {
+            mem.write(probe_at, &bytes(&[0; 8]));
             staging.write(0, &bytes(&list));
             mem.write(list_at, &vec![0xee; list.len() * 4]);
             mem.write(blocks_at, &bytes(&blocks));
@@ -759,11 +774,34 @@ s_endpgm
             ib.cs_partial_flush();
             ib.acquire_inv();
             ib.pfp_sync_me();
+            if probe {
+                // (a) The record program, directly: probe[0] = 4242.
+                let p = at(probe_at);
+                let mut user = vec![p as u32, (p >> 32) as u32, 0, 0, 0, 4242, 0, 0];
+                user.resize(8, 0);
+                ib.dispatch(&crate::pm4::Dispatch { code_va: host.va, rsrc1: host.rsrc1, rsrc2: host.rsrc2, rsrc3: 0,
+                    threads: [32, 1, 1], groups: [1, 1, 1], tmpring: 0, user, initiator: 0x8041 });
+                // (b) A called one-packet IB: probe[1] = 0xb0b.
+                let mut small = crate::pm4::Ib::for_ring(gfx.is_gfx12(), false);
+                small.write_data(p + 4, &[0xb0b]);
+                small.pad(8);
+                lists.write(0x3_0000, &bytes(&small.w));
+                ib.call(lists.ib_target(0x3_0000, small.w.len() as u64).unwrap());
+                // (c) COND_EXEC: probe[2] = 0xc0c on the ok word, probe[3] stays 0 on the refused one.
+                ib.cond_exec(at(status_at + 12), 5);
+                ib.write_data(p + 8, &[0xc0c]);
+                ib.cond_exec(at(status_at + 16), 5);
+                ib.write_data(p + 12, &[0xd0d]);
+                ib.cs_partial_flush();
+                ib.acquire_inv();
+            }
             ib.cond_exec(at(status_at + 12), 4);
             ib.call(lists.ib_target(0, u64::from(capacity)).unwrap());
-            ib.cond_exec(at(status_at + 16), 7 + 4);
-            ib.wait_mem(at(label_at), 1, !0, crate::pm4::Cmp::Equal);
-            ib.call(lists.ib_target(0x2_0000, u64::from(capacity)).unwrap());
+            if !probe {
+                ib.cond_exec(at(status_at + 16), 7 + 4);
+                ib.wait_mem(at(label_at), 1, !0, crate::pm4::Cmp::Equal);
+                ib.call(lists.ib_target(0x2_0000, u64::from(capacity)).unwrap());
+            }
             ib.cs_partial_flush();
             ib.acquire_inv();
             let start = Instant::now();
@@ -802,6 +840,18 @@ s_endpgm
             }
             assert!(queue.wait(t.seq, Duration::from_secs(5)).unwrap(), "the submission did not finish");
             assert!(dev.new_fault().is_none());
+            if probe {
+                let probes = read(probe_at, 4);
+                let host_words: Vec<u32> = (0..HOST_RECORD as u64 + 2).map(|i| {
+                    let d = lists.read_u64(4 * i & !7);
+                    if i % 2 == 0 { d as u32 } else { (d >> 32) as u32 }
+                }).collect();
+                let model = translate_host(&list, &gpu_inputs, at(args_at), capacity as usize).unwrap();
+                eprintln!("probes (a) program {} (b) call {:#x} (c) ok {:#x} refused {:#x}", probes[0], probes[1], probes[2], probes[3]);
+                eprintln!("(d) first record as the model: {}", host_words[..HOST_RECORD] == model[..HOST_RECORD]);
+                eprintln!("    host  {:08x?}", &host_words[..HOST_RECORD]);
+                eprintln!("    model {:08x?}", &model[..HOST_RECORD]);
+            }
             let results = read(results_at, records as usize);
             assert_eq!(results, (0..records).map(|n| n * 100).collect::<Vec<_>>(), "placed {placed}");
             eprintln!("placed {placed}: status {got:?} after {pass_ms:.2} ms");
