@@ -13333,25 +13333,31 @@ fn gds_watch(queue: &str, shaders: &[u64]) {
     }
 }
 
-/// Diagnosis, `DS_WATCHDOG_PEEK=s<k>,v<j>[,<add>]` (with `DS_WATCHDOG_VGPRS=1`): at each stop
-/// report, the record the stopped invocation reads through the buffer descriptor in s[k:k+3] at
+/// Diagnosis, `DS_WATCHDOG_PEEK=s<k>,v<j>[,<add>][,@<hex loop address>]` (with `DS_WATCHDOG_VGPRS=1`):
+/// at each stop report (in that loop only, with `@`), the record the stopped invocation reads through the buffer descriptor in s[k:k+3] at
 /// index v<j> + add, as guest memory has it now, and a census of the descriptor's records (how many
 /// are all zero, how many have a negative second dword, the first and last non-zero ones). For a
 /// walk that follows records (Ratchet's leaf lists: a record of zeros never ends the list).
-fn watchdog_peek(sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
-    static CFG: std::sync::OnceLock<Option<(usize, usize, i64)>> = std::sync::OnceLock::new();
+fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
+    static CFG: std::sync::OnceLock<Option<(usize, usize, i64, Option<u32>)>> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let &(k, j, add) = CFG
+    let &(k, j, add, only) = CFG
         .get_or_init(|| {
             let v = std::env::var("DS_WATCHDOG_PEEK").ok()?;
-            let mut it = v.split(',');
-            let k = it.next()?.trim().strip_prefix('s')?.parse().ok()?;
-            let j = it.next()?.trim().strip_prefix('v')?.parse().ok()?;
-            let add = it.next().map_or(Some(0), |a| a.trim().parse().ok())?;
-            Some((k, j, add))
+            let mut it = v.split(',').map(str::trim);
+            let k = it.next()?.strip_prefix('s')?.parse().ok()?;
+            let j = it.next()?.strip_prefix('v')?.parse().ok()?;
+            let (mut add, mut only) = (0, None);
+            for a in it {
+                match a.strip_prefix('@') {
+                    Some(h) => only = Some(u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()?),
+                    None => add = a.parse().ok()?,
+                }
+            }
+            Some((k, j, add, only))
         })
         .as_ref()?;
-    if k + 4 > sgprs.len() || j >= vgprs.len() || DONE.fetch_add(1, Ordering::Relaxed) >= 24 {
+    if only.is_some_and(|o| o != at) || k + 4 > sgprs.len() || j >= vgprs.len() || DONE.fetch_add(1, Ordering::Relaxed) >= 24 {
         return None;
     }
     let v = super::desc::Vsharp::decode(&sgprs[k..k + 4]);
@@ -13432,7 +13438,7 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     // 100 flips: the first one may be of data still arriving.)
     static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
     let flip = super::FRAMES.load(Ordering::Relaxed);
-    if let Some(line) = watchdog_peek(&sgprs, &vgprs) {
+    if let Some(line) = watchdog_peek(at, &sgprs, &vgprs) {
         crate::warn!("gpu[{queue}]: loop watchdog peek ({addr:#x}, flip {flip}): {line}");
     }
     {
