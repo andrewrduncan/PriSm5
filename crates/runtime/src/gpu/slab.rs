@@ -41,6 +41,11 @@ impl Mem {
         Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_system(size: u64) -> Self {
+        Self { size, slab: SYS, ..Self::test_empty() }
+    }
+
     /// Whether it is system memory (`SYS`), not video memory.
     pub fn in_system(&self) -> bool {
         self.slab == SYS
@@ -630,6 +635,13 @@ pub fn idle_bytes() -> u64 {
     let g = STATE.lock();
     let holes: u64 = g.slabs.iter().flatten().map(|s| s.size - s.used).sum();
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
+}
+
+/// Free ranges of the slabs, bytes in all and the largest, and the spare slabs.
+pub fn free_room() -> (u64, u64, usize) {
+    let g = STATE.lock();
+    let free = || g.slabs.iter().flatten().flat_map(|s| s.free.iter().map(|f| f.1));
+    (free().sum(), free().max().unwrap_or(0), g.spare.len())
 }
 
 /// Status line part.
