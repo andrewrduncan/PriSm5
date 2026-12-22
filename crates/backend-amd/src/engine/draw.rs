@@ -1063,6 +1063,13 @@ impl NativeBackend {
             render_targets.push(target.va);
             Some(target)
         });
+        if self.logging_dumped() {
+            for &base in render_targets.iter().filter(|&&base| native_table::dumped(base)) {
+                eprintln!("native draw onto {base:#x}: PS {:#x} ES {:#x} count {count} x {instances} indirect {} index {} blend {:#x} mask {target_mask:#x} control {:#x} into shadow {}",
+                    u64::from(sh(PS.0)) << 8 | u64::from(sh(PS.0 + 1) & 255) << 40, u64::from(sh(ES.0)) << 8 | u64::from(sh(ES.0 + 1) & 255) << 40,
+                    indirect.is_some(), index.is_some(), read(0x28780), read(0x28808), !into_shadows.is_empty());
+            }
+        }
         let depth = if crate::watchdog::diag_off("depth") { None } else {
             self.gfx12_depth(&read, &depth_regs(&read)).unwrap_or_else(|why| {
                 gfx12_state::warn_bringup(why.clone());

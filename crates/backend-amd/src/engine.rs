@@ -1115,6 +1115,7 @@ impl NativeBackend {
                     let (read, write) = entry.item.cp_access();
                     if let Some((va, bytes)) = write {
                         let value = if let Item::DmaFill { value, .. } = &entry.item { Some(*value) } else { None };
+                        self.log_dumped_fill(work.node.source.address, &entry.item);
                         self.gfx12_depth_written(va, bytes, value);
                     }
                     if let Some(reads) = &mut access.reads {

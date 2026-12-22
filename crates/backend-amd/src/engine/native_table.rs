@@ -817,6 +817,10 @@ mod spans_tests {
 /// one shadow and its writes; `view_descriptor` puts the window back.
 static LOG_VIEWS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub(super) fn dumped(address: u64) -> bool {
+    dumped_addresses().contains(&address)
+}
+
 fn dumped_addresses() -> &'static [u64] {
     static AT: OnceLock<Vec<u64>> = OnceLock::new();
     AT.get_or_init(|| std::env::var("DS_NATIVE_DUMP_SHADOWS").map(|v| parse_addresses(&v)).unwrap_or_default())
@@ -1233,12 +1237,27 @@ impl NativeBackend {
         LOG_VIEWS_AT.store(flip, Ordering::Relaxed);
     }
 
+    /// Whether this is the flip after a dump, whose work on the dumped addresses is printed.
+    pub(super) fn logging_dumped(&self) -> bool {
+        let at = LOG_VIEWS_AT.load(Ordering::Relaxed);
+        at != 0 && self.skipped.flips.load(Ordering::Relaxed) == at
+    }
+
+    pub(super) fn log_dumped_fill(&self, packet: u64, item: &Item) {
+        if let Item::DmaFill { dst, bytes, value } = item
+            && self.logging_dumped()
+            && dumped_addresses().iter().any(|&a| near_view(*dst, a) && dst + bytes > a || *dst >= a && dst - a < 32 << 20)
+        {
+            eprintln!("native fill near a dumped address: packet {packet:#x} {dst:#x}+{bytes:#x} value {value:#x}");
+        }
+    }
+
     /// One line for each view over a dumped address, in the flip after a dump.
     fn log_dumped_views(&self, packet: u64, code: u64, views: &[(usize, [u32; 8], bool)]) {
-        let at = LOG_VIEWS_AT.load(Ordering::Relaxed);
-        if at == 0 || self.skipped.flips.load(Ordering::Relaxed) != at {
+        if !self.logging_dumped() {
             return;
         }
+        let at = LOG_VIEWS_AT.load(Ordering::Relaxed);
         for (slot, words, written) in views {
             let texture = GuestTexture::decode(*words);
             if dumped_addresses().iter().any(|&a| near_view(texture.base(), a)) {
