@@ -95,6 +95,11 @@ pub fn unmark_shadowed(start: u64, end: u64) {
 }
 
 /// Whether a view based at `base` must read a written shadow (`mark_shadowed`).
+/// The written-shadow ranges that hold `base`.
+pub fn shadowed_ranges(base: u64) -> Vec<(u64, u64)> {
+    SHADOWED.read().unwrap().iter().copied().filter(|&(start, end)| (start..end).contains(&base)).collect()
+}
+
 pub fn shadowed(base: u64) -> bool {
     SHADOWED.read().unwrap().iter().any(|&(start, end)| (start..end).contains(&base))
 }

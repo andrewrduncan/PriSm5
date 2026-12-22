@@ -281,6 +281,11 @@ pub struct NativeBackend {
 type Timings = std::collections::BTreeMap<&'static str, (u64, Duration)>;
 static TIMES: Mutex<Timings> = Mutex::new(std::collections::BTreeMap::new());
 
+thread_local! {
+    /// The T# bases a dispatch's last "shadowed" refusal named (its table fallback's retry).
+    static SHADOWED_BASES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn time(kind: &'static str, d: Duration) {
     let mut t = TIMES.lock().unwrap();
     let e = t.entry(kind).or_insert((0, Duration::ZERO));
@@ -586,6 +591,8 @@ impl NativeBackend {
         // A view whose bytes are newest in a written native shadow reads that shadow (the image
         // table path), before any cached in-place program is reused.
         if let Some(i) = images.iter().position(|w| w.as_ref().is_some_and(|w| reenc::shadowed(reenc::tsharp_base(w)))) {
+            let bases = images.iter().flatten().map(|w| reenc::tsharp_base(w)).filter(|&b| reenc::shadowed(b)).collect();
+            SHADOWED_BASES.with(|s| *s.borrow_mut() = bases);
             return Err(format!("T# {i} requires a nontrivial host image layout (shadowed by a written native shadow)"));
         }
         if host == NativeGfx::Gfx11 && reenc::native_owned() {
@@ -743,7 +750,17 @@ impl NativeBackend {
     fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>) -> Result<(), String> {
         {
             let at = work.node.source.address;
+            let first = out.len();
             if before_read.is_none() && self.append_cp(lane, list, work, item, out)? {
+                for entry in &out[first..] {
+                    let (read, write) = entry.item.cp_access();
+                    if let Some(reads) = &mut access.reads {
+                        reads.extend(read);
+                    }
+                    if let Some(writes) = &mut access.writes {
+                        writes.extend(write);
+                    }
+                }
                 return Ok(());
             }
             let entry = |item: Item| Entry { item_seq: 0, item };
@@ -805,11 +822,26 @@ impl NativeBackend {
                                 let t0 = Instant::now();
                                 let item = self.table_dispatch(list, index);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
-                                let (item, table_access) = item.map_err(|t| format!("{e}; image table: {t}"))?;
-                                access.add(&table_access);
-                                out.push(entry(item));
-                                self.dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(());
+                                match item {
+                                    Ok((item, table_access)) => {
+                                        access.add(&table_access);
+                                        out.push(entry(item));
+                                        self.dispatches.fetch_add(1, Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                    // Only a written shadow kept it off the in-place path, and the
+                                    // table cannot take it: that shadow's writers finish and it goes
+                                    // back to the guest's bytes; then the in-place program reads them.
+                                    Err(t) if e.contains("shadowed by a written native shadow") => {
+                                        let t0 = Instant::now();
+                                        let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+                                        self.table_flush_shadowed(&bases);
+                                        let again = self.dispatch_program(list, index, &mut None);
+                                        time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
+                                        again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
+                                    }
+                                    Err(t) => return Err(format!("{e}; image table: {t}")),
+                                }
                             }
                             Err(e) => return Err(e),
                         }
@@ -961,6 +993,16 @@ impl NativeBackend {
             }
         }
         before(&access)?;
+        // (Known GPU writes, ordered against the native shadows of those bytes.)
+        // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
+        let mut known_writes = access.writes.clone().unwrap_or_default();
+        known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
+        self.table_before_writes(&known_writes);
+        // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
+        let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
+            .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
+            .map(|(va, n)| (va, va.saturating_add(n))).collect();
+        self.table_make_current_all(&reads);
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
         let result = if before_read.is_some() {
             if !waits.is_empty() {
@@ -1570,7 +1612,7 @@ impl Backend for NativeBackend {
 
     fn before_host_access(&self, range: GuestRange) {
         // (R2 00:06 (c): a guest CPU read of bytes a dirty shadow holds newer.)
-        self.table_make_current(range.start, range.start.saturating_add(range.size));
+        self.table_make_current_for_cpu(range.start, range.start.saturating_add(range.size));
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {

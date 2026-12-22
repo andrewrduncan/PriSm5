@@ -55,6 +55,9 @@ pub struct Info {
     pub ib_size_alignment: u32,
     /// The DRM client id shared with RADV, when the kernel reports it.
     pub client: Option<u64>,
+    /// GB_ADDR_CONFIG (the host's pipe and packer counts, its own swizzle equations), when the
+    /// kernel lets it be read (libdrm reads it the same way for Mesa).
+    pub gb_addr_config: Option<u32>,
 }
 
 pub struct Device {
@@ -197,6 +200,9 @@ fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
         if r == 0 { i } else { drm::HwIpInfo::default() }
     };
     let (comp, gfx) = (ip(drm::HW_IP_COMPUTE), ip(drm::HW_IP_GFX));
+    let mut gb_addr_config = 0u32;
+    // SAFETY: one register into a valid out pointer (mmGB_ADDR_CONFIG, every SE/SH instance).
+    let gb = unsafe { (drm.f.amdgpu_read_mm_registers)(dev, 0x263e, 1, 0xffff_ffff, 0, &mut gb_addr_config) };
     Ok(Info {
         device_id: buf[0],
         external_rev: buf[2],
@@ -211,6 +217,7 @@ fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
         ib_start_alignment: comp.ib_start_alignment.max(gfx.ib_start_alignment).max(256),
         ib_size_alignment: comp.ib_size_alignment.max(gfx.ib_size_alignment).max(4),
         client,
+        gb_addr_config: (gb == 0).then_some(gb_addr_config),
     })
 }
 

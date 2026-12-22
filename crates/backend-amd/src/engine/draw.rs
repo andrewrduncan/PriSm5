@@ -529,6 +529,9 @@ impl NativeBackend {
             w.extend(ps.0.as_ref()?);
             Some(w)
         });
+        if !self.gfx.is_gfx12() {
+            mark_host_tiled_targets(&read);
+        }
         Ok((Item::Raw(ib.w), super::Access { reads: Some(indirect.as_ref().map_or_else(Vec::new, indirect_reads)), writes }))
     }
 
@@ -751,6 +754,7 @@ impl NativeBackend {
     }
 
     fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
+        let plain_call = gfx12_access.is_none();
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -948,6 +952,22 @@ impl NativeBackend {
             }
             r => r,
         };
+        if shadowed && result.is_err() {
+            if plain_call {
+                // The table cannot take it: the written shadows go back to the guest's bytes
+                // (their writers finish first) and the in-place stage reads them.
+                let bases: Vec<u64> = resources.iter().zip(&descriptors)
+                    .filter(|(r, _)| r.kind == ResKind::Image)
+                    .filter_map(|(_, d)| d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()))
+                    .map(|w| rdna::reenc::tsharp_base(&w)).filter(|&b| rdna::reenc::shadowed(b)).collect();
+                self.table_flush_shadowed(&bases);
+                if !bases.iter().any(|&b| rdna::reenc::shadowed(b)) {
+                    return self.gfx_stage(stage, (lo, rsrc, user_at), wave, sh, read, None);
+                }
+            }
+            // (Not cached: the next call tries the write-back fallback again.)
+            return result.map(|s| (stage_writes, s));
+        }
         let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
@@ -1055,6 +1075,29 @@ fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attach
     }
 }
 
+/// Marks a GFX11 draw's bound targets as written in the host's own equation (later in-place
+/// reads match it; shadows detile with it). Only once the draw is built: a refused draw wrote
+/// nothing, and a stale mark would make a shadow detile guest bytes with the host equation.
+fn mark_host_tiled_targets(read: &dyn Fn(u32) -> u32) {
+    let mask = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+    for n in 0..8 {
+        let c = color_regs(read, n);
+        // (A target redirected into a written shadow left the guest's bytes alone.)
+        if (mask >> (4 * n)) & 15 != 0 && (c.info >> 2) & 31 != 0 && !rdna::reenc::shadowed(c.base) {
+            rdna::reenc::mark_host_tiled(c.base, (c.attrib3 >> 14) & 31);
+        }
+    }
+    let (z, stencil) = (read(0x28040), read(0x28044));
+    if z & 3 != 0 || stencil & 1 != 0 {
+        let d = depth_regs(read);
+        for (bases, info, bound) in [(d.depth, z, z & 3 != 0), (d.stencil, stencil, stencil & 1 != 0)] {
+            if bound {
+                bases.iter().for_each(|&b| rdna::reenc::mark_host_tiled(b, (info >> 4) & 31));
+            }
+        }
+    }
+}
+
 /// Hang guard D4 for a draw's targets (R2 20:53): every bound colour target (CB_TARGET_MASK and a
 /// format) and the depth/stencil planes use a swizzle mode gfx11 implements (the _S and non-XOR
 /// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
@@ -1071,8 +1114,6 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
         if !host(sw) {
             return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
         }
-        // Host-written in its own equation: later in-place reads of this surface match.
-        rdna::reenc::mark_host_tiled(c.base, sw);
         let spans: Vec<(u64, u64)> = match c.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             Err(_) => vec![(c.base, 4096)],
@@ -1090,11 +1131,6 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
     }
     if z & 3 != 0 || stencil & 1 != 0 {
         let d = depth_regs(read);
-        for (bases, info, bound) in [(d.depth, z, z & 3 != 0), (d.stencil, stencil, stencil & 1 != 0)] {
-            if bound {
-                bases.iter().for_each(|&b| rdna::reenc::mark_host_tiled(b, (info >> 4) & 31));
-            }
-        }
         let spans: Vec<(u64, u64)> = match d.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             // (HTILE needs its allocation geometry: the plane bases' pages, then.)
