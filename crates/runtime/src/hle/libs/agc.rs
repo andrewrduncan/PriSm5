@@ -152,12 +152,13 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 /// types: {u32 id, u32 loc, u32 0}*, u32 count}, loc = (pointer index << 2) | table
 /// plus run-shape bits (served verbatim).
 /// Pointer slots without a known entry are NULL (the title treats them as absent).
-fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
+fn build_defaults(defs: &[super::agc_defaults::Def], version: u32, what: &str) -> u64 {
+    let defs: Vec<&super::agc_defaults::Def> = defs.iter().map(|d| d.for_version(version)).collect();
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
         std::ptr::write_bytes(s as *mut u8, 0, 0x40);
         for table in 0..4u32 {
-            let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
+            let ds: Vec<&super::agc_defaults::Def> = defs.iter().copied().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
             if slots == 0 {
                 continue;
@@ -428,12 +429,12 @@ sysv! {
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, &format!("public (v{version})")); }
+        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, version, &format!("public (v{version})")); }
         g.0
     }
     fn sceAgcGetRegisterDefaults2Internal(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, &format!("internal (v{version})")); }
+        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, version, &format!("internal (v{version})")); }
         g.1
     }
     /// Base PS5 (see sceKernelIsTrinityMode).
