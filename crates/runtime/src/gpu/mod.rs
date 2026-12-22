@@ -4570,6 +4570,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
     s.push_str(&zk::status_line());
+    s.push_str(&shaders::ps_full_status());
     {
         let k = images::Images::keyed_views();
         if k[0] + k[1] > 0 {

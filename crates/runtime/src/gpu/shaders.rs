@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_FULL_REFUSED.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -4392,6 +4392,26 @@ struct PsFull {
     p: Prepared,
     /// `tmpl_tick` at its last use (the way replaced is the older).
     used: u32,
+    /// What it holds (`ps_full_bytes`).
+    bytes: u64,
+}
+
+/// The bytes kept entries hold, every thread's (their preparations' found blocks counted whole,
+/// though copies in use share them), and the preparations not kept by cause [unread ranges,
+/// probes, learned tables].
+static PS_FULL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PS_FULL_REFUSED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn ps_full_bytes(p: &Prepared) -> u64 {
+    (std::mem::size_of::<PsFull>() + std::mem::size_of::<Found>()
+        + p.resources.len() * std::mem::size_of::<Resolved>()
+        + p.resources.iter().map(|r| if let Resolved::ImageTable(e) = r { e.len() * std::mem::size_of::<Option<super::desc::Tsharp>>() } else { 0 }).sum::<usize>()
+        + p.res_addrs.len() * 16
+        + p.reads.len() * 16
+        + p.words.len() * 4
+        + p.unread.len() * 16
+        + p.data_loads.len() * std::mem::size_of::<DataLoad>()
+        + p.sgpr_data.len() * 4) as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4482,7 +4502,11 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
     };
     if why != 0 {
         ps_full_stat(why, 1);
-        PS_FULL.with(|c| c.borrow_mut()[at] = None);
+        PS_FULL.with(|c| {
+            if let Some(e) = c.borrow_mut()[at].take() {
+                PS_FULL_BYTES.fetch_sub(e.bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
         return None;
     }
     // (As a fresh preparation notes them.)
@@ -4504,10 +4528,21 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
 }
 
 fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared) {
-    if !(p.unread.is_empty() && p.tr.spec.probe.is_none() && p.tr.spec.learn == translate::Learn::No) {
+    let refuse = if !p.unread.is_empty() {
+        1
+    } else if p.tr.spec.probe.is_some() {
+        2
+    } else if p.tr.spec.learn != translate::Learn::No {
+        3
+    } else {
+        0
+    };
+    if refuse != 0 {
         ps_full_stat(6, 1);
+        PS_FULL_REFUSED[refuse - 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    let bytes = ps_full_bytes(p);
     let key = PsFullKey::now(addr, tkey, user);
     PS_FULL.with(|c| {
         let mut c = c.borrow_mut();
@@ -4522,7 +4557,10 @@ fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared
             .position(|e| e.as_ref().is_some_and(|e| e.key == key))
             .or_else(|| ways.iter().position(|e| e.is_none()))
             .unwrap_or_else(|| (0..PS_FULL_WAYS).min_by_key(|&i| ways[i].as_ref().map_or(0, |e| e.used)).unwrap_or(0));
-        ways[i] = Some(PsFull { key, p: p.clone(), used: tmpl_tick() });
+        // (What the entries hold, every thread's: the replaced entry's bytes go.)
+        let gone = ways[i].as_ref().map_or(0, |e| e.bytes);
+        PS_FULL_BYTES.fetch_add(bytes.wrapping_sub(gone), std::sync::atomic::Ordering::Relaxed);
+        ways[i] = Some(PsFull { key, p: p.clone(), used: tmpl_tick(), bytes });
     });
 }
 
@@ -4670,6 +4708,16 @@ fn ps_full_census_add(i: usize) {
     PS_FULL_CENSUS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Status: the kept pixel preparations' memory and hits ("" before any is kept).
+pub fn ps_full_status() -> String {
+    let bytes = PS_FULL_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    if bytes == 0 {
+        return String::new();
+    }
+    let v: Vec<u64> = PS_FULL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!("    pixel full preparations kept (`DS_PS_CACHE`): {:.1} MiB; since the last profile reset {} hits, {} misses\n", bytes as f64 / (1 << 20) as f64, v[0], v[1..6].iter().sum::<u64>())
+}
+
 /// The cache's profile line ("" unused).
 fn ps_full_line(hz: f64) -> String {
     let v: Vec<u64> = PS_FULL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -4677,11 +4725,12 @@ fn ps_full_line(hz: f64) -> String {
         return String::new();
     }
     let per_hit = if v[0] == 0 { 0.0 } else { v[7] as f64 * 1e9 / hz / v[0] as f64 };
+    let r: Vec<u64> = PS_FULL_REFUSED.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let c: Vec<u64> = PS_FULL_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let census = if c[0] == 0 { String::new() } else { format!("; keys looked up {}, seen before in the same flip on the thread {}, seen in the flip before only {}", c[0], c[1], c[2]) };
     format!(
-        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {}{census}\n",
-        v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6]
+        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {} (unread ranges {}, probes {}, learned tables {}); entries hold {:.1} MiB{census}\n",
+        v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6], r[0], r[1], r[2], PS_FULL_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1 << 20) as f64
     )
 }
 
