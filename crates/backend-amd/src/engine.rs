@@ -2143,7 +2143,7 @@ mod tests {
         assert!(descriptor_source_disjoint(0x3000, 4, Some(&[(u64::MAX - 1, 4)]), &[]).is_err());
     }
 
-    struct PlanHost(Mutex<Arc<[u32]>>);
+    pub(super) struct PlanHost(pub(super) Mutex<Arc<[u32]>>);
 
     impl NativeHost for PlanHost {
         fn read_u32(&self, _: u64) -> Option<u32> { None }
@@ -2153,7 +2153,7 @@ mod tests {
         fn refuse(&self, reason: &str) -> ! { panic!("unexpected refusal: {reason}") }
     }
 
-    fn launch() -> ComputeLaunch {
+    pub(super) fn launch() -> ComputeLaunch {
         ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c0000, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx11 }
     }
 
@@ -2459,12 +2459,12 @@ mod access_tests {
     #[test]
     fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
         use rdna::asm::{Asm, Src::I};
-        let launch = launch();
+        let launch = super::tests::launch();
         let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
         let mut a = Asm::new();
         a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
         a.end();
-        let host = PlanHost(Mutex::new(a.words().into()));
+        let host = super::tests::PlanHost(Mutex::new(a.words().into()));
         let cache = Mutex::new(Code::default());
         let writer = plan_for(&cache, &host, launch).unwrap();
         assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
