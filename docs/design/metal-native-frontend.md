@@ -675,3 +675,21 @@ GPU side (Metal System Trace, 3.8 s of gameplay under tracing): the GPU is busy
 frame, together about 16 ms/frame. The GPU waits for work that is recorded
 and submitted serially, while `gpu-gfx` waits on the GPU and the workers. This
 is a latency chain, not a throughput limit on either side.
+
+### Recording split sweeps (2026-12-22)
+
+Two runs per arm, DeS Boletaria gameplay, 720p with MetalFX, M4 Max:
+
+| Setting | fps | `gpu-gfx` CPU ms/flip | parallel chunk wait | batch slot wait |
+|---|---|---|---|---|
+| default (8 workers, main weight 0.5) | 35.1 / 35.6 | 20.7–20.8 | 2.2 | 1.0–1.4 |
+| `DS_PAR_WEIGHT=200` | 33.9 / 35.2 | 18.9–21.3 | 3.2–3.5 | 0.5–1.6 |
+| `DS_PAR_WEIGHT=1` | 31.6 / 36.2 | 18.8–20.4 | 3.3–3.5 | 1.1–1.5 |
+| `DS_PAR=6` | 35.5 / 36.4 | 20.6–21.0 | 1.8 | 1.1–1.3 |
+| `DS_PAR=10` | 32.6 / 32.2 | 16.5 | 5.1 | 5.4 |
+
+Taking work off `gpu-gfx` turns into waits for the workers' chunks: a run ends with
+its slowest chunk. Ten workers split runs twice as finely (125 chunk waits a flip)
+and the GPU then waits longer for its batches. Six against eight is within noise.
+The defaults stay. Recording speed per command, on every recording thread, is what
+sets the frame.
