@@ -2375,8 +2375,38 @@ fn batch_hash_lists() -> &'static (Vec<u64>, Option<Vec<u64>>) {
     })
 }
 
-pub fn mark_batchable(addr: u64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum BatchAction {
+    AlreadyPending,
+    Queue,
+    MarkNow,
+}
+
+fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored: impl FnOnce() -> bool) -> BatchAction {
     use std::sync::atomic::Ordering;
+    for slot in slots {
+        match slot.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+            // Only the winner inspects the store. A failed worker keeps
+            // its slot so another streak cannot override its refusal.
+            Ok(_) => return if prefer_stored() { BatchAction::MarkNow } else { BatchAction::Queue },
+            Err(existing) if existing == addr => return BatchAction::AlreadyPending,
+            Err(_) => {}
+        }
+    }
+    // When the pending table fills, preserve immediate batching.
+    BatchAction::MarkNow
+}
+
+#[test]
+fn pending_or_refused_batch_does_not_probe_the_store_again() {
+    let slots = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+    assert_eq!(claim_batch(&slots, 1, || false), BatchAction::Queue);
+    assert_eq!(claim_batch(&slots, 1, || panic!("duplicate probe")), BatchAction::AlreadyPending);
+    assert_eq!(claim_batch(&slots, 2, || true), BatchAction::MarkNow);
+    assert_eq!(claim_batch(&slots, 3, || panic!("full table")), BatchAction::MarkNow);
+}
+
+pub fn mark_batchable(addr: u64) -> bool {
     if batch_marked(addr) {
         return false;
     }
@@ -2401,17 +2431,12 @@ pub fn mark_batchable(addr: u64) -> bool {
     // culling ~0.2 s in a first 1-1 walk); unbatched until its batched pipeline is made, a
     // dispatch takes the stored form.)
     if super::compile::enabled() {
-        if hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h)) {
-            mark_now(addr);
-            return false;
-        }
-        for a in &PENDING_BATCHED {
-            if a.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        match claim_batch(&PENDING_BATCHED, addr, || hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h))) {
+            BatchAction::AlreadyPending => return false,
+            BatchAction::MarkNow => {}
+            BatchAction::Queue => {
                 crate::info!("gpu: cs {addr:#x} (hash {:#x}) batched once its batched pipeline is made (runs of consecutive dispatches)", hash.unwrap_or(0));
                 return true;
-            }
-            if a.load(Ordering::Acquire) == addr {
-                return false;
             }
         }
     }
