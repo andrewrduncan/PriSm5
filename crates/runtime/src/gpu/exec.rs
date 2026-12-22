@@ -10461,22 +10461,12 @@ impl GpuPages {
 
     fn mark(&self, a: u64, n: u64) {
         let Some((p0, p1)) = Self::pages(a, n) else { return };
-        if super::record_opts::page_words() {
-            // A word of 64 pages at a time (the culls' 112 MiB outputs were 28,672 page steps in
-            // every dispatch that wrote them): the same bits set, each changed word with Release.
-            for (w, m) in Self::word_masks(p0, p1) {
-                let w = &self.0[w];
-                if w.load(Ordering::Relaxed) & m != m {
-                    w.fetch_or(m, Ordering::Release);
-                }
-            }
-            return;
-        }
-        for p in p0..=p1 {
-            let bit = 1u64 << (p & 63);
-            let w = &self.0[(p >> 6) as usize];
-            if w.load(Ordering::Relaxed) & bit == 0 {
-                w.fetch_or(bit, Ordering::Release);
+        // A word of 64 pages at a time (the culls' 112 MiB outputs were 28,672 page steps in
+        // every dispatch that wrote them): each changed word with Release.
+        for (w, m) in Self::word_masks(p0, p1) {
+            let w = &self.0[w];
+            if w.load(Ordering::Relaxed) & m != m {
+                w.fetch_or(m, Ordering::Release);
             }
         }
     }
@@ -10490,10 +10480,7 @@ impl GpuPages {
 
     fn any(&self, a: u64, n: u64) -> bool {
         let Some((p0, p1)) = Self::pages(a, n) else { return false };
-        if super::record_opts::page_words() {
-            return Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0);
-        }
-        (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+        Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0)
     }
 }
 #[cfg(test)]
