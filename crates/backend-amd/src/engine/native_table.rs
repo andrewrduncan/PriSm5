@@ -376,6 +376,28 @@ impl Spans {
 }
 
 /// The keys of `ranges` that overlap `[start, end)`.
+/// The newest tier with a writer decides: this list's (`pending`), then running lists (last
+/// is newest), then the dirty shadow. A tier with two different writers is ambiguous: None.
+/// Running lists are ordered only on one queue (MEM 07:20): different writers in lists of
+/// different queues are ambiguous too.
+fn latest_writer<T, Q: PartialEq>(pending: Vec<Arc<T>>, retiring: Vec<(Q, Vec<Arc<T>>)>, dirty: Option<Arc<T>>) -> Option<Arc<T>> {
+    let one = |images: Vec<Arc<T>>| -> Option<Option<Arc<T>>> {
+        let mut images = images.into_iter();
+        let first = images.next()?;
+        Some(images.all(|i| Arc::ptr_eq(&i, &first)).then_some(first))
+    };
+    if let Some(found) = one(pending) {
+        return found;
+    }
+    let lists: Vec<(Q, Vec<Arc<T>>)> = retiring.into_iter().filter(|(_, images)| !images.is_empty()).collect();
+    if let Some((queue, newest)) = lists.last() {
+        let found = one(newest.clone())??;
+        let ordered = lists.iter().all(|(q, images)| q == queue || images.iter().all(|i| Arc::ptr_eq(i, &found)));
+        return ordered.then_some(found);
+    }
+    dirty
+}
+
 pub(crate) fn overlapping(ranges: impl Iterator<Item = (u64, std::ops::Range<u64>)>, start: u64, end: u64) -> Vec<u64> {
     ranges.filter(|(_, r)| r.start < end && start < r.end).map(|(k, _)| k).collect()
 }
@@ -507,6 +529,24 @@ fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32
 #[cfg(test)]
 mod spans_tests {
     use super::{SeenPages, Spans, completed_retile, publish_layout, reenc};
+
+    /// MEM/R2 07:16: the shadow a colour target renders into is the surface's latest writer,
+    /// never any image at its base; two writers in the newest tier refuse.
+    #[test]
+    fn a_colour_target_takes_the_latest_writer_or_none() {
+        use std::sync::Arc;
+        let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
+        assert!(super::latest_writer::<i32, u8>(vec![], vec![], None).is_none(), "no fallback");
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![], vec![], Some(c.clone())).unwrap(), &c));
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (0, vec![b.clone()])], Some(c.clone())).unwrap(), &b));
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![a.clone(), a.clone()], vec![(0u8, vec![b.clone()])], Some(c.clone())).unwrap(), &a));
+        assert!(super::latest_writer::<_, u8>(vec![a.clone(), b.clone()], vec![], Some(c.clone())).is_none(), "ambiguous");
+        assert!(super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (0, vec![a.clone(), c.clone()])], Some(c.clone())).is_none(), "ambiguous newest list");
+        // MEM 07:20: lists on different queues are not ordered by their order here.
+        assert!(super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (1, vec![b.clone()])], None).is_none(), "two queues");
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (1, vec![b.clone()])], None).unwrap(), &b), "one writer");
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(1u8, vec![a.clone()]), (0, vec![]), (1, vec![b.clone()])], Some(c)).unwrap(), &b));
+    }
 
     #[test]
     fn rejected_retile_uses_cpu_before_publishing_written_layout() {
@@ -1255,6 +1295,25 @@ impl NativeBackend {
                 }
             });
         }
+    }
+
+    /// The written shadow that last wrote the surface at guest `base`: this list's own writers
+    /// first (PENDING), then lists still running (newest first), then dirty ones. None when
+    /// none, or when the newest tier holds more than one image at that base (ambiguous) (MEM,
+    /// R2 07:16: no fallback to any image at the base).
+    pub(super) fn latest_written_shadow(&self, base: u64) -> Option<Arc<NativeImage>> {
+        if !reenc::shadowed(base) {
+            return None;
+        }
+        let at = |image: &Arc<NativeImage>| image.guest_range().start == base;
+        let written = |keeps: &[Keep]| keeps.iter().filter_map(|k| match k {
+            Keep::Image(image, true) if at(image) => Some(image.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let pending = PENDING.with(|p| written(&p.borrow()));
+        let t = self.table.lock().unwrap();
+        let retiring: Vec<(sync::QueueId, Vec<Arc<NativeImage>>)> = t.retiring.iter().map(|(ticket, keeps)| (ticket.queue, written(keeps))).collect();
+        latest_writer(pending, retiring, t.dirty.get(&base).cloned())
     }
 
     /// The written shadow that holds the surface at guest `base`'s latest bytes (`shadowed`):
