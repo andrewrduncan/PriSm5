@@ -53,13 +53,6 @@ pub fn param_sfo() -> &'static HashMap<String, SfoValue> {
     })
 }
 
-fn sfo_int(key: &str) -> Option<u32> {
-    match param_sfo().get(key) {
-        Some(SfoValue::Int(v)) => Some(*v),
-        _ => None,
-    }
-}
-
 /// Parses `/app0/sce_sys/param.json` (PS5) once.
 pub fn param_json() -> &'static serde_json::Value {
     static J: OnceLock<serde_json::Value> = OnceLock::new();

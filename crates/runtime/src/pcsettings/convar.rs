@@ -319,12 +319,6 @@ pub fn tick() {
     }
 }
 
-/// The title's own value of a variable, once read (for the log and the presets).
-pub fn title_value(name: &str) -> Option<u32> {
-    let i = index(name)?;
-    STATE.lock().as_ref()?.orig[i]
-}
-
 /// Logs every variable: whether the title built it, its value, what the port wants (`convars`).
 pub fn report() {
     let base = BASE.load(Ordering::Relaxed);
