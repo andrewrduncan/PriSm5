@@ -621,6 +621,13 @@ impl NativeBackend {
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
         instances: u32, index: Option<(u64, u32, u32)>,
         indirect: Option<gfx12_state::BringupIndirect>) -> Result<(Item, Access), String> {
+        let mut start = super::FINE.with(|fine| fine.get().then(Instant::now));
+        let mut lap = |name: &str| {
+            if let Some(begin) = &mut start {
+                super::step(name, begin.elapsed());
+                *begin = Instant::now();
+            }
+        };
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
         let exports = read(0x28714);
         let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
@@ -676,7 +683,9 @@ impl NativeBackend {
                 height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
         });
         let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+        lap("draw12: targets and state");
         let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        lap("draw12: ES");
         static PROBE_MOVIE_UV: OnceLock<bool> = OnceLock::new();
         static FIRST_MOVIE_DRAW: OnceLock<Instant> = OnceLock::new();
         let probe_movie_uv = *PROBE_MOVIE_UV.get_or_init(|| std::env::var("DS_NATIVE_GFX12_MOVIE_UV").as_deref() == Ok("1"))
@@ -710,6 +719,7 @@ s_endpgm
         } else {
             self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?.1
         };
+        lap("draw12: PS");
         if let (Some(reads), Some(writes)) = (&spans.reads, &spans.writes) {
             if writes.iter().any(|&(va, bytes)| reads.iter().any(|&(start, len)| {
                 start < va.saturating_add(bytes) && va < start.saturating_add(len)
@@ -729,6 +739,7 @@ s_endpgm
             ps_user.resize(table.user_sgpr as usize, 0);
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
+        lap("draw12: PS table");
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
         let es_count = es_user.len() as u32;
@@ -753,6 +764,7 @@ s_endpgm
             param_exports,
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        lap("draw12: encode");
         for reason in unbound_colours {
             self.skipped.note_unbound_colour(&reason);
         }
@@ -801,20 +813,35 @@ s_endpgm
         }
         let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
+        let mut start = super::FINE.with(|fine| fine.get().then(Instant::now));
+        let mut lap = |name: &str| {
+            if let Some(begin) = &mut start {
+                let elapsed = begin.elapsed();
+                if super::show_step(elapsed) {
+                    super::step(&format!("stage {code_base:#x} {name}"), elapsed);
+                }
+                *begin = Instant::now();
+            }
+        };
         let words = self.host.program(code_base).ok_or("program code not readable")?;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
+        lap("snapshot");
         let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
         let resources = &resources[..];
+        lap("resource plan");
         let checked_plan = if gfx12_access.is_some() {
             Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
         } else {
             None
         };
+        lap("checked plan");
         let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
         let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
             .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
+        lap("decode and scalar uses");
         let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        lap("descriptors");
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
                 let plan = checked_plan.as_ref().unwrap();
@@ -888,6 +915,7 @@ s_endpgm
                 return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
             }
         }
+        lap("access checks");
         let store_stage = match stage {
             GraphicsStage::Pixel => store::Stage::Pixel,
             GraphicsStage::Primitive => store::Stage::Geometry,
@@ -914,6 +942,7 @@ s_endpgm
             r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
         });
         let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
+        lap("stage key");
         if let Some(v) = cache.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
