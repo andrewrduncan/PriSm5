@@ -13324,8 +13324,9 @@ impl Images {
             (hal::ViewDim::D3, 0, 1)
         } else if t.ty == 11 && want == Some(hal::ViewDim::D2Array) {
             // Exact cube texel loads: the same image, format, mip range and swizzle, with
-            // one array layer per face. Integer coordinates are relative to BASE_ARRAY.
-            (hal::ViewDim::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1))
+            // one array layer per face, from the cube view's first face on.
+            let (first, n) = t.cube_faces();
+            (hal::ViewDim::D2Array, first, n)
         } else if t.ty == 9 && want == Some(hal::ViewDim::D2Array) {
             (hal::ViewDim::D2Array, 0, 1)
         } else if t.ty == 13 && want == Some(hal::ViewDim::D2) {
