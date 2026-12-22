@@ -18,6 +18,9 @@ const UNWRITTEN: u32 = 0xDEAD_BEEF;
 /// VGT_INDX_OFFSET of every draw (added to its vertex numbers).
 const FIRST: u32 = 8;
 
+/// SPI_PS_INPUT_ADDR: PERSP_CENTER (v0, v1), POS_X (v2), POS_Y (v3), ANCILLARY (v4).
+const PS_INPUTS: u32 = 1 << 1 | 1 << 8 | 1 << 9 | 1 << 13;
+
 const EXEC: u16 = 126;
 const M0: u16 = 124;
 const MINUS_ONE_F: Src = Code(243);
@@ -214,8 +217,8 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
         (0x28040, 0),
         (0x28044, 0),
         (0x28714, 4),
-        (0x286CC, 0x2322),
-        (0x286D0, 0x2322),
+        (0x286CC, PS_INPUTS),
+        (0x286D0, PS_INPUTS),
         (0x286D8, 1),
         (0x28644, 1 << 10),
         (0x28B54, 0x2030),
