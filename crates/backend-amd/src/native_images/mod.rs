@@ -597,7 +597,8 @@ impl NativeImage {
             (HostImageFormat::Rg8Unorm, 1920, 1080) => 2,
             _ => return,
         };
-        if self.plan.layers != 1 || self.plan.layout.mips.len() != 1 || COUNT.fetch_add(1, Ordering::Relaxed) >= 32 {
+        let capture = COUNT.fetch_add(1, Ordering::Relaxed);
+        if self.plan.layers != 1 || self.plan.layout.mips.len() != 1 || capture >= 32 {
             return;
         }
         let (mut min, mut max, mut sums) = ([255u8; 2], [0u8; 2], [0u32; 2]);
@@ -616,6 +617,23 @@ impl NativeImage {
         eprintln!("native completed movie plane {:#x} host {:#x} {}x{}: sample min {:?} max {:?} sum {:?}",
             self.guest_range().start, self.buffer.va, h.width, h.height,
             &min[..channels], &max[..channels], &sums[..channels]);
+        static DUMP_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        if let Some(dir) = DUMP_DIR.get_or_init(|| std::env::var_os("DS_NATIVE_MOVIE_PLANE_DUMP").map(Into::into)) {
+            // Pair the samples by guest address and frame order. Both planes
+            // are reduced to the same grid, and each chroma texel keeps both bytes.
+            let mut samples = Vec::with_capacity(320 * 180 * channels);
+            for y in 0..180 {
+                let row = (y * h.height as usize / 180) * h.row_pitch as usize;
+                for x in 0..320 {
+                    let pixel = row + (x * h.width as usize / 320) * channels;
+                    samples.extend_from_slice(&bytes[pixel..pixel + channels]);
+                }
+            }
+            let name = format!("{:02}-{:x}-{channels}.raw", capture, self.guest_range().start);
+            if let Err(error) = std::fs::write(dir.join(name), samples) {
+                eprintln!("native movie plane capture: {error}");
+            }
+        }
     }
 
     pub fn guest_range(&self) -> Range<u64> {
