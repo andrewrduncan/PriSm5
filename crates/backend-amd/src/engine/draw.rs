@@ -850,7 +850,10 @@ impl NativeBackend {
                 // (The words let MEM check the extent decode; the skip table strips hex words.)
                 let words = extents.iter().position(|e| *e == (a, n)).and_then(|k| images.iter().flatten().nth(k));
                 let words = words.map_or(String::new(), |w| w.iter().map(|w| format!(" {w:#010x}")).collect());
-                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
+                // Which 64 KiB pages are dead: the whole texture, or only its larger mips (streamed).
+                let vm = self.queues.vm();
+                let dead = dead_span(a, n, |va, len| vm.gpu_live(va, len));
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard; {dead}):{words}"));
             }
         }
         let store_stage = match stage {
@@ -972,6 +975,19 @@ impl NativeBackend {
         }
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
+    }
+}
+
+/// The dead part of `[a, a+n)` in 64 KiB pages, as "dead K of N pages, first at +X, last at +Y"
+/// (the skip table strips the numbers; the first-odd line keeps them).
+fn dead_span(a: u64, n: u64, live: impl Fn(u64, u64) -> bool) -> String {
+    const PAGE: u64 = 0x10000;
+    let (start, end) = (a & !(PAGE - 1), (a + n).next_multiple_of(PAGE));
+    let pages = (end - start) / PAGE;
+    let dead: Vec<u64> = (0..pages).filter(|k| !live(start + k * PAGE, PAGE)).collect();
+    match (dead.first(), dead.last()) {
+        (Some(f), Some(l)) => format!("dead {} of {pages} pages, first at +{:#x}, last at +{:#x}", dead.len(), f * PAGE, l * PAGE),
+        _ => format!("every one of {pages} pages live alone"),
     }
 }
 
@@ -1213,6 +1229,16 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn dead_span_names_the_dead_pages() {
+        // A 2048x2048 RGBA8 texture with 12 mips whose last 0x50000 bytes are unmapped.
+        let (a, n) = (0x41a3_00000u64, 0x15c_0000u64);
+        let live_below = |limit: u64| move |va: u64, len: u64| va + len <= limit;
+        assert_eq!(dead_span(a, n, live_below(a + n - 0x50000)), "dead 5 of 348 pages, first at +0x1570000, last at +0x15b0000");
+        assert_eq!(dead_span(a, n, |_, _| false), "dead 348 of 348 pages, first at +0x0, last at +0x15b0000");
+        assert_eq!(dead_span(a, n, |_, _| true), "every one of 348 pages live alone");
+    }
 
     #[test]
     fn an_indirect_draw_reads_its_records_and_count() {
