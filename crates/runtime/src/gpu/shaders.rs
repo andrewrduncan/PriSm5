@@ -6401,6 +6401,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
 /// A translation's record: its output, plan, key and the resources its
 /// atomics use.
 fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, key_spec: Spec) -> Translated {
+    // (DIAGNOSIS, arch/prepare-before-play only, not for merging: `DS_SPEC_TRACE=<plan key hex>`.)
+    if std::env::var("DS_SPEC_TRACE").ok().and_then(|v| u64::from_str_radix(&v, 16).ok()) == Some(plan_key) {
+        crate::info!("spec trace {plan_key:016x}-{spec_hash:016x}: fixed {:?} (any {}), native float {} {}; {key_spec:?}", rdna::translate::fixed_addresses(), rdna::translate::has_fixed_addresses(), rdna::translate::native_float(), rdna::translate::high_addresses());
+    }
     let mut atomic_res: Vec<usize> = insts
         .iter()
         .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")))
