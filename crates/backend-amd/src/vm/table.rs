@@ -279,6 +279,12 @@ impl Table {
         self.ivs.range(first..end).filter(|(_, iv)| iv.state == State::Unbacked).map(|(&s, iv)| (s.max(va), iv.end.min(end))).collect()
     }
 
+    /// Whether no byte of `[va, va + len)` is mapped by the guest, in the GPU VM or not.
+    pub fn empty(&self, va: u64, len: u64) -> bool {
+        let Some(end) = va.checked_add(len).filter(|&end| end > va) else { return false };
+        self.ivs.range(..end).next_back().is_none_or(|(_, iv)| iv.end <= va)
+    }
+
     /// The chunks section bytes `[off, off + len)` need that are not imported yet.
     pub fn missing(&self, sec: Section, off: u64, len: u64) -> Vec<ChunkId> {
         let mut out = Vec::new();
@@ -977,6 +983,9 @@ mod tests {
         let va = 0x10_0000_0000;
         assert_eq!(t.mapped(&mut k, va, MB, None, &TicketSet::EMPTY), MB);
         assert_eq!(t.unbacked_in(va - PAGE, 2 * MB), vec![(va, va + MB)]);
+        // (Mapped by the guest is not empty, backed or not; a range that touches it is not either.)
+        assert!(!t.empty(va, PAGE) && !t.empty(va - PAGE, 2 * PAGE) && !t.empty(va + MB - PAGE, 2 * PAGE));
+        assert!(t.empty(va - PAGE, PAGE) && !t.empty(va, 0));
         k.fail_import = true;
         assert_eq!(t.mapped(&mut k, va + MB, MB, Some((D, 0)), &TicketSet::EMPTY), MB);
         k.fail_import = false;

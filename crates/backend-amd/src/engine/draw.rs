@@ -320,6 +320,37 @@ fn dead_input(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<
     })
 }
 
+/// Sampled 2D views of memory the guest maps nothing of become the constant zero texel, as Vulkan
+/// gives such a texture an image of zeros (images.rs, partial_residency_note; R2 09:13Z). The
+/// texel's layout is one no stage reads in place, so the stage reads it through its image table
+/// or is refused as before. A partly mapped view, a written one and other dimensions stay as
+/// they are (refused). Returns how many.
+fn null_unmapped_views(resources: &[rdna::analysis::Resource], descriptors: &mut [Option<Vec<u32>>], empty: impl Fn(u64, u64) -> bool) -> usize {
+    let mut nulls = 0;
+    for (resource, words) in resources.iter().zip(descriptors) {
+        if resource.kind != ResKind::Image || resource.written || resource.runtime || resource.picked || resource.open {
+            continue;
+        }
+        let Some(raw) = words.as_deref().and_then(|w| <[u32; 8]>::try_from(w).ok()) else { continue };
+        if raw[3] >> 28 != 9 || rdna::reenc::tsharp_base(&raw) == 0 || super::native_table::gfx12_constant_texel(raw).is_some()
+            || !empty(rdna::reenc::tsharp_base(&raw), 4096)
+        {
+            continue;
+        }
+        let texture = crate::native_images::GuestTexture::decode(raw);
+        let Ok(surface) = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2)) else { continue };
+        let range = surface.range();
+        if empty(range.start, range.end - range.start) {
+            *words = Some(ZERO_TEXEL.to_vec());
+            nulls += 1;
+        }
+    }
+    nulls
+}
+
+/// `gfx12_constant_texel`'s descriptor with every channel zero, at no address.
+const ZERO_TEXEL: [u32; 8] = [0, 0x0010_0000, 0, 0x9050_0000, 0, 0x0070_0000, 0, 0];
+
 /// Why a range is not live: the guest maps it and the GPU VM does not (ours to fix), or the
 /// guest itself has nothing there (or has unmapped it).
 fn dead_why(unbacked: &[(u64, u64)]) -> &'static str {
@@ -1411,9 +1442,12 @@ s_endpgm
         let resources = &plan.resources[..];
         let scalar_loads = if gfx12_access.is_some() { plan.scalar_loads.as_deref() } else { None };
         lap("plan");
-        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
+        let (mut descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
         lap("descriptors");
         if host == NativeGfx::Gfx12 {
+            if null_unmapped_views(resources, &mut descriptors, |va, len| self.queues.vm().empty(va, len)) != 0 {
+                super::time("draw: null view (unmapped texture)", Duration::ZERO);
+            }
             // (Before the access checks: those stop at the first input they cannot describe.)
             let live = |va, len| self.queues.vm().gpu_live(va, len);
             if let Some((what, va, len)) = dead_input(resources, &descriptors, scalar_reads.as_deref().unwrap_or(&[]), live) {
@@ -2721,6 +2755,35 @@ mod stage_plan_tests {
         assert_eq!(id(3), third);
         *host.words.lock().unwrap() = [5, 2].into();
         assert!(id(3).0 != third.0);
+    }
+
+    /// WRIG 09:16Z: 192 decal draws a flip sample a texture the guest maps nothing of. They read
+    /// zeros; a partly mapped, written, buffer or 3D view is left for the guards.
+    #[test]
+    fn a_wholly_unmapped_texture_reads_zeros() {
+        let image = |w: [u32; 8]| Some(w.to_vec());
+        // 1024x1024 BC7-like 2D view at 0x113a400000 (type 9, sw 9), as a sampled image.
+        let decal = [0x113a_4000, 0xc710_0000, 0x3f_c0ff, 0x9090_0fac, 0, 0x0070_0000, 0, 0];
+        let mut volume = decal;
+        volume[3] = 0xa090_0fac;
+        let resource = |kind, written| rdna::analysis::Resource { kind, dwords: Vec::new(), written, read: true, formatted: false, atomic: false, table: None, extent: None, layout: Default::default(), dim: 0, runtime: false, open: false, picked: false };
+        let run = |kind, written, words, empty: &dyn Fn(u64, u64) -> bool| {
+            let mut d = [image(words)];
+            let n = null_unmapped_views(&[resource(kind, written)], &mut d, empty);
+            (n, d[0].clone().unwrap())
+        };
+        assert!(crate::native_images::GuestSurface::plan(crate::native_images::GuestTexture::decode(decal), Some(4)).is_ok());
+        assert_eq!(run(ResKind::Image, false, decal, &|_, _| true), (1, ZERO_TEXEL.to_vec()));
+        assert_eq!(super::super::native_table::gfx12_constant_texel(ZERO_TEXEL), Some(0));
+        assert_eq!(rdna::reenc::tsharp_base(&ZERO_TEXEL), 0);
+        assert!(gfx12_static_view(Some(&ZERO_TEXEL)));
+        // Only its first page is unmapped, or it is mapped: untouched.
+        for empty in [&(|_: u64, len: u64| len == 4096) as &dyn Fn(u64, u64) -> bool, &|_, _| false] {
+            assert_eq!(run(ResKind::Image, false, decal, empty), (0, decal.to_vec()));
+        }
+        assert_eq!(run(ResKind::Image, true, decal, &|_, _| true).0, 0);
+        assert_eq!(run(ResKind::Buffer, false, decal, &|_, _| true).0, 0);
+        assert_eq!(run(ResKind::Image, false, volume, &|_, _| true).0, 0);
     }
 
     /// WRIG 06:33: a refused primitive class is cached by its reason: the same reason at another

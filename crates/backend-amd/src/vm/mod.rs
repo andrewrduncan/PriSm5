@@ -406,6 +406,11 @@ mod manager {
             self.current().t.unbacked_in(va, len)
         }
 
+        /// Whether the guest maps nothing in `[va, va + len)`.
+        pub fn empty(&self, va: u64, len: u64) -> bool {
+            self.current().t.empty(va, len)
+        }
+
         pub fn pending(&self) -> Option<TicketSet> {
             self.current().t.pending()
         }
