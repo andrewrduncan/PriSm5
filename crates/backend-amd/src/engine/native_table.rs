@@ -257,9 +257,40 @@ fn detile_check<T: Clone>(bytes: &[u8], known: Option<&(T, Option<u64>)>) -> (u6
     (hash, hit)
 }
 
+// An outstanding writer already has its own comparison and settle path.
+// The two experiments otherwise select disjoint classes of upload.
+fn check_before_detile(written: bool, ahead: bool, read_check: bool, write_check: bool) -> bool {
+    !ahead && if written { write_check } else { read_check }
+}
+
 #[cfg(test)]
 mod hash_tests {
     use super::fast_hash;
+
+    #[test]
+    fn written_detile_reuse_preserves_newer_cpu_pages() {
+        use super::check_before_detile;
+        assert!(check_before_detile(true, false, false, true));
+        assert!(!check_before_detile(true, false, true, false));
+        assert!(!check_before_detile(false, false, false, true));
+        assert!(!check_before_detile(true, true, true, true));
+        let mut guest = [7u8; 8192];
+        let (hash, hit) = super::detile_check::<u32>(&guest, None);
+        assert!(hit.is_none());
+        let cached = (5, Some(hash));
+        let mut seen = super::SeenPages::default();
+        seen.record(0x1000, &guest);
+        // The shadow has newer texels. Only a change to the guest backing
+        // requires merging those texels with CPU pages before another upload.
+        assert_eq!(super::detile_check(&guest, Some(&cached)).1, Some(5));
+        guest[4097] = 3;
+        assert_eq!(super::detile_check(&guest, Some(&cached)).1, None);
+        let left = seen.write_back(0x1000, &mut guest, &[9; 8192], 0..0);
+        assert_eq!(left, vec![0x2000]);
+        assert_eq!(&guest[..4096], &[9; 4096]);
+        assert_eq!(guest[4097], 3);
+        assert_eq!(super::detile_check(&guest, Some(&(5, None))).1, None);
+    }
 
     #[test]
     fn periodic_detile_check_uses_only_a_matching_full_hash() {
@@ -1478,27 +1509,32 @@ impl NativeBackend {
                 super::time("shadow: partial upload", t0.elapsed());
                 return;
             }
-            // DS_NATIVE_GPU_SHADOW_HASH=1: a periodic check of a read-only
-            // view can reuse its BO before allocating or dispatching again.
-            // Use the same guarded bytes and full hash as the CPU path.
-            static CHECK: OnceLock<bool> = OnceLock::new();
+            // Keep the guest hash from before the dispatch, just as CPU upload
+            // does. An ahead shadow still takes the guarded comparison below:
+            // on a mismatch it must settle around CPU writes before any upload.
+            static READ_CHECK: OnceLock<bool> = OnceLock::new();
+            static WRITE_CHECK: OnceLock<bool> = OnceLock::new();
+            let read_check = *READ_CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() == Ok("1"));
+            let write_check = *WRITE_CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_WRITTEN_HASH").as_deref() == Ok("1"));
             let mut checked_hash = None;
-            if !written && !ahead && *CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() == Ok("1"))
-                && pool.gpu_candidate(plan.as_ref().unwrap(), bytes)
-            {
+            let mut reuse = false;
+            if check_before_detile(written, ahead, read_check, write_check)
+                && pool.gpu_candidate(plan.as_ref().unwrap(), bytes) {
                 let (hash, hit) = detile_check(bytes, known.as_ref());
                 timing[0] = t0.elapsed().as_micros() as u64;
-                if let Some(image) = hit {
-                    result = Ok((image, Some(hash)));
-                    super::time("shadow: detile hash hit", t0.elapsed());
-                    return;
-                }
-                super::time("shadow: detile hash miss", t0.elapsed());
+                reuse = hit.is_some();
                 checked_hash = Some(hash);
+                super::time(match (written, reuse) {
+                    (true, true) => "shadow: written detile hash hit",
+                    (true, false) => "shadow: written detile hash miss",
+                    (false, true) => "shadow: detile hash hit",
+                    (false, false) => "shadow: detile hash miss",
+                }, t0.elapsed());
             }
             // A newer shadow must settle before the GPU reads guest memory.
             // Snapshot first-writer pages before dispatch, under the same guard.
-            if !ahead {
+            // Route hits through the common first-writer page recording below.
+            if !ahead && !reuse {
                 let dispatch = if checked_hash.is_some() { Instant::now() } else { t0 };
                 let upload = pool.try_gpu_upload(self.queues.vm(), &mut plan, bytes, || {
                     if written {
@@ -1530,6 +1566,9 @@ impl NativeBackend {
             });
             result = match &known {
                 Some((image, h)) if *h == Some(hash) => {
+                    if ahead && write_check {
+                        super::time("shadow: newer image retained", t0.elapsed());
+                    }
                     if written && !image.pages_seen() {
                         self.seen_pages.lock().unwrap().record(range.start, bytes);
                         image.set_pages_seen();
