@@ -95,6 +95,18 @@ pub(super) fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
                 None
             }
             "ds_read_b32" => Some(e(tr.b.load(u, None, p, None, []))?),
+            "ds_write_b64" => {
+                // Two dwords: data0 and data0 + 1 at the address and the next dword.
+                let v = tr.vreg(d0)?;
+                ok(tr.b.store(p, v, None, []))?;
+                let one = tr.u(1);
+                let dw1 = e(tr.b.i_add(u, None, dw, one))?;
+                let dw1 = e(tr.b.bitwise_and(u, None, dw1, lim))?;
+                let p1 = dword_ptr(tr, gds, dw1)?;
+                let v1 = tr.vreg(d0 + 1)?;
+                ok(tr.b.store(p1, v1, None, []))?;
+                None
+            }
             n => {
                 let rtn = n.contains("_rtn_");
                 let op = n.trim_start_matches("ds_").replace("_rtn", "");
@@ -108,7 +120,12 @@ pub(super) fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
                     o => o,
                 };
                 let v = tr.vreg(d0)?;
-                match atomic_op(tr, op, p, spirv::Scope::Device, v, None)? {
+                // (inc / dec, wrapping at the operand, by compare-exchange: `atomic_emulated`.)
+                let old = match atomic_op(tr, op, p, spirv::Scope::Device, v, None)? {
+                    Some(o) => Some(o),
+                    None => atomic_emulated(tr, op, p, v)?,
+                };
+                match old {
                     Some(old) => rtn.then_some(old),
                     None => {
                         unsupported = true;
@@ -657,6 +674,22 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.set_vreg_raw(vd + 1, o1)?;
                 }
                 Ok(())
+            })?;
+        }
+        "ds_append" | "ds_consume" => {
+            // LDS append / consume: the counter is the dword at M0 + offset (compilers put the
+            // counter's LDS address in M0, LLVM's DS_APPEND). The pre-op value returned, as GDS.
+            let append = name == "ds_append";
+            let m0 = tr.sreg(crate::OP_M0 as u32)?;
+            let a = add(tr, m0, off16)?;
+            let p = elem(tr, a)?;
+            if tr.wave_masks {
+                return wave_append(tr, append, p, vd, act);
+            }
+            tr.guarded(act, &mut |tr| {
+                let one = tr.u(1);
+                let old = atomic_op(tr, if append { "add" } else { "sub" }, p, spirv::Scope::Workgroup, one, None)?.ok_or("LDS append")?;
+                tr.set_vreg_raw(vd, old)
             })?;
         }
         _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
