@@ -26,6 +26,42 @@ static QUEUES: Mutex<Vec<Weak<Watched>>> = Mutex::new(Vec::new());
 /// Placed host programs by host address: which guest programs they are (for the dump).
 static PROGRAMS: Mutex<Option<std::collections::HashMap<u64, Vec<String>>>> = Mutex::new(None);
 
+struct Breadcrumbs {
+    memory: Weak<crate::queue::GpuBuf>,
+    next: u32,
+    recent: VecDeque<(u32, String)>,
+}
+
+static BREADCRUMBS: Mutex<Option<Breadcrumbs>> = Mutex::new(None);
+
+pub(crate) fn register_breadcrumbs(memory: &Arc<crate::queue::GpuBuf>) {
+    *BREADCRUMBS.lock().unwrap() = Some(Breadcrumbs { memory: Arc::downgrade(memory), next: 0, recent: VecDeque::new() });
+}
+
+fn breadcrumb(description: String) -> u32 {
+    let mut state = BREADCRUMBS.lock().unwrap();
+    let state = state.as_mut().expect("GFX queue registered its breadcrumb buffer");
+    state.next = state.next.wrapping_add(1);
+    if state.recent.len() == 4096 {
+        state.recent.pop_front();
+    }
+    state.recent.push_back((state.next, description));
+    state.next
+}
+
+pub(crate) fn breadcrumb_dispatch(va: u64, groups: [u32; 3]) -> u32 {
+    let address = va & ((1 << 48) - 1);
+    let names = PROGRAMS.lock().unwrap().as_ref().and_then(|programs| programs.get(&address)).map(|names| names.join(" / "));
+    breadcrumb(format!("dispatch {va:#x} groups {groups:?} {}", names.unwrap_or_default()))
+}
+
+pub(crate) fn breadcrumb_draw(words: &[u32]) -> u32 {
+    let programs = PROGRAMS.lock().unwrap();
+    let names = programs_in(words, &|va| programs.as_ref().and_then(|map| map.get(&va)).map(|names| names.join(" / ")));
+    drop(programs);
+    breadcrumb(format!("draw {names:x?}"))
+}
+
 /// The engine placed a host program at `va` for `what` (a guest stage and code address):
 /// a dump names it where an IB's shader registers point at it. Kept only while the watchdog runs.
 pub fn note_program(va: u64, what: impl FnOnce() -> String) {
@@ -307,10 +343,21 @@ pub fn dump_text(st: &Stall) -> String {
 pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let d = dir.join("native-hang");
     let _ = std::fs::create_dir_all(&d);
-    t.stalled.iter().filter_map(|st| {
+    let mut paths: Vec<_> = t.stalled.iter().filter_map(|st| {
         let p = d.join(format!("queue-{}.txt", st.queue.0));
         std::fs::write(&p, dump_text(st)).ok().map(|()| p)
-    }).collect()
+    }).collect();
+    if let Some(state) = BREADCRUMBS.lock().unwrap().as_ref() {
+        if let Some(memory) = state.memory.upgrade() {
+            let mut text = format!("GFX queue last GPU-completed work id: {}\n", memory.read_u64(0) as u32);
+            for (id, description) in &state.recent {
+                let _ = writeln!(text, "{id} {description}");
+            }
+            let path = d.join("gfx-work-breadcrumbs.txt");
+            if std::fs::write(&path, text).is_ok() { paths.push(path); }
+        }
+    }
+    paths
 }
 
 #[cfg(test)]

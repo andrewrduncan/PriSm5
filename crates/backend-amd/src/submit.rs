@@ -126,6 +126,7 @@ struct Lane {
     failed_from: AtomicU64,
     /// A compute ring (MEC), not the graphics ring.
     mec: bool,
+    breadcrumb: Option<Arc<queue::GpuBuf>>,
 }
 
 /// Reads a guest dword by guest VA (None: unmapped). Set by the runtime.
@@ -175,6 +176,15 @@ impl Queues {
         for (i, &e) in engines.iter().enumerate() {
             let q = Queue::new(dev, QueueId(i as u8), e)?;
             let h = q.handle();
+            let breadcrumb = if i == 0 && matches!(e, Engine::Gfx)
+                && dev.info.gfx.is_some_and(|g| g.is_gfx12())
+                && std::env::var("DS_NATIVE_GFX12_BREADCRUMBS").as_deref() == Ok("1")
+            {
+                let memory = Arc::new(queue::GpuBuf::with(dev, 4096, false, false, true)?);
+                memory.write(0, &[0; 8]);
+                crate::watchdog::register_breadcrumbs(&memory);
+                Some(memory)
+            } else { None };
             lanes.push(Lane {
                 q: Mutex::new(q),
                 h,
@@ -183,6 +193,7 @@ impl Queues {
                 effects: Mutex::new(VecDeque::new()),
                 failed_from: AtomicU64::new(0),
                 mec: matches!(e, Engine::Compute { .. }),
+                breadcrumb,
             });
         }
         let s = Arc::new(Shared {
@@ -415,6 +426,17 @@ impl Queues {
                 },
                 Item::Notify => {}
                 Item::Timestamp { va } => ib.release(*va, None, false, true),
+            }
+            if let Some(memory) = &lane.breadcrumb {
+                let id = match &e.item {
+                    Item::Dispatch(d) | Item::DispatchIndirect { d, .. } =>
+                        Some(crate::watchdog::breadcrumb_dispatch(d.code_va, d.groups)),
+                    Item::Raw(words) if !words.is_empty() => Some(crate::watchdog::breadcrumb_draw(words)),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    ib.release(memory.va, Some(u64::from(id)), false, true);
+                }
             }
             body = true;
             if e.item.effect() {
