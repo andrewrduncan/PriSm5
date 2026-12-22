@@ -380,6 +380,18 @@ pub fn section(b: Backing) -> Section {
     })
 }
 
+/// Translate the importer's section offset and byte length to the memory
+/// manager's half-open section range. A guest VA would miss already-unmapped pins.
+fn backing_pin(section: Section, start: u64, len: u64) -> Option<(Backing, u64, u64)> {
+    let backing = match section.0 {
+        0 => Backing::Direct,
+        1 => Backing::Anonymous,
+        _ => return None,
+    };
+    let end = start.checked_add(len)?;
+    (start < end).then_some((backing, start, end))
+}
+
 impl NativeBackend {
     /// Opens the native backend on the AMD device RADV holds (`render_minor`), with guest memory
     /// `guest` (start, end). Fails with the reason when this host cannot run it: not an admitted
@@ -1487,6 +1499,12 @@ impl Backend for NativeBackend {
         self.table_host_wrote(range.start, range.size);
     }
 
+    fn pinned_backing(&self) -> Vec<(Backing, u64, u64)> {
+        crate::vm::kernel::pinned_ranges().into_iter()
+            .filter_map(|(section, start, len)| backing_pin(section, start, len))
+            .collect()
+    }
+
     fn before_host_access(&self, range: GuestRange) {
         // (R2 00:06 (c): a guest CPU read of bytes a dirty shadow holds newer.)
         self.table_make_current(range.start, range.start.saturating_add(range.size));
@@ -1671,6 +1689,16 @@ impl Backend for NativeBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_pins_describe_section_ranges_after_guest_unmap() {
+        assert_eq!(super::backing_pin(super::Section(0), 0x10000, 0x4000),
+            Some((super::Backing::Direct, 0x10000, 0x14000)));
+        assert_eq!(super::backing_pin(super::Section(1), 0x20000, 0x8000),
+            Some((super::Backing::Anonymous, 0x20000, 0x28000)));
+        assert_eq!(super::backing_pin(super::Section(2), 0, 0x1000), None);
+        assert_eq!(super::backing_pin(super::Section(0), u64::MAX - 1, 2), None);
+    }
+
     use super::*;
 
     #[test]
