@@ -1068,6 +1068,22 @@ impl NativeBackend {
                         into_shadows.push(image);
                         return Some(ColorTarget { va, width, height, layout });
                     }
+                    // (R2 08:24, aliasing: DS_NATIVE_COLOUR_AS_SHADOW=1, a colour target is a shadow
+                    // of its guest surface like any written view, so copies over the same bytes
+                    // follow one owner: overlap write-backs, refreshes, writers. Opt-in, measured.)
+                    if colour_as_shadow()
+                        && let Some(words) = colour_tsharp(base, width, height, bytes, guest.attrib3 >> 14 & 31)
+                    {
+                        match self.array_colour_shadow(words) {
+                            Ok(image) => if let Some(va) = image.linear_colour_va(width, height, bytes) {
+                                super::time("draw: colour target as a shadow", Duration::ZERO);
+                                render_targets.push(base);
+                                into_shadows.push(image);
+                                return Some(ColorTarget { va, width, height, layout });
+                            },
+                            Err(e) => gfx12_state::warn_bringup(format!("colour slot {slot} as a shadow: {e}")),
+                        }
+                    }
                     if self.graphics.gfx12_colours.lock().unwrap().get(&key).is_some_and(|c| !c.rendered) {
                         super::time("draw: colour backing outdated, no shadow", Duration::ZERO);
                     }
@@ -1645,6 +1661,36 @@ s_endpgm
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
     }
+}
+
+/// DS_NATIVE_COLOUR_AS_SHADOW=1: GFX12 colour targets render into shadows (`colour_tsharp`).
+fn colour_as_shadow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_COLOUR_AS_SHADOW").as_deref() == Ok("1"))
+}
+
+/// A GFX12 2D T# over a tiled colour target's guest bytes (`base`, `width` x `height`,
+/// `bytes` a texel, swizzle mode `sw`): one mip, one layer, an integer format of the texel's
+/// size, so the shadow moves its bytes exactly (R2 08:24: the colour target and any other view
+/// of those bytes are one memory). None: linear targets (their pitch is not in the CB) and
+/// sizes with no integer format.
+fn colour_tsharp(base: u64, width: u32, height: u32, bytes: u64, sw: u32) -> Option<[u32; 8]> {
+    let format: u32 = match bytes { 1 => 5, 2 => 11, 4 => 20, 8 => 62, 16 => 75, _ => return None };
+    if sw == 0 || base & 255 != 0 || width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let (w, h) = (width - 1, height - 1);
+    Some([
+        (base >> 8) as u32,
+        (base >> 40) as u32 & 255 | format << 20 | (w & 3) << 30,
+        w >> 2 & 4095 | h << 14,
+        // dst_sel x, y, z, w; one mip; the swizzle mode; a 2D resource.
+        0xfac | sw << 20 | 9 << 28,
+        0,
+        0x0070_0000,
+        0,
+        0,
+    ])
 }
 
 /// A draw's refusal when the display buffers cannot be known (the video port stayed busy).
@@ -2321,6 +2367,25 @@ mod target_tests {
         assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
             dcc_base: 0, info: 0x00040730, attrib3: 0, ..colour
         }), None);
+    }
+
+    /// R2 08:24: the colour target's T# names exactly its guest bytes: base, size, texel bytes
+    /// and swizzle, one 2D mip, so its shadow and any other view of them are one memory.
+    #[test]
+    fn a_colour_target_tsharp_names_its_guest_surface() {
+        use crate::native_images::{GuestTexture, LinearImagePlan};
+        for (bytes, format) in [(4u64, 20u16), (8, 62), (16, 75)] {
+            let words = colour_tsharp(0x38d0f0000, 1280, 720, bytes, 9).unwrap();
+            let t = GuestTexture::decode(words);
+            assert_eq!((t.base(), t.dimensions(), t.format()), (0x38d0f0000, (1280, 720), format));
+            assert_eq!(words[3] >> 20 & 31, 9);
+            let plan = LinearImagePlan::new(crate::device::GfxLevel::Gfx12, t, Some(super::super::native_table::GUEST_PIPES_LOG2)).unwrap();
+            let r = plan.guest_range();
+            assert_eq!(r.start, 0x38d0f0000);
+            assert!(r.end - r.start >= 1280 * 720 * bytes, "covers every texel");
+        }
+        assert!(colour_tsharp(0x38d0f0000, 1280, 720, 8, 0).is_none(), "linear: no pitch");
+        assert!(colour_tsharp(0x38d0f0000, 1280, 720, 3, 9).is_none());
     }
 
     #[test]
