@@ -481,6 +481,7 @@ fixed! {
     sceAudioInClose => 0x8026_0007u32,
     sceAudioInInput => 0x8026_0007u32,
     sceVoiceInit => 0,
+    sceVoiceInitHQ => 0,
     sceVoiceEnd => 0,
     sceVoiceStart => 0,
     sceVoiceStop => 0,
@@ -491,6 +492,10 @@ fixed! {
     sceVoiceGetPortInfo => 0x8082_0001u32,
     sceVoiceReadFromOPort => 0x8082_0001u32,
     sceVoiceWriteToIPort => 0x8082_0001u32,
+    sceVoiceGetPortAttr => 0x8082_0001u32,
+    sceVoiceSetVolume => 0x8082_0001u32,
+    // (Unnamed; NBA 2K27 calls it for a port.)
+    ds_voice_port_call => 0x8082_0001u32,
 }
 
 pub fn register(r: &mut Registry) {
@@ -508,8 +513,9 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceVoice", [
         sceVoiceInit, sceVoiceEnd, sceVoiceStart, sceVoiceStop, sceVoiceCreatePort, sceVoiceDeletePort,
         sceVoiceConnectIPortToOPort, sceVoiceDisconnectIPortFromOPort, sceVoiceGetPortInfo, sceVoiceReadFromOPort,
-        sceVoiceWriteToIPort,
+        sceVoiceWriteToIPort, sceVoiceInitHQ, sceVoiceGetPortAttr, sceVoiceSetVolume,
     ]);
+    r.func_nid("libSceVoice", "udAxvCePkUs", "udAxvCePkUs (unnamed: a port call)", ds_voice_port_call as *const () as u64);
 }
 
 #[cfg(test)]
