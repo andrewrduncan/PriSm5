@@ -210,6 +210,13 @@ fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 
+/// RSRC1's VGPRS field for a program using `vgprs`. One block is the least there is: a depth-only
+/// draw's pixel shader may use none, and a field that wrapped to its maximum asks for more than a
+/// wave can have, so the wave never starts and the draw never ends.
+fn vgpr_blocks(vgprs: u32, wave: u8) -> u32 {
+    (vgprs.max(1) - 1) / if wave == 32 { 8 } else { 4 }
+}
+
 /// The first resolved input of a stage that is not wholly live in the VM: a wave reading unmapped
 /// memory may never end, and the queue then waits for it for good. Null descriptors read nothing;
 /// of an image only the first page is checked (its views may be read through a host copy).
@@ -418,7 +425,7 @@ impl NativeBackend {
         let t_state = Instant::now();
         let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
-        let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
+        let granule = vgpr_blocks;
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
         let stage_user = |(_, rsrc, user): (usize, usize, usize)| {
             let rsrc2 = sh(rsrc + 1);
@@ -799,10 +806,10 @@ s_endpgm
         let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
         let es_count = es_user.len() as u32;
         let es_rsrc2 = ((es_count & 31) << 1) | ((es_count & 32) << 22);
-        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_rsrc2, user: es_user };
+        let es_p = reemit::Program { va: es.va, rsrc1: vgpr_blocks(es.vgprs, 64), rsrc2: es_rsrc2, user: es_user };
         let ps_count = ps_user.len() as u32;
         let ps_rsrc2 = ((ps_count & 31) << 1) | ((ps_count & 32) << 22);
-        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2, user: ps_user };
+        let ps_p = reemit::Program { va: ps.va, rsrc1: vgpr_blocks(ps.vgprs, 64), rsrc2: ps_rsrc2, user: ps_user };
         let n = self.graphics.draws.load(Ordering::Relaxed);
         let first_label = u32::try_from(n + 1).map_err(|_| "GFX12 draw sequence exhausted")?;
         let ctx = PreallocatedPieceContext {
@@ -1621,5 +1628,11 @@ mod stage_plan_tests {
         assert_eq!(check([0; 4], &[]), None);
         assert_eq!(check([0x30_0000, 16 << 16, 0, 0], &[]), None);
         assert_eq!(check([0; 4], &[(0x30_0000, 16)]), Some(("scalar load", 0x30_0000, 16)));
+    }
+
+    #[test]
+    fn a_shader_without_vgprs_still_gets_one_block() {
+        assert_eq!([0, 1, 4, 5, 9].map(|n| vgpr_blocks(n, 64)), [0, 0, 0, 1, 2]);
+        assert_eq!([0, 8, 9].map(|n| vgpr_blocks(n, 32)), [0, 0, 1]);
     }
 }
