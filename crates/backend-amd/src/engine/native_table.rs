@@ -296,6 +296,44 @@ mod hash_tests {
     }
 
     #[test]
+    #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_written_detile_misses_on_cpu_page_change() {
+        use super::{Arc, Device, GuestTexture, LinearImagePlan, NativeImagePool, SeenPages};
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let pool = NativeImagePool::new(dev.clone(), 32 << 20);
+        // 1024x1024 RGBA8 tiled. No edge padding in the guest's layout.
+        let words = [0x0400_0000, 56 << 20 | 3 << 30, 255 | 1023 << 14,
+            9 << 28 | 9 << 20 | 0xfac, 0, 0, 0, 0];
+        let plan = LinearImagePlan::new(dev.info.gfx.unwrap(), GuestTexture::decode(words), Some(4)).unwrap();
+        let range = plan.guest_range();
+        let mut guest = vec![0x21; (range.end - range.start) as usize];
+        let mut image = plan.upload(&dev, &vec![0; guest.len()]).unwrap();
+        let mut seen = SeenPages::default();
+        let hash = fast_hash(&guest);
+        seen.record(range.start, &guest);
+        image.test_gpu_store(&dev, &guest);
+        image.set_pages_seen();
+        let mut roundtrip = vec![0; guest.len()];
+        pool.try_retile(&image, &mut roundtrip, false, |dst, src| dst.copy_from_slice(src)).unwrap().unwrap();
+        assert!(roundtrip == guest);
+
+        // A GPU writer changes every texel. Only guest bytes determine
+        // whether the written shadow is still ahead of the guest.
+        image.test_gpu_store(&dev, &vec![0x37; guest.len()]);
+        let cached = (Arc::new(image), Some(hash));
+        assert!(super::detile_check(&guest, Some(&cached)).1.is_some());
+        guest[4096..8192].fill(0x42);
+        assert!(super::detile_check(&guest, Some(&cached)).1.is_none());
+        let left = pool.try_retile(&cached.0, &mut guest, false, |dst, src| {
+            seen.write_back(range.start, dst, src, 0..0)
+        }).unwrap().unwrap();
+        assert_eq!(left, [range.start + 4096]);
+        assert!(guest[..4096].iter().chain(&guest[8192..]).all(|&b| b == 0x37));
+        assert!(guest[4096..8192].iter().all(|&b| b == 0x42));
+        assert!(dev.new_fault().is_none());
+    }
+
+    #[test]
     fn periodic_detile_check_uses_only_a_matching_full_hash() {
         let mut guest = [3u8; 4097];
         let (hash, first) = super::detile_check::<u32>(&guest, None);
