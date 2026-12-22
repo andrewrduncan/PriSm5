@@ -108,6 +108,10 @@ pub struct Table {
     reclear: Vec<(u64, u64)>,
     // Register pairs cluster on a few pages. Keep positive proofs only.
     unique_pages: [Option<u64>; 16],
+    // Last mapping of each MiB of section backing. A temporary alias may
+    // write bytes without touching the watched VA and disappear between scans.
+    map_serial: u64,
+    backing_maps: HashMap<(Section, u64), u64>,
     stats: Stats,
 }
 
@@ -115,7 +119,7 @@ impl Table {
     /// `chunk`: bytes of section offset space per imported BO (a multiple of PAGE).
     pub fn new(chunk: u64) -> Table {
         assert!(chunk >= PAGE && chunk % PAGE == 0, "chunk must be a multiple of {PAGE}");
-        Table { chunk, unique_pages: [None; 16], ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), reclear: Vec::new(), stats: Stats::default() }
+        Table { chunk, map_serial: 0, backing_maps: HashMap::new(), unique_pages: [None; 16], ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), reclear: Vec::new(), stats: Stats::default() }
     }
 
     pub fn stats(&self) -> Stats {
@@ -199,6 +203,40 @@ impl Table {
         !self.ivs.iter().any(|(&a, iv)| {
             a != base && iv.src.is_some_and(|src| overlaps(src, iv.end - a))
         }) && !self.orphans.iter().any(|old| overlaps(old.src, old.len))
+    }
+
+    /// A serial from the same locked snapshot as the uniqueness proof. Any
+    /// map of these bytes advances it, including a remap at the original VA.
+    pub(crate) fn shadow_generation(&self, va: u64, len: u64) -> Option<u64> {
+        let end = va.checked_add(len)?;
+        if len == 0 || !self.reclear.is_empty() { return None; }
+        let (&base, iv) = self.ivs.range(..=va).next_back()?;
+        let (section, offset) = iv.src?;
+        let start = offset.checked_add(va - base)?;
+        let last = start.checked_add(len - 1)?;
+        // The VM splits even a single mapping at every imported BO boundary.
+        // Require continuous guest and section offsets across those splits.
+        let mut next = base;
+        for (&a, part) in self.ivs.range(base..end) {
+            if a != next || part.state != State::Live
+                || part.src != Some((section, offset.checked_add(a - base)?))
+            {
+                return None;
+            }
+            next = part.end;
+        }
+        if next < end { return None; }
+        let overlaps = |(other, at): (Section, u64), size: u64| other == section && at <= last && start < at.saturating_add(size);
+        if self.ivs.iter().any(|(&a, part)| {
+            (a < base || a >= end) && part.src.is_some_and(|src| overlaps(src, part.end - a))
+        }) || self.orphans.iter().any(|old| overlaps(old.src, old.len)) {
+            return None;
+        }
+        let mut serial = 0;
+        for mb in (start >> 20)..=(last >> 20) {
+            serial = serial.max(*self.backing_maps.get(&(section, mb))?);
+        }
+        Some(serial)
     }
 
     /// Resolves each byte of each span to the live imported BOs that back it.
@@ -331,8 +369,12 @@ impl Table {
     pub fn mapped(&mut self, k: &mut impl Kernel, va: u64, len: u64, src: Option<(Section, u64)>, now: &TicketSet) -> u64 {
         self.unique_pages.fill(None);
         assert!(va % PAGE == 0 && len % PAGE == 0 && len > 0, "unaligned mapping {va:#x}+{len:#x}");
-        if let Some((_, off)) = src {
+        if let Some((section, off)) = src {
             assert!(off % PAGE == 0, "unaligned backing offset {off:#x}");
+            self.map_serial += 1;
+            for mb in (off >> 20)..=((off + len - 1) >> 20) {
+                self.backing_maps.insert((section, mb), self.map_serial);
+            }
         }
         let end = va + len;
         // 1. What is there now: tombstones (and live ranges, which should not be) become orphans.
@@ -722,6 +764,29 @@ mod tests {
         assert!(t.unique_load_source(base, 8));
         t.unmapping(base, PAGE, &now);
         assert!(!t.unique_load_source(base, 8));
+    }
+
+    #[test]
+    fn shadow_stamp_survives_unrelated_maps_but_not_a_short_lived_alias() {
+        let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
+        let base = 0x10_0000_0000;
+        let other = 0x20_0000_0000;
+        let now = TicketSet::EMPTY;
+        t.mapped(&mut k, base, 2 * PAGE, Some((D, (1 << 20) - PAGE)), &now);
+        let old = t.shadow_generation(base, 2 * PAGE).unwrap();
+        t.mapped(&mut k, other, PAGE, Some((D, 3 << 20)), &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), Some(old));
+        t.mapped(&mut k, other + PAGE, PAGE, Some((D, 1 << 20)), &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
+        t.unmapping(other + PAGE, PAGE, &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
+        t.retire(&mut k, &now);
+        assert!(t.shadow_generation(base, 2 * PAGE).unwrap() > old);
+        assert_eq!(t.shadow_generation(base, 3 * PAGE), None);
+        t.mapped(&mut k, base + 2 * PAGE, PAGE, Some((D, 5 * MB)), &now);
+        assert_eq!(t.shadow_generation(base, 3 * PAGE), None);
+        t.unmapping(base + PAGE, PAGE, &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
     }
 
     #[test]
