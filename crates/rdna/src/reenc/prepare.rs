@@ -350,9 +350,7 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
             || i.ext != Ext::None || crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1)
         {
-            // (The instruction's name stays in the skip table, which strips numbers: each kind
-            // of blocker is its own line.)
-            return Err(Refusal(format!("{:#x}: unproved control flow or lane operation in GFX12 passthrough body ({name})", i.pc)));
+            return Err(refuse("unproved control flow or lane operation in GFX12 passthrough body"));
         }
         // EXP has no M0 operand. The shared conservative scalar-read helper
         // covers explicit M0 sources as well as DS and other implicit users.
@@ -954,7 +952,7 @@ mod tests {
         let mut branch = Asm::new();
         branch.sopp("s_branch", 0);
         branch.end();
-        assert!(check(branch).unwrap_err().0.ends_with("passthrough body (s_branch)"), "the blocker is named");
+        assert!(check(branch).is_err());
     }
 
     #[test]
