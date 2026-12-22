@@ -104,7 +104,7 @@ fn out_of_space_census(buf: u64, n: u32, why: &str) {
     let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     let mut a = bottom;
     let mut bad = 0u64;
-    while a + 4 <= up && crate::gpu::cp::guest_readable(a, 4) {
+    while a + 4 <= up && crate::mem::guest_readable(a, 4) {
         let h = unsafe { rd32(a) };
         let size = if h >> 30 == 3 { ((h >> 16) & 0x3FFF) as u64 + 2 } else { 1 };
         let key = if h >> 30 != 3 {

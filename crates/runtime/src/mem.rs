@@ -641,6 +641,18 @@ pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::readable_span_with(a, false, &MEM, &VM_OBSERVER)
 }
 
+/// Whether [a, a+len) lies in the guest's address space.
+pub(crate) fn in_guest_space(a: u64, len: u64) -> bool {
+    a >= GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= GUEST_END)
+}
+
+/// Whether guest memory [a, a+len) is mapped and readable.
+/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
+#[track_caller]
+pub fn guest_readable(a: u64, len: u64) -> bool {
+    in_guest_space(a, len) && readable(a, len)
+}
+
 /// Whether the guest range is accessible.
 #[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {

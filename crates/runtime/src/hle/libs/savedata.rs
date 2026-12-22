@@ -1243,7 +1243,7 @@ sysv! {
                 // (The named focus's name only when the focus is by name: the field is not
                 // meant to be read otherwise.)
                 let named_p = *(items.add(48) as *const u64) as *const u8;
-                let named = if focus != FOCUS_DIRNAME || named_p.is_null() || !crate::gpu::cp::guest_readable(named_p as u64, 32) { String::new() } else { cstr(named_p).to_string() };
+                let named = if focus != FOCUS_DIRNAME || named_p.is_null() || !crate::mem::guest_readable(named_p as u64, 32) { String::new() } else { cstr(named_p).to_string() };
                 let sel = list_focus(&entries, focus, &named);
                 desc.push_str(&format!(" list of {} (focus {focus})", entries.len()));
                 list = Some(SaveList { items: entries, sel, top: (sel + 1).saturating_sub(LIST_ROWS), repeat: None, opened: std::time::Instant::now() });
