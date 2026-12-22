@@ -5930,7 +5930,7 @@ pub const WAVE_SUBGROUPS_MARK: &str = "rdna: subgroups of 64 lanes, each a wave"
 /// module then asks for ([`WAVE_SUBGROUPS_MARK`], [`asks_wave_subgroups`]; a device that cannot
 /// give them runs it in its subgroups of 32 as before, each lane reading its own half).
 pub fn wants_wave_subgroups(code: &[Inst], spec: &Spec) -> bool {
-    if spec.stage != Stage::Fragment || !spec.wave64 || std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() == Some("0") {
+    if spec.stage != Stage::Fragment || !spec.wave64 {
         return false;
     }
     let starts = block_starts(code);
