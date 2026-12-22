@@ -2298,7 +2298,9 @@ pub mod tune {
     /// us of idle a batch start at Castlewall Front, FINDINGS.md 2026-11-11).
     /// 2: the same, but with the main queue idle a group's first batch is
     /// submitted alone at once (the GPU does not wait for the others'
-    /// replay). Live; default 2 since 2026-11-11 (fusion: Castlewall Front
+    /// replay). 3: also send the first alone with one unfinished main
+    /// submission, trading an extra submit for earlier work if replay
+    /// outlasts it. Live; default 2 since 2026-11-11 (fusion: Castlewall Front
     /// x1.027, the swamp x1.010 in-run; mode 2 against 1 x1.004 at
     /// Castlewall Front; the 1-1 walk x1.015-1.019 against none in
     /// alternating boots; FINDINGS.md).
@@ -2307,7 +2309,7 @@ pub mod tune {
         get(SUBMIT_FUSE) != 0
     }
 
-    /// `submit_fuse`'s mode (0, 1, 2).
+    /// `submit_fuse`'s mode (0, 1, 2, 3).
     #[inline]
     pub fn submit_fuse_mode() -> u64 {
         get(SUBMIT_FUSE)

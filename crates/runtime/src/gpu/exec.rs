@@ -6744,6 +6744,28 @@ pub(crate) mod replay_completion {
     }
 }
 
+/// Start the first batch alone so the GPU can run it during replay of
+/// the rest. Mode 3 anticipates the last submission draining during replay.
+/// Count submissions, since one signal may cover many fused batches.
+fn send_first_alone(mode: u64, idle: impl FnOnce() -> bool, unfinished: impl FnOnce() -> usize) -> bool {
+    match mode {
+        2 => idle(),
+        3 => unfinished() <= 1,
+        _ => false,
+    }
+}
+
+#[test]
+fn submit_fuse_first_batch_by_queue_depth() {
+    for depth in 0..=3 {
+        for mode in [0, 1, 4] {
+            assert!(!send_first_alone(mode, || unreachable!(), || unreachable!()));
+        }
+        assert_eq!(send_first_alone(2, || depth == 0, || unreachable!()), depth == 0);
+        assert_eq!(send_first_alone(3, || unreachable!(), || depth), depth <= 1);
+    }
+}
+
 /// Submits batches in sequence order: consecutive ones on the main queue
 /// without a copy-queue part go to Vulkan in one call (`tune
 /// submit_coalesce`: at most that many; the GPU then starts each right
@@ -6801,9 +6823,11 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             i = j;
             continue;
         }
-        // (`submit_fuse` 2: the main queue idle, the group's first batch
-        // goes alone now: the GPU need not wait for the others' replay.)
-        if super::tune::submit_fuse_mode() == 2 && batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
+        if send_first_alone(
+            super::tune::submit_fuse_mode(),
+            || batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed),
+            main_unfinished,
+        ) {
             if let Some(l) = specs[i].1.lists.take() {
                 replay_main(l, specs[i].1.pre.is_some());
             }
