@@ -14,8 +14,8 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 
 | System | Package | Contents |
 | --- | --- | --- |
-| Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`) | `prism5-os.exe`, `prism5.exe`, `README.txt`, `upscalers\` |
-| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
+| Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`; on a release `PriSm5-<version>-windows-x86_64.zip`) | `prism5-os.exe`, `prism5.exe`, `README.txt`, `upscalers\` |
+| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
 | Linux | `PriSm5-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `prism5-os`, `prism5`, `lib/libSDL3.so.0` (found by their `$ORIGIN/lib` rpath), README, LICENSE, notices |
 
 - The scripts take only an allowlist of files and refuse a program that names the build machine's folders (Rust paths remapped, C paths mapped with `-ffile-prefix-map`, debug information moved out and kept in `dist/symbols/`, never packaged).
@@ -25,9 +25,27 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 
 Workflows in `.github/workflows`:
 
-- **`ci.yml`** on every push and pull request, on GitHub's runners only (Windows, Ubuntu 22.04, macOS): builds and tests the app (`crates/os`), `setup-core` and `dsconfig`, and runs the app without a window (`--version`, `--list`, `--check` on an empty folder).
-- **`runtime.yml`** checks that the game compiles for Linux and Windows on every push.
-- **`release.yml`** on a push of a `v*` tag (a lightweight tag), a push to `main`, and by hand: the three packages, the macOS one on the self-hosted Mac mini. Development runs leave the packages as the run's artifacts. A tag builds the player profile (`dist`) with complete notices and makes a **draft** release with the three packages and `SHA256SUMS.txt`; a person checks it and publishes it. A release can also be started by hand: Actions > Release packages > Run workflow, with **tag** `v<version>` (it must match the workspace version in `Cargo.toml`) and **ref** (default `main`).
+- **`ci.yml`** on every push to a branch other than `main` and on pull requests, on GitHub's runners only (Windows, Ubuntu 22.04, macOS): builds and tests the app (`crates/os`), `setup-core`, `dsconfig` and `ps5pkg`, and runs the app without a window (`--version`, `--list`, `--check` on an empty folder).
+- **`runtime.yml`** on every push to a branch other than `main`: the game compiles for Linux and Windows, and the tests of the crates that run without a GPU pass (see "Tests in CI").
+- **`release.yml`** on a push to `main`, on a push of a `v*` tag, and by hand. It runs `ci.yml` and `runtime.yml` on the commit it builds (so `main`'s commits are tested there, once), builds the three packages (the macOS one on the self-hosted Mac mini) and publishes them only when every test passed:
+  - **Developer channel** (push to `main`, or by hand on `main`): version `<Cargo.toml version>-dev.<run number>`, published to the prerelease [`dev`](https://github.com/andrewrduncan/PriSm5/releases/tag/dev) with `dev.json`, the manifest PriSm5 OS updates from (`scripts/ci-publish-dev.sh`, `scripts/ci-manifest.py`). All three systems build on every run (the Mac on the Mac mini's runner, alongside GitHub's); if only the Mac's package fails, the others publish and `dev.json` keeps the last Mac build. The release holds only the packages `dev.json` names: each build replaces the one before.
+  - **Stable channel** (a `v*` tag, or by hand with a tag): the player profile (`dist`) with complete notices, and a **draft** release with the three packages, `SHA256SUMS.txt` and `stable.json`; a person checks it and publishes it, and PriSm5 OS's stable channel then finds it as the latest release. By hand: Actions > Release packages > Run workflow, with **tag** `v<version>` (it must match the workspace version in `Cargo.toml`) and **ref** (default `main`).
+  - Runs on `main` do not stop each other: one builds while the newest push waits, and the pushes in between are skipped. (`main` takes a push every few minutes and a build takes about 15; if each push stopped the running build, the channel would rarely get one.) Branch runs of `ci.yml` and `runtime.yml` do stop: a newer push to the branch replaces the older run.
+
+### Tests in CI
+
+A failing test is never left failing in CI. Each one is fixed the same day, one of:
+
+1. **The code is wrong**: fix the code.
+2. **The test is wrong** (it checks old behaviour, or depends on its machine): fix the test.
+3. **It cannot run on CI's machines** (it needs a GPU, a game's files, a display): mark it
+   `#[ignore = "<why, and where it does run>"]`, e.g. `#[ignore = "GPU: run on the EVO under the GPU lock"]`.
+   `cargo test -- --ignored` runs them where they can.
+4. **It tests nothing useful any more**: delete it.
+
+What a test needs from the machine belongs in CI's setup, not in the test: the translator's
+listing needs libLLVM 22 or 21 (`scripts/ci-llvm-linux.sh`), the game's crates SDL3
+(`scripts/ci-sdl3-linux.sh`).
 
 **The self-hosted Mac and a public repository.** Anyone can open a pull request on a public
 repository, and a workflow that runs it on a self-hosted runner runs their code on that
@@ -38,9 +56,10 @@ machine. So:
   `andrewrduncan/PriSm5` (a fork's copy of the workflow cannot reach the runner either:
   a runner belongs to this repository only).
 - `ci.yml`, which does run pull requests, uses only GitHub's runners.
-- On `main` the Mac builds only when the repository variable `MAC_BUILD_ON_MAIN` is `true`
-  (the Mac mini is also a development machine); tags and runs by hand always build it. The
-  job uses at most 6 parallel compiles and removes its build output afterwards.
+- The Mac builds on every run of `release.yml` (pushes to `main`, tags, by hand); one at a
+  time, as runs on `main` queue. Developer builds are signed and notarized like releases when
+  the Mac mini has its signing keychain. The job uses at most 6 parallel compiles and removes
+  its build output afterwards.
 - Checkouts do not keep the token (`persist-credentials: false`); jobs have read-only
   permissions except the draft release's `contents: write`. No secrets are used.
 - In the repository's Settings > Actions > General, keep **Fork pull request workflows from

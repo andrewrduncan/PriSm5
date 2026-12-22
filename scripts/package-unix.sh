@@ -46,7 +46,11 @@ case "$os" in macos|linux) ;; *) echo "usage: scripts/package-unix.sh macos|linu
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd -- "$root"
-ver="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+# The version: the workspace's, or PRISM5_VERSION when the release workflow sets one (a
+# developer build: 0.3.0-dev.<build>; PRISM5_CHANNEL, PRISM5_BUILD and PRISM5_COMMIT go into
+# PriSm5 OS for its updates, docs/prism5-os.md).
+cargo_ver="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+ver="${PRISM5_VERSION:-$cargo_ver}"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 target_dir="$root/target-package"
 python="$(command -v python3)"
@@ -175,8 +179,8 @@ if [ "$os" = macos ]; then
   <key>CFBundleName</key><string>$name</string>
   <key>CFBundleDisplayName</key><string>$name</string>
   <key>CFBundleIdentifier</key><string>$id</string>
-  <key>CFBundleVersion</key><string>$ver</string>
-  <key>CFBundleShortVersionString</key><string>$ver</string>
+  <key>CFBundleVersion</key><string>${PRISM5_BUILD:-$cargo_ver}</string>
+  <key>CFBundleShortVersionString</key><string>$cargo_ver</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>$exe</string>
   <key>CFBundleIconFile</key><string>PriSm5</string>

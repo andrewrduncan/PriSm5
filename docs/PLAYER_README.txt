@@ -149,7 +149,12 @@ The PriSm5 app
   fullscreen, Display settings (window mode, resolution and refresh rate, upscaler, render
   resolution, frame rate limit, the settings suggested for your PC, Reset settings, and the
   DLSS download), This computer, Shader cache folder (move prepared shaders and logs to another
-  drive), Open logs and Uninstall PriSm5.
+  drive), Updates, Open logs and Uninstall PriSm5.
+- Updates: PriSm5 looks for a newer build of its channel (Developer, every change and the one
+  to use for now; or Stable, the releases) when it starts and every six hours, and shows it on
+  the home screen (Down opens it: Install and restart, What's new, Later). Nothing is installed
+  unless you choose Install, and never while a game runs. The download is checked before it
+  replaces PriSm5's own files; files you added (such as nvngx_dlss.dll) stay.
 - Reset settings puts the PC settings, display choices and key bindings back to their
   defaults. The old files are kept as .bak files.
 

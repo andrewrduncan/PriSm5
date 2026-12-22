@@ -37,7 +37,7 @@ SHIPPED = {'prism5': 'prism5', 'os': 'prism5-os'}
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
 PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'Unicode-3.0',
-              'BSL-1.0')
+              'BSL-1.0', 'CDLA-Permissive-2.0')
 EXT = r'(\.(md|txt))?'
 LICENSE_FILES = {
     'MIT': [rf'licen[cs]e[-_.]?mit{EXT}', rf'mit[-_.]licen[cs]e{EXT}'],
@@ -49,6 +49,8 @@ LICENSE_FILES = {
     'BSD-2-Clause': [rf'licen[cs]e[-_.]?bsd[-_.]?2[-_.]?clause{EXT}'],
     'Unicode-3.0': [rf'licen[cs]e[-_.]?unicode{EXT}'],
     'BSL-1.0': [rf'licen[cs]e[-_.]?(bsl|boost)(-1\.0)?{EXT}'],
+    # (webpki-roots: Mozilla's root certificates, data under the CDLA; its LICENSE.)
+    'CDLA-Permissive-2.0': [],
 }
 # Crates whose license expression joins licenses that all apply: the expression decided on and
 # the crate's files that carry them, all included (a new expression fails, to be decided again).
@@ -60,6 +62,9 @@ BY_HAND = {
     # (MIT chosen for the code; the Unicode data tables Unicode-3.0.)
     'unicode-ident': ('(MIT OR Apache-2.0) AND Unicode-3.0', ['LICENSE-MIT', 'LICENSE-UNICODE']),
     'unicode-properties': ('(MIT OR Apache-2.0) AND Unicode-3.0', ['LICENSE-MIT', 'LICENSE-UNICODE']),
+    # (The updater's TLS crypto: its own code ISC, code from BoringSSL Apache-2.0, a polyfill
+    # from once_cell MIT; LICENSE says which is which.)
+    'ring': ('Apache-2.0 AND ISC', ['LICENSE', 'LICENSE-other-bits', 'LICENSE-BoringSSL', 'src/polyfill/once_cell/LICENSE-MIT']),
     # (MIT chosen for the code, which ships no license file: '@MIT' is the standard text with
     # its authors; the fonts' own licenses are in the fonts section, egui_fonts_notice.)
     'epaint_default_fonts': ('(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0', ['@MIT']),
