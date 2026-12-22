@@ -175,12 +175,86 @@ fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
     assert!(!w.valid(&w.range, 1, 35, Some(27)));
 }
 
+// Residency follows actual submissions, independently of the content
+// check (STALE is u64::MAX) and of CPU-side lookups by refused draws.
+// A submission in generation g protects the image through the boundary
+// at g+1. Two further idle flips are enough to release it at g+3.
+const IDLE_FLIPS: u64 = 2;
+
+// A refused node may leave keeps for the lifetime of the submission.
+// Ranges refer to the append-only list, not to VAs: a later accepted
+// node can still use the same image.
+#[derive(Default)]
+pub(super) struct RefusedKeeps(Vec<std::ops::Range<usize>>);
+
+impl RefusedKeeps {
+    pub(super) fn record(&mut self, start: usize, end: usize) {
+        if start < end { self.0.push(start..end); }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        let next = self.0.partition_point(|r| r.end <= index);
+        self.0.get(next).is_some_and(|r| r.contains(&index))
+    }
+}
+
+#[derive(Default)]
+struct ImageUses(HashMap<u64, u64>);
+
+impl ImageUses {
+    fn submit(&mut self, va: u64, generation: u64, index: usize, refused: &RefusedKeeps) {
+        if !refused.contains(index) { self.0.insert(va, generation); }
+    }
+
+    fn expire(&mut self, generation: u64) {
+        self.0.retain(|_, last| generation.saturating_sub(*last) <= IDLE_FLIPS);
+    }
+
+    // A pending or retiring list, another lookup, or a failed publication
+    // owns a separate Arc. All must keep the cache binding too.
+    fn idle<T>(&self, va: u64, image: &Arc<T>, owners: usize) -> bool {
+        !self.0.contains_key(&va) && Arc::strong_count(image) == owners
+    }
+}
+
+#[test]
+fn submitted_image_outlives_unused_decode_even_when_stale() {
+    let mut uses = ImageUses::default();
+    let decode = Arc::new(1);
+    let output = Arc::new(2);
+    let mut refused = RefusedKeeps::default();
+    refused.record(0, 2);
+    refused.record(3, 3);
+    refused.record(4, 5);
+    uses.submit(1, 10, 0, &refused);
+    uses.submit(2, 10, 1, &refused);
+    uses.submit(2, 10, 2, &refused);
+    uses.expire(11);
+    assert!(uses.idle(1, &decode, 1), "a refused draw did not use the decode");
+    assert!(!uses.idle(2, &output, 1));
+    uses.submit(2, 11, 3, &refused);
+    uses.submit(2, 12, 4, &refused); // refused again, must still expire at 14
+    uses.expire(13);
+    assert!(!uses.idle(2, &output, 1));
+    uses.expire(14);
+    let pending = output.clone();
+    assert!(!uses.idle(2, &output, 1));
+    let dirty = output.clone();
+    assert!(!uses.idle(2, &output, 2), "do not publish across pending use");
+    drop(pending);
+    assert!(uses.idle(2, &output, 2), "cache + dirty may publish");
+    assert!(!uses.idle(2, &output, 1), "failed publication keeps ownership");
+    drop(dirty);
+    assert!(uses.idle(2, &output, 1));
+}
+
 #[derive(Default)]
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
     /// Per exact T#: its shadow, the guest bytes' hash it was uploaded from, and the flip it
     /// was last checked in (checked again once per flip).
     images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
+    uses: ImageUses,
     notes: WriteNotes,
     watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
@@ -376,6 +450,22 @@ impl Spans {
 }
 
 /// The keys of `ranges` that overlap `[start, end)`.
+/// Which lists of `queues` (in submission order) retire now: on each queue, those before its
+/// first one not `done` (asked once each, in order); never a later one past an unfinished one.
+fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut(usize) -> bool) -> Vec<bool> {
+    let mut blocked: Vec<Q> = Vec::new();
+    queues.iter().enumerate().map(|(i, q)| {
+        if blocked.contains(q) {
+            return false;
+        }
+        let finished = done(i);
+        if !finished {
+            blocked.push(*q);
+        }
+        finished
+    }).collect()
+}
+
 /// The newest tier with a writer decides: this list's (`pending`), then running lists (last
 /// is newest), then the dirty shadow. A tier with two different writers is ambiguous: None.
 /// Running lists are ordered only on one queue (MEM 07:20): different writers in lists of
@@ -532,6 +622,25 @@ mod spans_tests {
 
     /// MEM/R2 07:16: the shadow a colour target renders into is the surface's latest writer,
     /// never any image at its base; two writers in the newest tier refuse.
+    /// CODEX 07:23: tickets 10 and 11 of one queue; 10 is not done when asked, then both
+    /// finish before 11 is asked. 11 must not retire ahead of 10 (its writer would turn dirty
+    /// while the older one is still a running list); another queue is not held back.
+    #[test]
+    fn a_queue_retires_its_lists_in_order() {
+        let mut asked = Vec::new();
+        let mut finished = [false, false, true];
+        let retire = super::retire_in_queue_order(&[0u8, 0, 1], |i| {
+            asked.push(i);
+            let r = finished[i];
+            finished = [true; 3]; // 10 and 11 finish right after the first ask
+            r
+        });
+        assert_eq!(retire, vec![false, false, true]);
+        assert_eq!(asked, vec![0, 2], "11 is not asked past an unfinished 10");
+        assert_eq!(super::retire_in_queue_order(&[0u8, 0, 0], |_| true), vec![true; 3]);
+        assert_eq!(super::retire_in_queue_order(&[0u8, 1, 0], |i| i != 1), vec![true, false, true]);
+    }
+
     #[test]
     fn a_colour_target_takes_the_latest_writer_or_none() {
         use std::sync::Arc;
@@ -864,7 +973,7 @@ impl NativeBackend {
         }
     }
 
-    /// A flip: shadows older than the previous flip leave the cache (in-flight users keep them).
+    /// A flip: release unused shadows once their users and dirty writes retire.
     ///
     /// Written shadows go back into the guest's bytes lazily (unless
     /// DS_NATIVE_SHADOW_WRITEBACK=1, every flip): when another view's shadow reads their range,
@@ -877,21 +986,25 @@ impl NativeBackend {
         let flush = {
             let mut t = self.table.lock().unwrap();
             t.generation += 1;
-            // (Views unused for a few flips leave; their in-flight users keep them alive.)
-            let keep_from = t.generation.saturating_sub(4);
-            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
+            let generation = t.generation;
+            t.uses.expire(generation);
             let images = if every_flip {
                 std::mem::take(&mut t.dirty).into_values().collect()
             } else {
-                let mut out = Vec::new();
-                for image in leaving {
+                // A replaced entry can still be dirty without being in
+                // images. Count only the exact cached Arc and dirty owner.
+                let mut leaving = Vec::new();
+                for (image, ..) in t.images.values() {
                     let base = image.guest_range().start;
-                    if t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, &image)) {
-                        t.dirty.remove(&base);
-                        out.push(image);
+                    if t.uses.idle(image.host_va(), image, 2)
+                        && t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, image))
+                    {
+                        leaving.push(base);
                     }
                 }
-                out
+                leaving.extend(t.dirty.iter().filter_map(|(&base, image)|
+                    t.uses.idle(image.host_va(), image, 1).then_some(base)));
+                leaving.into_iter().filter_map(|base| t.dirty.remove(&base)).collect()
             };
             Self::start_writing(&mut t, images)
         };
@@ -900,12 +1013,30 @@ impl NativeBackend {
         self.finish_writing(flush, if every_flip { "retile: flip" } else { "retile: eviction" });
         FOR_CPU.with(|f| f.set(false));
         let mut t = self.table.lock().unwrap();
-        let keep_from = t.generation.saturating_sub(4);
-        t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
-        let TableState { images, watches, .. } = &mut *t;
+        // Recheck after the unlocked publication: another list could
+        // have acquired or submitted an image in the meantime.
+        let TableState { images, watches, uses, .. } = &mut *t;
+        let mut released = Vec::new();
+        images.retain(|_, (image, ..)| {
+            if !uses.idle(image.host_va(), image, 1) { return true; }
+            released.push(image.clone());
+            false
+        });
         watches.retain(|key, _| images.contains_key(key));
+        let bytes: u64 = released.iter().map(|image| image.allocation_size()).sum();
+        let count = released.len();
         if t.tables.len() > 4096 {
             t.tables.clear();
+        }
+        drop(t);
+        // BO destruction can enter the kernel. Do it outside the table lock.
+        if count != 0 {
+            let start = Instant::now();
+            drop(released);
+            super::time("shadow: idle eviction", start.elapsed());
+            if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+                eprintln!("native idle eviction: {count} images, {bytes} bytes");
+            }
         }
     }
 
@@ -1670,7 +1801,7 @@ impl NativeBackend {
         // A written view goes back in the host's own equation, as the same view written in
         // place would leave it: later in-place views of the surface then read it (not refused
         // as guest-tiled XOR). DS_NATIVE_SHADOW_GUEST_RETILE=1 keeps the guest's (A/B).
-        let mut plan = plan;
+        let mut plan = plan.for_writes(written);
         static GUEST_RETILE: OnceLock<bool> = OnceLock::new();
         if written && !self.gfx.is_gfx12() && reenc::host_implements_swizzle_mode(NativeGfx::Gfx11, sw) && (16..=27).contains(&sw)
             && !*GUEST_RETILE.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_GUEST_RETILE").as_deref() == Ok("1"))
@@ -2040,7 +2171,7 @@ impl NativeBackend {
         super::time("shadow: wait for GPU writers", t0.elapsed());
     }
 
-    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>) {
+    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>, refused: &RefusedKeeps) {
         let keeps = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         let writes = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let mut t = self.table.lock().unwrap();
@@ -2048,7 +2179,15 @@ impl NativeBackend {
             t.writers.extend(writes.into_iter().map(|(a, b)| (a, b, ticket)));
         }
         match ticket {
-            Some(ticket) if !keeps.is_empty() => t.retiring.push((ticket, keeps)),
+            Some(ticket) if !keeps.is_empty() => {
+                let generation = t.generation;
+                for (index, keep) in keeps.iter().enumerate() {
+                    if let Keep::Image(image, _) = keep {
+                        t.uses.submit(image.host_va(), generation, index, refused);
+                    }
+                }
+                t.retiring.push((ticket, keeps));
+            }
             Some(_) => {}
             // (A failed submission's work may still run: never free what it may use.)
             None => std::mem::forget(keeps),
@@ -2067,8 +2206,13 @@ impl NativeBackend {
             }
             let retiring = std::mem::take(&mut t.retiring);
             let mut displaced = Vec::new();
-            for (ticket, keeps) in retiring {
-                if !self.queues.done(ticket) {
+            // (CODEX 07:23: completion is asked per ticket while it advances; a later list
+            // of a queue that finished between two asks must not turn dirty before an earlier
+            // one still waiting, or the older writer looks newest. Each queue retires in order.)
+            let queues: Vec<sync::QueueId> = retiring.iter().map(|(ticket, _)| ticket.queue).collect();
+            let retire = retire_in_queue_order(&queues, |i| self.queues.done(retiring[i].0));
+            for ((ticket, keeps), retire) in retiring.into_iter().zip(retire) {
+                if !retire {
                     t.retiring.push((ticket, keeps));
                     continue;
                 }

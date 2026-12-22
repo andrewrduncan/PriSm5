@@ -994,7 +994,7 @@ impl NativeBackend {
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
-    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>) -> Result<Vec<Entry>, String> {
+    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>, refused: &mut native_table::RefusedKeeps) -> Result<Vec<Entry>, String> {
         // Builder::item guarantees strictly increasing indices, including on slices.
         let mut items = list.items().iter().copied().peekable();
         let mut out = Vec::with_capacity(list.work().len());
@@ -1029,6 +1029,7 @@ impl NativeBackend {
             if acquire.is_some() && previous_acquire == acquire { continue; }
             previous_acquire = None;
             let mark = out.len();
+            let keep_start = native_table::PENDING.with(|p| p.borrow().len());
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
             let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
@@ -1083,6 +1084,9 @@ impl NativeBackend {
                 Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
                     out.truncate(mark);
+                    // The VM guard can veto a draw after it has built a
+                    // texture table. Retain its BOs but do not renew its age.
+                    refused.record(keep_start, native_table::PENDING.with(|p| p.borrow().len()));
                     label_audit::skipped(lane, work.node.source.address, &work.node.op);
                     self.skipped.note(&e);
                     if let Some(seq) = item {
@@ -1502,7 +1506,8 @@ impl NativeBackend {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut waits = Vec::new();
-        let entries = self.translate(lane, list, &mut access, before_read, &mut waits)?;
+        let mut refused = native_table::RefusedKeeps::default();
+        let entries = self.translate(lane, list, &mut access, before_read, &mut waits, &mut refused)?;
         if let Some(d) = &mut detail { d.lap("gfx: translate"); }
         if before_read.is_some() {
             // A memory-backed PM4 wait reads the same guest VM as the shader.
@@ -1577,7 +1582,7 @@ impl NativeBackend {
         };
         if let Some(d) = &mut detail { d.lap("gfx: issue"); }
         self.lists.fetch_add(1, Ordering::Relaxed);
-        self.table_submitted(result.as_ref().ok().copied());
+        self.table_submitted(result.as_ref().ok().copied(), &refused);
         if let Some(d) = &mut detail { d.lap("gfx: table submitted"); }
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
