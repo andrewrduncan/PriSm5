@@ -908,6 +908,14 @@ impl NativeBackend {
                 }
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
+                    // Code every GFX12 preparation refuses (its scalar buffer offsets), known from
+                    // its analysed plan on the current words: refused before any descriptor
+                    // snapshot, shadow or table work (CODEX 04:15 rows 1, 4 and 7).
+                    if let Some(pc) = self.scalar_offset_veto(list, index) {
+                        time("dispatch: scalar offset veto", Duration::ZERO);
+                        let code = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+                        return Err(format!("{:#x}: compute program {code:#x}: {pc:#x}: guest scalar buffer layout is unproved (unaligned or register offset)", work.node.source.address));
+                    }
                     let mut sources = Vec::new();
                     let (p, rsrc1, rsrc2, wave, user, id) = if let Some(classify) = before_read.as_mut() {
                         let mut check = |va, size| {
