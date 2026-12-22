@@ -221,13 +221,13 @@ impl SeenPages {
     }
 
     /// Copies `new` over `guest` (at guest address `start`) except the bytes `keep` and the
-    /// pages the CPU has written since they were last seen. Returns how many pages it left.
+    /// pages the CPU has written since they were last seen. Returns the pages it left.
     /// (Edges that are not whole pages, and pages never seen, are copied. Each page is checked
     /// right before its copy, and a page left alone is never written, not even with its own
     /// bytes: the CPU may be writing it now.)
-    fn write_back(&mut self, start: u64, guest: &mut [u8], new: &[u8], keep: std::ops::Range<usize>) -> usize {
+    fn write_back(&mut self, start: u64, guest: &mut [u8], new: &[u8], keep: std::ops::Range<usize>) -> Vec<u64> {
         assert_eq!(guest.len(), new.len());
-        let mut left = 0;
+        let mut left = Vec::new();
         let copy = |guest: &mut [u8], a: usize, b: usize| {
             for (a, b) in [(a, b.min(keep.start)), (a.max(keep.end), b)] {
                 if a < b {
@@ -245,7 +245,7 @@ impl SeenPages {
             // (Pages the host wrote part of differ for that reason: `keep` covers those bytes.)
             let kept = keep.start < end && at < keep.end;
             if !kept && self.0.get(&va).is_some_and(|&seen| seen != lanes_hash(&guest[at..end])) {
-                left += 1;
+                left.push(va);
                 continue;
             }
             copy(guest, at, end);
@@ -273,15 +273,15 @@ mod spans_tests {
         // One pointer stored by the CPU in page 2.
         guest[2 * 4096 + 0xfe0..2 * 4096 + 0xfe8].copy_from_slice(&0x41a8_0000u64.to_le_bytes());
         let reused = guest[2 * 4096..3 * 4096].to_vec();
-        assert_eq!(seen.write_back(start, &mut guest, &[5u8; 4 * 4096], 0..0), 1);
+        assert_eq!(seen.write_back(start, &mut guest, &[5u8; 4 * 4096], 0..0).len(), 1);
         assert!(guest[..2 * 4096].iter().chain(&guest[3 * 4096..]).all(|&b| b == 5));
         assert_eq!(guest[2 * 4096..3 * 4096], reused[..]);
         // Our own write-back is not a CPU write: the next one lands on the other pages.
-        assert_eq!(seen.write_back(start, &mut guest, &[6u8; 4 * 4096], 0..0), 1);
+        assert_eq!(seen.write_back(start, &mut guest, &[6u8; 4 * 4096], 0..0).len(), 1);
         assert!(guest[..2 * 4096].iter().all(|&b| b == 6));
         // Once a new shadow is uploaded from them, the CPU's bytes are the seen ones.
         seen.record(start, &guest);
-        assert_eq!(seen.write_back(start, &mut guest, &[7u8; 4 * 4096], 0..0), 0);
+        assert_eq!(seen.write_back(start, &mut guest, &[7u8; 4 * 4096], 0..0).len(), 0);
         assert!(guest.iter().all(|&b| b == 7));
     }
 
@@ -291,11 +291,11 @@ mod spans_tests {
         let mut guest = vec![1u8; 3 * 4096];
         let mut seen = SeenPages::default();
         seen.record(start, &guest);
-        assert_eq!(seen.write_back(start, &mut guest, &[5u8; 3 * 4096], 0..0), 0);
+        assert_eq!(seen.write_back(start, &mut guest, &[5u8; 3 * 4096], 0..0).len(), 0);
         assert!(guest.iter().all(|&b| b == 5));
         // Smaller than a page.
         let mut small = vec![1u8; 256];
-        assert_eq!(seen.write_back(start, &mut small, &[9u8; 256], 0..0), 0);
+        assert_eq!(seen.write_back(start, &mut small, &[9u8; 256], 0..0).len(), 0);
         assert!(small.iter().all(|&b| b == 9));
     }
 
@@ -348,7 +348,7 @@ mod spans_tests {
         let mut seen = SeenPages::default();
         seen.record(0x1000, &guest);
         guest[100..5000].fill(0xee);
-        assert_eq!(seen.write_back(0x1000, &mut guest, &[0x55; 2 * 4096], 100..5000), 0);
+        assert_eq!(seen.write_back(0x1000, &mut guest, &[0x55; 2 * 4096], 100..5000).len(), 0);
         assert!(guest[..100].iter().chain(&guest[5000..]).all(|&b| b == 0x55) && guest[100..5000].iter().all(|&b| b == 0xee));
     }
 }
@@ -790,9 +790,10 @@ impl NativeBackend {
         for image in partial {
             let r = image.guest_range();
             let keep = (start.max(r.start) - r.start) as usize..(end.min(r.end) - r.start) as usize;
+            let cpu = self.cpu_pages(r.start, r.end);
             self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
                 if let Some(bytes) = bytes {
-                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false) {
+                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref()) {
                         eprintln!("native shadow write-back {:#x}: {e}", r.start);
                     }
                 }
@@ -852,7 +853,7 @@ impl NativeBackend {
 
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
-    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool) -> Result<usize, String> {
+    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>) -> Result<usize, String> {
         // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -864,13 +865,44 @@ impl NativeBackend {
             if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
             Ok::<_, String>(self.seen_pages.lock().unwrap().write_back(range.start, bytes, &new, keep))
         })?;
-        if left != 0 {
+        if !left.is_empty() {
             static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 32 {
-                eprintln!("native shadow write-back {:#x}..{:#x}: {left} pages the guest's CPU has written since stay as they are", range.start, range.end);
+            let who = match cpu {
+                None => String::from("writer not watched"),
+                Some(cpu) => {
+                    let other: Vec<u64> = left.iter().copied().filter(|va| !cpu.contains(va)).collect();
+                    let first = other.first().map_or(String::new(), |va| format!(", first {va:#x}"));
+                    format!("{} by the CPU, {} by no CPU store{first}", left.len() - other.len(), other.len())
+                }
+            };
+            if N.fetch_add(1, Ordering::Relaxed) < 64 {
+                eprintln!("native shadow write-back {:#x}..{:#x}: {} pages changed since the shadow took them stay as they are ({who})", range.start, range.end, left.len());
             }
         }
-        Ok(left)
+        Ok(left.len())
+    }
+
+    /// DS_NATIVE_SEEN_WHO=1 (diagnosis): asks the CPU write watch who changed the pages a
+    /// write-back leaves. A page no CPU store reached was written by the GPU without an
+    /// ordering edge to the shadow. (The watch's scans are shared, so an overlapping one in
+    /// between leaves the question open rather than answered wrongly.)
+    fn watch_pages(&self, start: u64, end: u64) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("DS_NATIVE_SEEN_WHO").as_deref() == Ok("1")) {
+            let token = self.host.shadow_scan(start, end - start, None).map(|(token, _)| token);
+            let mut tokens = self.seen_tokens.lock().unwrap();
+            match token {
+                Some(token) => tokens.insert((start, end), token),
+                None => tokens.remove(&(start, end)),
+            };
+        }
+    }
+
+    /// The pages the CPU has stored to since `watch_pages`; None when that is not known.
+    fn cpu_pages(&self, start: u64, end: u64) -> Option<HashSet<u64>> {
+        let token = self.seen_tokens.lock().unwrap().remove(&(start, end))?;
+        let (_, pages) = self.host.shadow_scan(start, end - start, Some(token))?;
+        Some(pages?.into_iter().map(|va| va & !(SEEN_PAGE as u64 - 1)).collect())
     }
 
     /// The host's own GFX11 swizzle topology (GB_ADDR_CONFIG), when known.
@@ -892,9 +924,12 @@ impl NativeBackend {
         let range = image.guest_range();
         reenc::unmark_shadowed(range.start, range.end);
         let mut written_hash = None;
+        // (Asked before the copy, whose own stores would count as the CPU's; and outside the
+        // guest mapping's guard, which the scan takes itself.)
+        let cpu = self.cpu_pages(range.start, range.end);
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                match self.write_back_over(image, bytes, 0..0, for_cpu) {
+                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref()) {
                     // (With pages left as the CPU wrote them the shadow is not what they hold:
                     // its entry is checked, and taken again, at its next use.)
                     Ok(0) => written_hash = Some(fast_hash(bytes)),
@@ -903,6 +938,7 @@ impl NativeBackend {
                 }
             }
         });
+        self.watch_pages(range.start, range.end);
         // The bytes now follow the equation the shadow retiled with.
         reenc::unmark_host_tiled(range.start, range.end - range.start);
         if let Some(sw) = if for_cpu { image.host_mode() } else { image.written_host_mode() } {
@@ -1057,6 +1093,9 @@ impl NativeBackend {
         // the hash then says whether they are still its.)
         let known = known.filter(|(image, _)| (image.host_mode() == host_now || image.written_host_mode() == host_now)
             && (!written || image.written_host_mode() == plan.written_host_mode()));
+        if written {
+            self.watch_pages(range.start, range.end);
+        }
         let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));

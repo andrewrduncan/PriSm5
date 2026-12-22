@@ -95,6 +95,9 @@ pub trait NativeHost: Send + Sync {
     fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         f(None)
     }
+    /// New watch token and, only with uninterrupted tracking, every dirty
+    /// page since the prior token. An empty list proves the range clean.
+    fn shadow_scan(&self, _va: u64, _len: u64, _token: Option<u64>) -> Option<(u64, Option<Vec<u64>>)> { None }
     /// A copy of guest bytes `[va, va + len)` with unreadable pages (reserved, not yet
     /// committed: partly resident streamed textures) as zeros; None if nothing is readable.
     fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
@@ -286,6 +289,8 @@ pub struct NativeBackend {
     /// The guest pages under written shadows as last seen (its own lock: write-backs run
     /// outside the table's).
     seen_pages: Mutex<native_table::SeenPages>,
+    /// Their CPU write watch tokens by range (DS_NATIVE_SEEN_WHO).
+    seen_tokens: Mutex<HashMap<(u64, u64), u64>>,
     /// Native draws (standalone).
     graphics: draw::Gfx,
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
@@ -482,6 +487,7 @@ impl NativeBackend {
             skipped: Skipped::default(),
             table: Mutex::default(),
             seen_pages: Mutex::default(),
+            seen_tokens: Mutex::default(),
             graphics: draw::Gfx::default(),
             cp_predicates: Mutex::new([cp::Predicate::Off; MAX_QUEUES]),
             submitted_labels: Mutex::default(),
