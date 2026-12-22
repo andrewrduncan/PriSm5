@@ -5,6 +5,9 @@ use super::sce;
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 use parking_lot::{Condvar, Mutex};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 const EQ_MAGIC: u64 = 0x4242_4551_5545_0001;
@@ -146,6 +149,69 @@ pub unsafe fn from_handle<'a>(h: u64) -> Option<&'a Equeue> {
     if q.magic == EQ_MAGIC { Some(q) } else { None }
 }
 
+/// The timers waiting to fire, and each event's current one: an event deleted or added again
+/// leaves its old timer without effect.
+#[derive(Default)]
+struct HrTimers {
+    due: BinaryHeap<Reverse<(Instant, u64, u64, i32)>>,
+    current: HashMap<(u64, i32), u64>,
+    count: u64,
+}
+
+static HR_TIMERS: LazyLock<(Mutex<HrTimers>, Condvar)> = LazyLock::new(|| {
+    let _ = std::thread::Builder::new().name("hrtimers".into()).spawn(hr_timer_thread);
+    Default::default()
+});
+
+fn hr_timer_thread() {
+    let (lock, cv) = &*HR_TIMERS;
+    let mut t = lock.lock();
+    loop {
+        let Some(&Reverse((at, n, h, id))) = t.due.peek() else {
+            cv.wait(&mut t);
+            continue;
+        };
+        if at > Instant::now() {
+            cv.wait_until(&mut t, at);
+            continue;
+        }
+        t.due.pop();
+        if t.current.get(&(h, id)) == Some(&n) {
+            t.current.remove(&(h, id));
+            // (Under the lock: a delete that has returned is not followed by the event.)
+            if let Some(q) = unsafe { from_handle(h) } {
+                q.trigger(id as u64, EVFILT_HRTIMER, Some(1), None);
+            }
+        }
+    }
+}
+
+sysv! {
+    /// A one-shot timer: the event comes once `ts` (seconds, nanoseconds) has passed.
+    fn sceKernelAddHRTimerEvent(h: u64, id: i32, ts: *const [i64; 2], udata: u64) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        if ts.is_null() { return sce(EINVAL); }
+        let [s, ns] = *ts;
+        if s < 0 || !(0..1_000_000_000).contains(&ns) { return sce(EINVAL); }
+        let Some(at) = Instant::now().checked_add(Duration::new(s as u64, ns as u32)) else { return sce(EINVAL) };
+        let (lock, cv) = &*HR_TIMERS;
+        let mut t = lock.lock();
+        q.add(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
+        t.count += 1;
+        let n = t.count;
+        t.current.insert((h, id), n);
+        t.due.push(Reverse((at, n, h, id)));
+        cv.notify_one();
+        0
+    }
+    fn sceKernelDeleteHRTimerEvent(h: u64, id: i32) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        let mut t = HR_TIMERS.0.lock();
+        t.current.remove(&(h, id));
+        if q.remove(id as u64, EVFILT_HRTIMER) { 0 } else { sce(ENOENT) }
+    }
+}
+
 sysv! {
     fn sceKernelCreateEqueue(out: *mut u64, name: *const u8) -> i32 {
         if out.is_null() { return sce(EINVAL); }
@@ -231,6 +297,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    reg!(r, "libkernel", [sceKernelAddHRTimerEvent, sceKernelDeleteHRTimerEvent]);
     reg!(r, "libkernel", [
         sceKernelCreateEqueue, sceKernelDeleteEqueue, sceKernelWaitEqueue, sceKernelAddUserEvent,
         sceKernelAddUserEventEdge, sceKernelTriggerUserEvent, sceKernelDeleteUserEvent, sceKernelGetEventId,
@@ -264,5 +331,33 @@ mod tests {
         assert_eq!(taken(&q), [(3, 30), (1, 10)]);
         assert_eq!(taken(&q), [(4, 42)]);
         assert_eq!(taken(&q), []);
+    }
+}
+
+#[cfg(test)]
+mod hr_timer_tests {
+    use super::*;
+
+    #[test]
+    fn hr_timer_fires_once_and_a_replaced_one_not_at_all() {
+        unsafe {
+            let mut h = 0u64;
+            assert_eq!(sceKernelCreateEqueue(&mut h, c"t".as_ptr() as _), 0);
+            let q = from_handle(h).unwrap();
+            let mut ev = [Kevent::default(); 4];
+            let mut wait = |ms: u64| q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(ms))) as u64 * 100 + ev[0].udata;
+            // Added again: only the second timer counts.
+            assert_eq!(sceKernelAddHRTimerEvent(h, 7, &[0, 5_000_000], 1), 0);
+            assert_eq!(sceKernelAddHRTimerEvent(h, 7, &[0, 60_000_000], 2), 0);
+            assert_eq!(wait(25), 0, "the replaced timer fired");
+            assert_eq!(wait(5000), 102);
+            assert_eq!(wait(10), 2, "fired twice");
+            // Deleted, and refused.
+            assert_eq!(sceKernelAddHRTimerEvent(h, 8, &[0, 5_000_000], 3), 0);
+            assert_eq!(sceKernelDeleteHRTimerEvent(h, 8), 0);
+            assert_eq!(sceKernelDeleteHRTimerEvent(h, 8), sce(ENOENT));
+            assert_eq!(wait(20), 2);
+            assert_eq!(sceKernelAddHRTimerEvent(h, 8, &[0, 1_000_000_000], 0), sce(EINVAL));
+        }
     }
 }
