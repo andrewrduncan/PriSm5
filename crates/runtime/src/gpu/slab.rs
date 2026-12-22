@@ -301,8 +301,8 @@ fn largest_in_hole(slab: u64) -> u64 {
 static HOLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A slab's free room for an image too large to go to one otherwise, video memory having no other:
-/// it costs no new memory. The slab kept ahead (`State::spare`) counts: no other is asked for in its
-/// place until a slab is next made (`want_spare`). A 3840x2160 target of four bytes a texel asks
+/// it costs no new memory. The slab kept ahead (`State::spare`) counts: another is asked for in its
+/// place once there is room (`refill_spare`). A 3840x2160 target of four bytes a texel asks
 /// for 32 MiB, and an eighth of a 16 GB card's 254 MiB slabs is 31.75: with 234 MiB free in one
 /// piece it went to system memory, 2.6 ms of GPU time a frame more in Galactic Racer (2026-12-22).
 fn hole(req: &vk::MemoryRequirements, requires_own: bool) -> Option<Mem> {
@@ -529,12 +529,46 @@ fn add_slab(g: &mut State, memory: ash::vk::DeviceMemory, ty: u32, size: u64, fi
     (i, at)
 }
 
+/// The memory type whose spare slab an image without other video memory took (`from_spare`), + 1,
+/// until another is asked for or an emptied slab takes its place; 0: none.
+static SPARE_OWED: AtomicU64 = AtomicU64::new(0);
+/// [spare slabs taken so, others asked for in their place].
+static SPARES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether there is room for a spare slab of `slab` bytes again: no pressure, and as much left
+/// beside it.
+fn spare_fits(pressure: bool, used: u64, budget: u64, slab: u64) -> bool {
+    !pressure && used.saturating_add(2 * slab) <= budget
+}
+
+/// Has the helper make another spare slab for one an image took, once there is room: without it
+/// the next slab is made by the thread that needs one, in the middle of a frame. `used` of
+/// `budget` bytes of video memory (each check of the image cache, `images::maybe_evict`).
+pub fn refill_spare(pressure: bool, used: u64, budget: u64) {
+    let owed = SPARE_OWED.load(Relaxed);
+    if owed == 0 || !spare_fits(pressure, used, budget, slab_size()) {
+        return;
+    }
+    let ty = (owed - 1) as u32;
+    let mut g = STATE.lock();
+    if g.failing() {
+        return;
+    }
+    SPARE_OWED.store(0, Relaxed);
+    if !g.spare.iter().any(|s| s.0 == ty) {
+        SPARES[1].fetch_add(1, Relaxed);
+        want_spare(&mut g, ty);
+    }
+}
+
 /// Room for `first` bytes in the slab kept ahead of memory type `ty`, put to use (`carve_in`'s
 /// answer).
 fn from_spare(g: &mut State, ty: u32, size: u64, first: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
     let k = g.spare.iter().position(|s| s.0 == ty)?;
     let memory = g.spare.swap_remove(k).1;
     STATS[4].fetch_add(1, Relaxed);
+    SPARES[0].fetch_add(1, Relaxed);
+    SPARE_OWED.store(ty as u64 + 1, Relaxed);
     let (i, at) = add_slab(g, memory, ty, size, first);
     Some((i, memory, at))
 }
@@ -554,7 +588,10 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Optio
 pub fn has_room(size: u64) -> bool {
     let slab = on() && size <= largest_in_hole(slab_size()) && {
         let g = STATE.lock();
-        !g.spare.is_empty() || g.slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size))
+        // (Of the type images are given, `Ctx::memory_type`, whatever types this one could have:
+        // the driver's answer is not known before the image is made.)
+        let ty = ctx().memory_type(u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        g.spare.iter().any(|s| Some(s.0) == ty) || g.slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size))
     };
     slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
 }
@@ -671,7 +708,7 @@ pub fn status() -> String {
     let used: u64 = slabs.iter().map(|s| s.used).sum();
     let hole = slabs.iter().flat_map(|s| s.free.iter().map(|f| f.1)).max().unwrap_or(0);
     format!(
-        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}; out of video memory's floor: [images, bytes, refused] {:?}; larger ones in slabs' free room, video memory having no other: {} ({} MiB)",
+        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}; out of video memory's floor: [images, bytes, refused] {:?}; larger ones in slabs' free room, video memory having no other: {} ({} MiB); spare slabs taken so {}, asked for again {}",
         st[0],
         slabs.len(),
         slab_size() >> 20,
@@ -696,7 +733,9 @@ pub fn status() -> String {
         DEDICATED[1].load(Relaxed),
         IN_FLOOR.each_ref().map(|c| c.load(Relaxed)),
         HOLES[0].load(Relaxed),
-        HOLES[1].load(Relaxed) >> 20
+        HOLES[1].load(Relaxed) >> 20,
+        SPARES[0].load(Relaxed),
+        SPARES[1].load(Relaxed)
     )
 }
 
@@ -744,7 +783,12 @@ mod tests {
         let mut g = State { slabs: vec![None], spare: vec![(3, ash::vk::DeviceMemory::default())], wanted: Vec::new(), helper: false, failed: 0 };
         assert!(from_spare(&mut g, 0, size, layers).is_none(), "another memory type");
         assert_eq!(from_spare(&mut g, 3, size, layers).map(|f| (f.0, f.2)), Some((0, 0)));
-        assert!(g.spare.is_empty() && g.wanted.is_empty(), "no other asked for: the card is full");
+        assert!(g.spare.is_empty() && g.wanted.is_empty(), "no other asked for yet: the card is full");
+        assert_eq!(SPARE_OWED.load(Relaxed), 4, "but once there is room");
+        let budget = 14_325u64 << 20;
+        assert!(!spare_fits(true, 12_000 << 20, budget, size), "under pressure");
+        assert!(!spare_fits(false, 14_000 << 20, budget, size), "nearly full");
+        assert!(spare_fits(false, 12_980 << 20, budget, size));
         assert_eq!(carve_in(&mut g.slabs, 3, 32 << 20, 1 << 16).map(|f| (f.0, f.2)), Some((0, layers)));
         assert!(from_spare(&mut g, 3, size, layers).is_none());
     }

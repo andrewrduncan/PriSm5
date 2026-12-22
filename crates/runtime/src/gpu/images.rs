@@ -4034,6 +4034,8 @@ pub fn maybe_evict() {
         let over = if budget > 0 { raw_used.saturating_sub(budget / 100 * KEEP_UNDER_PCT) } else { 0 };
         hal::trim_image_memory(if under_pressure() { u64::MAX } else { over });
     }
+    #[cfg(gpu_vulkan)]
+    super::slab::refill_spare(under_pressure(), raw_used, budget);
     // (Cold textures parked, their memory purgeable: at most the budget of them kept.)
     if purgeable() {
         if let Some(mut g) = IMAGES.try_lock() {
