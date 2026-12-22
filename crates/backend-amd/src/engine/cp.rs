@@ -15,8 +15,10 @@ pub(super) fn in_list_label(out: &[Entry], wait: guest_gpu::ir::Wait, lane: Queu
     let addr = wait.at.address;
     for e in out.iter().rev() {
         match &e.item {
-            Item::LabelWrite { va, value, wide, .. } if *va == addr && *wide == wait.at.wide => {
-                if !wait.test.satisfied(*value) {
+            Item::LabelWrite { va, value, wide, .. } if (*va == addr && *wide == wait.at.wide) || (*wide && !wait.at.wide && (*va == addr || va.checked_add(4) == Some(addr))) => {
+                // (A 32-bit wait on a half of a 64-bit label: that half's value.)
+                let value = if *wide && !wait.at.wide { if *va == addr { *value & 0xffff_ffff } else { *value >> 32 } } else { *value };
+                if !wait.test.satisfied(value) {
                     return None;
                 }
                 let (reference, mask) = super::narrow(wait.at.wide, wait.test.reference, wait.test.mask)?;
@@ -70,7 +72,15 @@ impl NativeBackend {
         }
         let source = node.source.address;
         let error = |reason| format!("{source:#x}: {reason}");
-        let mapped = |at, bytes| self.queues.vm().gpu_live(at, bytes);
+        let mapped = |at, bytes| {
+            let start = std::time::Instant::now();
+            let live = self.queues.vm().gpu_live(at, bytes);
+            let elapsed = start.elapsed();
+            if elapsed.as_micros() >= 50 {
+                super::time("other: VM checks >=50us (nested)", elapsed);
+            }
+            live
+        };
         let validate = |item: &Item| {
             if item.cp_memory_ranges().all(|(at, bytes)| mapped(at, bytes)) {
                 Ok(())
@@ -376,6 +386,10 @@ mod tests {
             Some(Item::LabelWait { va: 0x5000, reference: 1, writer: Some(w), .. }) => assert_eq!(w.queue, lane),
             other => panic!("{other:?}"),
         }
+        // A 32-bit wait on the high half of a 64-bit label.
+        let wide = [e(Item::LabelWrite { va: 0x4ffc, value: 1 << 32 | 9, wide: true, when: When::EndOfPipe, cpu_visible: false })];
+        assert!(matches!(in_list_label(&wide, wait(1), lane), Some(Item::LabelWait { va: 0x5000, reference: 1, .. })));
+        assert!(in_list_label(&wide, wait(9), lane).is_none());
         // Another value: unproved (the CPU tested it; no poll).
         assert!(in_list_label(&out, wait(2), lane).is_none());
         // No write of it in the list (the release was skipped): unproved, never an unbounded poll.

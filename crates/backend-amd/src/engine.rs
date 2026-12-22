@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod cp;
+mod movie;
 mod submitted_wait;
 mod host_images;
 mod native_table;
@@ -277,7 +278,8 @@ pub struct NativeBackend {
 }
 
 /// Standalone CPU time by node kind (count, total), printed with the skip table.
-static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
+type Timings = std::collections::BTreeMap<&'static str, (u64, Duration)>;
+static TIMES: Mutex<Timings> = Mutex::new(std::collections::BTreeMap::new());
 
 pub(crate) fn time(kind: &'static str, d: Duration) {
     let mut t = TIMES.lock().unwrap();
@@ -525,7 +527,9 @@ impl NativeBackend {
 
     /// A mapping made before the backend existed (the runtime's snapshot at selection).
     pub fn map_existing(&self, start: u64, size: u64, backing: Backing, offset: u64) {
+        let started = Instant::now();
         self.queues.vm().mapped(start, size, Some((section(backing), offset)), || sync::TicketSet::EMPTY);
+        time("VM: initial map", started.elapsed());
     }
 
     fn submitted(&self) -> sync::TicketSet {
@@ -659,7 +663,8 @@ impl NativeBackend {
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
     fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>) -> Result<Vec<Entry>, String> {
-        let items: HashMap<u32, u64> = list.items().iter().copied().collect();
+        // Builder::item guarantees strictly increasing indices, including on slices.
+        let mut items = list.items().iter().copied().peekable();
         let mut out = Vec::with_capacity(list.work().len());
         let mut ordering_writes = Vec::new();
         // Standalone (no Composite caller): a node the engine cannot run is skipped and counted;
@@ -673,7 +678,7 @@ impl NativeBackend {
                 let Op::Wait(condition) = work.node.op else { unreachable!("writer receipt on non-wait node") };
                 waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
             }
-            let item = items.get(&(index as u32)).copied();
+            let item = items.next_if(|&(at, _)| at as usize == index).map(|(_, seq)| seq);
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
@@ -682,7 +687,16 @@ impl NativeBackend {
                 let kind = match &work.node.op {
                     Op::Draw(_) => "draw",
                     Op::Dispatch(_) => "dispatch",
-                    _ => "other node",
+                    Op::Memory(Memory::Dma(_)) => "other: DMA",
+                    Op::Memory(Memory::Write { .. }) => "other: write",
+                    Op::Memory(Memory::Copy { .. }) => "other: copy",
+                    Op::Sync(_) => "other: sync",
+                    Op::Wait(_) => "other: wait",
+                    Op::Release(_) => "other: release",
+                    Op::Frame(_) => "other: frame",
+                    Op::Marker(_) => "other: marker",
+                    Op::Control(_) => "other: control",
+                    _ => "other: misc",
                 };
                 time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
             }
@@ -968,7 +982,11 @@ impl NativeBackend {
         } else {
             let t0 = Instant::now();
             let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, cache, after, cpu_wait);
-            time("queue submit", t0.elapsed());
+            let elapsed = t0.elapsed();
+            time("queue submit", elapsed);
+            if let Some(kind) = light_submit(&entries, &waits, after) {
+                time(kind, elapsed);
+            }
             result
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
@@ -983,7 +1001,10 @@ impl NativeBackend {
         let mut start = 0;
         let mut last = sync::Ticket { queue: lane, seq: 0 };
         let mut dependencies = after.to_vec();
+        let lock_start = Instant::now();
         let mut labels = self.submitted_labels.lock().unwrap();
+        let held_up = lock_start.elapsed();
+        if held_up.as_micros() >= 10 { time("submit: label lock >=10us", held_up); }
         for wait in waits {
             if labels.valid(q, &wait.condition, wait.writer) {
                 let writer = self.ticket(wait.writer).ok_or_else(|| QueueError::Submit("native label writer queue disappeared".into()))?;
@@ -1163,6 +1184,42 @@ fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]
     };
     if SEEN.get_or_init(Default::default).lock().unwrap().insert((at, result.is_ok())) {
         eprintln!("{line}");
+    }
+}
+
+/// Count candidates separately from work that carries ordering dependencies.
+/// The elapsed times are subsets of "queue submit". Barriers still execute.
+fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)]) -> Option<&'static str> {
+    if !waits.is_empty() || !after.is_empty() { return None; }
+    if entries.is_empty() { return Some("submit: empty"); }
+    entries.iter().all(|e| matches!(e.item, Item::Barrier | Item::CpBarrier { .. } | Item::PfpSyncMe))
+        .then_some("submit: barriers only")
+}
+
+/// Only immutable launch words may establish non-overlap. A guest-memory
+/// descriptor could change between this query and actual list translation.
+fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, user: &[u32], code: u64, range: GuestRange) -> bool {
+    if !res.written && !res.atomic { return false; }
+    if res.runtime || res.open || res.picked { return true; }
+    let mut words = [0; 8];
+    let Some(d) = words.get_mut(..res.dwords.len()) else { return true };
+    for (dst, p) in d.iter_mut().zip(&res.dwords) {
+        let Some(value) = word(&mut |_| None, p, user, code) else { return true };
+        *dst = value;
+    }
+    let (base, size) = match res.kind {
+        ResKind::Image if d.len() == 8 => {
+            let Ok(r) = crate::native_images::GuestTexture::decode(words).gfx11_data_range() else { return true };
+            (r.start, r.end - r.start)
+        }
+        _ => match resource_extent(res, Some(d), bounded) {
+            Ok(span) => span,
+            Err(_) => return true,
+        },
+    };
+    match (base.checked_add(size), range.start.checked_add(range.size)) {
+        (Some(end), Some(limit)) => base < limit && range.start < end,
+        _ => true,
     }
 }
 
@@ -1483,14 +1540,20 @@ impl Backend for NativeBackend {
         let Some((b, off)) = ev.backing else { return };
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
+        let started = Instant::now();
         self.queues.vm().mapped(ev.range.start, ev.range.size, Some((section(b), off)), || self.submitted());
+        drop(labels);
+        time("VM: map", started.elapsed());
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
         let r = ev.mapping.range;
+        let started = Instant::now();
         self.queues.vm().unmapping(r.start, r.size, || self.submitted());
+        drop(labels);
+        time("VM: unmap", started.elapsed());
     }
 
     fn host_wrote(&self, range: GuestRange) {
@@ -1531,6 +1594,10 @@ impl Backend for NativeBackend {
         self.submitted_labels.lock().unwrap().host_wrote_pages(pages);
     }
 
+
+    fn movie_sample(&self, playing: bool, flip: u64, us: u64) {
+        movie::sample(playing, flip, us);
+    }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 
@@ -1600,6 +1667,37 @@ impl Backend for NativeBackend {
         let ticket = labels.writer(q, cond, self.queues.completed())?;
         let bytes = if cond.at.wide { 8 } else { 4 };
         self.queues.vm().unaliased(cond.at.address, bytes).then_some(ticket)
+    }
+
+    fn open_load_may_write(&self, list: &WorkList, range: GuestRange) -> bool {
+        // The walk still checks open CP writes and all submitted work separately.
+        // Do not move register reads across interrupts or guest label publication.
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() != Ok("0"))
+            || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
+            matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
+        {
+            return true;
+        }
+        let start = Instant::now();
+        let hazard = list.work().iter().enumerate().any(|(i, work)| {
+            if !matches!(work.node.op, Op::Dispatch(_)) { return false; }
+            let Some(key) = Self::dispatch_key(list, i) else { return true };
+            // Only use already analysed programs with an exact current code match.
+            let Some(info) = self.code.lock().unwrap().plans.get(&key).cloned() else { return true };
+            let Ok(plan) = &info.plan else { return true };
+            if !self.host.program_matches(key.0, &info.words) { return true; }
+            let mut user = [0; 31];
+            let user = &mut user[..((key.2 >> 1) & 31) as usize];
+            for (n, value) in user.iter_mut().enumerate() {
+                *value = list.register(work.state, Bank::Shader, sh::USER_DATA_0 + n);
+            }
+            plan.resources().resources.iter().enumerate().any(|(j, res)| {
+                load_hazard(res, info.bounded_buffers.get(j).copied().unwrap_or(false), user, key.0, range)
+            })
+        }) || !self.queues.vm().unique_load_source(range.start, range.size);
+        time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
+        hazard
     }
 
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
@@ -1880,6 +1978,30 @@ mod access_tests {
             open: false,
             picked: false,
         }
+    }
+
+    #[test]
+    fn light_submits_exclude_dependencies_and_effects() {
+        assert_eq!(light_submit(&[], &[], &[]), Some("submit: empty"));
+        assert_eq!(light_submit(&[], &[], &[(4, 7)]), None);
+        let barrier = Entry { item: Item::Barrier, item_seq: 0 };
+        assert_eq!(light_submit(&[barrier], &[], &[]), Some("submit: barriers only"));
+        assert_eq!(light_submit(&[Entry { item: Item::Notify, item_seq: 12 }], &[], &[]), None);
+    }
+
+    #[test]
+    fn open_load_requires_complete_immutable_disjoint_write_bounds() {
+        let mut image = res(ResKind::Image, false, true);
+        image.dwords = (0..8).map(Prov::User).collect();
+        let mut user = [0x0100_0000, (22 << 20) | 0xc000_0000, 15 | (63 << 14), 9 << 28, 0, 0, 0, 0];
+        let pairs = GuestRange { start: 0x1_0000_4000, size: 8 };
+        assert!(!load_hazard(&image, false, &user, 0, pairs));
+        assert!(load_hazard(&image, false, &user, 0, GuestRange { start: pairs.start - 4, ..pairs }));
+        assert!(load_hazard(&image, false, &user[..7], 0, pairs));
+        user[6] |= 1 << 21;
+        assert!(load_hazard(&image, false, &user, 0, pairs));
+        assert!(load_hazard(&res(ResKind::Global, false, true), false, &[], 0, pairs));
+        assert!(!load_hazard(&res(ResKind::Buffer, true, false), false, &[], 0, pairs));
     }
 
     #[test]

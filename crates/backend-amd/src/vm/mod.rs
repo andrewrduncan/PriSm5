@@ -379,6 +379,10 @@ mod manager {
             self.current().t.gpu_live(va, len)
         }
 
+        pub(crate) fn unique_load_source(&self, va: u64, len: u64) -> bool {
+            self.current().t.unique_load_source(va, len)
+        }
+
         pub(crate) fn unaliased(&self, va: u64, len: u64) -> bool {
             self.current().t.unaliased(va, len)
         }
