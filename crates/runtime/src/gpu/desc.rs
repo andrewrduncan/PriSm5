@@ -105,6 +105,14 @@ impl Tsharp {
         }
     }
 
+    /// Whether the T# has an address an image can be at: not zero, and below the end of guest
+    /// memory. Nothing is ever mapped past it, so such a T# (stale words read as one) reads 0 as
+    /// a null one does: Demon's Souls had one of 11325x10304, 17 layers, at 0xc0640323500, whose
+    /// image of zeros took 10 GiB for the rest of the run (2026-12-22).
+    pub fn has_address(&self) -> bool {
+        self.base != 0 && self.base < crate::mem::GUEST_END
+    }
+
     /// Whether this is a multisampled target's sample map (FORMAT 156 to 168, the FMASK8 to
     /// FMASK64 formats), which says for each sample of a pixel which stored colour it has.
     /// Targets are rendered with one sample here and have no such map in guest memory: read as
@@ -124,6 +132,15 @@ impl Tsharp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_texture_past_guest_memory_has_no_address() {
+        let at = |base: u64| Tsharp::decode(&[(base >> 8) as u32, (base >> 40) as u32 & 0xFF | 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        assert_eq!(at(0xc0640323500).base, 0xc0640323500);
+        for (base, has) in [(0, false), (0x100, true), (0xc0640323500, false), (crate::mem::GUEST_END, false), (crate::mem::GUEST_END - 0x100, true)] {
+            assert_eq!(at(base).has_address(), has, "{base:#x}");
+        }
+    }
+
     #[test]
     fn tsharp_metadata() {
         // A 3840x2160 RGBA16F target read back compressed, and an image without metadata.
