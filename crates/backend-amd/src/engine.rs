@@ -43,6 +43,7 @@ pub(crate) use native_table::reuse_enabled;
 mod table_recipes;
 mod draw;
 mod depth;
+mod page_owner;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
 struct PreparedWait {
