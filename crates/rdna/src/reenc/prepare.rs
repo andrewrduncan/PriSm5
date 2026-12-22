@@ -1216,7 +1216,7 @@ mod tests {
         let check = |branch, dst, narrow: bool| {
             let mut a = Asm::new();
             a.sop1("s_mov_b64", 12, Code(OP_EXEC_LO));
-            a.vopc("v_cmpx_ne_u32", I(4), 5);
+            a.vopc("v_cmpx_lg_u32", I(4), 5);
             a.vop1("v_mov_b32", 4, V(5));
             a.sop2("s_andn2_b64", OP_EXEC_LO, S(12), Code(OP_EXEC_LO));
             a.sopp(branch, if narrow { 2 } else { 1 });
