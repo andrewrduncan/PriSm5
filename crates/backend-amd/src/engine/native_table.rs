@@ -29,6 +29,9 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
+    /// The current node's private colour spans, and the accepted ones of the list.
+    static NODE_PRIVATE: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static LIST_PRIVATE: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 
     /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
     static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -462,7 +465,45 @@ fn node_written_ranges(from: usize) -> Vec<std::ops::Range<u64>> {
 /// A node was refused after it added keeps from `from`: their images stay alive until the list
 /// retires, but none of them is a writer (CODEX 07:33: a refused node never becomes the
 /// latest writer of a surface).
+/// A draw renders a private colour target standing for the guest range `span` (its Access
+/// write, for ordering). The guest's bytes there are not written: the span is no raw write
+/// (MAIN 07:51: the movie's 2D views wrote back a shadow every flip for it, 6.4 ms).
+pub(super) fn private_colour_span(span: (u64, u64)) {
+    NODE_PRIVATE.with(|n| n.borrow_mut().push(span));
+}
+
+/// `writes` without the accepted private colour spans of this list (`private`), one for one.
+fn raw_writes(writes: &[(u64, u64)], private: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut private = private.to_vec();
+    writes.iter().copied().filter(|w| match private.iter().position(|p| p == w) {
+        Some(i) => { private.swap_remove(i); false }
+        None => true,
+    }).collect()
+}
+
+impl NativeBackend {
+    /// The known writes of a list with its accepted private colour spans taken out.
+    pub(super) fn list_raw_writes(writes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        if crate::watchdog::diag_off("private-colour-not-raw") {
+            return writes.to_vec();
+        }
+        LIST_PRIVATE.with(|l| raw_writes(writes, &l.borrow()))
+    }
+}
+
+/// A list starts: no private colour spans yet.
+pub(super) fn start_list_private() {
+    NODE_PRIVATE.with(|n| n.borrow_mut().clear());
+    LIST_PRIVATE.with(|l| l.borrow_mut().clear());
+}
+
+fn commit_node_private() {
+    let spans = NODE_PRIVATE.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    LIST_PRIVATE.with(|l| l.borrow_mut().extend(spans));
+}
+
 pub(super) fn refuse_node_writes(from: usize) {
+    NODE_PRIVATE.with(|n| n.borrow_mut().clear());
     super::draw::refuse_node_rendered();
     super::depth::refuse_node_depth();
     PENDING.with(|p| demote_writers(p.borrow_mut().iter_mut().map(|k| match k {
@@ -637,13 +678,16 @@ fn gpu_retile_reasons_partition_the_existing_total() {
 
 // Publish the new equation before allowing in-place readers again. An
 // absent mapping or failed CPU conversion still belongs to the shadow.
-fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>) -> bool {
+/// `owned`: another writer still holds exactly `range`, which stays shadowed.
+fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>, owned: bool) -> bool {
     if !published { return false; }
     reenc::unmark_host_tiled(range.start, range.end - range.start);
     if let Some(sw) = mode {
         reenc::mark_host_tiled(range.start, sw);
     }
-    reenc::unmark_shadowed(range.start, range.end);
+    if !owned {
+        reenc::unmark_shadowed(range.start, range.end);
+    }
     true
 }
 
@@ -671,6 +715,29 @@ mod spans_tests {
         assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![writers], vec![], None).unwrap(), &a));
         // An accepted B beside A in one list: ambiguous, so no shadow is taken.
         assert!(super::latest_writer::<_, u8>(vec![vec![a.clone(), b.clone()]], vec![], None).is_none());
+    }
+
+    /// MAIN 07:51: a private colour target's span is ordered (Access) but no raw write of the
+    /// guest's bytes, one for one: a real write of the same span still counts, and a refused
+    /// draw's span never takes a real write out.
+    #[test]
+    fn a_private_colour_span_is_no_raw_write() {
+        let (cb, other) = ((0x3815_0000_0u64, 0x10_0000u64), (0x3b36_0000_0u64, 0x1000u64));
+        assert_eq!(super::raw_writes(&[cb, other], &[cb]), vec![other]);
+        assert_eq!(super::raw_writes(&[cb, other, cb], &[cb]), vec![other, cb], "a real write of the same span stays");
+        // CODEX 07:54: the submit filters the shader writes only, then appends CP writes, so a
+        // CP fill of the same span is never taken out.
+        let mut known = super::raw_writes(&[cb], &[cb]);
+        known.push(cb); // a CP fill
+        assert_eq!(known, vec![cb]);
+        super::start_list_private();
+        super::private_colour_span(cb);
+        super::refuse_node_writes(usize::MAX);
+        super::private_colour_span(other);
+        super::commit_node_private();
+        assert_eq!(super::LIST_PRIVATE.with(|l| l.borrow().clone()), vec![other], "only the accepted node's span");
+        super::start_list_private();
+        assert!(super::LIST_PRIVATE.with(|l| l.borrow().is_empty()));
     }
 
     #[test]
@@ -705,6 +772,18 @@ mod spans_tests {
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (1, vec![b.clone()])], None).unwrap(), &b), "one writer");
     }
 
+    /// E-retire (MEM 07:44/07:47): B displaced A at the same [base, end); A's write-back
+    /// publishes, but B still owns the range: it is never unmarked, not even for a moment.
+    #[test]
+    fn publishing_a_displaced_writer_keeps_the_new_one_shadowed() {
+        let (base, end) = (0x7123_0abc_0000u64, 0x7123_0abc_4000u64);
+        reenc::mark_shadowed(base, end); // A, then B over the same range
+        assert!(publish_layout(base..end, true, None, true));
+        assert!(reenc::shadowed(base), "B still owns the range");
+        assert!(publish_layout(base..end, true, None, false));
+        assert!(!reenc::shadowed(base), "B's own publication unmarks it");
+    }
+
     #[test]
     fn rejected_retile_uses_cpu_before_publishing_written_layout() {
         let base = 0x7000_0020_0000;
@@ -718,7 +797,7 @@ mod spans_tests {
             guest.copy_from_slice(&[1, 2, 3, 4]);
             Some(())
         });
-        assert!(publish_layout(base..end, published.is_some(), Some(27)));
+        assert!(publish_layout(base..end, published.is_some(), Some(27), false));
         assert_eq!(guest, [1, 2, 3, 4]);
         assert!(!reenc::shadowed(base) && !reenc::host_tiled(base, 16));
         assert!(reenc::host_tiled(base, 27));
@@ -745,7 +824,7 @@ mod spans_tests {
         reenc::mark_shadowed(base, end);
         for available in [false, false, false, false, true] {
             assert!(retries.worth_a_flush(&key));
-            let published = publish_layout(base..end, available, None);
+            let published = publish_layout(base..end, available, None, false);
             let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots {
                 images: &images, samplers: &samplers, ..Default::default()
             }));
@@ -761,10 +840,10 @@ mod spans_tests {
         let end = base + 4096;
         reenc::mark_shadowed(base, end);
         reenc::mark_host_tiled(base, 16);
-        assert!(!publish_layout(base..end, false, Some(27)));
+        assert!(!publish_layout(base..end, false, Some(27), false));
         assert!(reenc::shadowed(base) && reenc::host_tiled(base, 16));
         assert!(!reenc::host_tiled(base, 27));
-        assert!(publish_layout(base..end, true, Some(27)));
+        assert!(publish_layout(base..end, true, Some(27), false));
         assert!(!reenc::shadowed(base) && reenc::host_tiled(base, 27));
         reenc::unmark_host_tiled(base, 4096);
     }
@@ -1358,6 +1437,7 @@ impl NativeBackend {
         // (Private colour targets the node rendered: newer than the guest's bytes from here.)
         self.commit_node_rendered();
         self.commit_node_depth();
+        commit_node_private();
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
@@ -1725,9 +1805,17 @@ impl NativeBackend {
             }
         });
         let mode = if for_cpu { image.host_mode() } else { image.written_host_mode() };
-        if !publish_layout(range.clone(), written_hash.is_some() || skipped_pages, mode) {
+        // (E-retire, MEM 07:44/07:47: B displaced A at the same [base, end) and still owns
+        // those bytes: A's publication must not unmark them. Decided and published under the
+        // table lock, so B's own publication cannot interleave; the mark is never dropped.)
+        let t = self.table.lock().unwrap();
+        let other_owner = |i: &Arc<NativeImage>| !std::ptr::eq(Arc::as_ptr(i), image) && i.guest_range() == range;
+        let owned = t.dirty.get(&range.start).is_some_and(other_owner)
+            || t.retiring.iter().flat_map(|(_, keeps)| keeps).any(|k| matches!(k, Keep::Image(i, true) if other_owner(i)));
+        if !publish_layout(range.clone(), written_hash.is_some() || skipped_pages, mode, owned) {
             return false;
         }
+        drop(t);
         self.watch_pages(range.start, range.end);
         let mut t = self.table.lock().unwrap();
         // The guest's bytes now hold exactly this shadow: its cache entry takes their hash, so

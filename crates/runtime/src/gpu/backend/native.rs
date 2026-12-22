@@ -106,6 +106,37 @@ fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R
     f(&table)
 }
 
+/// The end of the CPU-readable mapping holding `at` (as `covered` requires of each byte), if any.
+fn readable_end(table: &crate::mem::MappingRead, at: u64) -> Option<u64> {
+    let v = table.find(at)?;
+    (v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0).then(|| v.start + v.size)
+}
+
+/// The words of the program at `code_base` up to its ENDPGM, within `PROGRAM_MAX` bytes, or
+/// None if a word before it is not readable. One mapping lookup per mapping crossed, not per
+/// word (NATIVE 08:0x: the table-ahead watch reads every journaled code base each 250 ms, and a
+/// base holding other data reads all 16 Ki words, each with its own lookup under the lock).
+fn scan_program(code_base: u64, mut readable_end: impl FnMut(u64) -> Option<u64>, read: impl Fn(u64) -> u32) -> Option<Vec<u32>> {
+    let mut words = Vec::new();
+    let mut readable_to = code_base;
+    for i in 0..PROGRAM_MAX / 4 {
+        let at = code_base + 4 * i;
+        while at + 4 > readable_to {
+            let end = readable_end(readable_to.max(at))?;
+            if end <= readable_to.max(at) {
+                return None;
+            }
+            readable_to = end;
+        }
+        let w = read(i);
+        words.push(w);
+        if w == ENDPGM {
+            return Some(words);
+        }
+    }
+    None
+}
+
 /// Whether `[a, a + len)` is all CPU-writable (the table held; `covered` checked).
 fn writable(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
     let end = a + len;
@@ -270,21 +301,9 @@ impl NativeHost for Host {
                     covered(table, code_base, n).then(|| (0..n / 4).map(read).collect())
                 }
                 Some(_) => None,
-                None => {
-                    let mut words = Vec::new();
-                    for i in 0..PROGRAM_MAX / 4 {
-                        if !covered(table, code_base + 4 * i, 4) {
-                            return None;
-                        }
-                        // SAFETY: checked just above, under the table's lock.
-                        let w = read(i);
-                        words.push(w);
-                        if w == ENDPGM {
-                            return Some(words.into());
-                        }
-                    }
-                    None
-                }
+                // SAFETY (`read`): `scan_program` reads a word only inside a readable mapping
+                // `readable_end` found, under the table's lock.
+                None => scan_program(code_base, |at| readable_end(table, at), read).map(Into::into),
             }
         })
     }
@@ -545,5 +564,39 @@ fn native_scanout_bgra_matches_hdr_screenshot() {
     for (a, b) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
         assert!(a[0].abs_diff(b[2]) <= 1 && a[1].abs_diff(b[1]) <= 1 && a[2].abs_diff(b[0]) <= 1);
         assert_eq!(a[3], 255);
+    }
+}
+
+#[cfg(test)]
+mod scan_program_tests {
+    use super::{scan_program, ENDPGM, PROGRAM_MAX};
+
+    /// A program is read up to its ENDPGM with one lookup per mapping crossed, and refused
+    /// where a word before ENDPGM is unreadable, as the per-word check did.
+    #[test]
+    fn a_program_scan_looks_up_each_mapping_once() {
+        let base = 0x1000_0000u64;
+        let lookups = std::cell::Cell::new(0);
+        // Two mappings: [base, base + 0x1000) and [base + 0x1000, base + 0x20000).
+        let maps = |at: u64| {
+            lookups.set(lookups.get() + 1);
+            if (base..base + 0x1000).contains(&at) { Some(base + 0x1000) } else if (base + 0x1000..base + 0x20000).contains(&at) { Some(base + 0x20000) } else { None }
+        };
+        let end_at = 0x1800 / 4;
+        let words = scan_program(base, maps, |i| if i == end_at { ENDPGM } else { 7 }).unwrap();
+        assert_eq!(words.len() as u64, end_at + 1);
+        assert_eq!(lookups.get(), 2);
+        // No ENDPGM: all PROGRAM_MAX bytes read, still two lookups.
+        lookups.set(0);
+        assert!(scan_program(base, maps, |_| 7).is_none());
+        assert_eq!(lookups.get(), 2);
+        // A gap before ENDPGM: refused.
+        let gap = |at: u64| (base..base + 0x1000).contains(&at).then_some(base + 0x1000);
+        assert!(scan_program(base, gap, |i| if i == end_at { ENDPGM } else { 7 }).is_none());
+        // ENDPGM inside the first mapping: read without crossing.
+        assert_eq!(scan_program(base, gap, |i| if i == 3 { ENDPGM } else { 7 }).unwrap().len(), 4);
+        // An unmapped base: nothing read.
+        assert!(scan_program(base, |_| None, |_| unreachable!()).is_none());
+        let _ = PROGRAM_MAX;
     }
 }
