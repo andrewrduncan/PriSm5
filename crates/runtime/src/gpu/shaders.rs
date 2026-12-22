@@ -2111,7 +2111,10 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
         // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
         // its MRT1 export at location 1 where the pipeline blends with source 1.)
-        ps_ctx.push(CB_BLEND0_CONTROL);
+        // (Only where that is on: elsewhere each blend state would prepare the stage again.)
+        if cfg!(gpu_metal) || dual_source_on() {
+            ps_ctx.push(CB_BLEND0_CONTROL);
+        }
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
         let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
@@ -4290,7 +4293,7 @@ const CB_BLEND0_CONTROL: u32 = 0x28780;
 /// program (source 1 = (0, 0, 0, transmittance)), so an input of the fog (its froxel volumes or
 /// the depth it reads) is wrong and is being traced. Until then the passes stay refused, as
 /// before, rather than greying the picture.
-fn dual_source_on() -> bool {
+pub(super) fn dual_source_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() == Some("1"))
 }
