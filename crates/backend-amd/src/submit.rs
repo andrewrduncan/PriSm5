@@ -362,11 +362,11 @@ impl Queues {
         let access_list = spans.map(|spans| s.vm.prepare_access_bo_list(spans, &[], false))
             .transpose().map_err(QueueError::Submit)?;
         let fresh = |gfx12| {
-            let mut ib = Ib::new(gfx12);
+            let mut ib = Ib::for_ring(gfx12, lane.mec);
             ib.acquire_inv();
             ib
         };
-        let mut ib = Ib::new(gfx12);
+        let mut ib = Ib::for_ring(gfx12, lane.mec);
         ib.acquire_cache(cache);
         let mut body = false;
         let mut last: Option<Ticket> = None;
@@ -527,7 +527,7 @@ impl Queues {
         if queue.completed() < queue.submitted() {
             return Err("native compute queue not drained".into());
         }
-        let mut ib = Ib::new(s.dev.info.gfx.is_some_and(|g| g.is_gfx12()));
+        let mut ib = Ib::for_ring(s.dev.info.gfx.is_some_and(|g| g.is_gfx12()), lane.mec);
         ib.acquire_inv();
         ib.dispatch(d);
         ib.release(release_va, Some(1), false, true);
