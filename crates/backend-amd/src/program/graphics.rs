@@ -330,6 +330,33 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
     ])
 }
 
+/// Read the uncompressed depth plane of a private GFX12 64 KiB 2D
+/// allocation. The caller owns the plane, checks its format and dimensions
+/// against the view, and excludes concurrent writes and stencil feedback.
+pub(crate) fn gfx12_private_depth_descriptor(
+    va: u64, size: u64, width: u32, height: u32, format: HostImageFormat, dst_sel: u16,
+) -> Option<[u32; 8]> {
+    // Addr3 GFX12 HwlCalcBlockSize, 64KB_2D, one sample. Even an edge
+    // block must fit entirely in the depth plane before the stencil base.
+    let block_width = match format {
+        HostImageFormat::R32Float => 128,
+        HostImageFormat::R16Unorm => 256,
+        _ => return None,
+    };
+    let blocks = u64::from(width.div_ceil(block_width)) * u64::from(height.div_ceil(128));
+    if va == 0 || va & 0xffff != 0 || blocks > size / 65536 || !matches!(dst_sel, 0x204 | 0x924) {
+        return None;
+    }
+    let mut t = host_image_2d_descriptor(GfxLevel::Gfx12, HostImage2d {
+        va, size, width, height, row_pitch: u64::from(width) * format.texel_bytes(),
+        modifier: 0, format, dst_sel,
+    })?;
+    t[3] |= (3 << 20) | (1 << 25); // 64KB_2D, XWYZ border for a single channel
+    t[5] = 4 << 20; // PERF_MOD
+    t[6] = 1 << 15; // MAX_UNCOMPRESSED_BLOCK_SIZE=256B, no compression
+    Some(t)
+}
+
 /// Stock RADV hardware descriptors for a view and its allocation-base view.
 /// The caller proves they describe the same dedicated, shareable, non-sparse
 /// allocation with no tile XOR or NBC reinterpretation. Each relocation entry
@@ -1114,6 +1141,25 @@ pub fn relocate_gfx12_sampled_radv_linear_colour_view(view: RadvImageView<'_>, m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_depth_reads_the_padded_plane_without_compression() {
+        use HostImageFormat::{R16Unorm, R32Float, R32Uint};
+        let view = gfx12_private_depth_descriptor;
+        let base = 0x1_0000_0000;
+        let size = 20 * 12 * 65536;
+        // Same mode and depth selectors as the calibrated 2560x1440
+        // GFX12 view, with COMPRESSION_EN clear for our own allocation.
+        assert_eq!(view(base, size, 2560, 1440, R32Float, 0x924),
+            Some([0x01000000, 0xc02c0000, 0x0167c27f, 0x92300924, 0, 0x00400000, 0x8000, 0]));
+        assert!(view(base, size - 1, 2560, 1440, R32Float, 0x924).is_none());
+        assert!(view(base + 256, size, 2560, 1440, R32Float, 0x924).is_none());
+        assert!(view(base, 65536, 256, 128, R16Unorm, 0x204).is_some());
+        assert!(view(base, 65536, 257, 128, R16Unorm, 0x204).is_none());
+        assert!(view(base, 65536, 128, 129, R32Float, 0x204).is_none());
+        assert!(view(base, 65536, 128, 128, R32Uint, 0x204).is_none());
+        assert!(view(base, 65536, 128, 128, R32Float, 0xfac).is_none());
+    }
 
     #[test]
     fn descriptor_addresses_are_canonical_48_bit() {
