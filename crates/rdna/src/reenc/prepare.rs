@@ -361,6 +361,9 @@ struct VertexFacts {
     m0_defined: bool,
     full: bool,
     saved: Option<u16>,
+    // One inner EXEC snapshot. It is a subset of the vertex mask, never
+    // sufficient to initialize an entry VGPR or authorize an export.
+    inner: Option<u16>,
 }
 
 impl VertexFacts {
@@ -370,6 +373,7 @@ impl VertexFacts {
             m0_defined: self.m0_defined && other.m0_defined,
             full: self.full && other.full,
             saved: self.saved.filter(|&r| other.saved == Some(r)),
+            inner: self.inner.filter(|&r| other.inner == Some(r)),
         }
     }
 }
@@ -380,7 +384,7 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
     use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
     let mut fallthrough = Some(VertexFacts {
         defined: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
-        m0_defined: false, full: true, saved: None,
+        m0_defined: false, full: true, saved: None, inner: None,
     });
     let mut joins = std::collections::BTreeMap::<u32, VertexFacts>::new();
     let mut exporting = false;
@@ -406,15 +410,24 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         let mov = i.enc == Enc::Sop1 && name == "s_mov_b64";
         let from_saved = facts.saved == Some(i.ssrc0());
         let restore = mov && i.sdst() == OP_EXEC_LO && from_saved;
+        let inner_restore = mov && i.sdst() == OP_EXEC_LO && facts.inner == Some(i.ssrc0());
+        let pair = i.sdst() <= crate::OP_VCC_LO && i.sdst() % 2 == 0;
+        // AND_SAVEEXEC stores the old mask before intersecting it. A
+        // nested save must leave the full snapshot intact for later export.
+        let save_and = i.enc == Enc::Sop1 && name == "s_and_saveexec_b64" && pair
+            && (facts.full || facts.saved.is_some_and(|r| r != i.sdst()));
+        let intersect = i.enc == Enc::Sop2 && name == "s_and_b64" && i.sdst() == OP_EXEC_LO
+            && (i.ssrc0() == OP_EXEC_LO || i.ssrc1() == OP_EXEC_LO);
         let complement = i.enc == Enc::Sop2 && name == "s_andn2_b64" && i.sdst() == OP_EXEC_LO
             && from_saved && i.ssrc1() == OP_EXEC_LO;
         let narrow = name.starts_with("v_cmpx") && matches!(i.enc, Enc::Vopc | Enc::Vop3);
+        let restrict = narrow || save_and || intersect || complement || inner_restore;
         let writes_exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1);
         if crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
             || name.contains("setreg") || name.contains("movrel")
             || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
-            || i.ext != Ext::None || (writes_exec && !restore && !complement && !narrow)
-            || (exporting && (writes_exec || narrow)) || (narrow && facts.saved.is_none())
+            || i.ext != Ext::None || (writes_exec && !restore && !restrict)
+            || (exporting && (writes_exec || restrict)) || (restrict && !save_and && facts.saved.is_none())
         {
             let modifier = match i.ext {
                 Ext::None => "",
@@ -435,15 +448,23 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         if facts.saved.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
             facts.saved = None;
         }
+        if facts.inner.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
+            facts.inner = None;
+        }
+        if save_and {
+            if facts.full {
+                facts.saved = Some(i.sdst());
+            } else {
+                facts.inner = Some(i.sdst());
+            }
+        }
         // Programs can move the snapshot through VCC between two guarded
         // regions. Follow only exact pair copies. The old copy is forgotten
         // and any subsequent write to either half invalidates the new one.
-        if mov && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO)
-            && i.sdst() <= crate::OP_VCC_LO && i.sdst() % 2 == 0
-        {
+        if mov && pair && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO) {
             facts.saved = Some(i.sdst());
         }
-        if narrow || complement || restore {
+        if restrict || restore {
             facts.full = restore;
         }
         // EXP has no M0 operand. The shared conservative scalar-read helper
@@ -1123,6 +1144,39 @@ mod tests {
             let body = crate::decode_words(&a.words()).unwrap();
             assert_eq!(prove_gfx12_passthrough_body(&body, Gfx12InstanceInput::Unused).is_ok(), !clobber);
         }
+    }
+
+    #[test]
+    fn gfx12_nested_and_saveexec_needs_both_intact_masks() {
+        use crate::{OP_EXEC_LO, OP_VCC_LO, asm::{Asm, Src::{Code, I, S, V}}};
+        let check = |clobber: Option<u16>, restore: bool, read_inner: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_and_saveexec_b64", 48, S(28));
+            a.sopp("s_cbranch_execz", 4 + u16::from(clobber.is_some()));
+            a.sop1("s_and_saveexec_b64", OP_VCC_LO, Code(OP_VCC_LO));
+            a.sopp("s_cbranch_execz", 1);
+            a.vop1("v_mov_b32", 1, V(5));
+            if let Some(r) = clobber {
+                a.sop1("s_mov_b32", r, I(0));
+            }
+            a.sop1("s_mov_b64", OP_EXEC_LO, Code(OP_VCC_LO));
+            a.sop2("s_andn2_b64", OP_EXEC_LO, S(48), Code(OP_EXEC_LO));
+            a.sop2("s_and_b64", OP_EXEC_LO, S(28), Code(OP_EXEC_LO));
+            if restore {
+                a.sop1("s_mov_b64", OP_EXEC_LO, S(48));
+            }
+            if read_inner {
+                a.vop1("v_mov_b32", 9, V(1));
+            }
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(None, true, false).unwrap();
+        for r in [48, 49, OP_VCC_LO, OP_VCC_LO + 1] {
+            assert!(check(Some(r), true, false).is_err());
+        }
+        assert!(check(None, false, false).is_err());
+        assert!(check(None, true, true).unwrap_err().0.contains("entry v1"));
     }
 
     #[test]
