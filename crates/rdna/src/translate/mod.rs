@@ -883,6 +883,9 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::bvh::arith_paths`] on: the one bit that counts in a set not given too, so that
+    /// 4096 against 0 compares it alone.
+    pub const WALK_PATHS: u32 = 4096;
 }
 
 thread_local! {
@@ -962,6 +965,15 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Whether programs that test rays in arithmetic take the walk paths ([`bvh::arith_paths`]): with
+/// [`tr_set::WALK_PATHS`] in the set in force, given or not; not in a given set without it;
+/// otherwise `DS_RT_PATHS_ARITH=1`.
+pub(crate) fn walk_paths_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let s = tr_set_now();
+    s & tr_set::WALK_PATHS != 0 || (s & tr_set::GIVEN == 0 && *ENV.get_or_init(|| std::env::var("DS_RT_PATHS_ARITH").ok().as_deref() == Some("1")))
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -10680,6 +10692,16 @@ pub(crate) mod tests {
         assert_eq!(walk_arith, walk_hw);
         assert!(walk_arith > plain, "{walk_arith} {plain}");
         assert_eq!(walk_off, plain, "switched off, as a program without rays");
+        // The live switch: tr_set 4096 alone turns them on, a given set without the bit off.
+        bvh::ARITH_PATHS.set(None);
+        let alone = Spec { tr_set: tr_set::WALK_PATHS, ..cs_spec([32, 1, 1]) };
+        let given_off = Spec { tr_set: tr_set::GIVEN, ..cs_spec([32, 1, 1]) };
+        let given_on = Spec { tr_set: tr_set::GIVEN | tr_set::WALK_PATHS, ..cs_spec([32, 1, 1]) };
+        let walk_of = |spec: &Spec| branches(&[&flat, &scratch, &bvh], spec) - branches(&[&scratch, &bvh], spec);
+        assert_eq!(walk_of(&alone), walk_hw);
+        assert_eq!(walk_of(&given_on), walk_hw);
+        assert_eq!(walk_of(&given_off), plain);
+        assert_ne!(key(&alone), key(&Spec { tr_set: 0, ..cs_spec([32, 1, 1]) }));
     }
 
     /// Reads of leaf lists are the 64-bit loads without an offset between a loop's start and end

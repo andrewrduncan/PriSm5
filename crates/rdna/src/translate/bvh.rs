@@ -53,15 +53,15 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
-/// The [`paths`] of programs that test rays in arithmetic: none, or with `DS_RT_PATHS_ARITH=1`
-/// those of 1 and 2 (off until its timing is settled).
+/// The [`paths`] of programs that test rays in arithmetic: none, or those of 1 and 2 where
+/// [`super::walk_paths_on`] (`DS_RT_PATHS_ARITH=1`, or `tune tr_set 4096` live; off until its
+/// timing is settled).
 pub(crate) fn arith_paths() -> u32 {
     #[cfg(test)]
     if let Some(p) = ARITH_PATHS.get() {
         return p;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("DS_RT_PATHS_ARITH").ok().as_deref() == Some("1")) { paths() & 3 } else { 0 }
+    if super::walk_paths_on() { paths() & 3 } else { 0 }
 }
 
 #[cfg(test)]

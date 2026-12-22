@@ -4057,7 +4057,9 @@ fn tr_set_in_force() -> u32 {
     let asked = super::tune::tr_set();
     let mut set = asked;
     if set & bit::GIVEN == 0 {
-        return 0;
+        // (Ray walks' paths stand alone: `tr_set 4096` against 0 compares them, everything else
+        // as the environment says, `rdna::translate::walk_paths_on`.)
+        return set & bit::WALK_PATHS;
     }
     if !rdna::translate::has_fixed_addresses() {
         set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
