@@ -958,14 +958,14 @@ impl NativeBackend {
         }
         before(&access)?;
         // (Known GPU writes, ordered against the native shadows of those bytes.)
+        // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
         let mut known_writes = access.writes.clone().unwrap_or_default();
-        known_writes.extend(entries.iter().filter_map(|entry| match &entry.item {
-            Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
-            _ => None,
-        }));
+        known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
         self.table_before_writes(&known_writes);
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
-        let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().map(|&(va, n)| (va, va.saturating_add(n))).collect();
+        let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
+            .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
+            .map(|(va, n)| (va, va.saturating_add(n))).collect();
         self.table_make_current_all(&reads);
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
         let result = if before_read.is_some() {
