@@ -48,9 +48,9 @@ pub fn start() {
                     format!("{f:.4}\tTranslating the game's code for this computer (first start only{again})\n")
                 }
             }
-            LOADING_CODE => "-1\tLoading the game's translated code\n".into(),
-            STARTING => "-1\tStarting the game\n".into(),
-            _ => "-1\tLoading the game\n".into(),
+            LOADING_CODE => "-1\tLoading the game's translated code\n".to_string(),
+            STARTING => "-1\tStarting the game\n".to_string(),
+            _ => "-1\tLoading the game\n".to_string(),
         };
         write(&line);
         std::thread::sleep(std::time::Duration::from_millis(250));
