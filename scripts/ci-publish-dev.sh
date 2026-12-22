@@ -42,7 +42,11 @@ gh release upload "$rel" dev.json --repo "$repo" --clobber
 # The tag and the release's text follow the newest build the manifest names.
 top_build="$(python3 -c 'import json; print(json.load(open("dev.json"))["build"])')"
 if [ "$top_build" = "$BUILD" ]; then
-  gh api -X PATCH "repos/$repo/git/refs/tags/$rel" -f sha="$SHA" -F force=true >/dev/null
+  # (The run's token may not move a ref onto a commit that changed a workflow file: then the
+  # tag stays, with a warning; the manifest and the text below name the build's commit.)
+  if ! gh api -X PATCH "repos/$repo/git/refs/tags/$rel" -f sha="$SHA" -F force=true >/dev/null; then
+    echo "::warning::the tag $rel was not moved to ${SHA:0:8} (a workflow file changed since it was set?)"
+  fi
   {
     echo "Developer build **$VERSION** from \`${SHA:0:8}\` ($(date -u '+%Y-%m-%d %H:%M UTC'))."
     echo
