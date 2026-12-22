@@ -377,10 +377,15 @@ struct ShaderWrites {
 }
 
 impl ShaderWrites {
-    fn note(&mut self, writes: Option<&[(u64, u64)]>, access: &Access) {
+    fn note(&mut self, writes: Option<&[(u64, u64)]>, access: &Access, shadow_count: usize) {
         if let Some(ranges) = writes {
-            for r in ranges {
+            // launch_writes appends shadow destinations for command-read
+            // ordering. Those stores target the host image, not its guest
+            // backing. Flushing that image before each store loses lazy reuse.
+            let direct = ranges.len() - shadow_count;
+            for (index, r) in ranges.iter().enumerate() {
                 if !self.known.contains(r) { self.known.push(*r); }
+                if index < direct { self.access.push(*r); }
             }
         } else {
             self.unbounded = true;
@@ -391,8 +396,8 @@ impl ShaderWrites {
     }
 
     fn texture_ranges(&self, access: &Access) -> Vec<(u64, u64)> {
-        let mut ranges = access.writes.clone().unwrap_or_else(|| self.access.clone());
-        for r in &self.known {
+        let mut ranges = access.writes.clone().unwrap_or_default();
+        for r in &self.access {
             if !ranges.contains(r) { ranges.push(*r); }
         }
         ranges
@@ -408,8 +413,8 @@ fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
     Some(all)
 }
 
-fn note_shader_writes(writes: Option<&[(u64, u64)]>, access: &Access) {
-    SHADER_WRITES.with(|w| w.borrow_mut().note(writes, access));
+fn note_shader_writes(writes: Option<&[(u64, u64)]>, access: &Access, shadow_count: usize) {
+    SHADER_WRITES.with(|w| w.borrow_mut().note(writes, access, shadow_count));
 }
 
 pub(crate) fn time(kind: &'static str, d: Duration) {
@@ -972,9 +977,9 @@ impl NativeBackend {
                                 let item = self.table_dispatch(list, index, &writes_so_far(out), inputs);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
-                                    Ok((item, table_access, writes)) => {
+                                    Ok((item, table_access, writes, shadow_count)) => {
                                         access.add(&table_access);
-                                        note_shader_writes(writes.as_deref(), &table_access);
+                                        note_shader_writes(writes.as_deref(), &table_access, shadow_count);
                                         out.push(entry(item));
                                         self.dispatches.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
@@ -1015,7 +1020,7 @@ impl NativeBackend {
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
                             &mut |va| self.settled_word(va, &before))
                     });
-                    note_shader_writes(writes.as_deref(), &p.access);
+                    note_shader_writes(writes.as_deref(), &p.access, 0);
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
@@ -1051,7 +1056,7 @@ impl NativeBackend {
                     if known.is_none() {
                         time("writes unknown: draw", Duration::ZERO);
                     }
-                    note_shader_writes(known, &writes);
+                    note_shader_writes(known, &writes, 0);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),

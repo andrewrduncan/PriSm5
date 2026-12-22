@@ -238,10 +238,12 @@ fn mixed_gpu_writer_and_repeated_cpu_slice_updates_require_a_new_baseline() {
     let raw_store = (range.start, half as u64);
     let mut list = ShaderWrites::default();
     let raw = Access { reads: Some(vec![]), writes: Some(vec![raw_store]) };
-    list.note(Some(&[raw_store]), &raw);
-    list.note(None, &Access::default());
+    list.note(Some(&[raw_store]), &raw, 0);
+    list.note(None, &Access::default(), 0);
     let after = (range.end + 4096, 4);
-    list.note(Some(&[after]), &Access::default());
+    let shadow = (range.end + 8192, 4096);
+    list.note(Some(&[after, shadow]), &Access::default(), 1);
+    assert!(list.known.contains(&shadow));
     let mut access = raw;
     access.add(&Access::default());
     assert!(access.writes.is_none());
@@ -745,7 +747,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>, usize), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -869,6 +871,9 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
+        let shadow_count = if resources.iter().any(|r| r.kind == ResKind::Image && (r.written || r.atomic)) {
+            shadows.as_ref().map_or(0, Vec::len)
+        } else { 0 };
         let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
             &mut |va| self.settled_word(va, before));
         if let Some(args) = args {
@@ -877,7 +882,7 @@ impl NativeBackend {
         Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        }, access, writes))
+        }, access, writes, shadow_count))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
