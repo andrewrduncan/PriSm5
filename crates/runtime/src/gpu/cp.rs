@@ -1033,6 +1033,14 @@ fn past_backoff_note(a: u64, dropped: bool) {
 static PAST_CONFLICTS: parking_lot::Mutex<Option<HashMap<u64, Vec<PastConflict>>>> = parking_lot::Mutex::new(None);
 const PAST_CONFLICTS_MAX: usize = 16;
 
+/// `DS_LIST_SKIP` (a measurement, never to land): the lists of over 16 KiB the graphics queue
+/// branches to (built by GPU work) are left out: 1 after waiting for them as always, 2 without the
+/// wait. Both leave out the same work, so between them only the wait differs.
+fn list_skip() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_LIST_SKIP").ok().and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0))
+}
+
 /// `DS_LIST_DUMP` and `DS_LIST_DUMP_FROM` (`Cp::list_dump_before`).
 fn list_dump() -> Option<(&'static str, u64)> {
     static D: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
@@ -8512,8 +8520,18 @@ impl Cp {
                 }
             }
             let (target, size) = if pass { b.then } else { b.otherwise };
-            if target != 0 && size != 0 {
+            let skip = if self.main_gfx && size >= 4096 && target != 0 { list_skip() } else { 0 };
+            if target != 0 && size != 0 && skip != 2 {
                 self.sync_reads(&[(target, size as u64 * 4)]);
+            }
+            if skip != 0 {
+                // (The list's last packet jumps back to the dword after this one.)
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 3 || n % 500 == 0 {
+                    crate::warn!("gpu[{}]: DS_LIST_SKIP={skip}: list {n} left out ({target:#x} of {size} dwords, flip {}): the picture is wrong", self.name, super::FRAMES.load(Ordering::Relaxed));
+                }
+                return Flow::Next;
             }
             self.list_dump_before(at, target, size);
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
