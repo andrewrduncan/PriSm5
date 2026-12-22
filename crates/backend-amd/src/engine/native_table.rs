@@ -368,13 +368,14 @@ impl NativeBackend {
     pub(super) fn table_flip(&self) {
         static EVERY_FLIP: OnceLock<bool> = OnceLock::new();
         let every_flip = *EVERY_FLIP.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WRITEBACK").as_deref() == Ok("1"));
-        let flush: Vec<Arc<NativeImage>> = {
+        // (Registered as being written in the same lock: a reader of these bytes waits for them.)
+        let flush = {
             let mut t = self.table.lock().unwrap();
             t.generation += 1;
             // (Views unused for a few flips leave; their in-flight users keep them alive.)
             let keep_from = t.generation.saturating_sub(4);
             let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
-            if every_flip {
+            let images = if every_flip {
                 std::mem::take(&mut t.dirty).into_values().collect()
             } else {
                 let mut out = Vec::new();
@@ -386,11 +387,10 @@ impl NativeBackend {
                     }
                 }
                 out
-            }
+            };
+            Self::start_writing(&mut t, images)
         };
-        for image in flush {
-            self.write_back(&image, if every_flip { "flip" } else { "evicted" });
-        }
+        self.finish_writing(flush, if every_flip { "flip" } else { "evicted" });
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
@@ -751,7 +751,25 @@ impl NativeBackend {
         reenc::unmark_host_tiled(range.start, range.end - range.start);
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                if let Err(e) = image.write_back_all(bytes) {
+                // DIAGNOSTIC (R2, never land): the guest allocator's slab trailers (a pointer at
+                // each MiB + 0x7ffe0) before and after the copy.
+                let trailers = |bytes: &[u8]| -> Vec<(u64, u64)> {
+                    let first = (range.start + 0xf_ffff - 0x7_ffe0).div_euclid(1 << 20) * (1 << 20) + 0x7_ffe0;
+                    (first..range.end.saturating_sub(8)).step_by(1 << 20).filter(|&a| a >= range.start).map(|a| {
+                        let at = (a - range.start) as usize;
+                        (a, u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()))
+                    }).collect()
+                };
+                let before = trailers(bytes);
+                let done = image.write_back_all(bytes);
+                let after = trailers(bytes);
+                let live = before.iter().filter(|b| (0x1_0000_0000..0x10_0000_0000).contains(&b.1)).count();
+                let lost: Vec<_> = before.iter().zip(&after).filter(|(b, a)| (0x1_0000_0000..0x10_0000_0000).contains(&b.1) && b.1 != a.1).take(12).collect();
+                if range.end - range.start >= 1 << 20 && (why == "evicted" || live != 0) {
+                    eprintln!("R2DIAG write-back {:#x}..{:#x} {why} gen {}: {} trailers, {live} pointers before, overwritten {lost:x?}",
+                        range.start, range.end, self.table.lock().unwrap().generation, before.len());
+                }
+                if let Err(e) = done {
                     eprintln!("native shadow write-back {:#x}: {e}", range.start);
                 } else if self.gfx.is_gfx12() && bytes.len() > 1 << 20
                     && matches!((image.descriptor()[1] >> 17) & 255, 1 | 14)
