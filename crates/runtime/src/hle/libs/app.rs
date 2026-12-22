@@ -119,9 +119,33 @@ fn playgo_chunks() -> &'static [u16] {
         if ids.is_empty() {
             ids.push(0);
         }
+        // (Test runs, MAIN 09:29Z: `DS_PLAYGO_CHUNKS=N` reports only the first N chunks as defined,
+        // the rest as not installed yet: a title then offers only what its first part holds.)
+        if let Some(n) = std::env::var("DS_PLAYGO_CHUNKS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            limit_chunks(&mut ids, n);
+            crate::info!("PlayGo: DS_PLAYGO_CHUNKS={n}: only the first {} chunk(s) reported defined", ids.len());
+        }
         crate::info!("PlayGo: {} chunk definition(s) (ids {}..={}), all reported installed (local)", ids.len(), ids[0], ids[ids.len() - 1]);
         ids
     })
+}
+
+/// The first `n` of `ids` (sorted), never none: chunk 0 holds the title's start.
+fn limit_chunks(ids: &mut Vec<u16>, n: usize) {
+    ids.truncate(n.max(1));
+}
+
+#[test]
+fn a_chunk_limit_keeps_the_first_chunks_and_never_none() {
+    let mut ids: Vec<u16> = (0..15).collect();
+    limit_chunks(&mut ids, 1);
+    assert_eq!(ids, [0]);
+    let mut ids: Vec<u16> = (0..15).collect();
+    limit_chunks(&mut ids, 0);
+    assert_eq!(ids, [0]);
+    let mut ids: Vec<u16> = (0..3).collect();
+    limit_chunks(&mut ids, 9);
+    assert_eq!(ids, [0, 1, 2]);
 }
 
 /// The number of chunks a `playgo-chunk.dat` defines (their ids are their places in it): "plgx",
