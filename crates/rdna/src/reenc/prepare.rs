@@ -1014,10 +1014,13 @@ mod tests {
         assert_eq!(classes.class(&g).unwrap(), classes.class(&m).unwrap());
         let first = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(g), 1, 0, None, &[]);
         let second = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(m), 1, 0, None, &[]);
-        match (first, second) {
-            (Ok(a), Ok(b)) => assert_eq!((a.common_words, a.listing), (b.common_words, b.listing)),
-            (Err(a), Err(b)) => assert_eq!(a.0, b.0),
-            (a, b) => panic!("one class, different outcomes: {:?} / {:?}", a.map(|_| ()), b.map(|_| ())),
+        // (R2 06:04: sharing is sound only because the placed stage reads its V#s at run time:
+        // the same words for both, and no base- or extent-derived literal in them.)
+        let (a, b) = (first.expect("prepared"), second.expect("prepared"));
+        assert_eq!((&a.common_words, &a.listing), (&b.common_words, &b.listing));
+        for baked in [0x1000u32, 0x5000, 0x10, 64, 128] {
+            let literal = crate::decode_words(&a.common_words).unwrap().iter().any(|i| i.lit == Some(baked));
+            assert!(!literal, "{baked:#x} is baked into the placed code");
         }
         let mut reformatted = good.clone();
         for d in reformatted.iter_mut().flatten() {
