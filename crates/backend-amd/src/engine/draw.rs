@@ -247,8 +247,14 @@ fn gfx12_ps_table_entry([ena, addr]: [u32; 2], wave: u8, rsrc2: u32) -> bool {
         && ena != 0 && ena & !addr == 0 && addr <= 0xffff
 }
 
-fn gfx12_static_2d(words: Option<&[u32]>) -> bool {
-    words.is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9 && w[4] == 0)
+// A 2D reader can also sample a volume. The existing GFX12 shadow can
+// represent one mip of a volume, and still validates format and extent.
+fn gfx12_static_view(words: Option<&[u32]>) -> bool {
+    words.is_some_and(|w| w.len() == 8 && match w[3] >> 28 {
+        9 => w[4] == 0,
+        10 => w[4] >> 13 == 0 && w[5] & 0xf0 == 0 && w[3] & 0xff000 == 0,
+        _ => false,
+    })
 }
 
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
@@ -998,9 +1004,10 @@ s_endpgm
             || (matches!(stage, GraphicsStage::Pixel) && gfx12_access_checked
                 && *PS_2D.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_2D").as_deref() == Ok("1"))
                 && gfx12_ps_table_entry(inputs, wave, rsrc2) && !plan.pixel_writes_memory
-                && resources.iter().any(|r| r.kind == ResKind::Image)
-                && resources.iter().zip(&descriptors).all(|(r, d)| !r.written
-                    && (r.kind != ResKind::Image || (!r.runtime && !r.picked && gfx12_static_2d(d.as_deref())))));
+                && resources.iter().zip(&descriptors).any(|(r, d)| r.kind == ResKind::Image
+                    && d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9))
+                && resources.iter().zip(&descriptors).all(|(r, d)| !r.written && r.kind != ResKind::ImageTable
+                    && (r.kind != ResKind::Image || (!r.runtime && !r.open && !r.picked && gfx12_static_view(d.as_deref())))));
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
         let owned_colour_input = !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
@@ -1546,14 +1553,21 @@ mod gfx12_draw_tests {
         assert!(!gfx12_ps_table_entry([0x302; 2], 32, 0));
         let mut w = [0; 8];
         w[3] = 9 << 28;
-        assert!(gfx12_static_2d(Some(&w)));
-        assert!(!gfx12_static_2d(None));
-        assert!(!gfx12_static_2d(Some(&w[..4])));
+        assert!(gfx12_static_view(Some(&w)));
+        assert!(!gfx12_static_view(None));
+        assert!(!gfx12_static_view(Some(&w[..4])));
         w[4] = 1;
-        assert!(!gfx12_static_2d(Some(&w)));
+        assert!(!gfx12_static_view(Some(&w)));
         w[4] = 0;
         w[3] = 13 << 28;
-        assert!(!gfx12_static_2d(Some(&w)));
+        assert!(!gfx12_static_view(Some(&w)));
+        let mut volume = [0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x47, 0x700000, 0, 0];
+        assert!(gfx12_static_view(Some(&volume)));
+        volume[5] |= 1 << 4;
+        assert!(!gfx12_static_view(Some(&volume)));
+        volume[5] = 0;
+        volume[4] |= 1 << 16;
+        assert!(!gfx12_static_view(Some(&volume)));
     }
 
     #[test]
