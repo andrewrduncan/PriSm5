@@ -30,9 +30,17 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const MAGIC: &[u8; 8] = b"DSTRANS4";
 
-/// Environment switches the translator reads (`rdna`; the dumps write files
-/// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 39] = [
+/// Translation overrides outside the key and diagnostics that need to run the
+/// translator. Other settings (e.g. the effective tr_set) enter Spec::hash_as_set
+/// or the file name and can share the store.
+pub(crate) const TRANSLATOR_ENV: &[&str] = &[
+    "DS_LDS_BARRIERS",
+    "DS_REAL_WAVES",
+    "DS_VS_OUTLIER_REGS",
+    "DS_TR_COUNTS",
+    "RDNA_GAPS_DUMP",
+    "RDNA_GS_DUMP",
+    "RDNA_WAVE_SG_DUMP",
     "DS_WAVE_SG_READS",
     "DS_FF1_PROVED",
     "DS_WIDE_EXEC_BLOCKS",
@@ -964,6 +972,60 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translator_settings_are_keyed_or_disable_reuse() {
+        for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',') {
+            match key {
+                // Spec::hash_as_set hashes the effective choices.
+                "DS_ADDRESS_CHECKS" | "DS_BUF_RUNS" | "DS_BVH_LIST_END" | "DS_EXEC_VALUES"
+                | "DS_FMA_CONTRACT" | "DS_FRESH_HEADER_INSTS" | "DS_INFO_ONCE" | "DS_MARK_RUNS"
+                | "DS_NATIVE_MASKS" | "DS_NATIVE_WAVES" | "DS_RT_PATHS" | "DS_RT_PATHS_ARITH"
+                | "DS_SCALAR_READS" | "DS_UNDEF_REGS" | "DS_WATCHDOG_SGPRS" => (),
+                "DS_TR_NATIVE_FLOAT" => (), // path() suffix and spec hash
+                "DS_TR_PICK_BITS" => assert!(TRANSLATOR_ENV.contains(&"DS_TR_PICK")),
+                // Build constant and inputs of standalone tests.
+                "RDNA_SOURCE_HASH" | "RDNA_RELATIVE_BIN" | "RDNA_TRY_DIR" | "RDNA_TRY_USER" => (),
+                _ => assert!(TRANSLATOR_ENV.contains(&key), "unclassified translator setting {key}"),
+            }
+        }
+    }
+
+    // Exercise store_dir in a child so changing the environment cannot affect
+    // other tests (or the translator's process-wide OnceLocks).
+    #[test]
+    fn unkeyed_translation_overrides_bypass_the_store() {
+        const CHILD: &str = "PRISM5_TEST_TRANSLATION_OVERRIDE";
+        if let Ok(key) = std::env::var(CHILD) {
+            let base = std::path::Path::new("translations");
+            if key.is_empty() {
+                assert_eq!(store_dir(base).unwrap(), base.join(rdna::SOURCE_HASH));
+            } else {
+                assert_eq!(store_dir(base).unwrap_err(), format!("translation store: off while {key} is set"));
+            }
+            return;
+        }
+        let check = |key: &str, value: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("unkeyed_translation_overrides_bypass_the_store");
+            cmd.env_remove("DS_TRCACHE").env(CHILD, key);
+            for name in TRANSLATOR_ENV {
+                cmd.env_remove(name);
+            }
+            if !key.is_empty() {
+                cmd.env(key, value);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("1 passed"), "{key}={value}: {log}");
+        };
+        check("", "");
+        for key in ["DS_LDS_BARRIERS", "DS_REAL_WAVES", "DS_VS_OUTLIER_REGS"] {
+            for value in ["0", "1"] {
+                check(key, value);
+            }
+        }
+    }
 
     #[test]
     fn round_trip() {
