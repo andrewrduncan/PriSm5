@@ -10,7 +10,7 @@ use crate::ir::{self, Branch, Control, Draw, Frame, Memory, Node, Op, State, Wai
 use crate::pm4::{Framing, Header, compare};
 use crate::registers::Bank;
 use crate::state::GuestState;
-use crate::worklist::{Builder, Deferred, TrackedRegisters, WorkList};
+use crate::worklist::{Builder, Deferred, SubmittedWait, TrackedRegisters, WorkList};
 
 /// Indirect buffers of at most this many words are copied when the walk enters them, as the
 /// hardware's prefetch would have; larger ones are read as the walk reaches each packet (titles
@@ -121,6 +121,11 @@ pub trait Host {
     /// the list instead of sealing it and waiting on the CPU. Native only.
     fn in_list_waits(&self) -> bool {
         false
+    }
+    /// A submitted writer whose value satisfies this wait. The backend must order the list
+    /// after the returned receipt and may return None to leave the wait on the CPU.
+    fn submitted_wait(&self, _w: &Wait) -> Option<SubmittedWait> {
+        None
     }
     fn shown(&self, handle: i32, buffer: i32) -> bool;
     /// The completion item of `node`, an interrupt or a flip about to enter the list.
@@ -291,6 +296,7 @@ impl Walk {
 
     fn packet<H: Host>(&mut self, host: &mut H, node: &Node, read: &impl Fn(u64) -> u32) -> Go {
         let at = node.source.address;
+        let mut writer = None;
         match node.op {
             Op::Nop => return Go::Next,
             Op::State(State::Load { bank, address, pairs }) => return self.load(host, at, bank, address, pairs),
@@ -301,7 +307,21 @@ impl Walk {
                 return Go::Next;
             }
             Op::Wait(w) if w.at.compares_memory() => {
-                if !(host.in_list_waits() && self.proved_in_list(host, &w)) {
+                let native_waits = host.in_list_waits();
+                if native_waits && self.builder.list().work().len() >= self.longest {
+                    self.seal(host, Seal::Length);
+                }
+                let in_list = native_waits && self.proved_in_list(host, &w);
+                if native_waits && !in_list {
+                    let range = Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } };
+                    if self.builder.list().items().is_empty()
+                        && !self.writes.iter().any(|r| r.overlaps(range))
+                        && !(self.shaders && host.shaders_write(self.builder.list(), range))
+                    {
+                        writer = host.submitted_wait(&w);
+                    }
+                }
+                if !in_list && writer.is_none() {
                     // Satisfaction can come from another queue's submitted promise. Submit earlier
                     // work first so the promise orders only work after this wait, never its writers.
                     self.seal(host, Seal::Wait);
@@ -366,11 +386,11 @@ impl Walk {
             }
             _ => {}
         }
-        self.work(host, node, read)
+        self.work(host, node, read, writer)
     }
 
     /// Adds a work node, with its completion item and what it writes.
-    fn work<H: Host>(&mut self, host: &mut H, node: &Node, read: &impl Fn(u64) -> u32) -> Go {
+    fn work<H: Host>(&mut self, host: &mut H, node: &Node, read: &impl Fn(u64) -> u32, writer: Option<SubmittedWait>) -> Go {
         let item = match node.op {
             Op::Release(r) if r.raises() => host.item(node),
             Op::Frame(Frame::Flip { .. }) => host.item(node),
@@ -384,6 +404,9 @@ impl Walk {
             self.seal(host, Seal::Length);
         }
         let by = self.builder.push(*node, read).ok().flatten().expect("not state");
+        if let Some(writer) = writer {
+            self.builder.submitted_wait(by, writer);
+        }
         match item {
             Item::None => {}
             Item::Number(n) => self.builder.item(by, n),
@@ -504,7 +527,12 @@ impl Walk {
     /// Nothing before this point has still to write `r`; else what to wait for, all of it
     /// submitted.
     fn current<H: Host>(&mut self, host: &mut H, r: Range, why: Seal) -> Option<Stop> {
-        if self.writes_open(r) || self.shaders && host.shaders_write(self.builder.list(), r) {
+        if !self.builder.list().submitted_waits().is_empty()
+            || self.writes_open(r)
+            || self.shaders && host.shaders_write(self.builder.list(), r)
+        {
+            // A deferred wait may fall back to a CPU comparison when this list
+            // submits. Resolve that boundary before fetching more guest memory.
             self.seal(host, why);
         }
         if !host.pending(r) {
@@ -562,6 +590,7 @@ mod tests {
         memory: HashMap<u64, u32>,
         pending: Vec<Range>,
         shader_writes: Vec<Range>,
+        submitted_label: Option<(u64, u32, SubmittedWait)>,
         shown: bool,
         full: bool,
         in_list: bool,
@@ -600,6 +629,11 @@ mod tests {
         }
         fn passes(&self, w: &Wait) -> bool {
             w.test.satisfied(u64::from(self.word(w.at.address)))
+        }
+        fn submitted_wait(&self, w: &Wait) -> Option<SubmittedWait> {
+            let (address, value, writer) = self.submitted_label?;
+            (address == w.at.address && !w.at.wide && w.test.satisfied(u64::from(value)))
+                .then_some(writer)
         }
         fn shown(&self, _: i32, _: i32) -> bool {
             self.shown
@@ -663,6 +697,58 @@ mod tests {
         assert_eq!(w.run(&mut h), Walked::Done);
         assert_eq!(h.seals(), [(1, Seal::Wait), (2, Seal::Wait), (2, Seal::BufferEnd)]);
         assert!(matches!(h.lists[2].0.work()[0].node.op, Op::Wait(_)));
+    }
+
+    #[test]
+    fn only_a_submitted_satisfying_writer_can_keep_the_wait_in_the_list() {
+        let writer = SubmittedWait { queue: 2, seq: 17 };
+        for submitted in [None, Some(6), Some(7)] {
+            let (mut w, mut h) = (walk(), Fake::default());
+            h.in_list = true;
+            h.submitted_label = submitted.map(|value| (DATA, value, writer));
+            start(&mut w, &mut h, &[draw(), wait(DATA, 7), draw()]);
+            if submitted == Some(7) {
+                assert_eq!(w.run(&mut h), Walked::Done);
+                assert_eq!(h.seals(), [(3, Seal::BufferEnd)]);
+                let list = &h.lists[0].0;
+                assert_eq!(list.submitted_waits(), &[(1, writer)]);
+                assert_eq!(list.slice(1..3).submitted_waits(), &[(0, writer)]);
+                assert!(list.slice(0..1).submitted_waits().is_empty());
+            } else {
+                assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
+                assert_eq!(h.seals(), [(1, Seal::Wait)]);
+                assert!(h.lists[0].0.submitted_waits().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cpu_register_load_submits_an_open_wait_receipt_first() {
+        let (mut w, mut h) = (walk(), Fake::default());
+        h.in_list = true;
+        h.submitted_label = Some((DATA, 7, SubmittedWait { queue: 2, seq: 17 }));
+        let pairs = DATA + 8;
+        h.put(pairs, &[0x8c, 1]);
+        let load = packet(op::LOAD_SH_REG_INDEX, &[pairs as u32, 0, 1]);
+        start(&mut w, &mut h, &[wait(DATA, 7), load, draw()]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        assert_eq!(h.seals(), [(1, Seal::Load), (1, Seal::BufferEnd)]);
+        assert_eq!(h.lists[0].0.submitted_waits().len(), 1);
+    }
+
+    #[test]
+    fn an_open_writer_prevents_using_a_submitted_wait_receipt() {
+        let writer = SubmittedWait { queue: 2, seq: 17 };
+        for prefix in [draw(), release(DATA, 8, 0)] {
+            let (mut w, mut h) = (walk(), Fake::default());
+            h.in_list = true;
+            h.submitted_label = Some((DATA, 7, writer));
+            h.shader_writes.push(Range { start: DATA, bytes: 4 });
+            start(&mut w, &mut h, &[prefix, wait(DATA, 7), draw()]);
+            assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
+            assert_eq!(h.seals(), [(1, Seal::Wait)]);
+            assert!(h.lists[0].0.submitted_waits().is_empty());
+        }
     }
 
     /// The label holds the value waited for already, but the list before the wait writes it again:

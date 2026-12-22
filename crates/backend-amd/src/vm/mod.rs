@@ -379,6 +379,10 @@ mod manager {
             self.current().t.gpu_live(va, len)
         }
 
+        pub(crate) fn unaliased(&self, va: u64, len: u64) -> bool {
+            self.current().t.unaliased(va, len)
+        }
+
         pub fn unbacked_in(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
             self.current().t.unbacked_in(va, len)
         }
