@@ -330,16 +330,16 @@ fn table_pointer_pairs(code: &[crate::Inst], user: u16) -> Result<(u16, u16), Re
         return Err(Refusal("no user SGPR pair left for the primitive shader's image table".into()));
     }
     // A pair in user data that the program never names; else the first one after the guest's
-    // user data, copied at once to a high pair the program never names. (A merged stage's
+    // user data whose entry value it never reads, copied at once to a high pair the program never names. (A merged stage's
     // hardware SGPRs are s0..s7, so nothing else arrives there; the pair must hold nothing the
     // guest reads: on every path its first access to either register is a write.)
     Ok(match (first..=26).step_by(2).find(|&s| free(FIRST + s)) {
         Some(slot) => (slot, FIRST + slot),
         None => {
-            if super::unread_at_entry(code)? >> (FIRST + first) & 3 != 3 {
-                return Err(Refusal("the primitive shader may read the SGPR pair its image table would arrive in".into()));
-            }
-            (first, (40..=104).step_by(2).find(|&s| free(s))
+            let unread = super::unread_at_entry(code)?;
+            let slot = (first..=26).step_by(2).find(|&s| unread >> (FIRST + s) & 3 == 3)
+                .ok_or_else(|| Refusal("the primitive shader may read every SGPR pair its image table could arrive in".into()))?;
+            (slot, (40..=104).step_by(2).find(|&s| free(s))
                 .ok_or_else(|| Refusal("no SGPR pair the primitive shader leaves alone for its image table".into()))?)
         }
     })
@@ -1327,9 +1327,15 @@ mod tests {
             a.vop1("v_mov_b32", 9, S(20));
             (20..42).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
         });
-        for words in [read_first, one_path] {
-            assert!(prepare(&words).err().unwrap().0.contains("may read"));
+        // (The next pair, which it writes first, serves instead.)
+        for words in [&read_first, &one_path] {
+            assert_eq!(prepare(words).unwrap_or_else(|e| panic!("{}", e.0)).table_user_sgpr, 14);
         }
+        let all_read = volume_primitive(|a| {
+            (20..42).for_each(|r| a.vop1("v_mov_b32", 9, S(r)));
+            (20..42).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
+        });
+        assert!(prepare(&all_read).err().unwrap().0.contains("may read every"));
         // Written on both paths before the read, by a pair-wide operation: admitted.
         let both = volume_primitive(|a| {
             a.sopp("s_cbranch_scc0", 1);
