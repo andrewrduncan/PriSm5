@@ -5017,7 +5017,9 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // stay within subgroups of 32 is made again asking for them, as a compute program's,
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
-        let sg64 = std::mem::take(&mut s.wave_sg64);
+        // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
+        // real waves, `masked_waves`.)
+        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -11637,7 +11639,7 @@ pub(crate) mod tests {
         assert_eq!((ngg_prims(7, 1, false), ngg_prims(7, 2, false)), (7, 3));
     }
 
-    /// A mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
+    /// A fused pair's mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
     /// GT7's text) runs in real waves where its subgroups are waves of 64 (`Spec::wave_sg64`): the
     /// translation asks for them, so the count is the wave's and not 1 per thread.
     #[test]
@@ -11655,6 +11657,7 @@ pub(crate) mod tests {
         spec.user_base = 8;
         spec.ngg_mesh = true;
         spec.wave64 = true;
+        spec.fused_back = 0x100;
         spec.wave_sg64 = true;
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
