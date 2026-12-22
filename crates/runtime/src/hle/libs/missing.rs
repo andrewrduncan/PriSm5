@@ -35,6 +35,8 @@ pub fn flip_events(count: u64) {
 /// Equeues registered for vblank events (sceVideoOutAddVblankEvent): equeue handles.
 static VBLANK_QUEUES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 const VIDEO_OUT_EVENT_VBLANK: u64 = 1;
+/// (No title has shown the console's number for it; the event is never sent.)
+const VIDEO_OUT_EVENT_OUTPUT_MODE: u64 = 8;
 
 /// At each vblank of the port: every registered queue gets a vblank event (data = the vblank
 /// count). Titles pace their frame loop with it.
@@ -76,6 +78,12 @@ sysv! {
         q.add(VIDEO_OUT_EVENT_VBLANK, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
         let mut g = VBLANK_QUEUES.lock();
         if !g.contains(&eq) { g.push(eq); }
+        0
+    }
+    /// An event for each change of the output mode: the mode stays as it is, so it never comes.
+    fn sceVideoOutAddOutputModeEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
+        let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) else { return 0x8029_0001u32 as i32 };
+        q.add(VIDEO_OUT_EVENT_OUTPUT_MODE, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
         0
     }
     fn sceVideoOutDeleteVblankEvent(eq: u64, _handle: i32) -> i32 {
@@ -329,7 +337,7 @@ fixed! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
+    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutAddOutputModeEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
     reg!(r, "libkernel", [
         scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,
@@ -409,7 +417,7 @@ mod tests {
         // (_umtx_op, 04AjkP0jO9U, is the kernel's futex now: `kernel::sync`.)
         crate::hle::kernel::sync::register(&mut r);
         for (lib, nid) in [
-            ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
+            ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"), ("libSceVideoOut", "kmSe30JTs+E"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
