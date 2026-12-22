@@ -3498,6 +3498,17 @@ impl Cp {
             Op::Frame(Frame::WaitSafe { handle, buffer }) => crate::hle::libs::videoout::buffer_busy(handle, buffer).then_some("display buffer wait"),
             Op::Memory(Memory::LodStats { .. }) => Some("LOD statistics"),
             // (Also COND_INDIRECT_BUFFER, sceAgcCbBranch's form.)
+            // (Past a run at depth 1, one whose answer no memory decides is followed, as a chained
+            // buffer is past a label wait: it replaces the rest of the region, and a drop rewinds
+            // by buffer and region, `past_settle`. A command list the GPU built ends in one, the
+            // jump back: the stretch past its run stopped there every frame, with nothing recorded.)
+            Op::Control(Control::Branch { arguments })
+                if self.depth == 1
+                    && self.past.as_deref().is_some_and(|p| p.across)
+                    && branch_known(&ir::Branch::decode(arguments, &|i| unsafe { rd32(node.source.address + 4 * (1 + i)) })).is_some() =>
+            {
+                None
+            }
             Op::Control(Control::Branch { .. }) => Some("branch"),
             Op::Memory(Memory::Dma(_)) => Some("DMA_DATA"),
             Op::Memory(Memory::Copy { .. }) => Some("COPY_DATA"),
@@ -8498,8 +8509,11 @@ impl Cp {
             // (Only the work that writes what it compares, and below what it jumps to, is waited
             // for: every earlier command, as before 2026-12-16, left the GPU idle twice a frame.)
             let (cmp, mask, reference) = (b.compare, b.mask, b.reference);
-            self.sync_reads(&[(cmp, 8)]);
-            let pass = valid(cmp, 8) && compare(b.function, unsafe { rd64(cmp) } & mask, reference & mask);
+            let known = branch_known(&b);
+            if known.is_none() {
+                self.sync_reads(&[(cmp, 8)]);
+            }
+            let pass = valid(cmp, 8) && known.unwrap_or_else(|| compare(b.function, unsafe { rd64(cmp) } & mask, reference & mask));
             {
                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                 static BAD: AtomicU64 = AtomicU64::new(0);
@@ -9855,6 +9869,20 @@ enum Flow {
 
 #[cfg(test)]
 mod tests {
+    /// The jump back at the end of a command list the GPU built (Galactic Racer's: "always", mask
+    /// and reference 0) is decided without reading what it compares; one with a mask is not.
+    #[test]
+    fn a_branch_without_a_mask_reads_nothing() {
+        let b = |function, mask, reference| super::ir::Branch { function, compare: 0, mask, reference, then: (0x1000, 4), otherwise: (0, 0) };
+        assert_eq!(super::branch_known(&b(0, 0, 0)), Some(true));
+        for f in 0..8 {
+            for v in [0u64, 1, u64::MAX] {
+                assert_eq!(super::branch_known(&b(f, 0, 7)), Some(super::compare(f, v & 0, 7 & 0)), "function {f}");
+            }
+            assert_eq!(super::branch_known(&b(f, 1, 0)), None);
+        }
+    }
+
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]
@@ -10190,6 +10218,11 @@ fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
     if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
         crate::info!("float mode census: {stage} FLOAT_MODE {:#04x} DX10_CLAMP {} IEEE_MODE {} (RSRC1 {r:#010x})", key.1, key.2, key.3);
     }
+}
+
+/// Whether a branch is taken when nothing in memory decides it (a mask of 0), else None.
+fn branch_known(b: &ir::Branch) -> Option<bool> {
+    (b.mask == 0).then(|| compare(b.function, 0, 0))
 }
 
 /// A REWIND already marked valid passes in a stretch past a run or a wait (`Cp::held_refuses`;
