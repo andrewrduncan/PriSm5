@@ -663,11 +663,36 @@ impl Skipped {
 
 /// A skip reason without its addresses and numbers.
 fn skip_class(reason: &str) -> String {
+    // A descriptor type and an instruction dimension describe the failed
+    // conversion. Dropping these numbers merges volume ES with array PS.
+    if let Some((prefix, detail)) = reason.split_once("T# type ")
+        && let Some((ty, tail)) = detail.split_once(" with dimension ")
+        && let Some((dim, rest)) = tail.split_once(" is not converted for ")
+        && let (Ok(ty), Ok(dim)) = (ty.parse::<u8>(), dim.parse::<u8>())
+    {
+        let stage = if prefix.contains("ES: ") { "ES" } else if prefix.contains("PS: ") { "PS" }
+            else if prefix.contains("compute program") { "CS" } else { "unknown stage" };
+        // Keep any later table refusal separate from a direct conversion failure.
+        return format!("{stage} T# type {ty} with dimension {dim} is not converted for {}", skip_class(rest));
+    }
     reason
         .split(' ')
         .filter(|w| !(w.starts_with("0x") || w.trim_end_matches([':', ',', ')']).starts_with("0x") || w.trim_end_matches([':', ',']).parse::<i64>().is_ok()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[test]
+fn skipped_texture_conversions_keep_stage_type_and_dimension() {
+    let row = |stage, pc, ty, dim| skip_class(&format!(
+        "0x1000: {stage}: {pc:#x}: T# type {ty} with dimension {dim} is not converted for Gfx12"));
+    let es = row("ES", 52, 10, 2);
+    assert_eq!(es, row("ES", 132, 10, 2));
+    assert_ne!(es, row("PS", 52, 10, 2));
+    assert_ne!(es, row("ES", 52, 13, 2));
+    assert_ne!(es, row("ES", 52, 10, 5));
+    assert!(row("compute program 0x2000", 52, 13, 5).starts_with("CS T# type 13 with dimension 5 "));
+    assert_eq!(skip_class("0x123: native image GTT budget 4096"), "native image GTT budget");
 }
 
 /// Lane numbers back to guest queues for the front end's sink.

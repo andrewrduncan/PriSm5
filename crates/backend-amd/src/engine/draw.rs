@@ -916,7 +916,8 @@ impl NativeBackend {
         };
         let prepared = if array.is_none() { Some(prepare(&colours)?) } else { None };
         lap("draw12: targets and state");
-        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))
+            .map_err(|e| format!("ES: {e}"))?;
         lap("draw12: ES");
         static PROBE_MOVIE_UV: OnceLock<bool> = OnceLock::new();
         static FIRST_MOVIE_DRAW: OnceLock<Instant> = OnceLock::new();
@@ -949,7 +950,8 @@ s_endpgm
                     ring: None, table: None })
             }).clone()?
         } else {
-            self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?.1
+            self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))
+                .map_err(|e| format!("PS: {e}"))?.1
         };
         lap("draw12: PS");
         // Delay the full-array upload until both stages have been admitted.
