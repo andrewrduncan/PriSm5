@@ -6389,6 +6389,47 @@ fn a_chunk_leaves_out_only_written_pages_an_earlier_part_copied() {
     assert_eq!(pages_left_out(&up, 0x1000, |_| false, |_| false), Some(vec![]));
 }
 
+#[test]
+fn a_later_part_keeps_its_copy_unless_a_submitted_earlier_copy_of_the_same_page_stands() {
+    // (CODEX 07:54Z, the discarded worker, at the decision `trim_uploads` makes: claims as the
+    // parts record them, in any order; copies as their turns submit them; the earlier parts'
+    // writes; a page changed while the run records.)
+    use super::resident::{MIRROR_BASE, PAGE};
+    // (An id and pages no other test uses: claims and generations are global.)
+    let run = 0x7a_1234_5702u64;
+    let base = MIRROR_BASE + 0x7_2345_0000;
+    let (kept, dropped, changed) = (base, base + PAGE, base + 2 * PAGE);
+    let claim = |part: u32, p: u64| {
+        let mut out = Vec::new();
+        super::fe2::run_claim(p, p + PAGE, run, part, &mut out);
+        out
+    };
+    let mut copies = super::par::Copies::default();
+    // Part 3 records its copies of all three pages first; earlier parts claim them after it.
+    for p in [kept, dropped, changed] {
+        assert_eq!(claim(3, p), [(p, p + PAGE)]);
+    }
+    // Part 1 claims `kept` and `changed`, submits both copies, and writes part of each.
+    assert_eq!(claim(1, kept), [(kept, kept + PAGE)]);
+    assert_eq!(claim(1, changed), [(changed, changed + PAGE)]);
+    copies.note((run, 1), &[(kept, kept + PAGE), (changed, changed + PAGE)]);
+    // Part 2 claims `dropped` and is discarded at its turn: its replay on the main command
+    // processor copies without a claim (`fe2_set_run(0, 0)`), nothing is noted as part 2's.
+    assert_eq!(claim(2, dropped), [(dropped, dropped + PAGE)]);
+    // The run's earlier parts write ~300 bytes of each page.
+    let written = |p: u64| [kept, dropped, changed].iter().any(|&w| p == w);
+    let left_out = |p: u64| pages_left_out(&[(p, p + PAGE)], PAGE, written, |q| copies.ran(q, (run, 3)));
+    // Part 1's submitted copy landed before its write: part 3's copy of `kept` is left out.
+    assert_eq!(left_out(kept), Some(vec![(kept, kept + PAGE)]));
+    // The discarded claim alone is no copy: part 3 keeps it, so it is dropped as before.
+    assert_eq!(left_out(dropped), None);
+    // A page changed since part 1's claim: that claim no longer stands, part 3 is dropped.
+    super::fe2::page_changed_for_test(changed);
+    assert_eq!(left_out(changed), None);
+    // Nothing the earlier parts wrote: nothing to leave out, whoever copied it.
+    assert_eq!(pages_left_out(&[(base + 3 * PAGE, base + 4 * PAGE)], PAGE, written, |_| false), Some(vec![]));
+}
+
 /// Records prologue copies grouped by (source, destination) buffer.
 fn record_copies(cmd: hal::CmdBuffer, copies: &mut Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>) {
     if copies.is_empty() {

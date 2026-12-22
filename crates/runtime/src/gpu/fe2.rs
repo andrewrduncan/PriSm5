@@ -1002,6 +1002,15 @@ fn run_word() -> &'static [AtomicU64] {
 }
 
 #[inline]
+/// Test only: page `p` changed as a take that found it written would mark it (`cpu_written`,
+/// which does nothing while front end 2 is off), its generation only.
+#[cfg(test)]
+pub fn page_changed_for_test(p: u64) {
+    if let Some(c) = chunk(p, true) {
+        c.pgen[idx(p)].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 fn page_gen16(p: u64) -> u64 {
     chunk(p, false).map_or(0, |c| c.pgen[idx(p)].load(Ordering::Acquire) as u64 & 0xffff)
 }
