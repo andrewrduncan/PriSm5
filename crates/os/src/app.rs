@@ -1200,10 +1200,16 @@ impl App {
     fn draw_preparing_to_play(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
         let Some(j) = self.prepare.as_mut() else { return };
         let stopping = j.job.stopping();
-        let (done, total) = j.progress.as_ref().map_or((0, 0), |g| g.measure.filter(|m| m.1 > 0).unwrap_or((g.done, g.all)));
-        let what = if stopping { "Skipping…".to_string() } else { j.status().1 };
+        // (Programs, the count the player sees, not the code words the time left is measured by.)
+        let (done, total) = j.progress.as_ref().map_or((0, 0), |g| (g.done, g.all));
+        let what = match &j.progress {
+            _ if stopping => "Skipping… (the game starts next)".to_string(),
+            Some(g) => format!("{}{}", setup_core::shaders::stage_text(&g.stage), j.eta.left().map_or(String::new(), |t| format!(", about {} left", setup_core::shaders::duration_text(t)))),
+            None => "Starting…".to_string(),
+        };
         let title = format!("Preparing shaders for {}", j.title);
-        if progress_card(ui, p, r, s, &title, &what, done, total, "Skip", stopping) {
+        let amount = |frac: f32| format!("{done} of {total} programs   ·   {:.0}%", frac * 100.0);
+        if progress_card_with(ui, p, r, s, &title, &what, done, total, &amount, "Skip", stopping) {
             j.job.stop(&j.paths);
         }
     }
@@ -1417,6 +1423,13 @@ impl App {
 /// its Stop or Cancel button; true when that button was clicked.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, what: &str, done: u64, total: u64, button: &str, stopping: bool) -> bool {
+    let amount = |frac: f32| format!("{} of {}   ·   {:.0}%", library::size_text(done), library::size_text(total), frac * 100.0);
+    progress_card_with(ui, p, r, s, title, what, done, total, &amount, button, stopping)
+}
+
+/// `progress_card` with the line under the bar from its fraction (`amount`; shown when `total`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn progress_card_with(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, what: &str, done: u64, total: u64, amount: &dyn Fn(f32) -> String, button: &str, stopping: bool) -> bool {
     p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
     let (w, h) = (1000.0 * s, 330.0 * s);
     let card = Rect::from_center_size(r.center(), vec2(w, h));
@@ -1427,7 +1440,7 @@ pub(crate) fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f3
     let bar = Rect::from_min_size(card.min + vec2(40.0, 150.0) * s, vec2(w - 80.0 * s, 22.0 * s));
     p.rect_filled(bar, 11.0 * s, Color32::from_white_alpha(30));
     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 11.0 * s, ACCENT);
-    let amount = if total > 0 { format!("{} of {}   ·   {:.0}%", library::size_text(done), library::size_text(total), frac * 100.0) } else { String::new() };
+    let amount = if total > 0 { amount(frac) } else { String::new() };
     p.text(pos2(bar.left(), bar.bottom() + 34.0 * s), Align2::LEFT_CENTER, amount, FontId::proportional(22.0 * s), WHITE);
     let stop = Rect::from_min_size(pos2(card.left() + 40.0 * s, card.bottom() - 84.0 * s), vec2(220.0, 56.0) * s);
     p.rect_filled(stop, 28.0 * s, if stopping { Color32::from_white_alpha(30) } else { Color32::from_white_alpha(60) });
