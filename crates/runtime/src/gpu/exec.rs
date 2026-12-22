@@ -9059,6 +9059,14 @@ fn late_labels_part() -> String {
     format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads of the command processor waited for one", v[0] + v[1], v[1], v[2], v[3])
 }
 
+/// The status line's part for `images::CMASK_AGAIN` (empty while none was).
+fn cmask_again_part() -> String {
+    match super::images::CMASK_AGAIN.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("; CMASKs the title wrote over, marked drawn again {n}"),
+    }
+}
+
 static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
 /// GPU-side label writes recorded while another queue blocked on the label
 /// (`tune label_early`: their batches were submitted at the next packet).
@@ -29505,7 +29513,7 @@ pub fn status() -> String {
             CPW_KINDS[1].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             cpw_fences(0),
             cpw_fences(1),
-            late_labels_part()
+            late_labels_part() + &cmask_again_part()
         )
         + &format!(
             "    shadows shared after their merge: {}, copies in from them {}; not shared: {} written in place meanwhile, {} CPU-written, {} no entry\n",
