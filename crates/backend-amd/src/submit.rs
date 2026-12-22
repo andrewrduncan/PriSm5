@@ -112,23 +112,26 @@ impl Item {
     }
 }
 
-/// What a barrier inside a list invalidates, `rest` being the entries after it. GL2 is shared by the
-/// shaders and the CP, so work of one list needs only its V$ and K$ dropped, as RADV does for a
-/// shader's reads of a shader's writes; the CPU's writes were made visible by the acquire at the
-/// list's start. GL2 is written back only where a label the CPU may poll follows, before any other
-/// barrier would do it: gfx12's release does not (`Ib::release`).
-/// `DS_NATIVE_BARRIER_L2=1`: at every barrier, as before.
-fn barrier_cache(rest: &[Entry]) -> CacheInvalidate {
+/// What the barrier at `list[at]` invalidates. Work of one list reads what its shaders wrote through
+/// GL2, so between shaders only V$ and K$ are dropped, as RADV does; the CPU's writes were made
+/// visible by the acquire at the list's start. GL2 is written back and invalidated beside anything
+/// that goes past it: the CP (and the geometry engine) on gfx12, whose memory accesses do not use GL2
+/// (Mesa's `cp_sdma_ge_use_system_memory_scope`), and a label the CPU may poll, since gfx12's release
+/// writes nothing back (`Ib::release`). `DS_NATIVE_BARRIER_L2=1`: at every barrier, as before.
+fn barrier_cache(list: &[Entry], at: usize) -> CacheInvalidate {
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *ALWAYS.get_or_init(|| std::env::var("DS_NATIVE_BARRIER_L2").as_deref() == Ok("1"));
-    let l2 = always || label_before_barrier(rest);
+    let l2 = always || !between_shaders(list, at);
     crate::engine::time(if l2 { "barrier: with GL2" } else { "barrier: without GL2" }, std::time::Duration::ZERO);
     CacheInvalidate { l2, ..CacheInvalidate::CONSERVATIVE }
 }
 
-fn label_before_barrier(rest: &[Entry]) -> bool {
-    rest.iter().take_while(|e| !matches!(e.item, Item::Barrier | Item::CpBarrier { .. }))
-        .any(|e| matches!(e.item, Item::LabelWrite { .. }))
+/// Whether only direct dispatches stand between `list[at]` and the barriers (or ends) around it.
+fn between_shaders(list: &[Entry], at: usize) -> bool {
+    let barrier = |e: &&Entry| matches!(e.item, Item::Barrier | Item::CpBarrier { .. });
+    let shader = |e: &Entry| matches!(e.item, Item::Dispatch(_) | Item::Notify | Item::PfpSyncMe);
+    list[..at].iter().rev().take_while(|e| !barrier(e)).all(shader)
+        && list[at + 1..].iter().take_while(|e| !barrier(e)).all(shader)
 }
 
 /// One item and the front end's sequence number for it (what the sink reports).
@@ -404,14 +407,14 @@ impl Queues {
                 Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
                 Item::Barrier => {
                     ib.cs_partial_flush();
-                    ib.acquire_cache(barrier_cache(&list[at + 1..]));
+                    ib.acquire_cache(barrier_cache(list, at));
                 }
                 Item::CpBarrier { instruction } => {
                     ib.cs_partial_flush();
                     if !lane.mec {
                         ib.ps_partial_flush();
                     }
-                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..barrier_cache(&list[at + 1..]) });
+                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..barrier_cache(list, at) });
                 }
                 Item::PfpSyncMe => ib.pfp_sync_me(),
                 Item::OcclusionSample { va } => ib.occlusion_sample(*va),
@@ -683,13 +686,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gl2_goes_back_at_the_last_barrier_before_a_label() {
+    fn a_barrier_keeps_gl2_only_between_shaders() {
         let entry = |item| Entry { item_seq: 0, item };
-        let write = || entry(Item::WriteData { va: 0x1000, data: vec![1] });
-        let label = || entry(Item::LabelWrite { va: 0x2000, value: 1, wide: false, when: When::EndOfPipe, cpu_visible: false });
-        assert!(!label_before_barrier(&[]), "the end of the list: the kernel's fence writes it back");
-        assert!(!label_before_barrier(&[write(), entry(Item::Barrier), label()]), "the barrier between does");
-        assert!(!label_before_barrier(&[entry(Item::CpBarrier { instruction: false }), label()]));
-        assert!(label_before_barrier(&[write(), label(), entry(Item::Barrier)]));
+        let barrier = || entry(Item::Barrier);
+        let dispatch = || Dispatch { code_va: 0, rsrc1: 0, rsrc2: 0, rsrc3: 0, threads: [1; 3], groups: [1; 3], tmpring: 0, user: Vec::new(), initiator: 1 };
+        let shader = || entry(Item::Dispatch(dispatch()));
+        assert!(between_shaders(&[shader(), barrier(), shader()], 1));
+        // Everything the CP or the geometry engine reads or writes, on either side.
+        for item in [
+            Item::WriteData { va: 0x1000, data: vec![1] },
+            Item::CopyData { src: 0x1000, dst: 0x2000, wide: false },
+            Item::DmaCopy { src: 0x1000, dst: 0x2000, bytes: 4 },
+            Item::DispatchIndirect { d: dispatch(), args: 0x1000 },
+            Item::Raw(vec![0]),
+            Item::LabelWait { va: 0x1000, reference: 1, mask: !0, cmp: Cmp::Equal, writer: None },
+            Item::LabelWrite { va: 0x2000, value: 1, wide: false, when: When::EndOfPipe, cpu_visible: false },
+        ] {
+            assert!(!between_shaders(&[shader(), barrier(), entry(item.clone())], 1), "{item:?} after");
+            assert!(!between_shaders(&[entry(item.clone()), barrier(), shader()], 1), "{item:?} before");
+            // The barrier next to it does it: these are not its neighbours.
+            let far = [entry(item.clone()), barrier(), shader(), barrier(), shader(), barrier(), entry(item)];
+            assert!(between_shaders(&far, 3));
+        }
     }
 }
