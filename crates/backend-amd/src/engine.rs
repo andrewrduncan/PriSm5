@@ -1254,7 +1254,9 @@ impl NativeBackend {
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
         let shader = SHADER_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let unbounded = shader.unbounded || access.writes.is_none();
-        let mut known_writes = shader.texture_ranges(&access);
+        let mut known_writes = if native_table::track_writers() {
+            shader.texture_ranges(&access)
+        } else { access.writes.clone().unwrap_or_default() };
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
         let submission = self.table_before_writes(&known_writes, unbounded);
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)

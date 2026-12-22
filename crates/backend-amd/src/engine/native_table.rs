@@ -98,6 +98,27 @@ pub(crate) fn reuse_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() == Ok("1"))
 }
 
+// Unlike the original full watch experiment, only replace work that is
+// already due. Leave the normal age check, submit path and phase choice alone.
+fn periodic_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_RECHECK_WATCH").as_deref() == Ok("1"))
+}
+
+pub(super) fn track_writers() -> bool { periodic_watch() || reuse_enabled() }
+
+fn periodic_candidate(written: bool, seen: bool, len: u64) -> bool {
+    !written && !seen && len >= 1 << 20
+}
+
+#[test]
+fn periodic_watch_excludes_small_and_previously_written_shadows() {
+    assert!(periodic_candidate(false, false, 1 << 20));
+    assert!(!periodic_candidate(false, true, 60 << 20));
+    assert!(!periodic_candidate(true, false, 60 << 20));
+    assert!(!periodic_candidate(false, false, (1 << 20) - 1));
+}
+
 #[derive(Default)]
 struct WriteNotes(Vec<(u64, u64)>);
 
@@ -1482,7 +1503,9 @@ impl NativeBackend {
             };
             let dev = self.dev.clone();
             let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
-            let serial = if reuse_enabled() { t.fence.snapshot(|| self.queues.completed()) } else { None };
+            let serial = if reuse_enabled() || (periodic_watch() && !written) {
+                t.fence.snapshot(|| self.queues.completed())
+            } else { None };
             (generation, known, pool, serial)
         };
         // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
@@ -1588,13 +1611,20 @@ impl NativeBackend {
         // Serialize only the slow refresh, after all producer waits. Never
         // hold the table lock while waiting for a concurrent refresher.
         let view_epoch = VIEW_EPOCH.load(Ordering::Acquire);
-        let _refresh = reuse_enabled().then(|| REFRESH[((range.start >> 16) & 63) as usize].lock().unwrap());
         let len = range.end - range.start;
+        let periodic = periodic_watch() && periodic_candidate(written,
+            known.as_ref().is_some_and(|(image, _)| image.pages_seen()), len);
+        let watching = reuse_enabled() || periodic;
+        let _refresh = watching.then(|| REFRESH[((range.start >> 16) & 63) as usize].lock().unwrap());
         let epoch = MAP_EPOCH.load(Ordering::Acquire);
-        let backing = if len >= 4096 && serial.is_some() {
+        let backing = if watching && len >= 4096 && serial.is_some() {
             self.queues.vm().shadow_generation(range.start, len)
         } else { None };
-        if backing.is_some() {
+        if periodic && backing.is_none() {
+            super::time(if serial.is_none() { "shadow: watch writer pending" }
+                else { "shadow: watch backing unproved" }, std::time::Duration::ZERO);
+        }
+        if reuse_enabled() && backing.is_some() {
             let t = self.table.lock().unwrap();
             if let Some((image, _, checked)) = t.images.get(&words)
                 && t.fence.current(serial) && epoch == MAP_EPOCH.load(Ordering::Acquire)
@@ -1615,7 +1645,7 @@ impl NativeBackend {
             let start = Instant::now();
             let prior = self.table.lock().unwrap().watches.remove(&words)
                 .filter(|w| backing.is_some_and(|id| w.valid(&range, id, generation, host_now)));
-            if !written && prior.as_ref().is_some_and(|w| w.hot >= 2 && generation < w.hashed + 8) {
+            if reuse_enabled() && !written && prior.as_ref().is_some_and(|w| w.hot >= 2 && generation < w.hashed + 8) {
                 // Recently rewritten small textures: bypass both the scan
                 // and hash. No clean proof survives an unconditional upload.
                 hot_upload = true;
@@ -1640,7 +1670,7 @@ impl NativeBackend {
                     }
                 }
                 let mut hot = 0;
-                if !written && epoch == MAP_EPOCH.load(Ordering::Acquire)
+                if reuse_enabled() && !written && epoch == MAP_EPOCH.load(Ordering::Acquire)
                     && let Some(pages) = dirty.filter(|p| !p.is_empty())
                     && let Some((old, _)) = known.as_ref()
                 {
@@ -1828,10 +1858,13 @@ impl NativeBackend {
             t.stats[5] += timing[2];
         }
         t.watches.remove(&words);
-        if contiguous && t.fence.current(serial) && let Some(watch) = arm
+        // The periodic mode only arms from a full guest-source hash, never
+        // from a deferred GPU result or a new upload without a comparison.
+        if contiguous && (!periodic || hash.is_some()) && t.fence.current(serial) && let Some(watch) = arm
             && epoch == MAP_EPOCH.load(Ordering::Acquire) && view_epoch == VIEW_EPOCH.load(Ordering::Acquire)
         {
             t.watches.insert(words, watch);
+            if periodic { super::time("shadow: watch armed", std::time::Duration::ZERO); }
         }
         t.notes.changed();
         t.images.insert(words, (image.clone(), hash, generation));
@@ -1849,7 +1882,10 @@ impl NativeBackend {
         if submission.writes.is_empty() && !unbounded { return submission; }
         let earlier: Vec<sync::Ticket> = {
             let mut t = self.table.lock().unwrap();
-            if reuse_enabled() {
+            if track_writers() {
+                if periodic_watch() && unbounded && !t.watches.is_empty() {
+                    super::time("shadow: watch lost to unknown writer", std::time::Duration::ZERO);
+                }
                 submission.reserve(&self.table, &mut t);
             }
             if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() {
