@@ -422,35 +422,56 @@ fn note_asked(file: (u64, u64), fd: i32, from: u64, to: u64) {
 /// What a section file's pages hold, bytes: [filled, of those in whole parts of zeros, of those in
 /// parts no window asked for, of those in a live chunk]. The last is the most that chunks made of
 /// the asked parts alone would save. Reads filled parts only and fills nothing.
+/// (One pass over the filled ranges: asked for each part anew, the kernel looked for the next hole
+/// through all the filled memory behind it, and no count of a game's ended.)
 fn count_parts(fd: i32, asked: &[u64], in_chunk: impl Fn(u64) -> bool) -> [u64; 4] {
     let mut n = [0u64; 4];
-    let mut buf = vec![0u8; PART as usize];
-    let mut at = 0u64;
-    loop {
-        // SAFETY: a valid descriptor; the buffer is PART bytes.
-        let data = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
-        if data < 0 {
-            return n;
-        }
-        let part = data as u64 / PART;
-        let from = part * PART;
-        let got = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), from as libc::off_t) };
-        if got <= 0 {
-            return n;
-        }
-        let bytes = PART - holes(fd, from, from + PART);
+    // (part, its filled bytes, whether they are zeros)
+    let mut part = (0u64, 0u64, true);
+    let mut close = |(p, bytes, zero): (u64, u64, bool)| {
         n[0] += bytes;
-        if buf[..got as usize].iter().all(|&b| b == 0) {
+        if zero {
             n[1] += bytes;
-            if asked.get((part / 64) as usize).is_none_or(|w| w & (1 << (part % 64)) == 0) {
+            if asked.get((p / 64) as usize).is_none_or(|w| w & (1 << (p % 64)) == 0) {
                 n[2] += bytes;
-                if in_chunk(from) {
+                if in_chunk(p * PART) {
                     n[3] += bytes;
                 }
             }
         }
-        at = from + PART;
+    };
+    let mut buf = vec![0u8; PART as usize];
+    let mut at = 0u64;
+    loop {
+        // SAFETY: a valid descriptor; reads stay within the buffer.
+        let data = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            break;
+        }
+        let end = match unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) } {
+            h if h <= data => break,
+            h => h as u64,
+        };
+        at = data as u64;
+        while at < end {
+            let p = at / PART;
+            let want = ((p + 1) * PART).min(end) - at;
+            let got = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), want as usize, at as libc::off_t) };
+            if got != want as isize {
+                close(part);
+                return n;
+            }
+            if p != part.0 {
+                close(part);
+                part = (p, 0, true);
+            }
+            part.1 += want;
+            part.2 &= buf[..want as usize].iter().all(|&b| b == 0);
+            at += want;
+        }
     }
+    close(part);
+    n
 }
 
 fn say_parts() {
@@ -486,6 +507,20 @@ fn only_zero_parts_nobody_asked_for_count_as_waste() {
     let n = count_parts(f.as_raw_fd(), &asked, |off| off < 4 * PART);
     assert_eq!(n, [4 * PART + page + 4096, 4 * PART + 4096, 2 * PART + 4096, PART]);
     assert_eq!(holes(f.as_raw_fd(), 0, 64 * PART), before, "nothing filled by counting");
+    // A part filled in two pieces, one of them not zeros, is not one of zeros.
+    f.write_all_at(&[0; 4096], 20 * PART).unwrap();
+    f.write_all_at(&[1], 20 * PART + 8 * 4096).unwrap();
+    let two = count_parts(f.as_raw_fd(), &asked, |_| true);
+    assert_eq!((two[0], two[1]), (n[0] + 2 * 4096, n[1]));
+    // Much memory filled in one piece: one look for its end, not one a part.
+    let f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"parts".as_ptr(), 0)) });
+    let block = vec![0u8; 1 << 20];
+    for k in 0..256 {
+        f.write_all_at(&block, k << 20).unwrap();
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(count_parts(f.as_raw_fd(), &[], |_| false), [256 << 20, 256 << 20, 256 << 20, 0]);
+    assert!(t.elapsed().as_secs() < 5, "{} ms", t.elapsed().as_millis());
 }
 
 /// The live chunks, the windows bound into them and their bytes (diagnostics).
