@@ -160,6 +160,8 @@ struct PlanInfo {
     words: Arc<[u32]>,
     plan: Result<ComputePlan<'static>, String>,
     bounded_buffers: Vec<bool>,
+    /// Per resource: every use indexes its records and adds no run-time offset outside the check.
+    indexed_buffers: Vec<bool>,
     /// It may write memory through something the analysis ties to no resource (`stray_write`).
     stray_writes: bool,
     scalar_loads: Option<Vec<ScalarLoad>>,
@@ -216,12 +218,12 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let words = host.program(launch.code_base)
         .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
     let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
-    let (bounded_buffers, scalar_loads, stray_writes) = plan.as_ref().ok().and_then(|plan| {
+    let (bounded_buffers, indexed_buffers, scalar_loads, stray_writes) = plan.as_ref().ok().and_then(|plan| {
         rdna::decode_words(&words).ok().map(|code| {
             let analysis = plan.resources();
-            (bounded_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code), code.iter().any(|i| stray_write(analysis, i)))
+            (bounded_buffer_uses(analysis, &code), indexed_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code), code.iter().any(|i| stray_write(analysis, i)))
         })
-    }).unwrap_or((Vec::new(), None, true));
+    }).unwrap_or((Vec::new(), Vec::new(), None, true));
     let mut code = cache.lock().unwrap();
     // Another queue may have analyzed this exact launch while we read it.
     if let Some(info) = code.plans.get(&key).filter(|info| info.words == words) {
@@ -229,7 +231,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     }
     let id = code.next_plan;
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
-    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, scalar_loads, stray_writes });
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, indexed_buffers, scalar_loads, stray_writes });
     code.plans.insert(key, info.clone());
     drop(code);
     // Diagnostic join from a Composite admission's process-local plan id to
@@ -948,7 +950,7 @@ impl NativeBackend {
                     let writes = Self::dispatch_key(list, index).and_then(|key| {
                         let info = self.code.lock().unwrap().same_plan(&key, id)?;
                         let plan = info.plan.as_ref().ok()?;
-                        launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &user, key.0, None,
+                        launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
                             &|sources| self.settled(sources, &before), &mut |va| self.host.read_u32(va))
                     });
                     note_shader_writes(writes.as_deref());
@@ -1376,6 +1378,39 @@ fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)])
         .then_some("submit: barriers only")
 }
 
+/// Per resource, whether every use of the buffer is a vector access that indexes its records
+/// (IDXEN) with a constant SOFFSET, which is added outside the bounds check: a record's bytes are
+/// then all it reaches (`record_extent`).
+fn indexed_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<bool> {
+    let mut indexed = vec![None; plan.resources.len()];
+    for i in code {
+        let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { continue };
+        let Some(all) = indexed.get_mut(r) else { continue };
+        // (Inline constants 0..=64, and the null register, which reads as 0.)
+        let offset = i.buf_soffset();
+        let ok = matches!(i.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf) && i.buf_idxen()
+            && ((128..=192).contains(&offset) || offset == rdna::OP_NULL);
+        *all = Some(all.unwrap_or(true) && ok);
+    }
+    indexed.into_iter().map(|all| all.unwrap_or(false)).collect()
+}
+
+/// The bytes a buffer of records reaches through `indexed_buffer_uses`. OOB_SELECT 0 drops an access
+/// whose index is not below NUM_RECORDS or whose payload ends past STRIDE (Mesa ac_descriptors.c;
+/// probed on gfx10, `rdna::emu`), so only the constant SOFFSET (at most 64) and a payload (at most
+/// 16) can pass the last record.
+fn record_extent(d: &[u32]) -> Option<(u64, u64)> {
+    let &[w0, w1, records, w3] = d else { return None };
+    let stride = u64::from((w1 >> 16) & 0x3fff);
+    // Swizzled, ADD_TID, not a buffer, another bounds mode, or no format.
+    if w1 >> 30 != 0 || w3 & (1 << 23 | 3 << 30 | 3 << 28) != 0 || (w3 >> 12) & 0x7f == 0 || stride == 0 {
+        return None;
+    }
+    let base = u64::from(w0) | u64::from(w1 & 0xffff) << 32;
+    let bytes = stride * u64::from(records) + 64 + 16;
+    (base != 0 && base.checked_add(bytes).is_some()).then_some((base, bytes))
+}
+
 /// Whether `i` may write memory that no written resource of `plan` stands for: a store or atomic the
 /// analysis did not resolve, a scalar store, GDS (append, ordered count), or an unknown instruction.
 fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
@@ -1392,7 +1427,7 @@ fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
 /// against. The GPU reads a V# in guest memory again, so one counts only when `settled` says that
 /// nothing submitted before the dispatch may still write those bytes. Its written images are the caller's (`images`: their ranges,
 /// None when a view's is not known). None: something it writes has no known extent.
-fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, settled: &dyn Fn(&[(u64, u64)]) -> bool, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
+fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], indexed: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, settled: &dyn Fn(&[(u64, u64)]) -> bool, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
     let unknown = |why: &'static str| {
         time(why, Duration::ZERO);
         None
@@ -1423,7 +1458,9 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
             read(va)
         }, p, user, base)).collect();
         let Some(words) = words else { return unknown("writes unknown: V# not readable") };
-        match resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false)) {
+        let raw = resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false));
+        let records = || (res.kind == ResKind::Buffer && indexed.get(i) == Some(&true)).then(|| record_extent(&words)).flatten();
+        match raw.or_else(|why| records().ok_or(why)) {
             Ok(range) => all.push(range),
             Err(why) => {
                 static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -2344,7 +2381,7 @@ mod access_tests {
         let user = [0x1000, 0, 64, 0x30014204];
         let launch: Vec<Prov> = (0..4).map(Prov::User).collect();
         let buffer = |dwords: Vec<Prov>, written, atomic| rdna::analysis::Resource { dwords, atomic, ..res(ResKind::Buffer, true, written) };
-        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &user, 0x10000, images, &|_| false, &mut |_| Some(64));
+        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &[false], &user, 0x10000, images, &|_| false, &mut |_| Some(64));
         let known = Some(vec![(0x1000, 67)]);
         assert_eq!(writes(&buffer(launch.clone(), true, false), false, None), known);
         assert_eq!(writes(&buffer(launch.clone(), false, true), false, None), known, "an atomic writes");
@@ -2356,7 +2393,7 @@ mod access_tests {
         let loaded = buffer(loaded, true, false);
         assert_eq!(writes(&loaded, false, None), None);
         let settled = |sources: &[(u64, u64)]| { assert_eq!(sources, [(0x1008, 4)]); true };
-        assert_eq!(launch_writes(std::slice::from_ref(&loaded), false, &[true], &user, 0x10000, None, &settled, &mut |_| Some(64)), known);
+        assert_eq!(launch_writes(std::slice::from_ref(&loaded), false, &[true], &[false], &user, 0x10000, None, &settled, &mut |_| Some(64)), known);
         let picked = rdna::analysis::Resource { picked: true, ..buffer(launch.clone(), true, false) };
         assert_eq!(writes(&picked, false, None), None);
         assert_eq!(writes(&res(ResKind::Global, false, true), false, None), None);
@@ -2364,6 +2401,31 @@ mod access_tests {
         assert_eq!(writes(&image, false, None), None, "bound in place");
         assert_eq!(writes(&image, false, Some(vec![(0x8000, 64)])), Some(vec![(0x8000, 64)]));
         assert_eq!(writes(&res(ResKind::ImageTable, false, true), false, Some(vec![])), None);
+    }
+
+    /// The movie's writers (rig, 6783c1c1): typed stores that index a buffer of records.
+    #[test]
+    fn a_buffer_of_records_is_written_within_its_records() {
+        use rdna::asm::{Asm, Src::{I, S}};
+        let v = [0x07b0_0000, 0x0004_0003, 0x0010_0000, 0x0001_4004];
+        assert_eq!(record_extent(&v), Some((0x3_07b0_0000, 0x40_0000 + 80)));
+        for (word, bit) in [(1, 30), (1, 31), (3, 23), (3, 28), (3, 29), (3, 30)] {
+            let mut other = v;
+            other[word] |= 1 << bit;
+            assert_eq!(record_extent(&other), None, "word {word} bit {bit}");
+        }
+        assert_eq!(record_extent(&[v[0], 3, v[2], v[3]]), None, "no stride");
+        let uses = |soffset, offen, idxen| {
+            let mut a = Asm::new();
+            a.mubuf("buffer_store_format_x", 1, 2, 0, soffset, 0, offen, idxen);
+            a.end();
+            let code = rdna::decode_words(&a.words()).unwrap();
+            indexed_buffer_uses(&rdna::analysis::analyze(&code, 8, 0), &code)
+        };
+        assert_eq!(uses(I(0), false, true), [true]);
+        assert_eq!(uses(I(0), true, true), [true], "the check covers a VGPR offset");
+        assert_eq!(uses(I(0), true, false), [false], "no index");
+        assert_eq!(uses(S(5), false, true), [false], "a run-time SOFFSET is outside the check");
     }
 
     /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes

@@ -647,7 +647,7 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
-        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &d.user, code_base, shadows,
+        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
             &|sources| self.settled(sources, before), &mut |va| self.host.read_u32(va));
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });

@@ -630,3 +630,22 @@ mod movie_tests {
         super::mixer().streams.lock()[id] = super::Stream::default();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gap_counts_until_the_stream_is_fed_again() {
+        let mut gap = 0;
+        assert_eq!(gap_ended(&mut gap, true, 512, 512), None);
+        assert_eq!(gap_ended(&mut gap, true, 100, 512), None);
+        assert_eq!(gap_ended(&mut gap, true, 0, 512), None);
+        assert_eq!(gap_ended(&mut gap, false, 512, 512), Some(412 + 512));
+        assert_eq!(gap_ended(&mut gap, true, 512, 512), None);
+        // Stopped, then started again much later.
+        assert_eq!(gap_ended(&mut gap, true, 0, RATE as usize), None);
+        assert_eq!(gap_ended(&mut gap, false, 0, RATE as usize), None);
+        assert_eq!(gap_ended(&mut gap, false, 512, 512), None);
+    }
+}
