@@ -992,9 +992,13 @@ s_endpgm
         });
         let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
         lap("stage key");
+        let es = matches!(stage, GraphicsStage::Primitive);
         if let Some(v) = cache.lock().unwrap().get(&key) {
+            super::time(if es { "draw: ES placed hit" } else { "draw: PS placed hit" }, Duration::ZERO);
             return v.clone().map(|s| (stage_writes, s));
         }
+        let t_miss = Instant::now();
+        note_stage_miss(&key, resources);
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -1044,6 +1048,7 @@ s_endpgm
         } else {
             graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
         };
+        super::time(if es { "draw: ES miss prepare" } else { "draw: PS miss prepare" }, t_miss.elapsed());
         let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
                 crate::watchdog::note_program(placed.va, || format!("{stage:?} guest {:#x}", launch.code_base));
@@ -1096,12 +1101,102 @@ s_endpgm
             // (Not cached: the next call tries the write-back fallback again.)
             return result.map(|s| (stage_writes, s));
         }
+        super::time(if es { "draw: ES placed miss" } else { "draw: PS placed miss" }, t_miss.elapsed());
         let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
+    }
+}
+
+/// Counts what changed in a placed-stage key that missed, against the last key of the same
+/// stage and code (CODEX 05:21: ES time outside every timed step). Counters only; the first
+/// 24 misses that are not a program's first use are also printed with their changed parts.
+fn note_stage_miss(key: &StageKey, resources: &[rdna::analysis::Resource]) {
+    static LAST: Mutex<Option<HashMap<(u8, u64), StageKey>>> = Mutex::new(None);
+    static PRINTED: AtomicU64 = AtomicU64::new(0);
+    let es = key.0 == GraphicsStage::Primitive as u8;
+    let mut last = LAST.lock().unwrap();
+    let last = last.get_or_insert_with(Default::default);
+    if last.len() > 65536 {
+        last.clear();
+    }
+    let Some(before) = last.insert((key.0, key.1), key.clone()) else {
+        super::time(if es { "ES miss: first use of code" } else { "PS miss: first use of code" }, Duration::ZERO);
+        return;
+    };
+    let mut why = Vec::new();
+    if (before.2, before.3, before.4) != (key.2, key.3, key.4) {
+        why.push("rsrc/wave".to_string());
+    }
+    if before.5 != key.5 {
+        why.push("owned colour".to_string());
+    }
+    if before.6.len() != key.6.len() {
+        why.push("descriptor count".to_string());
+    } else {
+        for (i, (a, b)) in before.6.iter().zip(&key.6).enumerate() {
+            if a == b {
+                continue;
+            }
+            let kind = resources.get(i).map(|r| r.kind);
+            let part = match (kind, a.as_deref(), b.as_deref()) {
+                // A V#'s base is w0 and w1's low 16 bits; a T#'s is w0 and w1's low 8.
+                (Some(ResKind::Buffer), Some(a), Some(b)) if a.len() == 4 && b.len() == 4
+                    && a[1] >> 16 == b[1] >> 16 && a[2..] == b[2..] => "V# base",
+                (Some(ResKind::Buffer), Some(a), Some(b)) if a.len() == 4 && b.len() == 4
+                    && a[..2] == b[..2] && a[3] == b[3] => "V# records",
+                (Some(ResKind::Buffer), ..) => "V# other",
+                (Some(ResKind::Image), Some(a), Some(b)) if a.len() == b.len() && a.len() >= 2
+                    && a[1] >> 8 == b[1] >> 8 && a[2..] == b[2..] => "T# base",
+                (Some(ResKind::Image), ..) => "T# other",
+                (Some(ResKind::Sampler), ..) => "S#",
+                _ => "other descriptor",
+            };
+            why.push(format!("{part} {i}"));
+        }
+    }
+    for ((reg, a), (_, b)) in before.7.iter().zip(&key.7) {
+        if a != b {
+            why.push(format!("reg {reg:#x}"));
+        }
+    }
+    let counter = |part: &str| -> &'static str {
+        match (es, part.split(' ').next().unwrap_or("")) {
+            (true, "rsrc/wave") => "ES miss: rsrc/wave",
+            (true, "owned") => "ES miss: owned colour",
+            (true, "descriptor") => "ES miss: descriptor count",
+            (true, "V#") if part.starts_with("V# base") => "ES miss: V# base",
+            (true, "V#") if part.starts_with("V# records") => "ES miss: V# records",
+            (true, "V#") => "ES miss: V# other",
+            (true, "T#") if part.starts_with("T# base") => "ES miss: T# base",
+            (true, "T#") => "ES miss: T# other",
+            (true, "S#") => "ES miss: S#",
+            (true, "reg") => "ES miss: NGG register",
+            (true, _) => "ES miss: other",
+            (false, "reg") => "PS miss: register",
+            (false, "T#") if part.starts_with("T# base") => "PS miss: T# base",
+            (false, "T#") => "PS miss: T# other",
+            (false, "V#") => "PS miss: V#",
+            (false, "S#") => "PS miss: S#",
+            (false, _) => "PS miss: other",
+        }
+    };
+    if why.is_empty() {
+        // The same key as the last miss of this code: it was evicted or never cached.
+        super::time(if es { "ES miss: same key (evicted or uncached)" } else { "PS miss: same key (evicted or uncached)" }, Duration::ZERO);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for part in &why {
+        let c = counter(part);
+        if seen.insert(c) {
+            super::time(c, Duration::ZERO);
+        }
+    }
+    if PRINTED.fetch_add(1, Ordering::Relaxed) < 24 {
+        eprintln!("native placed-stage miss: {} code {:#x}: {}", if es { "ES" } else { "PS" }, key.1, if why.is_empty() { "same key".into() } else { why.join(", ") });
     }
 }
 
