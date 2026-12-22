@@ -6435,8 +6435,29 @@ pub(super) struct GpuReload {
 
 /// Reloads behind a gate the profile follows at once (`gate_probe`).
 const GATE_PROBES: usize = 4096;
-/// A followed gate: what is reloaded and for whom.
-type GateProbe = Option<String>;
+/// The most words a followed gate has: one a condition of a clear.
+const GATE_PROBE_WORDS: usize = rdna::kernels::CLEAR_SLOTS as usize;
+
+/// What a followed gate decides: a reload, or a clear of so many views, open when any of its
+/// `words` conditions holds (one value of a colour; depth and stencil can both be cleared).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Gated {
+    Reload,
+    Clear { words: usize, views: u64 },
+}
+
+/// A followed gate: what is reloaded or cleared and for whom.
+type GateProbe = Option<(Gated, String)>;
+
+/// Gates of one kind, image and user.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct GateCount {
+    closed: u64,
+    open: u64,
+    /// Views the closed and the open ones are of (clears).
+    views: [u64; 2],
+}
+
 struct GateProbes {
     buf: hal::Buffer,
     words: *const std::sync::atomic::AtomicU32,
@@ -6444,19 +6465,34 @@ struct GateProbes {
     open: Vec<GateProbe>,
     /// Reloads not followed: the slot's last answer had not come yet.
     skipped: u64,
-    /// By image and user: [gates found closed, found open].
-    seen: std::collections::BTreeMap<String, [u64; 2]>,
+    /// By whether they are clears, image and user. A clear is one gate, whatever its conditions.
+    seen: std::collections::BTreeMap<(bool, String), GateCount>,
 }
 unsafe impl Send for GateProbes {}
 
 impl GateProbes {
-    /// Takes slot `i`'s answer, if the GPU has given one.
+    /// Slot `i`'s words.
+    fn slot(&self, i: usize) -> &[std::sync::atomic::AtomicU32] {
+        // SAFETY: `words` holds GATE_PROBE_WORDS words for each of `open`'s slots.
+        unsafe { std::slice::from_raw_parts(self.words.add(i * GATE_PROBE_WORDS), GATE_PROBE_WORDS) }
+    }
+
+    /// Takes slot `i`'s answer, if the GPU has given all of it.
     fn take(&mut self, i: usize) {
-        let now = unsafe { &*self.words.add(i) }.load(std::sync::atomic::Ordering::Acquire);
-        if now != GATE_UNANSWERED {
-            if let Some(what) = self.open[i].take() {
-                self.seen.entry(what).or_default()[usize::from(now != 0)] += 1;
-            }
+        let Some((kind, _)) = &self.open[i] else { return };
+        let (clear, words, views) = match *kind {
+            Gated::Reload => (false, 1, 0),
+            Gated::Clear { words, views } => (true, words, views),
+        };
+        let now: [u32; GATE_PROBE_WORDS] = std::array::from_fn(|w| self.slot(i)[w].load(std::sync::atomic::Ordering::Acquire));
+        if now[..words].contains(&GATE_UNANSWERED) {
+            return;
+        }
+        let open = now[..words].iter().any(|&w| w != 0);
+        if let Some((_, what)) = self.open[i].take() {
+            let c = self.seen.entry((clear, what)).or_default();
+            *if open { &mut c.open } else { &mut c.closed } += 1;
+            c.views[usize::from(open)] += views;
         }
     }
 }
@@ -6464,7 +6500,7 @@ impl GateProbes {
 impl GateProbes {
     /// The next slot, for `what`. None while the GPU still owes the slot's last answer: written
     /// late, it would count for `what`.
-    fn next(&mut self, what: &str) -> Option<usize> {
+    fn next(&mut self, kind: Gated, what: &str) -> Option<usize> {
         let i = self.at % self.open.len();
         self.at += 1;
         self.take(i);
@@ -6472,29 +6508,59 @@ impl GateProbes {
             self.skipped += 1;
             return None;
         }
-        unsafe { &*self.words.add(i) }.store(GATE_UNANSWERED, std::sync::atomic::Ordering::Release);
-        self.open[i] = Some(what.to_string());
+        self.slot(i).iter().for_each(|w| w.store(GATE_UNANSWERED, std::sync::atomic::Ordering::Release));
+        self.open[i] = Some((kind, what.to_string()));
         Some(i)
     }
+}
+
+#[cfg(test)]
+fn probes_of(words: &[std::sync::atomic::AtomicU32]) -> GateProbes {
+    let open = vec![None; words.len() / GATE_PROBE_WORDS];
+    GateProbes { buf: hal::Buffer::default(), words: words.as_ptr(), at: 0, open, skipped: 0, seen: Default::default() }
 }
 
 #[test]
 fn a_gate_answer_counts_only_for_the_reload_that_asked() {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    let words = [const { AtomicU32::new(0) }; 2];
-    let mut p = GateProbes { buf: hal::Buffer::default(), words: words.as_ptr(), at: 0, open: vec![None; 2], skipped: 0, seen: Default::default() };
-    assert_eq!((p.next("a"), p.next("b")), (Some(0), Some(1)));
-    words[1].store(0, Relaxed);
+    let words = [const { AtomicU32::new(0) }; 2 * GATE_PROBE_WORDS];
+    let mut p = probes_of(&words);
+    let word = |i: usize| &words[i * GATE_PROBE_WORDS];
+    let r = Gated::Reload;
+    assert_eq!((p.next(r, "a"), p.next(r, "b")), (Some(0), Some(1)));
+    word(1).store(0, Relaxed);
     // The ring is around: a's answer is still to come, b's has.
-    assert_eq!((p.next("c"), p.next("d")), (None, Some(1)));
-    words[0].store(7, Relaxed);
-    assert_eq!(p.next("e"), Some(0));
-    words[0].store(0, Relaxed);
-    words[1].store(3, Relaxed);
+    assert_eq!((p.next(r, "c"), p.next(r, "d")), (None, Some(1)));
+    word(0).store(7, Relaxed);
+    assert_eq!(p.next(r, "e"), Some(0));
+    word(0).store(0, Relaxed);
+    word(1).store(3, Relaxed);
     (0..2).for_each(|i| p.take(i));
-    let seen: Vec<_> = p.seen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    assert_eq!(seen, [("a", [0, 1]), ("b", [1, 0]), ("d", [0, 1]), ("e", [1, 0])]);
+    let seen: Vec<_> = p.seen.iter().map(|((c, k), v)| (*c, k.as_str(), v.closed, v.open)).collect();
+    assert_eq!(seen, [(false, "a", 0, 1), (false, "b", 1, 0), (false, "d", 0, 1), (false, "e", 1, 0)]);
     assert_eq!(p.skipped, 1);
+}
+
+/// A clear is one image however many values it could have: six conditions with one open are one
+/// clear made, depth and stencil both open are one, and none is counted before all have answered.
+#[test]
+fn a_clear_counts_once_whatever_its_conditions() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let words = [const { AtomicU32::new(0) }; 3 * GATE_PROBE_WORDS];
+    let mut p = probes_of(&words);
+    let answer = |i: usize, v: &[u32]| v.iter().enumerate().for_each(|(k, &x)| words[i * GATE_PROBE_WORDS + k].store(x, Relaxed));
+    let color = Gated::Clear { words: 6, views: 2 };
+    let depth = Gated::Clear { words: 2, views: 1 };
+    assert_eq!([p.next(color, "c"), p.next(color, "c"), p.next(depth, "d")], [Some(0), Some(1), Some(2)]);
+    answer(0, &[0, 0, 1, 0, 0]);
+    p.take(0);
+    assert!(p.seen.is_empty(), "the sixth condition has not answered");
+    answer(0, &[0, 0, 1, 0, 0, 0]);
+    answer(1, &[0; 6]);
+    answer(2, &[1, 1]);
+    (0..3).for_each(|i| p.take(i));
+    assert_eq!(p.seen[&(true, "c".into())], GateCount { closed: 1, open: 1, views: [2, 2] });
+    assert_eq!(p.seen[&(true, "d".into())], GateCount { closed: 0, open: 1, views: [0, 1] });
 }
 
 /// What a followed gate's word holds before the GPU writes the first dispatch's groups there, as
@@ -6503,23 +6569,27 @@ const GATE_UNANSWERED: u32 = u32::MAX;
 
 static GATE_PROBE: parking_lot::Mutex<Option<GateProbes>> = parking_lot::Mutex::new(None);
 
-/// `DS_PROFILE_GPU=1`: the word at `at` of gate `gb` (0: it stayed closed) is copied out, for
-/// `gates_line` to say how many reloads, and clears, really stored something.
-pub(crate) fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, at: u64, what: &str) {
+/// `DS_PROFILE_GPU=1`: the words at `at` of gate `gb` (0: closed) are copied out, for `gates_line`
+/// to say how many reloads and clears really stored something.
+pub(crate) fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, at: u64, kind: Gated, what: &str) {
     if what.is_empty() {
         return;
     }
     let mut g = GATE_PROBE.lock();
     if g.is_none() {
-        let Ok((buf, _, ptr)) = hal::host_buffer(4 * GATE_PROBES as u64, hal::BufUsage::TRANSFER_DST) else { return };
+        let Ok((buf, _, ptr)) = hal::host_buffer(4 * (GATE_PROBES * GATE_PROBE_WORDS) as u64, hal::BufUsage::TRANSFER_DST) else { return };
         *g = Some(GateProbes { buf, words: ptr as *const _, at: 0, open: vec![None; GATE_PROBES], skipped: 0, seen: Default::default() });
     }
     let Some(p) = g.as_mut() else { return };
-    let Some(i) = p.next(what) else { return };
+    let Some(i) = p.next(kind, what) else { return };
+    let words = match kind {
+        Gated::Reload => 1,
+        Gated::Clear { words, .. } => words as u64,
+    };
     let c = hal::Cmd::raw(cmd);
     let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     c.barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[m], &[]);
-    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: at, dst_offset: 4 * i as u64, size: 4 }]);
+    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: at, dst_offset: 4 * (i * GATE_PROBE_WORDS) as u64, size: 4 * words }]);
 }
 
 /// The gated reloads by image and user, those that stored something first.
@@ -6529,11 +6599,21 @@ fn gates_line() -> String {
     for i in 0..GATE_PROBES {
         p.take(i);
     }
-    let mut v: Vec<_> = p.seen.iter().collect();
-    v.sort_by_key(|(_, c)| std::cmp::Reverse((c[1], c[0])));
-    let total = v.iter().fold([0; 2], |a, (_, c)| [a[0] + c[0], a[1] + c[1]]);
-    let list: String = v.iter().take(40).map(|(k, c)| format!("      {} stored, {} left out: {k}\n", c[1], c[0])).collect();
-    format!("    reloads and clears asked of the GPU: {} stored, {} left out (no page written, or a clear follows), {} not followed\n{list}", total[1], total[0], p.skipped)
+    let mut out = String::new();
+    for clear in [false, true] {
+        let mut v: Vec<_> = p.seen.iter().filter(|((c, _), _)| *c == clear).collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse((c.open, c.closed)));
+        let sum = |f: fn(&GateCount) -> u64| v.iter().map(|(_, c)| f(c)).sum::<u64>();
+        let (open, closed) = (sum(|c| c.open), sum(|c| c.closed));
+        out += &match clear {
+            false => format!("    reloads asked of the GPU: {open} stored, {closed} left out (no page written, or a clear follows)\n"),
+            true => format!("    image clears asked of the GPU: {open} made ({} views), {closed} not ({} views)\n", sum(|c| c.views[1]), sum(|c| c.views[0])),
+        };
+        for ((_, k), c) in v.into_iter().take(30) {
+            out += &format!("      {} {}, {} not: {k}\n", c.open, if clear { "made" } else { "stored" }, c.closed);
+        }
+    }
+    format!("{out}    reloads and clears not followed: {}\n", p.skipped)
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -6631,7 +6711,7 @@ impl GpuReload {
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE | hal::Access::MEMORY_READ);
             c.barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[m], &[]);
         }
-        gate_probe(cmd, gb, 4 * GATE_OPEN_AT as u64, &self.what);
+        gate_probe(cmd, gb, 4 * GATE_OPEN_AT as u64, Gated::Reload, &self.what);
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 

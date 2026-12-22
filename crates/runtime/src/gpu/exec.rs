@@ -8709,35 +8709,148 @@ fn clear_vetoes() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CLEAR_VETO").ok().as_deref() != Some("0"))
 }
 
-/// `DS_CLEAR_ONE_PASS=0`: a pass for each value a clear the GPU decides can have, as before
-/// 2026-12-22.
+/// `DS_CLEAR_ONE_PASS=0`: a pass for each value a clear the GPU decides can have, inside its
+/// condition, as before 2026-12-22.
 fn clear_one_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_CLEAR_ONE_PASS").ok().as_deref() != Some("0"))
 }
 
-/// The rendering passes of a clear the GPU decides: the view of each and which of the clear's
-/// `codes` conditions it holds. A condition leaves out the clear, not its pass: opening and ending
-/// one costs the same where nothing is cleared, which is nearly always, so a view gets one
-/// (`one`), not one a condition. At most one condition of an aspect holds: their order is free.
-fn clear_passes(views: usize, codes: usize, one: bool) -> Vec<(usize, std::ops::Range<usize>)> {
-    match one {
-        _ if codes == 0 => Vec::new(),
-        true => (0..views).map(|v| (v, 0..codes)).collect(),
-        false => (0..codes).flat_map(|j| (0..views).map(move |v| (v, j..j + 1))).collect(),
+/// Records the clears of one image the GPU decides: each of `views` (one level and layer, its width
+/// and height) cleared as `conds[j]` says where the dword `j` after `at` of `buf` is not 0. A
+/// condition leaves out the clear, not its pass, and opening and ending one costs the same where
+/// nothing is cleared: a view gets one pass with the conditions inside (`one`), not a pass for
+/// each. At most one condition of an aspect holds, so their order is free.
+fn record_gated_clear(cmd: hal::CmdBuffer, (buf, at): (hal::Buffer, u64), views: &[(hal::ImageView, u32, u32)], format: hal::Format, conds: &[hal::ClearAttachment], one: bool) {
+    let cmd = hal::Cmd::raw(cmd);
+    let depth = super::images::is_depth(format);
+    let pass = |&(view, width, height): &(hal::ImageView, u32, u32), inside: &dyn Fn(hal::Rect)| {
+        let area = hal::Rect { x: 0, y: 0, width, height };
+        let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+        cmd.begin_rendering(&hal::RenderingDesc {
+            colors: if depth { &[] } else { &color },
+            depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(format), clear_depth: 0.0, clear_stencil: 0 }),
+            area,
+        });
+        inside(area);
+        cmd.end_rendering();
+    };
+    if one && !conds.is_empty() {
+        for v in views {
+            pass(v, &|area| {
+                for (j, c) in conds.iter().enumerate() {
+                    cmd.begin_conditional(buf, at + 4 * j as u64);
+                    cmd.clear_attachments(&[*c], &[area]);
+                    cmd.end_conditional();
+                }
+            });
+        }
+    } else {
+        for (j, c) in conds.iter().enumerate() {
+            cmd.begin_conditional(buf, at + 4 * j as u64);
+            for v in views {
+                pass(v, &|area| cmd.clear_attachments(&[*c], &[area]));
+            }
+            cmd.end_conditional();
+        }
     }
 }
 
+/// One pass a view clears what a pass for each condition did: every level and layer of a layered
+/// colour image, and depth and stencil alone, both and neither.
 #[cfg(test)]
 #[test]
-fn a_clear_the_gpu_decides_takes_one_pass_a_view() {
-    assert_eq!(clear_passes(2, 6, true), [(0, 0..6), (1, 0..6)]);
-    assert_eq!(clear_passes(3, 0, true), []);
-    // Either way each view is cleared under each condition once.
-    for one in [true, false] {
-        let mut seen: Vec<_> = clear_passes(2, 6, one).into_iter().flat_map(|(v, js)| js.map(move |j| (v, j))).collect();
-        seen.sort();
-        assert_eq!(seen, (0..2).flat_map(|v| (0..6).map(move |j| (v, j))).collect::<Vec<_>>());
+#[ignore = "GPU: run on the evo under the GPU lock"]
+fn a_clear_in_one_pass_equals_one_pass_a_condition() {
+    use hal::{Backend, ClearAttachment as C};
+    super::vk::init().unwrap();
+    assert!(hal::Cmd::conditional(), "no conditional rendering");
+    const N: u32 = 64;
+    let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
+    let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
+    let fence = hal::create_fence(false).unwrap();
+    let (gate, _, words) = hal::host_buffer(64, hal::BufUsage::PREDICATE | hal::BufUsage::TRANSFER_SRC).unwrap();
+    let (out, _, bytes) = hal::host_buffer(1 << 20, hal::BufUsage::TRANSFER_DST).unwrap();
+    let codes: Vec<C> = (0..6).map(|j| C::Color { index: 0, value: hal::ClearColor::Float([j as f32 / 8.0, 0.5, 1.0, 0.25]) }).collect();
+    let cases: [(hal::Format, u32, u32, Vec<C>, Vec<u32>); 2] = [
+        (hal::Format::R16G16B16A16_SFLOAT, 2, 3, codes, (0..7).map(|k| if k == 6 { 0 } else { 1 << k }).collect()),
+        (hal::Format::D32_SFLOAT_S8_UINT, 1, 1, vec![C::Depth(0.25), C::Stencil(0x5A)], vec![0, 1, 2, 3]),
+    ];
+    for (format, levels, layers, conds, opens) in cases {
+        let depth = super::images::is_depth(format);
+        let aspects = if depth { hal::Aspects::DEPTH | hal::Aspects::STENCIL } else { hal::Aspects::COLOR };
+        let usage = hal::ImageUsage::TRANSFER_SRC | hal::ImageUsage::TRANSFER_DST | if depth { hal::ImageUsage::DEPTH_TARGET } else { hal::ImageUsage::COLOR_TARGET };
+        let d = hal::ImageDesc { format, dim: hal::ImageDim::D2, width: N, height: N, depth_or_layers: layers, levels, usage, cube: false, mutable_format: false, block_views: false };
+        let (image, _mem, _) = hal::B::create_image(&d, false).unwrap();
+        let all = hal::Subresources::all(aspects);
+        let mut views = Vec::new();
+        for level in 0..levels {
+            for layer in 0..layers {
+                let v = hal::ViewDesc {
+                    format,
+                    dim: hal::ViewDim::D2,
+                    swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+                    range: hal::Subresources { aspects, base_level: level, levels: 1, base_layer: layer, layers: 1 },
+                    usage: if depth { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
+                    min_lod: 0.0,
+                };
+                views.push((hal::B::create_view(image, &v).unwrap(), N >> level, N >> level));
+            }
+        }
+        // Each level and layer, and each aspect, after the other: (aspect, bytes a texel).
+        let planes: &[(hal::Aspects, u64)] = if depth { &[(hal::Aspects::DEPTH, 4), (hal::Aspects::STENCIL, 1)] } else { &[(hal::Aspects::COLOR, 8)] };
+        let mut regions = Vec::new();
+        let mut size = 0u64;
+        for &(aspect_mask, texel) in planes {
+            for level in 0..levels {
+                for layer in 0..layers {
+                    let n = N >> level;
+                    regions.push(
+                        hal::BufferImageCopy::default()
+                            .buffer_offset(size)
+                            .image_subresource(hal::ImageLayers { aspect_mask, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                            .image_extent(hal::Extent3D { width: n, height: n, depth: 1 }),
+                    );
+                    size += texel * u64::from(n * n);
+                }
+            }
+        }
+        let run = |open: u32, one: bool| -> Vec<u8> {
+            for j in 0..conds.len() {
+                // SAFETY: the gate's mapping holds 16 words, and no submission is under way.
+                unsafe { (words as *mut u32).add(j).write_volatile(open >> j & 1) };
+            }
+            hal::begin(cmd, true).unwrap();
+            let c = hal::Cmd::raw(cmd);
+            c.barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[hal::ImageBarrier::new(image, all, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_WRITE)]);
+            if depth {
+                c.clear_depth_stencil_image(image, hal::Layout::General, 0.75, 0x11, &[all]);
+            } else {
+                c.clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.125, 0.25, 0.375, 0.5]), &[all]);
+            }
+            global_barrier(cmd);
+            record_gated_clear(cmd, (gate, 0), &views, format, &conds, one);
+            global_barrier(cmd);
+            c.copy_image_to_buffer(image, hal::Layout::General, out, &regions);
+            global_barrier(cmd);
+            hal::end(cmd).unwrap();
+            hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).unwrap();
+            hal::wait_fence_done(fence, 10_000_000_000).unwrap();
+            hal::reset_fence(fence).unwrap();
+            hal::reset(cmd).unwrap();
+            // SAFETY: the copy is done, `size` bytes of the mapping.
+            unsafe { std::slice::from_raw_parts(bytes, size as usize) }.to_vec()
+        };
+        let mut seen = Vec::new();
+        for &open in &opens {
+            let (old, new) = (run(open, false), run(open, true));
+            assert!(old == new, "{format:?}: conditions {open:#b}: one pass differs");
+            assert!(!seen.contains(&new), "{format:?}: conditions {open:#b} cleared as others did");
+            if !depth {
+                assert!(new.chunks_exact(8).all(|t| t == &new[..8]), "{format:?}: conditions {open:#b}: a level or layer left out");
+            }
+            seen.push(new);
+        }
     }
 }
 
@@ -21199,35 +21312,20 @@ impl Exec {
         if seg_stamps() {
             self.barrier();
         }
-        let cmd = hal::Cmd::raw(self.cmd());
+        let cmd = self.cmd();
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
-            let depth = super::images::is_depth(g.key.format);
-            let cs = &cs[..cs.len().min(CLEAR_SLOTS as usize)];
-            for (v, codes) in clear_passes(g.views.len(), cs.len(), clear_one_pass()) {
-                let (view, width, height) = g.views[v];
-                let area = hal::Rect { x: 0, y: 0, width, height };
-                let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
-                cmd.begin_rendering(&hal::RenderingDesc {
-                    colors: if depth { &[] } else { &color },
-                    depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
-                    area,
-                });
-                for j in codes {
-                    cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
-                    cmd.clear_attachments(&[cs[j].2], &[area]);
-                    cmd.end_conditional();
-                }
-                cmd.end_rendering();
-            }
+            let conds: Vec<ClearAttachment> = cs.iter().take(CLEAR_SLOTS as usize).map(|c| c.2).collect();
+            record_gated_clear(cmd, (buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64), &g.views, g.key.format, &conds, clear_one_pass());
         }
         self.ops[OP_GPU_CLEARS] += list.len() as u64;
         self.barrier();
         if profiling() {
             for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
-                for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
-                    let k = &g.key;
-                    let what = format!("clear {:#x} {}x{} {:?} code {:#x}, by {}", k.base, k.width, k.height, k.format, c.1, self.name);
-                    super::images::gate_probe(self.cmd(), buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64), &what);
+                let k = &g.key;
+                let what = format!("{:#x} {}x{} {:?}, by {}", k.base, k.width, k.height, k.format, self.name);
+                let kind = super::images::Gated::Clear { words: cs.len().min(CLEAR_SLOTS as usize), views: g.views.len() as u64 };
+                if !cs.is_empty() {
+                    super::images::gate_probe(self.cmd(), buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64, kind, &what);
                 }
             }
         }
