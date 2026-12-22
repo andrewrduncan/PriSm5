@@ -158,6 +158,8 @@ impl Access {
 }
 
 struct PlanInfo {
+    /// `ComputePlan::gfx12_scalar_offset_veto` of `plan`.
+    scalar_veto: Option<u32>,
     id: u64,
     words: Arc<[u32]>,
     plan: Result<ComputePlan<'static>, String>,
@@ -272,7 +274,9 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     }
     let id = code.next_plan;
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
-    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, indexed_buffers, scalar_loads, stray_writes });
+    // (The GFX12 scalar offset veto, once per plan: a code walk not to repeat each dispatch.)
+    let scalar_veto = plan.as_ref().ok().and_then(|p| p.gfx12_scalar_offset_veto());
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, indexed_buffers, scalar_loads, stray_writes, scalar_veto });
     code.plans.insert(key, info.clone());
     drop(code);
     // (Its image-table classes from earlier runs, prepared ahead: B4.)
@@ -1224,9 +1228,12 @@ impl NativeBackend {
     /// plan is cached and its words are the current code at its address.
     fn scalar_offset_veto(&self, list: &WorkList, index: usize) -> Option<u32> {
         let key = Self::dispatch_key(list, index)?;
-        let info = self.code.lock().unwrap().plans.get(&key).cloned()?;
-        let pc = info.plan.as_ref().ok()?.gfx12_scalar_offset_veto()?;
-        self.host.program_matches(key.0, &info.words).then_some(pc)
+        let (pc, words) = {
+            let code = self.code.lock().unwrap();
+            let info = code.plans.get(&key)?;
+            (info.scalar_veto?, info.words.clone())
+        };
+        self.host.program_matches(key.0, &words).then_some(pc)
     }
 
     pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
