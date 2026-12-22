@@ -10,6 +10,10 @@ use super::*;
 use crate::native_images::{Gfx11Swizzle, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
 use std::cell::{Cell, RefCell};
 
+/// DS_NATIVE_SHADOW_RELOAD=1: a written-back shadow is hashed and uploaded again at its next
+/// use, as before its cache entry took the written bytes' hash (A/B).
+static RELOAD_AFTER_WRITE_BACK: OnceLock<bool> = OnceLock::new();
+
 thread_local! {
     /// The write-backs this thread does now are for the guest's CPU (`write_back`).
     static FOR_CPU: Cell<bool> = const { Cell::new(false) };
@@ -610,11 +614,13 @@ impl NativeBackend {
         let t0 = Instant::now();
         let range = image.guest_range();
         reenc::unmark_shadowed(range.start, range.end);
+        let mut written_hash = None;
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
                 let done = if for_cpu { image.write_back_all_for_cpu(bytes) } else { image.write_back_all(bytes) };
-                if let Err(e) = done {
-                    eprintln!("native shadow write-back {:#x}: {e}", range.start);
+                match done {
+                    Ok(()) => written_hash = Some(fast_hash(bytes)),
+                    Err(e) => eprintln!("native shadow write-back {:#x}: {e}", range.start),
                 }
             }
         });
@@ -624,6 +630,18 @@ impl NativeBackend {
             reenc::mark_host_tiled(range.start, sw);
         }
         let mut t = self.table.lock().unwrap();
+        // The guest's bytes now hold exactly this shadow: its cache entry takes their hash, so
+        // its next use keeps it rather than uploading what it already holds (evo r11: 13,253
+        // uploads, 51 s in 240 s, mostly shadows read back after their own write-back).
+        if let Some(hash) = written_hash.filter(|_| !RELOAD_AFTER_WRITE_BACK.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_RELOAD").as_deref() == Ok("1"))) {
+            let generation = t.generation;
+            for entry in t.images.values_mut() {
+                if std::ptr::eq(Arc::as_ptr(&entry.0), image) {
+                    entry.1 = hash;
+                    entry.2 = generation;
+                }
+            }
+        }
         t.stats[6] += 1;
         t.stats[7] += t0.elapsed().as_micros() as u64;
     }
@@ -736,7 +754,10 @@ impl NativeBackend {
             }
         }
         // (A cached shadow in the other equation is not reused.)
-        let known = known.filter(|(image, _)| image.host_mode() == host_now && (!written || image.written_host_mode() == plan.written_host_mode()));
+        // (A shadow whose own write-back left the bytes in `host_now`'s equation matches too:
+        // the hash then says whether they are still its.)
+        let known = known.filter(|(image, _)| (image.host_mode() == host_now || image.written_host_mode() == host_now)
+            && (!written || image.written_host_mode() == plan.written_host_mode()));
         let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
