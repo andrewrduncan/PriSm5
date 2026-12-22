@@ -28,6 +28,7 @@ mod pad;
 mod pages;
 mod single;
 mod steam_ui;
+mod update;
 mod windows_ui;
 
 use std::path::PathBuf;
