@@ -197,7 +197,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let three = tr.u(3);
     let at = e(tr.b.shift_left_logical(u, None, page, three))?;
     // (With `direct` its block's entry of the directory, so that the leaf is the next load.)
-    let direct = tr.spec.bvh_hw && crate::translate::bvh::paths() & 2 != 0;
+    let direct = crate::translate::bvh::walk_paths(tr) & 2 != 0;
     let none = if direct { directory_entry(tr, a)? } else { tr.u(PT_DIR as u32) };
     let at = e(tr.b.select(u, None, inside, at, none))?;
     let at = e(tr.b.u_convert(u64t, None, at))?;
