@@ -197,6 +197,14 @@ struct Code {
     by_key: HashMap<String, (u64, u32)>,
 }
 
+impl Code {
+    /// Launch `key`'s plan while it is still plan `id`: another queue may have analysed newer code
+    /// at that address since `id` was placed, whose writes are not the placed program's.
+    fn same_plan(&self, key: &(u64, u32, u32, u8), id: u64) -> Option<Arc<PlanInfo>> {
+        self.plans.get(key).filter(|info| info.id == id).cloned()
+    }
+}
+
 fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -> Result<Arc<PlanInfo>, String> {
     let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
     let cached = cache.lock().unwrap().plans.get(&key).cloned();
@@ -879,7 +887,7 @@ impl NativeBackend {
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
                     let mut sources = Vec::new();
-                    let (p, rsrc1, rsrc2, wave, user, _) = if let Some(classify) = before_read.as_mut() {
+                    let (p, rsrc1, rsrc2, wave, user, id) = if let Some(classify) = before_read.as_mut() {
                         let mut check = |va, size| {
                             descriptor_source_disjoint(va, size, access.writes.as_deref(), ordering_writes)?;
                             classify(va, size)?;
@@ -938,7 +946,7 @@ impl NativeBackend {
                     access.add(&p.access);
                     let before = writes_so_far(out);
                     let writes = Self::dispatch_key(list, index).and_then(|key| {
-                        let info = self.code.lock().unwrap().plans.get(&key).cloned()?;
+                        let info = self.code.lock().unwrap().same_plan(&key, id)?;
                         let plan = info.plan.as_ref().ok()?;
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &user, key.0, None,
                             &|sources| self.settled(sources, &before), &mut |va| self.host.read_u32(va))
@@ -1942,6 +1950,7 @@ impl Backend for NativeBackend {
             // Only use already analysed programs with an exact current code match.
             let Some(info) = self.code.lock().unwrap().plans.get(&key).cloned() else { return true };
             let Ok(plan) = &info.plan else { return true };
+            if info.stray_writes { return true; }
             if !self.host.program_matches(key.0, &info.words) { return true; }
             let mut user = [0; 31];
             let user = &mut user[..((key.2 >> 1) & 31) as usize];
@@ -2355,6 +2364,28 @@ mod access_tests {
         assert_eq!(writes(&image, false, None), None, "bound in place");
         assert_eq!(writes(&image, false, Some(vec![(0x8000, 64)])), Some(vec![(0x8000, 64)]));
         assert_eq!(writes(&res(ResKind::ImageTable, false, true), false, Some(vec![])), None);
+    }
+
+    /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes
+    /// must not stand for the placed one's (CODEX's review of the Load fix).
+    #[test]
+    fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
+        use rdna::asm::{Asm, Src::I};
+        let launch = launch();
+        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let host = PlanHost(Mutex::new(a.words().into()));
+        let cache = Mutex::new(Code::default());
+        let writer = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
+        let mut a = Asm::new();
+        a.end();
+        *host.0.lock().unwrap() = a.words().into();
+        let reader = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_none());
+        assert!(cache.lock().unwrap().same_plan(&key, reader.id).is_some());
     }
 
     #[test]

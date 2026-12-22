@@ -761,6 +761,8 @@ fn run() -> Result<(), String> {
             let [uffd_takes, uffd_scans, uffd_pages, uffd_ns, _, uffd_errors, _] = platform::write_watch::counters();
             let [dirty_pages, unarmable_pages] = crate::pagetrack::dirty_counters();
             let [kernel_read_shorts, kernel_read_eof, kernel_read_errors] = mem::KERNEL_READ_STATUS.each_ref().map(|v| v.load(Relaxed));
+            info!("Linux audio: {seconds}s played_ms={} underruns={} gap_ms={}", crate::audio::PLAYED_FRAMES.load(Relaxed) / 48,
+                crate::audio::UNDERRUNS.load(Relaxed), crate::audio::GAP_FRAMES.load(Relaxed) / 48);
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
                 platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), crate::remapgate::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), crate::remapgate::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));

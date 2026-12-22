@@ -85,6 +85,8 @@ struct Stream {
     /// left silent, and the largest mix request then (diagnostics).
     dry: u64,
     dry_frames: u64,
+    /// Frames mixed without it since it ran dry (0: playing, or stopped for good).
+    gap: u64,
     dry_request: usize,
 }
 
@@ -95,6 +97,10 @@ struct Mixer {
 
 static MIXER: OnceLock<Mixer> = OnceLock::new();
 pub static UNDERRUN_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Frames playing streams were silent for before their next grain, each gap whole.
+pub static GAP_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Mixes that found a playing stream dry (each a gap heard).
+pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 pub static PLAYED_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// UNDERRUN_FRAMES and PLAYED_FRAMES at the last `profile reset`.
 static AT_RESET: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -422,6 +428,7 @@ fn mix_into(out: &mut [f32], frames: usize, och: usize) {
                 if done > 0 || st.fed {
                     starved = true;
                     st.dry += 1;
+                    UNDERRUNS.fetch_add(1, Ordering::Relaxed);
                     st.dry_frames += (frames - done) as u64;
                     st.dry_request = st.dry_request.max(frames);
                     static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -444,6 +451,9 @@ fn mix_into(out: &mut [f32], frames: usize, och: usize) {
                 st.grains.pop_front();
                 st.offset = 0;
             }
+        }
+        if let Some(frames) = gap_ended(&mut st.gap, st.fed, done, frames) {
+            GAP_FRAMES.fetch_add(frames, Ordering::Relaxed);
         }
         st.fed = done > 0;
     }
@@ -468,6 +478,20 @@ fn mix_into(out: &mut [f32], frames: usize, och: usize) {
         *v = soft_knee(*v);
     }
     PLAYED_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
+}
+
+/// Follow a stream's silence over one mix that took `done` of `frames` from it (`fed`: the mix
+/// before took some). Returns a gap's whole length once sound follows it. Silence of two seconds
+/// or more is a stream that had stopped, not a gap.
+fn gap_ended(gap: &mut u64, fed: bool, done: usize, frames: usize) -> Option<u64> {
+    let ended = if done > 0 { std::mem::take(gap) } else { 0 };
+    if done < frames && (fed || done > 0 || *gap > 0) {
+        *gap += (frames - done) as u64;
+    }
+    if *gap >= 2 * RATE as u64 {
+        *gap = 0;
+    }
+    (ended > 0).then_some(ended)
 }
 
 /// A soft knee above 0.8 instead of clipping at full scale (loud transients
