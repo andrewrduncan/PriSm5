@@ -382,7 +382,7 @@ pub fn flipped(n: u64) {
                         let Some(t1) = ib_tick(first, last, r.end) else { continue };
                         st.spans.push(Span {
                             track: format!("native GPU q{}", r.ticket.queue.0),
-                            name: format!("IB {} {} ticks {} {}", r.ticket.seq, r.kind, r.begin, r.end),
+                            name: format!("IB {} {} ticks {} {} {}", r.ticket.seq, r.kind, r.begin, r.end, r.detail),
                             t0, t1,
                         });
                         added += 1;

@@ -194,6 +194,7 @@ pub struct IbSpan {
     pub begin: u64,
     pub end: u64,
     pub kind: &'static str,
+    pub detail: String,
 }
 
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.

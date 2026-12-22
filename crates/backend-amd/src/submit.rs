@@ -150,6 +150,62 @@ pub fn holds(value: u32, reference: u32, mask: u32, cmp: Cmp) -> bool {
     }
 }
 
+/// Inspect the encoded stream, including draw packets embedded as raw words.
+/// Never count opcode-like register values. A partial decode is unusable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PacketCounts {
+    pub acquires: u32,
+    pub gl2: u32,
+    pub partial: u32,
+    pub waits: u32,
+    pub dispatches: u32,
+}
+
+fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
+    use crate::pm4::*;
+    let mut counts = PacketCounts::default();
+    while let Some(&header) = words.first() {
+        if header == NOP_PAD || header == 0x8000_0000 {
+            words = &words[1..];
+            continue;
+        }
+        if header >> 30 != 3 { return None; }
+        let length = 2 + ((header >> 16) & 0x3fff) as usize;
+        let packet = words.get(..length)?;
+        match (header >> 8) & 255 {
+            ACQUIRE_MEM => {
+                counts.acquires += 1;
+                counts.gl2 += u32::from(*packet.get(7)? & (3 << 14) != 0);
+            }
+            EVENT_WRITE if matches!(packet[1] & 0x3f, 7 | 16) => counts.partial += 1,
+            WAIT_REG_MEM => counts.waits += 1,
+            DISPATCH_DIRECT | DISPATCH_INDIRECT => counts.dispatches += 1,
+            _ => {}
+        }
+        words = &words[length..];
+    }
+    Some(counts)
+}
+
+#[test]
+fn trace_counts_raw_packets_and_skips_payload_words() {
+    let mut ib = Ib::new(true);
+    ib.acquire_inv();
+    let raw = ib.w.clone();
+    ib.write_data(0x1000, &raw);
+    ib.w.extend(raw);
+    ib.cs_partial_flush();
+    ib.ps_partial_flush();
+    ib.acquire_cache(CacheInvalidate { l2: false, ..CacheInvalidate::CONSERVATIVE });
+    ib.wait_mem(0x1000, 0, u32::MAX, Cmp::Equal);
+    ib.pad(256);
+    assert_eq!(packet_counts(&ib.w), Some(PacketCounts {
+        acquires: 3, gl2: 2, partial: 2, waits: 1, dispatches: 0,
+    }));
+    assert_eq!(packet_counts(&ib.w[..7]), None);
+    assert_eq!(packet_counts(&[crate::pm4::pkt3(crate::pm4::ACQUIRE_MEM, 0), 0]), None);
+}
+
 // Only during an explicit native timeline. Each pair of timestamps owns
 // its storage until device teardown, including work pending at capture end.
 const MAX_PAIRS: u64 = 65536;
@@ -157,7 +213,7 @@ struct Stamps {
     memory: queue::GpuBuf,
     next: AtomicU64,
     active: AtomicBool,
-    records: Mutex<Vec<(Ticket, u64, &'static str)>>,
+    records: Mutex<Vec<(Ticket, u64, &'static str, Option<PacketCounts>)>>,
 }
 
 fn stamp_ib(ib: &mut Ib, gfx12: bool, va: u64) {
@@ -271,7 +327,7 @@ impl Queues {
         (rc == 0 && clock != 0).then_some(clock)
     }
 
-    pub(crate) fn ib_trace(&self, enable: bool) -> Vec<(Ticket, u64, u64, &'static str)> {
+    pub(crate) fn ib_trace(&self, enable: bool) -> Vec<(Ticket, u64, u64, &'static str, Option<PacketCounts>)> {
         let Some(stamps) = &self.s.stamps else { return Vec::new() };
         let mut records = stamps.records.lock().unwrap();
         stamps.active.store(enable, Ordering::Release);
@@ -282,7 +338,7 @@ impl Queues {
         let points: Vec<_> = self.s.lanes.iter().map(|l| l.h.point()).collect();
         let count = records.len();
         let mut spans = Vec::with_capacity(count);
-        for (ticket, slot, kind) in records.drain(..) {
+        for (ticket, slot, kind, counts) in records.drain(..) {
             let index = ticket.queue.0 as usize;
             if points[index] < ticket.seq || self.s.lanes[index].failed_from.load(Ordering::Acquire) != 0 {
                 continue;
@@ -293,7 +349,7 @@ impl Queues {
                 let p = stamps.memory.cpu.cast::<u64>().add(slot as usize * 2);
                 (p.read_volatile(), p.add(1).read_volatile())
             };
-            if a != 0 && a <= b { spans.push((ticket, a, b, kind)); }
+            if a != 0 && a <= b { spans.push((ticket, a, b, kind, counts)); }
         }
         eprintln!("native IB timestamps: {}/{} completed, {} slots used", spans.len(), count, stamps.next.load(Ordering::Relaxed));
         spans
@@ -437,8 +493,9 @@ impl Queues {
             let sample = s.stamps.as_ref().filter(|st| st.active.load(Ordering::Acquire)).and_then(|st| {
                 let slot = st.next.fetch_add(1, Ordering::Relaxed);
                 if slot >= MAX_PAIRS { return None; }
+                let counts = packet_counts(&ib.w);
                 stamp_ib(ib, gfx12, st.memory.va + slot * 16);
-                Some((st, slot))
+                Some((st, slot, counts))
             });
             let t0 = std::time::Instant::now();
             let r = queue.reserve(ib)?;
@@ -462,8 +519,8 @@ impl Queues {
             crate::engine::time("submit: ioctl (+bo list)", elapsed);
             crate::engine::time("submit: BO list and publication", publication);
             debug_assert_eq!(t.seq, next);
-            if let Some((st, slot)) = sample {
-                st.records.lock().unwrap().push((t, slot, kind));
+            if let Some((st, slot, counts)) = sample {
+                st.records.lock().unwrap().push((t, slot, kind, counts));
             }
             waits.clear();
             if let Some(seq) = effect {
