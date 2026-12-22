@@ -663,7 +663,8 @@ impl NativeBackend {
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
     fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>) -> Result<Vec<Entry>, String> {
-        let items: HashMap<u32, u64> = list.items().iter().copied().collect();
+        // Builder::item guarantees strictly increasing indices, including on slices.
+        let mut items = list.items().iter().copied().peekable();
         let mut out = Vec::with_capacity(list.work().len());
         let mut ordering_writes = Vec::new();
         // Standalone (no Composite caller): a node the engine cannot run is skipped and counted;
@@ -677,7 +678,7 @@ impl NativeBackend {
                 let Op::Wait(condition) = work.node.op else { unreachable!("writer receipt on non-wait node") };
                 waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
             }
-            let item = items.get(&(index as u32)).copied();
+            let item = items.next_if(|&(at, _)| at as usize == index).map(|(_, seq)| seq);
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
@@ -981,7 +982,11 @@ impl NativeBackend {
         } else {
             let t0 = Instant::now();
             let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, cache, after, cpu_wait);
-            time("queue submit", t0.elapsed());
+            let elapsed = t0.elapsed();
+            time("queue submit", elapsed);
+            if let Some(kind) = light_submit(&entries, &waits, after) {
+                time(kind, elapsed);
+            }
             result
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
@@ -996,7 +1001,10 @@ impl NativeBackend {
         let mut start = 0;
         let mut last = sync::Ticket { queue: lane, seq: 0 };
         let mut dependencies = after.to_vec();
+        let lock_start = Instant::now();
         let mut labels = self.submitted_labels.lock().unwrap();
+        let held_up = lock_start.elapsed();
+        if held_up.as_micros() >= 10 { time("submit: label lock >=10us", held_up); }
         for wait in waits {
             if labels.valid(q, &wait.condition, wait.writer) {
                 let writer = self.ticket(wait.writer).ok_or_else(|| QueueError::Submit("native label writer queue disappeared".into()))?;
@@ -1177,6 +1185,15 @@ fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]
     if SEEN.get_or_init(Default::default).lock().unwrap().insert((at, result.is_ok())) {
         eprintln!("{line}");
     }
+}
+
+/// Count candidates separately from work that carries ordering dependencies.
+/// The elapsed times are subsets of "queue submit". Barriers still execute.
+fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)]) -> Option<&'static str> {
+    if !waits.is_empty() || !after.is_empty() { return None; }
+    if entries.is_empty() { return Some("submit: empty"); }
+    entries.iter().all(|e| matches!(e.item, Item::Barrier | Item::CpBarrier { .. } | Item::PfpSyncMe))
+        .then_some("submit: barriers only")
 }
 
 /// Only immutable launch words may establish non-overlap. A guest-memory
@@ -1961,6 +1978,15 @@ mod access_tests {
             open: false,
             picked: false,
         }
+    }
+
+    #[test]
+    fn light_submits_exclude_dependencies_and_effects() {
+        assert_eq!(light_submit(&[], &[], &[]), Some("submit: empty"));
+        assert_eq!(light_submit(&[], &[], &[(4, 7)]), None);
+        let barrier = Entry { item: Item::Barrier, item_seq: 0 };
+        assert_eq!(light_submit(&[barrier], &[], &[]), Some("submit: barriers only"));
+        assert_eq!(light_submit(&[Entry { item: Item::Notify, item_seq: 12 }], &[], &[]), None);
     }
 
     #[test]
