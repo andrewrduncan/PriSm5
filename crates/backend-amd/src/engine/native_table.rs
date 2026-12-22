@@ -37,12 +37,108 @@ thread_local! {
 /// next use, after that write completes.
 const STALE: u64 = u64::MAX;
 
+// Reject a map racing the current scan. Across flips use the VM's narrower
+// backing generation so unrelated streaming mappings do not discard all watches.
+static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn mapping_changed() {
+    MAP_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+// A follower shares a completed refresh only within one CPU visibility
+// interval. Kernel marks themselves are rearmed on every successful scan.
+static VIEW_EPOCH: AtomicU64 = AtomicU64::new(1);
+pub(super) fn end_view_epoch() { VIEW_EPOCH.fetch_add(1, Ordering::AcqRel); }
+static REFRESH: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+pub(crate) fn reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() == Ok("1"))
+}
+
+#[derive(Default)]
+struct WriteNotes(Vec<(u64, u64)>);
+
+impl WriteNotes {
+    fn repeat(&mut self, writes: &[(u64, u64)]) -> bool {
+        if self.0 == writes { return true; }
+        self.0.clear();
+        if writes.len() <= 64 { self.0.extend_from_slice(writes); }
+        false
+    }
+    fn changed(&mut self) { self.0.clear(); }
+}
+
+#[test]
+fn repeated_notes_expire_on_refresh_or_write_set_change() {
+    let mut notes = WriteNotes::default();
+    let writes = [(4096, 8192)];
+    assert!(!notes.repeat(&writes));
+    assert!(notes.repeat(&writes));
+    assert!(!notes.repeat(&[(4096, 8193)]));
+    notes.changed();
+    assert!(!notes.repeat(&[(4096, 8193)]));
+}
+
+#[derive(Clone)]
+struct ShadowWatch {
+    range: std::ops::Range<u64>,
+    epoch: u64,
+    token: u64,
+    hashed: u64,
+    source_mode: Option<u32>,
+    view_epoch: u64,
+    hot: u8,
+}
+
+fn all_hot(r: &std::ops::Range<u64>, pages: &[u64]) -> bool {
+    let count = (r.end.div_ceil(4096) - r.start / 4096) as usize;
+    (1..=16).contains(&count) && pages.len() == count
+        && pages.iter().enumerate().all(|(i, p)| *p == (r.start / 4096 + i as u64) * 4096)
+}
+
+#[test]
+fn hot_ranges_require_every_page() {
+    assert!(all_hot(&(1..8192), &[0, 4096]));
+    assert!(!all_hot(&(1..8192), &[0]));
+    assert!(!all_hot(&(0..17*4096), &(0..17*4096).step_by(4096).collect::<Vec<_>>()));
+}
+
+impl ShadowWatch {
+    fn share(&self, range: &std::ops::Range<u64>, backing: Option<u64>, generation: u64, mode: Option<u32>, view: u64) -> bool {
+        self.view_epoch == view && backing.is_some_and(|id| self.valid(range, id, generation, mode))
+    }
+
+    fn valid(&self, range: &std::ops::Range<u64>, epoch: u64, generation: u64, source_mode: Option<u32>) -> bool {
+        // A CPU watch does not see unreported GPU stores. Keep a periodic
+        // full comparison as a backstop in addition to known write barriers.
+        self.range == *range && self.epoch == epoch && self.source_mode == source_mode
+            && generation.saturating_sub(self.hashed) < 32
+    }
+}
+
+#[test]
+fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
+    let w = ShadowWatch { range: 0x1040..0x2800, epoch: 1, token: 42, hashed: 3, source_mode: Some(27), view_epoch: 1, hot: 0 };
+    assert!(w.share(&w.range, Some(1), 7, Some(27), 1));
+    assert!(!w.share(&w.range, Some(1), 7, Some(27), 2));
+    assert!(!w.share(&w.range, None, 7, Some(27), 1));
+    assert!(!w.share(&w.range, Some(2), 7, Some(27), 1));
+    assert!(w.valid(&w.range, 1, 7, Some(27)));
+    assert!(!w.valid(&w.range, 1, 7, None));
+    assert!(!w.valid(&w.range, 2, 7, Some(27)));
+    assert!(!w.valid(&(0x1040..0x2801), 1, 7, Some(27)));
+    assert!(!w.valid(&w.range, 1, 35, Some(27)));
+}
+
 #[derive(Default)]
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
     /// Per exact T#: its shadow, the guest bytes' hash it was uploaded from, and the flip it
     /// was last checked in (checked again once per flip).
-    images: HashMap<[u32; 8], (Arc<NativeImage>, u64, u64)>,
+    images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
+    notes: WriteNotes,
+    watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
     pool: Option<Arc<NativeImagePool>>,
@@ -503,6 +599,8 @@ impl NativeBackend {
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
+        let TableState { images, watches, .. } = &mut *t;
+        watches.retain(|key, _| images.contains_key(key));
         if t.tables.len() > 4096 {
             t.tables.clear();
         }
@@ -510,7 +608,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -531,25 +629,12 @@ impl NativeBackend {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = std::time::Instant::now();
-        let info = plan_for(&self.code, self.host.as_ref(), launch);
-        super::time("table: plan_for", t0.elapsed());
-        let info = info?;
+        let reused = inputs.is_some();
+        let DispatchInputs { info, descriptors, buffers, samplers, images } =
+            DispatchInputs::for_table(inputs, &self.code, self.host.as_ref(), launch, &user)?;
+        super::time(if reused { "table: reused snapshot" } else { "table: descriptors" }, t0.elapsed());
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
-        let t0 = std::time::Instant::now();
-        let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None);
-        super::time("table: descriptors", t0.elapsed());
-        let (descriptors, _, _) = snap?;
-        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        for (i, (res, d)) in resources.iter().zip(&descriptors).enumerate() {
-            let Some(d) = d else { continue };
-            match res.kind {
-                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
-                ResKind::Image => images[i] = <[u32; 8]>::try_from(d.as_slice()).ok(),
-                _ => {}
-            }
-        }
         let is_image: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image).collect();
         let written: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image && res.written).collect();
         static TRACE_MOVIE: OnceLock<bool> = OnceLock::new();
@@ -869,13 +954,29 @@ impl NativeBackend {
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
-        let left = COPY.with(|copy| {
-            let mut new = copy.borrow_mut();
-            new.clear();
-            new.extend_from_slice(bytes);
-            if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
-            Ok::<_, String>(self.seen_pages.lock().unwrap().write_back(range.start, bytes, &new, keep))
-        })?;
+        static RETILE_MIN: OnceLock<u64> = OnceLock::new();
+        let min = *RETILE_MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok()
+            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+        let publish = |guest: &mut [u8], new: &[u8]| {
+            self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
+        };
+        let gpu = if min > 0 && bytes.len() as u64 >= min {
+            let t0 = Instant::now();
+            let pool = self.table.try_lock().ok().and_then(|t| t.pool.clone());
+            let result = pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)).transpose()?;
+            if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
+            result
+        } else { None };
+        let left = match gpu {
+            Some(left) => left,
+            None => COPY.with(|copy| {
+                let mut new = copy.borrow_mut();
+                new.clear();
+                new.extend_from_slice(bytes);
+                if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
+                Ok::<_, String>(publish(bytes, &new))
+            })?,
+        };
         if !left.is_empty() {
             static N: AtomicU64 = AtomicU64::new(0);
             let who = match cpu {
@@ -938,13 +1039,14 @@ impl NativeBackend {
         // (Asked before the copy, whose own stores would count as the CPU's; and outside the
         // guest mapping's guard, which the scan takes itself.)
         let cpu = self.cpu_pages(range.start, range.end);
+        let mut skipped_pages = false;
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
                 match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref()) {
                     // (With pages left as the CPU wrote them the shadow is not what they hold:
                     // its entry is checked, and taken again, at its next use.)
                     Ok(0) => written_hash = Some(fast_hash(bytes)),
-                    Ok(_) => {}
+                    Ok(_) => skipped_pages = true,
                     Err(e) => eprintln!("native shadow write-back {:#x}: {e}", range.start),
                 }
             }
@@ -961,10 +1063,23 @@ impl NativeBackend {
         // uploads, 51 s in 240 s, mostly shadows read back after their own write-back).
         if let Some(hash) = written_hash.filter(|_| !RELOAD_AFTER_WRITE_BACK.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_RELOAD").as_deref() == Ok("1"))) {
             let generation = t.generation;
+            t.notes.changed();
             for entry in t.images.values_mut() {
                 if std::ptr::eq(Arc::as_ptr(&entry.0), image) {
-                    entry.1 = hash;
+                    entry.1 = Some(hash);
                     entry.2 = generation;
+                }
+            }
+        }
+        if skipped_pages {
+            // Neither the pre-dispatch hash nor a prior clean take represents
+            // this mixture of CPU pages and newly retiled GPU output.
+            let TableState { images, watches, .. } = &mut *t;
+            for (key, (cached, hash, checked)) in images {
+                if std::ptr::eq(Arc::as_ptr(cached), image) {
+                    *hash = None;
+                    *checked = STALE;
+                    watches.remove(key);
                 }
             }
         }
@@ -1102,10 +1217,92 @@ impl NativeBackend {
         // (A cached shadow in the other equation is not reused.)
         // (A shadow whose own write-back left the bytes in `host_now`'s equation matches too:
         // the hash then says whether they are still its.)
-        let known = known.filter(|(image, _)| (image.host_mode() == host_now || image.written_host_mode() == host_now)
+        drop(mine);
+        let mut known = known.filter(|(image, _)| (image.host_mode() == host_now || image.written_host_mode() == host_now)
             && (!written || image.written_host_mode() == plan.written_host_mode()));
         if written {
             self.watch_pages(range.start, range.end);
+        }
+        // Only skip the old periodic full hash after an armed, exclusive,
+        // unchanged watch. Known GPU/host invalidations (STALE) still force
+        // a read. The VM check and scan must run outside the table lock.
+        // Serialize only the slow refresh, after all producer waits. Never
+        // hold the table lock while waiting for a concurrent refresher.
+        let view_epoch = VIEW_EPOCH.load(Ordering::Acquire);
+        let _refresh = reuse_enabled().then(|| REFRESH[((range.start >> 16) & 63) as usize].lock().unwrap());
+        let len = range.end - range.start;
+        let backing = if len >= 4096 && reuse_enabled() {
+            self.queues.vm().shadow_generation(range.start, len)
+        } else { None };
+        if backing.is_some() {
+            let t = self.table.lock().unwrap();
+            if let Some((image, _, checked)) = t.images.get(&words)
+                && *checked == generation && t.watches.get(&words).is_some_and(|w|
+                    w.share(&range, backing, generation, host_now, view_epoch))
+                && (!written || image.written_host_mode() == plan.written_host_mode())
+                && (!written || image.pages_seen())
+                && view_epoch == VIEW_EPOCH.load(Ordering::Acquire)
+            {
+                super::time("shadow: shared refresh", t_lookup.elapsed());
+                return Ok(Some(image.clone()));
+            }
+        }
+        let epoch = MAP_EPOCH.load(Ordering::Acquire);
+        let mut arm = None;
+        let mut partial = None;
+        let mut hot_upload = false;
+        if len >= 4096 && reuse_enabled()
+        {
+            let start = Instant::now();
+            let prior = self.table.lock().unwrap().watches.remove(&words)
+                .filter(|w| backing.is_some_and(|id| w.valid(&range, id, generation, host_now)));
+            if !written && prior.as_ref().is_some_and(|w| w.hot >= 2 && generation < w.hashed + 8) {
+                // Recently rewritten small textures: bypass both the scan
+                // and hash. No clean proof survives an unconditional upload.
+                hot_upload = true;
+                arm = prior;
+            } else if let Some(id) = backing
+                && let Some((token, dirty)) = self.host.shadow_scan(range.start, len, prior.as_ref().map(|w| w.token))
+            {
+                let clean = dirty.as_ref().is_some_and(Vec::is_empty);
+                if clean && let (Some(old), Some((image, hash))) = (prior.as_ref(), &known) {
+                    let mut t = self.table.lock().unwrap();
+                    if let Some((current, current_hash, checked)) = t.images.get_mut(&words)
+                        && *checked != STALE && Arc::ptr_eq(current, image) && current_hash == hash
+                        && (!written || image.pages_seen())
+                        && epoch == MAP_EPOCH.load(Ordering::Acquire)
+                    {
+                        *checked = generation;
+                        t.notes.changed();
+                        t.watches.insert(words, ShadowWatch { token, view_epoch, hot: 0, ..old.clone() });
+                        super::time("shadow: clean watch hit", start.elapsed());
+                        return Ok(Some(image.clone()));
+                    }
+                }
+                let mut hot = 0;
+                if !written && epoch == MAP_EPOCH.load(Ordering::Acquire)
+                    && let Some(pages) = dirty.filter(|p| !p.is_empty())
+                    && let Some((old, _)) = known.as_ref()
+                {
+                    let mut t = self.table.lock().unwrap();
+                    if let Some((current, _, checked)) = t.images.get(&words)
+                        && *checked != STALE && Arc::ptr_eq(current, old)
+                    {
+                        if all_hot(&range, &pages) {
+                            hot = prior.as_ref().map_or(1, |w| w.hot.saturating_add(1));
+                        }
+                        // Only the table and our lookup may own the image.
+                        // A submitted or pending list retains a separate Arc.
+                        if !old.pages_seen() && plan.can_refresh_slices() && pages.len() <= 64 && Arc::strong_count(old) == 2 {
+                            let (image, _, _) = t.images.remove(&words).unwrap();
+                            known = None;
+                            partial = Some((image, pages));
+                        }
+                    }
+                }
+                arm = Some(ShadowWatch { range: range.clone(), epoch: id, token, hashed: generation, source_mode: host_now, view_epoch, hot });
+            }
+            super::time(if arm.is_some() { "shadow: watch dirty or cold" } else { "shadow: watch unavailable" }, start.elapsed());
         }
         let t_read = Instant::now();
         let mut plan = Some(plan);
@@ -1120,15 +1317,57 @@ impl NativeBackend {
         let mut unsettled = false;
         let mut take = |bytes: &[u8]| {
             let t0 = Instant::now();
+            if hot_upload && !ahead {
+                result = pool.upload(plan.take().unwrap(), bytes).map(|image| (image, None));
+                timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                timing[2] = bytes.len() as u64;
+                super::time("shadow: hot upload", t0.elapsed());
+                return;
+            }
+            if let Some((mut image, pages)) = partial.take()
+                && Arc::get_mut(&mut image).is_some_and(|i| i.refresh_slices(bytes, &pages))
+            {
+                result = Ok((image, None));
+                timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                super::time("shadow: partial upload", t0.elapsed());
+                return;
+            }
+            // A newer shadow must settle before the GPU reads guest memory.
+            // Snapshot first-writer pages before dispatch, under the same guard.
+            if !ahead {
+                let upload = pool.try_gpu_upload(self.queues.vm(), &mut plan, bytes, || {
+                    if written {
+                        self.seen_pages.lock().unwrap().record(range.start, bytes);
+                    }
+                });
+                match upload {
+                    Ok(Some(image)) => {
+                        if written {
+                            image.set_pages_seen();
+                        }
+                        // No CPU content sum was calculated.
+                        result = Ok((image, None));
+                        timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                        timing[2] = bytes.len() as u64;
+                        super::time("shadow: GPU detile", t0.elapsed());
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        return;
+                    }
+                }
+            }
             let hash = fast_hash(bytes);
             timing[0] = t0.elapsed().as_micros() as u64;
             result = match &known {
-                Some((image, h)) if *h == hash => {
+                Some((image, h)) if *h == Some(hash) => {
                     if written && !image.pages_seen() {
                         self.seen_pages.lock().unwrap().record(range.start, bytes);
                         image.set_pages_seen();
                     }
-                    Ok((image.clone(), hash))
+                    Ok((image.clone(), Some(hash)))
                 }
                 _ if ahead => {
                     unsettled = true;
@@ -1136,7 +1375,7 @@ impl NativeBackend {
                 }
                 _ => {
                     let t1 = Instant::now();
-                    let r = pool.upload(plan.take().unwrap(), bytes).map(|image| (image, hash));
+                    let r = pool.upload(plan.take().unwrap(), bytes).map(|image| (image, Some(hash)));
                     if let (true, Ok((image, _))) = (written, &r) {
                         self.seen_pages.lock().unwrap().record(range.start, bytes);
                         image.set_pages_seen();
@@ -1169,11 +1408,11 @@ impl NativeBackend {
             });
             timing[0] = t0.elapsed().as_micros() as u64;
             match (hash, &known) {
-                (Some(h), Some((image, k))) if h == *k && (!written || image.pages_seen()) => result = Ok((image.clone(), h)),
+                (Some(h), Some((image, k))) if Some(h) == *k && (!written || image.pages_seen()) => result = Ok((image.clone(), Some(h))),
                 (Some(h), _) => {
                     if let Some(bytes) = self.host.copy_guest_bytes_sparse(range.start, range.end - range.start) {
                         let t1 = Instant::now();
-                        result = pool.upload(plan.take().unwrap(), &bytes).map(|image| (image, h));
+                        result = pool.upload(plan.take().unwrap(), &bytes).map(|image| (image, Some(h)));
                         if let (true, Ok((image, _))) = (written, &result) {
                             self.seen_pages.lock().unwrap().record(range.start, &bytes);
                             image.set_pages_seen();
@@ -1199,6 +1438,11 @@ impl NativeBackend {
             t.stats[4] += timing[1];
             t.stats[5] += timing[2];
         }
+        t.watches.remove(&words);
+        if contiguous && let Some(watch) = arm && epoch == MAP_EPOCH.load(Ordering::Acquire) {
+            t.watches.insert(words, watch);
+        }
+        t.notes.changed();
         t.images.insert(words, (image.clone(), hash, generation));
         Ok(Some(image))
     }
@@ -1221,9 +1465,13 @@ impl NativeBackend {
             if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() {
                 return;
             }
-            for entry in t.images.values_mut() {
-                if hits(entry.0.guest_range()) {
-                    entry.2 = STALE;
+            // Only the idempotent STALE notes repeat. Never skip recording
+            // WRITES, waiting on tickets, or flushing newly dirty shadows.
+            if !reuse_enabled() || !t.notes.repeat(&writes) {
+                for entry in t.images.values_mut() {
+                    if hits(entry.0.guest_range()) {
+                        entry.2 = STALE;
+                    }
                 }
             }
             t.retiring.iter().filter(|(_, keeps)| keeps.iter().any(|k| matches!(k, Keep::Image(image, true) if hits(image.guest_range()))))

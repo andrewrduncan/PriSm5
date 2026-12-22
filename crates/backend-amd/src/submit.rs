@@ -180,6 +180,38 @@ struct Lane {
 /// Reads a guest dword by guest VA (None: unmapped). Set by the runtime.
 pub type GuestReader = Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>;
 
+// A zero proof lives only across adjacent full-page DMA clears in one
+// graphics IB. Nothing is remembered across submissions or another item
+// (including any write, wait, barrier or completion). Thus a subsequent CPU
+// access, shadow write-back or remap never inherits a previous IB's zeros.
+#[derive(Default)]
+struct ZeroRun(Option<(u64, u64)>);
+
+impl ZeroRun {
+    fn repeated(&mut self, item: &Item) -> bool {
+        let previous = self.0.take();
+        let Item::DmaFill { dst, bytes, value: 0 } = *item else { return false };
+        if bytes == 0 || (dst | bytes) & 4095 != 0 { return false; }
+        let Some(end) = dst.checked_add(bytes) else { return false };
+        self.0 = Some((dst, end));
+        previous.is_some_and(|(a, b)| a <= dst && end <= b)
+    }
+}
+
+#[test]
+fn native_writers_break_the_zero_run() {
+    let mut run = ZeroRun::default();
+    let clear = Item::DmaFill { dst: 4096, bytes: 8192, value: 0 };
+    assert!(!run.repeated(&clear));
+    assert!(run.repeated(&Item::DmaFill { dst: 8192, bytes: 4096, value: 0 }));
+    assert!(!run.repeated(&Item::WriteData { va: 8192, data: vec![42] }));
+    assert!(!run.repeated(&clear));
+    assert!(!run.repeated(&Item::Barrier));
+    assert!(!run.repeated(&clear));
+    assert!(!run.repeated(&Item::DmaFill { dst: 4096, bytes: 4096, value: 1 }));
+    assert!(!run.repeated(&clear));
+}
+
 /// `(value & mask) cmp reference`, as WAIT_REG_MEM evaluates it.
 pub fn holds(value: u32, reference: u32, mask: u32, cmp: Cmp) -> bool {
     let v = value & mask;
@@ -602,7 +634,10 @@ impl Queues {
             *last = Some(t);
             Ok(())
         };
+        let mut zero = ZeroRun::default();
         for (at, e) in list.iter().enumerate() {
+            let repeated = q.0 == 0 && !lane.mec && crate::engine::reuse_enabled()
+                && zero.repeated(&e.item);
             match &e.item {
                 Item::Dispatch(d) => ib.dispatch(d),
                 Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
@@ -632,7 +667,9 @@ impl Queues {
                     ib.acquire_inv();
                 }
                 Item::DmaFill { dst, bytes, value } => {
-                    ib.dma_fill_on_ring(*dst, *bytes, *value, lane.mec);
+                    if !repeated || !s.vm.unaliased(*dst, *bytes) {
+                        ib.dma_fill_on_ring(*dst, *bytes, *value, lane.mec);
+                    }
                     ib.acquire_inv();
                 }
                 Item::LabelWrite { va, value, wide, when, .. } => match when {
