@@ -726,15 +726,56 @@ fn dynamic_resource_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128, 
 /// Scalar buffer loads use the base, stride and record count; the guest's
 /// format and vector addressing fields do not select the load width. On GFX12
 /// clear stride scaling and compression bits and give the copy a valid format.
-fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec<u32>, Refusal> {
+/// Prove a register offset from a directly preceding multiply or shift. A branch
+/// into the load's tail would bypass the alignment proof.
+fn scalar_buffer_offset_aligned(code: &[Inst], load: &Inst) -> bool {
+    if load.smem_offset() < 0 || load.smem_offset() % 4 != 0 {
+        return false;
+    }
+    let offset = load.smem_soffset();
+    if offset == crate::OP_NULL {
+        return true;
+    }
+    if offset > OP_VCC_LO + 1 {
+        return false;
+    }
+    let Ok(index) = code.binary_search_by_key(&load.pc, |inst| inst.pc) else { return false };
+    let Some(previous) = code[..index].iter().rev().find(|inst| {
+        let Some(name) = inst.base_name() else { return true };
+        crate::translate::may_write_sgpr(inst, offset)
+            || (inst.enc == Enc::Smem && !name.starts_with("s_load") && !name.starts_with("s_buffer_load"))
+    }) else { return false };
+    if previous.enc != Enc::Sop2 || previous.sdst() != offset {
+        return false;
+    }
+    let constant = |operand| match operand {
+        128..=192 => Some(u32::from(operand - 128)),
+        OP_LITERAL => previous.lit,
+        _ => None,
+    };
+    let aligned = match previous.base_name() {
+        Some("s_mul_i32") => [previous.ssrc0(), previous.ssrc1()].into_iter()
+            .filter_map(constant).any(|factor| factor % 4 == 0),
+        Some("s_lshl_b32") => constant(previous.ssrc1()).is_some_and(|shift| (2..=31).contains(&shift)),
+        _ => false,
+    };
+    aligned && !code.iter().any(|inst| {
+        crate::pcflow::is_pc_op(inst) || inst.is_debug_branch()
+            || matches!(inst.base_name(), Some("s_rfe_b64" | "s_cbranch_i_fork" | "s_cbranch_g_fork" | "s_cbranch_join"))
+            || inst.branch_target().is_some_and(|target| previous.pc < target && target <= load.pc)
+    })
+}
+
+fn scalar_vsharp_shim(code: &[Inst], i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::{Asm, Src::{I, L, S}};
     let source = i.smem_sbase();
     if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
-        || i.smem_soffset() != crate::OP_NULL || i.smem_offset() < 0 || i.smem_offset() % 4 != 0
+        || !scalar_buffer_offset_aligned(code, i)
         || source % 4 != 0 || source + 4 > OP_VCC_LO
     {
         return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
     }
+    free &= !(1u128 << i.smem_soffset());
     let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for scalar V# shim", i.pc));
     let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
@@ -1166,7 +1207,7 @@ pub fn common_subset_with_image_uses(
             let rewritten = if i.enc == Enc::Smem {
                 // A scalar load can write its own source descriptor; every
                 // subsequent scalar use must read the new guest value.
-                scalar_vsharp_shim(i, free, use_info.scalar_byte_stride)?
+                scalar_vsharp_shim(&code, i, free, use_info.scalar_byte_stride)?
             } else {
                 if use_info.scalar_byte_stride {
                     return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
@@ -1556,6 +1597,45 @@ pub fn common_subset_with_image_uses(
 mod tests {
     fn common_ftz(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
         common_subset_with(words, &Opts { code_base, float_mode: Some(0xc0), ..Opts::default() })
+    }
+
+    #[test]
+    fn scalar_vsharp_shim_preserves_an_aligned_offset_aliased_by_its_destination() {
+        // s_mul_i32 vcc_lo, s14, 16; s_add_i32 s14, s14, 1;
+        // s_buffer_load_dwordx2 vcc_lo, s[8:11], 16 + vcc_lo.
+        let mul = 0x936a_900e;
+        let add = 0x810e_810e;
+        let load = [0xf424_1a84, 0xd400_0010];
+        let end = 0xbf81_0000;
+        let code = crate::decode_words(&[mul, add, load[0], load[1], end]).unwrap();
+        assert_eq!(code[2].sdst(), code[2].smem_soffset());
+        let rewritten = scalar_vsharp_shim(&code, &code[2], u128::MAX, false).unwrap();
+        let code = crate::decode_words(&rewritten).unwrap();
+        let rewritten_load = code.last().unwrap();
+        assert_eq!(rewritten_load.sdst(), OP_VCC_LO);
+        assert_eq!(rewritten_load.w1, load[1]);
+        assert_ne!(rewritten_load.smem_sbase(), 8);
+
+        let bypass = crate::decode_words(&[0xbf82_0002, mul, add, load[0], load[1], end]).unwrap();
+        assert!(!scalar_buffer_offset_aligned(&bypass, &bypass[3]));
+        let unaligned = crate::decode_words(&[0x936a_830e, add, load[0], load[1], end]).unwrap();
+        assert!(!scalar_buffer_offset_aligned(&unaligned, &unaligned[2]));
+
+        // The remaining DeS shader uses a literal factor 160, then reuses
+        // the same aligned s8 after a load, a wait and independent arithmetic.
+        let literal = crate::decode_words(&[
+            0x9308_ff05, 160, 0x8105_8105, 0xf428_000c, 0x1000_0020,
+            0xbf8c_c07f, add, 0xf42c_020c, 0x1000_0000, end,
+        ]).unwrap();
+        assert_eq!(literal[2].smem_soffset(), 8);
+        assert!(scalar_buffer_offset_aligned(&literal, &literal[2]));
+        assert!(scalar_buffer_offset_aligned(&literal, &literal[5]));
+
+        // An unknown opcode must not act as proof that s8 stayed intact.
+        let unknown = crate::decode_words(&[
+            0x9308_ff05, 160, 0x8686_0600, 0xf42c_020c, 0x1000_0000, end,
+        ]).unwrap();
+        assert!(!scalar_buffer_offset_aligned(&unknown, &unknown[2]));
     }
 
     #[test]

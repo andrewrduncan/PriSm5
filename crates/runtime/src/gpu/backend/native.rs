@@ -260,7 +260,7 @@ impl NativeHost for Host {
         let (w, h, pitch) = (a.width.clamp(1, 8192), a.height.clamp(1, 8192), a.pitch.max(a.width));
         let step = w.div_ceil(1920).max(1);
         let (ow, oh) = (w / step, h / step);
-        let hdr = (a.pixel_format >> 32) & 0xFFFF != 0;
+        let hdr = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
         let bytes = pitch as u64 * h as u64 * 4;
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {

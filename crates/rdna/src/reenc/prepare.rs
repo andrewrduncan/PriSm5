@@ -157,16 +157,19 @@ pub struct Prepared {
 /// place when the caller has proved a plain aligned layout and nonnegative
 /// immediate. GFX12 uses a separate per-use descriptor for proved aligned
 /// layouts, including a closed byte-stride-one view with dword-aligned extent.
-fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
-    let refuse = || Refusal(format!("{:#x}: guest scalar buffer layout is unproved", i.pc));
+fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, code: &[Inst], i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
+    let refuse = |reason| Refusal(format!("{:#x}: guest scalar buffer layout is unproved ({reason})", i.pc));
     if !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
-        return Err(refuse());
+        return Err(refuse("scalar instruction or control"));
     }
-    let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(refuse)?;
-    let resource = plan.resources.get(index).ok_or_else(refuse)?;
-    let words = proof.buffers.get(index).and_then(|w| *w).ok_or_else(refuse)?;
-    if resource.kind != analysis::ResKind::Buffer || resource.runtime || resource.picked || words[1] & 0xc000_0000 != 0 || words[0] & 3 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
-        return Err(refuse());
+    let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(|| refuse("unresolved resource"))?;
+    let resource = plan.resources.get(index).ok_or_else(|| refuse("missing resource"))?;
+    let words = proof.buffers.get(index).and_then(|w| *w).ok_or_else(|| refuse("missing descriptor snapshot"))?;
+    if resource.kind != analysis::ResKind::Buffer || resource.runtime || resource.picked {
+        return Err(refuse("dynamic or non-buffer resource"));
+    }
+    if words[1] & 0xc000_0000 != 0 || words[0] & 3 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
+        return Err(refuse("descriptor type, alignment or swizzle"));
     }
     // GFX12 repurposes reserved guest fields as stride scale and compression.
     // Convert a separate descriptor at the use; preserve live guest words.
@@ -177,9 +180,14 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
         let byte_stride = stride == 1;
         if (!byte_stride && stride % 4 != 0) || ((stride == 0 || byte_stride) && words[2] % 4 != 0)
             || (byte_stride && resource.open)
-            || i.smem_offset() % 4 != 0 || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
-            || i.smem_sbase() + 4 > crate::OP_VCC_LO {
-            return Err(refuse());
+        {
+            return Err(refuse("stride or extent"));
+        }
+        if !super::scalar_buffer_offset_aligned(code, i) {
+            return Err(refuse("unaligned or register offset"));
+        }
+        if i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
+            return Err(refuse("descriptor SGPR alignment or range"));
         }
         return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None, scalar_byte_stride: byte_stride }));
     }
@@ -621,7 +629,7 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
     for i in code {
         let name = i.base_name().unwrap_or("");
         if name.starts_with("s_buffer_") {
-            buffers.extend(scalar_buffer_use(host, plan, i, proof)?);
+            buffers.extend(scalar_buffer_use(host, plan, code, i, proof)?);
         }
         if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
             return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));

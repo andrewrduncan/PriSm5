@@ -292,11 +292,21 @@ pub struct Skipped {
     rows: Mutex<HashMap<String, (u64, String)>>,
     flips: AtomicU64,
     total: AtomicU64,
+    unbound_colours: AtomicU64,
 }
 
 impl Skipped {
     fn note(&self, reason: &str) {
         self.total.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_unbound_colour(&self, reason: &str) {
+        self.unbound_colours.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_row(&self, reason: &str) {
         let class = skip_class(reason);
         let mut rows = self.rows.lock().unwrap();
         let first = rows.len() < 256 && !rows.contains_key(&class);
@@ -328,7 +338,10 @@ impl Skipped {
         let rows = self.rows.lock().unwrap();
         let mut v: Vec<_> = rows.iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-        let _ = write!(out, "skipped {} nodes ({:.1} per flip) in {} kinds:", self.total.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed) as f64 / flips as f64, v.len());
+        let total = self.total.load(Ordering::Relaxed);
+        let colours = self.unbound_colours.load(Ordering::Relaxed);
+        let _ = write!(out, "skipped {total} nodes ({:.1} per flip), {colours} unbound colour slots ({:.1} per flip), in {} kinds:",
+            total as f64 / flips as f64, colours as f64 / flips as f64, v.len());
         for (class, (n, first)) in v.iter().take(32) {
             let _ = write!(out, "\n    {n:>9} ({:.2}/flip) {class}  [first: {first}]", *n as f64 / flips as f64);
         }
@@ -677,6 +690,9 @@ impl NativeBackend {
                     result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
                 }
             }
+            if standalone {
+                writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
+            }
             match result {
                 Ok(()) => {}
                 Err(e) if standalone => {
@@ -753,17 +769,18 @@ impl NativeBackend {
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
                         let t0 = Instant::now();
-                        let program = self.dispatch_program(list, index, &mut None);
-                        time(if program.is_ok() { "dispatch: program" } else { "dispatch: program (refused)" }, t0.elapsed());
-                        match program {
+                        let first = self.dispatch_program(list, index, &mut None);
+                        time(if first.is_ok() { "dispatch: program" } else { "dispatch: program refused" }, t0.elapsed());
+                        match first {
                             Ok(p) => p,
                             // Standalone: an image view the host cannot use in place goes
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
                                 let t0 = Instant::now();
-                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"));
-                                time(if item.is_ok() { "dispatch: table" } else { "dispatch: table (refused)" }, t0.elapsed());
-                                let item = item?;
+                                let item = self.table_dispatch(list, index);
+                                time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
+                                let (item, table_access) = item.map_err(|t| format!("{e}; image table: {t}"))?;
+                                access.add(&table_access);
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
@@ -802,7 +819,8 @@ impl NativeBackend {
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Op::Draw(d) if before_read.is_none() => {
-                    let item = self.draw(list, work, d)?;
+                    let (item, writes) = self.draw(list, work, d, lane)?;
+                    access.add(&writes);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -1118,7 +1136,25 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
     }
 }
 
-fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
+/// DS_NATIVE_WRITER_LOG=0x<va>: name each node whose known writes cover `va`, and each
+/// skipped node (whose writes are unknown) in the same flip, to find who should write a surface.
+fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]>) {
+    static TARGET: OnceLock<Option<u64>> = OnceLock::new();
+    let Some(va) = *TARGET.get_or_init(|| std::env::var("DS_NATIVE_WRITER_LOG").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) else { return };
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<(u64, bool)>>> = OnceLock::new();
+    let covers = writes.map(|w| w.iter().any(|&(a, n)| a <= va && va < a + n));
+    let line = match (result, covers) {
+        (Ok(()), Some(true)) => format!("native writer of {va:#x}: {at:#x} (emitted)"),
+        (Ok(()), None) => format!("native writer of {va:#x}?: {at:#x} (emitted, writes unknown)"),
+        (Err(e), _) => format!("native writer of {va:#x}?: {at:#x} skipped: {}", e.chars().take(200).collect::<String>()),
+        _ => return,
+    };
+    if SEEN.get_or_init(Default::default).lock().unwrap().insert((at, result.is_ok())) {
+        eprintln!("{line}");
+    }
+}
+
+pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
     for (index, r) in resources.iter().enumerate() {
         if r.kind == ResKind::Sampler { continue; }
@@ -1235,7 +1271,50 @@ fn word(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Prov, user: &[u32], code_b
         }
         Prov::PtrLo(q, b) => Some(ptr(read, q, user, code_base)?.checked_add(*b as u64)? as u32),
         Prov::PtrHi(q, b) => Some((ptr(read, q, user, code_base)?.checked_add(*b as u64)? >> 32) as u32),
+        // A dword the shader computes from draw-time dwords (s_or of flags, a select, a load at
+        // a computed offset): evaluated here from the same tracked reads.
+        Prov::Expr(e) => e.eval(&mut WordEnv { read, user, code_base }),
         _ => None,
+    }
+}
+
+/// `word`'s sources for an `Expr` evaluation.
+struct WordEnv<'r, 'u> {
+    read: &'r mut dyn FnMut(u64) -> Option<u32>,
+    user: &'u [u32],
+    code_base: u64,
+}
+
+impl<'a> rdna::analysis::ExprEnv<'a> for WordEnv<'_, '_> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        word(self.read, p, self.user, self.code_base)
+    }
+
+    fn load(&mut self, q: &'a Ptr, offset: u32) -> Option<u32> {
+        let va = ptr(self.read, q, self.user, self.code_base)?.checked_add(u64::from(offset))?;
+        (self.read)(va & !3)
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    use rdna::analysis::{BinOp, Expr, Shared};
+
+    #[test]
+    fn a_computed_descriptor_word_is_evaluated_from_its_sources() {
+        // user[0] | (mem[user[2..4] + 8] & 0xff00)
+        let mem = Prov::Mem(Ptr::User(2), 8);
+        let e = Expr::Bin(BinOp::Or, Shared::new(Expr::Leaf(Prov::User(0))),
+            Shared::new(Expr::Bin(BinOp::And, Shared::new(Expr::Leaf(mem)), Shared::new(Expr::Leaf(Prov::Const(0xff00))))));
+        let user = [0x11, 0, 0x1000, 0];
+        let mut reads = Vec::new();
+        let mut read = |va: u64| { reads.push(va); (va == 0x1008).then_some(0xabcd) };
+        assert_eq!(word(&mut read, &Prov::Expr(Shared::new(e)), &user, 0), Some(0xab11));
+        assert_eq!(reads, vec![0x1008]);
+        // An unreadable source leaves the word unresolved.
+        let mut none = |_: u64| None;
+        assert_eq!(word(&mut none, &Prov::Expr(Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(2), 0)))), &user, 0), None);
     }
 }
 
@@ -1403,9 +1482,9 @@ impl Backend for NativeBackend {
     }
 
     fn host_wrote(&self, range: GuestRange) {
+        self.submitted_labels.lock().unwrap().host_wrote(range.start, range.size);
         reenc::unmark_host_tiled(range.start, range.size);
         self.table_host_wrote(range.start, range.size);
-        self.submitted_labels.lock().unwrap().host_wrote(range.start, range.size);
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {
@@ -1556,8 +1635,9 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} draws, {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
+            "native: {} draws ({} no-ops), {} lists, {} dispatches, {} descriptor classes ({} refused), {} KiB code; {} class hits ({} ms class proof), program ids made {} ({} ms, {} ms preparing): placed already {}, lifted {}, from the store {}, code shared {}; ",
             self.graphics.draws.load(Ordering::Relaxed),
+            self.graphics.no_ops.load(Ordering::Relaxed),
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
@@ -1876,6 +1956,21 @@ mod access_tests {
         assert_eq!(packet_name(&Op::Nop, 0x10), "");
     }
 
+
+    #[test]
+    fn skip_census_counts_unbound_slots_separately_from_skipped_nodes() {
+        let skipped = Skipped::default();
+        skipped.flip();
+        skipped.flip();
+        skipped.note("guest fixture omitted");
+        for slot in 0..3 {
+            skipped.note_unbound_colour(&format!("CB slot unbound: tiled target, no private layout, slot {slot}"));
+        }
+        let mut report = String::new();
+        skipped.table(&mut report);
+        assert!(report.starts_with("skipped 1 nodes (0.5 per flip), 3 unbound colour slots (1.5 per flip)"));
+        assert!(report.contains("3 (1.50/flip) CB slot unbound: tiled target, no private layout"));
+    }
 
     #[test]
     fn a_node_touching_memory_outside_the_live_vm_is_found() {

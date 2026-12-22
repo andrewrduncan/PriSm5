@@ -251,7 +251,8 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
 }
 
 /// Native linear storage for 2D views. GFX11 supports the default linear mip
-/// and array strides; GFX12 currently uses a single-mip explicit pitch.
+/// and array strides. GFX12 uses a 128-byte rendering pitch and different
+/// descriptor fields for the mip window.
 pub struct LinearImagePlan {
     /// Block-compressed guest texels decoded into the host's plain format on upload.
     bc: Option<Bc>,
@@ -278,9 +279,6 @@ impl LinearImagePlan {
             return Err("native linear descriptor needs a plain 2D texture");
         }
         let min_lod = (w1 >> 8) & 4095;
-        if gfx.is_gfx12() && (kind != 9 || levels != 1 || min_lod != 0) {
-            return Err("GFX12 linear shadow needs one 2D mip");
-        }
         let bc = Bc::of(texture.format());
         let format = match bc {
             Some(bc) => bc.host_format(texture.format()),
@@ -289,8 +287,12 @@ impl LinearImagePlan {
         let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
         let (width, height) = texture.dimensions();
         let host_element = bc.map_or(guest.element_bytes, Bc::texel_bytes);
-        let layout = surface::layout(0, host_element.trailing_zeros(), width, height, levels, false, 0)
-            .ok_or("native linear layout")?;
+        let element_log2 = host_element.trailing_zeros();
+        let layout = if gfx.is_gfx12() {
+            surface::gfx12_linear(element_log2, width, height, levels)
+        } else {
+            surface::layout(0, element_log2, width, height, levels, false, 0).ok_or("native linear layout")?
+        };
         let row_pitch = u64::from(layout.mips[0].pitch) * host_element as u64;
         let host = HostImage2d {
             va: 0, size: layout.size(layers), width, height, row_pitch,
@@ -330,8 +332,14 @@ impl LinearImagePlan {
             }
             descriptor[5] = (min_lod & 31) << 27;
             descriptor[6] = min_lod >> 5;
-        } else if self.layout.mips.len() != 1 || self.array || min_lod != 0 {
-            return None;
+        } else {
+            let levels = (self.layout.mips.len() - 1) as u32;
+            descriptor[1] |= levels << 12;
+            descriptor[4] = 0; // use the default per-level 128-byte row pitch
+            if self.array {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
+            }
+            descriptor = gfx12_shadow_view(descriptor, mip_window, array_window, min_lod);
         }
         Some(descriptor)
     }
@@ -531,6 +539,23 @@ fn bc1(b: &[u8], opaque: bool, out: &mut [u8; 64]) {
     }
 }
 
+/// Restore a guest view window on a GFX12 linear shadow descriptor. A cached
+/// allocation may be shared by views with different mip/layer windows.
+pub(crate) fn gfx12_shadow_view(
+    mut descriptor: [u32; 8], mip_window: u32, array_window: u32, min_lod: u32,
+) -> [u32; 8] {
+    let first = (mip_window >> 12) & 15;
+    let last = (mip_window >> 16) & 15;
+    descriptor[1] = (descriptor[1] & !(31 << 25)) | (first << 25);
+    descriptor[3] = (descriptor[3] & !(31 << 15)) | (last << 15);
+    if matches!(descriptor[3] >> 28, 11 | 13) {
+        descriptor[4] = array_window & 0x1fff_1fff;
+    }
+    descriptor[5] = (descriptor[5] & !(63 << 26)) | ((min_lod & 63) << 26);
+    descriptor[6] = (descriptor[6] & !127) | ((min_lod >> 6) & 127);
+    descriptor
+}
+
 pub struct NativeImage {
     plan: LinearImagePlan,
     buffer: GpuBuf,
@@ -679,7 +704,47 @@ mod tests {
         let offset = (plan.layout.slice_size + mip.offset) as usize;
         assert_eq!(&host[offset..offset + 96], &[42; 96]);
         assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
-        assert!(LinearImagePlan::new(GfxLevel::Gfx12, texture, None).is_err());
+    }
+
+    #[test]
+    fn gfx12_shadow_keeps_captured_sw5_rg8_uint_typed() {
+        let words = [0x04625020, 0xc120_0000, 0x010d_c1df, 0x9050_022c, 0, 0x0070_0000, 0, 0];
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!((desc[1] >> 17) & 255, 18);
+        assert_eq!((desc[3] >> 20) & 31, 0);
+        assert_eq!(desc[3] & 4095, 0x22c);
+        assert_eq!(plan.guest.element_bytes, 2);
+    }
+
+    #[test]
+    fn gfx12_shadow_preserves_mip_fields_and_uses_128_byte_rows() {
+        let mut words = SW9_R16;
+        words[1] = 0xc160_7f00; // R32_FLOAT, 0x7f fixed-point minimum LOD.
+        words[3] = 0xd092_1204; // 2D array, base mip 1, last mip 2.
+        words[4] = 0x0001_0001; // Layer 1 of two.
+        words[5] |= 2 << 4;
+        let texture = GuestTexture::decode(words);
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, texture, None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!(desc, [0x800000, 0xc22c2000, 0x0005c00b, 0xd0010204, 0x10001, 0xfc000000, 1, 0]);
+        let alternate = gfx12_shadow_view(desc, 0, 1, 0);
+        assert_eq!(alternate, [0x800000, 0xc02c2000, 0x0005c00b, 0xd0000204, 1, 0, 0, 0]);
+        assert_eq!(plan.size(), 2 * (24 + 12 + 6) * 256);
+        let mip = &plan.layout.mips[1];
+        assert_eq!(mip.offset, 6 * 256);
+        assert_eq!(mip.pitch * 4, 128);
+        let span = plan.guest.range.end - plan.guest.range.start;
+        let mut guest = vec![0; span as usize];
+        let texels = vec![42; 24 * 12 * 4];
+        plan.guest.retile_plane(&texels, 24 * 4, 1, 1, &mut guest).unwrap();
+        let mut host = vec![0; plan.size() as usize];
+        plan.copy_into(&guest, &mut host).unwrap();
+        let base = (plan.layout.slice_size + mip.offset) as usize;
+        assert_eq!(&host[base..base + 96], &[42; 96]);
+        assert_eq!(&host[base + 96..base + 128], &[0; 32]);
+        assert_eq!(&host[base + 128..base + 224], &[42; 96]);
+        assert_eq!(host.iter().filter(|&&byte| byte == 42).count(), texels.len());
     }
 
     #[test]

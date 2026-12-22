@@ -43,7 +43,7 @@ pub(super) struct TableState {
 }
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
-const GUEST_PIPES_LOG2: u32 = 4;
+pub(super) const GUEST_PIPES_LOG2: u32 = 4;
 
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
@@ -279,8 +279,9 @@ impl NativeBackend {
         }
     }
 
-    /// Dispatch `index` through the host image table, or why it cannot.
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<Item, String> {
+    /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
+    /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access), String> {
         let work = &list.work()[index];
         let (groups, initiator, args) = match work.node.op {
             Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => (groups, initiator, None),
@@ -297,13 +298,16 @@ impl NativeBackend {
         let user: Vec<u32> = (0..((rsrc2 >> 1) & 31) as usize).map(|i| r(sh::USER_DATA_0 + i)).collect();
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let t0 = Instant::now();
-        let info = plan_for(&self.code, self.host.as_ref(), launch)?;
+        let t0 = std::time::Instant::now();
+        let info = plan_for(&self.code, self.host.as_ref(), launch);
+        super::time("table: plan_for", t0.elapsed());
+        let info = info?;
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
-        let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None)?;
-        super::time("table: plan+snapshot", t0.elapsed());
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
+        let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None);
+        super::time("table: descriptors", t0.elapsed());
+        let (descriptors, _, _) = snap?;
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (res, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -328,6 +332,13 @@ impl NativeBackend {
             }).collect();
         let class = hash_words(shape.iter().map(Vec::as_slice));
         let cached = self.table.lock().unwrap().programs.get(&(info.id, class)).cloned();
+        super::time(if cached.is_some() { "table: program hit" } else { "table: program miss" }, std::time::Duration::ZERO);
+        if cached.is_none() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                eprintln!("native table program miss: code {code_base:#x} id {:#x} class {class:#x} shape {shape:x?}", info.id);
+            }
+        }
         let program = match cached {
             Some(p) => p?,
             None => {
@@ -361,9 +372,9 @@ impl NativeBackend {
         let views: Vec<(usize, [u32; 8], bool)> = program.image_slots().iter()
             .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
             .collect::<Result<_, String>>()?;
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let table = self.table_for(&views, program.table_slots());
-        super::time("table: views (shadows)", t0.elapsed());
+        super::time(if table.is_ok() { "table_for" } else { "table_for refused" }, t0.elapsed());
         let (va, slots) = table?;
         let mut d = Dispatch {
             code_va: code_base,
@@ -378,19 +389,37 @@ impl NativeBackend {
         };
         program.bind_table(&mut d, va, slots)?;
         self.table.lock().unwrap().stats[0] += 1;
-        Ok(match args {
+        let mut access = super::access(resources, &descriptors, &info.bounded_buffers);
+        if let Some(args) = args {
+            access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
+        }
+        Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        })
+        }, access))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, None)
+    }
+
+    pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, Some(render_targets))
+    }
+
+    fn build_texture_table(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: Option<&[u64]>) -> Result<(u64, usize), String> {
         let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
+            if !written {
+                if let Some(descriptor) = render_targets.and_then(|targets| self.gfx12_colour_sample(words, targets)) {
+                    table[slot] = descriptor;
+                    continue;
+                }
+            }
             let place = !self.gfx.is_gfx12() && reenc::in_place_view(NativeGfx::Gfx11, &words, written);
             match place.then(|| reenc::gfx11_host_tsharp(&words)).flatten() {
                 Some(host) => {
@@ -408,7 +437,14 @@ impl NativeBackend {
                             eprintln!("native written shadow: T# {words:08x?}");
                         }
                     }
-                    table[slot] = view_descriptor(image.descriptor(), &words);
+                    let descriptor = image.descriptor();
+                    table[slot] = if self.gfx.is_gfx12() {
+                        crate::native_images::gfx12_shadow_view(
+                            descriptor, words[3] & 0x000f_f000, words[4], (words[1] >> 8) & 4095,
+                        )
+                    } else {
+                        view_descriptor(descriptor, &words)
+                    };
                     if written {
                         // (Readers of these bytes now take this shadow, not the guest's bytes.)
                         let r = image.guest_range();
@@ -444,6 +480,7 @@ impl NativeBackend {
     /// shadow there is checked again at its next use).
     pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
         let end = start.saturating_add(size);
+        self.invalidate_gfx12_colours(start, end);
         let partial: Vec<Arc<NativeImage>> = {
             let mut t = self.table.lock().unwrap();
             t.host_written.insert(start, end);

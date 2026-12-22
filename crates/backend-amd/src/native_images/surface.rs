@@ -503,6 +503,19 @@ fn linear(elem_log2: u32, width: u32, height: u32, levels: u32, logical: &dyn Fn
     Layout { block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0], hi: None, z: None }
 }
 
+/// GFX12 uses 128-byte row pitch for texture accesses and 256-byte row pitch
+/// for mip and slice offsets. Like the guest, the smallest mip starts at zero.
+pub fn gfx12_linear(elem_log2: u32, width: u32, height: u32, levels: u32) -> Layout {
+    let logical = |level: u32| ((width >> level).max(1), (height >> level).max(1));
+    let mut layout = linear(elem_log2, width, height, levels, &logical);
+    let row_elements = 128 >> elem_log2;
+    for (level, mip) in layout.mips.iter_mut().enumerate() {
+        let padded_width = shift_ceil(width, level as u32);
+        mip.pitch = padded_width.next_multiple_of(row_elements);
+    }
+    layout
+}
+
 /// One mip of a 96-bit (32_32_32) texture (`linear_96`).
 impl Layout3d {
     fn slab_size(&self) -> u64 {
