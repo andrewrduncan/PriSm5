@@ -784,6 +784,9 @@ impl NativeBackend {
                 time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
             }
             if standalone && result.is_ok() {
+                if let Some(Entry { item: Item::Dispatch(d) | Item::DispatchIndirect { d, .. }, .. }) = out[mark..].last() {
+                    self.queues.ib_program(d.code_va, || Self::dispatch_key(list, index).map(|key| key.0));
+                }
                 // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
                 let vm = self.queues.vm();
                 let new = |v: &Option<Vec<(u64, u64)>>, m: Option<usize>| v.as_ref().map_or(&[][..], |v| &v[m.unwrap_or(v.len()).min(v.len())..]).to_vec();
@@ -1812,8 +1815,17 @@ impl Backend for NativeBackend {
         let lanes = self.lanes.lock().unwrap();
         records.into_iter().filter_map(|(t, begin, end, kind, counts)| {
             let queue = *lanes.get(t.queue.0 as usize)?;
-            let detail = counts.map_or_else(|| "packets unknown".to_owned(), |c|
-                format!("acq {} gl2 {} partial {} waits {} dispatches {}", c.acquires, c.gl2, c.partial, c.waits, c.dispatches));
+            let detail = counts.map_or_else(|| "packets unknown".to_owned(), |c| {
+                use std::fmt::Write;
+                let mut text = format!("acq {} gl2 {} partial {} waits {} dispatches {}", c.acquires, c.gl2, c.partial, c.waits, c.dispatches);
+                for (code, groups) in c.launches {
+                    match groups {
+                        Some([x, y, z]) => write!(text, " cs {code:x}@{x}x{y}x{z}"),
+                        None => write!(text, " cs {code:x}@indirect"),
+                    }.unwrap();
+                }
+                text
+            });
             Some(IbSpan { ticket: Ticket { queue, seq: t.seq }, begin, end, kind, detail })
         }).collect()
     }

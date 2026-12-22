@@ -174,18 +174,20 @@ pub fn holds(value: u32, reference: u32, mask: u32, cmp: Cmp) -> bool {
 
 /// Inspect the encoded stream, including draw packets embedded as raw words.
 /// Never count opcode-like register values. A partial decode is unusable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PacketCounts {
     pub acquires: u32,
     pub gl2: u32,
     pub partial: u32,
     pub waits: u32,
     pub dispatches: u32,
+    pub launches: Vec<(u64, Option<[u32; 3]>)>,
 }
 
 fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
     use crate::pm4::*;
     let mut counts = PacketCounts::default();
+    let mut code = 0;
     while let Some(&header) = words.first() {
         if header == NOP_PAD || header == 0x8000_0000 {
             words = &words[1..];
@@ -201,7 +203,18 @@ fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
             }
             EVENT_WRITE if matches!(packet[1] & 0x3f, 7 | 16) => counts.partial += 1,
             WAIT_REG_MEM => counts.waits += 1,
-            DISPATCH_DIRECT | DISPATCH_INDIRECT => counts.dispatches += 1,
+            SET_SH_REG if packet[1] == (reg::COMPUTE_PGM_LO - 0xb000) / 4 => {
+                code = (u64::from(*packet.get(2)?) << 8) | (u64::from(*packet.get(3)?) << 40);
+            }
+            DISPATCH_DIRECT | DISPATCH_INDIRECT => {
+                counts.dispatches += 1;
+                if counts.launches.len() < 32 {
+                    let groups = if (header >> 8) & 255 == DISPATCH_DIRECT {
+                        Some(packet.get(1..4)?.try_into().ok()?)
+                    } else { None };
+                    counts.launches.push((code, groups));
+                }
+            }
             _ => {}
         }
         words = &words[length..];
@@ -222,10 +235,23 @@ fn trace_counts_raw_packets_and_skips_payload_words() {
     ib.wait_mem(0x1000, 0, u32::MAX, Cmp::Equal);
     ib.pad(256);
     assert_eq!(packet_counts(&ib.w), Some(PacketCounts {
-        acquires: 3, gl2: 2, partial: 2, waits: 1, dispatches: 0,
+        acquires: 3, gl2: 2, partial: 2, waits: 1, dispatches: 0, launches: vec![],
     }));
     assert_eq!(packet_counts(&ib.w[..7]), None);
     assert_eq!(packet_counts(&[crate::pm4::pkt3(crate::pm4::ACQUIRE_MEM, 0), 0]), None);
+}
+
+#[test]
+fn ib_launches_distinguish_direct_from_indirect_counts() {
+    let mut ib = Ib::new(true);
+    let d = Dispatch {
+        code_va: 0xffff_8001_2345_6700, rsrc1: 0, rsrc2: 0, rsrc3: 0,
+        threads: [64, 1, 1], groups: [3, 2, 1], tmpring: 0, user: vec![], initiator: 1,
+    };
+    ib.dispatch(&d);
+    ib.dispatch_indirect(&d, 0x1234, true);
+    let counts = packet_counts(&ib.w).unwrap();
+    assert_eq!(counts.launches, [(d.code_va, Some(d.groups)), (d.code_va, None)]);
 }
 
 // Only during an explicit native timeline. Each pair of timestamps owns
@@ -233,6 +259,7 @@ fn trace_counts_raw_packets_and_skips_payload_words() {
 const MAX_PAIRS: u64 = 65536;
 struct Stamps {
     calibration: Mutex<Queue>,
+    programs: Mutex<std::collections::HashMap<u64, Option<u64>>>,
     memory: queue::GpuBuf,
     next: AtomicU64,
     active: AtomicBool,
@@ -318,6 +345,7 @@ impl Queues {
         let stamps = if std::env::var("DS_NATIVE_IB_TIMES").as_deref() == Ok("1") {
             Some(Stamps {
                 // Private calibration submissions never enter the guest timelines.
+                programs: Mutex::new(Default::default()),
                 calibration: Mutex::new(Queue::new(dev, QueueId(13), Engine::Compute { ring: 0 })?),
                 memory: queue::GpuBuf::with(dev, MAX_PAIRS * 16 + 16, false, false, true)?,
                 next: AtomicU64::new(0), active: AtomicBool::new(false),
@@ -341,6 +369,14 @@ impl Queues {
         let s2 = s.clone();
         let retire = std::thread::Builder::new().name("native-retire".into()).spawn(move || s2.retire_loop()).map_err(|e| e.to_string())?;
         Ok(Queues { s, retire: Some(retire) })
+    }
+
+    pub(crate) fn ib_program(&self, host: u64, guest: impl FnOnce() -> Option<u64>) {
+        let Some(st) = self.s.stamps.as_ref().filter(|s| s.active.load(Ordering::Relaxed)) else { return };
+        let guest = guest();
+        st.programs.lock().unwrap().entry(host).and_modify(|old| {
+            if *old != guest { *old = None; }
+        }).or_insert(guest);
     }
 
     pub(crate) fn ib_clock(&self) -> Option<u64> {
@@ -367,9 +403,15 @@ impl Queues {
             return Vec::new();
         }
         let points: Vec<_> = self.s.lanes.iter().map(|l| l.h.point()).collect();
+        let programs = stamps.programs.lock().unwrap();
         let count = records.len();
         let mut spans = Vec::with_capacity(count);
-        for (ticket, slot, kind, counts) in records.drain(..) {
+        for (ticket, slot, kind, mut counts) in records.drain(..) {
+            if let Some(c) = &mut counts {
+                for (code, _) in &mut c.launches {
+                    *code = programs.get(code).copied().flatten().unwrap_or(0);
+                }
+            }
             let index = ticket.queue.0 as usize;
             if points[index] < ticket.seq || self.s.lanes[index].failed_from.load(Ordering::Acquire) != 0 {
                 continue;
