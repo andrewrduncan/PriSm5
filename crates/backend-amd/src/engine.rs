@@ -222,6 +222,7 @@ struct Placed {
 /// Lifted programs in executable memory, by exact guest code/launch and descriptor rewrite class.
 #[derive(Default)]
 struct Code {
+    retries: Retries,
     blocks: Vec<GpuBuf>,
     used: u64,
     // Exact class vectors, keyed by the analysis's unique code/launch identity.
@@ -376,21 +377,34 @@ thread_local! {
     static SHADER_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Programs refused by the image table and then, their shadows written back, in place as well.
-/// The write-back costs milliseconds and most refusals are the code's or the layout's, so a
-/// program refused `TRIES` times in a row is refused without it, and tried again now and then
-/// (its descriptors may change).
-#[derive(Default)]
-struct Retries(std::collections::BTreeMap<(u64, u32, u32), u32>);
+/// A retry can be skipped only for the same plan (exact launch and
+/// program words) and the same resolved resource words. The plan fixes
+/// resource order and widths. Never use this key as a descriptor source.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RetryKey(u64, Vec<u32>);
 
-static IN_PLACE_RETRIES: Mutex<Retries> = Mutex::new(Retries(std::collections::BTreeMap::new()));
+impl RetryKey {
+    fn from_inputs(inputs: &DispatchInputs) -> Option<Self> {
+        let mut words = Vec::new();
+        for d in &inputs.descriptors {
+            let d = d.as_ref()?;
+            words.push(u32::try_from(d.len()).ok()?);
+            words.extend_from_slice(d);
+        }
+        Some(Self(inputs.info.id, words))
+    }
+}
+
+/// Per backend. Eviction costs an extra retry, never an extra refusal.
+#[derive(Default)]
+struct Retries(HashMap<RetryKey, u32>);
 
 impl Retries {
     const TRIES: u32 = 4;
     const AGAIN_AFTER: u32 = 1024;
 
-    fn worth_a_flush(&mut self, program: (u64, u32, u32)) -> bool {
-        let Some(refused) = self.0.get_mut(&program).filter(|n| **n >= Self::TRIES) else { return true };
+    fn worth_a_flush(&mut self, program: &RetryKey) -> bool {
+        let Some(refused) = self.0.get_mut(program).filter(|n| **n >= Self::TRIES) else { return true };
         *refused += 1;
         if *refused < Self::AGAIN_AFTER {
             return false;
@@ -399,10 +413,13 @@ impl Retries {
         true
     }
 
-    fn note(&mut self, program: (u64, u32, u32), encoded: bool) {
+    fn note(&mut self, program: RetryKey, encoded: bool) {
         if encoded {
             self.0.remove(&program);
         } else {
+            if self.0.len() >= 4096 && !self.0.contains_key(&program) {
+                self.0.clear();
+            }
             *self.0.entry(program).or_default() += 1;
         }
     }
@@ -410,25 +427,25 @@ impl Retries {
 
 #[test]
 fn a_program_refused_after_every_write_back_stops_asking_for_one() {
-    let (mut r, program, other) = (Retries::default(), (0x3088_ad900, 1, 2), (0x3088_e0900, 1, 2));
+    let (mut r, program, other) = (Retries::default(), RetryKey(1, vec![]), RetryKey(2, vec![]));
     for _ in 0..Retries::TRIES {
-        assert!(r.worth_a_flush(program));
-        r.note(program, false);
+        assert!(r.worth_a_flush(&program));
+        r.note(program.clone(), false);
     }
-    assert!(!r.worth_a_flush(program));
-    assert!(r.worth_a_flush(other));
+    assert!(!r.worth_a_flush(&program));
+    assert!(r.worth_a_flush(&other));
     // Asked again after a while, and refused at once if that fails too.
     let mut asked = 0;
     for _ in 0..Retries::AGAIN_AFTER {
-        if r.worth_a_flush(program) {
+        if r.worth_a_flush(&program) {
             asked += 1;
-            r.note(program, false);
+            r.note(program.clone(), false);
         }
     }
     assert_eq!(asked, 1);
     // A success clears it.
-    r.note(program, true);
-    assert!(r.worth_a_flush(program));
+    r.note(program.clone(), true);
+    assert!(r.worth_a_flush(&program));
 }
 
 /// What the list being translated on this thread writes before its next node (`out`: its entries so
@@ -1171,6 +1188,9 @@ impl NativeBackend {
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
                                 let t0 = Instant::now();
+                                let retry = if e.contains("shadowed by a written native shadow") {
+                                    inputs.as_ref().and_then(RetryKey::from_inputs)
+                                } else { None };
                                 let item = self.table_dispatch(list, index, &writes_so_far(out), inputs);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
@@ -1212,7 +1232,7 @@ impl NativeBackend {
                                     }
                                     // (Nor for a program the retry has refused every time so far.)
                                     Err(t) if e.contains("shadowed by a written native shadow")
-                                        && !IN_PLACE_RETRIES.lock().unwrap().worth_a_flush(table_key) =>
+                                        && retry.as_ref().is_some_and(|key| !self.code.lock().unwrap().retries.worth_a_flush(key)) =>
                                     {
                                         SHADOWED_BASES.with(|s| s.borrow_mut().clear());
                                         time("dispatch: in place refused before write-back", Duration::ZERO);
@@ -1222,9 +1242,16 @@ impl NativeBackend {
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
                                         self.table_flush_shadowed(&bases);
-                                        let again = self.dispatch_program(list, index, &mut None);
+                                        let mut refreshed = None;
+                                        let again = self.dispatch_program_with_inputs(list, index, &mut None, &mut refreshed);
                                         time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
-                                        IN_PLACE_RETRIES.lock().unwrap().note(table_key, again.is_ok());
+                                        // The write-back itself can change a descriptor or the
+                                        // program. Only count failures on unchanged inputs.
+                                        if let Some(key) = refreshed.as_ref().and_then(RetryKey::from_inputs)
+                                            && (again.is_ok() || retry.as_ref() == Some(&key))
+                                        {
+                                            self.code.lock().unwrap().retries.note(key, again.is_ok());
+                                        }
                                         again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
                                     }
                                     Err(t) => return Err(format!("{e}; image table: {t}")),
@@ -2583,6 +2610,34 @@ mod tests {
         let fresh = DispatchInputs::for_table(None, &cache, &host, launch(), &next).unwrap();
         assert_eq!(fresh.buffers[0], Some([0x3000, 0, 64, 7]));
         assert_eq!(fresh.buffers[1], Some([0x4000, 0, 32, 9]));
+    }
+
+    #[test]
+    fn refused_flush_retries_do_not_cross_programs_waves_or_descriptors() {
+        let original = buffer_code();
+        let host = PlanHost(Mutex::new(original.clone().into()));
+        let cache = Mutex::new(Code::default());
+        let first = plan_for(&cache, &host, launch()).unwrap();
+        let key = |info, base: Option<u32>| {
+            let inputs = DispatchInputs::decode(info, vec![
+                Some(vec![0x2000, 0, 64, 0]), base.map(|b| vec![b, 0, 64, 0]),
+            ]).unwrap();
+            RetryKey::from_inputs(&inputs)
+        };
+        let a = key(first.clone(), Some(0x3000)).unwrap();
+        let mut retries = Retries::default();
+        for _ in 0..Retries::TRIES { retries.note(a.clone(), false); }
+        assert!(!retries.worth_a_flush(&key(first.clone(), Some(0x3000)).unwrap()));
+        assert!(retries.worth_a_flush(&key(first.clone(), Some(0x4000)).unwrap()));
+        assert!(key(first, None).is_none());
+        let other = plan_for(&cache, &host, ComputeLaunch { wave: 32, ..launch() }).unwrap();
+        assert!(retries.worth_a_flush(&key(other, Some(0x3000)).unwrap()));
+        // Same address, launch and prologue, different store instruction.
+        let mut changed = original;
+        changed[2] ^= 4;
+        *host.0.lock().unwrap() = changed.into();
+        let rewritten = plan_for(&cache, &host, launch()).unwrap();
+        assert!(retries.worth_a_flush(&key(rewritten, Some(0x3000)).unwrap()));
     }
 
     #[test]
