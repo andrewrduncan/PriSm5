@@ -147,6 +147,7 @@ impl App {
             Screen::Shaders => self.shaders_page(ctx),
             Screen::SteamConfirm => self.steam_confirm_page(),
             Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => self.convert_page(),
+            Screen::Updates | Screen::UpdateNotice | Screen::UpdateNotes => self.update_page(),
             Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
             _ => Page::default(),
         }
@@ -554,6 +555,7 @@ impl App {
         rows.push(Row::action("display", "Display settings"));
         rows.push(Row::action("computer", this_computer()));
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
+        rows.push(self.updates_row());
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
@@ -890,7 +892,7 @@ impl App {
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             id => {
-                if !self.windows_activate(id, ctx) {
+                if !self.update_activate(id, ctx) && !self.windows_activate(id, ctx) {
                     self.steam_activate(id, ctx);
                 }
             }
@@ -898,8 +900,9 @@ impl App {
     }
 
     /// Left or Right (or Cross) on a row of choices: `at` chosen.
-    pub(crate) fn choose(&mut self, row: &Row, at: usize, _ctx: &egui::Context) {
+    pub(crate) fn choose(&mut self, row: &Row, at: usize, ctx: &egui::Context) {
         match row.id {
+            "update-channel" => self.update_choose_channel(at, ctx),
             "install-format" => {
                 if let Some(d) = self.draft.as_mut() {
                     d.format = if at == 1 { Format::Folder } else { Format::Compact };
@@ -953,6 +956,7 @@ impl App {
                 self.cfg.fullscreen = on;
                 self.save_cfg();
             }
+            "update-auto" => self.update_toggle_auto(on),
             "prepare-tour" | "prepare-after-update" | "prepare-before-play" => {
                 if id == "prepare-tour" {
                     self.sh_options.tour = on;
@@ -986,7 +990,8 @@ impl App {
             Some(Some(to)) => to,
             Some(None) => return,
             None => match self.screen {
-                Screen::Display | Screen::Computer | Screen::PerGameConfirm => Screen::Settings,
+                Screen::Display | Screen::Computer | Screen::PerGameConfirm | Screen::Updates => Screen::Settings,
+                Screen::UpdateNotes => self.upd.notes_from,
                 Screen::ResetConfirm => Screen::Display,
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,

@@ -70,19 +70,42 @@ Options (or F1) opens Settings:
 - **This computer**: processor, memory (and on a Mac, Rosetta 2) and advice about them.
 - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
 - **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
+- **Updates**: see [Updates](#updates).
 - **Open logs**, **Look for games again**, **Uninstall PriSm5…** (Windows), **Quit**.
 
 The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.
+
+## Updates
+
+PriSm5 updates itself from the project's GitHub releases. **Settings > Updates** shows the build that is running ("PriSm5 0.3.0-dev.812 (developer, a1b2c3d4)"), the channel, **Check automatically** (on by default) and **Check now**.
+
+- **Developer** (recommended for now): a build of every change to PriSm5. Its manifest is `https://github.com/andrewrduncan/PriSm5/releases/download/dev/dev.json`.
+- **Stable**: the releases, `https://github.com/andrewrduncan/PriSm5/releases/latest/download/stable.json`.
+
+A packaged build checks a few seconds after the window opens and every six hours while it is open, in the background. A manifest that is not there (404: no stable release carries one yet, or a build is being published) means nothing new right now. A build is offered when the channel's package for this system has another commit and a higher build number, or comes from the other channel than the one this build was made for (a switch of channel can go back to an older build: the page says so). A build from source (no build number) never checks by itself; **Check now** shows what is available, but it cannot install it.
+
+An offered build shows at the bottom of the home screen. Down (or a click) opens it: **Install and restart**, **What's new** (the build's notes) and **Later**, which hides that build until a newer one is found. Nothing is installed unless you choose Install. The notice is hidden while a game runs.
+
+Install downloads the package into `updates/` in PriSm5's cache folder, with its progress on the Updates page and the home screen, and checks its size and SHA-256. It is unpacked beside the install first; the swap waits until no game runs and nothing else is under way (a conversion, an install, shaders being prepared), then PriSm5 starts the new build and closes.
+
+| System | How the update goes in |
+| --- | --- |
+| Windows | The zip is unpacked into `.prism5-update\` in PriSm5's folder. Each file of the package replaces its namesake: the old one is renamed `<name>.old` (a running program can be), the new one moved in. Files that are not in the package (your `nvngx_dlss.dll`) are never touched. The next start removes the `.old` files it lists in `.prism5-update-old`. |
+| Linux | The same, from the tar.gz (its top folder left out, `lib/` and the programs' permissions kept). |
+| macOS | The disk image is attached read-only (not shown in Finder), its PriSm5.app copied beside the running one as `.PriSm5.app.new`, and the image detached; the running bundle is renamed `.PriSm5.app.old`, the new one takes its name, and the new PriSm5 removes the old bundle when it starts. PriSm5 must run from its own app bundle in a folder of yours (Applications), not from the disk image. |
+
+A failure at any step leaves the current PriSm5 as it was: nothing is replaced until everything is downloaded, checked and unpacked, and a rename that fails during the swap undoes the ones before it. When PriSm5 cannot write in its own folder, the page says so and offers the download page instead. What the updater does goes into `os-logs/updates.log` in PriSm5's cache folder.
 
 ## Controls
 
 | | Controller | Keyboard |
 |---|---|---|
-| Choose a game, move in a list | D-pad or left stick | Arrow keys |
+| Choose a game, move in a list | D-pad or left stick; L1 and R1 also step through the games | Arrow keys |
 | Play, choose | Cross (A) | Enter |
 | Change a choice | Left and right | Left and right |
 | The game's options | Triangle (Y) | Tab |
 | Settings | Options / Menu (Start) | F1 |
+| The update notice, when there is one | Down (home screen) | Down arrow |
 | Back | Circle (B) | Esc |
 
 The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)).
@@ -98,13 +121,15 @@ prism5-os --prepare <game> [--threads N] [--tour]
 prism5-os --convert <game> [--out <file.zar>] [--threads N]
 ```
 
-`--list` prints the games found and their pictures without opening the window. `--shot` writes the app's own window to a PNG once the games are read, then closes (layout checks). `--screen` is one of home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert.
+Tests of the updater: `--update-check` checks at once, `--update-install` installs what the check finds without asking; `PRISM5_UPDATE_URL_DEV` and `PRISM5_UPDATE_URL_STABLE` name other manifests. `--version` prints the build.
+
+`--list` prints the games found and their pictures without opening the window. `--shot` writes the app's own window to a PNG once the games are read, then closes (layout checks). `--screen` is one of home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert, updates, update (the notice), update-notes.
 
 `DSPORT_HOME=<folder>` gives a portable layout in that folder, so a test does not touch your own settings and saves. `DS_SIM_MEMORY_GB` and `DS_SIM_THREADS` stand in for a smaller computer.
 
 ## Code
 
-- `crates/os`: the app (egui through eframe, with wgpu: Metal on macOS, DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; controllers through SDL3; the system's file pickers through rfd). Only user-interface code.
+- `crates/os`: the app (egui through eframe, with wgpu: Metal on macOS, DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; controllers through SDL3; the system's file pickers through rfd). Only user-interface code, and the updater (`update`: manifests, download, unpack and swap; `update_ui`: its pages and notice).
 - `crates/setup-core`: the logic without a user interface, for all three systems: the game check (`game`), this computer and the advice about it (`pc`), the game's start (`launch`), install (`install`), shader preparation (`shaders`), saves (`saves`), settings (`settings`), Steam's non-Steam games (`steam`), logs, and on Windows the DLSS download, the cache folder move and the uninstall.
 - `crates/dsconfig`: what the game shares with the app (paths, game archives and packages, the conversion into a `.zar`).
 

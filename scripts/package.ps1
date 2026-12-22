@@ -23,6 +23,8 @@ param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers)
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $ver = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+# (A developer build from the release workflow: PRISM5_VERSION, e.g. 0.3.0-dev.<build>.)
+if ($env:PRISM5_VERSION) { $ver = $env:PRISM5_VERSION }
 # The project-local Cargo cache when there is one (scripts\cargo.ps1), else the user's.
 $cargoHome = Join-Path $root '.cargo-home'
 if (Test-Path $cargoHome) { $env:CARGO_HOME = $cargoHome } else { $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' } }
