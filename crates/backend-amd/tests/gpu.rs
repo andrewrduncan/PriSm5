@@ -2184,8 +2184,8 @@ s_endpgm
     for n in 0..16u32 {
         let (x, y) = corner(n);
         for (k, (px, py)) in [(x, y), (x + 128, y), (x, y + 128), (x, y)].into_iter().enumerate() {
-            let texel = [px as f32 / 960.0 - 1.0, py as f32 / 270.0 - 1.0, 0.0, 1.0f32].map(f32::to_bits);
-            // (A linear row is 128 bytes for the default pitch.)
+            let texel = [px as f32 / 960.0 - 1.0, 1.0 - py as f32 / 270.0, 0.0, 1.0f32].map(f32::to_bits);
+            // (A linear row is 128 bytes for the default pitch; the captured viewport flips Y.)
             volume.write(u64::from(n >> 2) * slice + u64::from(n & 3) * 128 + k as u64 * 16, &bytes(&texel));
         }
     }
