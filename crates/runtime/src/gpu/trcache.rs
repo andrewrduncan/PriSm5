@@ -6,8 +6,8 @@
 //! depends only on the program's code and analysis (the plan key holds its
 //! code hash and user-data layout), the spec (its hash; the program's
 //! address is not in it: `Spec::code_base`) and the translator's code
-//! (`rdna::SOURCE_HASH` names the store; stores of other hashes are removed
-//! at startup). Off while a switch the translator reads from the
+//! (`rdna::SOURCE_HASH` names the store; the last three generations are kept
+//! for rollback). Off while a switch the translator reads from the
 //! environment is set (`TRANSLATOR_ENV`); `DS_TRCACHE=0`: off.
 //! `DS_TRCACHE_VERIFY=1`: each translation loaded is made again and compared
 //! (status line).
@@ -25,6 +25,8 @@ use rdna::translate::{Binding, BindingKind, Output};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod generations;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -353,7 +355,7 @@ pub fn fresh() -> bool {
 }
 
 /// Where the store lives (set once at startup; none: translations are not
-/// kept). Removes the stores of other translator hashes in the background.
+/// kept). Other hashes are never used as fallback translations.
 fn store_dir(base: &std::path::Path) -> Result<PathBuf, String> {
     if std::env::var("DS_TRCACHE").ok().as_deref() == Some("0") {
         return Err("translation store: off (DS_TRCACHE=0)".into());
@@ -373,28 +375,20 @@ pub fn set_dir(base: PathBuf) {
         }
     };
     FRESH.store(!dir.exists(), Ordering::Relaxed);
-    if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
+    if let Err(e) = generations::enter(&dir) {
+        crate::warn!("translation store unavailable: {e}");
+        return;
+    }
+    if DIR.set(dir.clone()).is_err() {
         return;
     }
     preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
-        let mut removed = 0;
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() && p != dir && std::fs::remove_dir_all(&p).is_ok() {
-                    removed += 1;
-                }
-            }
-        }
+        let removed = generations::prune(&dir);
         let (mut n, mut bytes) = (0u64, 0u64);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                // (A write a run did not finish: its temporary file.)
-                if e.path().extension().is_some_and(|x| x == "tmp") {
-                    let _ = std::fs::remove_file(e.path());
-                    continue;
-                }
+                // Another process may still be writing a temporary file.
                 // (The lists of loads, `preload`, are not translations.)
                 if e.path().extension().is_none_or(|x| x != "tr") {
                     continue;
@@ -414,7 +408,7 @@ pub fn set_dir(base: PathBuf) {
 #[cfg(unix)]
 pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
     let dir = store_dir(&base)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    generations::enter(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     DIR.set(dir).map_err(|_| "translation store already initialized".into())
 }
 
