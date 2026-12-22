@@ -208,11 +208,30 @@ impl Table {
     /// A serial from the same locked snapshot as the uniqueness proof. Any
     /// map of these bytes advances it, including a remap at the original VA.
     pub(crate) fn shadow_generation(&self, va: u64, len: u64) -> Option<u64> {
-        if !self.unaliased(va, len) { return None; }
+        let end = va.checked_add(len)?;
+        if len == 0 || !self.reclear.is_empty() { return None; }
         let (&base, iv) = self.ivs.range(..=va).next_back()?;
         let (section, offset) = iv.src?;
         let start = offset.checked_add(va - base)?;
         let last = start.checked_add(len - 1)?;
+        // The VM splits even a single mapping at every imported BO boundary.
+        // Require continuous guest and section offsets across those splits.
+        let mut next = base;
+        for (&a, part) in self.ivs.range(base..end) {
+            if a != next || part.state != State::Live
+                || part.src != Some((section, offset.checked_add(a - base)?))
+            {
+                return None;
+            }
+            next = part.end;
+        }
+        if next < end { return None; }
+        let overlaps = |(other, at): (Section, u64), size: u64| other == section && at <= last && start < at.saturating_add(size);
+        if self.ivs.iter().any(|(&a, part)| {
+            (a < base || a >= end) && part.src.is_some_and(|src| overlaps(src, part.end - a))
+        }) || self.orphans.iter().any(|old| overlaps(old.src, old.len)) {
+            return None;
+        }
         let mut serial = 0;
         for mb in (start >> 20)..=(last >> 20) {
             serial = serial.max(*self.backing_maps.get(&(section, mb))?);
@@ -760,8 +779,14 @@ mod tests {
         t.mapped(&mut k, other + PAGE, PAGE, Some((D, 1 << 20)), &now);
         assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
         t.unmapping(other + PAGE, PAGE, &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
         t.retire(&mut k, &now);
         assert!(t.shadow_generation(base, 2 * PAGE).unwrap() > old);
+        assert_eq!(t.shadow_generation(base, 3 * PAGE), None);
+        t.mapped(&mut k, base + 2 * PAGE, PAGE, Some((D, 5 * MB)), &now);
+        assert_eq!(t.shadow_generation(base, 3 * PAGE), None);
+        t.unmapping(base + PAGE, PAGE, &now);
+        assert_eq!(t.shadow_generation(base, 2 * PAGE), None);
     }
 
     #[test]
