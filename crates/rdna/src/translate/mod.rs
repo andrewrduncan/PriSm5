@@ -4650,6 +4650,8 @@ impl Spec {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    let shorter = if spec.stage == Stage::Compute && crate::clockspin::enabled() { crate::clockspin::elide(code) } else { None };
+    let code = shorter.as_deref().unwrap_or(code);
     with_tr_set(spec.set_in_force(), || {
         let out = translate_as_set(code, plan, spec)?;
         // (Review C34: a compute program of waves of 64 whose lane reads would stay within

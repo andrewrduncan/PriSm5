@@ -17,6 +17,7 @@ pub mod analysis;
 pub mod asm;
 pub mod bvh;
 pub mod capture;
+pub mod clockspin;
 pub mod conformance;
 pub mod coverage;
 pub mod emu;

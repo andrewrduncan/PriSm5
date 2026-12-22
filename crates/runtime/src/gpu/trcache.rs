@@ -545,6 +545,8 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
         0 => String::new(),
         n => format!("-c{n}"),
     };
+    // Clock waits are shortened only on explicit request, including prebuilds.
+    let pace = if rdna::clockspin::enabled() { "-early" } else { "" };
     // (And with the device's own float instructions, by the parts used.)
     let native = match rdna::translate::native_float() {
         0 => String::new(),
@@ -556,7 +558,7 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     let h16 = if rdna::translate::native_f16() { "-h16" } else { "" };
     // (And without the mirror's pages, `set_mirror_pages`.)
     let nm = if rdna::translate::mirror_pages() { "" } else { "-nm" };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}{high}{h16}{nm}.tr")))
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{pace}{native}{high}{h16}{nm}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.
