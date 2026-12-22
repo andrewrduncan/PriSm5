@@ -1261,7 +1261,18 @@ impl NativeBackend {
     /// shadow holds a newer one, and no other address reaches it. All of that is tested before the
     /// read: a writer that finished in between would leave the old word with nothing pending.
     fn settled_word(&self, va: u64, before: &Option<Vec<(u64, u64)>>) -> Option<u32> {
-        settled(va, before, self.queues.vm().unaliased(va, 4) && !rdna::reenc::shadowed_overlap(va, va.checked_add(4)?),
+        // A V# can require four adjacent words. Reuse only the VM's uniqueness
+        // proof, never a descriptor value or a pending-writer result.
+        static PAGES: OnceLock<bool> = OnceLock::new();
+        let end = va.checked_add(4)?;
+        settled(va, before, || {
+            let unique = if *PAGES.get_or_init(|| std::env::var("DS_NATIVE_DESCRIPTOR_PAGES").as_deref() == Ok("1")) {
+                self.queues.vm().unique_load_source(va, 4)
+            } else {
+                self.queues.vm().unaliased(va, 4)
+            };
+            unique && !rdna::reenc::shadowed_overlap(va, end)
+        },
             &|| self.pending_command_writer(GuestRange { start: va, size: 4 }).is_some(), &|| self.host.read_u32(va))
     }
 
@@ -1729,9 +1740,9 @@ fn write_extent(
 }
 
 /// `settled_word`'s tests, then the read.
-fn settled(va: u64, before: &Option<Vec<(u64, u64)>>, own: bool, pending: &dyn Fn() -> bool, read: &dyn Fn() -> Option<u32>) -> Option<u32> {
+fn settled(va: u64, before: &Option<Vec<(u64, u64)>>, own: impl FnOnce() -> bool, pending: &dyn Fn() -> bool, read: &dyn Fn() -> Option<u32>) -> Option<u32> {
     let disjoint = before.as_ref()?.iter().all(|&(a, n)| a >= va.saturating_add(4) || va >= a.saturating_add(n));
-    (own && disjoint && !pending()).then(read).flatten()
+    (disjoint && own() && !pending()).then(read).flatten()
 }
 
 /// Whether `i` may write memory that no written resource of `plan` stands for: a store or atomic the
@@ -1752,6 +1763,12 @@ fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
 /// and the dispatch itself must not write one either. Its written images are the caller's (`images`: their ranges,
 /// None when a view's is not known). None: something it writes has no known extent.
 fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], indexed: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
+    // Capture the proof separately from descriptor translation on either path.
+    struct ProofTimer(Instant);
+    impl Drop for ProofTimer {
+        fn drop(&mut self) { step("dispatch: launch write proof", self.0.elapsed()); }
+    }
+    let _timer = (SUBMIT_DETAIL.get() == Some(&true)).then(|| ProofTimer(Instant::now()));
     let unknown = |why: &'static str| {
         time(why, Duration::ZERO);
         None
@@ -2835,11 +2852,19 @@ mod access_tests {
     /// CODEX's review of 6783c1c1: a V#'s writer that finishes between the read and the test left the
     /// old base with nothing pending.
     #[test]
+    fn conflicting_or_unknown_prior_writes_need_no_vm_lookup() {
+        for before in [None, Some(vec![(0x1003, 4)])] {
+            assert_eq!(settled(0x1000, &before, || panic!("VM lookup"),
+                &|| panic!("ticket lookup"), &|| panic!("guest read")), None);
+        }
+    }
+
+    #[test]
     fn a_descriptor_word_is_read_only_after_its_writers_are_ruled_out() {
         let order = std::cell::RefCell::new(Vec::new());
         let word = |before: Option<Vec<(u64, u64)>>, own, writer| {
             order.borrow_mut().clear();
-            settled(0x1000, &before, own, &|| { order.borrow_mut().push("test"); writer }, &|| { order.borrow_mut().push("read"); Some(7) })
+            settled(0x1000, &before, || own, &|| { order.borrow_mut().push("test"); writer }, &|| { order.borrow_mut().push("read"); Some(7) })
         };
         assert_eq!(word(Some(vec![(0xffc, 4), (0x1004, 4)]), true, false), Some(7));
         assert_eq!(*order.borrow(), ["test", "read"]);
