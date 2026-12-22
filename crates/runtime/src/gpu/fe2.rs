@@ -619,13 +619,14 @@ fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
             if marked && !f.marked {
                 return None;
             }
+            let ep_ok = f.ep >= want;
             match changed(f) {
-                Some(C_GENS) if f.ep >= want && delta_keeps(&mut t.fines[k]) => Some(Ok(())),
+                Some(C_GENS) if ep_ok && delta_keeps(&mut t.fines[k]) => Some(Ok(())),
                 Some(c) => {
                     t.keys[k].1 = 0;
                     Some(Err(c))
                 }
-                None if f.ep >= want => Some(Ok(())),
+                None if ep_ok => Some(Ok(())),
                 None => Some(Err(C_EPOCH)),
             }
         });
