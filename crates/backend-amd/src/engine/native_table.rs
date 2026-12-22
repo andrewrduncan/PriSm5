@@ -26,8 +26,8 @@ thread_local! {
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
     /// Per exact T#: its shadow, the guest bytes' hash it was uploaded from, and the flip it
-    /// was last checked in (checked again once per flip).
-    images: HashMap<[u32; 8], (Arc<NativeImage>, u64, u64)>,
+    /// was last checked in. None means a host write invalidated the check.
+    images: HashMap<[u32; 8], (Arc<NativeImage>, u64, Option<u64>)>,
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
     pool: Option<Arc<NativeImagePool>>,
@@ -71,6 +71,10 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     hashes.iter().fold(bytes.len() as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
+fn shadow_is_current(checked: Option<u64>, generation: u64) -> bool {
+    checked.is_some_and(|checked| generation.saturating_sub(checked) < 4)
+}
+
 fn lanes_hash(bytes: &[u8]) -> u64 {
     const K: u64 = 0xbf58_476d_1ce4_e5b9;
     let mut h = [0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64, 0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b];
@@ -86,6 +90,16 @@ fn lanes_hash(bytes: &[u8]) -> u64 {
         out = (out ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
     }
     out.wrapping_mul(K) ^ (out >> 31)
+}
+
+#[test]
+fn host_invalidated_shadows_are_stale_even_on_the_first_flip() {
+    for generation in 0..8 {
+        assert!(!shadow_is_current(None, generation));
+        assert!(shadow_is_current(Some(generation), generation));
+        assert!(shadow_is_current(Some(generation), generation + 3));
+        assert!(!shadow_is_current(Some(generation), generation + 4));
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +267,7 @@ impl NativeBackend {
             t.generation += 1;
             // (Views unused for a few flips leave; their in-flight users keep them alive.)
             let keep_from = t.generation.saturating_sub(4);
-            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
+            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, checked)| checked.unwrap_or(0) < keep_from).map(|(i, _, _)| i.clone()).collect();
             if every_flip {
                 std::mem::take(&mut t.dirty).into_values().collect()
             } else {
@@ -273,7 +287,7 @@ impl NativeBackend {
         }
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
-        t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
+        t.images.retain(|_, (_, _, checked)| checked.unwrap_or(0) >= keep_from);
         if t.tables.len() > 4096 {
             t.tables.clear();
         }
@@ -501,7 +515,7 @@ impl NativeBackend {
             for (image, _, checked) in t.images.values_mut() {
                 let r = image.guest_range();
                 if r.start < end && start < r.end {
-                    *checked = 0;
+                    *checked = None;
                 }
             }
             partial
@@ -577,7 +591,7 @@ impl NativeBackend {
             let generation = t.generation;
             let known = match t.images.get(&words) {
                 // (Rechecked every 4 flips: a later change shows up to 4 flips late.)
-                Some((image, _, checked)) if generation < checked + 4 => return Ok(image.clone()),
+                Some((image, _, checked)) if shadow_is_current(*checked, generation) => return Ok(image.clone()),
                 Some((image, hash, _)) => Some((image.clone(), *hash)),
                 None => None,
             };
@@ -701,7 +715,7 @@ impl NativeBackend {
             t.stats[4] += timing[1];
             t.stats[5] += timing[2];
         }
-        t.images.insert(words, (image.clone(), hash, generation));
+        t.images.insert(words, (image.clone(), hash, Some(generation)));
         Ok(image)
     }
 
