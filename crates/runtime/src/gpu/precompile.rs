@@ -926,6 +926,40 @@ pub(crate) fn learned_unbatched_only(code_hash: u64) -> bool {
     learned(|m| m.get(&code_hash).is_some_and(|(_, v)| !v.is_empty() && v.iter().all(|s| !s.batched))) && code_of(code_hash).is_some()
 }
 
+/// A draw with a prebuilt pipeline no longer scans later dispatches while
+/// waiting. At the first streak we may therefore need to choose a form
+/// before a worker has activated an already stored batched pipeline.
+pub(crate) fn prefer_stored_batch(addr: u64, code_hash: u64) -> bool {
+    // Only predict from a single learned batched shape. With other shapes
+    // the address alone cannot tell us which resources the dispatch binds.
+    let Some(mut seen) = learned(|m| match m.get(&code_hash)?.1.as_slice() {
+        [s] if s.batched => Some(s.clone()),
+        _ => None,
+    }) else { return false };
+    let batched = seen.spec(addr, code_hash);
+    if !batched.batched {
+        return false;
+    }
+    let batched_key = super::shaders::key_for_spec(code_hash, &batched);
+    seen.batched = false;
+    // dispatch_variants puts the plain (non-measuring) dispatch first.
+    let variants = super::shaders::dispatch_variants(seen.spec(addr, code_hash));
+    let plain_key = super::shaders::key_for_spec(code_hash, &variants[0]);
+    prefer_batch(super::exec::compute_key_available(plain_key), super::exec::compute_key_stored(batched_key))
+}
+
+fn prefer_batch(plain_available: bool, batched_stored: bool) -> bool {
+    !plain_available && batched_stored
+}
+
+#[test]
+fn first_streak_prefers_only_a_stored_batch_without_a_plain_pipeline() {
+    assert!(!prefer_batch(false, false));
+    assert!(prefer_batch(false, true));
+    assert!(!prefer_batch(true, false));
+    assert!(!prefer_batch(true, true));
+}
+
 fn code_of(h: u64) -> Option<std::sync::Arc<Vec<u32>>> {
     load();
     CODES.lock().as_ref().and_then(|m| m.get(&h).cloned())

@@ -2401,6 +2401,10 @@ pub fn mark_batchable(addr: u64) -> bool {
     // culling ~0.2 s in a first 1-1 walk); unbatched until its batched pipeline is made, a
     // dispatch takes the stored form.)
     if super::compile::enabled() {
+        if hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h)) {
+            mark_now(addr);
+            return false;
+        }
         for a in &PENDING_BATCHED {
             if a.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 crate::info!("gpu: cs {addr:#x} (hash {:#x}) batched once its batched pipeline is made (runs of consecutive dispatches)", hash.unwrap_or(0));

@@ -4946,6 +4946,15 @@ pub(crate) fn compute_key_stored(key: u64) -> bool {
     super::pcache::stored_cheap('c', push_key(key, true)) || super::pcache::stored_cheap('c', push_key(key, false))
 }
 
+/// A plain dispatch can also use a live pipeline or join a pending build.
+/// Check both layout keys without holding a pipeline lock during store I/O.
+pub(super) fn compute_key_available(key: u64) -> bool {
+    let keys = [push_key(key, true), push_key(key, false)];
+    let live = PIPES.lock().as_ref().is_some_and(|m| keys.iter().any(|k| m.contains_key(k)));
+    let pending = PIPE_FLIGHTS.lock().as_ref().is_some_and(|m| keys.iter().any(|k| m.contains_key(k)));
+    live || pending || compute_key_stored(key)
+}
+
 /// Store coverage before the offline work list translates a program and knows its push mode.
 pub(super) fn compute_key_prepared(key: u64) -> bool {
     super::pcache::stored_for_precompile('c', push_key(key, true)) || super::pcache::stored_for_precompile('c', push_key(key, false))
