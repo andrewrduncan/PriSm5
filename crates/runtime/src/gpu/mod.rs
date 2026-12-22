@@ -3987,6 +3987,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    timeline::end_min(timeline::mark(), 0, || format!("guest enqueue {queue_id:#x} #{index} {} dw", buffers[0].1));
     if labelhold::on() {
         let name = if queue_id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{queue_id:#x}") };
         labelhold::submitted(&name, index, &buffers);

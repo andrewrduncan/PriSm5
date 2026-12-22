@@ -138,6 +138,9 @@ fn marker_payload(color: u32, s: &str) -> Vec<u32> {
 
 fn marker(cb: u64, compute: bool, operation: u32, s: *const u8, color: u32) -> u64 {
     let text: String = if s.is_null() { String::new() } else { unsafe { cstr(s) }.chars().take(255).collect() };
+    if text == "BinkGPU" {
+        crate::gpu::timeline::end_min(crate::gpu::timeline::mark(), 0, || format!("BinkGPU build cb {cb:#x}"));
+    }
     if text == "BinkGPU" && std::env::var("DS_TRACE_SUBMIT").ok().as_deref() == Some("1") {
         // The cursor relative to the buffer start: the title resets it just
         // before pushing this marker.

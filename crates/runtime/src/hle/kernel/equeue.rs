@@ -155,7 +155,9 @@ sysv! {
         if ev.is_null() || num < 1 { return sce(EINVAL); }
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
         let buf = std::slice::from_raw_parts_mut(ev, num as usize);
+        let start = crate::gpu::timeline::mark();
         let n = q.wait(buf, deadline);
+        crate::gpu::timeline::end_min(start, 10, || format!("guest equeue {h:#x} {:?}", wake_events(&buf[..n])));
         if !out.is_null() { *out = n as i32; }
         if n == 0 {
             super::note_timeout("equeue", h, &q.name, if timeout.is_null() { 0 } else { *timeout as u64 });
@@ -212,4 +214,18 @@ pub fn register(r: &mut Registry) {
         sceKernelGetEventFilter, sceKernelGetEventData, sceKernelGetEventUserData, sceKernelGetEventFflags,
         sceKernelGetEventError, sceKernelAddAmprEvent, sceKernelAddAmprSystemEvent, sceKernelDeleteAmprEvent,
     ]);
+}
+
+fn wake_events(events: &[Kevent]) -> Vec<(i16, u64)> {
+    events.iter().map(|e| (e.filter, e.ident)).collect()
+}
+
+#[test]
+fn timeline_keeps_display_and_graphics_wake_order() {
+    let events = [
+        Kevent { filter: EVFILT_DISPLAY, ident: 2, ..Kevent::default() },
+        Kevent { filter: EVFILT_GRAPHICS, ident: 4, ..Kevent::default() },
+    ];
+    assert_eq!(wake_events(&events), [(EVFILT_DISPLAY, 2), (EVFILT_GRAPHICS, 4)]);
+    assert!(wake_events(&[]).is_empty());
 }
