@@ -83,7 +83,8 @@ macro_rules! on_backend {
 }
 pub(crate) use on_backend;
 
-/// `on_backend!` for the memory manager's notifications about copies, imports and held writes.
+/// `on_backend!` for the memory manager's notifications about copies, imports and held writes, and
+/// for the runtime's other notifications whose work is in the shared code.
 /// (The `metal-native` build answers them from the shared trackers whatever is installed, as it
 /// always has.)
 macro_rules! on_memory {
@@ -106,6 +107,18 @@ pub(crate) fn write_fault(address: u64) -> bool { on_memory!(b => b.write_fault(
 
 /// `Backend::written_near` of the process's backend, for the crash reports.
 pub(crate) fn written_near(address: u64) -> Option<String> { on_memory!(b => b.written_near(address)) }
+
+/// `Backend::cpu_waits` of the process's backend, for the kernel's waits.
+pub(crate) fn cpu_waits(call: &'static str, equeue: Option<u64>) { on_memory!(b => b.cpu_waits(call, equeue)) }
+
+/// `Backend::render_size_left` of the process's backend.
+pub(crate) fn render_size_left(width: u32, height: u32) { on_memory!(b => b.render_size_left(width, height)) }
+
+/// `Backend::flipped` of the process's backend.
+pub(crate) fn flipped() { on_memory!(b => b.flipped()) }
+
+/// `Backend::streamed` of the process's backend.
+pub(crate) fn streamed(start: u64, size: u64) { on_memory!(b => b.streamed(GuestRange { start, size })) }
 
 /// Whether the native backend runs this process.
 pub fn native() -> bool {
@@ -199,6 +212,10 @@ impl Backend for VulkanBackend {
         // The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26.
         super::upscale::free_retired();
     }
+
+    fn render_size_left(&self, width: u32, height: u32) { super::images::note_left_size(width, height); }
+
+    fn cpu_waits(&self, call: &'static str, equeue: Option<u64>) { super::labelhold::cpu_sync(call, equeue); }
 
     fn streamed(&self, range: GuestRange) { super::images::stream_chunk_done(range.start, range.size); }
 

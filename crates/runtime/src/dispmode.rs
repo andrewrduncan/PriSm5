@@ -449,7 +449,7 @@ pub fn tick() {
     let eff = effective_size();
     let last = EFFECTIVE.swap(eff, Ordering::Relaxed);
     if last != 0 && eff != 0 && last != eff && RENDER.load(Ordering::Relaxed) == 0 {
-        crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
+        crate::gpu::backend::render_size_left((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
     let area = crate::gpu::present::area().or_else(test_screen);
@@ -522,7 +522,7 @@ pub fn tick() {
     let size_of = |r: u64| if r == 0 { sizes(title).0 } else { ((r >> 32) as u32, r as u32) };
     if size_of(old) != size_of(want) {
         let (w, h) = size_of(old);
-        crate::gpu::images::note_left_size(w, h);
+        crate::gpu::backend::render_size_left(w, h);
     }
     // (The size in effect is the new one: the check above must not note the old one again.)
     let (nw, nh) = size_of(want);

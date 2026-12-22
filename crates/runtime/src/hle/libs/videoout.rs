@@ -492,7 +492,7 @@ fn vblank_thread() {
         if let Some(n) = flipped {
             crate::framecap::shown(now);
             crate::gpu::timeline::flipped(n as u64);
-            crate::gpu::backend::on_backend!(b => gpu_backend::Backend::flipped(b));
+            crate::gpu::backend::flipped();
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();

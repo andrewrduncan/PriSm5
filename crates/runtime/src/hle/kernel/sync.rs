@@ -811,7 +811,7 @@ sysv! {
         }
     }
     fn sceKernelWaitSema(h: u64, need: i32, timeout: *mut u32) -> i32 {
-        crate::gpu::labelhold::cpu_sync("semaphore", None);
+        crate::gpu::backend::cpu_waits("semaphore", None);
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         if need < 1 || need > s.max { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "sema".into(), if timeout.is_null() { 0 } else { *timeout as u64 });
@@ -954,7 +954,7 @@ sysv! {
         0
     }
     fn sceKernelWaitEventFlag(h: u64, pat: u64, mode: u32, result: *mut u64, timeout: *mut u32) -> i32 {
-        crate::gpu::labelhold::cpu_sync("event flag", None);
+        crate::gpu::backend::cpu_waits("event flag", None);
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         if mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "event flag".into(), if timeout.is_null() { 0 } else { *timeout as u64 });

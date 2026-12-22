@@ -262,6 +262,11 @@ pub trait Backend: Send + Sync {
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult;
     /// A flip was shown. Called without the display's lock, which completions need.
     fn flipped(&self) {}
+    /// The title no longer renders at `width` x `height`.
+    fn render_size_left(&self, _width: u32, _height: u32) {}
+    /// A guest thread enters the kernel wait `call`; `equeue`: the event queue's handle, when it
+    /// waits on one. Work held back until the CPU looks can go on.
+    fn cpu_waits(&self, _call: &'static str, _equeue: Option<u64>) {}
     /// The title has streamed a texture's final data into `range` (for statistics).
     fn streamed(&self, _range: GuestRange) {}
     fn budget(&self) -> MemBudget;
