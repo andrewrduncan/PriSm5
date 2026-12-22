@@ -15270,6 +15270,7 @@ pub fn shader_profile() -> String {
     s.push_str(&super::cp::draw_state_line());
     s.push_str(&draw::draw_diff_line());
     s.push_str(&draw::delta_line());
+    s.push_str(&draw::inert_line());
     s.push_str(&draw::prep_repeat_line());
     s.push_str(&shaders::record_picks_line());
     s.push_str(&bind_steps_line());

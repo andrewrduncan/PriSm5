@@ -281,6 +281,63 @@ fn delta_mismatch(kind: usize, vs: u64, ps: u64) {
 }
 
 /// Status part: `DELTA`, `DELTA_VERIFY`.
+/// Draws recorded that change nothing: [all draws seen, no colour target, depth or stencil
+/// written and no memory stored by their stages, of those with a depth test (a read-only depth
+/// draw: another emulator skips them, `KYTY_READONLY_DEPTH_DRAW_ELISION`)]. Census only.
+static INERT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The vertex programs of inert draws, most frequent first in `inert_line`.
+static INERT_BY_VS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+
+/// Whether a draw with these targets and state changes nothing: no colour target (slots masked
+/// off are left out of `colors`), no depth or stencil written or cleared, no memory stored.
+fn inert(f: &Fixed) -> bool {
+    inert_by(f.colors.iter().any(Option::is_some), [f.z_write, f.s_write, f.clear_z, f.clear_s], f.writes)
+}
+
+/// `inert` from its parts: any colour target, [depth written, stencil written, depth cleared,
+/// stencil cleared], memory stored.
+fn inert_by(color: bool, ds: [bool; 4], writes: bool) -> bool {
+    !color && !ds.iter().any(|&b| b) && !writes
+}
+
+#[test]
+fn a_draw_changes_nothing_only_with_no_target_depth_stencil_or_memory_written() {
+    assert!(inert_by(false, [false; 4], false));
+    assert!(!inert_by(true, [false; 4], false));
+    for i in 0..4 {
+        let mut ds = [false; 4];
+        ds[i] = true;
+        assert!(!inert_by(false, ds, false));
+    }
+    assert!(!inert_by(false, [false; 4], true));
+}
+
+fn note_inert(f: &Fixed, vs: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    INERT[0].fetch_add(1, Relaxed);
+    if inert(f) {
+        INERT[1].fetch_add(1, Relaxed);
+        if f.z_test {
+            INERT[2].fetch_add(1, Relaxed);
+        }
+        *INERT_BY_VS.lock().get_or_insert_with(Default::default).entry(vs).or_insert(0) += 1;
+    }
+}
+
+/// The status line's part for `INERT`.
+pub(super) fn inert_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = INERT.each_ref().map(|c| c.load(Relaxed));
+    if n[1] == 0 {
+        return String::new();
+    }
+    let g = INERT_BY_VS.lock();
+    let mut v: Vec<_> = g.iter().flatten().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
+    let top: Vec<String> = v.iter().take(6).map(|(a, c)| format!("{a:#x} {c}")).collect();
+    format!("    draws that change nothing (no colour target, depth or stencil written, no memory stored): {} of {} recorded, {} of them with a depth test; by vertex program [{}]\n", n[1], n[0], n[2], top.join(", "))
+}
+
 pub(super) fn delta_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let d: Vec<u64> = DELTA.iter().map(|c| c.load(Relaxed)).collect();
@@ -4139,6 +4196,8 @@ impl Exec {
                 images::note_small_written(c.key.base, c.width, c.height, Some(c.format), 1);
             }
         }
+        // (Census: draws that change nothing, `inert_line`.)
+        note_inert(&fixed, vs.addr);
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {
