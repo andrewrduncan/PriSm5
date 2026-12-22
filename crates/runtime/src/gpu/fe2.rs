@@ -217,6 +217,10 @@ struct Chunk {
     /// own: every range-cache hit over the chunk reads it, and it lay beside
     /// the summary that scans store.
     cgen: Line<AtomicU32>,
+    /// The pages of the chunk each of the last DELTA_RING bumps of `cgen` was for
+    /// (`delta_pack`): a range found fine whose chunks moved only for pages outside it is fine
+    /// still (`DS_FE2_FINE_DELTA`).
+    ring: [AtomicU64; DELTA_RING],
     /// Bumped after every change of `valid`, and of `armed` and `ours` gaining pages
     /// (`mirror_pages`; a page that is armed no more shows in the host's events).
     vgen: Line<AtomicU32>,
@@ -238,6 +242,179 @@ struct Chunk {
 /// A value on a cache line of its own (`Chunk::cgen`).
 #[repr(align(64))]
 struct Line<T>(T);
+
+/// Bumps of a chunk's generation remembered with their pages (`Chunk::ring`).
+const DELTA_RING: usize = 64;
+
+/// A ring entry: the generation a bump made and the chunk's pages [lo, hi] it was for.
+#[inline]
+fn delta_pack(generation: u32, lo: usize, hi: usize) -> u64 {
+    (generation as u64) << 28 | (lo as u64 & 0x3FFF) << 14 | (hi as u64 & 0x3FFF)
+}
+
+/// `delta_pack`'s generation and pages (an empty slot holds u64::MAX: no generation fits).
+#[inline]
+fn delta_unpack(e: u64) -> (u64, usize, usize) {
+    (e >> 28, (e >> 14 & 0x3FFF) as usize, (e & 0x3FFF) as usize)
+}
+
+impl Chunk {
+    /// Bumps `cgen` for the chunk's pages [lo, hi] (indices in the chunk) and remembers them.
+    #[inline]
+    fn bump(&self, lo: usize, hi: usize) {
+        let g = self.cgen.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.ring[g as usize % DELTA_RING].store(delta_pack(g, lo, hi), Ordering::Release);
+    }
+
+    /// `bump` for one 64-page word.
+    #[inline]
+    fn bump_word(&self, w: usize) {
+        self.bump(w * 64, w * 64 + 63);
+    }
+}
+
+/// Whether every bump of a chunk's generation after `old` up to `now` was for pages outside
+/// [rlo, rhi] (indices in the chunk), by its ring: false when one is missing (overwritten, or
+/// counted but not yet written) or covers a page of the range: then only a full check answers.
+fn ring_clear(ring: &[AtomicU64], old: u32, now: u32, rlo: usize, rhi: usize) -> bool {
+    let n = now.wrapping_sub(old);
+    if n as usize > ring.len() {
+        return false;
+    }
+    (1..=n).all(|d| {
+        let g = old.wrapping_add(d);
+        let (eg, lo, hi) = delta_unpack(ring[g as usize % ring.len()].load(Ordering::Acquire));
+        eg == g as u64 && (hi < rlo || lo > rhi)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_range_stays_fine_only_while_every_bump_since_was_outside_it() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    let old = c.cgen.0.load(Ordering::Acquire);
+    // A range over the chunk's pages 100 to 199; nothing since: fine.
+    assert!(ring_clear(&c.ring, old, old, 100, 199));
+    // Bumps for one page below it, a word above it and a page each side touching its ends.
+    c.bump(99, 99);
+    c.bump_word(4);
+    let now = c.cgen.0.load(Ordering::Acquire);
+    assert_eq!(now, old.wrapping_add(2));
+    assert!(ring_clear(&c.ring, old, now, 100, 199));
+    // Its first page bumped: not fine, from that generation and from the one before.
+    c.bump(100, 100);
+    let now = c.cgen.0.load(Ordering::Acquire);
+    assert!(!ring_clear(&c.ring, old, now, 100, 199));
+    assert!(!ring_clear(&c.ring, now - 1, now, 100, 199));
+    // From after that bump it holds again; a span covering it all does not.
+    assert!(ring_clear(&c.ring, now, now, 100, 199));
+    c.bump(0, CHUNK_PAGES - 1);
+    assert!(!ring_clear(&c.ring, now, now + 1, 100, 199));
+    // Its last page, then the chunk's last page past it.
+    let g = c.cgen.0.load(Ordering::Acquire);
+    c.bump(199, 199);
+    assert!(!ring_clear(&c.ring, g, g + 1, 100, 199));
+    c.bump(CHUNK_PAGES - 1, CHUNK_PAGES - 1);
+    assert!(ring_clear(&c.ring, g + 1, g + 2, 100, 199));
+}
+
+#[cfg(test)]
+#[test]
+fn a_wrapped_or_unwritten_ring_entry_means_the_full_check() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    let old = c.cgen.0.load(Ordering::Acquire);
+    // More bumps than the ring holds, all outside the range: its oldest are gone.
+    for _ in 0..DELTA_RING + 1 {
+        c.bump(0, 0);
+    }
+    let now = c.cgen.0.load(Ordering::Acquire);
+    assert!(!ring_clear(&c.ring, old, now, 100, 199));
+    // The last DELTA_RING of them are there.
+    assert!(ring_clear(&c.ring, now - DELTA_RING as u32, now, 100, 199));
+    // A generation counted whose entry is not written yet (a bump between its two steps).
+    c.cgen.0.fetch_add(1, Ordering::AcqRel);
+    assert!(!ring_clear(&c.ring, now, now + 1, 100, 199));
+    // An entry overwritten by a later generation in the same slot.
+    let g = c.cgen.0.load(Ordering::Acquire);
+    c.ring[(g as usize + 1) % DELTA_RING].store(delta_pack(g + 1 + DELTA_RING as u32, 0, 0), Ordering::Release);
+    c.cgen.0.fetch_add(1, Ordering::AcqRel);
+    assert!(!ring_clear(&c.ring, g, g + 1, 100, 199));
+    // Packing keeps the generation and both pages, to the chunk's last.
+    assert_eq!(delta_unpack(delta_pack(u32::MAX, CHUNK_PAGES - 1, 5)), (u32::MAX as u64, CHUNK_PAGES - 1, 5));
+    // An empty slot matches no generation.
+    assert_ne!(delta_unpack(u64::MAX).0, u32::MAX as u64);
+}
+
+/// `DS_FE2_FINE_DELTA`: 0 off (default), 1 a range found fine whose chunks' generations moved
+/// only for pages outside it stays fine (`ring_clear`), 2 that is checked against the full check.
+pub fn fine_delta() -> u8 {
+    static D: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("DS_FE2_FINE_DELTA").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2))
+}
+
+/// [ranges tried, kept by the delta, refused for a bump inside or a missing entry, host events
+/// moved, checked against the full check, the full check found work there].
+static DELTA_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// The delta said the range now being checked is fine (`DS_FE2_FINE_DELTA=2`).
+    static DELTA_SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The generations of `f`'s chunks now when every bump since it was found fine was outside it
+/// (`ring_clear`) and its host leaves' events are unchanged; None otherwise.
+fn delta_fine(f: &Fine) -> Option<[u32; FINE_CHUNKS]> {
+    DELTA_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let (c0, c1) = (((f.lo - MIRROR_BASE) >> CHUNK_SHIFT) as usize, ((f.hi - 1 - MIRROR_BASE) >> CHUNK_SHIFT) as usize);
+    let mut gens = f.gens;
+    for (j, k) in (c0..=c1).enumerate() {
+        let p = TABLE[k].load(Ordering::Acquire);
+        if p.is_null() {
+            continue;
+        }
+        let c = unsafe { &*p };
+        let now = c.cgen.0.load(Ordering::Acquire);
+        if now == f.gens[j] {
+            continue;
+        }
+        let rlo = if k == c0 { idx(f.lo) } else { 0 };
+        let rhi = if k == c1 { idx(f.hi - 1) } else { CHUNK_PAGES - 1 };
+        if !ring_clear(&c.ring, f.gens[j], now, rlo, rhi) {
+            DELTA_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        gens[j] = now;
+    }
+    let (mut a, mut k) = (f.lo, 0);
+    while a < f.hi && k < FINE_LEAVES {
+        if crate::hosted::leaf_events(a) != f.host[k] {
+            DELTA_STATS[3].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        k += 1;
+        a = crate::hosted::leaf_end(a);
+    }
+    DELTA_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some(gens)
+}
+
+/// The delta's profile line ("" while off).
+pub fn delta_line() -> String {
+    if fine_delta() == 0 {
+        return String::new();
+    }
+    let v: Vec<u64> = DELTA_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "    front end 2's ranges found fine again by their chunks' bumps (`DS_FE2_FINE_DELTA` {}): {} tried, {} kept, refused: a bump inside or missing {}, host events {}; checked by the full check {}, which found work in {}\n",
+        fine_delta(),
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+        v[5]
+    )
+}
 
 impl<T> std::ops::Deref for Line<T> {
     type Target = T;
@@ -443,6 +620,7 @@ fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
                 return None;
             }
             match changed(f) {
+                Some(C_GENS) if f.ep >= want && delta_keeps(&mut t.fines[k]) => Some(Ok(())),
                 Some(c) => {
                     t.keys[k].1 = 0;
                     Some(Err(c))
@@ -474,6 +652,7 @@ fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
             }
             let ep_ok = f.ep >= want;
             match changed(f) {
+                Some(C_GENS) if ep_ok && delta_keeps(&mut r.fines[i]) => return true,
                 // Generations and events only grow: it never holds again.
                 Some(c) => {
                     why = c;
@@ -521,6 +700,24 @@ fn changed(f: &Fine) -> Option<usize> {
         a = crate::hosted::leaf_end(a);
     }
     None
+}
+
+/// Whether `f`, whose chunks' generations moved, is fine still by their rings (`delta_fine`,
+/// `DS_FE2_FINE_DELTA` 1): then it takes the new generations. At 2 a range the rings keep is
+/// checked in full all the same, and `ensure` compares (`DELTA_SAID`).
+#[inline]
+fn delta_keeps(f: &mut Fine) -> bool {
+    let mode = fine_delta();
+    if mode == 0 {
+        return false;
+    }
+    let Some(gens) = delta_fine(f) else { return false };
+    if mode == 2 {
+        DELTA_SAID.with(|d| d.set(true));
+        return false;
+    }
+    f.gens = gens;
+    true
 }
 
 thread_local! {
@@ -1401,6 +1598,7 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         use_ep: std::array::from_fn(|_| AtomicU32::new(0)),
         seen: std::array::from_fn(|_| AtomicU64::new(0)),
         cgen: Line(AtomicU32::new(0)),
+        ring: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
         vgen: Line(AtomicU32::new(0)),
         ours: std::array::from_fn(|_| AtomicU64::new(0)),
         sum: AtomicU64::new(0),
@@ -1896,6 +2094,23 @@ thread_local! {
 #[allow(clippy::too_many_arguments)]
 pub fn ensure(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &dyn Fn(u64) -> bool, mine_any: bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable) -> Result<(), &'static str> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Ensure);
+    if fine_delta() == 2 {
+        // (The check mode: a range the rings kept is checked in full, and that check must
+        // find nothing to do.)
+        DELTA_SAID.with(|d| d.set(false));
+        let r = ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
+        if DELTA_SAID.with(|d| d.get()) {
+            DELTA_STATS[4].fetch_add(1, Ordering::Relaxed);
+            if last_fine() == 2 {
+                DELTA_STATS[5].fetch_add(1, Ordering::Relaxed);
+                static TOLD: AtomicU64 = AtomicU64::new(0);
+                if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::warn!("fe2: DS_FE2_FINE_DELTA=2: {lo:#x}..{hi:#x} kept by its chunks' rings, but the full check found work");
+                }
+            }
+        }
+        return r;
+    }
     if !callers_on() {
         return ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
     }
@@ -3630,7 +3845,7 @@ fn note_arming_ended(a: u64, b: u64) {
             let gone = ours & !crate::hosted::armed_word(x & !(64 * PAGE - 1));
             if gone != 0 {
                 c.armed[w].fetch_and(!gone, Ordering::AcqRel);
-                c.cgen.fetch_add(1, Ordering::AcqRel);
+                c.bump_word(w);
                 if let Some(p) = traced(x, e) {
                     if gone >> (idx(p) % 64) & 1 != 0 {
                         trace_event(p, "a take saw its arming ended (note_arming_ended)");
@@ -4176,7 +4391,7 @@ fn behind_disarm_all() -> u64 {
             if c.armed[wi].fetch_and(!(1u64 << k), Ordering::AcqRel) >> k & 1 == 0 {
                 continue;
             }
-            c.cgen.fetch_add(1, Ordering::AcqRel);
+            c.bump(idx(p), idx(p));
             if traced(p, p + PAGE).is_some() {
                 trace_event(p, "disarmed with everything armed behind (behind_disarm_all)");
             }
@@ -4362,7 +4577,7 @@ fn watch() {
             // (A take's `note_arming_ended` may have seen it first.)
             if c.armed[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
                 let v = c.level[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((v + 1).min(ARM_MAX_LEVEL))).unwrap_or(0);
-                c.cgen.fetch_add(1, Ordering::AcqRel);
+                c.bump(i, i);
                 FAULTS[F_ENDED].fetch_add(1, Ordering::Relaxed);
                 STATS[S_ARM_ENDED].fetch_add(1, Ordering::Relaxed);
                 let wa = page & !(64 * PAGE - 1);
@@ -4427,7 +4642,7 @@ fn word_ended(wa: u64, level: u8, frame: u64) -> u64 {
         c.wrote[base + k].store(frame as u32 + 1, Ordering::Release);
         c.level[base + k].fetch_max(level, Ordering::AcqRel);
     }
-    c.cgen.fetch_add(1, Ordering::AcqRel);
+    c.bump(base, base + 63);
     gone.count_ones() as u64
 }
 
@@ -4496,7 +4711,8 @@ fn burst(k: usize, n: u32, total: u32, frame: u64, rip: u64) {
         if let Some((p, q)) = pend {
             crate::hosted::disarm(p, q - p);
         }
-        c.cgen.fetch_add(1, Ordering::AcqRel);
+        // (The whole chunk: a burst disarms runs over it.)
+        c.bump(0, CHUNK_PAGES - 1);
     }
     let b = FAULTS[F_BURSTS].fetch_add(1, Ordering::Relaxed);
     FAULTS[F_DISARMED].fetch_add(pages, Ordering::Relaxed);
@@ -4833,7 +5049,7 @@ pub fn cpu_written(pages: &[u64]) {
         if c.valid[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
             c.vgen.fetch_add(1, Ordering::AcqRel);
             moved = true;
-            c.cgen.fetch_add(1, Ordering::AcqRel);
+            c.bump_word(w);
         }
         if c.ours[w].load(Ordering::Acquire) & bit != 0 && c.ours[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
             c.vgen.fetch_add(1, Ordering::AcqRel);
@@ -4878,7 +5094,7 @@ pub fn invalidate(base: u64, len: u64) {
             // `cpu_written`.)
             if c.valid[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
                 c.changed();
-                c.cgen.fetch_add(1, Ordering::AcqRel);
+                c.bump_word(w);
             }
             if c.ours[w].load(Ordering::Acquire) & mask != 0 && c.ours[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
                 c.changed();
@@ -8005,7 +8221,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             let (k, w) = (idx(p), idx(p) / 64);
             let bit = 1u64 << (k % 64);
             if c.armed[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
-                c.cgen.fetch_add(1, Ordering::AcqRel);
+                c.bump(k, k);
             }
         }
     };
@@ -8300,7 +8516,7 @@ fn unarm_page(p: u64) {
         let (k, w) = (idx(p), idx(p) / 64);
         let bit = 1u64 << (k % 64);
         if c.armed[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
-            c.cgen.fetch_add(1, Ordering::AcqRel);
+            c.bump(k, k);
         }
     }
 }

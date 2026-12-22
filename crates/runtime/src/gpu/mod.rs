@@ -4300,6 +4300,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::unordered_mirror_line());
     s.push_str(&forward::status_line());
     s.push_str(&fe2::callers_line());
+    s.push_str(&fe2::delta_line());
     s.push_str(&resident::backing_line());
     s.push_str(&fe2census::report());
     s.push_str(&crate::hle::kernel::timeouts_line());
