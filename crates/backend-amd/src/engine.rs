@@ -384,6 +384,12 @@ fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
     Some(all)
 }
 
+// Access is all-or-nothing for a mapping receipt. Shadow invalidation
+// still needs every known in-place store, including indexed V# clears.
+fn shadow_writers(access: &Access, raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    access.writes.clone().unwrap_or(raw)
+}
+
 fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
     SHADER_WRITES.with(|w| {
         let mut w = w.borrow_mut();
@@ -890,7 +896,7 @@ impl NativeBackend {
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
-    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>) -> Result<Vec<Entry>, String> {
+    fn translate(&self, lane: sync::QueueId, list: &WorkList, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, waits: &mut Vec<PreparedWait>, raw: &mut Vec<(u64, u64)>) -> Result<Vec<Entry>, String> {
         // Builder::item guarantees strictly increasing indices, including on slices.
         let mut items = list.items().iter().copied().peekable();
         let mut out = Vec::with_capacity(list.work().len());
@@ -927,7 +933,8 @@ impl NativeBackend {
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
-            let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            let raw_mark = raw.len();
+            let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes, raw);
             if standalone {
                 let kind = match &work.node.op {
                     Op::Draw(_) => "draw",
@@ -979,6 +986,7 @@ impl NativeBackend {
                 Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
                     out.truncate(mark);
+                    raw.truncate(raw_mark);
                     label_audit::skipped(lane, work.node.source.address, &work.node.op);
                     self.skipped.note(&e);
                     if let Some(seq) = item {
@@ -997,7 +1005,7 @@ impl NativeBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>) -> Result<(), String> {
+    fn translate_node(&self, lane: sync::QueueId, list: &WorkList, index: usize, work: &guest_gpu::worklist::Work, item: Option<u64>, access: &mut Access, before_read: &mut Option<&mut DescriptorRead<'_>>, out: &mut Vec<Entry>, ordering_writes: &mut Vec<(u64, u64)>, raw: &mut Vec<(u64, u64)>) -> Result<(), String> {
         {
             let at = work.node.source.address;
             let first = out.len();
@@ -1180,6 +1188,13 @@ impl NativeBackend {
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
                             &mut |va| self.settled_word(va, &before))
                     });
+                    // The in-place program writes guest memory. Keep proven
+                    // ranges even when another node makes the list incomplete.
+                    // Table dispatch proofs also include shadow-only writes,
+                    // so those must never be added through this path.
+                    if before_read.is_none() {
+                        raw.extend_from_slice(writes.as_deref().unwrap_or_default());
+                    }
                     note_shader_writes(writes.as_deref());
                     for &(va, bytes) in writes.iter().flatten() {
                         self.gfx12_depth_written(va, bytes, None);
@@ -1362,7 +1377,8 @@ impl NativeBackend {
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut waits = Vec::new();
-        let entries = self.translate(lane, list, &mut access, before_read, &mut waits)?;
+        let mut raw = Vec::new();
+        let entries = self.translate(lane, list, &mut access, before_read, &mut waits, &mut raw)?;
         if let Some(d) = &mut detail { d.lap("gfx: translate"); }
         if before_read.is_some() {
             // A memory-backed PM4 wait reads the same guest VM as the shader.
@@ -1377,7 +1393,7 @@ impl NativeBackend {
         before(&access)?;
         // (Known GPU writes, ordered against the native shadows of those bytes.)
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
-        let mut known_writes = access.writes.clone().unwrap_or_default();
+        let mut known_writes = shadow_writers(&access, raw);
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
         self.table_before_writes(&known_writes);
         if let Some(d) = &mut detail { d.lap("gfx: before writes"); }
@@ -2822,6 +2838,22 @@ mod access_tests {
         assert_eq!(word(Some(vec![(0x1003, 1)]), true, false), None, "an earlier node of the list");
         assert_eq!(word(None, true, false), None, "an earlier node with unknown writes");
         assert_eq!(word(Some(vec![]), false, false), None, "another address reaches it, no ticket pending");
+    }
+
+    #[test]
+    fn an_indexed_clear_invalidates_shadows_even_with_an_incomplete_receipt() {
+        let mut buf = res(ResKind::Buffer, false, true);
+        buf.dwords = (0..4).map(Prov::User).collect();
+        let user = [0x8d70_0000, 0x0010_0003, 0x000f_0000, 0x0004_bfac];
+        let resources = &[buf];
+        let receipt = access(resources, &[Some(user.to_vec())], &[false]);
+        assert!(receipt.writes.is_none());
+        let raw = launch_writes(resources, false, &[false], &[true], &user, 0, None, &mut |_| None).unwrap();
+        assert_eq!(raw, [(0x3_8d70_0000, 0xf0_0000 + 80)]);
+        assert_eq!(shadow_writers(&receipt, raw.clone()), raw);
+        assert!(receipt.writes.is_none());
+        let exact = Access { reads: None, writes: Some(vec![(0x4000, 32)]) };
+        assert_eq!(shadow_writers(&exact, raw), [(0x4000, 32)]);
     }
 
     /// The movie's writers (rig, 6783c1c1): typed stores that index a buffer of records.
