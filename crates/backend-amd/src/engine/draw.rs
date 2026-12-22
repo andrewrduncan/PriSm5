@@ -679,6 +679,37 @@ impl NativeBackend {
         Some(descriptor)
     }
 
+    /// `DS_NATIVE_DUMP_TARGETS=FLIP[,FLIP...]:DIR` (diagnosis): the bytes of every private colour
+    /// and depth surface at those flips, as DIR/FLIP-colour-BASE-WxHxBYTES.raw (rows without
+    /// padding) and DIR/FLIP-depth-BASE-WxHxFORMATxLAYERS.raw (64 KiB 2D). Draws still running
+    /// may be half in them.
+    pub(super) fn dump_private_targets(&self, flip: u64) {
+        static AT: OnceLock<Option<(Vec<u64>, std::path::PathBuf)>> = OnceLock::new();
+        let Some((flips, dir)) = AT.get_or_init(|| {
+            let value = std::env::var("DS_NATIVE_DUMP_TARGETS").ok()?;
+            let (flips, dir) = value.split_once(':')?;
+            Some((flips.split(',').filter_map(|f| f.parse().ok()).collect(), dir.into()))
+        }) else { return };
+        if !flips.contains(&flip) {
+            return;
+        }
+        let write = |name: String, buffer: &GpuBuf, bytes: u64| {
+            let mut data = vec![0; bytes.min(buffer.size) as usize];
+            buffer.read(0, &mut data);
+            if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(&name), data)) {
+                eprintln!("native target dump {name}: {e}");
+            }
+        };
+        for (&(base, w, h, bytes), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter() {
+            write(format!("{flip}-colour-{base:x}-{w}x{h}x{bytes}{}.raw", if shadow.rendered { "" } else { "-outdated" }),
+                &shadow.buffer, u64::from(w) * u64::from(h) * bytes);
+        }
+        for (&(z, s, w, h, format), surface) in self.graphics.gfx12_depths.lock().unwrap().iter() {
+            write(format!("{flip}-depth-{:x}-{w}x{h}x{format}x{}.raw", if z != 0 { z } else { s }, surface.layers()), surface.buffer(), u64::MAX);
+        }
+        eprintln!("native target dump at flip {flip}: done");
+    }
+
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
         if self.gfx.is_gfx12() {
             for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
@@ -782,10 +813,8 @@ impl NativeBackend {
                 None
             })
         };
-        if let Some(((z, _, width, height, format), target, _)) = &depth && target.writes_z() {
-            let bytes = if *format == 1 { 2 } else { 4 };
-            spans.writes.as_mut().unwrap().push((*z, u64::from(*width) * u64::from(*height) * bytes));
-        }
+        // (Its writes stay in the private surface: the guest's bytes there are as they were, and a
+        // native shadow over them needs no write-back.)
         let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
             // (A depth-only draw is as large as its depth surface.)
             if let Some((_, depth, _)) = &depth {

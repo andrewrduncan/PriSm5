@@ -1046,6 +1046,7 @@ impl NativeBackend {
             if standalone && matches!(work.node.op, Op::Frame(Frame::Flip { .. })) {
                 self.skipped.flip();
                 self.table_flip();
+                self.dump_private_targets(self.skipped.flips.load(Ordering::Relaxed));
             }
         }
         Ok(out)

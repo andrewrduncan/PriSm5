@@ -31,6 +31,11 @@ pub(super) struct Surface {
     rendered: bool,
 }
 
+impl Surface {
+    pub(super) fn layers(&self) -> u32 { self.layers }
+    pub(super) fn buffer(&self) -> &GpuBuf { &self.buffer }
+}
+
 /// Bytes of a plane in the 64 KiB 2D mode: blocks of 65536 bytes, as square as they can be, the
 /// wider way first (128x128 of 4 bytes, 256x128 of 2, 256x256 of 1).
 fn plane_bytes(width: u32, height: u32, bytes: u64) -> u64 {
