@@ -333,6 +333,53 @@ fn gfx12_table_views(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -
     })
 }
 
+/// The guest ranges a GFX12 draw stage reads directly, per resource: V#s always, and with
+/// `images` the surfaces of its read-only images (samplers read nothing). A written image of
+/// a PS storage draw is its table's (its own writer ticket), neither a read nor a write here.
+fn gfx12_direct_reads(images: bool, storage: bool, resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>],
+    live: impl Fn(u64, u64) -> bool) -> Result<Vec<(u64, u64)>, String> {
+    let mut reads = Vec::new();
+    for (resource, words) in resources.iter().zip(descriptors) {
+        if storage && resource.written {
+            continue;
+        }
+        if images && !resource.written && !resource.runtime && !resource.picked {
+            if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
+                continue;
+            }
+            if resource.kind == ResKind::Image {
+                let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 draw image is unresolved")?;
+                if super::native_table::gfx12_constant_texel(raw).is_some() {
+                    continue;
+                }
+                let texture = crate::native_images::GuestTexture::decode(raw);
+                let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
+                    .map_err(|why| format!("GFX12 draw image source: {why}"))?;
+                let range = surface.range();
+                reads.push((range.start, range.end - range.start));
+                continue;
+            }
+        }
+        let Some([lo, hi, records, flags]) = words.as_deref() else {
+            return Err("GFX12 draw needs a direct buffer descriptor".into());
+        };
+        let stride = (hi >> 16) & 0x3fff;
+        if resource.kind != ResKind::Buffer || resource.written || resource.runtime || resource.open || resource.picked
+            || hi >> 30 != 0 || flags & ((1 << 23) | (3 << 30)) != 0
+            || !matches!(((flags >> 28) & 3, stride), (0, 1..) | (3, 0))
+        {
+            return Err("GFX12 draw needs a closed un-swizzled read-only V#".into());
+        }
+        let base = u64::from(*lo) | u64::from(hi & 0xffff) << 32;
+        let len = u64::from(stride.max(1)) * u64::from(*records) + 15;
+        if base == 0 || *records == 0 || !live(base, len) {
+            return Err("GFX12 draw V# lies outside the live VM".into());
+        }
+        reads.push((base, len));
+    }
+    Ok(reads)
+}
+
 /// As `gfx12_table_views`, with at least one view that has no in-place form on GFX12.
 fn gfx12_reads_arrays(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -> bool {
     reads.iter().any(|&(_, dim)| dim != 1) && gfx12_table_views(reads, descriptors)
@@ -1152,47 +1199,11 @@ s_endpgm
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
                 let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
                 reads.extend(scalar);
-                for (resource, words) in resources.iter().zip(&descriptors) {
-                    if storage.is_some() && resource.written {
-                        // Table images have a separate writer ticket (Keep::Image).
-                        // They are not direct guest writes or reads: adding either
-                        // here would flush the private shadow before each draw.
-                        continue;
-                    }
-                    if display && !resource.written && !resource.runtime && !resource.picked {
-                        if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
-                            continue;
-                        }
-                        if resource.kind == ResKind::Image {
-                            let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
-                            if super::native_table::gfx12_constant_texel(raw).is_some() {
-                                continue;
-                            }
-                            let texture = crate::native_images::GuestTexture::decode(raw);
-                            let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
-                                .map_err(|why| format!("GFX12 display PS source: {why}"))?;
-                            let range = surface.range();
-                            reads.push((range.start, range.end - range.start));
-                            continue;
-                        }
-                    }
-                    let Some([lo, hi, records, flags]) = words.as_deref() else {
-                        return Err("GFX12 draw needs a direct buffer descriptor".into());
-                    };
-                    let stride = (hi >> 16) & 0x3fff;
-                    if resource.kind != ResKind::Buffer || resource.written || resource.runtime || resource.open || resource.picked
-                        || hi >> 30 != 0 || flags & ((1 << 23) | (3 << 30)) != 0
-                        || !matches!(((flags >> 28) & 3, stride), (0, 1..) | (3, 0))
-                    {
-                        return Err("GFX12 draw needs a closed un-swizzled read-only V#".into());
-                    }
-                    let base = u64::from(*lo) | u64::from(hi & 0xffff) << 32;
-                    let len = u64::from(stride.max(1)) * u64::from(*records) + 15;
-                    if base == 0 || *records == 0 || !self.queues.vm().gpu_live(base, len) {
-                        return Err("GFX12 draw V# lies outside the live VM".into());
-                    }
-                    reads.push((base, len));
-                }
+                // (CODEX 06:39: images and samplers of a primitive stage, read through its image
+                // table, are its reads too, not an unproved V#: refusing them cleared the draw's
+                // known ranges for the rest of the submission.)
+                reads.extend(gfx12_direct_reads(display || matches!(stage, GraphicsStage::Primitive), storage.is_some(),
+                    resources, &descriptors, |va, len| self.queues.vm().gpu_live(va, len))?);
                 if plan.register_offset {
                     return Err("GFX12 draw V# uses an unproved scalar offset".into());
                 }
@@ -2346,6 +2357,31 @@ mod stage_plan_tests {
         assert_eq!(plain.scalar_loads.as_ref().map(Vec::len), Some(0));
         assert!(plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, S(6), 0, true, false)).register_offset);
         assert!(plan(|a| a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false)).pixel_writes_memory);
+    }
+
+    /// CODEX 06:39: a primitive stage's volume and sampler (its image table) are reads, kept
+    /// beside its V#'s; before, they refused the V# match and cleared the draw's known ranges.
+    #[test]
+    fn a_primitive_stage_keeps_its_image_and_buffer_reads() {
+        use rdna::asm::Src::I;
+        let buffer = plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false)).resources[0].clone();
+        let image = rdna::analysis::Resource { kind: ResKind::Image, ..buffer.clone() };
+        let sampler = rdna::analysis::Resource { kind: ResKind::Sampler, ..buffer.clone() };
+        let resources = [image.clone(), sampler, buffer.clone()];
+        let volume = vec![0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x47, 0x700000, 0, 0];
+        let descriptors = [Some(volume.clone()), Some(vec![0; 4]), Some(vec![0x10_0000, 16 << 16, 0x100, 0])];
+        let live = |_: u64, _: u64| true;
+        let reads = gfx12_direct_reads(true, false, &resources, &descriptors, live).unwrap();
+        let surface = crate::native_images::GuestSurface::plan(crate::native_images::GuestTexture::decode(volume.clone().try_into().unwrap()),
+            Some(super::super::native_table::GUEST_PIPES_LOG2)).unwrap().range();
+        assert_eq!(reads, vec![(surface.start, surface.end - surface.start), (0x10_0000, 16 * 0x100 + 15)]);
+        assert!(surface.start == 0x3b4780000 && surface.end > surface.start);
+        // Without image reads (the old primitive path) the same draw is refused, never shortened.
+        assert!(gfx12_direct_reads(false, false, &resources, &descriptors, live).is_err());
+        // A written image is not a read: still refused unless it is a PS storage draw's.
+        let written = [rdna::analysis::Resource { written: true, ..image }, buffer];
+        assert!(gfx12_direct_reads(true, false, &written, &[Some(volume), descriptors[2].clone()], live).is_err());
+        assert_eq!(gfx12_direct_reads(true, true, &written, &[None, descriptors[2].clone()], live).unwrap().len(), 1);
     }
 
     #[test]
