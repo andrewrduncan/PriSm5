@@ -334,7 +334,12 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
         let j = e(tr.b.select(u, None, swap, other, j))?;
         let in_strip = e(tr.b.i_add(u, None, p, j))?;
         let is_strip = e(tr.b.i_not_equal(tr.t.bool_, None, strip, z))?;
-        e(tr.b.select(u, None, is_strip, in_strip, idx))?
+        let at = e(tr.b.select(u, None, is_strip, in_strip, idx))?;
+        // (An index buffer: the mesh stage read the thread's index, `mesh::NGG_INDEXED`.)
+        let indexed = word(tr, 6)?;
+        let index = word(tr, 7)?;
+        let indexed = e(tr.b.i_not_equal(tr.t.bool_, None, indexed, z))?;
+        e(tr.b.select(u, None, indexed, index, at))?
     } else {
         idx
     };

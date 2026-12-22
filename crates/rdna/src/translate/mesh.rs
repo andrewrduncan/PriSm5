@@ -540,8 +540,9 @@ fn copy_distances(b: &mut Builder, src: u32, sc: StorageClass, ty: u32, mesh_ver
 pub const NGG_THREADS: u32 = 256;
 /// Words of the private inputs (`ngg_in`): the subgroup's first vertex index, its input
 /// primitives, the instance, the vertices per input primitive, whether they form a strip
-/// ([`NGG_STRIP`]), the draw's primitives before the subgroup's.
-pub const NGG_IN: u32 = 6;
+/// ([`NGG_STRIP`]), the draw's primitives before the subgroup's, whether the draw has an index
+/// buffer ([`NGG_INDEXED`]), the thread's index from it.
+pub const NGG_IN: u32 = 8;
 pub const NGG_IN_NAME: &str = "ngg_in";
 pub const NGG_PRIM_NAME: &str = "ngg_prim";
 pub const NGG_ALLOC_NAME: &str = "ngg_alloc";
@@ -568,7 +569,11 @@ pub const NGG_STRIP: u32 = 1 << 18;
 pub fn ngg_prims(count: u32, vpp: u32, strip: bool) -> u32 {
     if strip { count.saturating_sub(vpp - 1) } else { count / vpp }
 }
-pub const NGG_PUSH_BYTES: u32 = 16;
+/// Fourth push word: the draw's indices lie at the device address in the fifth and sixth word (low,
+/// high), 16 bits each, 32 with [`NGG_INDEX32`]. Lists alone, never with [`NGG_WORDS_AT`].
+pub const NGG_INDEXED: u32 = 1 << 19;
+pub const NGG_INDEX32: u32 = 1 << 20;
+pub const NGG_PUSH_BYTES: u32 = 24;
 
 /// Whether an NGG program makes its own primitives: it asks for its subgroup's output
 /// (GS_ALLOC_REQ, s_sendmsg 9) and exports primitives ([`ngg_to_mesh`]).
@@ -717,9 +722,9 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     // The draw's push constants.
     let push_block = {
         let id = b.id();
-        let s = b.type_struct_id(Some(id), [u32t, u32t, u32t, u32t]);
+        let s = b.type_struct_id(Some(id), [u32t; 6]);
         b.decorate(s, Decoration::Block, []);
-        for k in 0..4 {
+        for k in 0..6 {
             b.member_decorate(s, k, Decoration::Offset, [Operand::LiteralBit32(NGG_PUSH_OFFSET + 4 * k)]);
         }
         s
@@ -799,8 +804,9 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let gy = b.composite_extract(u32t, None, gid, [1]).map_err(er)?;
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, u32t);
     let k3 = c(&mut b, 3);
-    let mut pcw = [0u32; 4];
-    for (k, kk) in [k0, k1, k2, k3].into_iter().enumerate() {
+    let (k4, k5) = (c(&mut b, 4), c(&mut b, 5));
+    let mut pcw = [0u32; 6];
+    for (k, kk) in [k0, k1, k2, k3, k4, k5].into_iter().enumerate() {
         let p = b.access_chain(p_pc, None, push, [kk]).map_err(er)?;
         pcw[k] = b.load(u32t, None, p, None, []).map_err(er)?;
     }
@@ -868,6 +874,9 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let is_strip = b.i_not_equal(boolt, None, strip, k0).map_err(er)?;
     let vbase = b.i_mul(u32t, None, base, vpp).map_err(er)?;
     let vbase = b.select(u32t, None, is_strip, base, vbase).map_err(er)?;
+    let k_indexed = c(&mut b, NGG_INDEXED);
+    let indexed = b.bitwise_and(u32t, None, pcw[3], k_indexed).map_err(er)?;
+    let is_indexed = b.i_not_equal(boolt, None, indexed, k0).map_err(er)?;
     let first = b.i_add(u32t, None, pcw[0], vbase).map_err(er)?;
     let prims = b.u_div(u32t, None, pcw[1], vpp).map_err(er)?;
     let in_strip = b.i_sub(u32t, None, pcw[1], k2).map_err(er)?;
@@ -883,7 +892,56 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let points = b.select(u32t, None, past, k0, points).map_err(er)?;
     let inst = b.i_add(u32t, None, pcw[2], gy).map_err(er)?;
     let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
-    for (k, val) in [first, points, inst, vpp, strip, base].into_iter().enumerate() {
+    // The thread's index: number vbase + li of the draw's, for the threads that have a vertex.
+    // (`first` is then the draw's vertex offset alone.)
+    let first = b.select(u32t, None, is_indexed, pcw[0], first).map_err(er)?;
+    let p_priv_u = b.type_pointer(None, StorageClass::Private, u32t);
+    let index_at = {
+        let k7 = c(&mut b, 7);
+        b.access_chain(p_priv_u, None, ngg_in, [k7]).map_err(er)?
+    };
+    b.store(index_at, k0, None, []).map_err(er)?;
+    let verts = b.i_mul(u32t, None, points, vpp).map_err(er)?;
+    let has_vertex = b.u_less_than(boolt, None, li, verts).map_err(er)?;
+    let fetch = b.logical_and(boolt, None, is_indexed, has_vertex).map_err(er)?;
+    {
+        let (l_then, l_merge) = (b.id(), b.id());
+        b.selection_merge(l_merge, spirv::SelectionControl::NONE).map_err(er)?;
+        b.branch_conditional(fetch, l_then, l_merge, []).map_err(er)?;
+        b.begin_block(Some(l_then)).map_err(er)?;
+        let u64t = b.type_int(64, 0);
+        let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+        let (k16, k32) = (c(&mut b, 16), b.constant_bit64(u64t, 32));
+        let k_wide = c(&mut b, NGG_INDEX32);
+        let wide = b.bitwise_and(u32t, None, pcw[3], k_wide).map_err(er)?;
+        let wide = b.i_not_equal(boolt, None, wide, k0).map_err(er)?;
+        let size = b.select(u32t, None, wide, k4, k2).map_err(er)?;
+        let n = b.i_add(u32t, None, vbase, li).map_err(er)?;
+        let off = b.i_mul(u32t, None, n, size).map_err(er)?;
+        // (The dword that holds it: the address is a multiple of the index size.)
+        let lo = b.u_convert(u64t, None, pcw[4]).map_err(er)?;
+        let hi = b.u_convert(u64t, None, pcw[5]).map_err(er)?;
+        let hi = b.shift_left_logical(u64t, None, hi, k32).map_err(er)?;
+        let at = b.bitwise_or(u64t, None, lo, hi).map_err(er)?;
+        let off = b.u_convert(u64t, None, off).map_err(er)?;
+        let at = b.i_add(u64t, None, at, off).map_err(er)?;
+        let not3 = b.constant_bit64(u64t, !3u64);
+        let dword = b.bitwise_and(u64t, None, at, not3).map_err(er)?;
+        let p = b.convert_u_to_ptr(p_dev, None, dword).map_err(er)?;
+        let v = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]).map_err(er)?;
+        let low = b.u_convert(u32t, None, at).map_err(er)?;
+        let half = b.bitwise_and(u32t, None, low, k2).map_err(er)?;
+        let half = b.i_not_equal(boolt, None, half, k0).map_err(er)?;
+        let by = b.select(u32t, None, half, k16, k0).map_err(er)?;
+        let kffff = c(&mut b, 0xFFFF);
+        let short = b.shift_right_logical(u32t, None, v, by).map_err(er)?;
+        let short = b.bitwise_and(u32t, None, short, kffff).map_err(er)?;
+        let v = b.select(u32t, None, wide, v, short).map_err(er)?;
+        b.store(index_at, v, None, []).map_err(er)?;
+        b.branch(l_merge).map_err(er)?;
+        b.begin_block(Some(l_merge)).map_err(er)?;
+    }
+    for (k, val) in [first, points, inst, vpp, strip, base, indexed].into_iter().enumerate() {
         let kk = c(&mut b, k as u32);
         let p = b.access_chain(p_priv, None, ngg_in, [kk]).map_err(er)?;
         b.store(p, val, None, []).map_err(er)?;
