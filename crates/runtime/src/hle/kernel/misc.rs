@@ -200,6 +200,7 @@ sysv! {
         if !actual.is_null() { *actual = n as u64; }
         0
     }
+    fn sceKernelGetCurrentCpu() -> i32 { 0 }
     fn __elf_phdr_match_addr(info: *const u64, addr: u64) -> i32 {
         let base = *info;
         let phdr = *info.add(2) as *const u8;
@@ -327,7 +328,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         __error, __tls_get_addr, __stack_chk_fail, sceKernelGetProcParam, _sceKernelRtldSetApplicationHeapAPI,
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
-        sceKernelGetModuleList, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
+        sceKernelGetModuleList, sceKernelGetCurrentCpu, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
         sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelGetAvailableCpumask, sceKernelDebugRaiseException,
         sceKernelDebugRaiseExceptionOnReleaseMode, sceKernelInstallExceptionHandler, sceKernelRemoveExceptionHandler, sceKernelRaiseException, _exit, getpid, getppid, signal, sigaction, sigfillset,
         sigemptyset, sigaddset, sigdelset, sigprocmask, _sigprocmask, getrusage, sysctl,
