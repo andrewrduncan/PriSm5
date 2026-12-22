@@ -567,15 +567,20 @@ pub fn play_wants_preparing(game_paths: &Paths, program: &Path) -> bool {
         return false;
     };
     let records: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("fixed-addresses-")).filter_map(|e| Some((modified(e.path())?, e.path()))).collect();
-    // (The driver gives other addresses each start: what is prepared names nothing the next start
-    // looks up, the runtime's `fixedva::UNSTABLE_CHANGES`; R3 2026-12-22.)
-    if let Some((_, newest)) = records.iter().filter(|(_, p)| p.extension().is_some_and(|e| e == "resolved")).max() {
-        let changes = std::fs::read_to_string(newest).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("changes ")?.parse::<u32>().ok()));
-        if changes.is_some_and(|n| n >= ADDRESSES_UNSTABLE_CHANGES) {
-            return false;
-        }
+    // (A driver that gives other addresses each start, the runtime's `fixedva::UNSTABLE_CHANGES`,
+    // R3 2026-12-22: what is prepared names nothing its next start looks up. Its record, rewritten
+    // each start, starts no preparation; and when every device's record is such, nothing does.
+    // One record a device (cache uuid): another device's stable one still prepares, and the
+    // runtime's own check refuses on the unstable one, STEWARD 2026-12-22.)
+    let unstable = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("changes ")?.parse::<u32>().ok())).is_some_and(|n| n >= ADDRESSES_UNSTABLE_CHANGES);
+    let resolved: Vec<&PathBuf> = records.iter().map(|(_, p)| p).filter(|p| p.extension().is_some_and(|e| e == "resolved")).collect();
+    let moving: Vec<&PathBuf> = resolved.iter().copied().filter(|p| unstable(p)).collect();
+    if !resolved.is_empty() && moving.len() == resolved.len() {
+        return false;
     }
-    let addresses = records.iter().map(|(t, _)| *t).max();
+    // (A device's kept tokens move with its record: neither of a moving one counts.)
+    let moves = |p: &Path| moving.iter().any(|m| m.with_extension("") == p.with_extension("") || **m == p);
+    let addresses = records.iter().filter(|(_, p)| !moves(p)).map(|(t, _)| *t).max();
     let learned = learned.max(addresses.unwrap_or(learned));
     let Some(prepared) = modified(prepared_file(game_paths)) else { return true };
     if learned > prepared {
@@ -935,6 +940,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 2\nchanges 0\n").unwrap();
         assert!(play_wants_preparing(&paths, &program));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
+        // Two devices (STEWARD): the older record stable, the newer one moving. The moving one's
+        // new dates start nothing; what was learned since still prepares (for the stable one).
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("fixed-addresses-0022"), b"1 2\n3 4\n5 6\n").unwrap();
+        std::fs::write(sh.join("fixed-addresses-0022.resolved"), b"zero 3\nchanges 2\n").unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("shader-specs.code"), b"even more code").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
+        // Both moving: nothing, whatever was learned.
+        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 4\nchanges 3\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("shader-specs.code"), b"yet more code").unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        std::fs::remove_file(sh.join("fixed-addresses-0022.resolved")).unwrap();
+        std::fs::remove_file(sh.join("fixed-addresses-0011.resolved")).unwrap();
         std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
         // Another build of the program.
         std::thread::sleep(Duration::from_millis(20));
