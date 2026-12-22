@@ -27,18 +27,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::shaders::{Prepared, Resolved};
 
-/// The words a copy leaves at `base` as the command processor computed them.
-#[derive(Clone)]
-struct Entry {
-    id: u64,
+/// What readers take of an entry, fixed when it is made. Shared, so a
+/// thread's copy of the entries costs one reference count per entry: the
+/// copy is made again at every change (a few hundred a frame), on up to nine
+/// threads, and cloning these fields one by one was ~6% of the graphics
+/// command processor's time with its workers, 2026-12-21.
+struct Fwd {
     base: u64,
     words: Arc<[u32]>,
-    /// The batch that performs the copy (0 while it is being recorded).
-    seq: u64,
-    program: u64,
-    hash: u64,
-    /// What it was computed from: the source's words and the control block.
-    from: Inputs,
     /// The destination's words when the copy was recorded.
     old: Arc<[u32]>,
     /// The words of earlier copies into the same destination that the
@@ -48,6 +44,26 @@ struct Entry {
     /// are recorded before the GPU runs the first; such reads had dropped
     /// the entry, and later readers waited for the GPU).
     earlier: Arc<[Arc<[u32]>]>,
+}
+
+impl Fwd {
+    fn bytes(&self) -> u64 {
+        4 * self.words.len() as u64
+    }
+}
+
+/// The words a copy leaves at `base` as the command processor computed them
+/// (`fwd`, whose fields it reads as its own).
+#[derive(Clone)]
+struct Entry {
+    id: u64,
+    fwd: Arc<Fwd>,
+    /// The batch that performs the copy (0 while it is being recorded).
+    seq: u64,
+    program: u64,
+    hash: u64,
+    /// What it was computed from: the source's words and the control block.
+    from: Inputs,
     /// Diagnostics: how the dispatch bound its destination, the recording
     /// queue, and the home write-backs so far when it was recorded.
     how: &'static str,
@@ -61,7 +77,15 @@ impl Entry {
     /// The entry for words `r` of it alone (under the same id: its batch dates and drops it).
     fn part(&self, r: std::ops::Range<usize>) -> Entry {
         let cut = |w: &Arc<[u32]>| -> Arc<[u32]> { w.get(r.clone()).unwrap_or_default().into() };
-        Entry { base: self.base + 4 * r.start as u64, words: cut(&self.words), old: cut(&self.old), earlier: self.earlier.iter().map(cut).collect(), ..self.clone() }
+        let fwd = Fwd { base: self.base + 4 * r.start as u64, words: cut(&self.words), old: cut(&self.old), earlier: self.earlier.iter().map(cut).collect() };
+        Entry { fwd: Arc::new(fwd), ..self.clone() }
+    }
+}
+
+impl std::ops::Deref for Entry {
+    type Target = Fwd;
+    fn deref(&self) -> &Fwd {
+        &self.fwd
     }
 }
 
@@ -88,11 +112,15 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// processor's time, 2026-10-28).
 static SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 
-/// `SPAN` for the entries `g` (under the entries' lock).
+/// `SPAN` and `SHARED` for the entries `g` (under the entries' lock, before `GEN` moves).
 fn note_span(g: &[Entry]) {
-    let (lo, hi) = g.iter().fold((u64::MAX, 0u64), |(lo, hi), e| (lo.min(e.base), hi.max(e.base + 4 * e.words.len() as u64)));
+    let v: Arc<Vec<LocalEntry>> = Arc::new(g.iter().map(|e| e.fwd.clone()).collect());
+    let (lo, hi) = span_of(&v);
     SPAN[0].store(lo, Ordering::Release);
     SPAN[1].store(hi, Ordering::Release);
+    // (The list it replaces is dropped after the lock.)
+    let old = SHARED.lock().replace((v, (lo, hi)));
+    drop(old);
 }
 /// At most this many entries live (the oldest goes first): `DS_FORWARD_MAX`, default 256 (64 lost the
 /// Outpost Passage's per-view tables: more copies than that between a table's copy and its
@@ -225,35 +253,28 @@ static DISTRUSTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 thread_local! {
     /// This thread reads guest memory for the graphics queue.
     static HERE: Cell<bool> = const { Cell::new(false) };
-    /// This thread's copy of the entries: (generation, [(base, bytes,
-    /// copied words, old words)], the span [lo, hi) they lie in).
+    /// This thread's copy of the entries: (generation, the entries'
+    /// forwarded words, the span [lo, hi) they lie in).
     static LOCAL: RefCell<(u64, Arc<Vec<LocalEntry>>, (u64, u64))> = RefCell::new((0, Arc::new(Vec::new()), (0, 0)));
 }
 
-/// The entries as every thread without a held view sees them, made once a `GEN` by the first
-/// thread to ask (generation, entries, their span): the others take the list as it is. (Each
-/// thread made its own before, three reference counts an entry, up to nine threads at each of
-/// the some hundred changes a frame.)
+/// The entries as every thread without a held view sees them, with their span: published at
+/// every change (`note_span`), so a reader takes the list without building it or waiting for
+/// another thread that does. (Readers had built it on demand once a `GEN` under this lock; the
+/// others spun or slept meanwhile, ~2% of the graphics threads' time, 2026-12-21.)
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-type Shared = (u64, Arc<Vec<LocalEntry>>, (u64, u64));
+type Shared = (Arc<Vec<LocalEntry>>, (u64, u64));
 
 fn span_of(v: &[LocalEntry]) -> (u64, u64) {
-    v.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.0), hi.max(e.0 + e.1)))
+    v.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.base), hi.max(e.base + e.bytes())))
 }
 
-/// `SHARED`, made again if `GEN` moved since. What it returns is no older than `GEN` was when
-/// the caller read it before: changes bump `GEN` after they are made, and it only rises.
+/// `SHARED`. It is no older than `GEN` was when the caller read it before: each change publishes
+/// it before `GEN` moves, and `GEN` only rises.
 fn shared_entries() -> (Arc<Vec<LocalEntry>>, (u64, u64)) {
-    let mut s = SHARED.lock();
-    let g = GEN.load(Ordering::Acquire);
-    match s.as_ref() {
-        Some((at, v, span)) if *at == g => (v.clone(), *span),
-        _ => {
-            let v: Arc<Vec<LocalEntry>> = Arc::new(ENTRIES.read().iter().map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone())).collect());
-            let span = span_of(&v);
-            *s = Some((g, v.clone(), span));
-            (v, span)
-        }
+    match &*SHARED.lock() {
+        Some((v, span)) => (v.clone(), *span),
+        None => (Arc::new(Vec::new()), (u64::MAX, 0)),
     }
 }
 
@@ -262,7 +283,7 @@ fn shared_entries() -> (Arc<Vec<LocalEntry>>, (u64, u64)) {
 pub fn describe(a: u64, n: u64) -> String {
     let here = HERE.with(|h| h.get());
     let global: Vec<String> = ENTRIES.read().iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64).map(|e| format!("{:#x}+{:#x} batch {}", e.base, 4 * e.words.len(), e.seq)).collect();
-    let local = if active() { with_local_span(|v, _| v.iter().filter(|e| e.0 < a + n && a < e.0 + e.1).count()) } else { 0 };
+    let local = if active() { with_local_span(|v, _| v.iter().filter(|e| e.base < a + n && a < e.base + e.bytes()).count()) } else { 0 };
     format!("forwarding here {here}, entries {} (global: {}), this thread's copy {local}", COUNT.load(Ordering::Acquire), if global.is_empty() { "none".to_string() } else { global.join(", ") })
 }
 
@@ -366,7 +387,7 @@ pub fn active() -> bool {
     (COUNT.load(Ordering::Acquire) != 0 || HELD.with(|h| h.borrow().as_ref().is_some_and(|x| !x.entries.is_empty()))) && HERE.with(|h| h.get())
 }
 
-type LocalEntry = (u64, u64, Arc<[u32]>, Arc<[u32]>, Arc<[Arc<[u32]>]>);
+type LocalEntry = Arc<Fwd>;
 
 /// Earlier copies' words an entry keeps (`Entry::earlier`).
 const EARLIER_MAX: usize = 8;
@@ -400,7 +421,7 @@ fn with_local_span<R>(f: impl FnOnce(&[LocalEntry], (u64, u64)) -> R) -> R {
                     x.entries
                         .iter()
                         .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
-                        .map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone()))
+                        .map(|e| e.fwd.clone())
                         .collect()
                 })
             });
@@ -553,9 +574,9 @@ pub fn word_or(addr: u64, mem: u32) -> u32 {
         if addr < lo || hi <= addr {
             return None;
         }
-        v.iter().find(|e| e.0 <= addr && addr < e.0 + e.1).map(|e| {
-            let k = ((addr - e.0) / 4) as usize;
-            (e.0, e.2[k], before_copy(&e.3, &e.4, k, mem))
+        v.iter().find(|e| e.base <= addr && addr < e.base + e.bytes()).map(|e| {
+            let k = ((addr - e.base) / 4) as usize;
+            (e.base, e.words[k], before_copy(&e.old, &e.earlier, k, mem))
         })
     });
     match hit {
@@ -585,21 +606,21 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
             return 0;
         }
         let mut n = 0u64;
-        for (base, bytes, words, old, earlier) in v {
-            let (lo, hi) = (addr.max(*base), end.min(base + bytes));
+        for e in v {
+            let (lo, hi) = (addr.max(e.base), end.min(e.base + e.bytes()));
             if lo >= hi {
                 continue;
             }
             let ok = (lo..hi).step_by(4).all(|a| {
-                let (i, k) = (((a - addr) / 4) as usize, ((a - base) / 4) as usize);
-                out[i] == words[k] || before_copy(old, earlier, k, out[i])
+                let (i, k) = (((a - addr) / 4) as usize, ((a - e.base) / 4) as usize);
+                out[i] == e.words[k] || before_copy(&e.old, &e.earlier, k, out[i])
             });
             if !ok {
-                stale.push(*base);
+                stale.push(e.base);
                 continue;
             }
             for a in (lo..hi).step_by(4) {
-                out[((a - addr) / 4) as usize] = words[((a - base) / 4) as usize];
+                out[((a - addr) / 4) as usize] = e.words[((a - e.base) / 4) as usize];
                 n += 1;
             }
         }
@@ -629,7 +650,7 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
         return None;
     }
     with_local_span(|v, (lo, hi)| {
-        if !reads.iter().any(|&(a, n)| a < hi && lo < a + n && v.iter().any(|e| e.0 < a + n && a < e.0 + e.1)) {
+        if !reads.iter().any(|&(a, n)| a < hi && lo < a + n && v.iter().any(|e| e.base < a + n && a < e.base + e.bytes())) {
             return None;
         }
         let mut out = Vec::with_capacity(reads.len());
@@ -641,7 +662,7 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
         for &(a, n) in reads {
             let end = a + n;
             over.clear();
-            over.extend(v.iter().filter(|e| e.0 < end && a < e.0 + e.1).map(|e| (e.0.max(a), (e.0 + e.1).min(end))));
+            over.extend(v.iter().filter(|e| e.base < end && a < e.base + e.bytes()).map(|e| (e.base.max(a), (e.base + e.bytes()).min(end))));
             if over.is_empty() {
                 out.push((a, n));
                 continue;
@@ -1228,7 +1249,7 @@ pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, ho
     if trace_on(base, 4 * n) {
         trace_life(format_args!("entry {id} {base:#x}+{:#x} made by {queue}", 4 * n));
     }
-    g.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
+    g.push(Entry { id, fwd: Arc::new(Fwd { base, words: words.into(), old, earlier }), seq: 0, program, hash, from, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
     COUNT.store(g.len(), Ordering::Release);
     note_span(&g);
     GEN.fetch_add(1, Ordering::AcqRel);
@@ -1292,7 +1313,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         if trace_on(base, 4 * n) {
             trace_life(format_args!("entry {id} {base:#x}+{:#x} made by {queue} (held)", 4 * n));
         }
-        x.entries.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
+        x.entries.push(Entry { id, fwd: Arc::new(Fwd { base, words: words.into(), old, earlier }), seq: 0, program, hash, from, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
         x.version += 1;
     });
     STATS[0].fetch_add(1, Ordering::Relaxed);
