@@ -1281,7 +1281,8 @@ pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Opti
         let d = descriptors.get(index).and_then(|d| d.as_deref());
         let extent = resource_extent(r, d, bounded_buffers.get(index).copied().unwrap_or(false)).ok();
         let reading = r.read || !matches!(r.kind, ResKind::Buffer);
-        for (set, yes) in [(&mut reads, reading), (&mut writes, r.written)] {
+        // (Atomics write: R2 04:04 (1).)
+        for (set, yes) in [(&mut reads, reading), (&mut writes, r.written || r.atomic)] {
             if yes {
                 match extent {
                     Some(e) => {
@@ -2177,6 +2178,14 @@ mod access_tests {
         assert_eq!((a.reads, a.writes), (None, None));
         let a = access(&[res(ResKind::Buffer, true, false)], &[None], &[true]);
         assert_eq!((a.reads, a.writes), (None, Some(Vec::new())));
+        // An atomic-only buffer writes (R2 04:04 (1)): unresolved, its writes are unknown;
+        // resolved, its extent is a write.
+        let mut atomic = res(ResKind::Buffer, true, false);
+        atomic.atomic = true;
+        let a = access(&[atomic.clone()], &[None], &[true]);
+        assert_eq!(a.writes, None);
+        let a = access(&[atomic], &[v.clone()], &[true]);
+        assert_eq!(a.writes, Some(vec![(0x1000, 0x43)]));
         // A global base with a constant extent is a declared read.
         let mut g = res(ResKind::Global, true, false);
         g.extent = Some(0x20);

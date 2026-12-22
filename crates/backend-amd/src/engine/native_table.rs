@@ -7,7 +7,7 @@
 
 use super::host_images::HostComputeProgram;
 use super::*;
-use crate::native_images::{Gfx11Swizzle, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
+use crate::native_images::{Gfx11Swizzle, GuestSurface, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
 use std::cell::{Cell, RefCell};
 
 /// DS_NATIVE_SHADOW_RELOAD=1: a written-back shadow is hashed and uploaded again at its next
@@ -412,7 +412,27 @@ impl NativeBackend {
         };
         program.bind_table(&mut d, va, slots)?;
         self.table.lock().unwrap().stats[0] += 1;
-        let mut access = super::access(resources, &descriptors, &info.bounded_buffers);
+        // Written images write their guest surface: the table binds the T# snapshotted here (in
+        // place, converted) or its shadow, whose write-back stays inside the same surface. So
+        // the guest range of each written view bounds what this dispatch can write there.
+        // (Their reads stay unknown, as before.)
+        let masked: Vec<_> = resources.iter().map(|res| {
+            let mut res = res.clone();
+            if res.kind == ResKind::Image { res.written = false; }
+            res
+        }).collect();
+        let mut access = super::access(&masked, &descriptors, &info.bounded_buffers);
+        if let Some(writes) = access.writes.as_mut() {
+            // (Atomics write too, R2 04:04 (1); every such image resource must be a table view.)
+            let modifies = |res: &rdna::analysis::Resource| res.kind == ResKind::Image && (res.written || res.atomic);
+            let views_modified: Vec<[u32; 8]> = views.iter().filter(|v| resources.get(v.0).is_some_and(|res| modifies(res))).map(|v| v.1).collect();
+            let images_modified = resources.iter().filter(|res| modifies(res)).count();
+            match self.written_image_extents(&views_modified).filter(|_| views_modified.len() == images_modified) {
+                Some(extents) => writes.extend(extents),
+                None => access.writes = None,
+            }
+        }
+        super::time(if access.writes.is_some() { "table: writes known" } else { "table: writes unknown" }, std::time::Duration::ZERO);
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
         }
@@ -422,7 +442,7 @@ impl NativeBackend {
         }, access))
     }
 
-/// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
+    /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
@@ -597,6 +617,27 @@ impl NativeBackend {
     }
 
     /// The host's own GFX11 swizzle topology (GB_ADDR_CONFIG), when known.
+    /// The guest byte ranges the modified views' T#s (`words`) cover, or None when one has no
+    /// bounded layout. A compressed T#'s metadata is stripped for native views, so the data range
+    /// alone is written. On a GFX11 host a written XOR view writes in the host's own equation
+    /// (aa2103f2): the larger of its guest and host footprints, None when the host's is unknown
+    /// (R2 04:04 (2)).
+    fn written_image_extents(&self, views: &[[u32; 8]]) -> Option<Vec<(u64, u64)>> {
+        views.iter().map(|&words| {
+            let mut plain = words;
+            plain[6] &= !0xfff0_0000;
+            plain[7] = 0;
+            let texture = GuestTexture::decode(plain);
+            let mut range = GuestSurface::plan(texture, Some(GUEST_PIPES_LOG2)).ok()?.range();
+            let sw = (plain[3] >> 20) & 31;
+            if !self.gfx.is_gfx12() && (16..=27).contains(&sw) {
+                let host = GuestSurface::plan_with(texture, Some(GUEST_PIPES_LOG2), Some(self.host_swizzle()?)).ok()?.range();
+                range = range.start.min(host.start)..range.end.max(host.end);
+            }
+            (range.end > range.start).then(|| (range.start, range.end - range.start))
+        }).collect()
+    }
+
     pub(super) fn host_swizzle(&self) -> Option<Gfx11Swizzle> {
         self.dev.info.gb_addr_config.and_then(Gfx11Swizzle::from_gb_addr_config)
     }
