@@ -876,6 +876,9 @@ mod tests {
         assert!(between_shaders(&[shader(), barrier(), shader()], 1));
         // Everything the CP or the geometry engine reads or writes, on either side.
         for item in [
+            Item::Timestamp { va: 0x1000 },
+            Item::ClockCopy { va: 0x1000, wide: true },
+            Item::PredicatedWriteData { va: 0x1000, data: vec![1], address: 0x2000, control: 3 << 16 },
             Item::WriteData { va: 0x1000, data: vec![1] },
             Item::CopyData { src: 0x1000, dst: 0x2000, wide: false },
             Item::DmaCopy { src: 0x1000, dst: 0x2000, bytes: 4 },
@@ -886,6 +889,12 @@ mod tests {
         ] {
             assert!(!between_shaders(&[shader(), barrier(), entry(item.clone())], 1), "{item:?} after");
             assert!(!between_shaders(&[entry(item.clone()), barrier(), shader()], 1), "{item:?} before");
+            // A CPU can observe a publication before an independent tail
+            // completes. The preceding barrier must still write back GL2.
+            for boundary in [Item::Barrier, Item::CpBarrier { instruction: false }] {
+                let list = [shader(), entry(boundary), entry(item.clone()), shader()];
+                assert!(barrier_cache(&list, 1).l2, "{item:?} before independent work");
+            }
             // The barrier next to it does it: these are not its neighbours.
             let far = [entry(item.clone()), barrier(), shader(), barrier(), shader(), barrier(), entry(item)];
             assert!(between_shaders(&far, 3));
