@@ -392,6 +392,9 @@ pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
 /// -> (copies, texels copied). In the status line, the largest first (GR's 1.7 ms a flip of
 /// `sync_block_textures`, NATIVEC 2026-12-22).
 static BLOCK_COPY_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+/// Overwritten images reloaded in the command stream (`reload_on_gpu`), by image: (base, width,
+/// height, format) -> (reloads, guest bytes). In the status line beside `BLOCK_COPY_BY`.
+static GPU_RELOAD_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
 
 /// The status line's part for `BLOCK_COPY_BY`: the eight textures copied into most, by texels.
 fn block_copy_line() -> String {
@@ -401,6 +404,16 @@ fn block_copy_line() -> String {
     v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
     let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
     format!("    block copies that copied, by texture (most texels first): {}\n", parts.join(", "))
+}
+
+/// The status line's part for `GPU_RELOAD_BY`: the eight images reloaded most, by bytes.
+fn gpu_reload_line() -> String {
+    let g = GPU_RELOAD_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB)", t >> 20)).collect();
+    format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
 }
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -21640,6 +21653,17 @@ impl Exec {
             2 => self.flush_for("image reload"),
             _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for r in &list {
+                if let Some(k) = keys.iter().find(|k| k.base == r.base) {
+                    let e = m.entry((k.base, k.width, k.height, k.format)).or_default();
+                    e.0 += 1;
+                    e.1 += r.size;
+                }
+            }
+        }
         super::images::with(|im| im.reloaded_on_gpu(keys));
         true
     }
@@ -28959,6 +28983,7 @@ pub fn status() -> String {
             draw::ATTACHLESS.load(Ordering::Relaxed)
         )
         + &block_copy_line()
+        + &gpu_reload_line()
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
@@ -29246,5 +29271,21 @@ mod block_copy_line_tests {
         assert!(a < b, "{l}");
         assert!(l.contains("0x1000 2048x2048 BC7_UNORM_BLOCK 3 copies (0 Mtexels)"), "{l}");
         *BLOCK_COPY_BY.lock() = None;
+    }
+
+    #[test]
+    fn reloads_most_bytes_first() {
+        *GPU_RELOAD_BY.lock() = None;
+        assert_eq!(gpu_reload_line(), "");
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 1920, 1080, hal::Format::R8G8B8A8_UNORM), (10, 10 << 20));
+            m.insert((0x2000, 3840, 2160, hal::Format::R16G16B16A16_SFLOAT), (2, 128 << 20));
+        }
+        let l = gpu_reload_line();
+        assert!(l.find("0x2000").unwrap() < l.find("0x1000").unwrap(), "{l}");
+        assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
+        *GPU_RELOAD_BY.lock() = None;
     }
 }
