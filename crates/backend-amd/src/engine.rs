@@ -1712,17 +1712,21 @@ impl Backend for NativeBackend {
         let Ok(labels) = self.submitted_labels.try_lock() else { return self.pending_writer(range) };
         let pending = self.pending_writer(range)?;
         let completed = self.queues.completed();
-        let independent = pending.tickets().iter().all(|&t| {
-            self.ticket(t).is_some_and(|gpu| labels.disjoint(gpu.queue, completed.seq(gpu.queue),
-                gpu.seq, range.start, range.size))
-        });
-        if independent && self.queues.vm().unique_load_source(range.start, range.size) {
-            drop(labels);
-            time("CP: disjoint pending batches", Duration::ZERO);
-            None
-        } else {
-            Some(pending)
+        let mut narrowed = TicketSet::default();
+        let mut changed = false;
+        for &t in pending.tickets() {
+            let Some(gpu) = self.ticket(t) else { return Some(pending) };
+            let seq = labels.last_conflict(gpu.queue, completed.seq(gpu.queue), gpu.seq, range.start, range.size);
+            changed |= seq != t.seq;
+            if seq != 0 { narrowed.insert(Ticket { queue: t.queue, seq }); }
         }
+        if !changed || !self.queues.vm().unique_load_source(range.start, range.size) {
+            return Some(pending);
+        }
+        drop(labels);
+        let clear = narrowed.tickets().is_empty();
+        time(if clear { "CP: disjoint pending batches" } else { "CP: shortened wait" }, Duration::ZERO);
+        (!clear).then_some(narrowed)
     }
 
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
