@@ -3967,6 +3967,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -4157,6 +4158,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // reads alone, review C34; `rdna::translate::translate`.)
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     spec.pair_waves = pair_waves_wanted(spec, crate::gpu::hal::translation().compute_subgroups32, rdna::translate::pair_waves_on());
+    spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
@@ -4942,6 +4944,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -5394,6 +5397,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -7601,6 +7605,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -7674,6 +7679,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -7766,6 +7772,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,

@@ -227,6 +227,8 @@ pub struct Translation {
     /// translator then runs a wave64 that needs whole masks as a pair of them where 64 is
     /// missing (`rdna::translate::Spec::pair_waves`).
     pub compute_subgroups32: bool,
+    /// Pixel programs can run as ordered critical sections (`rdna::translate::Spec::pops_interlock`).
+    pub pixel_interlock: bool,
     /// The device runs the console's ray-node test as its own instruction, on nodes in the
     /// console's format (`rdna::translate::Spec::bvh_hw`).
     pub bvh_intersect_ray: bool,

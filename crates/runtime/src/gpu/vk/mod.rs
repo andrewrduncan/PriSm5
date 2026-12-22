@@ -280,6 +280,14 @@ fn nan_preserve_default(vendor: u32, device: u32) -> bool {
 /// Translated shaders declare maximal reconvergence (`exec::module_code`); set when the device is
 /// made.
 static MAX_RECONV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device's pixel interlock is enabled (`pixel_interlock`).
+static PIXEL_INTERLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pixel programs can run as ordered critical sections (VK_EXT_fragment_shader_interlock's
+/// pixel interlock, enabled at device creation).
+pub fn pixel_interlock() -> bool {
+    PIXEL_INTERLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether every translated shader declares maximal reconvergence (`MaximallyReconvergesKHR`,
 /// VK_KHR_shader_maximal_reconvergence; `exec::module_code` adds it to each module). The
@@ -1011,6 +1019,24 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
         }
         MAX_RECONV.store(max_reconv, std::sync::atomic::Ordering::Relaxed);
+        // Pixel interlock (VK_EXT_fragment_shader_interlock): pixel programs with primitive-ordered
+        // pixel shading waits run as ordered critical sections (`rdna::translate::Spec::pops_interlock`);
+        // without it their waits only pass. `DS_PIXEL_INTERLOCK=0`: not used.
+        let pixel_interlock = std::env::var("DS_PIXEL_INTERLOCK").ok().as_deref() != Some("0") && {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::fragment_shader_interlock::NAME) && {
+                let mut fi = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fi);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                fi.fragment_shader_pixel_interlock != 0
+            }
+        };
+        if pixel_interlock {
+            dexts.push(ash::ext::fragment_shader_interlock::NAME.as_ptr());
+        }
+        PIXEL_INTERLOCK.store(pixel_interlock, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("Vulkan: pixel interlock {} (primitive-ordered pixel shading waits; DS_PIXEL_INTERLOCK=0 turns it off)", if pixel_interlock { "on" } else { "off: such waits only pass" });
+        let mut fi_f = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default().fragment_shader_pixel_interlock(true);
         crate::info!("effective translation policy: source={} portable={} maximal_reconvergence={} per_lane={} (DS_PLAIN_MODES={:?}, DS_MAX_RECONV={:?}); pipeline binaries verify SPIR-V plus reconvergence fingerprint",
             rdna::SOURCE_HASH, super::shaders::plain_modes(), max_reconv, super::tune::per_lane(),
             std::env::var("DS_PLAIN_MODES").ok(), std::env::var("DS_MAX_RECONV").ok());
@@ -1500,6 +1526,9 @@ fn init_inner() -> Result<(), String> {
         }
         if max_reconv {
             dci = dci.push_next(&mut mr_f).push_next(&mut ucf_f);
+        }
+        if pixel_interlock {
+            dci = dci.push_next(&mut fi_f);
         }
         if has_fault {
             dci = dci.push_next(&mut fault_f);
