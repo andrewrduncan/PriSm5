@@ -390,6 +390,17 @@ fn shadow_writers(access: &Access, raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     access.writes.clone().unwrap_or(raw)
 }
 
+// Keep each node's direct destinations independently of the whole-list
+// receipt. A launch can prove indexed buffers even if Access cannot.
+// Private image writes form a suffix used only for command ordering.
+fn retain_direct(raw: &mut Vec<(u64, u64)>, access: &Access, launch: Option<&[(u64, u64)]>, shadows: usize) {
+    let direct = launch.map_or(&[][..], |ranges| &ranges[..ranges.len() - shadows]);
+    raw.extend_from_slice(direct);
+    if let Some(writes) = &access.writes {
+        raw.extend(writes.iter().copied().filter(|r| !direct.contains(r)));
+    }
+}
+
 fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
     SHADER_WRITES.with(|w| {
         let mut w = w.borrow_mut();
@@ -1087,7 +1098,8 @@ impl NativeBackend {
                         let item = self.table_dispatch(list, index, &writes_so_far(out), None);
                         time(if item.is_ok() { "dispatch: image table first" } else { "dispatch: image table first refused" }, t0.elapsed());
                         match item {
-                            Ok((item, table_access, writes)) => {
+                            Ok((item, table_access, writes, shadow_count)) => {
+                                retain_direct(raw, &table_access, writes.as_deref(), shadow_count);
                                 access.add(&table_access);
                                 note_shader_writes(writes.as_deref());
                                 for &(va, bytes) in writes.iter().flatten() {
@@ -1127,12 +1139,13 @@ impl NativeBackend {
                                 let item = self.table_dispatch(list, index, &writes_so_far(out), inputs);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
-                                    Ok((item, table_access, writes)) => {
+                                    Ok((item, table_access, writes, shadow_count)) => {
                                         let mut first = TABLE_FIRST.lock().unwrap();
                                         let first = first.get_or_insert_with(Default::default);
                                         if first.len() < 65536 {
                                             first.insert(table_key);
                                         }
+                                        retain_direct(raw, &table_access, writes.as_deref(), shadow_count);
                                         access.add(&table_access);
                                         note_shader_writes(writes.as_deref());
                                         for &(va, bytes) in writes.iter().flatten() {
@@ -1188,12 +1201,8 @@ impl NativeBackend {
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
                             &mut |va| self.settled_word(va, &before))
                     });
-                    // The in-place program writes guest memory. Keep proven
-                    // ranges even when another node makes the list incomplete.
-                    // Table dispatch proofs also include shadow-only writes,
-                    // so those must never be added through this path.
                     if before_read.is_none() {
-                        raw.extend_from_slice(writes.as_deref().unwrap_or_default());
+                        retain_direct(raw, &p.access, writes.as_deref(), 0);
                     }
                     note_shader_writes(writes.as_deref());
                     for &(va, bytes) in writes.iter().flatten() {
@@ -1230,6 +1239,7 @@ impl NativeBackend {
                 }
                 Op::Draw(d) if before_read.is_none() => {
                     let (item, writes) = self.draw(list, work, d, lane)?;
+                    retain_direct(raw, &writes, None, 0);
                     access.add(&writes);
                     // A GFX12 draw binds colour targets only, all in its ranges, and refuses stages
                     // that store. Others also write depth, stencil and metadata: unknown.
@@ -2838,6 +2848,41 @@ mod access_tests {
         assert_eq!(word(Some(vec![(0x1003, 1)]), true, false), None, "an earlier node of the list");
         assert_eq!(word(None, true, false), None, "an earlier node with unknown writes");
         assert_eq!(word(Some(vec![]), false, false), None, "another address reaches it, no ticket pending");
+    }
+
+    #[test]
+    fn table_launch_retains_indexed_output_but_excludes_private_image() {
+        let mut buf = res(ResKind::Buffer, false, true);
+        buf.dwords = (0..4).map(Prov::User).collect();
+        let resources = [res(ResKind::Image, true, true), buf];
+        let user = [0x8d70_0000, 0x0010_0003, 0x000f_0000, 0x0004_bfac];
+        let receipt = access(&resources, &[None, Some(user.to_vec())], &[false; 2]);
+        let shadow = (0x4000, 256);
+        let launch = launch_writes(&resources, false, &[false; 2], &[false, true], &user, 0,
+            Some(vec![shadow]), &mut |_| None);
+        let direct = (0x3_8d70_0000, 0xf0_0000 + 80);
+        assert_eq!(launch.as_deref().unwrap(), [direct, shadow]);
+        let mut raw = Vec::new();
+        retain_direct(&mut raw, &receipt, launch.as_deref(), 1);
+        assert!(receipt.writes.is_none());
+        assert_eq!(shadow_writers(&receipt, raw), [direct]);
+    }
+
+    #[test]
+    fn draw_survives_unknown_shader_and_refused_node_rollback() {
+        let draw = Access { reads: None, writes: Some(vec![(0x4000, 256)]) };
+        let unknown = Access { reads: None, writes: None };
+        let mut list = Access { reads: None, writes: Some(Vec::new()) };
+        let mut raw = Vec::new();
+        retain_direct(&mut raw, &draw, None, 0);
+        list.add(&draw);
+        retain_direct(&mut raw, &unknown, None, 0);
+        list.add(&unknown);
+        let mark = raw.len();
+        retain_direct(&mut raw, &unknown, Some(&[(0x8000, 64)]), 0);
+        raw.truncate(mark);
+        assert!(list.writes.is_none());
+        assert_eq!(shadow_writers(&list, raw), [(0x4000, 256)]);
     }
 
     #[test]
