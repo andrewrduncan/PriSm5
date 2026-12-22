@@ -1386,13 +1386,14 @@ impl NativeBackend {
     fn settled_word(&self, va: u64, before: &Option<Vec<(u64, u64)>>) -> Option<u32> {
         // A V# can require four adjacent words. Reuse only the VM's uniqueness
         // proof, never a descriptor value or a pending-writer result.
-        static PAGES: OnceLock<bool> = OnceLock::new();
+        // (One lookup of the word's page, not a scan of every VM interval: 899 → 37 ms a flip in a
+        // level. `DS_NATIVE_DIAG_OFF=descriptor-pages` goes back to the scan.)
         let end = va.checked_add(4)?;
         settled(va, before, || {
-            let unique = if *PAGES.get_or_init(|| std::env::var("DS_NATIVE_DESCRIPTOR_PAGES").as_deref() == Ok("1")) {
-                self.queues.vm().unique_load_source(va, 4)
-            } else {
+            let unique = if crate::watchdog::diag_off("descriptor-pages") {
                 self.queues.vm().unaliased(va, 4)
+            } else {
+                self.queues.vm().unique_load_source(va, 4)
             };
             unique && !rdna::reenc::shadowed_overlap(va, end)
         },
