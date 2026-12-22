@@ -16909,9 +16909,11 @@ impl Images {
             (hal::ViewDim::D2, t.base_array, 1)
         } else {
             match t.ty {
-                11 if t.depth > 6 && !storage => (hal::ViewDim::CubeArray, 0, t.depth / 6 * 6),
-                11 if !storage => (hal::ViewDim::Cube, 0, 6),
-                11 => (hal::ViewDim::D2Array, 0, t.depth),
+                11 => match t.cube_faces() {
+                    (first, n) if storage => (hal::ViewDim::D2Array, first, n),
+                    (first, n) if n > 6 => (hal::ViewDim::CubeArray, first, n / 6 * 6),
+                    (first, _) => (hal::ViewDim::Cube, first, 6),
+                },
                 12 | 13 | 15 => (hal::ViewDim::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1)),
                 _ => (hal::ViewDim::D2, 0, 1),
             }
