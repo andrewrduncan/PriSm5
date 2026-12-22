@@ -5988,6 +5988,27 @@ const MANY_RESOURCES: usize = 32;
 /// Textures bound as none by `odd_null`.
 pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether an entry ends a table of unknown length: one that is no texture (`image`), or a texture
+/// this program cannot use, but for those that only this resource's instructions do not mean
+/// (`skipped`: another shape's, or bound as none).
+fn ends_table(usable: bool, image: bool, skipped: bool) -> bool {
+    !usable && !(skipped && image)
+}
+
+#[test]
+fn a_2d_texture_among_cubes_does_not_end_their_table() {
+    let len = |t: &[(bool, bool, bool)]| t.iter().position(|&(u, i, s)| ends_table(u, i, s)).unwrap_or(t.len());
+    let (cube, odd, other, none) = ((true, true, false), (false, true, true), (false, true, false), (false, false, true));
+    assert_eq!(len(&[odd, cube, odd, cube, none]), 4);
+    assert_eq!(len(&[cube, other, cube]), 1);
+    assert_eq!(len(&[none, cube]), 0);
+}
+
+/// The layers a T#'s view has: from its first on (`Tsharp::depth` counts the texture's).
+fn view_layers(t: &Tsharp) -> u32 {
+    t.depth.saturating_sub(t.base_array)
+}
+
 /// Says once per program what it had bound as none: a wrong one is a missing texture on screen.
 fn note_odd_null(plan_key: u64, addr: u64, r: usize, inst: ImageDim, dim: ImageDim, t: &Tsharp) {
     thread_local! {
@@ -5995,7 +6016,7 @@ fn note_odd_null(plan_key: u64, addr: u64, r: usize, inst: ImageDim, dim: ImageD
     }
     static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     if SAID_HERE.with(|s| s.borrow_mut().insert(plan_key)) && SAID.lock().get_or_insert_with(Default::default).insert(plan_key) {
-        crate::warn!("shaders: program {addr:#x} (plan {plan_key:#018x}): image resource {r}, addressed as {inst:?}, holds a texture of shape {dim:?}, {} layers, format {}: bound as none (said once per program)", t.depth, t.format);
+        crate::warn!("shaders: program {addr:#x} (plan {plan_key:#018x}): image resource {r}, addressed as {inst:?}, holds a texture of shape {dim:?}, {} layers, format {}: bound as none (said once per program)", view_layers(t), t.format);
     }
 }
 
@@ -6020,7 +6041,9 @@ fn shapes_no_instruction_means() {
     let one = |inst, t| no_texture_of(inst, t, 1);
     assert!(one(D2, D1Array) && one(D2Array, D3) && one(D3, D2MsaaArray));
     assert!(!one(D2, D2Array) && !one(D3, D2) && !one(D1, D1) && !one(D2, D2Msaa) && !one(D2, Cube));
-    // Cubes: any cube, and arrays of enough layers for one.
+    // Cubes: any cube, and arrays of enough layers for one, counted from the view's first.
+    let view = |depth, base_array| view_layers(&Tsharp { depth, base_array, ..Tsharp::decode(&[0; 8]) });
+    assert!(view(8, 0) == 8 && no_texture_of(Cube, D2Array, view(8, 3)) && !no_texture_of(Cube, D2Array, view(8, 2)));
     assert!(one(Cube, D2) && one(CubeArray, D2) && one(Cube, D2Array) && no_texture_of(Cube, D2Array, 5));
     assert!(!no_texture_of(Cube, D2Array, 6) && !no_texture_of(Cube, Cube, 6) && !no_texture_of(Cube, CubeArray, 12));
 }
@@ -7722,7 +7745,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let ImageFacts { keyed, dim: inst, .. } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
                     let shape = match keyed {
                         Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
-                        None => !no_texture_of(inst, dim, t.depth),
+                        None => !no_texture_of(inst, dim, view_layers(&t)),
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7936,9 +7959,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         super::lodstats::note(&t.raw);
                     }
                     let dim = ImageDim::from_type(t.ty, t.depth);
+                    let odd = keyed.is_none() && odd_null() && dim.is_some_and(|d| no_texture_of(inst, d, view_layers(&t)));
                     let fits = match keyed {
                         Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d, t.depth))),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !odd,
                     };
                     let class_fits = match (want_class, first) {
                         (Some(c), _) => num_class(t.format) == c,
@@ -7947,8 +7971,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
                     let usable = image && fits && class_fits;
-                    if !usable && stop && !(mixed && image) {
+                    // (An entry bound as none does not end a table of unknown length: the ones its
+                    // program means may follow it.)
+                    if stop && ends_table(usable, image, mixed || odd) {
                         break;
+                    }
+                    if odd && image {
+                        ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        note_odd_null(plan_key, addr, i, inst, dim.unwrap(), &t);
                     }
                     if usable && first.is_none() {
                         first = Some((dim.unwrap(), t.format));
