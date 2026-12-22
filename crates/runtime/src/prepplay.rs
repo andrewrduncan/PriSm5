@@ -167,6 +167,9 @@ pub const EXIT_CONTINUE: i32 = 17;
 /// A preparation's compile step cannot have the address mode the game's next start will have
 /// (`fixedva::init_for_preparation`): nothing was prepared; the game is played first.
 pub const EXIT_NO_ADDRESSES: i32 = 18;
+/// A preparation's compile step stopped as the driver gives the game other fixed addresses each
+/// start (`fixedva::NotPrepared::Unstable`): what it would prepare would not be used.
+pub const EXIT_ADDRESSES_UNSTABLE: i32 = 19;
 /// The progress file and the driver's last text for it (`Play::write_progress`).
 static PROGRESS: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 

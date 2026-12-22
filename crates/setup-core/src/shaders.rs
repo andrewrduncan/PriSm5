@@ -42,6 +42,7 @@ fn exit_meaning(code: i32) -> Option<&'static str> {
         15 => "the drive of the shaders folder is full",
         16 => "the shaders folder refuses writes",
         18 => "the game has not run on this graphics card and driver yet, so its shaders cannot be prepared for it; play it once first",
+        19 => "the graphics driver gives the game other memory addresses at each start, so prepared shaders would not be used",
         _ => return None,
     })
 }
@@ -555,13 +556,26 @@ pub fn note_prepared_build(game_paths: &Paths, program: &Path) -> std::io::Resul
 /// addresses since (`fixed-addresses-*`: they are in every key), or there was none, or that
 /// preparation was for another build of the game program (another translator makes other keys).
 /// No without a store: a first start has nothing to build.
+/// Starts in a row with other fixed addresses after which a Play prepares nothing (the runtime's
+/// `fixedva::UNSTABLE_CHANGES`, kept in its record's `changes` line).
+const ADDRESSES_UNSTABLE_CHANGES: u32 = 2;
+
 pub fn play_wants_preparing(game_paths: &Paths, program: &Path) -> bool {
     let dir = game_paths.shaders();
     let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let Some(learned) = [dir.join("shader-specs.txt"), dir.join("shader-specs.code")].into_iter().filter_map(modified).max() else {
         return false;
     };
-    let addresses = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("fixed-addresses-")).filter_map(|e| modified(e.path())).max();
+    let records: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("fixed-addresses-")).filter_map(|e| Some((modified(e.path())?, e.path()))).collect();
+    // (The driver gives other addresses each start: what is prepared names nothing the next start
+    // looks up, the runtime's `fixedva::UNSTABLE_CHANGES`; R3 2026-12-22.)
+    if let Some((_, newest)) = records.iter().filter(|(_, p)| p.extension().is_some_and(|e| e == "resolved")).max() {
+        let changes = std::fs::read_to_string(newest).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("changes ")?.parse::<u32>().ok()));
+        if changes.is_some_and(|n| n >= ADDRESSES_UNSTABLE_CHANGES) {
+            return false;
+        }
+    }
+    let addresses = records.iter().map(|(t, _)| *t).max();
     let learned = learned.max(addresses.unwrap_or(learned));
     let Some(prepared) = modified(prepared_file(game_paths)) else { return true };
     if learned > prepared {
@@ -907,11 +921,21 @@ mod tests {
         assert!(!play_wants_preparing(&paths, &program));
         // A start recorded other fixed addresses.
         std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 1\n").unwrap();
+        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 1\nchanges 1\n").unwrap();
         assert!(play_wants_preparing(&paths, &program));
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
         assert!(!play_wants_preparing(&paths, &program));
+        // Other addresses at two starts in a row: no preparation, whatever was learned.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 2\nchanges 2\n").unwrap();
+        std::fs::write(sh.join("shader-specs.code"), b"more code").unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        // Then the same addresses again: prepared.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 2\nchanges 0\n").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
         // Another build of the program.
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&program, b"another build").unwrap();

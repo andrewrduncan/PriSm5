@@ -144,9 +144,12 @@ fn init_inner() {
     }
     let mirror = super::resident::mirror_address();
     if !replay() || mirror == 0 {
-        // (The record a preparation would take: no longer this session's mode.)
-        forget_resolved();
         let why = if replay() { "no mirror" } else { "the device does not offer addresses asked for" };
+        // (Recorded as this device's mode when it offers addresses, so that a preparation keys
+        // as this start did; R3 2026-12-22: deleting the record refused every preparation.)
+        if replay() {
+            keep_resolved(None);
+        }
         if asked() {
             crate::warn!("gpu: DS_FIXED_ADDRS: off ({why})");
         } else {
@@ -156,7 +159,7 @@ fn init_inner() {
     }
     let a = rdna::translate::FixedAddresses { zero: super::exec::zero_page_address(), table: super::pagetable::address(), mirror };
     if a.zero == 0 || a.table == 0 {
-        forget_resolved();
+        keep_resolved(None);
         if asked() {
             crate::warn!("gpu: DS_FIXED_ADDRS: off (no page table)");
         } else {
@@ -165,7 +168,7 @@ fn init_inner() {
         return;
     }
     apply(a, "");
-    keep_resolved(a);
+    keep_resolved(Some(a));
 }
 
 /// The translator told the session's fixed addresses: the game's start ([`init`]) and a
@@ -191,26 +194,51 @@ fn device_line() -> String {
     format!("{} / driver {:x} / {uuid}", id.name, id.driver)
 }
 
-fn resolved_text(a: rdna::translate::FixedAddresses, tokens: &[Opaque; 3], device: &str) -> String {
-    let t: Vec<String> = tokens.iter().map(|(m, b)| format!("{m:x}/{b:x}")).collect();
-    format!("device {device}\nzero {:x}\ntable {:x}\nmirror {:x}\ntokens {}\n", a.zero, a.table, a.mirror, t.join(" "))
+/// A start's address mode as recorded: programs hold these addresses, made from these tokens,
+/// after `changes` starts in a row each recorded other addresses than the start before; or they
+/// load their addresses (`Off`: the device offers addresses, this start had none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    On { a: rdna::translate::FixedAddresses, tokens: [Opaque; 3], changes: u32 },
+    Off,
+}
+
+/// Starts in a row with other addresses from which preparing stops: the driver gives other
+/// addresses each start, and what is prepared names nothing the next start looks up (R3
+/// 2026-12-22: up to two minutes of every Play spent for nothing). A start with the same
+/// addresses as the one before ends it.
+const UNSTABLE_CHANGES: u32 = 2;
+
+fn resolved_text(m: Mode, device: &str) -> String {
+    match m {
+        Mode::On { a, tokens, changes } => {
+            let t: Vec<String> = tokens.iter().map(|(m, b)| format!("{m:x}/{b:x}")).collect();
+            format!("device {device}\nzero {:x}\ntable {:x}\nmirror {:x}\ntokens {}\nchanges {changes}\n", a.zero, a.table, a.mirror, t.join(" "))
+        }
+        Mode::Off => format!("device {device}\noff\n"),
+    }
 }
 
 /// A record read strictly: every field there and well formed, or none.
-fn parse_resolved(text: &str) -> Option<(String, rdna::translate::FixedAddresses, [Opaque; 3])> {
-    let (mut device, mut zero, mut table, mut mirror, mut tokens) = (None, None, None, None, None);
+fn parse_resolved(text: &str) -> Option<(String, Mode)> {
+    let lines: Vec<&str> = text.lines().collect();
+    if let [d, "off"] = lines[..] {
+        return Some((d.strip_prefix("device ")?.to_string(), Mode::Off));
+    }
+    let (mut device, mut zero, mut table, mut mirror, mut tokens, mut changes) = (None, None, None, None, None, None);
     let hex = |v: &str| u64::from_str_radix(v, 16).ok();
-    // (Five lines, each field once: a second one is no record, not the last one winning.)
-    if text.lines().count() != 5 {
+    // (Six lines, each field once: a second one is no record, not the last one winning.)
+    if lines.len() != 6 {
         return None;
     }
-    for l in text.lines() {
+    for l in lines {
         let (k, v) = l.split_once(' ')?;
         match k {
             "device" => { if device.is_some() { return None; } device = Some(v.to_string()) }
             "zero" => { if zero.is_some() { return None; } zero = Some(hex(v)?) }
             "table" => { if table.is_some() { return None; } table = Some(hex(v)?) }
             "mirror" => { if mirror.is_some() { return None; } mirror = Some(hex(v)?) }
+            "changes" => { if changes.is_some() { return None; } changes = Some(v.parse::<u32>().ok()?) }
             "tokens" => {
                 if tokens.is_some() { return None; }
                 let words: Vec<&str> = v.split(' ').collect();
@@ -228,7 +256,18 @@ fn parse_resolved(text: &str) -> Option<(String, rdna::translate::FixedAddresses
         }
     }
     let a = rdna::translate::FixedAddresses { zero: zero?, table: table?, mirror: mirror? };
-    (a.zero != 0 && a.table != 0 && a.mirror != 0).then_some((device?, a, tokens?))
+    (a.zero != 0 && a.table != 0 && a.mirror != 0).then_some((device?, Mode::On { a, tokens: tokens?, changes: changes? }))
+}
+
+/// The record a start writes after `old` (the one before, if any): its mode, and for addresses,
+/// how many starts in a row changed them (0 when they are the last start's, or nothing to compare).
+fn next_record(old: Option<&str>, now: Option<(rdna::translate::FixedAddresses, [Opaque; 3])>, device: &str) -> String {
+    let Some((a, tokens)) = now else { return resolved_text(Mode::Off, device) };
+    let changes = match old.and_then(parse_resolved) {
+        Some((d, Mode::On { a: oa, tokens: ot, changes })) if d == device => if oa == a && ot == tokens { 0 } else { changes.saturating_add(1) },
+        _ => 0,
+    };
+    resolved_text(Mode::On { a, tokens, changes }, device)
 }
 
 /// The kept file read strictly (`parse` takes what it can for a start, which asks again; a
@@ -249,39 +288,56 @@ fn parse_strict(text: &str) -> Option<[Opaque; 3]> {
     Some(out)
 }
 
-/// What a preparation takes from the kept file and the record (both texts) on `device`: the
-/// record's addresses, when it is of this device and driver and of the tokens kept now.
-fn restore_from(kept: Option<&str>, resolved: Option<&str>, device: &str) -> Result<rdna::translate::FixedAddresses, String> {
-    let play_first = "the game has not started on this device and driver since its addresses were recorded: play it once first";
-    let kept = parse_strict(kept.ok_or(play_first)?).ok_or("the kept fixed addresses cannot be read")?;
-    let (on, a, tokens) = parse_resolved(resolved.ok_or(play_first)?).ok_or("the record of the resolved fixed addresses cannot be read")?;
-    if on != device {
-        return Err(format!("the resolved fixed addresses are of {on}, not {device}: play it once first"));
-    }
-    if tokens != kept {
-        return Err("the game's last start on this device was given other addresses than those recorded with them: play it once first".into());
-    }
-    Ok(a)
+/// Why a preparation prepares nothing: the game is played first (no usable record), or the
+/// driver gives other addresses each start ([`UNSTABLE_CHANGES`]).
+#[derive(Debug, PartialEq)]
+pub enum NotPrepared {
+    PlayFirst(String),
+    Unstable(u32),
 }
 
-fn keep_resolved(a: rdna::translate::FixedAddresses) {
+impl std::fmt::Display for NotPrepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotPrepared::PlayFirst(why) => f.write_str(why),
+            NotPrepared::Unstable(n) => write!(f, "the graphics driver gave the game other fixed addresses at each of its last {n} starts: what is prepared would not be used"),
+        }
+    }
+}
+
+/// What a preparation takes from the kept file and the record (both texts) on `device`: the
+/// record's addresses, when it is of this device and driver and of the tokens kept now (None:
+/// the game's last start here loaded its addresses).
+fn restore_from(kept: Option<&str>, resolved: Option<&str>, device: &str) -> Result<Option<rdna::translate::FixedAddresses>, NotPrepared> {
+    let play_first = || NotPrepared::PlayFirst("the game has not started on this device and driver since its addresses were recorded: play it once first".into());
+    let (on, mode) = parse_resolved(resolved.ok_or_else(play_first)?).ok_or_else(|| NotPrepared::PlayFirst("the record of the resolved fixed addresses cannot be read".into()))?;
+    if on != device {
+        return Err(NotPrepared::PlayFirst(format!("the resolved fixed addresses are of {on}, not {device}: play it once first")));
+    }
+    let Mode::On { a, tokens, changes } = mode else { return Ok(None) };
+    if changes >= UNSTABLE_CHANGES {
+        return Err(NotPrepared::Unstable(changes));
+    }
+    let kept = parse_strict(kept.ok_or_else(play_first)?).ok_or_else(|| NotPrepared::PlayFirst("the kept fixed addresses cannot be read".into()))?;
+    if tokens != kept {
+        return Err(NotPrepared::PlayFirst("the game's last start on this device was given other addresses than those recorded with them: play it once first".into()));
+    }
+    Ok(Some(a))
+}
+
+fn keep_resolved(a: Option<rdna::translate::FixedAddresses>) {
     let tokens = *KEPT.lock().get_or_insert([(0, 0); 3]);
     let Some(f) = resolved_file() else { return };
     // (Written only when it changed: its date tells the launcher the mode changed, `setup_core::
-    // shaders::play_wants_preparing`.)
-    let text = resolved_text(a, &tokens, &device_line());
-    if std::fs::read_to_string(&f).is_ok_and(|t| t == text) {
+    // shaders::play_wants_preparing`, which also reads its `changes`.)
+    let old = std::fs::read_to_string(&f).ok();
+    let text = next_record(old.as_deref(), a.map(|a| (a, tokens)), &device_line());
+    if old.as_deref() == Some(text.as_str()) {
         return;
     }
     let tmp = f.with_extension(format!("resolved.{}.tmp", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &f)) {
         crate::warn!("gpu: fixed addresses: {}: {e}", f.display());
-    }
-}
-
-fn forget_resolved() {
-    if let Some(f) = resolved_file() {
-        let _ = std::fs::remove_file(f);
     }
 }
 
@@ -292,7 +348,7 @@ fn forget_resolved() {
 /// came from are still those kept. Err (nothing may be prepared: its keys would name nothing the
 /// game looks up) when there is no such record: the game has not started on this device and
 /// driver since, or a later start was given other addresses.
-pub fn init_for_preparation() -> Result<(), String> {
+pub fn init_for_preparation() -> Result<(), NotPrepared> {
     let r = restore_for_preparation();
     if r.is_ok() {
         SETTLED.store(true, std::sync::atomic::Ordering::Release);
@@ -300,7 +356,7 @@ pub fn init_for_preparation() -> Result<(), String> {
     r
 }
 
-fn restore_for_preparation() -> Result<(), String> {
+fn restore_for_preparation() -> Result<(), NotPrepared> {
     if !wanted() || std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
         crate::info!("gpu: programs load their addresses (DS_FIXED_ADDRS), as the game's do");
         return Ok(());
@@ -310,8 +366,10 @@ fn restore_for_preparation() -> Result<(), String> {
         return Ok(());
     }
     let read = |f: Option<PathBuf>| f.and_then(|f| std::fs::read_to_string(f).ok());
-    let a = restore_from(read(file()).as_deref(), read(resolved_file()).as_deref(), &device_line())?;
-    apply(a, " (as the game's last start on this device resolved them)");
+    match restore_from(read(file()).as_deref(), read(resolved_file()).as_deref(), &device_line())? {
+        Some(a) => apply(a, " (as the game's last start on this device resolved them)"),
+        None => crate::info!("gpu: programs load their addresses, as the game's last start on this device did"),
+    }
     Ok(())
 }
 
@@ -339,9 +397,9 @@ mod tests {
     #[test]
     fn a_preparation_takes_only_a_whole_record_of_this_device_and_tokens() {
         let kept = text(&TOKENS);
-        let rec = resolved_text(A, &TOKENS, DEVICE);
-        assert_eq!(parse_resolved(&rec), Some((DEVICE.to_string(), A, TOKENS)));
-        assert_eq!(restore_from(Some(&kept), Some(&rec), DEVICE), Ok(A));
+        let rec = next_record(None, Some((A, TOKENS)), DEVICE);
+        assert_eq!(parse_resolved(&rec), Some((DEVICE.to_string(), Mode::On { a: A, tokens: TOKENS, changes: 0 })));
+        assert_eq!(restore_from(Some(&kept), Some(&rec), DEVICE), Ok(Some(A)));
         // Missing either file: nothing.
         assert!(restore_from(None, Some(&rec), DEVICE).is_err());
         assert!(restore_from(Some(&kept), None, DEVICE).is_err());
@@ -357,10 +415,45 @@ mod tests {
         assert!(restore_from(Some(&kept), Some(&rec.replace("mirror ffffffeaffa00000", "mirror 0")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace(" 0/55550000", " /55550000")), DEVICE).is_err());
         assert!(restore_from(Some(&kept.replace("0 55550000", "55550000")), Some(&rec), DEVICE).is_err());
-        // A field twice, even with the same value, or a sixth line.
+        // A field twice, even with the same value, or a seventh line; a record without its count.
         assert!(restore_from(Some(&kept), Some(&format!("{rec}zero ffffbfffffbc0000\n")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace("table ffffbfeaf3000000", "zero ffffbfffffbc0000")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace("changes 0\n", "")), DEVICE).is_err());
         assert!(restore_from(Some(&kept.lines().take(2).map(|l| format!("{l}\n")).collect::<String>()), Some(&rec), DEVICE).is_err());
+    }
+
+    /// R3 2026-12-22, before default-on: a start without addresses on a device that offers them
+    /// records that mode, which a preparation takes (programs load their addresses), every Play
+    /// alike; a driver that gives other addresses each start stops preparing after two such
+    /// starts in a row, and one start like the one before ends that.
+    #[test]
+    fn the_off_mode_is_recorded_and_changing_addresses_stop_preparing() {
+        let kept = text(&TOKENS);
+        let off = next_record(None, None, DEVICE);
+        assert_eq!(off, format!("device {DEVICE}\noff\n"));
+        assert_eq!(restore_from(None, Some(&off), DEVICE), Ok(None));
+        assert_eq!(next_record(Some(&off), None, DEVICE), off, "the same text each start: no new date");
+        assert!(restore_from(None, Some(&off), &DEVICE.replace("6802004", "6802005")).is_err());
+        assert!(restore_from(None, Some(&format!("{off}off\n")), DEVICE).is_err());
+        // Same addresses each start: the same text, 0 changes.
+        let r0 = next_record(Some(&off), Some((A, TOKENS)), DEVICE);
+        assert_eq!(next_record(Some(&r0), Some((A, TOKENS)), DEVICE), r0);
+        // Other addresses each start: 1, then 2, and then nothing is prepared.
+        let mut moved = TOKENS;
+        moved[0].1 += 0x1000;
+        let b = rdna::translate::FixedAddresses { zero: A.zero + 0x1_0000, ..A };
+        let r1 = next_record(Some(&r0), Some((b, moved)), DEVICE);
+        assert!(r1.ends_with("changes 1\n"));
+        assert_eq!(restore_from(Some(&text(&moved)), Some(&r1), DEVICE), Ok(Some(b)));
+        let r2 = next_record(Some(&r1), Some((A, TOKENS)), DEVICE);
+        assert!(r2.ends_with("changes 2\n"));
+        assert_eq!(restore_from(Some(&kept), Some(&r2), DEVICE), Err(NotPrepared::Unstable(2)));
+        let r3 = next_record(Some(&r2), Some((b, moved)), DEVICE);
+        assert_eq!(restore_from(Some(&text(&moved)), Some(&r3), DEVICE), Err(NotPrepared::Unstable(3)));
+        // A start like the one before: prepared again.
+        assert_eq!(restore_from(Some(&text(&moved)), Some(&next_record(Some(&r3), Some((b, moved)), DEVICE)), DEVICE), Ok(Some(b)));
+        // Another device's record counts nothing.
+        assert!(next_record(Some(&r2.replace("6802004", "6802005")), Some((A, TOKENS)), DEVICE).ends_with("changes 0\n"));
     }
 
     /// The game's start and a preparation, each in a process of its own (the translator's
@@ -374,7 +467,7 @@ mod tests {
             match path.as_str() {
                 // (`init_inner`'s end, its addresses resolved by the device.)
                 "game" => apply(A, ""),
-                "preparation" => apply(restore_from(Some(&text(&TOKENS)), Some(&resolved_text(A, &TOKENS, DEVICE)), DEVICE).unwrap(), " (restored)"),
+                "preparation" => apply(restore_from(Some(&text(&TOKENS)), Some(&next_record(None, Some((A, TOKENS)), DEVICE)), DEVICE).unwrap().unwrap(), " (restored)"),
                 _ => {}
             }
             use std::hash::{Hash, Hasher};
