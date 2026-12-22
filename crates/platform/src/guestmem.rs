@@ -1,6 +1,11 @@
 //! Guest address space and physical memory geometry.
 pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
-pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
+/// 8.5 TiB: the title's own mappings and ours end at `FIXED_AMM_BASE`; the system's fixed AMM area
+/// lies above them.
+pub const GUEST_END: u64 = 0x880_0000_0000;
+/// The console's AMM area, [8, 8.5) TiB, at the same place in every process: titles map there at
+/// built-in addresses without asking for the range (`sceAmprAmmGetVirtualAddressRanges`).
+pub const FIXED_AMM_BASE: u64 = 0x800_0000_0000;
 pub const DMEM_SIZE: u64 = 12800 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -863,7 +868,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
     /// Allocates runtime-owned guest-visible memory (stub code, HLE data objects).
     pub fn alloc_internal(&mut self, size: u64, prot: u32, name: &str) -> Result<u64, MemError> {
         let size = align_up(size, PAGE);
-        let addr = self.find_free(self.internal_cursor, size, PAGE, GUEST_END).ok_or(MemError::NoSpace)?;
+        let addr = self.find_free(self.internal_cursor, size, PAGE, FIXED_AMM_BASE).ok_or(MemError::NoSpace)?;
         self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
         self.internal_cursor = addr + size;
         Ok(addr)
