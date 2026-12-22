@@ -492,6 +492,74 @@ fn bridge_dispatch_indirect() {
     drop((vm, code));
 }
 
+/// A direct shader writes all three counts. The CP must consume those new
+/// values through the production barrier path, in the same IB on either ring.
+#[test]
+#[ignore = "GPU: requires DS_NATIVE_ACO and the GPU lock"]
+fn shader_writes_dispatch_indirect_arguments() {
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::aco::Bridge;
+    use backend_amd::submit::{Entry, Item, Queues};
+    let bridge = Bridge::load(&std::env::var("DS_NATIVE_ACO").expect("DS_NATIVE_ACO")).unwrap();
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).unwrap());
+    let rsrc2 = (2 << 1) | (1 << 7);
+    let place = |listing: &str| {
+        let lifted = bridge.lift(dev.info.gfx.unwrap(), listing, Some(rsrc2), 0).unwrap_or_else(|e| panic!("{e}"));
+        let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+        code.write(0, &lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let rsrc1 = ((lifted.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25);
+        (code, rsrc1)
+    };
+    let writer = place("v_mov_b32 v1, 3
+        v_mov_b32 v2, 0
+        global_store_dword v2, v1, s[0:1]
+        v_mov_b32 v1, 1
+        v_mov_b32 v2, 4
+        global_store_dword v2, v1, s[0:1]
+        v_mov_b32 v2, 8
+        global_store_dword v2, v1, s[0:1]
+        s_endpgm\n");
+    let reader = place("s_lshl_b32 s3, s2, 6
+        v_add_nc_u32 v1, s3, v0
+        v_lshlrev_b32 v2, 2, v1
+        v_add_nc_u32 v1, 1, v1
+        global_store_dword v2, v1, s[0:1]
+        s_endpgm\n");
+    let mem = Arc::new(Memfd::new(8 * MB));
+    let vm = Arc::new(VmManager::new(dev.clone(), mem.clone(), GUEST).unwrap());
+    let qs = Queues::new(&dev, vm.clone(), &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
+    let base = 0x10_0000_0000u64;
+    assert_eq!(vm.mapped(base, 4 * MB, Some((Section(0), 0)), || qs.submitted()), 0);
+    let launch = |program: &(GpuBuf, u32), address: u64, threads| Dispatch {
+        code_va: program.0.va, rsrc1: program.1, rsrc2, rsrc3: 0, threads: [threads, 1, 1],
+        groups: [1; 3], tmpring: 0, user: vec![address as u32, (address >> 32) as u32], initiator: 1,
+    };
+    let entry = |item| Entry { item_seq: 0, item };
+    for ring in [0u8, 1] {
+        for pass in 0..2 {
+            let offset = u64::from(ring) * MB + pass * 4096;
+            let args = base + offset + 1024;
+            // A stale X would launch one group, stale Y or Z would launch none.
+            mem.set_u32(offset + 1024, 1);
+            let ticket = qs.submit(QueueId(ring), &[
+                entry(Item::Dispatch(launch(&writer, args, 1))),
+                entry(if pass == 0 { Item::Barrier } else { Item::CpBarrier { instruction: false } }),
+                entry(Item::DispatchIndirect { d: launch(&reader, base + offset, 64), args }),
+            ]).unwrap();
+            assert!(qs.wait(ticket, Duration::from_secs(5)).unwrap());
+            assert!(qs.device_lost().is_none() && dev.new_fault().is_none());
+            for (i, expected) in [3, 1, 1].into_iter().enumerate() {
+                assert_eq!(mem.u32_at(offset + 1024 + 4 * i as u64), expected, "argument {i}");
+            }
+            for i in 0..192 {
+                assert_eq!(mem.u32_at(offset + i * 4), i as u32 + 1, "q{ring} pass {pass} word {i}");
+            }
+            assert_eq!(mem.u32_at(offset + 192 * 4), 0, "fourth group ran");
+        }
+    }
+}
+
 /// GFX produces the label and the compute ring consumes it through a kernel
 /// dependency. The consumer contains no PM4 memory poll.
 #[test]
