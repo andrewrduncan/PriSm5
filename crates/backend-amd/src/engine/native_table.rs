@@ -445,6 +445,20 @@ impl NativeBackend {
                     } else {
                         view_descriptor(descriptor, &words)
                     };
+                    static TRACE_PLANES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *TRACE_PLANES.get_or_init(|| std::env::var("DS_NATIVE_MOVIE_PLANES").as_deref() == Ok("1")) {
+                        let texture = GuestTexture::decode(words);
+                        if matches!(texture.format(), 1 | 5 | 14 | 18) && (words[3] >> 20) & 31 == 5 {
+                            let host = reenc::tsharp_base(&table[slot]);
+                            static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64, u16, bool)>>> = Mutex::new(None);
+                            let mut seen = SEEN.lock().unwrap();
+                            let seen = seen.get_or_insert_with(Default::default);
+                            if seen.len() < 256 && seen.insert((texture.base(), host, texture.format(), written)) {
+                                eprintln!("native movie plane: guest {:#x} format {} {}x{} written {written} host {host:#x} descriptor {:08x?}",
+                                    texture.base(), texture.format(), texture.dimensions().0, texture.dimensions().1, table[slot]);
+                            }
+                        }
+                    }
                     if written {
                         // (Readers of these bytes now take this shadow, not the guest's bytes.)
                         let r = image.guest_range();

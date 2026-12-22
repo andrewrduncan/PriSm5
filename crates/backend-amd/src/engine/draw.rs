@@ -320,12 +320,15 @@ impl NativeBackend {
             }
             let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, indirect);
             let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
+            let code = |i: usize| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 0xff) << 40;
+            let (es, ps) = (code(ES.0), code(PS.0));
             static LOG_DISPLAY: OnceLock<bool> = OnceLock::new();
-            if *LOG_DISPLAY.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
-                && self.host.is_display_buffer(base)
-            {
-                let code = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 0xff) << 40;
-                let (es, ps) = (code(ES.0), code(PS.0));
+            static LOG_PS: OnceLock<Option<u64>> = OnceLock::new();
+            let display = *LOG_DISPLAY.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
+                && self.host.is_display_buffer(base);
+            let targeted = *LOG_PS.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG_PS").ok()
+                .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())) == Some(ps);
+            if display || targeted {
                 let outcome = result.as_ref().err().map_or("emitted", String::as_str);
                 let shape = read(0x28ec0);
                 // Keep room for title and attract passes after the repeated startup draws.
@@ -335,7 +338,8 @@ impl NativeBackend {
                     let words: Vec<_> = [0x28040, 0x28044, 0x28238, 0x2823c, 0x286cc, 0x286d0, 0x286d8,
                         0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0, 0x30908]
                         .into_iter().map(|reg| format!("{reg:x}={:x}", read(reg))).collect();
-                    eprintln!("gfx1201 display draw at {at:#x} dst {base:#x} ES {es:#x} PS {ps:#x} count {count}: {outcome} ({})", words.join(" "));
+                    let pass = if display { "display" } else { "targeted" };
+                    eprintln!("gfx1201 {pass} draw at {at:#x} dst {base:#x} ES {es:#x} PS {ps:#x} count {count}: {outcome} ({})", words.join(" "));
                 }
             }
             return result.map_err(|why| format!("{at:#x}: {why}"));
