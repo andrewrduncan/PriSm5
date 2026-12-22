@@ -553,7 +553,10 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         // partial-width and fault-status returns out of this proof.
         let global = i.enc == Enc::Global && crate::bits(i.w1, 23, 1) == 0
             && matches!(name, "global_load_dword" | "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4");
-        let definite_write = full_valu_write || global || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
+        // An image read writes one whole dword for each component of its mask.
+        let image = i.enc == Enc::Mimg && i.mimg_dmask() != 0 && !i.mimg_d16() && i.mimg_tfe_lwe() == 0
+            && (name == "image_load" || name.starts_with("image_sample"));
+        let definite_write = full_valu_write || global || image || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
             && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
                 | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
             && crate::bits(i.w1, 23, 1) == 0;
@@ -1151,6 +1154,21 @@ mod tests {
         let full = full.words();
         let program = GraphicsPlan::new(&full, launch).unwrap();
         assert!(prepare_gfx12_single_instance_host_images(&program, proof(), &resources).err().unwrap().0.contains("SGPR pair"));
+    }
+
+    #[test]
+    fn a_whole_image_read_defines_its_registers_for_the_passthrough() {
+        // image_sample_lz v[1:n], v[5:7] by dmask, then exp pos0 v1..v4.
+        let body = |w0: u32, w1: u32| crate::decode_words(&[w0, w1, 0xf800_08cf, 0x0403_0201, 0xbf81_0000]).unwrap();
+        let prove = |w0, w1| prove_gfx12_passthrough_body(&body(w0, w1), Gfx12InstanceInput::Zero);
+        let address = 2 << 16 | 4 << 21 | 1 << 8 | 5;
+        // (v6 and v7 are read as coordinates: define them by a 2D read's v5 alone instead.)
+        let one = 0xf000_0000 | 1 << 8; // image_load dim:1D v5, dmask x
+        assert!(prove(one | 0xe << 8, address & !(31 << 21)).is_ok());
+        // Three components leave v4; D16 packs; TFE adds a status dword.
+        assert!(prove(one | 0x6 << 8, address & !(31 << 21)).is_err());
+        assert!(prove(one | 0xe << 8, address & !(31 << 21) | 1 << 31).is_err());
+        assert!(prove(one | 0xe << 8 | 1 << 16, address & !(31 << 21)).is_err());
     }
 
     #[test]

@@ -534,7 +534,7 @@ mod spans_tests {
                 images: &images, samplers: &samplers, ..Default::default()
             }));
             retries.note(key.clone(), published, prepared.is_ok(), plan.impossible_image_layout(&images));
-            assert_eq!(prepared.is_ok(), available, "first publication must permit encoding");
+            assert_eq!(prepared.is_ok(), available, "first publication must permit encoding: {:?}", prepared.as_ref().err().map(|e| &e.0));
         }
         assert!(!reenc::shadowed(base));
     }

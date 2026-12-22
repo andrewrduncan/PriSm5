@@ -2104,6 +2104,148 @@ s_endpgm
     assert_eq!(rt.read_u64(0), expected);
 }
 
+/// A GFX12 primitive stage whose vertex positions all come from a 4x4x4 volume, read through
+/// the host image table in its user data. Each of 16 triangles takes its three corners from
+/// row `n & 3` of slice `n >> 2`, so a wrong slice, row or column moves pixels. Every pixel
+/// of the target is checked but the triangles' diagonals, which pass through pixel centres.
+#[test]
+#[ignore = "GPU: gfx1201 with ACO bridge, serialize under both rig locks"]
+fn gfx12_primitive_stage_samples_a_volume_through_the_table() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::native_images::{GuestTexture, LinearImagePlan};
+    use backend_amd::pm4::{gfx::*, gfx12_state::{prepare_bringup_draw, ColorLayout, ColorTarget}, reemit::{parse_regset, Program}};
+    use backend_amd::program::aco::{self, GraphicsStage};
+    use rdna::asm::{Asm, Src::{I, L, S, V}};
+    use rdna::reenc::{self, DescriptorSnapshots, GraphicsLaunch, GraphicsPlan, NativeGfx};
+    // The guest's program: the NGG prologue, coordinates from the vertex index, one sample.
+    let mut a = Asm::new();
+    a.sop2("s_bfe_u32", 107, S(3), L(0x80008));
+    a.sop2("s_and_b32", 0, S(3), L(0xff));
+    a.sop2("s_lshl_b32", 106, S(107), I(12));
+    a.sop2("s_or_b32", 124, S(0), S(106));
+    a.sopp("s_nop", 0);
+    a.sopp("s_sendmsg", 9);
+    a.sop2("s_sub_i32", 106, I(64), S(107));
+    a.sop2("s_lshr_b64", 126, I(-1), S(106));
+    a.raw(&[0xf800_0941, 0]); // exp prim v0 done
+    a.sop2("s_sub_i32", 106, I(64), S(0));
+    a.sopp("s_waitcnt", 0xff0f); // expcnt 0
+    a.sop2("s_lshr_b64", 126, I(-1), S(106));
+    for (v, shift) in [(1, 0), (2, 2), (3, 4)] {
+        a.vop2("v_lshrrev_b32", v, I(shift), 5);
+        a.vop2("v_and_b32", v, I(3), v);
+        a.vop1("v_cvt_f32_u32", v, V(v));
+        a.vop2("v_add_f32", v, L(0.5f32.to_bits()), v);
+        a.vop2("v_mul_f32", v, L(0.25f32.to_bits()), v);
+    }
+    a.raw(&[0xf09c_0f10, 2 << 16 | 4 << 21 | 1 << 8 | 1]); // image_sample_lz v[1:4], v[1:3], s[8:15], s[16:19] 3D
+    a.sopp("s_waitcnt", 0x3f70); // vmcnt 0
+    a.raw(&[0xf800_08cf, 0x0403_0201]); // exp pos0 v1, v2, v3, v4 done
+    a.end();
+    let words = a.words();
+    let launch = GraphicsLaunch { code_base: 0x10_0000, rsrc1: 1, rsrc2: 12 << 1, wave: 64, host: NativeGfx::Gfx12, stage: reenc::GraphicsStage::Primitive };
+    let program = GraphicsPlan::new(&words, launch).unwrap();
+    let is_image: Vec<bool> = program.resources().resources.iter().map(|r| r.kind == rdna::analysis::ResKind::Image).collect();
+    let slot = is_image.iter().position(|&i| i).unwrap();
+    // Point sampling, repeat; RGBA32_FLOAT 4x4x4 in the guest's 64KB_S.
+    let point = [0u32, 0x00ff_f000, 0x0500_0000, 0];
+    let guest = [0x0100_0000u32, 77 << 20 | 3 << 30, 3 << 14, 10 << 28 | 9 << 20 | 0xfac, 3, 0, 0, 0];
+    let samplers: Vec<_> = is_image.iter().map(|&i| (!i).then_some(point)).collect();
+    let images: Vec<_> = is_image.iter().map(|&i| i.then_some(guest)).collect();
+    let snapshots = DescriptorSnapshots { samplers: &samplers, images: &images, ..Default::default() };
+    let prepared = reenc::prepare_gfx12_single_instance_host_images(&program, snapshots, &is_image).unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!((prepared.table_user_sgpr, prepared.host_user_sgprs), (12, 14));
+
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).unwrap());
+    assert_eq!(dev.info.gfx, Some(GfxLevel::Gfx12));
+    let bridge = aco::bridge().unwrap();
+    let es = bridge.lift_graphics(GfxLevel::Gfx12, 64, GraphicsStage::Primitive { guest_user_sgprs: 14 }, &prepared.prepared.listing, 0).unwrap();
+    let ps = bridge.lift_graphics(GfxLevel::Gfx12, 64, GraphicsStage::Pixel, "
+v_mov_b32_e32 v0, 0x3c003c00
+exp mrt0 v0, v0, v0, v0 done compr vm
+s_endpgm
+", 0).unwrap();
+    let code = GpuBuf::shader_data(&dev, 64 << 10, true).unwrap();
+    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    code.write(0, &bytes(&[0xbf9f_0000; 4096]));
+    assert!(es.code.len() < 0x700);
+    code.write(0, &bytes(&es.code));
+    code.write(0x2000, &bytes(&ps.code));
+    let indices: Vec<u8> = (0u16..16).flat_map(|n| [4 * n, 4 * n + 1, 4 * n + 2]).flat_map(u16::to_le_bytes).collect();
+    code.write(0x4000, &indices);
+
+    let plan = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(guest), Some(4)).unwrap();
+    let volume = GpuBuf::shader_data(&dev, plan.size().next_multiple_of(64 << 10), false).unwrap();
+    volume.write(0, &vec![0; volume.size as usize]);
+    let (width, height) = (1920u32, 540u32);
+    let corner = |n: u32| (30 + (n & 3) * 480, 2 + (n >> 2) * 135);
+    let slice = plan.size() / 4;
+    for n in 0..16u32 {
+        let (x, y) = corner(n);
+        for (k, (px, py)) in [(x, y), (x + 128, y), (x, y + 128), (x, y)].into_iter().enumerate() {
+            let texel = [px as f32 / 960.0 - 1.0, py as f32 / 270.0 - 1.0, 0.0, 1.0f32].map(f32::to_bits);
+            // (A linear row is 128 bytes for the default pitch.)
+            volume.write(u64::from(n >> 2) * slice + u64::from(n & 3) * 128 + k as u64 * 16, &bytes(&texel));
+        }
+    }
+    let table = code.va + 0x8000;
+    let mut slots = vec![[0u32; 8]; prepared.table_slots];
+    slots[slot] = plan.descriptor(GfxLevel::Gfx12, volume.va, volume.size).unwrap();
+    code.write(0x8000, &bytes(slots.as_flattened()));
+    let ring = GpuBuf::new(&dev, GFX12_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    let ring_table = code.va + 0x9000;
+    code.write(0x90a0, &bytes(&attr_ring_descriptor(ring.va, GFX12_RING_BYTES as u32)));
+
+    let size = u64::from(width) * u64::from(height) * 8;
+    let rt = GpuBuf::new(&dev, size + 65536, false, false).unwrap();
+    rt.write(0, &vec![0; size as usize + 8]);
+    let mut regs = parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+    regs.retain(|&(a, _)| !matches!(a, 0x286d8 | 0x28780 | 0x28814));
+    regs.push((0x28814, 0x240));
+    let target = ColorTarget { va: rt.va, width, height, layout: ColorLayout::Linear };
+    let template = prepare_bringup_draw(&regs, target, 48).unwrap();
+    // (The guest's own T# names no mapping: only the table can supply the view.)
+    let mut user = guest.to_vec();
+    user.extend(point);
+    user.extend([table as u32, (table >> 32) as u32]);
+    let es_p = Program { va: code.va, rsrc1: (es.vgprs.max(1) - 1) / 4, rsrc2: 14 << 1, user };
+    let ps_p = Program { va: code.va + 0x2000, rsrc1: 1, rsrc2: 0, user: vec![] };
+    let mut state = template.bind(target, &es_p, &ps_p, (es.code.len() * 4) as u32, (ps.code.len() * 4) as u32).unwrap();
+    state.set(0xb0c4, &[1 << 10]); // NO_PC_EXPORT
+    let mut packets = ib(&dev);
+    preamble_gfx12(&mut packets, code.va, ring_table, ring.va);
+    state.emit(&mut packets);
+    packets.draw_indexed(code.va + 0x4000, 48, 48, 2, 1);
+    flush_cb_gfx12(&mut packets);
+    packets.release(rt.va + size, Some(1), false, true);
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+    let ticket = q.submit(&mut packets, &[], 0).unwrap();
+    assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap(), "volume ES timeout");
+    assert!(dev.new_fault().is_none());
+    assert_eq!(rt.read_u64(size) as u32, 1);
+    let (mut covered, mut wrong) = (0, Vec::new());
+    for y in 0..height {
+        for x in 0..width {
+            let (cx, cy) = corner((x / 480).min(3) + (y / 135).min(3) * 4);
+            let inside = x >= cx && y >= cy;
+            let sum = inside.then(|| (x - cx) + (y - cy));
+            if sum == Some(127) {
+                continue; // the diagonal
+            }
+            let expected = if sum.is_some_and(|s| s < 127) { 0x3c00_3c00_3c00_3c00 } else { 0 };
+            covered += u32::from(expected != 0);
+            let got = rt.read_u64((u64::from(y) * u64::from(width) + u64::from(x)) * 8);
+            if got != expected {
+                wrong.push((x, y, got));
+            }
+        }
+    }
+    assert_eq!(covered, 16 * 127 * 128 / 2);
+    assert!(wrong.is_empty(), "{} wrong pixels, first {:x?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+    eprintln!("volume ES: {covered} covered pixels in 16 triangles exact, the rest untouched");
+}
+
 /// Depth targets for native draws (DESIGN §9.4 'Next' 2): RADV puts no depth image on a DRM
 /// modifier. Does an exported depth image's BO carry its layout? Creates D32 and D32S8 images
 /// with external memory (each handle type RADV admits), exports and imports them, and prints the
