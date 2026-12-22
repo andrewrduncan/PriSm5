@@ -363,7 +363,7 @@ impl LinearImagePlan {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: sfence has no preconditions.
         unsafe { std::arch::x86_64::_mm_sfence() };
-        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None })
+        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None, pages_seen: false.into() })
     }
 
     fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
@@ -566,9 +566,19 @@ pub struct NativeImage {
     buffer: GpuBuf,
     descriptor: [u32; 8],
     allocation: Option<residency::Allocation>,
+    /// The guest pages it was uploaded from are recorded, for its write-back.
+    pages_seen: std::sync::atomic::AtomicBool,
 }
 
 impl NativeImage {
+    pub(crate) fn pages_seen(&self) -> bool {
+        self.pages_seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_pages_seen(&self) {
+        self.pages_seen.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// The caller keeps the image alive through its last submitted ticket.
     pub fn descriptor(&self) -> [u32; 8] {
         self.descriptor
