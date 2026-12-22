@@ -413,8 +413,10 @@ impl Retries {
         true
     }
 
-    fn note(&mut self, program: RetryKey, encoded: bool) {
-        if encoded {
+    // Only immutable layout refusals after confirmed publication count.
+    // A transient failure breaks the consecutive run, just like success.
+    fn note(&mut self, program: RetryKey, published: bool, encoded: bool, impossible_layout: bool) {
+        if !published || encoded || !impossible_layout {
             self.0.remove(&program);
         } else {
             if self.0.len() >= 4096 && !self.0.contains_key(&program) {
@@ -426,11 +428,28 @@ impl Retries {
 }
 
 #[test]
+fn failed_or_pending_publications_do_not_mute_the_first_encodable_retry() {
+    let program = RetryKey(17, vec![4, 0x2400, 0, 8, 9]);
+    for (published, stable) in [(false, true), (false, false), (true, false)] {
+        let mut retries = Retries::default();
+        let mut encoded = 0;
+        for attempt in 0..=Retries::TRIES {
+            assert!(retries.worth_a_flush(&program), "retry {attempt} was incorrectly suppressed");
+            let success = attempt == Retries::TRIES;
+            if success { encoded += 1; }
+            retries.note(program.clone(), success || published, success, !success && stable);
+        }
+        assert_eq!(encoded, 1);
+        assert!(retries.0.is_empty());
+    }
+}
+
+#[test]
 fn a_program_refused_after_every_write_back_stops_asking_for_one() {
     let (mut r, program, other) = (Retries::default(), RetryKey(1, vec![]), RetryKey(2, vec![]));
     for _ in 0..Retries::TRIES {
         assert!(r.worth_a_flush(&program));
-        r.note(program.clone(), false);
+        r.note(program.clone(), true, false, true);
     }
     assert!(!r.worth_a_flush(&program));
     assert!(r.worth_a_flush(&other));
@@ -439,12 +458,12 @@ fn a_program_refused_after_every_write_back_stops_asking_for_one() {
     for _ in 0..Retries::AGAIN_AFTER {
         if r.worth_a_flush(&program) {
             asked += 1;
-            r.note(program.clone(), false);
+            r.note(program.clone(), true, false, true);
         }
     }
     assert_eq!(asked, 1);
     // A success clears it.
-    r.note(program.clone(), true);
+    r.note(program.clone(), true, true, false);
     assert!(r.worth_a_flush(&program));
 }
 
@@ -1241,16 +1260,21 @@ impl NativeBackend {
                                     Err(t) if e.contains("shadowed by a written native shadow") => {
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
-                                        self.table_flush_shadowed(&bases);
+                                        let published = self.table_flush_shadowed(&bases);
                                         let mut refreshed = None;
                                         let again = self.dispatch_program_with_inputs(list, index, &mut None, &mut refreshed);
                                         time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
-                                        // The write-back itself can change a descriptor or the
-                                        // program. Only count failures on unchanged inputs.
-                                        if let Some(key) = refreshed.as_ref().and_then(RetryKey::from_inputs)
-                                            && (again.is_ok() || retry.as_ref() == Some(&key))
-                                        {
-                                            self.code.lock().unwrap().retries.note(key, again.is_ok());
+                                        // A provisional snapshot cannot prove an in-place
+                                        // refusal. Require the same launch and descriptor words
+                                        // after publication and a layout that can never work
+                                        // in place, even if its ownership or backing changes.
+                                        if let Some(key) = retry {
+                                            let stable = published && again.is_err() && refreshed.as_ref().is_some_and(|fresh| {
+                                                RetryKey::from_inputs(fresh).as_ref() == Some(&key)
+                                                    && fresh.info.plan.as_ref().is_ok_and(|p| p.impossible_image_layout(&fresh.images))
+                                                    && fresh.images.iter().flatten().all(|w| !reenc::shadowed(reenc::tsharp_base(w)))
+                                            });
+                                            self.code.lock().unwrap().retries.note(key, published, again.is_ok(), stable);
                                         }
                                         again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
                                     }
@@ -2626,7 +2650,7 @@ mod tests {
         };
         let a = key(first.clone(), Some(0x3000)).unwrap();
         let mut retries = Retries::default();
-        for _ in 0..Retries::TRIES { retries.note(a.clone(), false); }
+        for _ in 0..Retries::TRIES { retries.note(a.clone(), true, false, true); }
         assert!(!retries.worth_a_flush(&key(first.clone(), Some(0x3000)).unwrap()));
         assert!(retries.worth_a_flush(&key(first.clone(), Some(0x4000)).unwrap()));
         assert!(key(first, None).is_none());
