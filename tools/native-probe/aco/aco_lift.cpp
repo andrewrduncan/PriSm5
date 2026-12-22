@@ -410,6 +410,11 @@ operand(const std::string& t, unsigned bytes, Mods* m)
       return Operand(r.reg, rc_of(r));
    int64_t v;
    uint32_t bits;
+   /* LLVM spells a forced literal lit(...), even if the value also has an
+    * inline encoding. Keep the operand's literal encoding through the lift. */
+   if (bytes == 4 && s.size() > 5 && s.rfind("lit(", 0) == 0 && s.back() == ')' &&
+       parse_int(s.substr(4, s.size() - 5), &v) && v >= 0 && v <= UINT32_MAX)
+      return Operand::literal32((uint32_t)v);
    /* Every supported target is GFX10.3 or newer, so the common inline
     * constants include 1/(2*pi). Preserve the exact value without a literal
     * dword that LLVM would canonicalize away on reassembly. */
