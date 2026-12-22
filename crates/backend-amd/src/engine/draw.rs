@@ -886,8 +886,8 @@ s_endpgm
         if !clears.is_empty() {
             ib.w.splice(0..0, clears);
         }
-        if let Some(key) = depth_key {
-            self.gfx12_depth_drawn(key);
+        if let (Some(key), Some(target)) = (depth_key, &bindings.depth) {
+            self.gfx12_depth_drawn(key, target.slices);
         }
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();

@@ -956,6 +956,8 @@ pub struct DepthTarget {
     pub z_format: u32,
     pub width: u32,
     pub height: u32,
+    /// First and last.
+    pub slices: (u32, u32),
     /// DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK and _BF, DB_DEPTH_BOUNDS.
     pub control: u32,
     pub stencil_control: u32,
@@ -980,7 +982,7 @@ impl DepthTarget {
         if self.stencil.is_none() { control &= !1; }
         let z_info = if self.z.is_some() { self.z_format | 3 << 4 } else { 0 };
         let stencil_info = 0x2000_0000 | if self.stencil.is_some() { 1 | 3 << 4 } else { 0 };
-        state.set(0x28004, &[0, 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
+        state.set(0x28004, &[pair(self.slices.0, self.slices.1), 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
         state.set(0x2800c, &[0x1000, 0x0800_0000]); // DB_RENDER_OVERRIDE, the stock draw's
         state.set(0x28014, &[pair(self.width - 1, self.height - 1), z_info, stencil_info]);
         for (address, va) in [(0x28020, self.z), (0x28028, self.z), (0x28030, self.stencil), (0x28038, self.stencil)] {
@@ -1438,13 +1440,13 @@ mod tests {
     fn a_private_depth_surface_takes_the_guest_tests() {
         let mut state = State::default();
         let mut depth = DepthTarget {
-            z: Some(0xffff_8001_0020_0000), stencil: Some(0xffff_8001_0110_0000), z_format: 3, width: 2560, height: 1440,
+            z: Some(0xffff_8001_0020_0000), stencil: Some(0xffff_8001_0110_0000), z_format: 3, width: 2560, height: 1440, slices: (2, 3),
             control: 0xc010_0777, stencil_control: 0x0012_3456, stencil_masks: [0x01ff_fe02, 0x0403_0405], bounds: [0, 0x3f80_0000],
         };
         assert!(depth.writes_z());
         depth.bind(&mut state);
         // The planes as the calibrated D32S8 layout binds them.
-        for (a, value) in [(0x28014, 0x059f_09ff), (0x28018, 0x33), (0x2801c, 0x2000_0031), (0x28020, 0x0100_2000),
+        for (a, value) in [(0x28004, 0x0003_0002), (0x28014, 0x059f_09ff), (0x28018, 0x33), (0x2801c, 0x2000_0031), (0x28020, 0x0100_2000),
             (0x28024, 0x80), (0x28028, 0x0100_2000), (0x28030, 0x0101_1000), (0x28034, 0x80), (0x28b94, 0),
             (0x28070, 0x0010_0777), (0x28074, 0x0012_3456), (0x28088, 0x0502), (0x2808c, 0x0401),
             (0x28090, 0x04fe), (0x28094, 0x03ff)]

@@ -16,13 +16,18 @@ pub(super) type Key = (u64, u64, u32, u32, u32);
 
 pub(super) struct Surface {
     buffer: GpuBuf,
+    /// Allocations this one outgrew, which submitted draws may still use.
+    outgrown: Vec<GpuBuf>,
+    /// Slices the allocation holds: each plane is its slices one after another.
+    layers: u32,
     stencil_offset: u64,
+    /// The guest's metadata and the bytes of one slice of it.
     htile: Option<(u64, u64)>,
     /// STENCIL_INFO.TILE_STENCIL_DISABLE: the metadata holds no stencil state.
     z_only: bool,
-    /// Planes to fill before the next draw.
-    clear_z: bool,
-    clear_s: bool,
+    /// Slices of each plane to fill before the next draw into them, a bit each.
+    clear_z: u128,
+    clear_s: u128,
     rendered: bool,
 }
 
@@ -39,32 +44,56 @@ fn z_bytes(format: u32) -> u64 {
     match format { 1 => 2, 3 => 4, _ => 0 }
 }
 
-/// The surface these registers bind, when a private one can stand for it: one slice, one level,
-/// one sample.
+/// Bytes of one slice of HTILE: a word for each 8x8 texels, in blocks of 1024x512 texels. (What
+/// the title's clears write: 0x48000 for 2560x1440, 0x8000 for 1024x512 and for 64x64, 0x40000
+/// for four slices of 1024x1024.)
+fn htile_slice(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(1024)) * u64::from(height.div_ceil(512)) * 0x8000
+}
+
+/// The first and last slice of DB_DEPTH_VIEW.
+fn slices(view: u32) -> (u32, u32) {
+    (view & 0x1fff, (view >> 13 & 0x7ff) | (view >> 30) << 11)
+}
+
+/// Bits `first..=last`.
+fn slice_bits(first: u32, last: u32) -> u128 {
+    (u128::MAX >> (127 - last)) & (u128::MAX << first)
+}
+
+/// The surface these registers bind, when a private one can stand for it: one level, one sample,
+/// at most 128 slices.
 fn key(d: &DepthRegs) -> Option<Key> {
     let format = d.z_info & 3;
     let stencil = d.stencil_info & 1 != 0;
     let base = |[read, write]: [u64; 2]| if write != 0 { write } else { read };
     let (z, s) = (if format != 0 { base(d.depth) } else { 0 }, if stencil { base(d.stencil) } else { 0 });
     ((z != 0 || s != 0) && format != 2 && (format == 0) == (z == 0) && stencil == (s != 0)
-        && d.z_info & 0x000f_000c == 0 && d.view & !(3 << 24) == 0)
+        && d.z_info & 0x000f_000c == 0 && d.view >> 26 & 15 == 0
+        && slices(d.view).0 <= slices(d.view).1 && slices(d.view).1 < 128)
         .then_some((z, s, (d.size & 0x3fff) + 1, (d.size >> 16 & 0x3fff) + 1, format))
 }
 
-/// What a write of `[start, end)` clears of a surface with this metadata: (depth, stencil).
-/// `value`: the word written throughout, when known (a CP fill). A write whose value is not
-/// known counts when it covers the metadata and little else: a view of a whole pool says
-/// nothing about this surface.
-fn metadata_clears(htile: (u64, u64), z_only: bool, start: u64, end: u64, value: Option<u32>) -> (bool, bool) {
+/// The slices a write of `[start, end)` clears of a surface whose metadata is at `htile`
+/// (address, bytes a slice), and whether their stencil too. `value`: the word written
+/// throughout, when known (a CP fill). A write whose value is not known counts when it covers
+/// whole slices of the metadata and little else: a view of a whole pool says nothing about this
+/// surface.
+fn metadata_clears(htile: (u64, u64), layers: u32, z_only: bool, start: u64, end: u64, value: Option<u32>) -> (u128, bool) {
     let (base, bytes) = htile;
-    if start > base || end < base.saturating_add(bytes) || end - start > bytes.saturating_mul(4).max(1 << 20) {
-        return (false, false);
+    let all = bytes.saturating_mul(u64::from(layers));
+    if end <= base || start >= base.saturating_add(all) || end - start > all.saturating_mul(4).max(1 << 20) {
+        return (0, false);
     }
-    match value {
-        // (ZMASK 0 is a depth tile at the clear value; a word of 0 is both cleared.)
-        Some(v) => (v & 15 == 0, !z_only && v == 0),
-        None => (true, !z_only),
+    // (ZMASK 0 is a depth tile at the clear value; a word of 0 is both cleared.)
+    if value.is_some_and(|v| v & 15 != 0) {
+        return (0, false);
     }
+    let covered = (0..layers).filter(|&n| {
+        let at = base + bytes * u64::from(n);
+        start <= at && at + bytes <= end
+    }).fold(0, |bits, n| bits | 1 << n);
+    (covered, covered != 0 && !z_only && value.unwrap_or(0) == 0)
 }
 
 /// The word a plane is filled with.
@@ -116,32 +145,49 @@ impl NativeBackend {
         let key @ (z, s, width, height, format) = key(d).ok_or_else(|| {
             format!("depth surface with no private layout (Z_INFO {:#x} STENCIL_INFO {:#x} VIEW {:#x})", d.z_info, d.stencil_info, d.view)
         })?;
+        let (first, last) = slices(d.view);
+        let z_slice = if z != 0 { plane_bytes(width, height, z_bytes(format)) } else { 0 };
+        let s_slice = if s != 0 { plane_bytes(width, height, 1) } else { 0 };
+        let allocate = |layers: u32| {
+            let stencil_offset = z_slice * u64::from(layers);
+            let buffer = GpuBuf::shader_data(&self.dev, stencil_offset + s_slice * u64::from(layers), false)?;
+            if buffer.va & (BLOCK - 1) != 0 {
+                return Err("private depth allocation is not aligned".to_string());
+            }
+            gfx12_state::warn_bringup(format!("private depth {width}x{height}x{layers} Z format {format} for {z:#x}, stencil {s:#x}, metadata {:#x}", d.htile_base));
+            Ok((buffer, stencil_offset))
+        };
         let mut surfaces = self.graphics.gfx12_depths.lock().unwrap();
         let surface = match surfaces.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let stencil_offset = if z != 0 { plane_bytes(width, height, z_bytes(format)) } else { 0 };
-                let bytes = stencil_offset + if s != 0 { plane_bytes(width, height, 1) } else { 0 };
-                let buffer = GpuBuf::shader_data(&self.dev, bytes, false)?;
-                gfx12_state::warn_bringup(format!("private depth {width}x{height} Z format {format} for {z:#x}, stencil {s:#x}, metadata {:#x}", d.htile_base));
-                entry.insert(Surface { buffer, stencil_offset, htile: None, z_only: false, clear_z: true, clear_s: true, rendered: false })
+                let layers = (last + 1).next_power_of_two();
+                let (buffer, stencil_offset) = allocate(layers)?;
+                entry.insert(Surface { buffer, outgrown: Vec::new(), layers, stencil_offset, htile: None, z_only: false,
+                    clear_z: u128::MAX, clear_s: u128::MAX, rendered: false })
             }
         };
-        // Metadata of one word for each 8x8 texels.
-        surface.htile = (d.z_info >> 29 & 1 != 0 && d.htile_base != 0)
-            .then(|| (d.htile_base, u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)) * 4));
+        if last >= surface.layers {
+            // (The registers never say how many slices there are. The slices so far are lost
+            // once, until the guest draws them again.)
+            let layers = (last + 1).next_power_of_two();
+            let (buffer, stencil_offset) = allocate(layers)?;
+            surface.outgrown.push(std::mem::replace(&mut surface.buffer, buffer));
+            (surface.layers, surface.stencil_offset, surface.clear_z, surface.clear_s) = (layers, stencil_offset, u128::MAX, u128::MAX);
+        }
+        surface.htile = (d.z_info >> 29 & 1 != 0 && d.htile_base != 0).then(|| (d.htile_base, htile_slice(width, height)));
         surface.z_only = d.stencil_info >> 29 & 1 != 0;
         let control = read(0x28000);
+        let view = slice_bits(first, last);
         // (Kept if this draw is refused later on: the next one clears.)
-        surface.clear_z |= control & 1 != 0;
-        surface.clear_s |= control & 2 != 0;
-        let (clear_z, clear_s) = (z != 0 && surface.clear_z, s != 0 && surface.clear_s);
+        if control & 1 != 0 { surface.clear_z |= view; }
+        if control & 2 != 0 { surface.clear_s |= view; }
+        let clear = |plane: u64, bits: u128| (first..=last).filter(move |n| plane != 0 && bits >> n & 1 != 0);
+        let clear_z: Vec<u32> = clear(z, surface.clear_z).collect();
+        let clear_s: Vec<u32> = clear(s, surface.clear_s).collect();
         let va = surface.buffer.va;
-        if va & (BLOCK - 1) != 0 {
-            return Err("private depth allocation is not aligned".into());
-        }
         let mut words = Vec::new();
-        if clear_z || clear_s {
+        if !clear_z.is_empty() || !clear_s.is_empty() {
             let code = self.graphics.depth_fill.get_or_init(|| {
                 let program = self.bridge.lift(self.gfx, FILL, Some(FILL_RSRC2), 0)?;
                 Ok((self.place(&program, Access::default())?.va, program.vgprs))
@@ -149,11 +195,12 @@ impl NativeBackend {
             // (Every draw ends by flushing its depth and colour, so nothing of them is behind.)
             let mut ib = Ib::for_ring(true, false);
             ib.acquire_inv();
-            if clear_z {
-                fill(&mut ib, code, va, plane_bytes(width, height, z_bytes(format)), fill_word(format, f32::from_bits(read(0x2802c))));
+            let z_word = fill_word(format, f32::from_bits(read(0x2802c)));
+            for n in clear_z {
+                fill(&mut ib, code, va + z_slice * u64::from(n), z_slice, z_word);
             }
-            if clear_s {
-                fill(&mut ib, code, va + surface.stencil_offset, plane_bytes(width, height, 1), (read(0x28028) & 255) * 0x0101_0101);
+            for n in clear_s {
+                fill(&mut ib, code, va + surface.stencil_offset + s_slice * u64::from(n), s_slice, (read(0x28028) & 255) * 0x0101_0101);
             }
             ib.cs_partial_flush();
             ib.acquire_inv();
@@ -167,15 +214,17 @@ impl NativeBackend {
         }
         Ok(Some((key, DepthTarget {
             z: (z != 0).then_some(va), stencil: (s != 0).then_some(va + surface.stencil_offset),
-            z_format: format, width, height, control: tests, stencil_control: read(0x2842c),
+            z_format: format, width, height, slices: (first, last), control: tests, stencil_control: read(0x2842c),
             stencil_masks: [read(0x28430), read(0x28434)], bounds: [read(0x28020), read(0x28024)],
         }, words)))
     }
 
-    /// The draw was built: its clears and writes are in its list.
-    pub(super) fn gfx12_depth_drawn(&self, key: Key) {
+    /// The draw was built: its clears and writes to these slices are in its list.
+    pub(super) fn gfx12_depth_drawn(&self, key: Key, (first, last): (u32, u32)) {
         if let Some(surface) = self.graphics.gfx12_depths.lock().unwrap().get_mut(&key) {
-            (surface.clear_z, surface.clear_s, surface.rendered) = (false, false, true);
+            surface.clear_z &= !slice_bits(first, last);
+            surface.clear_s &= !slice_bits(first, last);
+            surface.rendered = true;
         }
     }
 
@@ -186,19 +235,24 @@ impl NativeBackend {
         }
         for (key, surface) in self.graphics.gfx12_depths.lock().unwrap().iter_mut() {
             let Some(htile) = surface.htile else { continue };
-            let (z, s) = metadata_clears(htile, surface.z_only, va, va.saturating_add(bytes), value);
-            if z || s {
-                gfx12_state::warn_bringup(format!("depth {:#x} cleared by its metadata at {:#x} (written {va:#x}+{bytes:#x}, value {value:x?})", key.0, htile.0));
+            let (cleared, stencil) = metadata_clears(htile, surface.layers, surface.z_only, va, va.saturating_add(bytes), value);
+            if cleared != 0 {
+                gfx12_state::warn_bringup(format!("depth {:#x} slices {cleared:#x} cleared by the metadata at {:#x} (written {va:#x}+{bytes:#x}, value {value:x?})", key.0, htile.0));
             }
-            surface.clear_z |= z;
-            surface.clear_s |= s;
+            surface.clear_z |= cleared;
+            if stencil {
+                surface.clear_s |= cleared;
+            }
         }
     }
 
     /// A shader's view of a guest depth surface whose newest texels are in a private one.
     pub(super) fn gfx12_depth_sample(&self, words: [u32; 8]) -> Option<[u32; 8]> {
         let texture = GuestTexture::decode(words);
-        if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0 || words[4] != 0 {
+        // A 2D view, or a 2D array's: its last slice and its first.
+        let array = match words[3] >> 28 { 9 => false, 13 => true, _ => return None };
+        let (last, first) = (words[4] & 0x1fff, words[4] >> 16 & 0x1fff);
+        if words[3] & 0x000f_f000 != 0 || !array && words[4] != 0 || first > last {
             return None;
         }
         let surfaces = self.graphics.gfx12_depths.lock().unwrap();
@@ -208,13 +262,17 @@ impl NativeBackend {
         let (_, surface, at) = surfaces.iter().filter(|(_, surface)| surface.rendered).find_map(|(&(z, s, w, h, f), surface)| {
             let at = if z == texture.base() && z_bytes(f) == bytes { 0 }
                 else if s == texture.base() && bytes == 1 { surface.stencil_offset } else { return None };
-            ((w, h) == (width, height) && texture.base() != 0).then_some((z, surface, at))
+            ((w, h) == (width, height) && texture.base() != 0 && last < surface.layers).then_some((z, surface, at))
         })?;
         let mut descriptor = host_image_2d_descriptor(GfxLevel::Gfx12, HostImage2d {
             va: surface.buffer.va + at, size: surface.buffer.size - at, width, height,
             row_pitch: u64::from(width) * bytes, modifier: 0, format, dst_sel: (words[3] & 4095) as u16,
         })?;
         descriptor[3] |= 3 << 20; // 64 KiB 2D, as the depth block writes it
+        if array {
+            descriptor[3] = descriptor[3] & 0x0fff_ffff | 13 << 28;
+            descriptor[4] = last | first << 16;
+        }
         Some(descriptor)
     }
 }
@@ -233,14 +291,19 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_covers_the_metadata_and_little_else() {
-        let htile = (0x1_0000, 0x8000);
-        assert_eq!(metadata_clears(htile, false, 0x1_0000, 0x1_8000, None), (true, true));
-        assert_eq!(metadata_clears(htile, true, 0x1_0000, 0x1_8000, None), (true, false));
-        assert_eq!(metadata_clears(htile, true, 0x1_0000, 0x1_8000, Some(0xffff_fff0)), (true, false));
-        assert_eq!(metadata_clears(htile, false, 0x1_0000, 0x1_8000, Some(u32::MAX)), (false, false));
-        assert_eq!(metadata_clears(htile, false, 0x1_0000, 0x1_4000, None), (false, false));
-        assert_eq!(metadata_clears(htile, false, 0, 1 << 30, None), (false, false));
+    fn a_clear_covers_whole_slices_of_the_metadata_and_little_else() {
+        // (Sizes the title's clears write.)
+        assert_eq!([(2560, 1440), (1024, 512), (64, 64), (1024, 1024)].map(|(w, h)| htile_slice(w, h)), [0x4_8000, 0x8000, 0x8000, 0x1_0000]);
+        let htile = (0x10_0000, 0x1_0000);
+        assert_eq!(metadata_clears(htile, 1, false, 0x10_0000, 0x11_0050, None), (1, true));
+        assert_eq!(metadata_clears(htile, 1, true, 0x10_0000, 0x11_0000, None), (1, false));
+        assert_eq!(metadata_clears(htile, 1, true, 0x10_0000, 0x11_0000, Some(0xffff_fff0)), (1, false));
+        assert_eq!(metadata_clears(htile, 1, false, 0x10_0000, 0x11_0000, Some(u32::MAX)), (0, false));
+        assert_eq!(metadata_clears(htile, 1, false, 0x10_0000, 0x10_8000, None), (0, false));
+        assert_eq!(metadata_clears(htile, 1, false, 0, 1 << 30, None), (0, false));
+        // Four cascades at once, then the third alone.
+        assert_eq!(metadata_clears(htile, 4, true, 0x10_0000, 0x14_0050, None), (0xf, false));
+        assert_eq!(metadata_clears(htile, 4, true, 0x12_0000, 0x13_0000, None), (4, false));
     }
 
     #[test]
@@ -252,12 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn only_single_slice_surfaces_get_a_private_one() {
+    fn single_level_single_sample_surfaces_get_a_private_one() {
         let d = DepthRegs { depth: [0x1000_0000; 2], stencil: [0x2000_0000; 2], htile_base: 0,
             z_info: 0x183, stencil_info: 0x181, size: 0x059f_09ff, view: 0 };
         assert_eq!(key(&d), Some((0x1000_0000, 0x2000_0000, 2560, 1440, 3)));
         assert_eq!(key(&DepthRegs { stencil_info: 0x180, ..d }), Some((0x1000_0000, 0, 2560, 1440, 3)));
-        assert_eq!(key(&DepthRegs { view: 1 | 1 << 13, ..d }), None);
+        assert_eq!(key(&DepthRegs { view: 0x6003, ..d }), key(&d)); // the fourth cascade: the same surface
+        assert_eq!((slices(0x6003), slices(0x0000_6000), slice_bits(1, 2)), ((3, 3), (0, 3), 6));
+        assert_eq!(key(&DepthRegs { view: 1, ..d }), None); // from 1 to 0
+        assert_eq!(key(&DepthRegs { view: 1 << 26, ..d }), None); // a lower level
         assert_eq!(key(&DepthRegs { view: 3 << 24, ..d }), key(&d)); // read-only
         assert_eq!(key(&DepthRegs { z_info: 0x187, ..d }), None); // samples
         assert_eq!(key(&DepthRegs { z_info: 0x1_0183, ..d }), None); // levels
