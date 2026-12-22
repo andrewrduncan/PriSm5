@@ -46,9 +46,9 @@ fn writable(p: u32) -> bool {
     prot(p) & libc::PROT_WRITE != 0
 }
 /// The section behind a mapped view: its file and the file offset of the view's
-/// first byte. The descriptor is a duplicate kept for the view's lifetime (the
+/// first byte. The descriptor is a duplicate kept while a view of the section lives (the
 /// title closes the section handle once mapped), so the pages can be handed to the
-/// GPU as a dma-buf (`section_pieces`).
+/// GPU as a dma-buf (`section_pieces`). All views of a section share one (`section_descriptor`).
 #[derive(Clone)]
 struct Backing {
     fd: std::sync::Arc<std::os::fd::OwnedFd>,
@@ -563,15 +563,8 @@ pub unsafe fn MapViewOfFile3(
         return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
     }
     let s = p as usize;
-    // (A duplicate: the title may close the section handle while the view lives.)
-    let backing = unsafe {
-        let d = libc::fcntl(section as i32 - 1, libc::F_DUPFD_CLOEXEC, 3);
-        (d >= 0).then(|| Backing {
-            fd: std::sync::Arc::new(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(d)),
-            base: s,
-            off,
-        })
-    };
+    // (Its own: the title may close the section handle while the view lives.)
+    let backing = section_descriptor(section as i32 - 1).map(|fd| Backing { fd, base: s, off });
     maps.remove(s, s + size);
     maps.regions.insert(
         s,
@@ -587,6 +580,40 @@ pub unsafe fn MapViewOfFile3(
     );
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
 }
+/// A descriptor of the section open at `fd`, apart from the title's own handle: one for all its
+/// views. (One a view reached the open-file limit in titles that map direct memory in many small
+/// pieces: Ghost of Yotei 65,536, 2026-12-22.)
+#[cfg(target_os = "linux")]
+fn section_descriptor(fd: i32) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
+    use std::sync::{Arc, Weak};
+    /// By the file's device and inode, which stay its own while a descriptor of it is open.
+    static OPEN: Mutex<BTreeMap<(u64, u64), Weak<std::os::fd::OwnedFd>>> = Mutex::new(BTreeMap::new());
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    let key = (st.st_dev as u64, st.st_ino as u64);
+    let mut open = OPEN.lock();
+    if let Some(d) = open.get(&key).and_then(Weak::upgrade) {
+        return Some(d);
+    }
+    let d = Arc::new(duplicate(fd)?);
+    open.retain(|_, w| w.strong_count() > 0);
+    open.insert(key, Arc::downgrade(&d));
+    Some(d)
+}
+
+/// (macOS: one a view. Its shared-memory objects have no inode number to know them by.)
+#[cfg(not(target_os = "linux"))]
+fn section_descriptor(fd: i32) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
+    duplicate(fd).map(std::sync::Arc::new)
+}
+
+fn duplicate(fd: i32) -> Option<std::os::fd::OwnedFd> {
+    let d = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    (d >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(d) })
+}
+
 /// One contiguous piece of section memory behind a guest range: the section's
 /// file, the offset of the piece in it, and its length.
 pub struct SectionPiece {
@@ -1371,6 +1398,105 @@ mod tests {
     }
 
 
+
+    /// Descriptors of this process open on the file of `fd`.
+    #[cfg(target_os = "linux")]
+    fn open_on_the_file_of(fd: i32) -> usize {
+        let id = |fd: i32| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+        };
+        let file = id(fd).expect("an open file");
+        std::fs::read_dir("/proc/self/fd").unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|&d: &i32| id(d) == Some(file)).count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_views_of_a_section_share_one_descriptor() {
+        const VIEWS: usize = 1000;
+        const THREADS: usize = 4;
+        unsafe {
+            let len = 2 * PAGE;
+            let make = || CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            let (section, other) = (make() as usize, make() as usize);
+            let map = |section: usize| {
+                let v = MapViewOfFile3(section as _, GetCurrentProcess(), std::ptr::null(), 0, len, 0, PAGE_READWRITE, std::ptr::null(), 0);
+                assert!(!v.Value.is_null());
+                v.Value as usize
+            };
+            let unmap = |a: usize| assert_eq!(UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: a as _ }, 0), 1);
+            // (Several threads at once, as a title maps.)
+            let views: Vec<usize> = std::thread::scope(|s| {
+                let t: Vec<_> = (0..THREADS).map(|_| s.spawn(|| (0..VIEWS / THREADS).map(|_| map(section)).collect::<Vec<_>>())).collect();
+                t.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            });
+            let b = map(other);
+            let (fd, fd_b) = (section as i32 - 1, other as i32 - 1);
+            assert_eq!(open_on_the_file_of(fd), 2, "the handle and one for all views");
+            assert_eq!(open_on_the_file_of(fd_b), 2, "another section has its own");
+            let piece = |a: usize| section_pieces(a, len).expect("a mapped view").remove(0).fd;
+            assert!(!std::sync::Arc::ptr_eq(&piece(views[0]), &piece(b)));
+
+            // The views outlive the title's handle, and the descriptor ends with the last of them.
+            let kept = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+            assert_eq!(CloseHandle(section as _), 1);
+            *(views[0] as *mut u8) = 91;
+            for &v in &views[1..] {
+                assert_eq!(*(v as *const u8), 91);
+                unmap(v);
+            }
+            assert_eq!(open_on_the_file_of(kept), 2);
+            assert_eq!(section_pieces(views[0], len).map(|p| p.len()), Some(1));
+            unmap(views[0]);
+            assert_eq!(open_on_the_file_of(kept), 1, "only the test's own");
+
+            // Mapped again after that: a new one.
+            let again = map(kept as usize + 1);
+            assert_eq!(*(again as *const u8), 91);
+            assert_eq!(open_on_the_file_of(kept), 2);
+            unmap(again);
+            unmap(b);
+            libc::close(kept);
+            CloseHandle(other as _);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn neighbouring_views_of_one_section_are_one_piece() {
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 4 * PAGE as u32, std::ptr::null());
+            let base = VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null(), 0, || true) as usize;
+            assert_ne!(base, 0);
+            for i in 0..2 {
+                assert_eq!(VirtualFree((base + i * PAGE) as _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 1);
+            }
+            let map = |i: usize, off: usize| {
+                let v = MapViewOfFile3(section, GetCurrentProcess(), (base + i * PAGE) as _, (off * PAGE) as u64, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null(), 0);
+                assert_eq!(v.Value as usize, base + i * PAGE);
+            };
+            map(0, 0);
+            map(1, 1); // goes on in the file
+            map(2, 3); // does not
+            let pieces: Vec<(u64, u64)> = section_pieces(base, 3 * PAGE).unwrap().iter().map(|p| (p.off, p.len)).collect();
+            assert_eq!(pieces, [(0, 2 * PAGE as u64), (3 * PAGE as u64, PAGE as u64)]);
+            // One of the two unmapped: no piece reaches over it.
+            let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base + PAGE) as _ };
+            assert_eq!(UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER), 1);
+            assert!(section_pieces(base, 2 * PAGE).is_none());
+            assert_eq!(section_pieces(base, PAGE).map(|p| p.len()), Some(1));
+            for i in [0, 2] {
+                let v = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base + i * PAGE) as _ };
+                assert_eq!(UnmapViewOfFile2(GetCurrentProcess(), v, MEM_PRESERVE_PLACEHOLDER), 1);
+            }
+            for i in 0..3 {
+                assert_eq!(VirtualFree((base + i * PAGE) as _, 0, MEM_RELEASE), 1);
+            }
+            CloseHandle(section);
+        }
+    }
 
     #[test]
     fn write_watch_installation_failure_prevents_allocation() {
