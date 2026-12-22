@@ -645,6 +645,11 @@ pub struct Spec {
     /// workgroup, instead of workgroup memory: for a host whose workgroup memory is smaller than
     /// the program's LDS (Metal: 32 KiB, the console up to 64 KiB).
     pub lds_device: bool,
+    /// Pixel: the device orders overlapping fragments' critical sections
+    /// (`VK_EXT_fragment_shader_interlock`, pixel interlock): a program with primitive-ordered
+    /// pixel shading waits (`pops_waits`) then runs its body as one ordered critical section
+    /// (`PixelInterlockOrderedEXT`), as the console orders them; without it the waits only pass.
+    pub pops_interlock: bool,
     /// Compute: the device's subgroups can be the program's waves: 32 lanes, or 64 for a module
     /// that asks for them ([`WAVE_SUBGROUPS_MARK`]), and it reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
     /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
@@ -4737,6 +4742,7 @@ impl Spec {
             gpu_res: 0,
             pt_linear: false,
             lds_device: false,
+            pops_interlock: false,
             wave_sg64: false,
             partial: false,
             outlier: None,
@@ -4788,6 +4794,14 @@ pub(crate) fn pops_waits(code: &[Inst]) -> crate::HashMap<u32, bool> {
         }
     }
     out
+}
+
+/// Whether the program runs as one ordered critical section (`Spec::pops_interlock`): a pixel
+/// program with POPS waits on a device with pixel interlock. Begun at the body's top level and
+/// ended at the return, both reached once by every invocation (the translation has no early
+/// exit: a pixel kill demotes). Its waits still read as passed: the interlock already orders.
+fn pops_ordered(tr: &T) -> bool {
+    tr.spec.pops_interlock && tr.spec.stage == Stage::Fragment && !tr.pops_passed.is_empty()
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -5904,7 +5918,14 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.scalar_only = scalar & !other;
     }
 
-    // Body.
+    // Body. (A pixel program with POPS waits on a device with pixel interlock: the whole body is
+    // its ordered critical section, begun here at the top level and ended at the return,
+    // `pops_ordered`.)
+    if pops_ordered(&tr) {
+        tr.b.extension("SPV_EXT_fragment_shader_interlock");
+        tr.b.capability(Capability::FragmentShaderPixelInterlockEXT);
+        ok(tr.b.begin_invocation_interlock_ext())?;
+    }
     let starts = block_starts(code);
     if has_pc_ops(code) {
         // Jumps to addresses in SGPRs: only the dispatcher follows them.
@@ -5976,6 +5997,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     match spec.stage {
         Stage::Fragment => {
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
+            if pops_ordered(&tr) {
+                tr.b.execution_mode(func, ExecutionMode::PixelInterlockOrderedEXT, []);
+            }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
                 match spec.depth_side {
@@ -8291,6 +8315,9 @@ fn emit_return(tr: &mut T) -> R<()> {
             Ok(())
         })?;
     }
+    if pops_ordered(tr) {
+        ok(tr.b.end_invocation_interlock_ext())?;
+    }
     ok(tr.b.ret())
 }
 
@@ -8705,6 +8732,7 @@ impl Spec {
             gpu_res,
             pt_linear,
             lds_device,
+            pops_interlock,
             wave_sg64,
             partial,
             outlier,
@@ -8756,6 +8784,9 @@ impl Spec {
             false,
             *learn == Learn::Pools,
             *bvh_hw,
+            // Bit 43: `pair_waves` on the breadth line, whose spec files are in use.
+            false,
+            *pops_interlock,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -9029,6 +9060,7 @@ impl Spec {
             hw_bounds: f(19),
             bvh_miss: f(38),
             bvh_hw: f(42),
+            pops_interlock: f(44),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -9130,6 +9162,7 @@ pub(crate) mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.lds_device = b();
+        s.pops_interlock = b();
         s.wave_sg64 = b();
         s.partial = b();
         s.marks_lean = b();
@@ -12958,6 +12991,38 @@ mod pops {
         // Once vcc_lo is overwritten its compare is an ordinary one.
         assert_eq!(w.get(&36), None);
         assert_eq!(w.len(), 2);
+    }
+
+    /// The wait translated as a pixel program: (begin interlock, end interlock, ordered mode) counts.
+    fn interlock_ops(interlock: bool) -> (usize, usize, usize) {
+        use super::*;
+        let code = crate::decode_program(&WAIT).expect("decodes");
+        let mut spec = super::tests::cs_spec([64, 1, 1]);
+        spec.stage = Stage::Fragment;
+        spec.pops_interlock = interlock;
+        let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+        let out = translate(&code, &plan, &spec).expect("translates");
+        super::tests::spirv_val(&out.spirv).expect("valid SPIR-V");
+        let (mut i, w) = (5, &out.spirv);
+        let (mut b, mut e, mut m) = (0, 0, 0);
+        while i < w.len() {
+            let (n, op) = ((w[i] >> 16) as usize, w[i] & 0xffff);
+            match op {
+                5364 => b += 1,
+                5365 => e += 1,
+                16 if w[i + 2] == 5366 => m += 1,
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        (b, e, m)
+    }
+
+    #[test]
+    fn a_pops_program_is_one_ordered_critical_section_with_pixel_interlock() {
+        assert_eq!(interlock_ops(true), (1, 1, 1));
+        // Without the device's interlock: the waits only pass.
+        assert_eq!(interlock_ops(false), (0, 0, 0));
     }
 
     #[test]

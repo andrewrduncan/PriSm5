@@ -1287,6 +1287,7 @@ fn subgroup_votes_match_workgroup_votes() {
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         partial: false,
         outlier: None,

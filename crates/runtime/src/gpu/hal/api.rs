@@ -221,6 +221,8 @@ pub struct Translation {
     /// Compute pipelines can run in subgroups of 64 lanes, each a wave, with maximal
     /// reconvergence (`rdna::translate::Spec::wave_sg64`).
     pub wave64_compute: bool,
+    /// Pixel programs can run as ordered critical sections (`rdna::translate::Spec::pops_interlock`).
+    pub pixel_interlock: bool,
     /// The device runs the console's ray-node test as its own instruction, on nodes in the
     /// console's format (`rdna::translate::Spec::bvh_hw`).
     pub bvh_intersect_ray: bool,
