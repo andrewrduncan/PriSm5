@@ -219,6 +219,14 @@ impl ImageUses {
 }
 
 #[test]
+fn budget_preflight_refuses_only_misses_that_cannot_fit() {
+    assert!(budget_preflight_refuses(false, || false), "cold and no room: no read, no hash");
+    assert!(!budget_preflight_refuses(false, || true), "cold with room: upload as before");
+    // A cached shadow may still match its hash, which needs no room: never asked.
+    assert!(!budget_preflight_refuses(true, || panic!("a reusable shadow must not consult the budget")));
+}
+
+#[test]
 fn budget_inventory_counts_surfaces_held_under_several_keys() {
     let key = |w0: u32, w1: u32| [w0, w1, 0, 0, 0, 0, 0, 0];
     let entries = vec![
@@ -941,6 +949,11 @@ fn cache_inventory(entries: &[([u32; 8], u64, u64, String)]) -> Vec<String> {
     out.extend(examples);
     out.extend(groups.iter().take(10).map(|(d, (n, b))| format!("{n} x {d}: {} MiB", b >> 20)));
     out
+}
+
+/// Refuse before reading when nothing cached could be reused and the pool would not fit it.
+fn budget_preflight_refuses(reusable: bool, fits: impl FnOnce() -> bool) -> bool {
+    !reusable && !fits()
 }
 
 fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
@@ -2035,6 +2048,12 @@ impl NativeBackend {
                 arm = Some(ShadowWatch { range: range.clone(), epoch: id, token, hashed: generation, source_mode: host_now, view_epoch, hot });
             }
             super::time(if arm.is_some() { "shadow: watch dirty or cold" } else { "shadow: watch unavailable" }, start.elapsed());
+        }
+        // A guaranteed miss (no cached shadow to match, no slices to refresh) the budget cannot
+        // take: refused before the bytes are read and hashed. (A hit never needs room.)
+        if budget_preflight_refuses(known.is_some() || partial.is_some(), || pool.fits(&plan)) {
+            super::time("shadow: budget refused before read", Duration::ZERO);
+            return Err("native image GTT budget".into());
         }
         let t_read = Instant::now();
         let mut plan = Some(plan);
