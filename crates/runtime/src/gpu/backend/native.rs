@@ -215,20 +215,23 @@ impl NativeHost for Host {
         if code_base % 4 != 0 {
             return None;
         }
+        // The GPU fetches shader code. Its host mapping can be readable even
+        // when the guest CPU has no read permission. Check under the guard for
+        // both initial copies and cache validation.
         // (The size registry's lock before the mapping table's, never inside it.)
         let size = crate::hle::libs::agc::shader_code_size(code_base).map(|s| s as u64 & !3);
         guarded(|table| {
             let read = |i: u64| unsafe { std::ptr::read_volatile((code_base + 4 * i) as *const u32) };
             match size {
                 Some(n) if n >= 4 && n <= 16 * PROGRAM_MAX => {
-                    // SAFETY: inside CPU-readable mappings, checked under the table's lock.
-                    covered(table, code_base, n).then(|| (0..n / 4).map(read).collect())
+                    // SAFETY: inside host-readable mappings, checked under the table's lock.
+                    table.host_readable(code_base, n).then(|| (0..n / 4).map(read).collect())
                 }
                 Some(_) => None,
                 None => {
                     let mut words = Vec::new();
                     for i in 0..PROGRAM_MAX / 4 {
-                        if !covered(table, code_base + 4 * i, 4) {
+                        if !table.host_readable(code_base + 4 * i, 4) {
                             return None;
                         }
                         // SAFETY: checked just above, under the table's lock.
@@ -256,8 +259,8 @@ impl NativeHost for Host {
                 && !expected[..expected.len() - 1].contains(&ENDPGM),
         };
         exact_extent && guarded(|table| {
-            Some(covered(table, code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
-                // SAFETY: the exact extent is CPU-readable under this mapping guard.
+            Some(table.host_readable(code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
+                // SAFETY: the exact extent is host-readable under this mapping guard.
                 unsafe { std::ptr::read_volatile((code_base + 4 * i as u64) as *const u32) == word }
             }))
         }).unwrap_or(false)

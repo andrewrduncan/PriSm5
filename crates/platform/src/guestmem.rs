@@ -287,7 +287,7 @@ impl MappingTable {
     #[inline]
     pub fn host_readable(&self, a: u64, len: u64) -> bool {
         use crate::os::Win32::System::Memory::PAGE_NOACCESS;
-        let end = a.saturating_add(len.max(1));
+        let Some(end) = a.checked_add(len.max(1)) else { return false };
         let mut p = a;
         while p < end {
             match self.find(p) {
@@ -1235,6 +1235,13 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
         self.state().has_unique_section_backing(base, len)
     }
 
+    /// Check host access while this guard keeps every mapping in the range stable.
+    /// GPU-visible pages can be host-readable without guest CPU read permission.
+    #[inline]
+    pub fn host_readable(&self, a: u64, len: u64) -> bool {
+        self.state().host_readable(a, len)
+    }
+
     #[inline]
     pub fn find(&self, a: u64) -> Option<&Vma> {
         self.state().find(a)
@@ -1636,4 +1643,27 @@ mod section_span_tests {
         assert!(spans.unique(0x2c0, 0x300, 0x12c0));
         assert!(spans.unique(0x130, 0x140, 0x1130));
     }
+}
+
+#[test]
+fn host_reads_cover_gpu_visible_pages_but_stop_at_holes_and_guards() {
+    let mut table = MappingTable::new();
+    let base = GUEST_BASE;
+    let page = 0x4000;
+    for (start, prot) in [(base, PROT_CPU_READ), (base + page, PROT_GPU_READ)] {
+        table.vmas.insert(start, Vma {
+            start, size: page, kind: VmaKind::Direct, prot, phys: start - base,
+            mtype: 0, name: String::new(), slots: 0, off: 0, born: 0,
+        });
+    }
+    assert!(table.host_readable(base + page - 4, 8));
+    assert!(!table.host_readable(base + page, page + 4));
+    assert!(!table.host_readable(u64::MAX, 4));
+    let second = base + page;
+    table.vmas.get_mut(&second).unwrap().kind = VmaKind::Reserved;
+    assert!(!table.host_readable(second - 4, 8));
+    let v = table.vmas.get_mut(&second).unwrap();
+    v.kind = VmaKind::Direct;
+    v.prot = 0;
+    assert!(!table.host_readable(second - 4, 8));
 }
