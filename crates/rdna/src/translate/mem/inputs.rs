@@ -119,6 +119,18 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
                             tr.to_u(s)?
                         }
+                        // ANCILLARY: the render target's layer in [26:16] (Unreal's colour table: each
+                        // layer's blue is worked out from it), one sample, no other part.
+                        13 if addr & crate::translate::PS_LAYER != 0 => {
+                            tr.b.capability(spirv::Capability::Geometry);
+                            let l = tr.input(tr.t.u32, Some(BuiltIn::Layer), None);
+                            tr.b.decorate(l, Decoration::Flat, []);
+                            let l = e(tr.b.load(tr.t.u32, None, l, None, []))?;
+                            let mask = tr.u(0x7FF);
+                            let by = tr.u(16);
+                            let l = e(tr.b.bitwise_and(tr.t.u32, None, l, mask))?;
+                            e(tr.b.shift_left_logical(tr.t.u32, None, l, by))?
+                        }
                         14 => tr.u(1),
                         _ => tr.u(0),
                     };
@@ -212,11 +224,13 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
 }
 
 /// `Spec::ngg_mesh`: the registers the console's NGG subgroup starts with, from the inputs the
-/// mesh stage fills (`mesh::ngg_to_mesh`). Thread t of a subgroup of n input points (each its own
-/// primitive and vertex): s2 = GS_TG_INFO (n vertices in [20:12], n primitives in [30:22]), s3 =
-/// merged wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
-/// subgroup's waves in [31:28]), v0 = the primitive's vertex (thread t's own: t), v2 = primitive
-/// id, v5 = vertex index, v8 = instance.
+/// mesh stage fills (`mesh::ngg_to_mesh`). Thread t of a subgroup of n input primitives of k
+/// vertices each (points 1, lines 2; vertex j of primitive i is vertex k * i + j of the
+/// subgroup): s2 = GS_TG_INFO (k * n vertices in [20:12], n primitives in [30:22]), s3 = merged
+/// wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
+/// subgroup's waves in [31:28]), v0 = primitive t's first two vertices (16 bits each), v1 its
+/// third, v2 = primitive id, v5 = vertex index (vertex t's; of a strip, its primitives' vertices
+/// one after the other), v8 = instance.
 pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let u = tr.t.u32;
     let n_in = tr.u(crate::translate::mesh::NGG_IN);
@@ -239,20 +253,29 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let first = word(tr, 0)?;
     let n = word(tr, 1)?;
     let inst = word(tr, 2)?;
+    let vpp = word(tr, 3)?;
+    let strip = word(tr, 4)?;
+    let first_prim = word(tr, 5)?;
+    // (The subgroup's vertices: `vpp` per primitive, numbered in order.)
+    let nverts = e(tr.b.i_mul(u, None, n, vpp))?;
     let w = if tr.spec.wave64 { 64 } else { 32 };
     let waves = crate::translate::mesh::NGG_THREADS / w;
     let kw_shift = tr.u(w.trailing_zeros());
     let wave = e(tr.b.shift_right_logical(u, None, idx, kw_shift))?;
     let kw = tr.u(w);
     let wave_base = e(tr.b.i_mul(u, None, wave, kw))?;
-    // This wave's threads with a point: clamp(n - wave * w, 0, w).
-    let left = e(tr.b.i_sub(u, None, n, wave_base))?;
-    let past = e(tr.b.u_greater_than_equal(tr.t.bool_, None, wave_base, n))?;
-    let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
     let z = tr.u(0);
-    let es = e(tr.b.select(u, None, past, z, left))?;
+    // This wave's threads with a vertex (ES) or a primitive (GS): clamp(count - wave * w, 0, w).
+    let in_wave = |tr: &mut T, count: Word| -> R<Word> {
+        let left = e(tr.b.i_sub(u, None, count, wave_base))?;
+        let past = e(tr.b.u_greater_than_equal(tr.t.bool_, None, wave_base, count))?;
+        let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
+        e(tr.b.select(u, None, past, z, left))
+    };
+    let es = in_wave(tr, nverts)?;
+    let gs = in_wave(tr, n)?;
     let k8 = tr.u(8);
-    let gs = e(tr.b.shift_left_logical(u, None, es, k8))?;
+    let gs = e(tr.b.shift_left_logical(u, None, gs, k8))?;
     let k24 = tr.u(24);
     let wv = e(tr.b.shift_left_logical(u, None, wave, k24))?;
     let s3 = e(tr.b.bitwise_or(u, None, es, gs))?;
@@ -262,16 +285,64 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     tr.set_sreg(3, s3)?;
     let k12 = tr.u(12);
     let k22 = tr.u(22);
-    let nv = e(tr.b.shift_left_logical(u, None, n, k12))?;
+    let nv = e(tr.b.shift_left_logical(u, None, nverts, k12))?;
     let np = e(tr.b.shift_left_logical(u, None, n, k22))?;
     let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
     tr.set_sreg(2, s2)?;
-    tr.set_vreg_raw(0, idx)?;
-    for k in [1, 3, 4, 6, 7] {
+    // The primitive's vertices (16 bits each: v0 the first two, v1 the third): thread t's
+    // primitive has vertices vpp * t + k, k < vpp (a point: v0 = t).
+    // A fused pair's geometry half (`Spec::fused_back`) takes them as offsets of 4 per vertex
+    // (Gran Turismo 7's text: `v_bfe_u32 v1, v0, 2, 14; v_lshrrev_b32 v0, 18, v0`; with plain
+    // indices both ends of a line read its first vertex and no glyph had an area).
+    let o0 = e(tr.b.i_mul(u, None, idx, vpp))?;
+    let k1 = tr.u(1);
+    let k2 = tr.u(2);
+    let k16 = tr.u(16);
+    let scale = tr.u(if tr.spec.fused_back != 0 { 2 } else { 0 });
+    let o1 = e(tr.b.i_add(u, None, o0, k1))?;
+    let o1 = e(tr.b.shift_left_logical(u, None, o1, scale))?;
+    let has1 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k1))?;
+    let o1 = e(tr.b.select(u, None, has1, o1, z))?;
+    let o1 = e(tr.b.shift_left_logical(u, None, o1, k16))?;
+    let o2 = e(tr.b.i_add(u, None, o0, k2))?;
+    let o2 = e(tr.b.shift_left_logical(u, None, o2, scale))?;
+    let o0 = e(tr.b.shift_left_logical(u, None, o0, scale))?;
+    let v0 = e(tr.b.bitwise_or(u, None, o0, o1))?;
+    let has2 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k2))?;
+    let v1 = e(tr.b.select(u, None, has2, o2, z))?;
+    tr.set_vreg_raw(0, v0)?;
+    tr.set_vreg_raw(1, v1)?;
+    for k in [3, 4, 6, 7] {
         tr.set_vreg_raw(k, z)?;
     }
-    tr.set_vreg_raw(2, idx)?;
-    let vid = e(tr.b.i_add(u, None, first, idx))?;
+    let prim_id = if tr.spec.fused_back != 0 { e(tr.b.i_add(u, None, first_prim, idx))? } else { idx };
+    tr.set_vreg_raw(2, prim_id)?;
+    let at = if tr.spec.fused_back != 0 {
+        // A triangle strip (`mesh::NGG_STRIP`): the subgroup holds each primitive's own three
+        // vertices, thread t vertex j = t % 3 of primitive p = t / 3, the draw's vertex p + j; of
+        // the odd primitives the second and third change places, so all face the same way.
+        let k3 = tr.u(3);
+        let p = e(tr.b.u_div(u, None, idx, k3))?;
+        let j = e(tr.b.u_mod(u, None, idx, k3))?;
+        let gp = e(tr.b.i_add(u, None, p, first_prim))?;
+        let odd = e(tr.b.bitwise_and(u, None, gp, k1))?;
+        let odd = e(tr.b.i_not_equal(tr.t.bool_, None, odd, z))?;
+        let later = e(tr.b.i_not_equal(tr.t.bool_, None, j, z))?;
+        let swap = e(tr.b.logical_and(tr.t.bool_, None, odd, later))?;
+        let other = e(tr.b.i_sub(u, None, k3, j))?;
+        let j = e(tr.b.select(u, None, swap, other, j))?;
+        let in_strip = e(tr.b.i_add(u, None, p, j))?;
+        let is_strip = e(tr.b.i_not_equal(tr.t.bool_, None, strip, z))?;
+        let at = e(tr.b.select(u, None, is_strip, in_strip, idx))?;
+        // (An index buffer: the mesh stage read the thread's index, `mesh::NGG_INDEXED`.)
+        let indexed = word(tr, 6)?;
+        let index = word(tr, 7)?;
+        let indexed = e(tr.b.i_not_equal(tr.t.bool_, None, indexed, z))?;
+        e(tr.b.select(u, None, indexed, index, at))?
+    } else {
+        idx
+    };
+    let vid = e(tr.b.i_add(u, None, first, at))?;
     tr.set_vreg_raw(5, vid)?;
     tr.set_vreg_raw(8, inst)?;
     Ok(())

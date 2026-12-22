@@ -569,6 +569,10 @@ pub struct ScalarLoad {
     pub dwords: u32,
 }
 
+/// The pseudo user SGPR index of the user-data address a merged stage starts with in s[0:1]
+/// (`Prov::User(USER_ADDR)`, `USER_ADDR + 1`): loads through it are `Plan::user_reloads`.
+pub const USER_ADDR: u16 = 0x7FF0;
+
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
     pub resources: Vec<Resource>,
@@ -577,6 +581,12 @@ pub struct Plan {
     pub loads: Vec<ScalarLoad>,
     /// Instruction pc -> index into `loads` for s_load_dword* instructions.
     pub inst_load: HashMap<u32, usize>,
+    /// s_load_dword* instructions that read the stage's own user SGPRs back through the
+    /// user-data address a merged stage starts with in s[0:1] ([`USER_ADDR`]): pc -> the first
+    /// user SGPR read.
+    pub user_reloads: HashMap<u32, u32>,
+    /// The program is a front half joined with its back half (`pcflow::joined`).
+    pub joined: bool,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
@@ -1552,6 +1562,23 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
     plan.loads.iter().map(|l| !refs.iter().any(|(p, o)| *p == l.ptr && *o >= l.offset && *o < l.offset + 4 * l.dwords)).collect()
 }
 
+/// A merged stage's front half jumping to its back half (sceAgcFuseShaderHalves): the hardware
+/// starts the stage with the back half's address in s[6:7], and the front half ends with
+/// `s_setpc_b64 s[6:7]`, nothing having written the pair; the back half, linked after it
+/// (`pcflow::link_decoded`), starts at the first instruction past the jump on a 256-byte boundary
+/// (program addresses are PGM_LO << 8). The indices of the jump and of that instruction.
+fn fused_jump(code: &[Inst], user_base: u16) -> Option<(usize, usize)> {
+    if user_base != 8 || !crate::pcflow::joined(code) {
+        return None;
+    }
+    let i = code.iter().position(|x| x.enc == Enc::Sop1 && x.name() == Some("s_setpc_b64") && x.ssrc0() == 6)?;
+    if code[..i].iter().any(|x| crate::translate::writes_sgpr(x, 6) || crate::translate::writes_sgpr(x, 7)) {
+        return None;
+    }
+    let t = (i + 1..code.len()).find(|&j| code[j].pc > code[i].pc && code[j].pc % 256 == 0 && code[j].name() != Some("s_code_end"))?;
+    Some((i, t))
+}
+
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
@@ -1567,6 +1594,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
         }
+    }
+    // A merged stage (user SGPRs from s8) starts with SPI_SHADER_USER_DATA_ADDR in s[0:1]: where
+    // the user SGPRs are kept in memory, which a fused pair's back half reloads them from
+    // (sceAgcFuseShaderHalves; the front half reuses their registers). Other merged stages as
+    // before: nothing is assumed of s[0:1].
+    let joined = user_base == 8 && crate::pcflow::joined(code);
+    if joined {
+        init.s[0] = Prov::User(USER_ADDR);
+        init.s[1] = Prov::User(USER_ADDR + 1);
     }
     let n = code.len();
     if n == 0 {
@@ -1594,6 +1630,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if let Some(f) = &flow {
         starts.extend(f.starts.iter().filter_map(|pc| index.get(pc).copied()));
     }
+    let fused = fused_jump(code, user_base);
+    if let Some((j, t)) = fused {
+        starts.insert(t);
+        starts.insert(j + 1);
+    }
     let starts: Vec<usize> = starts.into_iter().collect();
     let block_at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
@@ -1603,6 +1644,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             let last = &code[e - 1];
             let mut v = Vec::new();
             if last.is_endpgm() {
+                return v;
+            }
+            if let Some((_, t)) = fused.filter(|&(j, _)| j == e - 1) {
+                v.push(block_at[&t]);
                 return v;
             }
             if let Some(ts) = flow.as_ref().and_then(|f| f.successors(last, code.get(e).map(|i| i.pc))) {
@@ -1645,7 +1690,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let mut work: VecDeque<usize> = VecDeque::from([0]);
     let mut queued = vec![false; starts.len()];
     queued[0] = true;
-    let mut scratch = Plan::default();
+    let mut scratch = Plan { joined, ..Plan::default() };
     let joins = thorough.then(|| Joins::new(&succ));
     while let Some(b) = work.pop_front() {
         queued[b] = false;
@@ -1658,7 +1703,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), ..Plan::default() };
+        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -1718,7 +1763,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
     }
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan::default();
+    let mut plan = Plan { joined, ..Plan::default() };
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
@@ -2252,6 +2297,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let d = ins.sdst();
             let s = ins.ssrc0();
             match name {
+                // A joined pair's jump writes no register (its SDST field is unused).
+                "s_setpc_b64" if plan.joined => {}
                 "s_getpc_b64" => {
                     let pc = ins.pc as u64 + 4;
                     st.set(d, Prov::PtrLo(Ptr::Pc(pc), 0));
@@ -2508,6 +2555,19 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
+                    (Some((Ptr::User(USER_ADDR), 0)), Some(o)) if o % 4 == 0 => {
+                        // The user SGPRs read back (`Plan::user_reloads`).
+                        plan.user_reloads.insert(ins.pc, o / 4);
+                        for k in 0..n {
+                            let u = o / 4 + k;
+                            st.set(d + k as u16, if u < 32 { Prov::User(u as u16) } else { Prov::Unknown });
+                        }
+                    }
+                    (Some((Ptr::User(USER_ADDR), _)), _) => {
+                        for k in 0..n {
+                            st.set(d + k as u16, Prov::Unknown);
+                        }
+                    }
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
                         let o = o.wrapping_add(bias);
                         let idx = plan.loads.iter().position(|l| l.ptr == p && l.offset == o && l.dwords == n).unwrap_or_else(|| {
@@ -3178,6 +3238,32 @@ mod tests {
         let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
         let pick = plan.table_picks.get(&table).expect("picked by the records");
         assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
+    }
+
+    /// A joined pair's back half reloads its user SGPRs through the user-data address in s[0:1]
+    /// after its front half reused their registers: the reload gives the user SGPRs, whether the
+    /// jump became a branch (near) or stayed (far). Nothing of it for programs that are not joined
+    /// pairs: a merged stage alone, or both halves listed without the mark, are analyzed as before.
+    #[test]
+    fn a_joined_back_half_reloads_its_user_sgprs() {
+        // front: s_mov_b32 s8, 0; s_setpc_b64 s[6:7]; back: s_load_dwordx4 s[8:11], s[0:1], 0x0;
+        // buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let front = crate::decode_program(&[0xbe88_0380, 0xbe80_2006]).unwrap();
+        assert_eq!(front[1].name(), Some("s_setpc_b64"));
+        let back = crate::decode_program(&[0xf408_0200, 0xfa00_0000, 0xe030_1000, 0x8002_0100, 0xbf81_0000]).unwrap();
+        for (at, branches, jump) in [(0x100u32, 1, None), (0x10_0000, 0, Some((1, 2)))] {
+            let mut code = crate::pcflow::link_decoded(&front, &[(at as i64, &back[..])]).unwrap();
+            assert!(analyze(&code, 4, 8).user_reloads.is_empty(), "not marked");
+            assert_eq!(crate::pcflow::branch_to_back_half(&mut code, at), branches);
+            assert_eq!(fused_jump(&code, 8), jump);
+            let plan = analyze(&code, 4, 8);
+            assert!(plan.errors.is_empty(), "{at:#x}: {:?}", plan.errors);
+            assert_eq!(plan.user_reloads.get(&at), Some(&0), "{at:#x}: {plan:?}");
+            assert!(plan.resources.iter().any(|r| r.dwords[0] == Prov::User(0) && r.dwords[3] == Prov::User(3)), "{at:#x}: {:?}", plan.resources);
+            // Not for a stage whose user SGPRs start at s0.
+            assert!(analyze(&code, 4, 0).user_reloads.is_empty());
+        }
+        assert!(analyze(&back, 4, 8).user_reloads.is_empty(), "a merged stage alone");
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one

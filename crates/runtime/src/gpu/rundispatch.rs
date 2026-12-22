@@ -63,7 +63,7 @@ struct Buffer {
 /// Fresh guest memory for one request. Never freed: each request gets addresses no earlier one
 /// used, so nothing kept by address (decoded programs, translations, GPU-side copies) can serve
 /// one request another's state. A suite run uses a few hundred MiB of guest address space.
-fn guest(len: u64, name: &str) -> Result<u64, String> {
+pub(super) fn guest(len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     mem::MEM.lock().alloc_internal(len.max(mem::PAGE), prot, name).map_err(|e| format!("guest memory for {name}: {e:?}"))
 }
@@ -137,7 +137,7 @@ pub const RSRC1_TITLE: u32 = 0x3F | 0xF << 6 | 0xC0 << 12 | 1 << 21;
 static SPLIT_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Waits for the end-of-pipe write of 1 to `label`.
-fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
+pub(super) fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
     let t0 = Instant::now();
     while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
         if t0.elapsed() > Duration::from_secs(30) {
@@ -309,7 +309,9 @@ pub fn conformance() -> i32 {
             }
         }
     }
-    println!("conformance: {} of {} cases pass", cases.len() - failed, cases.len());
+    let (bad, draws) = super::rundraw::conformance();
+    let (failed, all) = (failed + bad, cases.len() + draws);
+    println!("conformance: {} of {all} cases pass", all - failed);
     (failed != 0) as i32
 }
 

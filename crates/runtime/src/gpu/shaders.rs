@@ -2139,7 +2139,7 @@ pub enum StageKind {
 fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
+        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
@@ -3691,6 +3691,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -4469,7 +4470,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ctx(SPI_PS_INPUT_ADDR),
+        ps_input_addr: with_layer(ctx(SPI_PS_INPUT_ADDR)),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -4526,6 +4527,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -4696,13 +4698,16 @@ pub const PS_BINDING_BASE: u32 = 128;
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
 const ES_PGM_LO: u32 = 0xC8;
+/// The geometry stage's program address: a fused pair's back half (`fused_back`).
+const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    // (A fused pair takes the full path: its program is two halves.)
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -4717,13 +4722,117 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    let (insts, code_hash, back) = link_fused(cp, addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
+    spec.fused_back = back;
+    if back != 0 && spec.ngg_mesh {
+        spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    }
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
     r
+}
+
+/// A fused pair's back half (sceAgcFuseShaderHalves, `hle::libs::agc`): with the geometry stage
+/// on (VGT_SHADER_STAGES_EN.GS_EN), the program at GS_PGM_LO/HI when it is another than the
+/// front half's at ES_PGM_LO/HI and within 2 GiB of it.
+fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    if NO_MESH.with(|c| c.get()) || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) {
+        return None;
+    }
+    fused_pair(cp)
+}
+
+/// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
+/// front half (`link_fused`): GS_EN set, and `DS_GS_MESH=1` (off by default, 2026-12-22, until
+/// the titles that have such draws are compared).
+pub fn geometry_stage(stages: u32) -> bool {
+    stages & 1 << 5 != 0 && gs_mesh_on()
+}
+
+pub fn gs_mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader)
+}
+
+/// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
+/// (`translate::PS_LAYER`), where geometry stages choose one ([`gs_mesh_on`]).
+fn with_layer(ps_input_addr: u32) -> u32 {
+    if ps_input_addr & 1 << 13 != 0 && gs_mesh_on() { ps_input_addr | translate::PS_LAYER } else { ps_input_addr }
+}
+
+/// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
+/// mesh stage can run: instanced geometry stages (VGT_GS_INSTANCE_CNT) are not supported.
+pub fn draws_fused<R: RegRead + ?Sized>(cp: &R) -> bool {
+    geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) && cp.ctx(0x28B90) & 1 == 0 && fused_pair(cp).is_some()
+}
+
+fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    let front = ngg_addr_of(cp);
+    let back = ((cp.sh(GS_PGM_LO) as u64) | ((cp.sh(GS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+    let off = back.wrapping_sub(front) as i64;
+    (back != 0 && off != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&off)).then_some(back)
+}
+
+/// The front half `insts` (at `addr`) with a fused pair's back half linked in at its offset
+/// (`rdna::pcflow::link`), when the front half jumps to it (`s_setpc_b64 s[6:7]`): the
+/// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
+/// unchanged, offset 0. (Until 2026-12-19 the front half was translated alone: Gran Turismo 7's
+/// text, a fused export and geometry pair, drew nothing.)
+fn link_fused<R: RegRead + ?Sized>(cp: &R, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static LINKED: RefCell<HashMap<(u64, u64, u64), Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
+    }
+    static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    let Some(back) = fused_back_addr(cp) else { return (insts, code_hash, 0) };
+    if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+        return (insts, code_hash, 0);
+    }
+    let off = back.wrapping_sub(addr);
+    let (back_insts, back_hash) = match program_local(back) {
+        Ok(p) => p,
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not read: {e}");
+            }
+            return (insts, code_hash, 0);
+        }
+    };
+    let key = (code_hash, back_hash, off);
+    // (Salted: since 2026-12-20 the jump is a branch, `branch_to_back_half`; translations stored
+    // before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0002;
+    if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
+        return (Arc::new(Local(v)), hash, off as u32);
+    }
+    match rdna::pcflow::link_decoded(&insts, &[(off as i64, &back_insts[..])]) {
+        Ok(mut v) => {
+            // (The jump as a branch: a structured program, which real waves need.)
+            rdna::pcflow::branch_to_back_half(&mut v, off as u32);
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
+            }
+            let v = Arc::new(v);
+            LINKED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 4096 {
+                    m.clear();
+                }
+                m.insert(key, v.clone());
+            });
+            (Arc::new(Local(v)), hash, off as u32)
+        }
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not linked: {}", e.0);
+            }
+            (insts, code_hash, 0)
+        }
+    }
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template
@@ -4855,7 +4964,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
-/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// primitive shader of that many instructions (0: any) dumps the registers of that workgroup's
 /// invocations after the instruction at pc (`exec::mesh_dump_report`).
 pub fn mesh_dump() -> Option<(u32, u32, usize)> {
     static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
@@ -4977,18 +5086,21 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
     };
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.
+        // A program that counts its output with ballots runs in real waves then, `rdna::translate`
+        // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -7156,6 +7268,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
     })
 }
 
@@ -7228,6 +7341,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
     }
 }
 
@@ -7319,6 +7433,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);

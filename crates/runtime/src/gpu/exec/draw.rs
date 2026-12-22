@@ -1595,6 +1595,10 @@ fn gfx_known(hkey: u64) -> bool {
     gfx_pipe(hkey).is_some() || GFX_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&hkey))
 }
 
+/// `GfxRegs::prim`: the draw has a geometry stage joined with its front half
+/// (`shaders::geometry_stage`).
+const GEOMETRY_STAGE: u32 = 1 << 31;
+
 /// The registers a draw's baked pipeline state is made of, as a scan of the commands ahead
 /// saw them (`gfx_key_ahead`): context registers and the primitive type (a uconfig register).
 /// (The October compile-ahead's, removed 2026-11-01 and revived 2026-11-19 for the draws
@@ -1644,7 +1648,7 @@ impl GfxRegs {
             refm_bf: ctx(0x28434),
             cb_info: std::array::from_fn(|n| ctx(0x28C60 + 0x3C * n as u32 + 0x10)),
             blend: std::array::from_fn(|n| ctx(0x28780 + 4 * n as u32)),
-            prim,
+            prim: prim | if shaders::geometry_stage(ctx(0x28B54)) && ctx(0x28B90) & 1 == 0 { GEOMETRY_STAGE } else { 0 },
             base_inst: None,
         }
     }
@@ -1659,9 +1663,9 @@ impl GfxRegs {
         self.base_inst
     }
 
-    /// A point list: the draws a mesh stage takes (`Spec::ngg_mesh`).
+    /// A point or line list: the draws a mesh stage takes (`Spec::ngg_mesh`, `mesh_vpp`).
     pub(crate) fn points(&self) -> bool {
-        self.prim & 0x3F == 1
+        mesh_vpp(self.prim, self.prim & GEOMETRY_STAGE != 0).is_some()
     }
 
     pub(crate) fn hash64(&self) -> u64 {
@@ -2408,6 +2412,58 @@ fn stages_share_no_binding() {
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
 }
 
+/// Input primitives of a mesh stage's subgroup: GE_CNTL's PRIM_GRP_SIZE ([8:0]), and no more
+/// triangles than have their own vertices within VERT_GRP_SIZE ([17:9]): none is shared, and the
+/// program's vertices lie in LDS up to that number.
+fn mesh_group(ge_cntl: u32, vpp: u32) -> u32 {
+    let prims = (ge_cntl & 0x1FF).max(1);
+    match (vpp, ge_cntl >> 9 & 0x1FF) {
+        (3, 0) => prims.min(rdna::translate::mesh::NGG_THREADS / 3),
+        (3, verts) => prims.min(verts.min(rdna::translate::mesh::NGG_THREADS) / 3).max(1),
+        _ => prims,
+    }
+}
+
+/// The layers of a colour view (CB_COLORn_VIEW: SLICE_START [12:0], SLICE_MAX [25:13]).
+fn view_layers(view: u32) -> u32 {
+    (view >> 13 & 0x1FFF).saturating_sub(view & 0x1FFF) + 1
+}
+
+/// The vertices per primitive of the topologies a mesh stage (`Spec::ngg_mesh`) draws without
+/// indices: point lists (Nanite's raster); VGT_PRIMITIVE_TYPE in the low 6 bits. With a geometry
+/// stage joined with its front half (`fused`, `shaders::draws_fused`) line lists too (Gran Turismo
+/// 7's text, a quad made of each line; an ordinary vertex program's lines stay lines, which a mesh
+/// stage's triangles are not) and triangle lists and strips (Unreal fills its colour table with a strip an instance, the geometry
+/// stage choosing the slice: Silent Hill: The Short Message, Galactic Racer).
+pub(crate) fn mesh_vpp(prim: u32, fused: bool) -> Option<u32> {
+    match prim & 0x3F {
+        1 => Some(1),
+        2 if fused => Some(2),
+        4 | 6 if fused => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether a mesh stage draws this: [`mesh_vpp`]'s topologies without indices, and with a geometry
+/// stage joined with its front half the lists with an index buffer too (the mesh stage reads the
+/// indices, `mesh::NGG_INDEXED`). Not strips, whose restart index cuts them, and not a count the
+/// GPU gives (`gpu`: `DrawArgs::gpu`).
+fn mesh_draws(prim: u32, fused: bool, indexed: bool, gpu: bool) -> bool {
+    mesh_vpp(prim, fused).is_some() && (!indexed || fused && prim & 0x3F != 6 && !gpu)
+}
+
+/// The mesh stage's index words: the form bits and the device address (low, high) of indices of
+/// `size` bytes at `at`. None: no address, or none the shader can read them at.
+fn mesh_index_words(at: u64, size: u32) -> Option<(u32, [u32; 2])> {
+    use rdna::translate::mesh::{NGG_INDEX32, NGG_INDEXED};
+    let bits = match size {
+        2 => NGG_INDEXED,
+        4 => NGG_INDEXED | NGG_INDEX32,
+        _ => return None,
+    };
+    (at != 0 && at % size as u64 == 0).then_some((bits, [at as u32, (at >> 32) as u32]))
+}
+
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
     let c = hal::caps();
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
@@ -2819,7 +2875,7 @@ impl Exec {
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
-            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: o.0, height: o.1 } });
+            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: o.0, height: o.1 }, layers: 1 });
             // (The title's viewport and scissor scaled to ours: its viewport is flipped, a negative
             // height from the bottom edge, as the port maps the title's.)
             let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
@@ -2899,7 +2955,7 @@ impl Exec {
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [Some(hal::ColorAttachment { view: tg.hudless_view, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
-            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height } });
+            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height }, layers: 1 });
             hal::Cmd::raw(cmd).set_viewport(vp);
             let (x0, y0, x1, y1) = sc;
             hal::Cmd::raw(cmd).set_scissor(hal::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 });
@@ -3017,7 +3073,7 @@ impl Exec {
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
         let color_atts: Vec<Option<hal::ColorAttachment<hal::ImageView>>> = colors[..n].iter().map(|t| t.as_ref().map(|t| hal::ColorAttachment { view: t.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })).collect();
         let depth_att = depth.as_ref().map(|t| hal::DepthAttachment { view: t.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: t.format.aspects().contains(hal::Aspects::DEPTH), stencil: images::has_stencil(t.format) });
-        let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 } };
+        let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 }, layers: colors.iter().chain([&depth]).flatten().map(|t| t.layers).min().unwrap_or(1) };
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
         if super::super::vk::defer::checking() {
@@ -3362,10 +3418,20 @@ impl Exec {
         let mut batched_guard = shaders::batched_draw(batched);
         let gpu_masks = gpu_pair.as_ref().filter(|_| batched).map(|d| [(d.stages[0].gpu_loads, d.stages[0].gpu_res), (d.stages[1].gpu_loads, d.stages[1].gpu_res)]);
         let masks_guard = shaders::gpu_draw_masks(gpu_masks);
-        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws of
-        // the program prepare it as a vertex stage, every time it is prepared for this draw
-        // (prepared again as a mesh stage below, indexed triangles ran as points and hung the GPU).
-        let mesh_draw = prim == 1 && a.index.is_none();
+        // A mesh stage (`Spec::ngg_mesh`) takes point and line lists drawn without indices, and a
+        // joined geometry stage's lists with them (`mesh_draws`); other draws of the program prepare it as a vertex stage, every time it is
+        // prepared for this draw (prepared again as a mesh stage below, indexed triangles ran as
+        // points and hung the GPU).
+        let fused = shaders::draws_fused(cp);
+        let mesh_draw = mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
+        if !mesh_draw && shaders::geometry_stage(reg(0x28B54)) {
+            // (Its front half alone, as before 2026-12-22: nothing right comes of it.)
+            static OTHER: AtomicU64 = AtomicU64::new(0);
+            let n = OTHER.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::warn!("gpu[{}]: geometry stage not run: vs {:#x} prim {prim} indexed {} fused {fused} ({n} draws so far)", self.name, shaders::ngg_addr_of(cp), a.index.is_some());
+            }
+        }
         let prep_vs = |cp: &Cp| {
             let prep = || match base_slot {
                 Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
@@ -3386,7 +3452,7 @@ impl Exec {
             None => prep_vs(cp)?,
         };
         // (One prepared ahead does not know the draw.)
-        if vs.tr.spec.ngg_mesh && !mesh_draw {
+        if (vs.tr.spec.ngg_mesh && !mesh_draw) || (fused && mesh_draw && !vs.tr.spec.ngg_mesh) {
             vs = prep_vs(cp)?;
         }
         if let Some(slot) = base_slot {
@@ -3771,6 +3837,8 @@ impl Exec {
                 let mut color_cmasks: [(u64, u32, u32); MAX_RT] = [(0, 0, 0); MAX_RT];
                 let mut blend = [0u32; MAX_RT];
                 let mut masks = [0u8; MAX_RT];
+                // The vertices choose the layer (`translate::POS_LAYER`): every layer of the views.
+                let layered = vs.tr.spec.ngg_mesh && vs.tr.spec.pos_xform & rdna::translate::POS_LAYER != 0;
                 if cb_mode == 1 {
                     // The surfaces first: slots that bind slices of one array (the
                     // G-buffer: CB_COLOR_VIEW selects the slice, CB_COLOR_ATTRIB3
@@ -3811,7 +3879,7 @@ impl Exec {
                     for i in 0..MAX_RT as u32 {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
-                        let t = images::target(&s)?;
+                        let t = if layered { images::target_layers(&s, view_layers(reg(0x28C60 + 0x3C * i + 0xC)))? } else { images::target(&s)? };
                         if colors.iter().flatten().any(|c| c.view == t.view) {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;
@@ -3885,7 +3953,12 @@ impl Exec {
                         images::with(|im| im.grow_layers(old, s.layers))?;
                     }
                 }
-                let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };
+                let depth = if z_test || s_test || clear_z || clear_s {
+                    let s = dsurf.as_ref().unwrap();
+                    Some(if layered { images::target_layers(s, s.layers.saturating_sub(s.slice))? } else { images::target(s)? })
+                } else {
+                    None
+                };
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -4153,7 +4226,7 @@ impl Exec {
             }
         }
         // Arguments the GPU takes: checked in this batch's prologue.
-        let mesh_group = (cp.reg(Space::Uc, 0x25B) & 0x1FF).max(1);
+        let mesh_group = mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1));
         let gpu_args = match a.gpu {
             Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0)?),
             Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count)?),
@@ -4704,12 +4777,15 @@ impl Exec {
                     crate::warn!("gpu[{}]: mesh stage vs {:#x} drawn with pipeline {:#x}, not one made with its mesh stage (draw skipped)", self.name, vs.addr, hal::AsRaw::as_raw(pipeline));
                 }
             } else if vs.tr.spec.ngg_mesh && !mesh_draw {
-                return Err(format!("mesh stage vs {:#x} for a draw that is not a point list without indices (draw skipped)", vs.addr));
+                return Err(format!("mesh stage vs {:#x} for a draw it does not take (`mesh_draws`; draw skipped)", vs.addr));
             } else if vs.tr.spec.ngg_mesh {
                 static NOTED: AtomicU64 = AtomicU64::new(0);
                 if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
-                    crate::info!("gpu[{}]: mesh draw vs {:#x}: {} points x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
+                    crate::info!("gpu[{}]: mesh draw vs {:#x}: {} vertices (prim {prim}) x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
                 }
+                let vpp = mesh_vpp(prim, fused).unwrap_or(1);
+                let strip = prim & 0x3F == 6;
+                let form = (vpp - 1) << rdna::translate::mesh::NGG_VPP_SHIFT | if strip { rdna::translate::mesh::NGG_STRIP } else { 0 };
                 // The console's subgroups of GE_CNTL.PRIM_GRP_SIZE points (`mesh::ngg_to_mesh`).
                 let group = mesh_group;
                 // DS_MESH_MODE (diagnosis): 1 leaves the program out, 2 its outputs, 3 culls its primitives, 4 shrinks
@@ -4722,18 +4798,46 @@ impl Exec {
                     4 => rdna::translate::mesh::NGG_SHRINK,
                     _ => 0,
                 };
+                // An index buffer: read by the mesh stage, from where the draw would have bound it.
+                let (index_form, index_at) = match a.index {
+                    None => (0, [0; 2]),
+                    Some((addr, size)) => {
+                        let (buffer, off) = match snap {
+                            Some((sbuf, soff, sbias)) => (sbuf, soff + sbias),
+                            None => {
+                                let bytes = a.count as u64 * size as u64;
+                                let Some((buffer, start, _)) = super::span(addr, bytes) else {
+                                    return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
+                                };
+                                if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
+                                    self.submit_behind(s);
+                                }
+                                (buffer, addr - start)
+                            }
+                        };
+                        let at = match hal::buffer_address(buffer) {
+                            0 => 0,
+                            b => b + off,
+                        };
+                        let Some(w) = mesh_index_words(at, size) else {
+                            return Err(format!("mesh stage vs {:#x}: indices of {size} bytes at {addr:#x} have no device address (draw skipped)", vs.addr));
+                        };
+                        w
+                    }
+                };
+                let form = form | index_form;
                 let words = match gpu_args {
                     Some((_, _, va)) => {
                         let at = va + 4 * rdna::kernels::ARGS_MESH_AT as u64;
-                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT]
+                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT | form, 0, 0]
                     }
-                    None => [base_vertex as u32, a.count, a.first_instance, group | mode],
+                    None => [base_vertex as u32, a.count, a.first_instance, group | mode | form, index_at[0], index_at[1]],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {
                     Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
-                    None => hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1),
+                    None => hal::Cmd::raw(cmd).draw_mesh_tasks(rdna::translate::mesh::ngg_prims(a.count, vpp, strip).div_ceil(group), a.instances.max(1), 1),
                 }
                 if super::super::shaders::mesh_dump().is_some() {
                     mesh_dump_report(vs.addr);
@@ -6063,5 +6167,52 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod geometry_stage_tests {
+    use super::{mesh_draws, mesh_group, mesh_index_words, mesh_vpp, view_layers};
+
+    #[test]
+    fn indexed_lists_take_a_joined_mesh_stage() {
+        // (prim, fused, indexed, gpu)
+        assert!(mesh_draws(4, true, true, false) && mesh_draws(2, true, true, false));
+        assert!(!mesh_draws(4, false, true, false) && !mesh_draws(1, false, true, false));
+        assert!(!mesh_draws(6, true, true, false) && mesh_draws(6, true, false, false));
+        // (An ordinary vertex program's lines stay lines, R3's F1; its points go on.)
+        assert!(!mesh_draws(2, false, false, false) && mesh_draws(2, true, false, false) && mesh_draws(1, false, false, false));
+        assert!(!mesh_draws(4, true, true, true) && mesh_draws(1, false, false, true));
+    }
+
+    #[test]
+    fn index_words_of_a_mesh_draw() {
+        use rdna::translate::mesh::{NGG_INDEX32, NGG_INDEXED};
+        assert_eq!(mesh_index_words(0x12_3456_7892, 2), Some((NGG_INDEXED, [0x3456_7892, 0x12])));
+        assert_eq!(mesh_index_words(0x12_3456_7894, 4), Some((NGG_INDEXED | NGG_INDEX32, [0x3456_7894, 0x12])));
+        assert_eq!((mesh_index_words(0, 2), mesh_index_words(0x1002, 4), mesh_index_words(0x1000, 1)), (None, None, None));
+    }
+
+    #[test]
+    fn triangles_take_a_mesh_stage_only_with_a_geometry_stage() {
+        for (prim, plain, fused) in [(1, Some(1), Some(1)), (2, None, Some(2)), (4, None, Some(3)), (6, None, Some(3)), (5, None, None), (0x11, None, None), (12, None, None)] {
+            assert_eq!((mesh_vpp(prim, false), mesh_vpp(prim, true)), (plain, fused), "prim {prim}");
+        }
+    }
+
+    #[test]
+    fn subgroups_hold_each_triangles_own_vertices() {
+        assert_eq!(mesh_group(64 | 64 << 9, 3), 21);
+        assert_eq!(mesh_group(8 | 64 << 9, 3), 8);
+        assert_eq!(mesh_group(64 | 2 << 9, 3), 1);
+        assert_eq!(mesh_group(256, 3), 85);
+        // (Points and lines as before: PRIM_GRP_SIZE alone.)
+        assert_eq!((mesh_group(64 | 64 << 9, 1), mesh_group(0, 2)), (64, 1));
+    }
+
+    #[test]
+    fn layers_of_a_view() {
+        // (Silent Hill's colour table: slices 0 to 32 of 32, cut to the image's at the view.)
+        assert_eq!((view_layers(0x40000), view_layers(0), view_layers(5 | 9 << 13)), (33, 1, 5));
     }
 }

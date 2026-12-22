@@ -21243,6 +21243,7 @@ impl Exec {
                         colors: if depth { &[] } else { &color },
                         depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
                         area,
+                        layers: 1,
                     });
                     cmd.clear_attachments(&[c.2], &[area]);
                     cmd.end_rendering();
