@@ -23,6 +23,53 @@ pub const RECENT: usize = 3;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static QUEUES: Mutex<Vec<Weak<Watched>>> = Mutex::new(Vec::new());
+/// Placed host programs by host address: which guest programs they are (for the dump).
+static PROGRAMS: Mutex<Option<std::collections::HashMap<u64, Vec<String>>>> = Mutex::new(None);
+
+/// The engine placed a host program at `va` for `what` (a guest stage and code address):
+/// a dump names it where an IB's shader registers point at it. Kept only while the watchdog runs.
+pub fn note_program(va: u64, what: impl FnOnce() -> String) {
+    if !RUNNING.load(Relaxed) {
+        return;
+    }
+    let mut g = PROGRAMS.lock().unwrap();
+    // (Keyed by the 48-bit address the registers carry: host code sits in the high VA range.)
+    let v = g.get_or_insert_with(Default::default).entry(va & ((1 << 48) - 1)).or_default();
+    if v.len() < 4 {
+        let w = what();
+        if !v.contains(&w) {
+            v.push(w);
+        }
+    }
+}
+
+/// The programs an IB's SET_SH_REG writes point at (pure, given `known`): each consecutive
+/// register pair read as a PGM_LO/PGM_HI address ((lo | (hi & 0xff) << 32) << 8).
+pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let h = words[i];
+        if h >> 30 != 3 {
+            i += 1;
+            continue;
+        }
+        let (op, n) = ((h >> 8) & 0xff, (((h >> 16) & 0x3fff) + 1) as usize);
+        if op == 0x76 {
+            let body = &words[(i + 2).min(words.len())..(i + 1 + n).min(words.len())];
+            for p in body.windows(2) {
+                let va = (u64::from(p[0]) | u64::from(p[1] & 0xff) << 32) << 8;
+                if let Some(w) = known(va)
+                    && !found.iter().any(|(a, _)| *a == va)
+                {
+                    found.push((va, w));
+                }
+            }
+        }
+        i += 1 + n;
+    }
+    found
+}
 
 /// One queue as the watchdog sees it (the queue holds the `Arc`).
 pub(crate) struct Watched {
@@ -239,6 +286,12 @@ pub fn dump_text(st: &Stall) -> String {
     for (seq, w) in &st.recent {
         let state = if *seq <= st.completed { "complete" } else if *seq == st.completed + 1 { "RUNNING (stalled here)" } else { "queued" };
         let _ = writeln!(s, "\nIB seq {seq} ({state}), {} dwords:", w.len());
+        let programs = PROGRAMS.lock().unwrap();
+        let known = |va: u64| programs.as_ref().and_then(|m| m.get(&va)).map(|v| v.join(" / "));
+        for (va, what) in programs_in(w, &known) {
+            let _ = writeln!(s, "  program {va:#x}: {what}");
+        }
+        drop(programs);
         for (i, c) in w.chunks(8).enumerate() {
             let _ = write!(s, "{:06x}:", i * 32);
             for d in c {
@@ -345,6 +398,21 @@ mod tests {
         assert!(!still_stalled((6, 6), 6));
         // Idle from the start.
         assert!(!still_stalled((0, 0), 0));
+    }
+
+
+    #[test]
+    fn a_dump_names_the_programs_its_shader_registers_point_at() {
+        // Rig 921b2aa6-001201's stalled IB: SET_SH_REG COMPUTE_PGM_LO/HI = 01069000 00ffff80.
+        let ib = [0xc0027600u32, 0x20c, 0x0106_9000, 0x00ff_ff80, 0xc0031500, 0x8000, 1, 1, 0x45];
+        let va = (0x0106_9000u64 | 0x80 << 32) << 8;
+        let known = |a: u64| (a == va).then(|| "compute guest 0x308884900".to_string());
+        assert_eq!(programs_in(&ib, &known), [(va, "compute guest 0x308884900".to_string())]);
+        // Other packets and unknown addresses: nothing.
+        assert!(programs_in(&ib, &|_| None).is_empty());
+        assert!(programs_in(&[0xc0004600, 0x407], &known).is_empty());
+        // The registers carry 48 bits: a canonical high host address is found by its low 48.
+        assert_eq!(va, 0xffff_8001_0690_0000u64 & ((1 << 48) - 1));
     }
 
 }

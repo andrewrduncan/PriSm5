@@ -246,6 +246,7 @@ impl NativeBackend {
             code.stats[if lifted_now { 1 } else { 2 }] += 1;
         }
         let placed = self.place(&lifted, access)?;
+        crate::watchdog::note_program(placed.va, || format!("compute guest {:#x}", launch.code_base));
         self.code.lock().unwrap().by_key.insert(key_id, (placed.va, placed.vgprs));
         Ok(placed)
     }
