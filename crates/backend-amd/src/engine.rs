@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod cp;
+mod stream;
 mod movie;
 mod submitted_wait;
 mod host_images;
@@ -671,6 +672,8 @@ impl NativeBackend {
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        let mut previous_acquire = None;
+        let fold = standalone && stream::enabled();
         let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
             if receipts.peek().is_some_and(|(at, _)| *at as usize == index) {
@@ -679,6 +682,12 @@ impl NativeBackend {
                 waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
             }
             let item = items.next_if(|&(at, _)| at as usize == index).map(|(_, seq)| seq);
+            // Register state is already folded by Builder. Only identical acquisitions
+            // adjacent in the work stream may share the first barrier. Even a skipped
+            // node, an event or a CPU-resolved wait terminates the pair.
+            let acquire = if fold && item.is_none() { stream::acquire(list, index) } else { None };
+            if acquire.is_some() && previous_acquire == acquire { continue; }
+            previous_acquire = None;
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
@@ -720,7 +729,7 @@ impl NativeBackend {
                 writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
             }
             match result {
-                Ok(()) => {}
+                Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
                     out.truncate(mark);
                     self.skipped.note(&e);
@@ -1513,6 +1522,10 @@ impl Fnv {
 }
 
 impl Backend for NativeBackend {
+    fn submit_stream(&'static self, queue: QueueId) -> Option<Box<dyn SubmitStream>> {
+        stream::open(self, queue)
+    }
+
     fn caps(&self) -> &Caps {
         &self.caps
     }

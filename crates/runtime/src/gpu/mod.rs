@@ -3769,7 +3769,7 @@ fn walk_worker(q: &'static Queue, name: &str) {
                     pace::started(batch.at.elapsed());
                 }
                 front.begin_submission(batch.index, batch.at);
-                let finished = batch.bufs.iter().all(|&(address, words)| front.run(address, words));
+                let finished = batch.bufs.iter().enumerate().all(|(i, &(address, words))| front.run(address, words, i + 1 < batch.bufs.len()));
                 #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 labelhold::sub_done(&name, batch.index);
                 if !finished {

@@ -139,7 +139,9 @@ impl NativeBackend {
             Op::Wait(wait) if wait.at.compares_memory() => {
                 let bytes = if wait.at.wide { 8 } else { 4 };
                 check_range(wait.at.address, bytes, 4).map_err(error)?;
-                if !mapped(wait.at.address, bytes) {
+                // A resolved comparison emits only a cache barrier. Real ring
+                // polls still pass validate() below and the final VM guard.
+                if !super::stream::enabled() && !mapped(wait.at.address, bytes) {
                     return Err(error("WAIT_REG_MEM address is not resident in the native VM"));
                 }
                 // In-list (walk's Host::in_list_waits): this list's own label write, earlier
@@ -390,6 +392,9 @@ mod tests {
         let wide = [e(Item::LabelWrite { va: 0x4ffc, value: 1 << 32 | 9, wide: true, when: When::EndOfPipe, cpu_visible: false })];
         assert!(matches!(in_list_label(&wide, wait(1), lane), Some(Item::LabelWait { va: 0x5000, reference: 1, .. })));
         assert!(in_list_label(&wide, wait(9), lane).is_none());
+        let resolved = in_list_label(&out, wait(2), lane).unwrap_or(Item::CpBarrier { instruction: false });
+        assert_eq!(resolved.cp_memory_ranges().count(), 0);
+        assert_eq!(in_list_label(&out, wait(1), lane).unwrap().cp_memory_ranges().collect::<Vec<_>>(), [(0x5000, 4)]);
         // Another value: unproved (the CPU tested it; no poll).
         assert!(in_list_label(&out, wait(2), lane).is_none());
         // No write of it in the list (the release was skipped): unproved, never an unbounded poll.

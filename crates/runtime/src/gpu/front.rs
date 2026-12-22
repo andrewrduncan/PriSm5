@@ -122,6 +122,7 @@ struct Guest {
     queue: QueueId,
     backend: &'static dyn Backend,
     last: Option<Ticket>,
+    stream: Option<Box<dyn gpu_backend::SubmitStream>>,
     wait_flag: &'static AtomicBool,
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     submitted_at: std::cell::Cell<Instant>,
@@ -134,6 +135,12 @@ struct Guest {
 }
 
 impl Guest {
+    fn drain(&mut self) {
+        if let Some(ticket) = self.stream.as_mut().and_then(|s| s.drain()) {
+            self.last = Some(ticket);
+        }
+    }
+
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     fn read_command_words(at: u64, words: &mut [u32]) {
         let bytes = std::mem::size_of_val(words);
@@ -177,6 +184,8 @@ impl super::shaders::RegRead for View<'_> {
 }
 
 impl Host for Guest {
+    fn stream_batches(&self) -> bool { self.stream.is_some() }
+    fn feed(&self, age: Duration) -> bool { self.stream.as_ref().is_some_and(|s| s.feed(age)) }
     fn entering(&self, _r: Range) {
         // Metal's submitted resources share the guest mapping. Indirect
         // command buffers already wait for outstanding writes in pending().
@@ -338,6 +347,10 @@ impl Host for Guest {
                 backend_metal::metal::trace_label(Instant::now(), self.queue, address, format_args!("front end sealed"));
             }
         }
+        if self.stream.as_mut().is_some_and(|s| s.defer(&list)) {
+            return Some(list.recycle());
+        }
+        self.drain();
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         #[cfg(all(target_os = "macos", feature = "metal-native"))]
         let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
@@ -394,7 +407,9 @@ pub struct Front {
 impl Front {
     pub fn new(name: &str, wait_flag: &'static AtomicBool) -> Self {
         let builder = Builder::new(cp::CTX_DWORDS, cp::SH_DWORDS, cp::UC_DWORDS, cp::context_defaults());
-        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag,
+        let queue = QueueId(cp::eop_source(name));
+        let backend = super::backend::active();
+        let guest = Guest { name: name.into(), queue, backend, stream: backend.submit_stream(queue), last: None, wait_flag,
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
             submitted_at: std::cell::Cell::new(Instant::now()),
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
@@ -421,13 +436,17 @@ impl Front {
 
     /// Walks a submitted command buffer to its end, waiting where the queue has to. False: the
     /// process is shutting down.
-    pub fn run(&mut self, address: u64, words: u32) -> bool {
+    pub fn run(&mut self, address: u64, words: u32, more: bool) -> bool {
         self.walk.enter(&self.guest, address, words);
         // What it waits for after which list, since when, and how often the walk looked.
         let mut waiting: Option<((Stop, Option<Ticket>), Instant, u32)> = None;
         let mut said = false;
         loop {
-            let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else {
+            let step = self.walk.run_buffer(&mut self.guest, more);
+            if !more || matches!(step, Walked::Stopped(_)) || super::shutting_down() {
+                self.guest.drain();
+            }
+            let Walked::Stopped(stop) = step else {
                 #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
