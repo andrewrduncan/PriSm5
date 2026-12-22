@@ -14,7 +14,10 @@
 //! drawn at tessellation factor 1 (a quad as two triangles, a triangle as itself), its vertex
 //! index giving the patch and the corner. The pass's parameters reach both stages in user
 //! SGPRs after the program's own ([`Tess::param_sgpr`]): HS first patch, patches, the index
-//! buffer's address (low, high) and the base vertex; DS the first patch.
+//! buffer's address (low, high) and the base vertex; DS the first patch and the factor ring's
+//! address. The tessellator discards a patch with an outer factor that is not above zero (how
+//! hull programs cull; such a patch's outputs may never have been written): the domain pass reads
+//! its patch's outer factors and gives a discarded one three times the same corner.
 
 /// The merged LS-HS program as a compute stage.
 pub const MODE_HS: u32 = 1;
@@ -29,6 +32,8 @@ pub const DOMAIN_QUAD: u32 = 2;
 /// Parameter SGPRs of a pass (after the program's user SGPRs).
 pub const HS_PARAMS: u32 = 5;
 pub const DS_PARAMS: u32 = 1;
+/// The factor ring's address (low, high), after [`DS_PARAMS`] where [`Tess::cull`] is set.
+pub const DS_CULL_PARAMS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Tess {
@@ -49,6 +54,8 @@ pub struct Tess {
     pub tf_bytes: u32,
     /// Triangles wound counter-clockwise (VGT_TF_PARAM.TOPOLOGY 3) rather than clockwise.
     pub ccw: bool,
+    /// Domain pass: patches the hull stage discarded are left out (the ring's address is known).
+    pub cull: bool,
 }
 
 impl Tess {
@@ -63,6 +70,7 @@ impl Tess {
             | (self.slot_log2 as u64 & 0x1F) << 34
             | ((self.tf_bytes / 4) as u64 & 0xF) << 39
             | (self.ccw as u64) << 43
+            | (self.cull as u64) << 44
     }
 
     pub fn unpack(v: u64) -> Option<Tess> {
@@ -77,8 +85,22 @@ impl Tess {
             slot_log2: ((v >> 34) & 0x1F) as u32,
             tf_bytes: ((v >> 39) & 0xF) as u32 * 4,
             ccw: (v >> 43) & 1 != 0,
+            cull: (v >> 44) & 1 != 0,
         };
         (matches!(t.mode, MODE_HS | MODE_DS) && t.ppt > 0 && t.in_cp > 0 && t.out_cp > 0).then_some(t)
+    }
+
+    /// SGPRs the pass's parameters take.
+    pub fn params(&self) -> u32 {
+        match self.mode {
+            MODE_HS => HS_PARAMS,
+            _ => DS_PARAMS + if self.cull { DS_CULL_PARAMS } else { 0 },
+        }
+    }
+
+    /// Outer factors of a patch, the first ones of its record in the factor ring.
+    pub fn outer_factors(&self) -> u32 {
+        if self.domain == DOMAIN_TRI { 3 } else { 4 }
     }
 
     /// Vertices drawn per patch at factor 1: a triangle's three, a quad's two triangles.
@@ -115,10 +137,11 @@ mod tests {
 
     #[test]
     fn pack_round_trip() {
-        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true };
+        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false };
         assert_eq!(Tess::unpack(t.pack()), Some(t));
-        let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, ..t };
+        let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, cull: true, ..t };
         assert_eq!(Tess::unpack(d.pack()), Some(d));
+        assert_eq!((t.params(), d.params(), Tess { cull: false, ..d }.params()), (5, 3, 1));
         assert_eq!(Tess::unpack(0), None);
     }
 

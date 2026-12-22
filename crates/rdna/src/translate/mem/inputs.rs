@@ -473,6 +473,40 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let kv = tr.u(t.verts_per_patch());
     let pi = e(tr.b.u_div(u, None, vid, kv))?;
     let c = e(tr.b.u_mod(u, None, vid, kv))?;
+    // (A patch the hull stage discarded: all its vertices at one corner, triangles without area.)
+    let c = if t.cull {
+        let lo = tr.sreg(t.param_sgpr + 1)?;
+        let hi = tr.sreg(t.param_sgpr + 2)?;
+        let u64t = tr.t.u64;
+        let base = access::u64_of(tr, lo, hi)?;
+        let kb = tr.u(t.tf_bytes);
+        let off = e(tr.b.i_mul(u, None, pi, kb))?;
+        let off = e(tr.b.u_convert(u64t, None, off))?;
+        let rec = e(tr.b.i_add(u64t, None, base, off))?;
+        let zero = tr.f(0.0);
+        let mut kept: Option<Word> = None;
+        for k in 0..t.outer_factors() {
+            let ko = tr.u64c(4 * k as u64);
+            let a = e(tr.b.i_add(u64t, None, rec, ko))?;
+            let (ptr, _) = global::guest_ptr(tr, a, u)?;
+            let (ma, ops) = access::aligned(4);
+            let w = e(tr.b.load(u, None, ptr, ma, ops))?;
+            let w = e(tr.b.bitcast(f, None, w))?;
+            // (Ordered: a NaN discards too.)
+            let on = e(tr.b.f_ord_greater_than(b, None, w, zero))?;
+            kept = Some(match kept {
+                Some(p) => e(tr.b.logical_and(b, None, p, on))?,
+                None => on,
+            });
+        }
+        let z = tr.u(0);
+        match kept {
+            Some(k) => e(tr.b.select(u, None, k, c, z))?,
+            None => c,
+        }
+    } else {
+        c
+    };
     let corners = t.corners();
     let (mut cu, mut cv) = (tr.f(corners[0].0), tr.f(corners[0].1));
     for (k, &(x, y)) in corners.iter().enumerate().skip(1) {

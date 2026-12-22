@@ -4950,9 +4950,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
     // (A hull pass reads its indexed draw's index buffer through the guest page table:
-    // `tess_hs_inputs`.)
-    let hs_indexed = tess::Tess::unpack(spec.tess).is_some_and(|t| t.mode == tess::MODE_HS && matches!(t.index_size, 2 | 4));
-    let guest_access = guest_access(code, plan) || hs_indexed;
+    // `tess_hs_inputs`; a domain pass its patches' factors: `tess_ds_inputs`.)
+    let tess_reads = tess::Tess::unpack(spec.tess).is_some_and(|t| if t.mode == tess::MODE_HS { matches!(t.index_size, 2 | 4) } else { t.cull });
+    let guest_access = guest_access(code, plan) || tess_reads;
     if spec.addresses || guest_access {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
@@ -11327,6 +11327,44 @@ pub(crate) mod tests {
             n
         };
         assert_eq!((has_layer(0x2020 | PS_LAYER), has_layer(0x2020), has_layer(0x20 | PS_LAYER)), (1, 0, 0));
+    }
+
+    /// The passes of a tessellated draw: the hull pass reads the draw's indices, the domain pass
+    /// its patches' outer factors where it leaves out the discarded ones, four comparisons with
+    /// zero for a quad and three for a triangle.
+    #[test]
+    fn tessellation_passes_translate() {
+        use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS, MODE_HS};
+        let base = Tess { ppt: 4, in_cp: 4, out_cp: 1, domain: DOMAIN_QUAD, slot_log2: 15, tf_bytes: 24, param_sgpr: 12, ..Default::default() };
+        let run = |words: &[u32], stage: Stage, t: Tess| {
+            let code = crate::decode_program(words).unwrap();
+            let users = (t.param_sgpr - 8 + t.params()) as u16;
+            let plan = crate::analysis::analyze(&code, users, 8);
+            let mut spec = cs_spec([if stage == Stage::Vertex { 1 } else { t.threads(64) }, 1, 1]);
+            spec.stage = stage;
+            spec.wave64 = true;
+            spec.user_sgprs = users;
+            spec.user_base = 8;
+            spec.tess = t.pack();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut above_zero) = (5, 0);
+            while k < out.spirv.len() {
+                // OpFOrdGreaterThan
+                above_zero += (out.spirv[k] & 0xFFFF == 186) as u32;
+                k += (out.spirv[k] >> 16) as usize;
+            }
+            above_zero
+        };
+        // exp pos0 v5, v6, v5, v6 done; s_endpgm
+        let domain = [0xF800_08CF, 0x0605_0605, 0xBF81_0000];
+        let ds = Tess { mode: MODE_DS, ..base };
+        assert_eq!(run(&domain, Stage::Vertex, ds), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, ..ds }), 4);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, domain: DOMAIN_TRI, tf_bytes: 16, ..ds }), 3);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, ..base });
+        }
     }
 
     #[test]
