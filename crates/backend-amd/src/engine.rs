@@ -279,6 +279,11 @@ pub struct NativeBackend {
 /// Standalone CPU time by node kind (count, total), printed with the skip table.
 static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
 
+thread_local! {
+    /// The T# bases a dispatch's last "shadowed" refusal named (its table fallback's retry).
+    static SHADOWED_BASES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn time(kind: &'static str, d: Duration) {
     let mut t = TIMES.lock().unwrap();
     let e = t.entry(kind).or_insert((0, Duration::ZERO));
@@ -582,6 +587,8 @@ impl NativeBackend {
         // A view whose bytes are newest in a written native shadow reads that shadow (the image
         // table path), before any cached in-place program is reused.
         if let Some(i) = images.iter().position(|w| w.as_ref().is_some_and(|w| reenc::shadowed(reenc::tsharp_base(w)))) {
+            let bases = images.iter().flatten().map(|w| reenc::tsharp_base(w)).filter(|&b| reenc::shadowed(b)).collect();
+            SHADOWED_BASES.with(|s| *s.borrow_mut() = bases);
             return Err(format!("T# {i} requires a nontrivial host image layout (shadowed by a written native shadow)"));
         }
         if host == NativeGfx::Gfx11 && reenc::native_owned() {
@@ -801,11 +808,26 @@ impl NativeBackend {
                                 let t0 = Instant::now();
                                 let item = self.table_dispatch(list, index);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
-                                let (item, table_access) = item.map_err(|t| format!("{e}; image table: {t}"))?;
-                                access.add(&table_access);
-                                out.push(entry(item));
-                                self.dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(());
+                                match item {
+                                    Ok((item, table_access)) => {
+                                        access.add(&table_access);
+                                        out.push(entry(item));
+                                        self.dispatches.fetch_add(1, Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                    // Only a written shadow kept it off the in-place path, and the
+                                    // table cannot take it: that shadow's writers finish and it goes
+                                    // back to the guest's bytes; then the in-place program reads them.
+                                    Err(t) if e.contains("shadowed by a written native shadow") => {
+                                        let t0 = Instant::now();
+                                        let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+                                        self.table_flush_shadowed(&bases);
+                                        let again = self.dispatch_program(list, index, &mut None);
+                                        time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
+                                        again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
+                                    }
+                                    Err(t) => return Err(format!("{e}; image table: {t}")),
+                                }
                             }
                             Err(e) => return Err(e),
                         }

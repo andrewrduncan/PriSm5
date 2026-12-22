@@ -766,6 +766,18 @@ impl NativeBackend {
         self.table_make_current_all(&writes);
     }
 
+    /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
+    /// writing them finish (a shadow this list writes stays: its readers keep refusing).
+    pub(super) fn table_flush_shadowed(&self, bases: &[u64]) {
+        let mut ranges: Vec<(u64, u64)> = bases.iter().flat_map(|&b| reenc::shadowed_ranges(b)).collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        for &(start, end) in &ranges {
+            self.table_wait_shadow_writers(start, end, None);
+        }
+        self.table_make_current_all(&ranges);
+    }
+
     /// Waits for earlier lists that write a shadow (other than `mine`) over `[start, end)`,
     /// then retires them.
     fn table_wait_shadow_writers(&self, start: u64, end: u64, mine: Option<&Arc<NativeImage>>) {

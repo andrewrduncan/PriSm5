@@ -716,6 +716,7 @@ impl NativeBackend {
     }
 
     fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
+        let plain_call = gfx12_access.is_none();
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -913,6 +914,18 @@ impl NativeBackend {
             r => r,
         };
         if shadowed {
+            if result.is_err() && plain_call {
+                // The table cannot take it: the written shadows go back to the guest's bytes
+                // (their writers finish first) and the in-place stage reads them.
+                let bases: Vec<u64> = resources.iter().zip(&descriptors)
+                    .filter(|(r, _)| r.kind == ResKind::Image)
+                    .filter_map(|(_, d)| d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()))
+                    .map(|w| rdna::reenc::tsharp_base(&w)).filter(|&b| rdna::reenc::shadowed(b)).collect();
+                self.table_flush_shadowed(&bases);
+                if !bases.iter().any(|&b| rdna::reenc::shadowed(b)) {
+                    return self.gfx_stage(stage, (lo, rsrc, user_at), wave, sh, read, None);
+                }
+            }
             return result.map(|s| (stage_writes, s));
         }
         let mut stages = self.graphics.stages.lock().unwrap();
