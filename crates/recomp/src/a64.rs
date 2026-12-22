@@ -1394,6 +1394,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs Apple's clang and otool: runs on macOS (CI's macOS job)")]
     fn data_processing() {
         let mut a = Asm::new();
         let mut s = String::new();
@@ -1476,6 +1477,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs Apple's clang and otool: runs on macOS (CI's macOS job)")]
     fn memory_and_branches() {
         let mut a = Asm::new();
         let mut s = String::new();
@@ -1542,6 +1544,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs Apple's clang and otool: runs on macOS (CI's macOS job)")]
     fn vector() {
         let mut a = Asm::new();
         let mut s = String::new();
@@ -1720,6 +1723,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "needs Apple's clang and otool: runs on macOS (CI's macOS job)")]
     fn labels() {
         let mut a = Asm::new();
         let top = a.new_bound();
