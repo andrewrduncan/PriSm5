@@ -1170,8 +1170,17 @@ const CLEARS_KEPT: usize = 16384;
 /// Clears by source line: [calls, pages].
 static CLEAR_SITES: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
 
+/// `DS_PT_CLEARS=1` (a diagnosis): clears are kept with who asked for them, two locks a clear.
+fn clears_noted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_CLEARS").is_ok_and(|v| v == "1"))
+}
+
 #[track_caller]
 fn note_clear(first: u64, n: u64) {
+    if !clears_noted() {
+        return;
+    }
     let at = std::panic::Location::caller();
     let flip = super::FRAMES.load(Ordering::Relaxed);
     {
@@ -1198,6 +1207,9 @@ static MET: Mutex<(u64, Vec<(String, u64)>, u64, u64)> = Mutex::new((0, Vec::new
 
 /// Page-in met a listed, valid window over missed guest page `guest`.
 pub(super) fn note_window_met(guest: u64) {
+    if !clears_noted() {
+        return;
+    }
     if !(PT_BASE..PT_END).contains(&guest) {
         return;
     }
@@ -1234,6 +1246,9 @@ pub(super) fn note_window_met(guest: u64) {
 
 /// The status line's clear causes (`note_clear`, `note_window_met`).
 pub fn clears_line() -> String {
+    if !clears_noted() {
+        return String::new();
+    }
     let sites: Vec<String> = CLEAR_SITES.lock().iter().map(|(at, calls, pages)| format!("{}:{} {calls}x/{pages}p", at.file().rsplit('/').next().unwrap_or(""), at.line())).collect();
     let m = MET.lock();
     let by: Vec<String> = m.1.iter().map(|(k, n)| format!("{k} {n}")).collect();

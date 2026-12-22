@@ -2515,38 +2515,66 @@ pub(super) fn import_missed(a: u64) -> Missed {
 /// a valid import window there is mapped into the table again (its entries may have been
 /// cleared). Returns the bytes imported, the windows mapped again, and whether nothing was found.
 pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
+    let window = |a: u64| {
+        // (Mapped with the list held, as `map_imports_into_table` does: a window dropped meanwhile
+        // leaves the list first and has its entries cleared after, so none is left leading into
+        // its freed buffer. R3's review of 2026-12-22.)
+        let listed = spans_read();
+        let (s, e, buf) = listed.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, s.buffer))?;
+        super::pagetable::note_window_met(a);
+        super::pagetable::map(s, e - s, hal::buffer_address(buf));
+        drop(listed);
+        // (Read, by programs no binding of which names it.)
+        note_window_use(s, e);
+        Some((s, e))
+    };
+    let mapping = |a: u64| crate::mem::mapping_read().find(a).map(|v| (v.start, v.end(), missed_unusable(v.kind, v.prot).is_none()));
+    let import = |s: u64, n: u64| {
+        let (_, ws, we) = import_span(s, n)?;
+        note_window_use(ws, we);
+        Some(())
+    };
+    page_in_walk(start, end, window, |p| window_buffer_of(p).is_some(), mapping, import)
+}
+
+/// `page_in_range`'s walk over [start, end): `window` maps the listed window over an address again
+/// and tells its range, `listed` only whether there is one, `mapping` tells the title's mapping
+/// over an address and whether it can be read, `import` imports (address, bytes).
+fn page_in_walk(
+    start: u64,
+    end: u64,
+    window: impl Fn(u64) -> Option<(u64, u64)>,
+    listed: impl Fn(u64) -> bool,
+    mapping: impl Fn(u64) -> Option<(u64, u64, bool)>,
+    mut import: impl FnMut(u64, u64) -> Option<()>,
+) -> (u64, u64, bool) {
     let (mut bytes, mut remapped, mut found) = (0u64, 0u64, false);
     let mut a = start;
     while a < end {
-        if let Some((s, e, _, buf, _)) = window_buffer_of(a) {
-            super::pagetable::note_window_met(a);
-            super::pagetable::map(s, e - s, hal::buffer_address(buf));
-            // (Read, by programs no binding of which names it.)
-            note_window_use(s, e);
+        if let Some((_, e)) = window(a) {
             remapped += 1;
             found = true;
             a = e.max(a + 0x1000);
             continue;
         }
-        let Some((vs, ve, unusable)) = crate::mem::mapping_read().find(a).map(|v| (v.start, v.end(), missed_unusable(v.kind, v.prot))) else {
+        let Some((vs, ve, usable)) = mapping(a) else {
             a = (a + 0x1000) & !0xFFF;
             continue;
         };
         let seg_end = ve.min(end);
-        if unusable.is_none() {
+        if usable {
             // (Up to the next window: one is met there.)
             let mut e = seg_end;
             let mut p = a + 0x1000;
             while p < seg_end {
-                if window_buffer_of(p).is_some() {
+                if listed(p) {
                     e = p;
                     break;
                 }
                 p += 0x1_0000;
             }
             let s = a.max(vs) & !0xFFF;
-            if let Some((_, ws, we)) = (e > s).then(|| import_span(s, e - s)).flatten() {
-                note_window_use(ws, we);
+            if e > s && import(s, e - s).is_some() {
                 bytes += e - s;
                 found = true;
             }
@@ -2556,6 +2584,34 @@ pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
         }
     }
     (bytes, remapped, !found)
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_region_is_paged_in_part_by_part() {
+    let run = |windows: &[(u64, u64)], maps: &[(u64, u64, bool)], fails: bool| {
+        let at = |a: u64| windows.iter().copied().find(|w| w.0 <= a && a < w.1);
+        let mut got = Vec::new();
+        let r = page_in_walk(0x10_0000, 0x14_0000, at, |a| at(a).is_some(), |a| maps.iter().copied().find(|m| m.0 <= a && a < m.1), |s, n| {
+            got.push((s, n));
+            (!fails).then_some(())
+        });
+        (r, got)
+    };
+    // Nothing mapped there, and memory without access: nothing to import.
+    assert_eq!(run(&[], &[], false), ((0, 0, true), vec![]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, false)], false), ((0, 0, true), vec![]));
+    // A mapping reaching past both ends: the region's part alone.
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], false), ((0x4_0000, 0, false), vec![(0x10_0000, 0x4_0000)]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], true), ((0, 0, true), vec![(0x10_0000, 0x4_0000)]), "a failed import");
+    // Two mappings with a gap between them.
+    let two = [(0x10_0000, 0x11_0000, true), (0x13_0000, 0x15_0000, true)];
+    assert_eq!(run(&[], &two, false), ((0x2_0000, 0, false), vec![(0x10_0000, 0x1_0000), (0x13_0000, 0x1_0000)]));
+    // A window over the middle or over all of it is mapped again, never imported twice.
+    let (r, got) = run(&[(0x12_1000, 0x13_0000)], &[(0x0, 0x20_0000, true)], false);
+    assert_eq!((r.1, r.2), (1, false));
+    assert_eq!(got, [(0x10_0000, 0x2_1000), (0x13_0000, 0x1_0000)]);
+    assert_eq!(run(&[(0x0, 0x20_0000)], &[], false), ((0, 1, false), vec![]));
 }
 
 /// Maps every import window into the guest page table (when it is made).
