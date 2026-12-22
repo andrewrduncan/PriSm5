@@ -845,6 +845,14 @@ impl NativeBackend {
                                         self.dispatches.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
                                     }
+                                    // Both GFX12 lowering paths use the same scalar-offset proof.
+                                    // A write-back can change image bytes, but cannot change the
+                                    // scalar instructions that failed that proof.
+                                    Err(t) if self.gfx.is_gfx12()
+                                        && t.ends_with("guest scalar buffer layout is unproved (unaligned or register offset)") =>
+                                    {
+                                        return Err(format!("{e}; image table: {t}"));
+                                    }
                                     // Only a written shadow kept it off the in-place path, and the
                                     // table cannot take it: that shadow's writers finish and it goes
                                     // back to the guest's bytes; then the in-place program reads them.
