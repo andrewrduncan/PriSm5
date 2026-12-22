@@ -5003,7 +5003,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !spec.ngg_mesh { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -5017,7 +5017,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
     // as values, a geometry half counting its output with ballots (GT7's text), runs in real
     // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
-    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64) && !one_wave && !exact_waves && needs_masks();
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64 && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
     let real_waves = (masked_waves && masked_waves_why.is_none())
@@ -11341,6 +11341,11 @@ pub(crate) mod tests {
         assert!(asks_wave_subgroups(&out.spirv), "real waves: subgroups of 64 asked for");
         // Without subgroups of 64: as before.
         spec.wave_sg64 = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
+        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
+        spec.wave_sg64 = true;
+        spec.fused_back = 0;
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(!asks_wave_subgroups(&out.spirv));
     }
