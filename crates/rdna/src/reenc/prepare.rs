@@ -352,24 +352,30 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12Instance
     Ok(output)
 }
 
-// Facts that hold for every vertex on every path to this instruction.
-// A partial mask can consume known inputs but cannot initialize an entry
-// VGPR for the whole wave. Only an intact saved EXEC can restore the mask.
+// Each bit means every vertex in that set has the VGPR defined on
+// every incoming path. An empty set satisfies all bits. Both sets are
+// relative to the original vertex EXEC, never the whole hardware wave.
 #[derive(Clone, Copy)]
 struct VertexFacts {
-    defined: u16,
+    active: u16,
+    inactive: u16,
     m0_defined: bool,
     full: bool,
     saved: Option<u16>,
+    // One inner EXEC snapshot. It is a subset of the vertex mask, never
+    // sufficient to initialize an entry VGPR or authorize an export.
+    inner: Option<u16>,
 }
 
 impl VertexFacts {
     fn join(self, other: Self) -> Self {
         Self {
-            defined: self.defined & other.defined,
+            active: self.active & other.active,
+            inactive: self.inactive & other.inactive,
             m0_defined: self.m0_defined && other.m0_defined,
             full: self.full && other.full,
             saved: self.saved.filter(|&r| other.saved == Some(r)),
+            inner: self.inner.filter(|&r| other.inner == Some(r)),
         }
     }
 }
@@ -379,8 +385,9 @@ impl VertexFacts {
 fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> Result<(), Refusal> {
     use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
     let mut fallthrough = Some(VertexFacts {
-        defined: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
-        m0_defined: false, full: true, saved: None,
+        inactive: u16::MAX,
+        active: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
+        m0_defined: false, full: true, saved: None, inner: None,
     });
     let mut joins = std::collections::BTreeMap::<u32, VertexFacts>::new();
     let mut exporting = false;
@@ -399,22 +406,39 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             {
                 return Err(Refusal(format!("{:#x}: unproved control flow in GFX12 passthrough body: {name}", i.pc)));
             }
-            joins.entry(target).and_modify(|prior| *prior = prior.join(facts)).or_insert(facts);
+            // On the zero edge no active vertex can miss a definition
+            // skipped by this branch. The inactive group is unchanged.
+            let mut taken = facts;
+            if name == "s_cbranch_execz" {
+                taken.active = u16::MAX;
+            } else if name == "s_cbranch_execnz" {
+                facts.active = u16::MAX;
+            }
+            joins.entry(target).and_modify(|prior| *prior = prior.join(taken)).or_insert(taken);
             fallthrough = (name != "s_branch").then_some(facts);
             continue;
         }
         let mov = i.enc == Enc::Sop1 && name == "s_mov_b64";
         let from_saved = facts.saved == Some(i.ssrc0());
         let restore = mov && i.sdst() == OP_EXEC_LO && from_saved;
+        let inner_restore = mov && i.sdst() == OP_EXEC_LO && facts.inner == Some(i.ssrc0());
+        let pair = i.sdst() <= crate::OP_VCC_LO && i.sdst() % 2 == 0;
+        // AND_SAVEEXEC stores the old mask before intersecting it. A
+        // nested save must leave the full snapshot intact for later export.
+        let save_and = i.enc == Enc::Sop1 && name == "s_and_saveexec_b64" && pair
+            && (facts.full || facts.saved.is_some_and(|r| r != i.sdst()));
+        let intersect = i.enc == Enc::Sop2 && name == "s_and_b64" && i.sdst() == OP_EXEC_LO
+            && (i.ssrc0() == OP_EXEC_LO || i.ssrc1() == OP_EXEC_LO);
         let complement = i.enc == Enc::Sop2 && name == "s_andn2_b64" && i.sdst() == OP_EXEC_LO
             && from_saved && i.ssrc1() == OP_EXEC_LO;
         let narrow = name.starts_with("v_cmpx") && matches!(i.enc, Enc::Vopc | Enc::Vop3);
+        let restrict = narrow || save_and || intersect || complement || inner_restore;
         let writes_exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1);
         if crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
             || name.contains("setreg") || name.contains("movrel")
             || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
-            || i.ext != Ext::None || (writes_exec && !restore && !complement && !narrow)
-            || (exporting && (writes_exec || narrow)) || (narrow && facts.saved.is_none())
+            || i.ext != Ext::None || (writes_exec && !restore && !restrict)
+            || (exporting && (writes_exec || restrict)) || (restrict && !save_and && facts.saved.is_none())
         {
             let modifier = match i.ext {
                 Ext::None => "",
@@ -435,16 +459,21 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         if facts.saved.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
             facts.saved = None;
         }
+        if facts.inner.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
+            facts.inner = None;
+        }
+        if save_and {
+            if facts.full {
+                facts.saved = Some(i.sdst());
+            } else {
+                facts.inner = Some(i.sdst());
+            }
+        }
         // Programs can move the snapshot through VCC between two guarded
         // regions. Follow only exact pair copies. The old copy is forgotten
         // and any subsequent write to either half invalidates the new one.
-        if mov && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO)
-            && i.sdst() <= crate::OP_VCC_LO && i.sdst() % 2 == 0
-        {
+        if mov && pair && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO) {
             facts.saved = Some(i.sdst());
-        }
-        if narrow || complement || restore {
-            facts.full = restore;
         }
         // EXP has no M0 operand. The shared conservative scalar-read helper
         // covers explicit M0 sources as well as DS and other implicit users.
@@ -462,20 +491,48 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             // The guest VOP2 add writes the complete dword; the host
             // spelling is v_add_nc_u32. Extensions were refused above.
             || i.enc == Enc::Vop2 && name == "v_add_u32"
-            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
+            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_mul_lo_u32"
                 | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
-        let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
+        // Ordinary dword loads define their destination tuple. Keep
+        // partial-width and fault-status returns out of this proof.
+        let global = i.enc == Enc::Global && crate::bits(i.w1, 23, 1) == 0
+            && matches!(name, "global_load_dword" | "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4");
+        let definite_write = full_valu_write || global || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
             && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
                 | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
             && crate::bits(i.w1, 23, 1) == 0;
         for v in 0..9 {
-            let (read, write) = crate::wavered::vgpr_rw(i, v);
-            if read && facts.defined & (1 << v) == 0 {
+            // Disabled export components often encode v0 as padding.
+            // Compressed exports keep the conservative packed-source check.
+            let (read, write) = if i.enc == Enc::Exp && !i.exp_compr() {
+                ((0..4).any(|k| i.exp_en() & (1 << k) != 0 && i.exp_src(k) == v), false)
+            } else {
+                crate::wavered::vgpr_rw(i, v)
+            };
+            if read && facts.active & (1 << v) == 0 {
                 return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
             }
-            if facts.full && write && definite_write {
-                facts.defined |= 1 << v;
+            if write && definite_write {
+                facts.active |= 1 << v;
             }
+        }
+        // Read operands under the old mask before applying a compare.
+        if restore {
+            facts.active &= facts.inactive;
+            facts.inactive = u16::MAX;
+        } else if complement {
+            std::mem::swap(&mut facts.active, &mut facts.inactive);
+        } else if inner_restore {
+            // We know only that the snapshot is a subset. Forget which
+            // group each vertex came from, retaining whole-mask facts.
+            facts.active &= facts.inactive;
+            facts.inactive = facts.active;
+        } else if restrict {
+            // Any formerly active vertex may now join the inactive ones.
+            facts.inactive &= facts.active;
+        }
+        if restrict || restore {
+            facts.full = restore;
         }
         fallthrough = Some(facts);
     }
@@ -1123,6 +1180,93 @@ mod tests {
             let body = crate::decode_words(&a.words()).unwrap();
             assert_eq!(prove_gfx12_passthrough_body(&body, Gfx12InstanceInput::Unused).is_ok(), !clobber);
         }
+    }
+
+    #[test]
+    fn gfx12_vertex_export_reads_only_enabled_uncompressed_sources() {
+        use crate::asm::{Asm, Src::{I, V}};
+        let check = |mask: u32, source| {
+            let mut a = Asm::new();
+            a.vop3("v_mul_lo_u32", 3, &[I(3), V(5)], Default::default());
+            a.raw(&[0xf800_0200 | mask, source]); // exp param0
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(1, 3).unwrap();
+        assert!(check(3, 3).unwrap_err().0.contains("entry v0"));
+        assert!(check(1, 4).unwrap_err().0.contains("entry v4"));
+    }
+
+    #[test]
+    fn gfx12_vertex_global_load_defines_only_its_tuple() {
+        use crate::asm::{Asm, Src::V};
+        for v in [0, 1, 2, 3] {
+            let mut a = Asm::new();
+            a.raw(&[0xdc3c_8000, 0x0022_0005]); // global_load_dwordx3 v[0:2], v5, s[34:35]
+            a.vop1("v_mov_b32", 9, V(v));
+            a.end();
+            let code = crate::decode_words(&a.words()).unwrap();
+            assert_eq!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_ok(), v < 3);
+        }
+    }
+
+    #[test]
+    fn gfx12_vertex_complementary_writes_cover_both_masks_only() {
+        use crate::{OP_EXEC_LO, asm::{Asm, Src::{Code, I, S, V}}};
+        let check = |branch, dst, narrow: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b64", 12, Code(OP_EXEC_LO));
+            a.vopc("v_cmpx_lg_u32", I(4), 5);
+            a.vop1("v_mov_b32", 4, V(5));
+            a.sop2("s_andn2_b64", OP_EXEC_LO, S(12), Code(OP_EXEC_LO));
+            a.sopp(branch, if narrow { 2 } else { 1 });
+            if narrow {
+                a.vopc("v_cmpx_eq_u32", I(1), 5);
+            }
+            a.vop1("v_mov_b32", dst, V(5));
+            a.sop1("s_mov_b64", OP_EXEC_LO, S(12));
+            a.vop1("v_mov_b32", 9, V(4));
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check("s_cbranch_execz", 4, false).unwrap();
+        assert!(check("s_cbranch_execz", 3, false).is_err());
+        assert!(check("s_cbranch_scc0", 4, false).is_err());
+        assert!(check("s_cbranch_execnz", 4, false).is_err());
+        assert!(check("s_cbranch_execz", 4, true).is_err());
+    }
+
+    #[test]
+    fn gfx12_nested_and_saveexec_needs_both_intact_masks() {
+        use crate::{OP_EXEC_LO, OP_VCC_LO, asm::{Asm, Src::{Code, I, S, V}}};
+        let check = |clobber: Option<u16>, restore: bool, read_inner: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_and_saveexec_b64", 48, S(28));
+            a.sopp("s_cbranch_execz", 4 + u16::from(clobber.is_some()));
+            a.sop1("s_and_saveexec_b64", OP_VCC_LO, Code(OP_VCC_LO));
+            a.sopp("s_cbranch_execz", 1);
+            a.vop1("v_mov_b32", 1, V(5));
+            if let Some(r) = clobber {
+                a.sop1("s_mov_b32", r, I(0));
+            }
+            a.sop1("s_mov_b64", OP_EXEC_LO, Code(OP_VCC_LO));
+            a.sop2("s_andn2_b64", OP_EXEC_LO, S(48), Code(OP_EXEC_LO));
+            a.sop2("s_and_b64", OP_EXEC_LO, S(28), Code(OP_EXEC_LO));
+            if restore {
+                a.sop1("s_mov_b64", OP_EXEC_LO, S(48));
+            }
+            if read_inner {
+                a.vop1("v_mov_b32", 9, V(1));
+            }
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(None, true, false).unwrap();
+        for r in [48, 49, OP_VCC_LO, OP_VCC_LO + 1] {
+            assert!(check(Some(r), true, false).is_err());
+        }
+        assert!(check(None, false, false).is_err());
+        assert!(check(None, true, true).unwrap_err().0.contains("entry v1"));
     }
 
     #[test]
