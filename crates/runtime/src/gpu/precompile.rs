@@ -2214,10 +2214,11 @@ pub fn status() -> String {
     }
     let diffs: Vec<String> = DIFF_NAMES.iter().enumerate().filter(|(k, _)| s[DIFF + k] > 0).map(|(k, n)| format!("{n} {}", s[DIFF + k])).collect();
     let m: Vec<u64> = MODIFIER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let deferred = super::exec::DEFERRED_LOD_PRECOMPILES.load(Ordering::Relaxed);
     let d: Vec<u64> = DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let made = if super::tune::precompile() >= 2 {
         format!(
-            "; made from objects ({} of them done, {} waiting, {} guessed in a module's image): {} pipelines ({:.1} s), {} present already, {} objects with no spec to make, {} failed, {} raised for a waiting thread",
+            "; made from objects ({} of them done, {} waiting, {} guessed in a module's image): {} pipelines ({:.1} s), {} present already, {} objects with no spec to make, {} failed, {} raised for a waiting thread{deferred_note}",
             d[5],
             {
                 let q = QUEUE.lock();
@@ -2226,10 +2227,11 @@ pub fn status() -> String {
             MODULE_GUESSES.load(Ordering::Relaxed),
             d[0],
             d[1] as f64 / 1e9,
-            d[2],
+            d[2].saturating_sub(deferred),
             d[3],
             d[4],
-            BOOSTS.load(Ordering::Relaxed)
+            BOOSTS.load(Ordering::Relaxed),
+            deferred_note = if deferred == 0 { String::new() } else { format!("; {deferred} optional LOD precompiles deferred") }
         )
     } else {
         String::new()
