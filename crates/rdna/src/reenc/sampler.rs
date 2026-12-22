@@ -46,7 +46,17 @@ pub fn plain_sampler_uses(
             return Err(Refusal(format!("{:#x}: S# is not a single provable sampler", i.pc)));
         }
         let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
-            return Err(Refusal(format!("{:#x}: S# has no valid descriptor snapshot", i.pc)));
+            let kinds: Vec<&str> = r.dwords.iter().map(|p| match p {
+                crate::analysis::Prov::Unknown => "unknown",
+                crate::analysis::Prov::User(_) => "user",
+                crate::analysis::Prov::Const(_) => "const",
+                crate::analysis::Prov::Mem(..) => "mem",
+                crate::analysis::Prov::PtrLo(..) | crate::analysis::Prov::PtrHi(..) => "ptr",
+                crate::analysis::Prov::Table(..) => "table",
+                crate::analysis::Prov::Expr(_) => "expr",
+                crate::analysis::Prov::Record(_) => "record",
+            }).collect();
+            return Err(Refusal(format!("{:#x}: S# has no valid descriptor snapshot (words: {})", i.pc, kinds.join(" "))));
         };
         if words[2] & ((1 << 28) | (1 << 30)) != 0 {
             return Err(Refusal(format!("{:#x}: sampler preclamp or PRT blend needs host semantics", i.pc)));

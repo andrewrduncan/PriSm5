@@ -1252,7 +1252,50 @@ fn word(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Prov, user: &[u32], code_b
         }
         Prov::PtrLo(q, b) => Some(ptr(read, q, user, code_base)?.checked_add(*b as u64)? as u32),
         Prov::PtrHi(q, b) => Some((ptr(read, q, user, code_base)?.checked_add(*b as u64)? >> 32) as u32),
+        // A dword the shader computes from draw-time dwords (s_or of flags, a select, a load at
+        // a computed offset): evaluated here from the same tracked reads.
+        Prov::Expr(e) => e.eval(&mut WordEnv { read, user, code_base }),
         _ => None,
+    }
+}
+
+/// `word`'s sources for an `Expr` evaluation.
+struct WordEnv<'r, 'u> {
+    read: &'r mut dyn FnMut(u64) -> Option<u32>,
+    user: &'u [u32],
+    code_base: u64,
+}
+
+impl<'a> rdna::analysis::ExprEnv<'a> for WordEnv<'_, '_> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        word(self.read, p, self.user, self.code_base)
+    }
+
+    fn load(&mut self, q: &'a Ptr, offset: u32) -> Option<u32> {
+        let va = ptr(self.read, q, self.user, self.code_base)?.checked_add(u64::from(offset))?;
+        (self.read)(va & !3)
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    use rdna::analysis::{BinOp, Expr, Shared};
+
+    #[test]
+    fn a_computed_descriptor_word_is_evaluated_from_its_sources() {
+        // user[0] | (mem[user[2..4] + 8] & 0xff00)
+        let mem = Prov::Mem(Ptr::User(2), 8);
+        let e = Expr::Bin(BinOp::Or, Shared::new(Expr::Leaf(Prov::User(0))),
+            Shared::new(Expr::Bin(BinOp::And, Shared::new(Expr::Leaf(mem)), Shared::new(Expr::Leaf(Prov::Const(0xff00))))));
+        let user = [0x11, 0, 0x1000, 0];
+        let mut reads = Vec::new();
+        let mut read = |va: u64| { reads.push(va); (va == 0x1008).then_some(0xabcd) };
+        assert_eq!(word(&mut read, &Prov::Expr(Shared::new(e)), &user, 0), Some(0xab11));
+        assert_eq!(reads, vec![0x1008]);
+        // An unreadable source leaves the word unresolved.
+        let mut none = |_: u64| None;
+        assert_eq!(word(&mut none, &Prov::Expr(Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(2), 0)))), &user, 0), None);
     }
 }
 
