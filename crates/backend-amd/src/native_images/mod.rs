@@ -191,7 +191,26 @@ impl GuestSurface {
         {
             return Err("image copy range or pitch");
         }
+        static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let grouped = match &self.layout {
+            GuestLayout::Planes(planes, _) if *RUNS.get_or_init(||
+                std::env::var("DS_NATIVE_TEXTURE_RUNS").as_deref() == Ok("1")
+            ) => Some((planes, planes.run_elements(element))),
+            _ => None,
+        };
         let rows = |ys: std::ops::Range<u32>| -> Result<(), &'static str> {
+            if let Some((planes, run)) = grouped {
+                for y in ys {
+                    planes.row_runs(mip, layer, y, element, run, |offset, x, bytes| {
+                        if offset.checked_add(bytes).is_none_or(|end| end > size) {
+                            return Err("image element outside guest footprint");
+                        }
+                        copy_element(offset, y as usize * pitch + x, bytes);
+                        Ok(())
+                    })?;
+                }
+                return Ok(());
+            }
             let mut row = Vec::with_capacity(width as usize);
             for y in ys {
                 if let GuestLayout::Planes(planes, _) = &self.layout {
@@ -794,6 +813,98 @@ impl NativeImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_transfer_preserves_offsets_and_padding() {
+        let host = Gfx11Swizzle::from_gb_addr_config(0x343).unwrap();
+        for (sw, equation, levels, block) in [
+            (0, Equation::Guest(4), 5, false),
+            (9, Equation::Guest(4), 5, false),
+            (27, Equation::Guest(4), 5, false),
+            (27, Equation::Gfx11(host), 1, false),
+            (9, Equation::Guest(4), 5, true),
+        ] {
+            for elem in (if block { 3 } else { 0 })..=4 {
+                let layout = surface::layout_in(sw, elem, 263, 35, levels, block, equation).unwrap();
+                let size = layout.size(2) as usize;
+                let bytes = 1usize << elem;
+                let run = layout.run_elements(bytes);
+                let mut src = vec![0x53u8; size];
+                let mut expected = src.clone();
+                for (level, mip) in layout.mips.iter().enumerate() {
+                    for layer in 0..2 {
+                        for y in 0..mip.height {
+                            let mut done = 0;
+                            layout.row_runs(level, layer, y, bytes, run, |tiled, flat, len| {
+                                assert_eq!(flat, done);
+                                assert_ne!(len, 0);
+                                assert_eq!(len % bytes, 0);
+                                for d in (0..len).step_by(bytes) {
+                                    let x = ((flat + d) / bytes) as u32;
+                                    assert_eq!(tiled + d, layout.offset(level, layer, x, y) as usize,
+                                        "sw {sw}, {equation:?}, elem {elem}, layer {layer}, mip {level}, x {x}, y {y}");
+                                }
+                                done += len;
+                                Ok(())
+                            }).unwrap();
+                            assert_eq!(done, mip.width as usize * bytes);
+                        }
+                    }
+                }
+                let surface = GuestSurface { layout: GuestLayout::Planes(layout, 2), range: 0..size as u64,
+                    element_bytes: bytes, host_mode: None };
+                let GuestLayout::Planes(layout, _) = &surface.layout else { unreachable!() };
+                for (level, mip) in layout.mips.iter().enumerate() {
+                    let pitch = mip.width as usize * bytes + 17;
+                    let mut linear = vec![0; pitch * mip.height as usize];
+                    for y in 0..mip.height {
+                        for x in 0..mip.width {
+                            let at = layout.offset(level, 1, x, y) as usize;
+                            let flat = y as usize * pitch + x as usize * bytes;
+                            for d in 0..bytes {
+                                let value = (at ^ (at >> 9) ^ d) as u8;
+                                expected[at + d] = value;
+                                linear[flat + d] = value;
+                            }
+                        }
+                    }
+                    surface.retile_plane(&linear, pitch, level, 1, &mut src).unwrap();
+                    assert_eq!(src, expected);
+                    let mut read = vec![0xa5; linear.len()];
+                    surface.detile_plane(&src, level, 1, &mut read, pitch).unwrap();
+                    assert_eq!(read, linear);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_large_tiled_planes() {
+        let bench = std::env::var_os("DS_NATIVE_TRANSFER_BENCH").is_some();
+        for &(sw, elem, width, height) in &[(0, 0, 1920, 1080), (9, 0, 1920, 1080), (27, 2, 1024, 512)] {
+            let planes = surface::layout(sw, elem, width, height, 1, false, 4).unwrap();
+            let size = planes.size(1) as usize;
+            let element_bytes = 1usize << elem;
+            let pitch = width as usize * element_bytes;
+            let surface = GuestSurface { layout: GuestLayout::Planes(planes, 1), range: 0..size as u64,
+                element_bytes, host_mode: None };
+            let mut guest = vec![0x36; size];
+            let linear: Vec<u8> = (0..pitch * height as usize).map(|i| (i ^ (i >> 11)) as u8).collect();
+            let mut read = vec![0; linear.len()];
+            let mut times = Vec::new();
+            for _ in 0..if bench { 13 } else { 1 } {
+                let now = std::time::Instant::now();
+                surface.retile_plane(&linear, pitch, 0, 0, &mut guest).unwrap();
+                surface.detile_plane(&guest, 0, 0, &mut read, pitch).unwrap();
+                times.push(now.elapsed().as_micros());
+                assert_eq!(read, linear);
+            }
+            if bench {
+                times.sort_unstable();
+                eprintln!("sw {sw} element {element_bytes} {width}x{height} retile+detile median {} us", times[times.len()/2]);
+            }
+        }
+    }
 
     const SW9_R16: [u32; 8] = [0x3092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
 

@@ -623,6 +623,60 @@ impl Layout {
         base + block + inner as u64
     }
 
+    /// A group of adjacent elements whose X contributions differ only by
+    /// the low bits of their byte offsets. Check the actual equation once
+    /// per transfer, including host XOR modes and compressed blocks.
+    pub(super) fn run_elements(&self, element: usize) -> usize {
+        let mut n = self.xs.len();
+        while n > 1 {
+            if self.xs.chunks_exact(n).all(|group| group.iter().enumerate()
+                .all(|(i, &x)| x ^ group[0] == (i * element) as u32))
+            {
+                return n;
+            }
+            n /= 2;
+        }
+        1
+    }
+
+    /// Visit byte runs in increasing logical X order. Neither a tail nor
+    /// a short last block may round a copy out into another mip or padding.
+    pub(super) fn row_runs(
+        &self, mip: usize, slice: u32, y: u32, element: usize, run: usize,
+        mut visit: impl FnMut(usize, usize, usize) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let m = &self.mips[mip];
+        let base = slice as u64 * self.slice_size + m.offset;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let y = y + ty;
+        let by = y / self.block_h;
+        let pitch = (m.pitch / self.block_w).max(1) as u64;
+        let z = self.z.as_ref().map_or(0, |p| field_offset(p, self.block_log2, 2, slice));
+        let yterm = self.ys[(y % self.block_h) as usize] ^ z;
+        let mut x = tx;
+        while x < tx + m.width {
+            let bx = x / self.block_w;
+            let block = base + ((by as u64 * pitch + bx as u64) << self.block_log2);
+            let term = yterm ^ self.block_xor(bx, by);
+            let stop = (tx + m.width).min((bx + 1) * self.block_w);
+            while x < stop {
+                let i = (x % self.block_w) as usize;
+                let group = i & !(run - 1);
+                let first = (term ^ self.xs[group]) as usize;
+                // When aligned, XOR with the low X bits is addition.
+                // Otherwise Y, Z or the block XOR reordered this group.
+                let (inner, n) = if first & (run * element - 1) == 0 {
+                    (first + (i - group) * element, (run - (i - group)).min((stop - x) as usize))
+                } else {
+                    ((term ^ self.xs[i]) as usize, 1)
+                };
+                visit(block as usize + inner, (x - tx) as usize * element, n * element)?;
+                x += n as u32;
+            }
+        }
+        Ok(())
+    }
+
     /// `offset` for elements `0..width` of row `y` (as `offset(mip, slice, x, y)` for each x),
     /// with the slice term once and the block XOR once per block.
     pub fn row_offsets(&self, mip: usize, slice: u32, y: u32, width: u32, out: &mut Vec<u64>) {
