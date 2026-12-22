@@ -11,6 +11,7 @@
 #![cfg_attr(gpu_metal, allow(dead_code))]
 
 pub mod cpu_profile;
+pub mod gr_census;
 pub mod record_opts;
 pub mod capture;
 pub mod nan_probe;
