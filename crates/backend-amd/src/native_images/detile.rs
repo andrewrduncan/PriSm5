@@ -10,7 +10,7 @@ use crate::{
     sync::QueueId,
     vm::VmManager,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 // s0:1 source, s2:3 destination, s4:5 tables, s6 width, s7 row bytes,
 // s8 block mask, s9:10 Y/Z table byte offsets, s11 host slice stride,
@@ -202,13 +202,8 @@ impl Converter {
             None => submit(0),
         };
         let ticket = result.map_err(|e| format!("detile submit: {e:?}"))?;
-        loop {
-            match self.queue.wait(ticket.seq, Duration::from_secs(1)) {
-                Ok(true) => return Ok(true),
-                Ok(false) => continue,
-                Err(e) => return Err(format!("detile completion: {e:?}")),
-            }
-        }
+        self.queue.wait_private(ticket.seq);
+        Ok(true)
     }
 }
 
