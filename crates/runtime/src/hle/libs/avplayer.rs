@@ -1353,6 +1353,14 @@ sysv! {
         g.enabled[if kind == STREAM_VIDEO { 0 } else { 1 }] = true;
         0
     }
+    fn sceAvPlayerDisableStream(h: u64, stream: u32) -> i32 {
+        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let mut g = p.inner.lock().unwrap();
+        let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
+        let Some(&kind) = Player::streams(m).get(stream as usize) else { return ERROR_INVALID_PARAMS };
+        g.enabled[if kind == STREAM_VIDEO { 0 } else { 1 }] = false;
+        0
+    }
     fn sceAvPlayerStart(h: u64) -> i32 {
         let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
         p.start()
@@ -1417,7 +1425,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAvPlayer", [
         sceAvPlayerInit, sceAvPlayerPostInit, sceAvPlayerAddSource, sceAvPlayerClose, sceAvPlayerIsActive,
         sceAvPlayerGetVideoDataEx, sceAvPlayerGetVideoData, sceAvPlayerGetAudioData, sceAvPlayerStreamCount,
-        sceAvPlayerGetStreamInfo, sceAvPlayerEnableStream, sceAvPlayerStart, sceAvPlayerStop, sceAvPlayerPause,
+        sceAvPlayerGetStreamInfo, sceAvPlayerEnableStream, sceAvPlayerDisableStream, sceAvPlayerStart, sceAvPlayerStop, sceAvPlayerPause,
         sceAvPlayerResume, sceAvPlayerSetLooping, sceAvPlayerSetTrickSpeed, sceAvPlayerJumpToTime,
         sceAvPlayerSetAvSyncMode, sceAvPlayerInitEx, sceAvPlayerSetLogCallback, sceAvPlayerSetAvailableBandwidth,
         sceAvPlayerAddSourceEx, sceAvPlayerGetStreamInfoEx, sceAvPlayerChangeStream,
