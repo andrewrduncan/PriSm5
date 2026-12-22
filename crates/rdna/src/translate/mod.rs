@@ -660,6 +660,16 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
     }
 }
 
+/// `Spec::pos_xform`: the vertices choose their render target layer (PA_CL_VS_OUT_CNTL
+/// USE_VTX_RENDER_TARGET_INDX, bit 18, with the miscellaneous vector exported, bit 21). Set for a
+/// fused geometry stage alone (`Spec::fused_back`): its mesh stage writes each primitive's layer.
+pub const POS_LAYER: u32 = 1 << 26;
+
+/// [`POS_LAYER`] and the vector it lies in, as PA_CL_VS_OUT_CNTL has them (0: no layer chosen).
+pub fn layer_bits(vs_out_cntl: u32) -> u32 {
+    if vs_out_cntl >> 18 & 1 != 0 && vs_out_cntl >> 21 & 1 != 0 { POS_LAYER | 1 << 29 } else { 0 }
+}
+
 /// [`clip_bits`] with the distances that cull made distances that clip, for devices that have
 /// clip distances alone (Metal: MSL has no cull distance). A triangle all of whose corners are
 /// behind such a distance is gone either way; one that crosses it is cut at the crossing instead
@@ -2103,6 +2113,8 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     /// The clip and the cull distances (`clip_bits`), arrays of those in use.
     pub out_clip: [Option<Word>; 2],
+    /// The layer the vertex chooses ([`POS_LAYER`]).
+    pub out_layer: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
@@ -5075,6 +5087,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         ngg: None,
         out_pos: None,
         out_clip: [None; 2],
+        out_layer: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
@@ -11226,6 +11239,50 @@ pub(crate) mod tests {
         // The spec keeps the offset through its words.
         let w = spec.to_words();
         assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
+    }
+
+    /// A fused pair whose geometry stage chooses the layer (Unreal's colour table): the mesh stage
+    /// writes it, one per primitive, and only where PA_CL_VS_OUT_CNTL says that it is one.
+    #[test]
+    fn a_geometry_stage_chooses_the_layer() {
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3;
+        // exp pos1 off, off, v8, off done; s_endpgm
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0, 0xF80000CF, 0x0302_0100, 0xF80008D4, 0x0008_0000, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        // Members decorated as the built-in Layer (9), with PerPrimitiveEXT (5271) beside it.
+        let layers = |cntl: u32| {
+            let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.ngg_mesh = true;
+            spec.fused_back = 0x100;
+            spec.pos_xform = layer_bits(cntl);
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut layer, mut per_prim) = (5, 0, 0);
+            while k < out.spirv.len() {
+                let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                let w = &out.spirv[k..k + n];
+                layer += (op == 72 && w[3] == 11 && w[4] == 9) as u32;
+                per_prim += (op == 72 && w[2] == 1 && w[3] == 5271) as u32;
+                k += n;
+            }
+            (layer, per_prim)
+        };
+        assert_eq!(layers(1 << 18 | 1 << 21), (1, 1));
+        assert_eq!(layers(1 << 18), (0, 0), "chosen but not exported");
+        assert_eq!(layers(1 << 21 | 1 << 16), (0, 0), "a point size");
+    }
+
+    #[test]
+    fn mesh_input_primitives() {
+        use mesh::ngg_prims;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|n| ngg_prims(n, 3, true)), [0, 0, 0, 1, 2, 3]);
+        assert_eq!([0, 2, 3, 5, 6].map(|n| ngg_prims(n, 3, false)), [0, 0, 1, 1, 2]);
+        assert_eq!((ngg_prims(7, 1, false), ngg_prims(7, 2, false)), (7, 3));
     }
 
     /// A mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
