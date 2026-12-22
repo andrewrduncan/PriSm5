@@ -788,7 +788,7 @@ fn scalar_vsharp_shim(code: &[Inst], i: &Inst, mut free: u128, byte_stride: bool
     // two low bits, RDNA4's do not, so the load goes through a copy with them cleared.
     let align_offset = !scalar_buffer_offset_aligned(code, i);
     if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
-        || align_offset && !scalar_offset_alignable(i)
+        || !gfx12_scalar_offset_supported(code, i)
         || source % 4 != 0 || source + 4 > OP_VCC_LO
     {
         return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
@@ -823,6 +823,13 @@ fn scalar_vsharp_shim(code: &[Inst], i: &Inst, mut free: u128, byte_stride: bool
     let mut words = a.words();
     words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), w1]);
     Ok(words)
+}
+
+/// The one GFX12 scalar-offset rule: the offset is proved aligned, or the shim aligns it. The
+/// descriptor proof (`scalar_buffer_use`), the shim and the engine's early veto
+/// (`ComputePlan::gfx12_scalar_offset_veto`) all ask this, so none can refuse what another admits.
+pub(crate) fn gfx12_scalar_offset_supported(code: &[Inst], load: &Inst) -> bool {
+    scalar_buffer_offset_aligned(code, load) || scalar_offset_alignable(load)
 }
 
 /// A scalar buffer load whose offset `scalar_buffer_offset_aligned` cannot prove aligned, but
