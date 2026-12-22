@@ -1106,7 +1106,7 @@ impl NativeBackend {
                                     Err(t) if e.contains("shadowed by a written native shadow") => {
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
-                                        self.table_flush_shadowed(&bases);
+                                        self.table_flush_shadowed(&bases)?;
                                         let again = self.dispatch_program(list, index, &mut None);
                                         time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
                                         again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
@@ -1321,13 +1321,13 @@ impl NativeBackend {
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
         let mut known_writes = access.writes.clone().unwrap_or_default();
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
-        self.table_before_writes(&known_writes);
+        self.table_before_writes(&known_writes)?;
         if let Some(d) = &mut detail { d.lap("gfx: before writes"); }
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
             .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
             .map(|(va, n)| (va, va.saturating_add(n))).collect();
-        self.table_make_current_all(&reads);
+        self.table_make_current_all(&reads)?;
         if let Some(d) = &mut detail { d.lap("gfx: make current"); }
         // (For later command reads: what this list's shaders may write.)
         let shader_writes = SHADER_WRITES.with(|w| w.borrow_mut().take());

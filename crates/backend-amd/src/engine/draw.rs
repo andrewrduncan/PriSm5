@@ -1059,7 +1059,7 @@ s_endpgm
                     .filter(|(r, _)| r.kind == ResKind::Image)
                     .filter_map(|(_, d)| d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()))
                     .map(|w| rdna::reenc::tsharp_base(&w)).filter(|&b| rdna::reenc::shadowed(b)).collect();
-                self.table_flush_shadowed(&bases);
+                self.table_flush_shadowed(&bases)?;
                 if !bases.iter().any(|&b| rdna::reenc::shadowed(b)) {
                     return self.gfx_stage(stage, (lo, rsrc, user_at), wave, sh, read, None);
                 }
