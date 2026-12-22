@@ -511,14 +511,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let user: Vec<u32> = arr("user")?.iter().map(num32).collect::<Result<_, _>>()?;
     let groups: Vec<u32> = arr("groups")?.iter().map(num32).collect::<Result<_, _>>()?;
     let threads: Vec<u32> = arr("threads")?.iter().map(num32).collect::<Result<_, _>>()?;
-    #[cfg(target_os = "linux")]
-    let native_e2 = crate::mem::env_is("DS_E2_NATIVE", "1");
-    #[cfg(not(target_os = "linux"))]
-    let native_e2 = false;
-    // Both diagnostic paths preserve ordinary wave32/wave64 dispatches.
-    // The native queue also preserves USE_THREAD_DIMENSIONS as the
-    // strict native-probe fixtures do.
-    if !matches!(initiator, 0x41 | 0x8041) && !(native_e2 && matches!(initiator, 0x61 | 0x8061)) {
+    if !matches!(initiator, 0x41 | 0x8041) {
         return Err(format!("spec: unsupported dispatch initiator {initiator:#x}"));
     }
     if groups.len() != 3 || threads.len() != 3 || user.len() > 16 || groups.contains(&0) || threads.contains(&0) {
@@ -576,10 +569,6 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         e2_ref_hash(&mut input_hash, &va.to_le_bytes());
         e2_ref_hash(&mut input_hash, &size.to_le_bytes());
         e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
-    }
-    #[cfg(target_os = "linux")]
-    if native_e2 {
-        return crate::native_vm::e2_native(path, &j, &code, &regions, code_va, rsrc1, rsrc2, initiator, &groups, &threads, &user, reps);
     }
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
     // table, as a title's pages get there once a read misses.)

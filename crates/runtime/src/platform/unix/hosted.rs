@@ -408,13 +408,13 @@ pub fn linux_fault(addr: u64, write: bool, rip: u64) -> bool {
     if !on() || !in_range(addr) || !is_armed(addr & !(PAGE - 1)) {
         return false;
     }
-    if !crate::gpu::resident::signal_admit_page(addr & !(PAGE - 1)) {
+    if !crate::remapgate::signal_admit_page(addr & !(PAGE - 1)) {
         STATS[F_REFUSED].fetch_add(1, Ordering::Relaxed);
         REFUSED_AT.with(|t| t.set(now_ns()));
         return false;
     }
     let ok = answer(addr, write, rip);
-    crate::gpu::resident::signal_leave();
+    crate::remapgate::signal_leave();
     if ok {
         STATS[F_SIGNAL].fetch_add(1, Ordering::Relaxed);
     }
@@ -450,7 +450,7 @@ pub fn service_fault(addr: u64, write: bool, rip: u64) -> bool {
     if !on() || !in_range(addr) {
         return false;
     }
-    let _mapping = crate::gpu::resident::arm_guard();
+    let _mapping = crate::remapgate::arm_guard();
     let ok = answer(addr, write, rip);
     if ok {
         STATS[F_SERVICE].fetch_add(1, Ordering::Relaxed);
@@ -522,6 +522,6 @@ pub fn status() -> String {
         "Linux page arming: {} armed pages now; {} arms, {} disarms, {} failures; faults answered {} in the handler, {} by the service ({} refused during remaps, waiting {:.1} ms in all, {:.2} ms at most; {} let through during remaps, outside their range); {} ring overflows",
         s(S_ARMED_PAGES), s(S_ARMS), s(S_DISARMS), s(S_FAILED), s(F_SIGNAL), s(F_SERVICE), s(F_REFUSED),
         REFUSED_WAIT[1].load(Ordering::Relaxed) as f64 / 1e6, REFUSED_WAIT[2].load(Ordering::Relaxed) as f64 / 1e6,
-        crate::gpu::resident::REMAP_OUTSIDE.load(Ordering::Relaxed), s(S_OVERFLOW)
+        crate::remapgate::REMAP_OUTSIDE.load(Ordering::Relaxed), s(S_OVERFLOW)
     )
 }

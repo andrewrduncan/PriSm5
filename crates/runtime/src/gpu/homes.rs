@@ -346,7 +346,7 @@ pub struct Bound {
 /// that uses it (and clones it only when it does not hold it yet).
 pub fn bind(base: u64, size: u64, written: bool, keep: &mut dyn FnMut(&Arc<HomeBuf>)) -> Option<Bound> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
-    if !any() || size == 0 || super::backend::pending_raw_write(base, size) {
+    if !any() || size == 0 {
         return None;
     }
     // Without the lock when nothing waits to be copied in and a written
@@ -786,7 +786,6 @@ pub fn create(base: u64, size: u64) -> bool {
 /// A home of exactly [b, b+n) (`watched`: checked for CPU writes, see
 /// `create_args`; `args`: of indirect draw arguments).
 fn create_with(b: u64, n: u64, watched: bool, args: bool, what: &str) -> bool {
-    if super::backend::pending_raw_write(b, n) { return false; }
     let e = b + n;
     // An eighth of the device's budget at most (BUDGET on a 24 GB GPU).
     if n > MAX || USED.load(Ordering::Relaxed) + n > hal::budget_share(8, BUDGET) {

@@ -1542,16 +1542,8 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 }
 
 /// Guest addresses the command processor may touch.
-pub(crate) fn valid(a: u64, len: u64) -> bool {
-    a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
-}
-
-/// Whether guest memory [a, a+len) is mapped and readable.
-/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
-#[track_caller]
-pub fn guest_readable(a: u64, len: u64) -> bool {
-    valid(a, len) && crate::mem::readable(a, len)
-}
+pub(crate) use crate::mem::in_guest_space as valid;
+pub use crate::mem::guest_readable;
 
 /// Compute shaders whose dispatches `DS_TRACE_CS` traces.
 fn trace_cs_list() -> &'static [u64] {
@@ -8116,70 +8108,9 @@ impl Cp {
                 }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
-                // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
-                // natively instead (not predicated draws): the translated queue is flushed first.
-                #[cfg(target_os = "linux")]
-                let (replaced, verify_gfx12) = {
-                    let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                    if let Some(mut d) = native {
-                        if crate::native_vm::gfx_shadow::gfx12_active() {
-                            let surface = match d.targets.as_slice() {
-                                &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
-                                _ => None,
-                            };
-                            if let (Some(e), Some(s)) = (self.exec.as_mut(), surface) {
-                                if e.native_gfx12_ok() && s.meta == 0 {
-                                    e.flush();
-                                    if !e.native_gfx12_ok() {
-                                        (false, false)
-                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
-                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
-                                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                            if n <= 4 || n.is_power_of_two() {
-                                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
-                                            }
-                                            (false, false)
-                                        } else {
-                                            let replaced = crate::native_vm::gfx_shadow::replace(d);
-                                            (replaced, crate::native_vm::gfx_shadow::verify_pending())
-                                        }
-                                    } else {
-                                        (false, false)
-                                    }
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                (false, false)
-                            }
-                        } else {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.flush();
-                            }
-                            (crate::native_vm::gfx_shadow::replace(d), false)
-                        }
-                    } else {
-                        (false, false)
-                    }
-                };
-                #[cfg(not(target_os = "linux"))]
-                let replaced = false;
                 match args {
-                    Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
-                        #[cfg(target_os = "linux")]
-                        if verify_gfx12 {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.flush();
-                            }
-                            if crate::native_vm::gfx_shadow::verify_after() {
-                                // The sentinel comparison restored the original colour image.
-                                // Complete the guest's real translated draw before continuing.
-                                self.draw(a);
-                            }
-                        }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
                             if let Some(e) = self.exec.as_mut() {

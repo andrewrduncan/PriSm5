@@ -1508,7 +1508,6 @@ impl Backend for NativeBackend {
         self.submitted_labels.lock().unwrap().host_wrote_pages(pages);
     }
 
-    fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 

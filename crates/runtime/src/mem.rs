@@ -373,9 +373,9 @@ pub(crate) fn shared_mapping_read_for(d: std::time::Duration) -> Option<MappingR
     MEM.try_read_for(d).map(MappingRead::shared)
 }
 
-/// Counts mapping writers that had to wait for image handback, repeated
-/// mapping-generation changes, and bounded refusals. No wait on the default
-/// path when no image ticket is registered.
+/// Counts mapping writers that had to wait for the backend's work, repeated
+/// mapping-generation changes, and slow waits. No wait when the backend
+/// reports no ticket (Vulkan never does).
 #[cfg(target_os = "linux")]
 static IMAGE_MAPPING_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -385,7 +385,7 @@ pub(crate) fn image_mapping_wait_counts() -> [u64; 3] {
 }
 
 /// Take the memory-table lock for a fixed-range unmap, remap or protection
-/// change. The image completion ticket is polled under MEM, but waited on
+/// change. The backend's completion ticket is polled under MEM, but waited on
 /// only after releasing MEM. Reacquire and repeat before allowing mutation.
 /// For dynamically selected mappings the caller must choose/revalidate the
 /// final operation's range with the returned guard, and repeat if it changed.
@@ -400,21 +400,20 @@ pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], wait: impl Fn
     guard
 }
 
-/// Accumulate all image and raw access receipts for mapping changes.
-/// Call under MEM. Both registries are leaf queries and never acquire MEM.
+/// The backend's unfinished work that uses these mappings (`Backend::mapping_tickets`).
+/// Call under MEM: the query never acquires it.
 #[cfg(target_os = "linux")]
 pub(crate) fn image_mapping_tickets_for(ranges: &[(u64, u64)]) -> gpu_backend::TicketSet {
     let mut tickets = gpu_backend::TicketSet::default();
     for &(base, size) in ranges {
-        for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
-        for &ticket in crate::gpu::backend::pending_raw_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
+        for &ticket in crate::gpu::backend::active().mapping_tickets(gpu_backend::GuestRange { start: base, size }).tickets() { tickets.insert(ticket); }
     }
     tickets
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn mapping_tickets_active() -> bool {
-    crate::gpu::images::image_mapping_tickets_active() || crate::gpu::backend::raw_mapping_tickets_active()
+    crate::gpu::backend::active().holds_mappings()
 }
 
 /// For non-fixed mapping choice and physical-alias release, re-plan against
@@ -443,19 +442,14 @@ fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pen
         let start = *started.get_or_insert_with(Instant::now);
         IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
         for &ticket in tickets.tickets() {
-            let ranges = if ticket.queue.is_raw_receipt() {
-                crate::gpu::backend::raw_mapping_ticket_ranges(ticket)
-            } else {
-                crate::gpu::images::image_mapping_ticket_ranges(ticket)
-            };
             loop {
                 let result = wait(ticket, interval);
                 if start.elapsed() >= interval && reported.insert((ticket.queue, ticket.seq)) {
                     IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
-                    crate::warn!("mapping writer stalled on native ticket {ticket:?}, guest ranges {ranges:x?}, waited {:?}", start.elapsed());
+                    crate::warn!("mapping writer stalled on GPU ticket {ticket:?}, waited {:?}", start.elapsed());
                 }
                 if result == gpu_backend::WaitResult::Failed || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
-                    crate::error!("mapping writer lost native ticket {ticket:?}, guest ranges {ranges:x?}");
+                    crate::error!("mapping writer lost GPU ticket {ticket:?}");
                     crate::gpu::exec::lose_device();
                     // The normal device-lost worker terminates the process. Never
                     // return a guest-visible failure or release the mapping early.
@@ -645,6 +639,18 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::readable_span_with(a, false, &MEM, &VM_OBSERVER)
+}
+
+/// Whether [a, a+len) lies in the guest's address space.
+pub(crate) fn in_guest_space(a: u64, len: u64) -> bool {
+    a >= GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= GUEST_END)
+}
+
+/// Whether guest memory [a, a+len) is mapped and readable.
+/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
+#[track_caller]
+pub fn guest_readable(a: u64, len: u64) -> bool {
+    in_guest_space(a, len) && readable(a, len)
 }
 
 /// Whether the guest range is accessible.
@@ -1567,7 +1573,7 @@ fn window_pieces(a: u64, e: u64) -> impl Iterator<Item = (u64, u64)> {
 /// offset, each with an alias view that GPU imports are made of (FRONTEND2.md
 /// "GPU-quiet mappings on sections", step 2); their other parts stay private.
 /// Takes in view windows are the residency's protection tracking through the
-/// host (`gpu::resident::take_written`), and front end 2 may arm the
+/// host (`crate::pagetrack::take_written`), and front end 2 may arm the
 /// GPU-written pages there (`fe2::try_arm`): the pages the GPU writes through
 /// its imports are never the ones protected.
 fn view_rules() -> &'static [(String, u64)] {
