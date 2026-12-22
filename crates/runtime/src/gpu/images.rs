@@ -4935,15 +4935,115 @@ fn piece_readable(a: u64, n: u64) -> bool {
 }
 
 fn slice_hash(base: u64, size: u64, slice: usize) -> u64 {
+    slice_hash_over(base, size, slice, &untouched_in(base, size), piece_readable)
+}
+
+/// `slice_hash` with the memory nobody touched looked up already: hashed as the zeros it holds
+/// (`piece_hash`).
+fn slice_hash_over(base: u64, size: u64, slice: usize, empty: &[(u64, u64)], readable: impl Fn(u64, u64) -> bool) -> u64 {
     let mut h = 0u64;
     let mut a = base + 4096 * slice as u64;
     while a < base + size {
         let n = 256.min(base + size - a) as usize;
-        let v = if piece_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
+        let v = if readable(a, n as u64) { piece_hash(a, n, empty) } else { 0x5555_5555_5555_5555 };
         h = h.rotate_left(5) ^ v;
         a += 4096 * SLICES as u64;
     }
     h
+}
+
+/// `hash_bytes` of a sampled piece, without reading it where nobody touched it yet (`empty`:
+/// `untouched_in`): the hashes after an upload read a piece of every page, which made a page of
+/// zeros for each page of 1.2 GB of render targets in STAR WARS Galactic Racer, though the upload
+/// itself had passed them over (2026-12-22).
+fn piece_hash(a: u64, n: usize, empty: &[(u64, u64)]) -> u64 {
+    static ZEROS: [u64; 32] = [0; 32];
+    static OF_ZEROS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let i = empty.partition_point(|r| r.0 <= a);
+    if n > 256 || i == 0 || a + n as u64 > empty[i - 1].1 {
+        return hash_bytes(a, n);
+    }
+    let zeros = |n| hash_bytes(ZEROS.as_ptr() as u64, n);
+    if n == 256 { *OF_ZEROS.get_or_init(|| zeros(256)) } else { zeros(n) }
+}
+
+/// The parts of guest [base, base+size) nobody has touched (`untouched`), in address order. Empty
+/// where that is not known: memory of another kind, or partly unmapped.
+fn untouched_in(base: u64, size: u64) -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    #[cfg(target_os = "linux")]
+    if size > 0 && skip_untouched() {
+        use std::os::fd::AsRawFd;
+        let mut at = base;
+        for p in crate::platform::os::section_pieces(base as usize, size as usize).unwrap_or_default() {
+            empty_parts(p.fd.as_raw_fd(), p.off, p.len, &mut |off, len| v.push((at + off - p.off, at + off - p.off + len)));
+            at += p.len;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (base, size);
+    v
+}
+
+/// The stretches of bytes [off, off+len) of a memory file without a page, up to 64 of them (the
+/// rest is then taken for touched).
+#[cfg(target_os = "linux")]
+fn empty_parts(fd: i32, off: u64, len: u64, each: &mut dyn FnMut(u64, u64)) {
+    let end = off + len;
+    let mut at = off;
+    for _ in 0..64 {
+        // SAFETY: queries on a descriptor the caller holds.
+        let hole = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_HOLE) };
+        if hole < 0 || hole as u64 >= end {
+            return;
+        }
+        // SAFETY: as above.
+        let data = unsafe { libc::lseek(fd, hole, libc::SEEK_DATA) };
+        let data = if data >= 0 {
+            (data as u64).min(end)
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+            end
+        } else {
+            return;
+        };
+        each(hole as u64, data - hole as u64);
+        if data >= end {
+            return;
+        }
+        at = data;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn hashing_memory_nobody_touched_makes_no_pages_and_gives_the_same_hash() {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::fs::{FileExt, MetadataExt}};
+    // SAFETY: a new descriptor, owned here.
+    let f = unsafe { std::fs::File::from_raw_fd(libc::memfd_create(c"hashed".as_ptr(), 0)) };
+    let size = (1u64 << 20) + 100;
+    f.set_len(2 << 20).unwrap();
+    for page in [0u64, 7, 8, 100] {
+        f.write_all_at(&[page as u8 + 1; 4096], page * 4096).unwrap();
+    }
+    // SAFETY: a new shared mapping of that file, unmapped below.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), 2 << 20, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+    assert_ne!(p, libc::MAP_FAILED);
+    let base = p as u64;
+    let mut empty = Vec::new();
+    empty_parts(f.as_raw_fd(), 0, size, &mut |o, n| empty.push((base + o, base + o + n)));
+    let pages = |a: u64, b: u64| (base + a * 4096, base + b * 4096);
+    assert_eq!(empty, [pages(1, 7), pages(9, 100), (base + 101 * 4096, base + size)]);
+    let before = f.metadata().unwrap().blocks();
+    let hashes = |empty: &[(u64, u64)]| -> [u64; SLICES] { std::array::from_fn(|s| slice_hash_over(base, size, s, empty, |_, _| true)) };
+    let without = hashes(&empty);
+    assert_eq!(f.metadata().unwrap().blocks(), before, "hashing made no page");
+    assert_eq!(without, hashes(&[]), "as read");
+    assert!(f.metadata().unwrap().blocks() > before, "reading made them");
+    // A later write shows.
+    f.write_all_at(&[9; 8], 50 * 4096).unwrap();
+    assert_ne!(without, hashes(&[]));
+    // SAFETY: the mapping made above.
+    unsafe { libc::munmap(p, 2 << 20) };
 }
 
 /// Sampled hash of a guest range (diagnostics): all of it up to 4 KiB, else
@@ -4967,6 +5067,7 @@ pub(crate) fn sampled_hash(base: u64, size: u64) -> u64 {
 fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
     use std::sync::atomic::Ordering::Relaxed;
     let (mut check_ns, mut read_ns) = (0u64, 0u64);
+    let empty = untouched_in(base, size);
     let r = std::array::from_fn(|s| {
         let mut h = 0u64;
         let mut a = base + 4096 * s as u64;
@@ -4975,7 +5076,7 @@ fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
             let t0 = std::time::Instant::now();
             let ok = piece_readable(a, n as u64);
             let t1 = std::time::Instant::now();
-            let v = if ok { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
+            let v = if ok { piece_hash(a, n, &empty) } else { 0x5555_5555_5555_5555 };
             read_ns += t1.elapsed().as_nanos() as u64;
             check_ns += (t1 - t0).as_nanos() as u64;
             h = h.rotate_left(5) ^ v;
@@ -5006,7 +5107,8 @@ fn the_stepped_hashes_are_the_hashes() {
 static MAP_ONLY_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
-    std::array::from_fn(|s| slice_hash(base, size, s))
+    let empty = untouched_in(base, size);
+    std::array::from_fn(|s| slice_hash_over(base, size, s, &empty, piece_readable))
 }
 
 pub struct Images {
