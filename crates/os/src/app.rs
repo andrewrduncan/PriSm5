@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 /// How long a background takes to fade into the next.
 const FADE: f32 = 0.35;
-const WHITE: Color32 = Color32::WHITE;
-const DIM: Color32 = Color32::from_rgb(170, 176, 190);
-const ACCENT: Color32 = Color32::from_rgb(0, 112, 209);
+pub(crate) const WHITE: Color32 = Color32::WHITE;
+pub(crate) const DIM: Color32 = Color32::from_rgb(170, 176, 190);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(0, 112, 209);
 
 pub(crate) struct Game {
     pub(crate) e: Entry,
@@ -83,6 +83,12 @@ pub enum Screen {
     /// The saves too: "Delete your saves?" once more.
     PrismUninstallSaves,
     PrismUninstalled,
+    /// Settings' Updates: the channel, Check now, the build offered.
+    Updates,
+    /// The home screen's update notice opened: Install and restart, What's new, Later.
+    UpdateNotice,
+    /// The offered build's notes.
+    UpdateNotes,
 }
 
 impl Screen {
@@ -103,6 +109,9 @@ impl Screen {
             "cache" => Screen::CacheFolder,
             "cache-missing" => Screen::CacheMissing,
             "uninstall-prism5" => Screen::PrismUninstall,
+            "updates" => Screen::Updates,
+            "update" => Screen::UpdateNotice,
+            "update-notes" => Screen::UpdateNotes,
             _ => return None,
         })
     }
@@ -129,6 +138,8 @@ impl Screen {
             Screen::CacheFolder => "cache",
             Screen::CacheConfirm => "cache-move",
             Screen::PrismUninstall => "uninstall-prism5",
+            Screen::Updates => "updates",
+            Screen::UpdateNotes => "update-notes",
             _ => "",
         }
     }
@@ -234,10 +245,12 @@ pub struct App {
     pub(crate) safe_asked: bool,
     /// Windows only: NVIDIA's DLSS file, the shader cache folder's move, Uninstall PriSm5.
     pub(crate) win: crate::windows_ui::WinState,
+    /// Updates of PriSm5 itself.
+    pub(crate) upd: crate::update_ui::UpdState,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, games_override: Option<PathBuf>, shot: Option<Shot>, single: Option<std::net::TcpListener>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, games_override: Option<PathBuf>, shot: Option<Shot>, single: Option<std::net::TcpListener>, upd: crate::update_ui::Start) -> App {
         let ctx = cc.egui_ctx.clone();
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::BLACK;
@@ -253,6 +266,8 @@ impl App {
         let runtime = setup_core::install::runtime_files_for(&cfg.program_for(&paths));
         let sh_options = setup_core::shaders::Options::load(&paths);
         let last_prepare = setup_core::shaders::LastRun::load(&paths);
+        let shooting = shot.is_some();
+        let single_port = single.as_ref().and_then(|l| l.local_addr().ok()).map(|a| (crate::single::port_file(&paths.user), a.port()));
         let mut app = App {
             paths,
             cfg,
@@ -296,6 +311,7 @@ impl App {
             steam: Default::default(),
             safe_asked: false,
             win: Default::default(),
+            upd: crate::update_ui::UpdState::new(),
         };
         if let Some(l) = single {
             let c3 = ctx.clone();
@@ -306,6 +322,7 @@ impl App {
             app.go(Screen::Settings);
         }
         app.windows_startup();
+        app.update_startup(upd, shooting, single_port);
         app
     }
 
@@ -679,6 +696,7 @@ impl App {
                 Action::Accept => self.play(false),
                 Action::Options if n > 0 => self.go(Screen::Options),
                 Action::Menu | Action::Up => self.go(Screen::Settings),
+                Action::Down => self.open_update_notice(),
                 _ => {}
             },
             Screen::Converting => {
@@ -795,6 +813,7 @@ impl eframe::App for App {
         }
         self.steam_exit();
         self.windows_exit();
+        self.update_exit();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -807,6 +826,7 @@ impl eframe::App for App {
         self.poll_steam(&ctx);
         self.poll_windows(&ctx);
         self.prepare_after_update(&ctx);
+        self.poll_update(&ctx);
         // (A later start: this window to the front, unless a game is being played over it.)
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -868,6 +888,9 @@ impl App {
             self.draw_details(ui, &p, r, s);
         }
         self.draw_hints(&p, r, s);
+        if self.screen == Screen::Home {
+            self.draw_update_notice(ui, &p, r, s);
+        }
         match self.screen {
             Screen::Converting => self.draw_converting(ui, &p, r, s),
             Screen::Installing => self.draw_installing(ui, &p, r, s),
@@ -1376,7 +1399,7 @@ fn hue(name: &str) -> Color32 {
 }
 
 /// The local time, "21:07".
-fn clock() -> String {
+pub(crate) fn clock() -> String {
     #[cfg(unix)]
     unsafe {
         let t = libc::time(std::ptr::null_mut());

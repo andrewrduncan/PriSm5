@@ -19,6 +19,13 @@ serde_json = "1"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 # The folder pickers in Settings (Linux: the XDG desktop portal).
 rfd = "0.18"
+# The updater (`update`): the manifests and packages over HTTPS (rustls with ring's crypto, as
+# C and assembly built by cc with no other tools; Mozilla's root certificates from webpki-roots;
+# no OpenSSL), their SHA-256, and the .zip and .tar.gz packages unpacked.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+flate2 = "1"
 
 [dev-dependencies]
 # The synthetic PS5 package for the test of packages in the games folder.
