@@ -28960,7 +28960,7 @@ fn disasm_once(p: &super::shaders::Prepared) {
     // (`ordered` in the list: every program using ds_ordered_count.)
     static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ordered = *ORDERED.get_or_init(|| std::env::var("DS_DISASM_CS").unwrap_or_default().contains("ordered"));
-    if !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
+    if !disasm_wanted(list, p.addr, p.code_hash) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
         return;
     }
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -28975,7 +28975,24 @@ fn disasm_once(p: &super::shaders::Prepared) {
     let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
     // (The whole program too, for `rdnadis`: development checkouts or DS_CAPTURE_CODE=1.)
     let saved = super::capture::save_program(p.addr).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
-    crate::info!("disasm cs {:#x} ({} instructions; lockstep {} wave masks {}; user [{}]{saved}):\n    {}", p.addr, p.insts.len(), p.found.tr.0.out.lockstep, p.found.tr.0.out.wave_masks, user.join(" "), lines.join("\n    "));
+    crate::info!("disasm cs {:#x} (code {:#x}; {} instructions; lockstep {} wave masks {}; user [{}]{saved}):\n    {}", p.addr, p.code_hash, p.insts.len(), p.found.tr.0.out.lockstep, p.found.tr.0.out.wave_masks, user.join(" "), lines.join("\n    "));
+}
+
+/// DS_DISASM_CS names a program by its guest address or by its code hash:
+/// a game may load the same program at another address in every run.
+fn disasm_wanted(list: &[u64], addr: u64, code_hash: u64) -> bool {
+    list.contains(&addr) || list.contains(&code_hash)
+}
+
+#[cfg(test)]
+mod disasm_tests {
+    #[test]
+    fn a_program_is_named_by_its_address_or_its_code_hash() {
+        let list = [0x13a9010000, 0xcc974b478fb62c0d];
+        assert!(super::disasm_wanted(&list, 0x13a9010000, 1));
+        assert!(super::disasm_wanted(&list, 0x13ae610000, 0xcc974b478fb62c0d));
+        assert!(!super::disasm_wanted(&list, 0x13ae610000, 2));
+    }
 }
 
 /// A dispatch of a batch: program, group counts (direct) or the guest
