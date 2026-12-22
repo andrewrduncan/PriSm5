@@ -678,6 +678,18 @@ impl NativeImage {
         refreshed
     }
 
+    // Fixture only. Use a native BO as the guest source so this test
+    // doesn't need a guest VM or a running game.
+    #[cfg(test)]
+    pub(crate) fn test_gpu_store(&mut self, dev: &Arc<Device>, source: &[u8]) {
+        let gfx = dev.info.gfx.unwrap();
+        let src = GpuBuf::new(dev, source.len() as u64, false, false).unwrap();
+        src.write(0, source);
+        let axes = detile::Axes::new(&self.plan).unwrap();
+        let mut converter = detile::Converter::new(dev).unwrap();
+        assert!(converter.run(gfx, &axes, src.va, &self.buffer, None).unwrap());
+    }
+
     pub(crate) fn pages_seen(&self) -> bool {
         self.pages_seen.load(std::sync::atomic::Ordering::Acquire)
     }
