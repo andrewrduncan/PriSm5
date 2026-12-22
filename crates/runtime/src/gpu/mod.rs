@@ -74,7 +74,10 @@ pub mod tune {
         Tunable { name: "par", env: "DS_PAR", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share", env: "DS_PRE_SHARE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pending_set", env: "DS_PENDING_SET", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "tex_scrub", env: "DS_TEX_SCRUB", default: 2, value: AtomicU64::new(UNSET) },
+        // (macOS: 0. Mode 2 reads the OS's write-watch marks, which macOS does not keep: it found
+        // no CPU write and, being on, turned off the per-use page hashes that do (Madden 27's
+        // menu movies stuck on stale frames, 32 of 59 textures stale).)
+        Tunable { name: "tex_scrub", env: "DS_TEX_SCRUB", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share_min", env: "DS_PRE_SHARE_MIN", default: 16384, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share_mib", env: "DS_PRE_SHARE_MIB", default: 4096, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_thread", env: "DS_SUBMIT_THREAD", default: 1, value: AtomicU64::new(UNSET) },
