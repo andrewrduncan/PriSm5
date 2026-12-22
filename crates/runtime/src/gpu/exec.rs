@@ -2632,7 +2632,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             // use, as after a failed re-import. Until 2026-11-22 every dropped window was imported
             // again at once, the old and the new pinned together at a level load: ~12 GB here for
             // a moment, more than a 16 GB PC's graphics share of memory.)
-            if (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open) {
+            if window_cold(r.start, r.end, cold_flips, oldest_open) {
                 if remapped {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -3621,13 +3621,6 @@ fn win_use() -> &'static [std::sync::atomic::AtomicU32] {
 /// unused this many flips (`reimport_dropped`); windows left so (`REIMPORTS_SKIPPED`).
 const REIMPORT_COLD_FLIPS: u32 = 600;
 pub static REIMPORTS_SKIPPED: AtomicU64 = AtomicU64::new(0);
-
-/// `DS_REIMPORT_COLD=0`: every window a remap drops is imported again at once, as before
-/// 2026-11-22 evening (`reimport_dropped`; evictions are `DS_EVICT_COLD`).
-fn reimport_cold_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_REIMPORT_COLD").ok().as_deref() != Some("0"))
-}
 
 /// Whether every import window over [start, end) went unused for `flips` flips (`WIN_USE`) and
 /// by every batch still open: its last use's SPAN_GEN (`WIN_GEN`) older than the oldest open
