@@ -988,6 +988,19 @@ impl NativeBackend {
         Ok(())
     }
 
+    /// Whether the guest bytes `sources` are what the GPU will read there for the node being
+    /// translated: no list still running may write them, nor this list before the node, and no
+    /// written shadow holds newer ones.
+    fn settled(&self, sources: &[(u64, u64)], before: &Option<Vec<(u64, u64)>>) -> bool {
+        let Some(before) = before else { return false };
+        sources.iter().all(|&(start, bytes)| {
+            let end = start.saturating_add(bytes);
+            !before.iter().any(|&(a, n)| a < end && start < a.saturating_add(n))
+                && !rdna::reenc::shadowed_overlap(start, end)
+                && self.pending_command_writer(GuestRange { start, size: bytes }).is_none()
+        })
+    }
+
     /// The placed program of dispatch `index` of `list` and its launch registers.
     fn dispatch_program(&self, list: &WorkList, index: usize, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>, u64), String> {
         let work = &list.work()[index];
@@ -1941,19 +1954,6 @@ impl Backend for NativeBackend {
         }) || !self.queues.vm().unique_load_source(range.start, range.size);
         time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
         hazard
-    }
-
-    /// Whether the guest bytes `sources` are what the GPU will read there for the node being
-    /// translated: no list still running may write them, nor this list before the node, and no
-    /// written shadow holds newer ones.
-    fn settled(&self, sources: &[(u64, u64)], before: &Option<Vec<(u64, u64)>>) -> bool {
-        let Some(before) = before else { return false };
-        sources.iter().all(|&(start, bytes)| {
-            let end = start.saturating_add(bytes);
-            !before.iter().any(|&(a, n)| a < end && start < a.saturating_add(n))
-                && !rdna::reenc::shadowed_overlap(start, end)
-                && self.pending_command_writer(GuestRange { start, size: bytes }).is_none()
-        })
     }
 
     fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
