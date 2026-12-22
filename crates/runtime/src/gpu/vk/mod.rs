@@ -1028,7 +1028,11 @@ fn init_inner() -> Result<(), String> {
                 let mut fi = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fi);
                 instance.get_physical_device_features2(pdev, &mut f2);
-                fi.fragment_shader_pixel_interlock != 0
+                // (And demotion: a discarded fragment must still reach the section's end.)
+                let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                fi.fragment_shader_pixel_interlock != 0 && f13.shader_demote_to_helper_invocation != 0
             }
         };
         if pixel_interlock {
@@ -1339,7 +1343,7 @@ fn init_inner() -> Result<(), String> {
         };
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).shader_demote_to_helper_invocation(pixel_interlock).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
         // The features the port cannot do without, checked before the device is made: one the
         // card or its driver lacks is named, and vkCreateDevice is not tried (its failure under
         // some overlays' layers ends the process).

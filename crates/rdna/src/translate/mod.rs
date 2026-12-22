@@ -4777,6 +4777,8 @@ pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::Ha
     const EXITING: u16 = 239;
     const HW_REG_POPS_PACKER: u16 = 25;
     let (mut cmps, mut adds) = (crate::HashMap::default(), crate::HashSet::default());
+    // (Neither the compare nor its branch may be a jump target: the sum would be another value.)
+    let starts = block_starts(code);
     let name = |i: &Inst| i.name().unwrap_or("");
     let packer = code.iter().position(|i| name(i).starts_with("s_setreg") && i.simm16() & 0x3f == HW_REG_POPS_PACKER);
     let Some(packer) = packer else { return (cmps, adds) };
@@ -4805,6 +4807,9 @@ pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::Ha
             continue;
         }
         let Some(br) = code.get(k + 2) else { continue };
+        if starts.contains(&code[k + 1].pc) || starts.contains(&br.pc) {
+            continue;
+        }
         let bn = name(br);
         let (Some(t), true) = (br.branch_target(), bn == "s_cbranch_scc0" || bn == "s_cbranch_scc1") else { continue };
         // The loop: back to T, T..A only sleeps or no-ops.
@@ -4819,7 +4824,7 @@ pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::Ha
         if ti >= 3 && ti - 3 > packer && sum_cmp(ti - 3).is_some() {
             let eb = &code[ti - 1];
             let en = name(eb);
-            if (en == "s_cbranch_scc0" || en == "s_cbranch_scc1") && eb.branch_target() == Some(br.pc + 4) {
+            if (en == "s_cbranch_scc0" || en == "s_cbranch_scc1") && eb.branch_target() == Some(br.pc + 4) && !starts.contains(&code[ti - 2].pc) && !starts.contains(&eb.pc) {
                 cmps.insert(code[ti - 2].pc, en == "s_cbranch_scc1");
                 adds.insert(code[ti - 3].pc);
             }
@@ -4830,9 +4835,11 @@ pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::Ha
 
 /// Whether the program runs as one ordered critical section (`Spec::pops_interlock`): a pixel
 /// program with POPS waits on a device with pixel interlock. Begun at the body's top level and
-/// ended at the return, both reached once by every invocation (the translation has no early
-/// exit: a pixel kill demotes). Its waits still read as passed: the interlock already orders.
-fn pops_ordered(tr: &T) -> bool {
+/// ended at the return, both reached once by every invocation: the translation's one early exit,
+/// the kill at the valid-mask export, demotes there instead (`mem::export`; the device's
+/// shaderDemoteToHelperInvocation is part of `Spec::pops_interlock`). Its waits still read as
+/// passed: the interlock already orders.
+pub(crate) fn pops_ordered(tr: &T) -> bool {
     tr.spec.pops_interlock && tr.spec.stage == Stage::Fragment && !tr.pops_passed.is_empty()
 }
 
@@ -5195,6 +5202,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         (BTreeSet::new(), BTreeSet::new(), pv_locs)
     };
+    let pops = pops_waits(code);
     let mut tr = T {
         b,
         t,
@@ -5312,8 +5320,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
-        pops_passed: pops_waits(code).0,
-        pops_adds: pops_waits(code).1,
+        pops_passed: pops.0,
+        pops_adds: pops.1,
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
@@ -13030,6 +13038,43 @@ mod pops {
         assert_eq!(w.len(), 2);
     }
 
+    /// The wait then a valid-mask export (the translation's kill: a fragment the guest dropped),
+    /// assembled here.
+    const WAIT_EXPORT: [u32; 12] = [
+        0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf8e_0000, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xf800_180f, 0x0000_0000, 0xbf81_0000, 0,
+    ];
+
+    /// SPIR-V opcode counts of a translated pixel program.
+    fn ops(words: &[u32], interlock: bool) -> std::collections::HashMap<u32, usize> {
+        use super::*;
+        let code = crate::decode_program(words).expect("decodes");
+        let mut spec = super::tests::cs_spec([64, 1, 1]);
+        spec.stage = Stage::Fragment;
+        spec.pops_interlock = interlock;
+        let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+        let out = translate(&code, &plan, &spec).expect("translates");
+        super::tests::spirv_val(&out.spirv).expect("valid SPIR-V");
+        let (mut i, w, mut n) = (5, &out.spirv, std::collections::HashMap::new());
+        while i < w.len() {
+            *n.entry(w[i] & 0xffff).or_insert(0) += 1;
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        n
+    }
+
+    #[test]
+    fn a_dropped_fragment_in_an_ordered_section_is_demoted_and_reaches_its_end() {
+        const KILL: u32 = 252;
+        const DEMOTE: u32 = 5380;
+        let n = ops(&WAIT_EXPORT[..11], true);
+        let c = |op: u32| n.get(&op).copied().unwrap_or(0);
+        assert_eq!((c(5364), c(5365), c(DEMOTE), c(KILL)), (1, 1, 1, 0));
+        // Unordered: the kill as before, no interlock.
+        let n = ops(&WAIT_EXPORT[..11], false);
+        let c = |op: u32| n.get(&op).copied().unwrap_or(0);
+        assert_eq!((c(5364), c(5365), c(DEMOTE), c(KILL)), (0, 0, 0, 1));
+    }
+
     /// The wait translated as a pixel program: (begin interlock, end interlock, ordered mode) counts.
     fn interlock_ops(interlock: bool) -> (usize, usize, usize) {
         use super::*;
@@ -13094,6 +13139,10 @@ mod pops {
         let mut no_packer = WAIT;
         no_packer[0] = 0xbf80_0000;
         assert!(none(&no_packer), "no packer set");
+        // The loop's compare also reached by a jump from elsewhere (R3): the sum may be another value.
+        let mut jumped_to = WAIT;
+        jumped_to[3] = 0xbf84_0002;
+        assert!(none(&jumped_to), "compare is a jump target");
     }
 }
 
