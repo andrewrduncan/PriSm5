@@ -78,7 +78,7 @@ fn nearly_full(buf: u64) {
     let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
     let size = top.wrapping_sub(bottom);
     let used = up.wrapping_sub(bottom).saturating_add(top.wrapping_sub(down));
-    if size == 0 || size > 1 << 32 || used * 5 < size * 4 {
+    if size < CENSUS_MIN_BYTES || size > 1 << 32 || used * 5 < size * 4 {
         return;
     }
     static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -92,15 +92,21 @@ fn nearly_full(buf: u64) {
     out_of_space_census(buf, 0, "past 80% full");
 }
 
+/// Buffers smaller than this are left out of both censuses: Ratchet, Wolverine and Spider-Man 2
+/// build many 16-dword buffers on the stack (one packet each) and give empty buffers their
+/// first space through the grow callback. Both are normal, and they used up the eight
+/// census slots before a buffer that could really run out was seen.
+const CENSUS_MIN_BYTES: u64 = 64 * 4;
+
 /// What filled a command buffer whose grow callback is about to run (the first 8 times): its
 /// size, the dwords below the upward cursor by packet opcode (and by private operation for
 /// this runtime's own NOP packets), and the dwords the title took from the top.
 fn out_of_space_census(buf: u64, n: u32, why: &str) {
     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if n > 0 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+    let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
+    if n > 0 && (top.wrapping_sub(bottom) < CENSUS_MIN_BYTES || SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8) {
         return;
     }
-    let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
     let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     let mut a = bottom;
     let mut bad = 0u64;
