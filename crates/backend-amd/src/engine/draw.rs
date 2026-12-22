@@ -839,9 +839,12 @@ impl NativeBackend {
                 *access = Access::default();
             }
         }
-        if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
+        if tsharp_liveness_guarded(host, rdna::reenc::native_owned()) {
             // Hang guard D4 (R2 20:04): every passed-through T# extent is live in the VM, checked
-            // per draw (the stage cache below keys on descriptors, not on the VM).
+            // per draw (the stage cache below keys on descriptors, not on the VM). Both hosts: on
+            // gfx12 the checks above only warn, and a sample of a VA the guest has just unmapped
+            // never returns where the GPU retries faults (the DeS main menu hang, d033c1a3-051342:
+            // the game unmaps its intro textures at flip 1259, the next menu draw's EOP never fires).
             let images: Vec<Option<[u32; 8]>> = resources.iter().zip(&descriptors)
                 .map(|(r, d)| if r.kind == ResKind::Image { d.as_ref().and_then(|d| d.as_slice().try_into().ok()) } else { None })
                 .collect();
@@ -976,6 +979,12 @@ impl NativeBackend {
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
     }
+}
+
+/// Whether hang guard D4 (every passed-through T# extent live) refuses a draw stage: on every
+/// host when guest memory is native-owned (not only gfx11: the DeS menu hang on gfx12).
+fn tsharp_liveness_guarded(_host: NativeGfx, native_owned: bool) -> bool {
+    native_owned
 }
 
 /// The dead part of `[a, a+n)` in 64 KiB pages, as "dead K of N pages, first at +X, last at +Y"
@@ -1229,6 +1238,14 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn the_tsharp_liveness_guard_covers_both_hosts() {
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            assert!(tsharp_liveness_guarded(host, true), "{host:?}");
+            assert!(!tsharp_liveness_guarded(host, false), "{host:?}: guest-owned memory is Vulkan's");
+        }
+    }
 
     #[test]
     fn dead_span_names_the_dead_pages() {
