@@ -127,6 +127,14 @@ const STACK_END: u64 = 0xFC_0000_0000;
 struct GuestStack { tid: libc::pthread_t, base: u64, len: u64, done: std::sync::Arc<std::sync::atomic::AtomicBool> }
 unsafe impl Send for GuestStack {}
 static GUEST_STACKS: Mutex<Vec<GuestStack>> = Mutex::new(Vec::new());
+
+/// Whether [a, a + len) lies in one guest thread's stack (above its guard page). The guest memory
+/// map knows stacks as reservations only.
+pub fn in_guest_stacks(a: u64, len: u64) -> bool {
+    (STACK_BASE..STACK_END).contains(&a)
+        && GUEST_STACKS.lock().iter().any(|s| a >= s.base + GUARD && a.checked_add(len).is_some_and(|e| e <= s.base + s.len))
+}
+
 /// Maps a guest stack (guard page first); its base.
 #[cfg(target_os = "linux")]
 fn guest_stack_map(name: &str, size: u64) -> Option<u64> {
