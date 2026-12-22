@@ -2388,6 +2388,123 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
     eprintln!("compute host image table: all {} bytes exact, 4096 unique pixels", expected.len());
 }
 
+/// R2 06:11Z: gfx12 samples BC blocks kept linear in a native shadow (`DS_NATIVE_BC_LINEAR`)
+/// exactly as it samples the same blocks decoded to RGBA8 on the CPU (the shadow's existing
+/// path). BC7 and BC1 at 64x64 (texel centres) and 40x40 (padded rows), point sampled by a
+/// guest compute program through the host image table, both arms on this GPU.
+/// Rig: `DS_NATIVE_ACO=<bridge> gpu --ignored --exact gfx12_linear_bc_samples_as_decoded`.
+#[test]
+#[ignore = "GPU: GFX1201 only (the rig), compute ring, serialize under the GPU locks"]
+fn gfx12_linear_bc_samples_as_decoded() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::native_images::{GuestTexture, LinearImagePlan};
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::aco;
+    use rdna::reenc::{self, ComputeHostImageTableProof, ComputeLaunch, ComputePlan, DescriptorSnapshots, NativeGfx};
+    // Guest gfx1030 (llvm-mc): x = tgid_x*8 + lx, y likewise; image_sample_lz at the texel centre
+    // from T# s[0:7] / S# s[8:11]; global_store_dwordx4 at s[12:13] + (y*64+x)*16. Fourteen
+    // user SGPRs, so the host image table's two fit in sixteen.
+    let guest: [u32; 21] = [
+        0xd7460002, 0x0401060e, 0xd7460003, 0x0405060f, 0x7e080d02, 0x7e0a0d03, 0x060808f0, 0x060a0af0,
+        0x100808ff, 0x3c800000, 0x100a0aff, 0x3c800000, 0xf09c0f08, 0x00400604, 0xd746000a, 0x04090d03,
+        0x34141484, 0xbf8c3f70, 0xdc788000, 0x000c060a, 0xbf810000,
+    ];
+    let launch = ComputeLaunch { code_base: 0x10_0000_0000, rsrc1: 0x402c0002, rsrc2: 0x99c, wave: 64, host: NativeGfx::Gfx12 };
+    let plan = ComputePlan::new(&guest, launch).unwrap();
+    let resources = &plan.resources().resources;
+    let is_image: Vec<bool> = resources.iter().map(|r| r.kind == rdna::analysis::ResKind::Image).collect();
+    // The re-encode and lift are CPU work, proved before any device is opened.
+    let sampler = [0x92u32, 0x00ff_f000, 0, 0]; // clamp to edge, point filter, no mips
+    let samplers: Vec<Option<[u32; 4]>> = resources.iter().map(|r| (r.kind == rdna::analysis::ResKind::Sampler).then_some(sampler)).collect();
+    let snapshots = DescriptorSnapshots { samplers: &samplers, ..Default::default() };
+    let prepared = reenc::prepare_compute_host_images(&plan, snapshots, ComputeHostImageTableProof { resources: &is_image, writable_resources: &vec![false; is_image.len()] }).unwrap();
+    let lifted = aco::bridge().unwrap().lift_wave(GfxLevel::Gfx12, 64, &prepared.prepared.listing, Some(launch.rsrc2), 0).unwrap();
+    eprintln!("lifted {} words, {} vgprs, table at user sgpr {}", lifted.code.len(), lifted.vgprs, prepared.table_user_sgpr);
+    // 64 wide: rows of exactly 128 (BC1) and 256 (BC7) bytes. 40 wide: rows of 80 and 160 bytes
+    // padded to 128 and 256 (gfx12 linear pitch); point sampling at x/64 reads it clamped.
+    let words = |format: u32, size: u32| {
+        let m = size - 1;
+        [0x1000_0000, (format << 20) | ((m & 3) << 30), (m >> 2) | (m << 14), 0x9000_0fac, 0, 0, 0, 0]
+    };
+    let cases = [(181u32, "BC7", 0.0f32, 64u32), (169, "BC1", 1.0 / 255.0, 64), (181, "BC7", 0.0, 40), (169, "BC1", 1.0 / 255.0, 40)];
+    for (format, _, _, size) in cases {
+        let texture = GuestTexture::decode(words(format, size));
+        let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, true).unwrap();
+        let decoded = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, false).unwrap();
+        eprintln!("format {format} {size}x{size}: guest {:?}, kept {} bytes, decoded {} bytes", kept.guest_range(), kept.size(), decoded.size());
+    }
+    if std::env::var_os("DS_FIXTURE_LIFT_ONLY").is_some() {
+        return;
+    }
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    if dev.info.gfx != Some(GfxLevel::Gfx12) {
+        eprintln!("gfx12_linear_bc_samples_as_decoded: not a GFX12 device ({:?}), nothing submitted", dev.info.gfx);
+        return;
+    }
+    let output = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    let mut queue = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let mut sample = |descriptor: [u32; 8]| -> Vec<f32> {
+        output.write(0, &vec![0xab; output.size as usize]);
+        let table = code.va + 0x8000;
+        code.write(0x8000, &descriptor.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        code.write(0xc000, &0u64.to_le_bytes());
+        let mut user = vec![0u32; 8];
+        user.extend(sampler);
+        user.extend([output.va as u32, (output.va >> 32) as u32]);
+        user.resize(prepared.table_user_sgpr as usize, 0);
+        user.extend([table as u32, (table >> 32) as u32]);
+        let dispatch = Dispatch {
+            code_va: code.va, rsrc1: ((lifted.vgprs.max(1) - 1) / 4) | (0xC0 << 12) | (1 << 25), rsrc2: prepared.host_rsrc2, rsrc3: 0,
+            threads: [8, 8, 1], groups: [8, 8, 1], tmpring: 0, user, initiator: 1,
+        };
+        let mut commands = ib(&dev);
+        commands.acquire_inv();
+        commands.dispatch(&dispatch);
+        commands.release(code.va + 0xc000, Some(1), false, true);
+        let ticket = queue.submit(&mut commands, &[], 0).unwrap();
+        if !matches!(queue.wait(ticket.seq, Duration::from_secs(5)), Ok(true)) {
+            eprintln!("linear BC sampling: completion unknown");
+            std::process::exit(1);
+        }
+        assert!(dev.new_fault().is_none(), "VM fault");
+        assert_eq!(code.read_u64(0xc000) as u32, 1, "end label");
+        let bytes = unsafe { std::slice::from_raw_parts(output.cpu, 64 * 64 * 16) };
+        bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+    for (format, name, tolerance, size) in cases {
+        // Guest T#: one mip, linear (sw 0), the format and size given.
+        let texture = GuestTexture::decode(words(format, size));
+        let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, true).unwrap();
+        let decoded = LinearImagePlan::with_blocks(GfxLevel::Gfx12, texture, None, false).unwrap();
+        let mut guest_bytes = vec![0u8; (kept.guest_range().end - kept.guest_range().start) as usize];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for b in guest_bytes.iter_mut() {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            *b = seed as u8;
+        }
+        if format == 181 {
+            // No reserved BC7 mode (a zero first byte): every block decodes.
+            for block in guest_bytes.chunks_mut(16) {
+                if block[0] == 0 { block[0] = 0x40; }
+            }
+        }
+        let kept_image = kept.upload(&dev, &guest_bytes).unwrap();
+        let decoded_image = decoded.upload(&dev, &guest_bytes).unwrap();
+        let (a, b) = (sample(kept_image.descriptor()), sample(decoded_image.descriptor()));
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let differ = a.iter().zip(&b).filter(|(x, y)| (*x - *y).abs() > tolerance + 1e-6).count();
+        let lit = b.iter().filter(|v| **v != 0.0).count();
+        eprintln!("{name} {size}x{size} linear blocks vs decoded RGBA8: {differ} of 16384 channels differ beyond {tolerance}, worst {worst}, {lit} channels nonzero");
+        assert!(lit > 4096, "{name}: the decoded arm sampled nothing");
+        assert_eq!(differ, 0, "{name}: kept blocks sample differently");
+        drop((kept_image, decoded_image));
+    }
+    eprintln!("gfx12 linear BC sampling: PASS");
+}
+
 #[test]
 #[ignore = "GPU: gfx1201 RG8 UINT/UNORM component order, serialize under both rig locks"]
 fn gfx12_rg8_view_component_order() {

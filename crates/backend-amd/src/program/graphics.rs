@@ -276,9 +276,29 @@ pub enum HostImageFormat {
     Rgba16Uint = 55,
     R8Srgb = 64,
     Rg8Srgb = 65,
+    // Block formats: one element is a 4x4 block (`is_block`).
+    Bc1Unorm = 109,
+    Bc1Srgb = 110,
+    Bc2Unorm = 111,
+    Bc2Srgb = 112,
+    Bc3Unorm = 113,
+    Bc3Srgb = 114,
+    Bc4Unorm = 115,
+    Bc4Snorm = 116,
+    Bc5Unorm = 117,
+    Bc5Snorm = 118,
+    Bc6Ufloat = 119,
+    Bc6Sfloat = 120,
+    Bc7Unorm = 121,
+    Bc7Srgb = 122,
 }
 
 impl HostImageFormat {
+    /// A 4x4 block per element: `texel_bytes` is the block's.
+    pub(crate) fn is_block(self) -> bool {
+        (Self::Bc1Unorm as u8..=Self::Bc7Srgb as u8).contains(&(self as u8))
+    }
+
     pub(crate) fn texel_bytes(self) -> u64 {
         match self {
             Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Srgb => 1,
@@ -286,6 +306,9 @@ impl HostImageFormat {
             Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Uint | Self::Rgba8Srgb
             | Self::Rg16Unorm | Self::Rg16Snorm | Self::Rg16Uint | Self::Rgb10A2Unorm | Self::A2Bgr10Unorm | Self::Rgba8Snorm => 4,
             Self::Rg32Uint | Self::Rg32Float | Self::Rgba16Float | Self::Rgba16Unorm | Self::Rgba16Snorm | Self::Rgba16Uint => 8,
+            Self::Bc1Unorm | Self::Bc1Srgb | Self::Bc4Unorm | Self::Bc4Snorm => 8,
+            Self::Bc2Unorm | Self::Bc2Srgb | Self::Bc3Unorm | Self::Bc3Srgb | Self::Bc5Unorm | Self::Bc5Snorm
+            | Self::Bc6Ufloat | Self::Bc6Sfloat | Self::Bc7Unorm | Self::Bc7Srgb => 16,
             Self::Rgba32Float | Self::Rgba32Uint => 16,
         }
     }
@@ -337,8 +360,12 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
     }
     let bpe = view.format.texel_bytes();
     let pitch = view.row_pitch / bpe;
-    if view.row_pitch % bpe != 0 || pitch < u64::from(view.width) || pitch > max_pitch
-        || view.row_pitch.checked_mul(u64::from(view.height))? > view.size
+    // Pitch and rows in elements: 4x4 blocks for block formats (the extent stays in texels).
+    let block = if view.format.is_block() { 4 } else { 1 };
+    let (row_elements, rows) = (view.width.div_ceil(block), view.height.div_ceil(block));
+    if view.row_pitch % bpe != 0 || pitch < u64::from(row_elements) || pitch > max_pitch
+        || view.row_pitch.checked_mul(u64::from(rows))? > view.size
+        || (block != 1 && (!gfx.is_gfx12() || view.modifier != 0))
     {
         return None;
     }
@@ -356,7 +383,7 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
     };
     let width = view.width - 1;
     let height = view.height - 1;
-    let pitch_word = if pitch > u64::from(view.width) { (pitch - 1) as u32 } else { 0 };
+    let pitch_word = if pitch > u64::from(row_elements) { (pitch - 1) as u32 } else { 0 };
     Some([
         (view.va >> 8) as u32,
         ((view.va >> 40) as u32 & 0xff) | (u32::from(view.format as u8) << format_shift) | ((width & 3) << 30),

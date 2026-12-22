@@ -96,7 +96,7 @@ impl Axes {
         let shift = plan.guest.element_bytes.trailing_zeros();
         if (width, height) != (plan.host.width, plan.host.height)
             || target.element_bytes != plan.guest.element_bytes || target.range() != plan.guest_range()
-            || plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || layers != plan.layers
+            || plan.bc.is_some() || plan.blocks || m.tail.is_some() || m.offset != 0 || layers != plan.layers
             || !(1..=8192).contains(&layers)
             || width == 0 || height == 0 || width > 16384 || height > 16384
             || plan.size() > u32::MAX.into() || layout.size(layers) > u32::MAX.into()

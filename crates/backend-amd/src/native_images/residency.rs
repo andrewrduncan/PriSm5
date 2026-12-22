@@ -115,11 +115,22 @@ impl NativeImagePool {
         self.budget.used.load(Ordering::Acquire)
     }
 
+    /// A budget refusal; the first 16 name what was refused and how full the pool is, so a
+    /// level run shows what fills it.
+    fn refused(&self, bytes: u64, plan: &LinearImagePlan) -> String {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            eprintln!("native image GTT budget: refused {} MiB for {} (pool {} of {} MiB used, {} in flight)",
+                bytes >> 20, plan.describe(), self.used() >> 20, self.budget.limit >> 20, self.in_flight.len());
+        }
+        "native image GTT budget".into()
+    }
+
     /// The source bytes must be stable for the duration of the upload.
     pub fn upload(&self, plan: LinearImagePlan, guest: &[u8]) -> Result<Arc<NativeImage>, String> {
         // GpuBuf's GTT allocation granularity, including unused end padding.
         let bytes = plan.size().next_multiple_of(1 << 16);
-        let allocation = self.budget.reserve(bytes).ok_or("native image GTT budget")?;
+        let allocation = self.budget.reserve(bytes).ok_or_else(|| self.refused(bytes, &plan))?;
         let mut image = plan.upload(&self.device, guest)?;
         assert_eq!(image.allocation_size(), bytes);
         image.allocation = Some(allocation);
@@ -147,7 +158,8 @@ impl NativeImagePool {
                 .ok().map(std::sync::Mutex::new)
         }) else { return Ok(None) };
         let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
-        let allocation = self.budget.reserve(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
+        let bytes = p.size().next_multiple_of(1 << 16);
+        let allocation = self.budget.reserve(bytes).ok_or_else(|| self.refused(bytes, p))?;
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
         let (buffer, vram) = shadow_buffer(&self.device, p)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;

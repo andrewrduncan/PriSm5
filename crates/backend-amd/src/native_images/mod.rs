@@ -251,6 +251,24 @@ impl SharedBytes {
     }
 }
 
+/// DS_NATIVE_BC_LINEAR=1: gfx12 shadows keep BC blocks instead of decoding them (WRIG 06:10Z,
+/// the rig's GTT is nearly full). Opt-in until the GPU fixture proves the sampled texels.
+fn bc_linear_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BC_LINEAR").as_deref() == Ok("1"))
+}
+
+/// The host block format of a guest BC1-7 format (gfx10 169..=182 are gfx11/12 109..=122).
+fn block_host_format(guest: u16) -> Option<HostImageFormat> {
+    use HostImageFormat::*;
+    Some(match guest {
+        169 => Bc1Unorm, 170 => Bc1Srgb, 171 => Bc2Unorm, 172 => Bc2Srgb, 173 => Bc3Unorm, 174 => Bc3Srgb,
+        175 => Bc4Unorm, 176 => Bc4Snorm, 177 => Bc5Unorm, 178 => Bc5Snorm, 179 => Bc6Ufloat, 180 => Bc6Sfloat,
+        181 => Bc7Unorm, 182 => Bc7Srgb,
+        _ => return None,
+    })
+}
+
 /// "native linear format N": the guest format the shadow has no host format for, named in
 /// the skip table (one leaked string per format).
 fn unmapped_format(guest: u16) -> &'static str {
@@ -310,6 +328,8 @@ pub(crate) fn host_format(guest: u16) -> Option<HostImageFormat> {
 pub struct LinearImagePlan {
     /// Block-compressed guest texels decoded into the host's plain format on upload.
     bc: Option<Bc>,
+    /// The host holds the guest's BC blocks themselves (gfx12, `bc_linear_on`): read-only too.
+    blocks: bool,
     guest: GuestSurface,
     /// The surface write-back retiles into when not `guest`'s equation (`retile_in_host`).
     write_back_as: Option<GuestSurface>,
@@ -330,6 +350,15 @@ impl LinearImagePlan {
     /// `new` over guest bytes in the host's own GFX11 equation when `host` is given
     /// (`GuestSurface::plan_with`): upload detiles and write-back retiles with it.
     pub fn new_with(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>, host: Option<surface::Gfx11Swizzle>) -> Result<Self, &'static str> {
+        Self::plan(gfx, texture, guest_pipes_log2, host, bc_linear_on())
+    }
+
+    /// `keep_blocks`: on gfx12, BC textures keep their blocks (`bc_linear_on`).
+    pub fn with_blocks(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>, keep_blocks: bool) -> Result<Self, &'static str> {
+        Self::plan(gfx, texture, guest_pipes_log2, None, keep_blocks)
+    }
+
+    fn plan(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>, host: Option<surface::Gfx11Swizzle>, keep_blocks: bool) -> Result<Self, &'static str> {
         let [_, w1, _, w3, w4, w5, ..] = texture.words;
         let kind = w3 >> 28;
         let levels = ((w5 >> 4) & 15) + 1;
@@ -342,16 +371,23 @@ impl LinearImagePlan {
             return Err("native linear descriptor needs a plain 2D texture");
         }
         let min_lod = (w1 >> 8) & 4095;
-        let bc = Bc::of(texture.format());
-        let format = match bc {
-            Some(bc) => bc.host_format(texture.format()),
-            None => host_format(texture.format()).ok_or_else(|| unmapped_format(texture.format()))?,
+        // gfx12 samples block formats from linear memory (addrlib gfx12: BC images take linear or
+        // 2D modes): the blocks are copied as they are, a quarter to an eighth of the decoded bytes.
+        let blocks = gfx.is_gfx12() && keep_blocks && block_host_format(texture.format()).is_some();
+        let bc = if blocks { None } else { Bc::of(texture.format()) };
+        let format = match (blocks, bc) {
+            (true, _) => block_host_format(texture.format()).unwrap(),
+            (false, Some(bc)) => bc.host_format(texture.format()),
+            (false, None) => host_format(texture.format()).ok_or_else(|| unmapped_format(texture.format()))?,
         };
         let guest = GuestSurface::plan_with(texture, guest_pipes_log2, host)?;
         let (width, height) = texture.dimensions();
         let host_element = bc.map_or(guest.element_bytes, Bc::texel_bytes);
         let element_log2 = host_element.trailing_zeros();
-        let layout = if gfx.is_gfx12() {
+        let layout = if blocks {
+            // Elements are 4x4 blocks; mips shrink in blocks (ShiftCeil), rows pad to 128 bytes.
+            surface::gfx12_linear(element_log2, width.div_ceil(4), height.div_ceil(4), levels)
+        } else if gfx.is_gfx12() {
             surface::gfx12_linear(element_log2, width, height, levels)
         } else {
             surface::layout(0, element_log2, width, height, levels, false, 0).ok_or("native linear layout")?
@@ -363,11 +399,17 @@ impl LinearImagePlan {
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
         let view_words = [w3 & 0x000f_f000, w4, min_lod];
-        Ok(Self { bc, guest, write_back_as: None, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
+        Ok(Self { bc, blocks, guest, write_back_as: None, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
         self.guest.range()
+    }
+
+    /// For refusal logs: extent, host format, how BC is held, levels and layers.
+    pub fn describe(&self) -> String {
+        let bc = if self.blocks { " (BC blocks)" } else if self.bc.is_some() { " (BC decoded)" } else { "" };
+        format!("{}x{} {:?}{bc} {} levels {} layers", self.host.width, self.host.height, self.host.format, self.layout.mips.len(), self.layers)
     }
 
     /// See [`GuestSurface::host_mode`].
@@ -379,7 +421,7 @@ impl LinearImagePlan {
     /// place would leave it), so the surface is then host-tiled and in-place views read it.
     /// Unchanged (false) when `texture` has no host-equation plan over the same bytes.
     pub fn retile_in_host(&mut self, texture: GuestTexture, host: surface::Gfx11Swizzle) -> bool {
-        if self.guest.host_mode().is_some() || self.bc.is_some() {
+        if self.guest.host_mode().is_some() || self.bc.is_some() || self.blocks {
             return self.guest.host_mode().is_some();
         }
         match GuestSurface::plan_with(texture, None, Some(host)) {
@@ -460,7 +502,7 @@ impl LinearImagePlan {
 
     /// `copy_back`, in the guest's own equation unless `as_written` (`retile_in_host`).
     fn copy_back_in(&self, host: &[u8], guest: &mut [u8], as_written: bool) -> Result<(), &'static str> {
-        if self.bc.is_some() {
+        if self.bc.is_some() || self.blocks {
             return Err("written block-compressed shadow");
         }
         let host = host.get(..self.size() as usize).ok_or("native image input size")?;
@@ -476,14 +518,14 @@ impl LinearImagePlan {
     }
 
     pub(crate) fn can_refresh_slices(&self) -> bool {
-        self.bc.is_none() && matches!(&self.guest.layout, GuestLayout::Planes(_, layers) if *layers > 1)
+        self.bc.is_none() && !self.blocks && matches!(&self.guest.layout, GuestLayout::Planes(_, layers) if *layers > 1)
     }
 
     // Array slices contain complete mip chains, including shared tails.
     // Refresh every level of each touched slice, never split a tail.
     fn refresh_slices(&self, guest: &[u8], host: &mut [u8], pages: &[u64]) -> Result<bool, &'static str> {
         let GuestLayout::Planes(layout, layers) = &self.guest.layout else { return Ok(false) };
-        if *layers < 2 || self.bc.is_some() || pages.is_empty() || pages.len() > 64 {
+        if *layers < 2 || self.bc.is_some() || self.blocks || pages.is_empty() || pages.len() > 64 {
             return Ok(false);
         }
         let mut changed = false;
@@ -827,12 +869,12 @@ impl NativeImage {
     /// an array, volume or block-compressed copy), whose first mip starts the buffer with the
     /// host's linear pitch (the one the CB derives from the width). None: not renderable.
     pub fn colour_target_va(&self) -> Option<u64> {
-        (!self.plan.array && !self.plan.volume && self.plan.bc.is_none()).then_some(self.buffer.va)
+        (!self.plan.array && !self.plan.volume && self.plan.bc.is_none() && !self.plan.blocks).then_some(self.buffer.va)
     }
 
     pub(crate) fn array_colour_va(&self, layer: u32) -> Option<u64> {
         let p = &self.plan;
-        if !p.array || p.cube || p.bc.is_some() || layer >= p.layers || p.layout.mips.len() != 1
+        if !p.array || p.cube || p.bc.is_some() || p.blocks || layer >= p.layers || p.layout.mips.len() != 1
             || p.host.row_pitch != u64::from(p.host.width) * 4 || p.host.row_pitch % 256 != 0
             || p.layout.slice_size != p.host.row_pitch * u64::from(p.host.height)
             || p.size() > self.buffer.size {
@@ -878,6 +920,35 @@ mod tests {
     use super::*;
 
     const SW9_R16: [u32; 8] = [0x3092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+
+    #[test]
+    fn gfx12_keeps_bc_blocks_linear_at_a_quarter_of_the_decoded_bytes() {
+        let bc7 = [0x11057000, 0xcb500000, 0x81ffc1ff, 0x90900fac, 0, 0x020000b0, 0xb5, 0];
+        let decoded = LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(bc7), Some(4), false).unwrap();
+        let kept = LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(bc7), Some(4), true).unwrap();
+        assert!(kept.blocks && kept.bc.is_none() && !decoded.blocks && decoded.bc.is_some());
+        assert_eq!(kept.host.format, HostImageFormat::Bc7Unorm);
+        assert_eq!(kept.describe(), "2048x2048 Bc7Unorm (BC blocks) 12 levels 1 layers");
+        assert!(decoded.describe().contains("Rgba8Unorm (BC decoded)"));
+        // 2048x2048 BC7: 512x512 blocks of 16 bytes, rows 8192 bytes (already 128-aligned).
+        assert_eq!(kept.host.row_pitch, 512 * 16);
+        assert_eq!(kept.layout.mips[0].pitch, 512);
+        assert_eq!(kept.layout.mips[11].pitch, 8, "a 1x1 mip is one block, padded to 128 bytes");
+        assert!(decoded.size() > 3 * kept.size() + kept.size() * 9 / 10, "RGBA8 is about four times BC7 (small mips pad)");
+        // The T# keeps the texel extent and the BC7 format; it fits the allocation.
+        let d = kept.descriptor(GfxLevel::Gfx12, 0x10_0000_0000, kept.size()).unwrap();
+        assert_eq!((d[1] >> 17) & 0xff, 121, "GFX12 BC7_UNORM");
+        assert_eq!((d[1] >> 30) | (d[2] & 0x3fff) << 2, 2047, "width in texels");
+        // Never written back, never a colour target.
+        assert_eq!(kept.copy_back(&vec![0; kept.size() as usize], &mut []), Err("written block-compressed shadow"));
+        // gfx11 keeps decoding; non-BC formats are unchanged.
+        assert!(LinearImagePlan::with_blocks(GfxLevel::Gfx11_5, GuestTexture::decode(bc7), Some(4), true).unwrap().bc.is_some());
+        // BC6H, which nothing decodes, is admitted only as blocks.
+        let mut bc6 = bc7;
+        bc6[1] = (bc6[1] & !(0x1ff << 20)) | 179 << 20;
+        assert!(LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(bc6), Some(4), false).is_err());
+        assert_eq!(LinearImagePlan::with_blocks(GfxLevel::Gfx12, GuestTexture::decode(bc6), Some(4), true).unwrap().host.format, HostImageFormat::Bc6Ufloat);
+    }
 
     #[test]
     fn des_menu_bc_textures_plan_linear_shadows() {
