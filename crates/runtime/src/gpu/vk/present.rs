@@ -37,6 +37,8 @@ struct Presenter {
     frame: usize,
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     upload: Option<(vk::Image, vk::DeviceMemory, u32, u32)>,
+    /// `Source::Guest`'s copy: image, memory, size and format.
+    guest: Option<(vk::Image, vk::DeviceMemory, u32, u32, vk::Format)>,
     /// The halving chain's images, largest first.
     halves: Vec<Half>,
     /// An sRGB frame's bits in its UNORM format (`stored_values_format`).
@@ -379,6 +381,37 @@ pub enum Source {
     Image { image: vk::Image, format: vk::Format, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool, buffer: u64 },
     /// Linear BGRA8 pixels.
     Pixels { data: Vec<u8>, width: u32, height: u32 },
+    /// A linear guest display buffer copied on the GPU from its imported memory (`guest_import`
+    /// first): `pitch` in pixels, 4 bytes each; `ten_bit`: 2:10:10:10 (B in the low bits), else
+    /// 8:8:8:8 BGRA. The values it stores are shown, as `Pixels` shows its bytes.
+    Guest { addr: u64, pitch: u32, width: u32, height: u32, ten_bit: bool },
+}
+
+/// Guest display buffers imported for `Source::Guest`: (address, bytes, buffer, offset of the
+/// address in it). Display buffers live as long as the process; at most 16 are kept.
+static GUEST_IMPORTS: parking_lot::Mutex<Vec<(u64, u64, vk::Buffer, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Imports the guest range [addr, addr+bytes) for `Source::Guest` once; false: it cannot be
+/// (the caller converts on the CPU).
+pub fn guest_import(addr: u64, bytes: u64) -> bool {
+    let mut g = GUEST_IMPORTS.lock();
+    if g.iter().any(|e| e.0 == addr && e.1 >= bytes) {
+        return true;
+    }
+    if g.len() >= 16 {
+        return false;
+    }
+    let Some(c) = super::try_ctx() else { return false };
+    match super::hostmem::import(c, addr, bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
+        Ok((buffer, _, offset)) => {
+            g.push((addr, bytes, buffer, offset));
+            true
+        }
+        Err(e) => {
+            crate::warn!("present: guest display buffer {addr:#x} ({bytes:#x} bytes) not imported ({e}); converted on the CPU");
+            false
+        }
+    }
 }
 
 /// Exclusive fullscreen given up for the session: its recoveries did not bring the frames back
@@ -1068,6 +1101,7 @@ pub fn init(title: &str) -> Result<(), String> {
             frame: 0,
             staging: None,
             upload: None,
+            guest: None,
             halves: Vec::new(),
             raw: None,
             logged: (0, 0, 0, 0),
@@ -1223,6 +1257,14 @@ pub fn present(src: Source) -> bool {
                 barrier(c, cmd, image, layout, to);
                 (image, format, layout, width, height)
             }
+            Source::Guest { addr, pitch, width, height, ten_bit } => match upload_guest(p, cmd, addr, pitch, width, height, ten_bit) {
+                Ok((img, format)) => (img, format, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
+                Err(e) => {
+                    crate::error!("present guest copy: {e}");
+                    c.device.end_command_buffer(cmd).ok();
+                    return false;
+                }
+            },
             Source::Pixels { data, width, height } => match upload_pixels(p, cmd, &data, width, height) {
                 Ok(img) => (img, vk::Format::B8G8R8A8_SRGB, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
                 Err(e) => {
@@ -1636,6 +1678,46 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
         c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
         p.halves.push(Half { image, memory, format, width: w, height: h });
         Ok(image)
+    }
+}
+
+/// `Source::Guest`'s display buffer copied on the GPU into the presenter's image of its format.
+unsafe fn upload_guest(p: &mut Presenter, cmd: vk::CommandBuffer, addr: u64, pitch: u32, w: u32, h: u32, ten_bit: bool) -> Result<(vk::Image, vk::Format), String> {
+    let c = ctx();
+    let bytes = pitch as u64 * h as u64 * 4;
+    let (buffer, offset) = GUEST_IMPORTS.lock().iter().find(|e| e.0 == addr && e.1 >= bytes).map(|e| (e.2, e.3)).ok_or("the display buffer is not imported")?;
+    let format = if ten_bit { vk::Format::A2R10G10B10_UNORM_PACK32 } else { vk::Format::B8G8R8A8_SRGB };
+    unsafe {
+        if p.guest.as_ref().is_none_or(|u| (u.2, u.3, u.4) != (w, h, format)) {
+            // (The old image is left, as `upload_pixels` leaves its own: a frame in flight may
+            // still read it, and a size or format change is rare.)
+            let ici = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+            let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+            let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;
+            p.guest = Some((img, mem, w, h, format));
+        }
+        let img = p.guest.unwrap().0;
+        barrier(c, cmd, img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let region = vk::BufferImageCopy {
+            buffer_offset: offset,
+            buffer_row_length: pitch,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+        };
+        c.device.cmd_copy_buffer_to_image(cmd, buffer, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        barrier(c, cmd, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        Ok((img, format))
     }
 }
 

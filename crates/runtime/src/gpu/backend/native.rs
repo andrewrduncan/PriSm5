@@ -301,6 +301,16 @@ impl NativeHost for Host {
         let (ow, oh) = (w / step, h / step);
         let hdr = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
         let bytes = pitch as u64 * h as u64 * 4;
+        // On the GPU: the presenter copies the buffer from its imported memory, no CPU pass over
+        // the pixels (REUSE-MAP display conversion; DS_NATIVE_PRESENT_CPU=1, or the poison
+        // diagnostic, keeps the CPU conversion below).
+        static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cpu = *CPU.get_or_init(|| crate::mem::env_is("DS_NATIVE_PRESENT_CPU", "1") || crate::mem::env_is("DS_NATIVE_PRESENT_POISON", "1"));
+        if !cpu && crate::gpu::present::ready() && guarded(|table| Some(covered(table, b.addr, bytes))).unwrap_or(false)
+            && crate::gpu::present::guest_linear(b.addr, pitch, w, h, hdr)
+        {
+            return PresentResult::Presented;
+        }
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {
                 return None;

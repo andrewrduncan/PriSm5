@@ -42,6 +42,25 @@ pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
     super::present_metal::pixels(data, width, height);
 }
 
+/// Shows the linear guest display buffer at `addr` (`pitch` pixels a row, 4 bytes each;
+/// `ten_bit`: 2:10:10:10) by a GPU copy from its memory. False: it cannot be imported here (the
+/// caller converts it on the CPU and uses `pixels`).
+pub fn guest_linear(addr: u64, pitch: u32, width: u32, height: u32, ten_bit: bool) -> bool {
+    #[cfg(gpu_vulkan)]
+    {
+        if !super::vk::present::guest_import(addr, pitch as u64 * height as u64 * 4) {
+            return false;
+        }
+        super::vk::present::present(super::vk::present::Source::Guest { addr, pitch, width, height, ten_bit });
+        true
+    }
+    #[cfg(gpu_metal)]
+    {
+        let _ = (addr, pitch, width, height, ten_bit);
+        false
+    }
+}
+
 /// Resolves a guest display buffer in the backend, retaining the existing image-selection
 /// diagnostics and black fallback. Query the guest registration at the same points as before:
 /// the buffer's size before image lookup (or before the fallback), HDR only for a rendered image.
