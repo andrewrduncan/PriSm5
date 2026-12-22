@@ -1954,7 +1954,7 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
 /// Why the open-list Load proof is not tried (None: it is), first reason first, as the time
 /// line it is counted under: the switch, CP items, the length cap, then the first node kind it
 /// cannot prove (a draw, a release, a memory node).
-fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, mut ops: impl Iterator<Item = &'a Op>) -> Option<&'static str> {
+fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, draws: bool, mut ops: impl Iterator<Item = &'a Op>) -> Option<&'static str> {
     if !enabled {
         return Some("load: proof off");
     }
@@ -1965,7 +1965,7 @@ fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, mut ops: im
         return Some("load: proof gives up: over 64 nodes");
     }
     ops.find_map(|op| match op {
-        Op::Draw(_) => Some("load: proof gives up: a draw in the list"),
+        Op::Draw(_) if !draws => Some("load: proof gives up: a draw in the list"),
         Op::Release(_) => Some("load: proof gives up: a release in the list"),
         Op::Memory(_) => Some("load: proof gives up: a memory node in the list"),
         _ => None,
@@ -2485,14 +2485,23 @@ impl Backend for NativeBackend {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         // This proof requires inline descriptors even for indexed stores.
         // (Why the proof gives up, first reason first, as time lines: what is left to prove.)
+        // DS_NATIVE_BATCH_LOAD_DRAWS=1 (with it, GFX12): draws in the list are proved too.
+        static DRAWS: OnceLock<bool> = OnceLock::new();
+        let draws = self.gfx.is_gfx12() && *DRAWS.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOAD_DRAWS").as_deref() == Ok("1"));
         let gives_up = load_proof_gives_up(*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1")),
-            !list.items().is_empty(), list.work().len(), list.work().iter().map(|w| &w.node.op));
+            !list.items().is_empty(), list.work().len(), draws, list.work().iter().map(|w| &w.node.op));
         if let Some(why) = gives_up {
             time(why, Duration::ZERO);
             return true;
         }
         let start = Instant::now();
         let hazard = list.work().iter().enumerate().any(|(i, work)| {
+            if matches!(work.node.op, Op::Draw(_)) {
+                let t = Instant::now();
+                let hazard = self.draw_load_hazard(list, work.state, range);
+                time(if hazard { "load: draw may write" } else { "load: draw disjoint" }, t.elapsed());
+                return hazard;
+            }
             if !matches!(work.node.op, Op::Dispatch(_)) { return false; }
             let Some(key) = Self::dispatch_key(list, i) else { return true };
             // Only use already analysed programs with an exact current code match.
@@ -2912,11 +2921,11 @@ mod access_tests {
     fn the_load_proof_names_why_it_gives_up_first_reason_first() {
         let copy = Op::Memory(guest_gpu::ir::Memory::Copy { source: 1, destination: 0, wide: false, from: 0, to: 0 });
         let mem = [Op::Nop, copy.clone()];
-        assert_eq!(load_proof_gives_up(false, true, 100, mem.iter()), Some("load: proof off"));
-        assert_eq!(load_proof_gives_up(true, true, 100, mem.iter()), Some("load: proof gives up: CP items in the list"));
-        assert_eq!(load_proof_gives_up(true, false, 65, mem.iter()), Some("load: proof gives up: over 64 nodes"));
-        assert_eq!(load_proof_gives_up(true, false, 2, mem.iter()), Some("load: proof gives up: a memory node in the list"));
-        assert_eq!(load_proof_gives_up(true, false, 1, [Op::Nop].iter()), None);
+        assert_eq!(load_proof_gives_up(false, true, 100, false, mem.iter()), Some("load: proof off"));
+        assert_eq!(load_proof_gives_up(true, true, 100, false, mem.iter()), Some("load: proof gives up: CP items in the list"));
+        assert_eq!(load_proof_gives_up(true, false, 65, false, mem.iter()), Some("load: proof gives up: over 64 nodes"));
+        assert_eq!(load_proof_gives_up(true, false, 2, false, mem.iter()), Some("load: proof gives up: a memory node in the list"));
+        assert_eq!(load_proof_gives_up(true, false, 1, false, [Op::Nop].iter()), None);
     }
 
     #[test]
