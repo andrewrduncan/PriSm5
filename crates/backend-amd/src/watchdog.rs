@@ -87,6 +87,12 @@ pub fn note_program(va: u64, what: impl FnOnce() -> String) {
 }
 
 /// Guest code of placed programs by host address (`note_program_code`), for the dump.
+/// Retain the guest snapshot used for this placement, including table-backed PS programs.
+pub(crate) fn note_draw_program(va: u64, words: &[u32], what: impl FnOnce() -> String) {
+    note_program_code(va, words);
+    note_program(va, what);
+}
+
 static CODE: Mutex<Option<std::collections::HashMap<u64, Vec<u32>>>> = Mutex::new(None);
 
 /// The guest words of the program placed at `va` (while the watchdog runs): a dump writes them
@@ -706,9 +712,12 @@ mod tests {
     }
 
 
+    static NOTE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_dump_writes_the_guest_code_of_the_programs_it_runs() {
         // (The flag is the process's: set it only for the note, as `start` would.)
+        let _guard = NOTE_LOCK.lock().unwrap();
         let was = RUNNING.swap(true, Relaxed);
         let va = (0x0106_9000u64 | 0x80 << 32) << 8;
         note_program_code(va, &[0xbf81_0000]);
@@ -727,6 +736,7 @@ mod tests {
     /// 0xffff8001_05940000; the dump writes that table's descriptors beside the IBs.
     #[test]
     fn a_dump_writes_the_host_image_tables_its_shader_registers_point_at() {
+        let _guard = NOTE_LOCK.lock().unwrap();
         let was = RUNNING.swap(true, Relaxed);
         let va = 0x8001_0594_0000u64;
         let t: Vec<u32> = (0..16).collect();
@@ -752,6 +762,27 @@ mod tests {
         let ib = [0xc003ba04, 0x30, 7, 9, 0x80, 0xc0027600, 7, 0x207ff, 0x0106a8b4, 0xc0047600, 0x88, 0x5ff0bff, 0x0106a88f, 0xc0002, 4];
         let found = programs_in(&ib, &|va| Some(format!("{va:x}")).filter(|_| va == 0x8001_06a8_b400 || va == 0x8001_06a8_8f00));
         assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0x8001_06a8_b400, 0x8001_06a8_8f00]);
+    }
+
+    #[test]
+    fn gfx12_dump_writes_both_draw_programs_from_the_placed_snapshots() {
+        let _guard = NOTE_LOCK.lock().unwrap();
+        let was = RUNNING.swap(true, Relaxed);
+        let ps = 0xffff_8001_06a8_b400u64;
+        let es = 0xffff_8001_06a8_8f00u64;
+        note_draw_program(ps, &[0x1234_5678, 0xbf81_0000], || "Pixel".into());
+        note_draw_program(es, &[0x0102_0304], || "Primitive".into());
+        RUNNING.store(was, Relaxed);
+        let ib = vec![0xc003ba04, 0x30, 7, 9, 0x80, 0xc0027600, 7, 0x207ff, 0x0106a8b4,
+                      0xc0047600, 0x88, 0x5ff0bff, 0x0106a88f, 0xc0002, 4];
+        let st = Stall { queue: QueueId(0), submitted: 2, completed: 1,
+            stalled_for: Duration::from_secs(1), recent: vec![(2, ib)] };
+        let dir = std::env::temp_dir().join(format!("watchdog-draw-{}", std::process::id()));
+        write_dumps(&Trip { stalled: vec![st], others: Vec::new() }, &dir);
+        let read = |va: u64| std::fs::read(dir.join(format!("native-hang/program-{va:x}.bin"))).unwrap();
+        assert_eq!(read(0x8001_06a8_b400), [0x78, 0x56, 0x34, 0x12, 0, 0, 0x81, 0xbf]);
+        assert_eq!(read(0x8001_06a8_8f00), [4, 3, 2, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1046,7 +1046,7 @@ s_endpgm
         };
         let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
-                crate::watchdog::note_program(placed.va, || format!("{stage:?} guest {:#x}", launch.code_base));
+                crate::watchdog::note_draw_program(placed.va, &words, || format!("{stage:?} guest {:#x}", launch.code_base));
                 Ok(Stage {
                     va: placed.va, vgprs: p.program.vgprs, bytes: (p.program.code.len() * 4) as u32,
                     ring: p.program.attribute_ring, table: None,
@@ -1070,7 +1070,7 @@ s_endpgm
                     .map_err(|t| format!("{e}; image table: {t}"))
                     .and_then(|p| {
                         let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
-                        crate::watchdog::note_program(placed.va, || format!("{stage:?} guest {:#x} (image table)", launch.code_base));
+                        crate::watchdog::note_draw_program(placed.va, &words, || format!("{stage:?} guest {:#x} (image table)", launch.code_base));
                         let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
                         Ok(Stage {
                             va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
