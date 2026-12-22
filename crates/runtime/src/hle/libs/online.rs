@@ -505,6 +505,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceSsl", [sceSslInit, sceSslTerm, sceSslGetCaCerts, sceSslFreeCaCerts]);
     reg!(r, "libScePosix", [
         socket, bind, listen, accept, connect, getsockname, recv, recvfrom, send, sendto, setsockopt, shutdown, select, fcntl, inet_ntop,
+        getpeername, getsockopt, inet_pton,
     ]);
     reg!(r, "libSceNpManager", [sceNpGetSandboxInfo]);
     reg!(r, "libSceCommonDialog", [sceCommonDialogInitialize]);
@@ -623,6 +624,17 @@ sysv! {
         crate::hle::write_cstr(dst, size as usize, &s);
         dst
     }
+    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
+    /// 1: written; 0: not an address of that family.
+    fn inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32 {
+        let s = cstr(src);
+        match af {
+            2 => match s.parse::<std::net::Ipv4Addr>() { Ok(a) => { std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 4); 1 } Err(_) => 0 },
+            28 => match s.parse::<std::net::Ipv6Addr>() { Ok(a) => { std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 16); 1 } Err(_) => 0 },
+            _ => { crate::hle::kernel::set_errno(POSIX_EAFNOSUPPORT); -1 }
+        }
+    }
     fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
     /// The CA certificates (SceSslCaCerts {certs*, u64 count, pool*}): none, as no TLS
     /// connection is made.
@@ -654,4 +666,23 @@ fn posix_socket_helpers() {
     let ready = |nfds, open: &dyn Fn(i32) -> bool| unsafe { set_ready(set.as_ptr(), nfds, open) };
     assert_eq!((ready(71, &|_| true), ready(70, &|_| true), ready(3, &|_| false)), (Some(2), Some(1), Some(0)));
     assert_eq!((ready(71, &|fd| fd == 3), unsafe { set_ready(std::ptr::null(), 71, &|_| false) }), (None, Some(0)));
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn inet_pton_reads_what_inet_ntop_writes() {
+        unsafe {
+            for (af, text) in [(2, c"192.168.0.1"), (28, c"fe80::1")] {
+                let (mut a, mut s) = ([0u8; 16], [0u8; 64]);
+                assert_eq!(inet_pton(af, text.as_ptr() as _, a.as_mut_ptr()), 1);
+                assert!(!inet_ntop(af, a.as_ptr(), s.as_mut_ptr(), 64).is_null());
+                assert_eq!(cstr(s.as_ptr()), text.to_str().unwrap());
+            }
+            assert_eq!(inet_pton(2, c"300.1.1.1".as_ptr() as _, [0u8; 16].as_mut_ptr()), 0);
+            assert_eq!(inet_pton(9, c"x".as_ptr() as _, [0u8; 16].as_mut_ptr()), -1);
+        }
+    }
 }
