@@ -704,6 +704,9 @@ fn prepare_fixed(
             if r(blend) == 0x6501_0501 {
                 state.set(blend, &[0x4000_0501]);
                 state.set(0x28760 + 4 * slot, &[0x0151_0151]);
+            } else if let Some((control, opt)) = blend_gfx12(r(blend)) {
+                state.set(blend, &[control]);
+                state.set(0x28760 + 4 * slot, &[opt]);
             }
         }
     }
@@ -747,6 +750,28 @@ fn prepare_fixed(
         state.set(0x30908, &[r(0x30908)]);
     }
     Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
+}
+
+/// CB_BLEND_CONTROL and SX_MRT_BLEND_OPT for the guest's blend equation; None when it does not
+/// blend. The fields are the same, but GFX12 numbers the factors past SRC_ALPHA_SATURATE two
+/// lower (GFX10 has BOTH_SRC_ALPHA and BOTH_INV_SRC_ALPHA there). The SX is told to skip no
+/// pixel for its colour (PRESERVE_ALL_IGNORE_NONE), which holds for every equation.
+fn blend_gfx12(guest: u32) -> Option<(u32, u32)> {
+    if guest & 1 << 30 == 0 {
+        return None;
+    }
+    let half = |bits: u32| {
+        let factor = |f: u32| match f & 31 { f @ 13..=20 => f - 2, f => f };
+        let function = bits >> 5 & 7;
+        // DST_PLUS_SRC, SRC_MINUS_DST, MIN, MAX, DST_MINUS_SRC as OPT_COMB_*.
+        let opt = [1, 2, 3, 4, 5].get(function as usize).copied().unwrap_or(1);
+        (factor(bits) | function << 5 | factor(bits >> 8) << 8, 0x11 | opt << 8)
+    };
+    let (colour, colour_opt) = half(guest);
+    let separate = guest & 1 << 29 != 0;
+    let (alpha, alpha_opt) = half(if separate { guest >> 16 } else { guest });
+    let control = 1 << 30 | colour | if separate { 1 << 29 | alpha << 16 } else { 0 };
+    Some((control, colour_opt | alpha_opt << 16))
 }
 
 /// GE_CNTL for a guest passthrough primitive shader, from the guest's (primitives in bits 0..9,
@@ -1327,7 +1352,7 @@ mod tests {
             assert_eq!(template.state.regs[&(0x28780 + 4 * slot)], 0x4000_0501);
             assert_eq!(template.state.regs[&(0x28760 + 4 * slot)], 0x0151_0151);
         }
-        assert_eq!(template.state.regs[&0x28784], 0);
+        assert_eq!(template.state.regs[&0x28784], 0x6501_0601); // (ONE, DST_ALPHA: blends too)
     }
 
     #[test]
@@ -1391,6 +1416,22 @@ mod tests {
         target.size += 1;
         target.va += 256;
         assert!(target.bind(&mut state).is_err());
+    }
+
+    #[test]
+    fn a_blend_equation_moves_with_its_factors_renumbered() {
+        // Text over its neighbour: SRC_ALPHA, ONE_MINUS_SRC_ALPHA; alpha ONE, ONE_MINUS_SRC_ALPHA.
+        assert_eq!(blend_gfx12(0x6501_0504), Some((0x6501_0504, 0x0111_0111)));
+        assert_eq!(blend_gfx12(0x4000_0504), Some((0x4000_0504, 0x0111_0111)));
+        assert_eq!(blend_gfx12(0x2501_0504), None); // not enabled
+        // CONSTANT_COLOR and its inverse (13, 14), then SRC1_ALPHA (17) added to nothing; MAX.
+        assert_eq!(blend_gfx12(0x4000_0e0d), Some((0x4000_0c0b, 0x0111_0111)));
+        assert_eq!(blend_gfx12(0x6000_0000 | 0x0011 << 16 | 0x0161), Some((0x6000_0000 | 0x000f << 16 | 0x0161, 0x0111_0411)));
+        // ... and the draw's state has it.
+        let guest = [(0x28780, 0x6501_0504)];
+        let target = ColorTarget { va: 0xffff_8001_0020_0000, width: 256, height: 256, layout: ColorLayout::Linear };
+        let draw = prepare_bringup_draw(&guest, target, 6).unwrap();
+        assert_eq!([draw.state.regs[&0x28780], draw.state.regs[&0x28760]], [0x6501_0504, 0x0111_0111]);
     }
 
     #[test]
