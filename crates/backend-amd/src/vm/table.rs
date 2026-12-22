@@ -106,6 +106,8 @@ pub struct Table {
     /// Ranges the kernel would not CLEAR after a remap to private memory or a failed map: they
     /// may still show their old pages. `retire` tries again on the parts no mapping covers.
     reclear: Vec<(u64, u64)>,
+    // Register pairs cluster on a few pages. Keep positive proofs only.
+    unique_pages: [Option<u64>; 16],
     stats: Stats,
 }
 
@@ -113,7 +115,7 @@ impl Table {
     /// `chunk`: bytes of section offset space per imported BO (a multiple of PAGE).
     pub fn new(chunk: u64) -> Table {
         assert!(chunk >= PAGE && chunk % PAGE == 0, "chunk must be a multiple of {PAGE}");
-        Table { chunk, ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), reclear: Vec::new(), stats: Stats::default() }
+        Table { chunk, unique_pages: [None; 16], ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), reclear: Vec::new(), stats: Stats::default() }
     }
 
     pub fn stats(&self) -> Stats {
@@ -167,6 +169,20 @@ impl Table {
             }
         }
         false
+    }
+
+    /// A whole-page proof also covers later subranges until a map or unmap.
+    /// Retirement only removes possible aliases. Failed clears remain a veto.
+    pub(crate) fn unique_load_source(&mut self, va: u64, len: u64) -> bool {
+        let page = va / PAGE;
+        if len == 0 || len > PAGE - va % PAGE || !self.reclear.is_empty() {
+            return self.unaliased(va, len);
+        }
+        let slot = page as usize % self.unique_pages.len();
+        if self.unique_pages[slot] == Some(page) { return true; }
+        if !self.unaliased(page * PAGE, PAGE) { return false; }
+        self.unique_pages[slot] = Some(page);
+        true
     }
 
     /// Whether a live range has one backing interval and no other GPU view of its bytes.
@@ -313,6 +329,7 @@ impl Table {
     /// Returns the bytes left unbacked by a failed import or map (the guest call still succeeds;
     /// the range is recorded as unreachable by the GPU).
     pub fn mapped(&mut self, k: &mut impl Kernel, va: u64, len: u64, src: Option<(Section, u64)>, now: &TicketSet) -> u64 {
+        self.unique_pages.fill(None);
         assert!(va % PAGE == 0 && len % PAGE == 0 && len > 0, "unaligned mapping {va:#x}+{len:#x}");
         if let Some((_, off)) = src {
             assert!(off % PAGE == 0, "unaligned backing offset {off:#x}");
@@ -411,6 +428,7 @@ impl Table {
     /// The guest is unmapping `[va, va + len)`: live parts become tombstones guarded by `now`
     /// (the work submitted so far). No kernel call.
     pub fn unmapping(&mut self, va: u64, len: u64, now: &TicketSet) {
+        self.unique_pages.fill(None);
         let end = va + len;
         for (s, iv) in self.carve(va, end) {
             match iv.state {
@@ -686,6 +704,24 @@ mod tests {
             assert!(table.gpu_live(alias, PAGE));
             agree(&table, &kernel);
         }
+    }
+
+    #[test]
+    fn load_source_cache_respects_page_boundaries_remaps_and_retirement() {
+        let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
+        let (base, alias, now) = (0x10_0000_0000, 0x20_0000_0000, TicketSet::EMPTY);
+        t.mapped(&mut k, base, PAGE, Some((D, 0)), &now);
+        assert!(t.unique_load_source(base, 8));
+        assert!(t.unique_load_source(base + 8, 8));
+        assert!(!t.unique_load_source(base + PAGE - 4, 8));
+        t.mapped(&mut k, alias, PAGE, Some((D, 0)), &now);
+        assert!(!t.unique_load_source(base, 8));
+        t.unmapping(alias, PAGE, &now);
+        assert!(!t.unique_load_source(base, 8));
+        t.retire(&mut k, &now);
+        assert!(t.unique_load_source(base, 8));
+        t.unmapping(base, PAGE, &now);
+        assert!(!t.unique_load_source(base, 8));
     }
 
     #[test]

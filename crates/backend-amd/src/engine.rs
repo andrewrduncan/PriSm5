@@ -525,7 +525,9 @@ impl NativeBackend {
 
     /// A mapping made before the backend existed (the runtime's snapshot at selection).
     pub fn map_existing(&self, start: u64, size: u64, backing: Backing, offset: u64) {
+        let started = Instant::now();
         self.queues.vm().mapped(start, size, Some((section(backing), offset)), || sync::TicketSet::EMPTY);
+        time("VM: initial map", started.elapsed());
     }
 
     fn submitted(&self) -> sync::TicketSet {
@@ -1166,6 +1168,33 @@ fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]
     }
 }
 
+/// Only immutable launch words may establish non-overlap. A guest-memory
+/// descriptor could change between this query and actual list translation.
+fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, user: &[u32], code: u64, range: GuestRange) -> bool {
+    if !res.written && !res.atomic { return false; }
+    if res.runtime || res.open || res.picked { return true; }
+    let mut words = [0; 8];
+    let Some(d) = words.get_mut(..res.dwords.len()) else { return true };
+    for (dst, p) in d.iter_mut().zip(&res.dwords) {
+        let Some(value) = word(&mut |_| None, p, user, code) else { return true };
+        *dst = value;
+    }
+    let (base, size) = match res.kind {
+        ResKind::Image if d.len() == 8 => {
+            let Ok(r) = crate::native_images::GuestTexture::decode(words).gfx11_data_range() else { return true };
+            (r.start, r.end - r.start)
+        }
+        _ => match resource_extent(res, Some(d), bounded) {
+            Ok(span) => span,
+            Err(_) => return true,
+        },
+    };
+    match (base.checked_add(size), range.start.checked_add(range.size)) {
+        (Some(end), Some(limit)) => base < limit && range.start < end,
+        _ => true,
+    }
+}
+
 pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
     for (index, r) in resources.iter().enumerate() {
@@ -1483,14 +1512,20 @@ impl Backend for NativeBackend {
         let Some((b, off)) = ev.backing else { return };
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
+        let started = Instant::now();
         self.queues.vm().mapped(ev.range.start, ev.range.size, Some((section(b), off)), || self.submitted());
+        drop(labels);
+        time("VM: map", started.elapsed());
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
         let r = ev.mapping.range;
+        let started = Instant::now();
         self.queues.vm().unmapping(r.start, r.size, || self.submitted());
+        drop(labels);
+        time("VM: unmap", started.elapsed());
     }
 
     fn host_wrote(&self, range: GuestRange) {
@@ -1600,6 +1635,37 @@ impl Backend for NativeBackend {
         let ticket = labels.writer(q, cond, self.queues.completed())?;
         let bytes = if cond.at.wide { 8 } else { 4 };
         self.queues.vm().unaliased(cond.at.address, bytes).then_some(ticket)
+    }
+
+    fn open_load_may_write(&self, list: &WorkList, range: GuestRange) -> bool {
+        // The walk still checks open CP writes and all submitted work separately.
+        // Do not move register reads across interrupts or guest label publication.
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() != Ok("0"))
+            || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
+            matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
+        {
+            return true;
+        }
+        let start = Instant::now();
+        let hazard = list.work().iter().enumerate().any(|(i, work)| {
+            if !matches!(work.node.op, Op::Dispatch(_)) { return false; }
+            let Some(key) = Self::dispatch_key(list, i) else { return true };
+            // Only use already analysed programs with an exact current code match.
+            let Some(info) = self.code.lock().unwrap().plans.get(&key).cloned() else { return true };
+            let Ok(plan) = &info.plan else { return true };
+            if !self.host.program_matches(key.0, &info.words) { return true; }
+            let mut user = [0; 31];
+            let user = &mut user[..((key.2 >> 1) & 31) as usize];
+            for (n, value) in user.iter_mut().enumerate() {
+                *value = list.register(work.state, Bank::Shader, sh::USER_DATA_0 + n);
+            }
+            plan.resources().resources.iter().enumerate().any(|(j, res)| {
+                load_hazard(res, info.bounded_buffers.get(j).copied().unwrap_or(false), user, key.0, range)
+            })
+        }) || !self.queues.vm().unique_load_source(range.start, range.size);
+        time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
+        hazard
     }
 
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
@@ -1880,6 +1946,21 @@ mod access_tests {
             open: false,
             picked: false,
         }
+    }
+
+    #[test]
+    fn open_load_requires_complete_immutable_disjoint_write_bounds() {
+        let mut image = res(ResKind::Image, false, true);
+        image.dwords = (0..8).map(Prov::User).collect();
+        let mut user = [0x0100_0000, (22 << 20) | 0xc000_0000, 15 | (63 << 14), 9 << 28, 0, 0, 0, 0];
+        let pairs = GuestRange { start: 0x1_0000_4000, size: 8 };
+        assert!(!load_hazard(&image, false, &user, 0, pairs));
+        assert!(load_hazard(&image, false, &user, 0, GuestRange { start: pairs.start - 4, ..pairs }));
+        assert!(load_hazard(&image, false, &user[..7], 0, pairs));
+        user[6] |= 1 << 21;
+        assert!(load_hazard(&image, false, &user, 0, pairs));
+        assert!(load_hazard(&res(ResKind::Global, false, true), false, &[], 0, pairs));
+        assert!(!load_hazard(&res(ResKind::Buffer, true, false), false, &[], 0, pairs));
     }
 
     #[test]

@@ -249,6 +249,9 @@ pub trait Backend: Send + Sync {
     /// A successfully submitted writer that proves the memory comparison. A backend that
     /// returns a ticket must consume the wait receipt carried by the resulting work list.
     fn submitted_wait(&self, _q: QueueId, _cond: &WaitCond) -> Option<Ticket> { None }
+    /// Can an unsubmitted shader change the CP's register-load source?
+    /// A false answer requires complete write bounds and no physical alias.
+    fn open_load_may_write(&self, _list: &WorkList, _range: GuestRange) -> bool { true }
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend
     /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are

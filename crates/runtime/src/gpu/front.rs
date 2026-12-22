@@ -39,6 +39,8 @@ pub fn on() -> bool {
 /// write the pairs.
 static SEALED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static NODES: AtomicU64 = AtomicU64::new(0);
+// Aggregate time across queue threads, excluding translation and submission.
+static PAUSE_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_os = "macos", feature = "metal-native"))]
@@ -195,6 +197,13 @@ impl Host for Guest {
         FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
         true
     }
+    fn load_may_change(&self, open: &WorkList, r: Range) -> bool {
+        if self.backend.open_load_may_write(open, GuestRange { start: r.start, size: r.bytes }) {
+            FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
         let passed = if cp::guest_readable(range.start, range.size) {
@@ -334,7 +343,14 @@ impl Host for Guest {
             self.last = Some(ticket);
         }
         if ends_frame && !super::shutting_down() {
-            super::FRAMES.fetch_add(1, Ordering::Relaxed);
+            let frame = super::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+            if frame % 300 == 0 && super::backend::native() {
+                let [memory, label, display] = PAUSE_NS.each_ref().map(|v| v.load(Ordering::Relaxed) / 1_000_000);
+                eprintln!("native flip {frame} {}. Queue pauses in ms, memory {memory}, label {label}, display {display}", status());
+            }
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
+            let _ = frame;
             cp::note_flip_clock();
         }
         None
@@ -432,6 +448,14 @@ impl Front {
                     0
                 }
             };
+            #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+            if super::backend::native() {
+                let kind = match stop { Stop::Memory(_) => 0, Stop::Wait(_) => 1, _ => 2 };
+                let start = Instant::now();
+                self.pause(stop, polls);
+                PAUSE_NS[kind].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                continue;
+            }
             self.pause(stop, polls);
         }
     }
