@@ -1961,12 +1961,21 @@ impl NativeBackend {
     pub(super) fn draw_load_hazard(&self, list: &WorkList, state: guest_gpu::worklist::StateId, range: super::GuestRange) -> bool {
         let read = |a: u32| if (0x28000..0x29000).contains(&a) { list.register(state, Bank::Context, ((a - 0x28000) / 4) as usize) } else { 0 };
         let sh = |i: usize| list.register(state, Bank::Shader, i);
-        if self.no_attachment_draw_writes(&sh, &read).is_none_or(|writes| !writes.is_empty()) {
+        if draw_writes_unsized(&read) || self.no_attachment_draw_writes(&sh, &read).is_none_or(|writes| !writes.is_empty()) {
             return true;
         }
         let end = range.start.saturating_add(range.size);
         draw_attachment_spans(&read).is_none_or(|spans| spans.iter().any(|s| s.start < end && range.start < s.end))
     }
+}
+
+/// Whether the draw's state arms a write no shader store shows (R2 08:22): stream-out
+/// (VGT_STRMOUT_CONFIG, VGT_STRMOUT_BUFFER_CONFIG) or occlusion counting (DB_COUNT_CONTROL,
+/// independent of the depth test). Such a draw counts as 'may write' for the Load proof.
+fn draw_writes_unsized(read: &dyn Fn(u32) -> u32) -> bool {
+    let count = read(0x28004);
+    read(0x28b94) != 0 || read(0x28b98) != 0
+        || count & 0x00ff_f000 != 0 || (count & 0x0000_0f00 != 0 && count & 1 == 0)
 }
 
 fn colour_slot_bound(mask: u32, info: u32, n: u32) -> bool {
@@ -2168,6 +2177,17 @@ mod target_tests {
         // A slot the mask leaves out writes nothing.
         let masked = move |a: u32| if a == 0x28238 { 0 } else { regs(8 << 2)(a) };
         assert_eq!(draw_attachment_spans(&masked).unwrap(), []);
+    }
+
+    /// R2 08:22: stream-out or occlusion counting armed in the draw's state blocks the merge.
+    #[test]
+    fn a_streamout_or_counting_draw_may_write_without_a_store() {
+        let with = |reg: u32, value: u32| move |a: u32| if a == reg { value } else { 0 };
+        assert!(!draw_writes_unsized(&with(0, 0)));
+        assert!(draw_writes_unsized(&with(0x28b94, 1)));
+        assert!(draw_writes_unsized(&with(0x28b98, 0xf)));
+        assert!(draw_writes_unsized(&with(0x28004, 1 << 12)));
+        assert!(draw_writes_unsized(&with(0x28004, 1 << 8)));
     }
 
     #[test]
