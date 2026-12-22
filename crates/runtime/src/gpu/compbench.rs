@@ -590,7 +590,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         };
     }
     let t_all = Instant::now();
-    let (progs, recipes, total_words) = work_list(src, threads);
+    let (progs, recipes, order, total_words) = work_list(src, threads);
     let all = progs.len() + recipes.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -613,7 +613,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                 if i >= all {
                     break;
                 }
-                let (ns, words, ok) = work_item(&progs, &recipes, i);
+                let (ns, words, ok) = work_item(&progs, &recipes, &order, i);
                 compile_ns.fetch_add(ns, Relaxed);
                 code_done.fetch_add(words, Relaxed);
                 if !ok {
@@ -727,7 +727,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                     if k >= again.len() {
                         break;
                     }
-                    let (ns, _, ok) = work_item(&progs, &recipes, again[k]);
+                    let (ns, _, ok) = work_item(&progs, &recipes, &order, again[k]);
                     compile_ns.fetch_add(ns, Relaxed);
                     if !ok {
                         still.fetch_add(1, Relaxed);
@@ -876,7 +876,8 @@ static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Item `i` of a work list (`work_list`) made: its pipeline translated and made through the
 /// store (compute), or the learned graphics recipe prepared; (ns, code words, made).
-fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64, bool) {
+fn work_item(progs: &[Prog], recipes: &[(usize, usize)], order: &[u32], i: usize) -> (u64, u64, bool) {
+    let i = order[i] as usize;
     if let Some((h, code, spec, n)) = progs.get(i) {
         // (One the store holds, as an earlier stage of the shader preparation left it: its key
         // looked up before translating, `shaders::translate_code_unkept`'s.)
@@ -924,12 +925,12 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let t0 = Instant::now();
-        let (progs, recipes, total_words) = work_list(&src, threads);
+        let (progs, recipes, order, total_words) = work_list(&src, threads);
         let all = progs.len() + recipes.len();
         BACKGROUND[0].store(all as u64, Relaxed);
         BACKGROUND[3].store(total_words as u64, Relaxed);
         crate::info!("background preparation: {all} items on {threads} threads of the lowest priority (listed in {:.1} s)", t0.elapsed().as_secs_f64());
-        let list = std::sync::Arc::new((progs, recipes, std::sync::atomic::AtomicUsize::new(0)));
+        let list = std::sync::Arc::new((progs, recipes, order, std::sync::atomic::AtomicUsize::new(0)));
         let _ = LIST.set((list.clone(), t0));
         for _ in 0..threads.max(1) {
             spawn_list_worker(list.clone(), t0);
@@ -947,7 +948,7 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
 
 /// The background list (items, recipes, the next item in order) and when it began, for workers
 /// added later (`tail_mode`).
-type List = (Vec<Prog>, Vec<(usize, usize)>, std::sync::atomic::AtomicUsize);
+type List = (Vec<Prog>, Vec<(usize, usize)>, Vec<u32>, std::sync::atomic::AtomicUsize);
 static LIST: std::sync::OnceLock<(std::sync::Arc<List>, Instant)> = std::sync::OnceLock::new();
 static LIST_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The list's rest after the self-play's levels (`tail_mode`), or the new game's whole list
@@ -974,7 +975,7 @@ fn spawn_list_worker(list: std::sync::Arc<List>, t0: Instant) {
     let name = format!("gpu-prep{n}");
     let _ = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20).spawn(move || {
         crate::log::set_thread_name(&name);
-        let (progs, recipes, next) = (&list.0, &list.1, &list.2);
+        let (progs, recipes, order, next) = (&list.0, &list.1, &list.2, &list.3);
         let all = progs.len() + recipes.len();
         loop {
             if BACKGROUND_STOP.load(Relaxed) {
@@ -986,7 +987,7 @@ fn spawn_list_worker(list: std::sync::Arc<List>, t0: Instant) {
             }
             // (In the tail at normal priority: the game waits for the list.)
             set_priority(TAIL.load(Relaxed));
-            let (_, words, ok) = work_item(progs, recipes, i);
+            let (_, words, ok) = work_item(progs, recipes, order, i);
             if !ok {
                 BACKGROUND[2].fetch_add(1, Relaxed);
             }
@@ -1040,7 +1041,7 @@ pub fn background_stop() {
 
 /// The precompile's work list: every compute program's variants (guessed, and the engine's image
 /// variants), then the player's own learned specs and graphics recipes; with the code words.
-fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, usize) {
+fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, Vec<u32>, usize) {
     // Each program's variants as its dispatches prepare them: with LOD statistics in rotation
     // (`shaders::cs_lod_rotation`) a dispatch is prepared without them first (every first use),
     // and a measuring one (one in `tune lod_cs`, binding counted textures: programs that sample
@@ -1168,7 +1169,35 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         variants[1],
         recipes.len()
     );
-    (progs, recipes, total_words)
+    let order = first_use_order(&progs, &recipes);
+    (progs, recipes, order, total_words)
+}
+
+/// The order a work list is made in (`work_item`'s index to its item: compute items, then
+/// graphics ones): those the last sessions used, compute and graphics together, by their
+/// place in the order of first use (`pipeuse::ahead_rank`, the sessions'
+/// `DS_PIPE_AHEAD_SESSIONS`), then the rest as listed. Until 2026-12-22 the list was made as
+/// listed, every compute item before the graphics ones: Wolverine's preparation before Play
+/// stopped at its two minutes with 524 of its 828 graphics pipelines not made, and the game
+/// made most of them at their first draws (MAIN 2026-12-22).
+fn first_use_order(progs: &[Prog], recipes: &[(usize, usize)]) -> Vec<u32> {
+    let mut ranked: Vec<(u32, u32)> = Vec::new();
+    for (i, (h, _, spec, _)) in progs.iter().enumerate() {
+        if let Some(r) = super::exec::compute_first_use(super::shaders::key_for_spec(*h, spec)) {
+            ranked.push((r, i as u32));
+        }
+    }
+    for (k, (r, _)) in recipes.iter().enumerate() {
+        if let Some(rank) = super::precompile::gfx_first_use(*r) {
+            ranked.push((rank, (progs.len() + k) as u32));
+        }
+    }
+    ranked.sort_unstable();
+    let first: std::collections::HashSet<u32> = ranked.iter().map(|x| x.1).collect();
+    let n = ranked.len();
+    let order: Vec<u32> = ranked.into_iter().map(|x| x.1).chain((0..(progs.len() + recipes.len()) as u32).filter(|i| !first.contains(i))).collect();
+    crate::info!("precompile all: {n} of the {} items first, in the order the last sessions first used them", order.len());
+    order
 }
 
 /// Whether `spec` fixes a buffer's format the run-time variant reads at run time

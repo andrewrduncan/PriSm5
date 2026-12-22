@@ -1536,6 +1536,13 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
 /// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
 /// translations' masks). None: not used then, or not stored.
+/// `gfx_ahead_rank`, stored or not (a preparation's order, `compbench::work_list`).
+pub(crate) fn gfx_first_use(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
+    let key = GfxKey { vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+    let h = hash_gfx_key(&key);
+    [true, false].into_iter().filter_map(|m| super::super::pipeuse::ahead_rank(super::push_key(h, m))).min()
+}
+
 pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
     let key = GfxKey { vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
     let h = hash_gfx_key(&key);
