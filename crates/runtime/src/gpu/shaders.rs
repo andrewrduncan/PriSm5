@@ -371,7 +371,7 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
-    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
+    /// `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
     packed: Option<Arc<[u8]>>,
     /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
     spirv_words: usize,
@@ -403,21 +403,17 @@ impl Translated {
     }
 }
 
-/// On by default (`DS_SPIRV_PACKED=0` to opt out): translations keep their SPIR-V deflated,
-/// inflated for each pipeline build (the modules held all session were ~650 MB of the heap in
-/// play, 2026-12-11; packed, ~200 MB, with no fps or pipeline-build cost). Lossless.
-pub(crate) fn spirv_packed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").map_or(true, |v| v.trim() != "0"))
-}
+// Translations keep their SPIR-V deflated, inflated for each pipeline build (the modules held
+// all session were ~650 MB of the heap in play, 2026-12-11; packed, ~200 MB, with no fps or
+// pipeline-build cost). Lossless.
 
 /// Packed SPIR-V: [modules packed, words before, bytes after, inflations].
 pub(crate) static SPIRV_PACK_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 pub(crate) static SPIRV_INFLATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied, when `spirv_packed`.
+/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied.
 fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
-    if !spirv_packed() || out.spirv.is_empty() {
+    if out.spirv.is_empty() {
         return None;
     }
     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();

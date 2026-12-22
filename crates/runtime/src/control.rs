@@ -1351,7 +1351,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     info!("{out}");
                 }
-                // (Shader memory: `DS_SPIRV_PACKED`, `DS_MSL_MAP_MIB`.)
+                // (Shader memory: packed SPIR-V, `DS_MSL_MAP_MIB`.)
                 {
                     use std::sync::atomic::Ordering::Relaxed;
                     let p = &gpu::shaders::SPIRV_PACK_STATS;
