@@ -313,10 +313,17 @@ impl Host for Guest {
         #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         if self.in_list_waits() {
             let t = self.backend.submitted_wait(self.queue, w)?;
+            // (The queue goes on: this ends a stop for the label, as `passes` does.)
+            self.wait_flag.store(false, Ordering::SeqCst);
+            self.trace_resume(Stop::Wait(*w));
             return Some(SubmittedWait { queue: t.queue.0, seq: t.seq });
         }
         let _ = w;
         None
+    }
+    fn wait_after_seal(&self) -> bool {
+        // (A submission stream records a list only when its worker submits it.)
+        self.stream.is_none()
     }
     fn shown(&self, handle: i32, buffer: i32) -> bool {
         crate::hle::libs::videoout::buffer_busy(handle, buffer)

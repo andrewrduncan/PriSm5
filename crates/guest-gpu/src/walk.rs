@@ -133,6 +133,11 @@ pub trait Host {
     fn submitted_wait(&self, _w: &Wait) -> Option<SubmittedWait> {
         None
     }
+    /// Whether `submitted_wait` knows what a list writes as soon as it is submitted, so that it may
+    /// be asked again right after this queue's open list was.
+    fn wait_after_seal(&self) -> bool {
+        false
+    }
     fn shown(&self, handle: i32, buffer: i32) -> bool;
     /// The completion item of `node`, an interrupt or a flip about to enter the list.
     fn item(&mut self, node: &Node) -> Item;
@@ -358,7 +363,12 @@ impl Walk {
                     // Satisfaction can come from another queue's submitted promise. Submit earlier
                     // work first so the promise orders only work after this wait, never its writers.
                     self.seal(host, Seal::Wait);
-                    if !host.passes(&w) {
+                    // (That work's writes are on record now, where an open list's are not: another
+                    // queue's submitted release may be proved after all, and the GPU waits for it.)
+                    if native_waits && host.wait_after_seal() {
+                        writer = host.submitted_wait(&w);
+                    }
+                    if writer.is_none() && !host.passes(&w) {
                         return Go::Stop(Stop::Wait(w));
                     }
                 }
@@ -646,6 +656,7 @@ mod tests {
         shown: bool,
         full: bool,
         in_list: bool,
+        after_seal: bool,
         stream: bool,
         hungry: bool,
         items: u64,
@@ -708,6 +719,9 @@ mod tests {
         }
         fn in_list_waits(&self) -> bool {
             self.in_list
+        }
+        fn wait_after_seal(&self) -> bool {
+            self.after_seal
         }
         fn item(&mut self, node: &Node) -> Item {
             if self.full && matches!(node.op, Op::Frame(_)) {
@@ -849,6 +863,23 @@ mod tests {
             assert_eq!(h.seals(), [(1, Seal::Wait)]);
             assert!(h.lists[0].0.submitted_waits().is_empty());
         }
+    }
+
+    /// The movie's graphics queue (rig timeline, 04:14Z) stopped 8 ms a flip for a label that a
+    /// compute queue's submitted list was about to write: its own open list had a shader.
+    #[test]
+    fn a_wait_after_a_shader_can_use_a_receipt_once_the_list_is_submitted() {
+        let writer = SubmittedWait { queue: 2, seq: 17 };
+        let (mut w, mut h) = (walk(), Fake::default());
+        h.in_list = true;
+        h.after_seal = true;
+        h.submitted_label = Some((DATA, 7, writer));
+        h.shader_writes.push(Range { start: DATA, bytes: 4 });
+        start(&mut w, &mut h, &[draw(), wait(DATA, 7), draw()]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        assert_eq!(h.seals(), [(1, Seal::Wait), (2, Seal::BufferEnd)]);
+        assert!(h.lists[0].0.submitted_waits().is_empty());
+        assert_eq!(h.lists[1].0.submitted_waits(), &[(0, writer)]);
     }
 
     /// The label holds the value waited for already, but the list before the wait writes it again:

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_BATCH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_BATCH").as_deref() == Ok("1"))
 }
 
 fn hungry(depth: u64, age: Duration) -> bool {

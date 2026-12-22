@@ -5,7 +5,7 @@ use crate::sync::{QueueId, Ticket, TicketSet, MAX_QUEUES};
 use gpu_backend::{QueueId as GuestQueue, Ticket as GuestTicket, WaitCond};
 use std::collections::{HashSet, VecDeque};
 
-const HISTORY: usize = 16;
+const HISTORY: usize = 64;
 const MAX_ACCESSES: usize = 128;
 const PAGE: u64 = 4096;
 
@@ -31,20 +31,23 @@ struct Batch {
 }
 
 impl Batch {
-    /// Whether it may write `[start, start + bytes)`, for a CPU read of command memory.
-    fn may_write(&self, start: u64, bytes: u64) -> bool {
-        self.writes.iter().any(|w| match (w, &self.shaders) {
+    /// Its last write that may reach `[start, start + bytes)`.
+    fn last_write(&self, start: u64, bytes: u64) -> Option<Write> {
+        self.writes.iter().rev().copied().find(|w| match (w, &self.shaders) {
             (Write::Shader, Some(ranges)) => ranges.iter().any(|&(a, n)| Write::Range { start: a, bytes: n }.overlaps(start, bytes)),
             _ => w.overlaps(start, bytes),
         })
+    }
+
+    fn may_write(&self, start: u64, bytes: u64) -> bool {
+        self.last_write(start, bytes).is_some()
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Write {
     Unknown,
-    /// A dispatch or a draw. A label proof takes it as unknown; a command read may use the
-    /// batch's known shader ranges instead.
+    /// A dispatch or a draw: it writes the batch's known shader ranges, or anything.
     Shader,
     Range { start: u64, bytes: u64 },
     Label { start: u64, bytes: u64, value: u64 },
@@ -148,7 +151,7 @@ impl SubmittedLabels {
     }
 
     fn invalidate_literals(&mut self, changes: impl Fn(u64, u64) -> bool) {
-        for batch in self.lanes.iter_mut().filter_map(|lane| lane.batches.back_mut()) {
+        for batch in self.lanes.iter_mut().flat_map(|lane| lane.batches.iter_mut()) {
             for write in &mut batch.writes {
                 if let Write::Label { start, bytes, .. } = *write
                     && changes(start, bytes)
@@ -178,12 +181,12 @@ impl SubmittedLabels {
             return None;
         }
         for (i, lane) in self.lanes.iter().enumerate() {
-            let Some(batch) = lane.batches.back() else { continue };
+            // The newest of its batches that may write the label: later ones leave it alone.
+            let Some(batch) = lane.batches.iter().rev().find(|b| b.may_write(start, bytes)) else { continue };
             if batch.guest_queue == waiter || batch.seq <= completed.seq(QueueId(i as u8)) {
                 continue;
             }
-            let value = batch.writes.iter().rev().find(|write| write.overlaps(start, bytes))
-                .and_then(|write| write.value_at(start, bytes));
+            let value = batch.last_write(start, bytes).and_then(|write| write.value_at(start, bytes));
             if !value.is_some_and(|value| wait.test.satisfied(value)) {
                 continue;
             }
@@ -195,7 +198,7 @@ impl SubmittedLabels {
                 }
                 let before = batch.completed_before_submit.seq(QueueId(other as u8));
                 lane.forgotten > before || lane.batches.iter().rev().take_while(|b| b.seq > before)
-                    .any(|b| b.writes.iter().any(|write| write.overlaps(start, bytes)))
+                    .any(|b| b.may_write(start, bytes))
             });
             if !conflict {
                 return Some(GuestTicket { queue: batch.guest_queue, seq: batch.seq });
@@ -274,12 +277,36 @@ mod tests {
         // Its CP writes still count.
         labels.record(GuestQueue(0), ticket(6), TicketSet::EMPTY, vec![Write::Shader, Write::Range { start: read, bytes: 4 }], Some(vec![]));
         assert_eq!(labels.last_conflict(q, 5, 6, read, 0x50), 6);
-        // A label proof on another queue takes the shader as unknown, as before.
-        let mut labels = SubmittedLabels::default();
-        let mut after_label = writes(&[release()]);
-        after_label.push(Write::Shader);
-        labels.record(GuestQueue(0), ticket(7), TicketSet::EMPTY, after_label, Some(vec![]));
-        assert_eq!(labels.writer(GuestQueue(1), &wait(LABEL, 0x34), TicketSet::EMPTY), None);
+    }
+
+    #[test]
+    fn a_label_proof_survives_shaders_that_write_elsewhere() {
+        let (done, waiter, cond) = (TicketSet::EMPTY, GuestQueue(1), wait(LABEL, 0x34));
+        let ticket = |lane, seq| Ticket { queue: QueueId(lane), seq };
+        let receipt = Some(GuestTicket { queue: GuestQueue(0), seq: 7 });
+        let with = |after: Vec<Write>, shaders| {
+            let mut labels = SubmittedLabels::default();
+            let mut all = writes(&[release()]);
+            all.extend(after);
+            labels.record(GuestQueue(0), ticket(0, 7), done, all, shaders);
+            labels
+        };
+        let shader = || vec![Write::Shader];
+        assert_eq!(with(shader(), None).writer(waiter, &cond, done), None);
+        assert_eq!(with(shader(), Some(vec![(LABEL, 4)])).writer(waiter, &cond, done), None);
+        let mut labels = with(shader(), Some(vec![(LABEL + 8, 64)]));
+        assert_eq!(labels.writer(waiter, &cond, done), receipt);
+        // The waiter's own list just before, and a later one of the writer's queue.
+        labels.record(waiter, ticket(1, 3), done, shader(), Some(vec![(LABEL + 64, 64)]));
+        labels.record(GuestQueue(0), ticket(0, 8), done, shader(), Some(vec![]));
+        assert_eq!(labels.writer(waiter, &cond, done), receipt);
+        // The CPU writes the label's page: the older batch's literal is gone too.
+        labels.host_wrote(LABEL, 4);
+        assert_eq!(labels.writer(waiter, &cond, done), None);
+        // A pending list whose writes are unknown.
+        let mut labels = with(shader(), Some(vec![]));
+        labels.record(waiter, ticket(1, 3), done, shader(), None);
+        assert_eq!(labels.writer(waiter, &cond, done), None);
     }
 
     #[test]
