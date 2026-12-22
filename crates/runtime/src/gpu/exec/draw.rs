@@ -2917,7 +2917,9 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
+        let outer = self.open_gen.work_begins();
         let r = self.draw_inner(cp, &args, false);
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         set_snap_verts(None);
         self.ui_sub = None;
         self.ui_job = None;
@@ -4097,6 +4099,16 @@ impl Exec {
                 (f, since(t0))
             }
             None => {
+                // Arrays sampled with more layers than rendered so far. Before any target is looked
+                // up: it may replace the image a target of this draw is in, which then would be
+                // drawn into after it was dropped.
+                match &ps {
+                    Some(p) => self.grow_sampled_depth(&[&vs, p]),
+                    None => self.grow_sampled_depth(&[&vs]),
+                }
+                if self.stopped {
+                    return Err(super::STOPPED.into());
+                }
                 let lookup_gen = images::LOOKUP_GEN.load(Ordering::Acquire);
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
@@ -4435,11 +4447,6 @@ impl Exec {
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
                 // ns, pending, resolve ns]).
                 let hz_t = profiling().then(std::time::Instant::now);
-                // Depth arrays sampled with more layers than rendered so far.
-                match &ps {
-                    Some(p) => self.grow_sampled_depth(&[&vs, p]),
-                    None => self.grow_sampled_depth(&[&vs]),
-                }
                 let hz_t1 = hz_t.map(|_| std::time::Instant::now());
                 // A fast clear pending on a bound target's metadata under another image is this
                 // target's (`Exec::claim_meta`: the title reuses metadata blocks between targets).
