@@ -111,7 +111,7 @@ pub fn max_threads(cpus: usize) -> usize {
 }
 
 /// The player's choices for preparing (`setup.txt`).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Compiler threads; None: `default_threads`.
     pub threads: Option<usize>,
@@ -119,6 +119,15 @@ pub struct Options {
     pub tour: bool,
     /// Prepare automatically after an update (off by default).
     pub after_update: bool,
+    /// Prepare before a game starts from PriSm5 OS when its store has what no preparation made
+    /// yet (`play_wants_preparing`; on by default).
+    pub before_play: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { threads: None, tour: false, after_update: false, before_play: true }
+    }
 }
 
 impl Options {
@@ -128,6 +137,7 @@ impl Options {
             threads: get(&kv, "prepare_threads").and_then(|v| v.parse().ok()).filter(|&n: &usize| (1..=64).contains(&n)),
             tour: get(&kv, "prepare_tour") == Some("1"),
             after_update: get(&kv, "prepare_after_update") == Some("1"),
+            before_play: get(&kv, "prepare_before_play") != Some("0"),
         }
     }
 
@@ -139,6 +149,7 @@ impl Options {
                 ("prepare_threads", self.threads.map_or(String::new(), |n| n.to_string())),
                 ("prepare_tour", b(self.tour)),
                 ("prepare_after_update", b(self.after_update)),
+                ("prepare_before_play", b(self.before_play)),
             ],
         )
     }
@@ -176,6 +187,9 @@ pub struct Request {
     pub title_id: String,
     pub threads: usize,
     pub tour: bool,
+    /// Only what the game's own sessions recorded (`DS_PREPARE_RECORDED=1`: no guessed variants
+    /// of the game's shader bundles), as before a start from PriSm5 OS (`play_wants_preparing`).
+    pub recorded_only: bool,
 }
 
 /// The command that prepares (see the module's notes).
@@ -186,6 +200,9 @@ pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
     }
     if let Some(root) = &r.readonly_root {
         cmd.env("DS_READONLY_ROOTS", root);
+    }
+    if r.recorded_only {
+        cmd.env("DS_PREPARE_RECORDED", "1");
     }
     if cfg!(windows) {
         cmd.arg("--precompile-all").arg(r.threads.to_string()).arg("--progress").arg(windows_progress(paths));
@@ -507,6 +524,49 @@ pub fn build_stamp(program: &Path) -> String {
     }
 }
 
+/// Compiler threads for a preparation before a start, capped by free memory as well as cores
+/// (R2 2026-12-22): four GiB left free and one GiB a thread, at least one. Memory unknown (not
+/// Linux): `threads`.
+pub fn memory_threads(threads: usize) -> usize {
+    let kib = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<usize>().ok()
+    });
+    match kib {
+        Some(kib) => threads.min((kib.saturating_sub(4 << 20) >> 20).max(1)).max(1),
+        None => threads.max(1),
+    }
+}
+
+/// The game program the shaders in a shaders folder were last prepared for (`build_stamp`), kept
+/// beside them: a store is the game's, while `setup.txt`'s record is the last run of any game.
+pub const PREPARED_BUILD_FILE: &str = "prepared-build.txt";
+
+/// A completed preparation for `program` (its shaders folder in `game_paths`).
+pub fn note_prepared_build(game_paths: &Paths, program: &Path) -> std::io::Result<()> {
+    std::fs::write(game_paths.shaders().join(PREPARED_BUILD_FILE), format!("{}\n", build_stamp(program)))
+}
+
+/// Before a game starts (PriSm5 OS, ARCH and VULKAN 2026-12-22): whether its shaders want
+/// preparing first. Only file dates are read, so a start with nothing to prepare costs nothing.
+/// Yes when the game's sessions learned shaders since its last completed preparation (the store,
+/// `shader-specs.txt` and its code, is newer than `prepared.txt`), or there was none, or that
+/// preparation was for another build of the game program (another translator makes other keys).
+/// No without a store: a first start has nothing to build.
+pub fn play_wants_preparing(game_paths: &Paths, program: &Path) -> bool {
+    let dir = game_paths.shaders();
+    let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(learned) = [dir.join("shader-specs.txt"), dir.join("shader-specs.code")].into_iter().filter_map(modified).max() else {
+        return false;
+    };
+    let Some(prepared) = modified(prepared_file(game_paths)) else { return true };
+    if learned > prepared {
+        return true;
+    }
+    let stamp = build_stamp(program);
+    let kept = std::fs::read_to_string(dir.join(PREPARED_BUILD_FILE)).unwrap_or_default();
+    !stamp.is_empty() && kept.trim() != stamp
+}
+
 /// Whether to prepare by itself now: the option is on, an earlier preparation completed, and the
 /// game's program changed since (an update).
 pub fn update_wants_preparing(paths: &Paths, options: &Options, program: &Path) -> bool {
@@ -692,7 +752,7 @@ mod tests {
         std::fs::create_dir_all(&p.user).unwrap();
         std::fs::write(setup_file(&p), "# kept\nsomething = else\n").unwrap();
         assert_eq!(Options::load(&p), Options::default());
-        let o = Options { threads: Some(6), tour: true, after_update: true };
+        let o = Options { threads: Some(6), tour: true, after_update: true, before_play: false };
         o.save(&p).unwrap();
         assert_eq!(Options::load(&p), o);
         let r = LastRun { ended: 1000, seconds: 75, result: Result_::Failed("a\nb".into()), made: Some(3), skipped: None, failed: Some(1) };
@@ -803,7 +863,7 @@ mod tests {
     #[cfg(unix)]
     fn unix_command_line() {
         let p = temp_paths("cmd");
-        let r = Request { program: p.exe_dir.join("custom/prism5"), home: Some(p.user.clone()), readonly_root: Some("/games".into()), app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true };
+        let r = Request { program: p.exe_dir.join("custom/prism5"), home: Some(p.user.clone()), readonly_root: Some("/games".into()), app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true, recorded_only: false };
         let c = command(&p, &r);
         assert_eq!(c.get_program(), r.program.as_os_str());
         assert_eq!(c.get_current_dir(), r.program.parent());
@@ -813,5 +873,37 @@ mod tests {
         let want: Vec<String> = ["--app", "/games/x-app0", "--prepare-shaders", "6", "--prepare-seconds", &SECONDS.to_string(), "--prepare-root", &root(&p, "PPSA00000").display().to_string(), "--prepare-tour", "--offscreen"].iter().map(|s| s.to_string()).collect();
         assert_eq!(args, want);
         let _ = std::fs::remove_dir_all(&p.exe_dir);
+    }
+
+    #[test]
+    fn a_start_prepares_only_what_sessions_learned_since_or_for_another_build() {
+        let paths = temp_paths("play-prep");
+        let dir = paths.cache.clone();
+        let sh = paths.shaders();
+        std::fs::create_dir_all(&sh).unwrap();
+        let program = dir.join("prism5");
+        std::fs::write(&program, b"one build").unwrap();
+        // No store: nothing to build, no screen.
+        assert!(!play_wants_preparing(&paths, &program));
+        // A store no preparation made.
+        std::fs::write(sh.join("shader-specs.txt"), b"learned\n").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        // Prepared after it, for this build: nothing.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
+        note_prepared_build(&paths, &program).unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        // A session learned more since.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("shader-specs.code"), b"code").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        // Another build of the program.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&program, b"another build").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

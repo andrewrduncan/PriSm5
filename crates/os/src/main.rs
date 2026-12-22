@@ -9,7 +9,7 @@
 //! - `--list [folder]` prints the games it finds, with their pictures, and exits.
 //! - `--shot <file.png>` writes the screen once the games are read, then closes (layout checks);
 //!   `--shot-after <seconds>`, `--select <n>` (the game chosen), `--screen <home|options|confirm|
-//!   settings|playing>`.
+//!   settings|playing|preparing>` (preparing: Play pressed, its preparation shown).
 //!
 //! - `--check`, `--convert`, `--prepare`, `--play <game>`: without the window (`cli`).
 //! - Updates (`update`, `update_ui`): `--updated` is given by an update to the build it starts
