@@ -368,11 +368,15 @@ struct Attachments {
     dead_views: std::collections::HashMap<u64, String>,
     /// Images memory was bound to (sparse ones count from their creation).
     bound: std::collections::HashSet<u64>,
+    /// Images the cache let go of (`exec::bury_images`), not made again under the same handle: the
+    /// generation they were buried at, who and when.
+    let_go: std::collections::HashMap<u64, (u64, String)>,
 }
 
 impl Attachments {
     fn image_made(&mut self, image: u64, what: String, sparse: bool) {
         self.dead_images.remove(&image);
+        self.let_go.remove(&image);
         self.bound.remove(&image);
         if sparse {
             self.bound.insert(image);
@@ -383,6 +387,17 @@ impl Attachments {
     fn view_made(&mut self, view: u64, image: u64) {
         self.dead_views.remove(&view);
         self.views.insert(view, image);
+    }
+
+    /// Whether `image`, named now by a pass of a recorder that holds what was buried after
+    /// generation `held`, may be destroyed under it: buried at or before that (the reaper's rule).
+    /// Buried later it stands until that recorder's batches are done.
+    fn unheld(&self, image: u64, held: u64) -> Option<String> {
+        let (generation, when) = self.let_go.get(&image)?;
+        (held >= *generation).then(|| {
+            let what = self.images.get(&image).map_or("an unknown image", String::as_str);
+            format!("image {image:#x}, {what}, let go of {when} (generation {generation}, held from {held})")
+        })
     }
 
     /// What is wrong with `view` as an attachment now, if anything. (One this never saw made, the
@@ -405,6 +420,43 @@ static ATTACHMENTS: Mutex<Option<Attachments>> = Mutex::new(None);
 
 fn attachments(f: impl FnOnce(&mut Attachments)) {
     f(ATTACHMENTS.lock().get_or_insert_with(Default::default));
+}
+
+/// Passes `note_named` looked at, and those naming an image nothing holds.
+static NAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn checking() -> bool {
+    CHECK.load(Ordering::Relaxed)
+}
+
+/// `DS_RECORD_CHECK=1`: the image cache let go of `images` at `generation`.
+#[cold]
+pub(crate) fn note_let_go(images: impl Iterator<Item = u64>, generation: u64) {
+    let when = now_here();
+    attachments(|a| a.let_go.extend(images.map(|i| (i, (generation, when.clone())))));
+}
+
+/// `DS_RECORD_CHECK=1`: a pass is recorded with `images` as attachments, by a recorder holding what
+/// was buried after `held`. Says which may be destroyed before it is replayed, whether or not the
+/// reaper gets to it in time: the crash needs both, the mistake is there without.
+#[cold]
+pub(crate) fn note_named(images: impl Iterator<Item = u64>, held: u64) {
+    NAMED[0].fetch_add(1, Ordering::Relaxed);
+    attachments(|a| {
+        for why in images.filter_map(|i| a.unheld(i, held)) {
+            if NAMED[1].fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::error!("record_defer: a pass is recorded with an attachment nothing holds: {why}; now {}", now_here());
+            }
+        }
+    });
+}
+
+/// The status line of `note_named` (empty without the check).
+fn named_line() -> String {
+    if !checking() {
+        return String::new();
+    }
+    format!("    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n", NAMED[0].load(Ordering::Relaxed), NAMED[1].load(Ordering::Relaxed))
 }
 
 fn now_here() -> String {
@@ -1860,7 +1912,7 @@ pub fn status() -> String {
         L2_STALE[1].load(Ordering::Relaxed),
         L2_STALE[2].load(Ordering::Relaxed),
         L2_STALE[3].load(Ordering::Relaxed)
-    ) + &record_report()
+    ) + &record_report() + &named_line()
 }
 
 #[cfg(test)]
@@ -1888,6 +1940,19 @@ mod tests {
         a.image_made(2, "sparse".into(), true);
         a.view_made(7, 2);
         assert_eq!(a.problem(7), None);
+    }
+
+    #[test]
+    fn an_image_let_go_of_before_what_a_recorder_holds_is_named_in_error() {
+        let mut a = Attachments::default();
+        a.image_made(1, "a target".into(), false);
+        assert_eq!(a.unheld(1, 5), None, "still the cache's");
+        a.let_go.insert(1, (5, "then".into()));
+        assert_eq!(a.unheld(1, 4), None, "looked up before it was buried, and held since");
+        assert!(a.unheld(1, 5).unwrap().contains("a target, let go of then"));
+        assert!(a.unheld(1, 9).is_some());
+        a.image_made(1, "another".into(), false);
+        assert_eq!(a.unheld(1, 9), None, "the handle made again");
     }
 
     fn barrier(l: &mut List, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, to: vk::AccessFlags) {

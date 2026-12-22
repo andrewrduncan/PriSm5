@@ -3020,6 +3020,10 @@ impl Exec {
         let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 } };
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
+        if super::super::vk::defer::checking() {
+            let images = colors.iter().chain([&depth]).flatten().map(|t| hal::AsRaw::as_raw(t.image));
+            super::super::vk::defer::note_named(images, self.open_gen.shared.load(Ordering::Relaxed));
+        }
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
