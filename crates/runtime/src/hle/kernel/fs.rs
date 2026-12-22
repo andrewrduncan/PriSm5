@@ -388,9 +388,29 @@ fn skipped_movie(path: &str) -> bool {
     if list.is_empty() {
         return false;
     }
+    movie_named(path, list)
+}
+
+/// Whether `path` is a movie (`.bk2` under any `movies` folder of the title) named in `list`
+/// (its file name without `.bk2`, or `all`); a main menu's movie never is.
+fn movie_named(path: &str, list: &[String]) -> bool {
     let lower = path.to_ascii_lowercase();
-    let Some(name) = lower.strip_prefix("/app0/movies/").and_then(|n| n.strip_suffix(".bk2")) else { return false };
+    let Some(at) = lower.rfind("/movies/") else { return false };
+    let Some(name) = lower[at + "/movies/".len()..].strip_suffix(".bk2").filter(|n| !n.contains('/')) else { return false };
     !name.starts_with("main_menu") && list.iter().any(|s| s == "all" || s == name)
+}
+
+#[test]
+fn a_named_movie_is_found_in_any_movies_folder() {
+    let list = vec!["media_intro_fuse_ident".to_string()];
+    assert!(movie_named("/app0/griffin/content/./movies/media_intro_fuse_ident.bk2", &list));
+    assert!(movie_named("/app0/movies/Media_Intro_Fuse_Ident.bk2", &list));
+    assert!(!movie_named("/app0/griffin/content/./movies/media_intro_brand_ident.bk2", &list));
+    assert!(!movie_named("/app0/movies/sub/media_intro_fuse_ident.bk2", &list), "a file in a subfolder is another name");
+    assert!(!movie_named("/app0/movies/media_intro_fuse_ident.wav", &list));
+    let all = vec!["all".to_string()];
+    assert!(movie_named("/app0/x/movies/anything.bk2", &all));
+    assert!(!movie_named("/app0/x/movies/main_menu_loop.bk2", &all), "the main menu's movie stays");
 }
 
 /// The streamed soundtracks of the movies `DS_SKIP_MOVIES` can skip (`/app0/sound/streams/...`
@@ -465,8 +485,11 @@ pub fn skipped_movie_audio(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
 /// low bit a key frame mark; the movie's audio is a separate stream). None if the header is not
 /// one this understands.
 fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut f = File::open(p).ok()?;
+    one_frame_movie_from(&mut File::open(p).ok()?)
+}
+
+/// `one_frame_movie` of a movie read from `f`.
+fn one_frame_movie_from(f: &mut impl std::io::Read) -> Option<Vec<u8>> {
     let mut head = vec![0u8; 64];
     f.read_exact(&mut head).ok()?;
     if &head[..3] != b"KB2" {
@@ -489,6 +512,11 @@ fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
     d[8..12].copy_from_slice(&1u32.to_le_bytes());
     d[16..20].copy_from_slice(&1u32.to_le_bytes());
     Some(d)
+}
+
+/// `one_frame_movie` of a movie's bytes in memory.
+fn one_frame_movie_of(b: &[u8]) -> Option<Vec<u8>> {
+    one_frame_movie_from(&mut std::io::Cursor::new(b))
 }
 
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
@@ -517,11 +545,16 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         }
     }
     // `DS_SKIP_MOVIES=<name>,...` (e.g. `attract_movie,logo_intro`; `all` for every movie but
-    // the main menu's): those movies under /app0/movies are served as a one-frame copy of
+    // the main menu's): those movies (under any movies folder, host or archive) are served as a one-frame copy of
     // themselves (`one_frame_movie`), so the title plays them out at once and goes on. (A movie
     // that is not found is asked for again every frame: the front end waits for it.)
     if !wants_write && skipped_movie(path) {
-        if let Some(d) = r.candidates.iter().find(|p| p.is_file()).and_then(|p| one_frame_movie(p)) {
+        // (A title packed in an archive: the movie's bytes from it.)
+        let packed = || match locate_in(&r) {
+            Some((Found::Zar(a, n), m)) if !m.is_dir => a.read_all(n).ok().and_then(|b| one_frame_movie_of(&b)),
+            _ => None,
+        };
+        if let Some(d) = r.candidates.iter().find(|p| p.is_file()).and_then(|p| one_frame_movie(p)).or_else(packed) {
             crate::info!("open '{path}': a one-frame copy ({} bytes; DS_SKIP_MOVIES)", d.len());
             return alloc_fd(Fd { kind: Kind::Mem(std::sync::Arc::new(d)), pos: Mutex::new(0), path: path.to_string() });
         }
