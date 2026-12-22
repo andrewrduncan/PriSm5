@@ -3479,7 +3479,7 @@ static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// frame (2026-12-22), in the launches where it happened to be made at such a moment.
 /// Asked once a flip by the graphics command processor; looks every `PROMOTE_EVERY_MS`, and
 /// only while no pressure is on and there is room (`promote_room`).
-pub fn written_to_promote() -> Option<ImageKey> {
+pub fn written_to_promote() -> Option<Vec<ImageKey>> {
     use std::sync::atomic::Ordering::Relaxed;
     const PROMOTE_EVERY_MS: u64 = 250;
     if hal::memory_stats().system_bytes == 0 {
@@ -3504,27 +3504,14 @@ pub fn written_to_promote() -> Option<ImageKey> {
     let (used, budget) = hal::device_budget()?;
     let room = promote_room(used, hal::idle_image_bytes(), budget, super::tune::vram_high());
     let g = IMAGES.try_lock()?;
-    g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
+    let v = g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room);
+    (!v.is_empty()).then_some(v)
 }
 
-/// After a move, the next one the same flush allows, `moved` bytes gone since it: none past
-/// `PROMOTE_FLUSH_MAX` (the graphics thread waits for each copy over the bus).
-pub fn next_to_promote(moved: u64) -> Option<ImageKey> {
-    if moved >= PROMOTE_FLUSH_MAX || under_pressure() {
-        return None;
-    }
-    let (used, budget) = hal::device_budget()?;
-    let room = promote_room(used, hal::idle_image_bytes(), budget, super::tune::vram_high()).min(PROMOTE_FLUSH_MAX - moved);
-    IMAGES.try_lock()?.as_ref()?.written_to_promote(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), room)
-}
-
-/// Bytes of image `key` (0: not in the cache).
-pub fn bytes_of(key: &ImageKey) -> u64 {
-    with(|im| im.map.get(key).map_or(0, |i| i.bytes))
-}
-
-/// Bytes moved back after one flush, a larger image apart: about 1.3 ms of the bus.
+/// What moves back after one flush: images of so many bytes in all, a larger one alone (about
+/// 1.3 ms of the bus), and so many of them (the graphics thread waits for each copy).
 const PROMOTE_FLUSH_MAX: u64 = 32 << 20;
+const PROMOTE_FLUSH_IMAGES: usize = 16;
 
 /// Bytes a GPU-written image may take of video memory as it moves back: what is left under the
 /// eviction mark (`high_pct` of the budget), the memory no image uses in the slabs counted as free,
@@ -10937,19 +10924,29 @@ impl Images {
         out
     }
 
-    /// The image in system memory to move back to video memory next: the largest of at most `room`
-    /// bytes that work used in the last `PROMOTE_USED` flips (`promote_written`), none the presenter
+    /// The images in system memory to move back to video memory next, after one flush
+    /// (`PROMOTE_FLUSH_MAX`, `PROMOTE_FLUSH_IMAGES`): the largest of at most `room` bytes that work used in the last `PROMOTE_USED` flips (`promote_written`), none the presenter
     /// shows. Textures too: one drawn every flip is never `PROMOTE_AGE` flips unused, so `promote`
     /// left it there for as long as it was in sight (Ratchet & Clank: 683 MiB with 3.8 GiB free in
     /// the slabs, 2026-12-22). Not one without its top levels: its memory is bound sparsely.
-    fn written_to_promote(&self, frame: u64, room: u64) -> Option<ImageKey> {
-        self.map
+    fn written_to_promote(&self, frame: u64, room: u64) -> Vec<ImageKey> {
+        let mut v: Vec<(u64, ImageKey)> = self
+            .map
             .iter()
             .filter(|(k, i)| {
                 <hal::B as hal::Backend>::in_system(&i.mem) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
-            .max_by_key(|(_, i)| i.bytes)
-            .map(|(k, _)| *k)
+            .map(|(k, i)| (i.bytes, *k))
+            .collect();
+        v.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        let (mut out, mut sum) = (Vec::new(), 0u64);
+        for (bytes, k) in v {
+            if out.len() < PROMOTE_FLUSH_IMAGES && sum + bytes <= if out.is_empty() { room } else { room.min(PROMOTE_FLUSH_MAX) } {
+                sum += bytes;
+                out.push(k);
+            }
+        }
+        out
     }
 
     /// The images in system memory, largest first, with what decides whether they move back.
@@ -13813,7 +13810,7 @@ mod promote_tests {
         im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
-        assert_eq!(im.written_to_promote(0, u64::MAX), None);
+        assert!(im.written_to_promote(0, u64::MAX).is_empty());
         assert_eq!(im.promote_image(k), Ok(false));
     }
 
@@ -13823,17 +13820,26 @@ mod promote_tests {
     #[test]
     fn a_texture_in_steady_use_moves_back() {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let mut put = |base: u64, bytes: u64, used: u64| {
+        let put = |im: &mut Images, base: u64, bytes: u64, used: u64| {
             let k = key(base, 1, 1, false);
             im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: false, source: Some(1), source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem: super::super::slab::Mem::test_system(bytes), bytes, used: UseStamp::new(used) });
             k
         };
-        let (small, large, idle) = (put(0x7300_0000, 1 << 20, 100), put(0x7310_0000, 8 << 20, 100), put(0x7320_0000, 16 << 20, 50));
-        assert_eq!(im.written_to_promote(100, u64::MAX), Some(large));
-        assert_eq!(im.written_to_promote(100, 2 << 20), Some(small));
-        assert_eq!(im.written_to_promote(50 + PROMOTE_USED, u64::MAX), Some(idle), "in use then");
+        let (small, large, idle) = (put(&mut im, 0x7300_0000, 1 << 20, 100), put(&mut im, 0x7310_0000, 8 << 20, 100), put(&mut im, 0x7320_0000, 16 << 20, 50));
+        assert_eq!(im.written_to_promote(100, u64::MAX), [large, small]);
+        assert_eq!(im.written_to_promote(100, 2 << 20), [small]);
+        assert_eq!(im.written_to_promote(50 + PROMOTE_USED, u64::MAX), [idle, large, small], "in use then");
         im.shown.insert(large);
-        assert_eq!(im.written_to_promote(100, u64::MAX), Some(small));
+        assert_eq!(im.written_to_promote(100, u64::MAX), [small]);
+        // One flush: 32 MiB, a larger image alone, and never more than a few copies.
+        let big = put(&mut im, 0x7400_0000, 90 << 20, 100);
+        assert_eq!(im.written_to_promote(100, u64::MAX), [big]);
+        im.map.remove(&big);
+        for n in 0..100 {
+            put(&mut im, 0x7500_0000 + n * 0x1_0000, 16 << 10, 100);
+        }
+        let v = im.written_to_promote(100, u64::MAX);
+        assert_eq!((v.len(), v[0]), (PROMOTE_FLUSH_IMAGES, small));
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
@@ -13930,12 +13936,14 @@ mod promote_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         // (Of 64 MiB and more: a smaller one goes to a slab's free room in video memory first.)
-        // (The last a texture, with a tracked region and a part GPU work wrote: all of it stays known.)
-        for (k, written) in [(key(0x7000_0000, 8, 3, false), true), (key(0x7100_0000, 8, 3, true), true), (key(0x7200_0000, 8, 3, false), false)].map(|(k, w)| (ImageKey { width: 2048, height: 1024, ..k }, w)) {
+        // (The last two textures, one of them block-compressed, with a tracked region and a part GPU
+        // work wrote: all of it stays known.)
+        let bc7 = ImageKey { format: hal::Format::BC7_UNORM_BLOCK, ..key(0x7300_0000, 32, 3, false) };
+        for (k, written) in [(key(0x7000_0000, 8, 3, false), true), (key(0x7100_0000, 8, 3, true), true), (key(0x7200_0000, 8, 3, false), false), (bc7, false)].map(|(k, w)| (ImageKey { width: 2048, height: 1024, ..k }, w)) {
             let (mut regions, mut size) = (Vec::new(), 0u64);
             for c in whole_copy(&k) {
                 regions.push(hal::BufferImageCopy { buffer_offset: size, buffer_row_length: 0, buffer_image_height: 0, image_subresource: c.src_subresource, image_offset: c.src_offset, image_extent: c.extent });
-                size += (c.extent.width * c.extent.height * c.extent.depth * c.src_subresource.layer_count) as u64 * 4;
+                size += (c.extent.width * c.extent.height * c.extent.depth * c.src_subresource.layer_count) as u64 * if is_compressed(k.format) { 1 } else { 4 };
             }
             let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
             let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
@@ -13976,7 +13984,7 @@ mod promote_tests {
                 });
             });
             let wrong = from.iter().zip(to.iter()).filter(|(a, b)| a != b).count();
-            assert_eq!(wrong, 0, "of {n} texels, volume {}", k.ty3d);
+            assert_eq!(wrong, 0, "of {n} words, {:?}, volume {}", k.format, k.ty3d);
         }
     }
 }

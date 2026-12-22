@@ -21601,7 +21601,7 @@ impl Exec {
         if self.held || self.deferred || self.stopped {
             return;
         }
-        let Some(key) = super::images::written_to_promote() else { return };
+        let Some(keys) = super::images::written_to_promote() else { return };
         // (Another recorder's batch is open: not worth the wait for our own.)
         if EXEC_GENS.lock().iter().any(|g| !std::sync::Arc::ptr_eq(g, &self.open_gen.shared) && g.load(Ordering::SeqCst) != u64::MAX) {
             super::images::promote_put_off();
@@ -21612,17 +21612,15 @@ impl Exec {
         if self.stopped {
             return;
         }
-        let (mut next, mut moved) = (Some(key), 0u64);
-        while let Some(key) = next {
+        for key in keys {
             match super::images::with(|im| im.promote_image(key)) {
-                Ok(true) => moved += super::images::bytes_of(&key).max(1),
+                Ok(true) => {}
                 Ok(false) => return,
                 Err(e) => {
                     self.report(format!("images: moving image {:#x} to video memory: {e}", key.base));
                     return;
                 }
             }
-            next = super::images::next_to_promote(moved);
         }
     }
 
