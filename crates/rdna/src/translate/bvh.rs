@@ -53,14 +53,31 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
-/// [`paths`] as program `tr` takes them: those of 1 and 2 where it tests rays, in arithmetic too
+/// The [`paths`] of programs that test rays in arithmetic: none, or with `DS_RT_PATHS_ARITH=1`
+/// those of 1 and 2 (off until its timing is settled).
+pub(crate) fn arith_paths() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = ARITH_PATHS.get() {
+        return p;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_RT_PATHS_ARITH").ok().as_deref() == Some("1")) { paths() & 3 } else { 0 }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`arith_paths`].
+    pub(crate) static ARITH_PATHS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`paths`] as program `tr` takes them: [`arith_paths`] where it tests rays in arithmetic
 /// (Wolverine's and GTA VI's tracers on stock drivers; both ways give the same values, they look
 /// less up); 4 only with the card's test. 0 for other programs.
 pub(crate) fn walk_paths(tr: &super::T) -> u32 {
     if tr.spec.bvh_hw {
         paths()
     } else if tr.tests_rays {
-        paths() & 3
+        arith_paths()
     } else {
         0
     }

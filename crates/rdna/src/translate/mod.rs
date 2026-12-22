@@ -1171,10 +1171,10 @@ impl Spec {
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
             bvh::paths().hash(state);
-        } else if bvh::paths() & 3 != 3 {
-            // (Programs that test rays in arithmetic take `DS_RT_PATHS` 1 and 2 too; the spec does
-            // not say whether a program does, so any other choice of them is in every key.)
-            (0x5254_5041u32, bvh::paths() & 3).hash(state);
+        } else if bvh::arith_paths() != 0 {
+            // (The spec does not say whether a program tests rays, so the choice is in every key;
+            // none leaves the keys as they were.)
+            (0x5254_5041u32, bvh::arith_paths()).hash(state);
         }
         if bvh::list_end(self) {
             0x4256_4C45u32.hash(state);
@@ -10663,11 +10663,23 @@ pub(crate) mod tests {
             loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::BranchConditional).count()
         };
         let (arith, hw) = (cs_spec([32, 1, 1]), Spec { bvh_hw: true, ..cs_spec([32, 1, 1]) });
-        let walk_arith = branches(&[&flat, &scratch, &bvh], &arith) - branches(&[&scratch, &bvh], &arith);
+        let key = |spec: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            h.finish()
+        };
+        let walk = || branches(&[&flat, &scratch, &bvh], &arith) - branches(&[&scratch, &bvh], &arith);
+        bvh::ARITH_PATHS.set(Some(0));
+        let (walk_off, key_off) = (walk(), key(&arith));
+        bvh::ARITH_PATHS.set(Some(3));
+        let (walk_arith, key_on) = (walk(), key(&arith));
+        assert_ne!(key_off, key_on);
         let walk_hw = branches(&[&flat, &scratch, &bvh], &hw) - branches(&[&scratch, &bvh], &hw);
         let plain = branches(&[&flat, &scratch], &arith) - branches(&[&scratch], &arith);
         assert_eq!(walk_arith, walk_hw);
         assert!(walk_arith > plain, "{walk_arith} {plain}");
+        assert_eq!(walk_off, plain, "switched off, as a program without rays");
     }
 
     /// Reads of leaf lists are the 64-bit loads without an offset between a loop's start and end
