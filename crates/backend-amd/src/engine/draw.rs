@@ -23,6 +23,10 @@ pub(super) struct Gfx {
     movie_uv: OnceLock<Result<Stage, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
+    /// The same, for stages whose views read a written native shadow (prepared through the
+    /// host image table instead of in place): kept apart so the plain key's in-place stage
+    /// stays valid once the shadow goes back.
+    shadowed_stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
     /// Draws completed as no-ops (no effect: R2 23:23).
     pub(super) no_ops: AtomicU64,
@@ -420,6 +424,14 @@ impl NativeBackend {
                 }
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
+                // A surface whose latest bytes are in a written native shadow (a compute pass
+                // wrote it through the image table): render into the shadow, linear, so its
+                // readers (which take the shadow) see this draw too.
+                if let Some(image) = self.written_shadow_at(base) {
+                    let va = image.colour_target_va().ok_or_else(|| format!("{at:#x}: colour target {i} is a written shadow that cannot be rendered"))?;
+                    *t = Some(reemit::ColorTarget { va, attrib3: attrib3 & (3 << 24 | 0x1fff) });
+                    super::native_table::PENDING.with(|p| p.borrow_mut().push(super::native_table::Keep::Image(image, true)));
+                }
             }
         }
         super::time("draw: state targets", t0.elapsed());
@@ -456,7 +468,13 @@ impl NativeBackend {
         {
             let regs: Vec<String> = [0x28c70u32, 0x28c74, 0x28ee0, 0x28780, 0x28784, 0x28788, 0x28714, 0x2823c, 0x28238, 0x28808, 0x28b54, 0x286d8, 0x286cc]
                 .iter().map(|a| format!("{a:x}={:x}/{:x}", read(*a), s.regs.get(a).copied().unwrap_or(0))).collect();
-            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
+            let table = ps.1.table.as_ref().map(|t| t.views.iter().map(|&(slot, w, written)| {
+                let base = rdna::reenc::tsharp_base(&w);
+                let sw = (w[3] >> 20) & 31;
+                format!("slot {slot} {base:#x} sw {sw} written {written} shadowed {} host_tiled {} in_place {}",
+                    rdna::reenc::shadowed(base), rdna::reenc::host_tiled(base, sw), rdna::reenc::in_place_view(NativeGfx::Gfx11, &w, written))
+            }).collect::<Vec<_>>().join("; "));
+            eprintln!("native display draw at {at:#x}: ps {:#x} count {count} table {table:?} guest/host {}\n  {}", ps.1.va, regs.join(" "), LAST_PS.with(|l| l.borrow().clone()));
         }
         static LOG: OnceLock<bool> = OnceLock::new();
         if *LOG.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1")) {
@@ -892,7 +910,8 @@ s_endpgm
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
             r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
         });
-        if !shadowed && let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
+        let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
+        if let Some(v) = cache.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -924,7 +943,12 @@ s_endpgm
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        let sampled_array_input = !crate::watchdog::diag_off("ps-array") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+        // Off by default: with 2D-array pixel inputs admitted, the gfx1201 graphics ring stops in
+        // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
+        // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
+        static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
+        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() == Ok("1"));
+        let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
             && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
             && resources.iter().all(|resource| !resource.written)
@@ -989,9 +1013,12 @@ s_endpgm
                     return self.gfx_stage(stage, (lo, rsrc, user_at), wave, sh, read, None);
                 }
             }
-            return result.map(|s| (stage_writes, s));
+            // (A refusal is not cached: the next use tries the write-back again.)
+            if result.is_err() {
+                return result.map(|s| (stage_writes, s));
+            }
         }
-        let mut stages = self.graphics.stages.lock().unwrap();
+        let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }

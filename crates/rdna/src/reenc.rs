@@ -633,6 +633,20 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
 /// they matter": the first evo standalone census (e3f18ccf, 20:57Z) showed them as about 21
 /// skipped nodes a flip (ES vertex fetch and compute), so loads are admitted. The format is the
 /// instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
+/// A typed sub-dword structured store that cannot leave its record: no per-lane offset
+/// (OFFEN clear), SOFFSET the inline 0, and the immediate offset plus the whole format's
+/// bytes inside the V#'s stride. The probe's hang (9a11eb75) needs an offset at or past the
+/// stride; every byte this store addresses is below it.
+pub fn store_within_record(i: &Inst, descriptor_format: u8, stride: u32) -> bool {
+    let typed = match i.enc {
+        Enc::Mtbuf => i.mtbuf_format() as u16,
+        _ => descriptor_format as u16,
+    };
+    let Some(f) = crate::format::gfx10(typed) else { return false };
+    let bytes: u32 = f.bits.iter().map(|&b| u32::from(b)).sum::<u32>().div_ceil(8);
+    !i.buf_offen() && i.buf_soffset() == 128 && stride != 0 && bytes != 0 && i.buf_offset() + bytes <= stride
+}
+
 pub fn typed_sub_dword_hang(i: &Inst, descriptor_format: u8) -> bool {
     if !i.base_name().is_some_and(|n| n.contains("store")) {
         return false;
@@ -2650,6 +2664,18 @@ mod tests {
         let t32 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r32 as u32));
         assert!(typed_sub_dword_hang(&t16, r32));
         assert!(!typed_sub_dword_hang(&t32, r16));
+        // Admitted only when no byte can reach the stride (the probe's hang is offset >= stride).
+        assert!(store_within_record(&store, r16, 16), "offset 0 + 2 bytes in a 16-byte record");
+        let at14 = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 14, false, true));
+        let at15 = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 15, false, true));
+        assert!(store_within_record(&at14, r16, 16), "stride-2, as the probe's exact case");
+        assert!(!store_within_record(&at15, r16, 16), "stride-1 straddles");
+        let offen = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, true, true));
+        assert!(!store_within_record(&offen, r16, 16), "a per-lane offset is unbounded");
+        assert!(!store_within_record(&store, r16, 0), "no stride");
+        let soff = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, crate::asm::Src::S(10), 0, false, true));
+        assert!(!store_within_record(&soff, r16, 16), "a register SOFFSET is unbounded");
+        assert!(store_within_record(&t16, r32, 16), "MTBUF: its own 16-bit format");
     }
 
     /// The gfx10 buffer format id of 16_UNORM.
