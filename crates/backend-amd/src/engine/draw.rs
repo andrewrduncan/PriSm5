@@ -43,6 +43,8 @@ pub(super) struct Gfx {
 thread_local! {
     /// DS_NATIVE_DRAW_LOG=display: the current draw's PS resource line.
     static LAST_PS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// LAST_PS's code and descriptors (not its texel samples), for the display log's dedupe.
+    static LAST_PS_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The probe's monitor: issued draws and their descriptions, the probe's CPU address.
@@ -451,12 +453,22 @@ impl NativeBackend {
         static DISPLAY_LOG: OnceLock<(bool, Instant)> = OnceLock::new();
         static DISPLAY_LOGGED: AtomicU64 = AtomicU64::new(0);
         let (display_log, started) = *DISPLAY_LOG.get_or_init(|| (std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"), Instant::now()));
-        if display_log && started.elapsed() > Duration::from_secs(20)
+        static AFTER: OnceLock<u64> = OnceLock::new();
+        let after = *AFTER.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
+        if display_log && started.elapsed() > Duration::from_secs(after)
             && targets.iter().flatten().any(|t| match std::env::var("DS_NATIVE_DRAW_LOG_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
                 Some(va) => t.va == va,
                 None => self.host.is_display_buffer(t.va),
             })
-            && DISPLAY_LOGGED.fetch_add(1, Ordering::Relaxed) < 64
+            && DISPLAY_LOGGED.load(Ordering::Relaxed) < 256
+            && {
+                // One line per distinct composite (PS and its first views), not the first draws only.
+                static SEEN: OnceLock<Mutex<std::collections::HashSet<(u64, Vec<u64>)>>> = OnceLock::new();
+                let mut views: Vec<u64> = ps.1.table.as_ref().map_or_else(Vec::new, |t| t.views.iter().map(|v| rdna::reenc::tsharp_base(&v.1)).collect());
+                views.push(LAST_PS_KEY.with(|k| k.get()));
+                SEEN.get_or_init(Default::default).lock().unwrap().insert((ps.1.va, views))
+            }
+            && DISPLAY_LOGGED.fetch_add(1, Ordering::Relaxed) < 256
         {
             let regs: Vec<String> = [0x28c70u32, 0x28c74, 0x28ee0, 0x28780, 0x28784, 0x28788, 0x28714, 0x2823c, 0x28238, 0x28808, 0x28b54, 0x286d8, 0x286cc]
                 .iter().map(|a| format!("{a:x}={:x}/{:x}", read(*a), s.regs.get(a).copied().unwrap_or(0))).collect();
@@ -897,6 +909,12 @@ impl NativeBackend {
                 eprintln!("{line}");
             } else if matches!(stage, GraphicsStage::Pixel) {
                 LAST_PS.with(|l| *l.borrow_mut() = line);
+                LAST_PS_KEY.with(|k| k.set({
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (code_base, &descriptors).hash(&mut h);
+                    h.finish()
+                }));
             }
         }
         let atlas_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
