@@ -2484,10 +2484,15 @@ fn unmap_frames() -> bool {
 /// Notes an unmap (or a protection change to no access) for fault reports
 /// (`unmaps_covering`): the title's level changes free memory that jobs
 /// still read in a share of loads (FINDINGS.md 2026-10-19).
-fn note_unmap(st: &::platform::guestmem::MappingTable, op: &'static str, start: u64, end: u64) {
+/// The unmap notes' clock: ms since the first note.
+fn unmap_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn note_unmap(st: &::platform::guestmem::MappingTable, op: &'static str, start: u64, end: u64) {
     let t = std::time::Instant::now();
-    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let ms = unmap_ms();
     let n = UnmapNote {
         start,
         end,
@@ -2530,16 +2535,27 @@ pub fn unmaps_covering(addr: u64) -> Vec<String> {
         .rev()
         .filter(|n| n.start <= addr && addr < n.end)
         .take(4)
-        .map(|n| {
-            let frames = if n.frames.is_empty() {
-                String::new()
-            } else {
-                let v: Vec<String> = n.frames.iter().map(|&a| crate::exception::describe_guest(a)).collect();
-                format!(": {}", v.join(" <- "))
-            };
-            format!("{} {:#x}..{:#x} at flip {} ({} ms before the last note) by {}{frames}", n.op, n.start, n.end, n.flip, now.saturating_sub(n.ms), n.thread)
-        })
+        .map(|n| note_text(n, &format!("{} ms before the last note", now.saturating_sub(n.ms))))
         .collect()
+}
+
+fn note_text(n: &UnmapNote, when: &str) -> String {
+    let frames = if n.frames.is_empty() {
+        String::new()
+    } else {
+        let v: Vec<String> = n.frames.iter().map(|&a| crate::exception::describe_guest(a)).collect();
+        format!(": {}", v.join(" <- "))
+    };
+    format!("{} {:#x}..{:#x} at flip {} ({when}) by {}{frames}", n.op, n.start, n.end, n.flip, n.thread)
+}
+
+/// The newest `k` unmap and protection notes whatever their range, newest first, each with
+/// its age: a GPU hang dump's record of what the title freed or protected just before
+/// (rig R1: every hang followed a skipped movie's teardown).
+pub fn recent_unmaps(k: usize) -> Vec<String> {
+    let now = unmap_ms();
+    let Some(g) = UNMAPS.try_lock() else { return vec!["(notes busy)".into()] };
+    g.iter().rev().take(k).map(|n| note_text(n, &format!("{} ms ago", now.saturating_sub(n.ms)))).collect()
 }
 
 /// `DS_TRACE_MAP=<hex lo>-<hex hi>`: logs every map, unmap and protection
@@ -2904,6 +2920,23 @@ pub fn arena_cstr(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hang dump lists the newest unmap notes whatever their range, newest first, with
+    /// their age, so a GPU hang right after the title freed memory shows it.
+    #[test]
+    fn the_newest_unmap_notes_come_newest_first_with_their_age() {
+        let note = |start: u64, op| UnmapNote { start, end: start + 0x1000, op, ms: unmap_ms(), flip: 7, thread: "Bink IO".into(), frames: Vec::new() };
+        {
+            let mut g = UNMAPS.lock();
+            g.push_back(note(0x7e57_0000_0000, "unmap"));
+            g.push_back(note(0x7e57_0001_0000, "protect"));
+        }
+        let notes = recent_unmaps(2);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("protect 0x7e5700010000..0x7e5700011000 at flip 7 ("), "{notes:?}");
+        assert!(notes[0].ends_with("ms ago) by Bink IO"), "{notes:?}");
+        assert!(notes[1].starts_with("unmap 0x7e5700000000.."), "{notes:?}");
+    }
 
     /// Record the actual synchronous observer deliveries for a partial replacement, a
     /// protection change and a failed new mapping after unmapping the old pieces.

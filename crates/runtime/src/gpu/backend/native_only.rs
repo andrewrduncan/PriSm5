@@ -15,6 +15,22 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ONLY").as_deref() == Ok("1"))
 }
 
+/// The watchdog's dumps, then the title's newest unmaps and protection changes
+/// (`native-hang/unmaps.txt`): GPU work on memory the title just freed shows there.
+fn write_dumps(t: &backend_amd::watchdog::Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = backend_amd::watchdog::write_dumps(t, dir);
+    let p = dir.join("native-hang").join("unmaps.txt");
+    let mut text = String::from("newest unmap and protection notes, newest first\n");
+    for n in crate::mem::recent_unmaps(64) {
+        text.push_str(&n);
+        text.push('\n');
+    }
+    if std::fs::write(&p, text).is_ok() {
+        out.push(p);
+    }
+    out
+}
+
 fn on_trip(t: backend_amd::watchdog::Trip) {
     for st in &t.stalled {
         crate::error!("native watchdog: queue {:?} stalled at {} of {} for {:.1} s: native submission stopped", st.queue, st.completed, st.submitted, st.stalled_for.as_secs_f64());
@@ -23,7 +39,7 @@ fn on_trip(t: backend_amd::watchdog::Trip) {
         crate::info!("native watchdog: queue {q:?} at {c} of {s}");
     }
     if let Some(dir) = crate::run_dir() {
-        for p in backend_amd::watchdog::write_dumps(&t, dir) {
+        for p in write_dumps(&t, dir) {
             crate::info!("native watchdog: last IBs in {}", p.display());
         }
     }
@@ -46,7 +62,7 @@ pub fn post_mortem(why: &str) {
     let t = backend_amd::watchdog::snapshot();
     crate::error!("native post-mortem ({why}): last IBs of {} queues", t.stalled.len());
     if let Some(dir) = crate::run_dir() {
-        for p in backend_amd::watchdog::write_dumps(&t, dir) {
+        for p in write_dumps(&t, dir) {
             crate::info!("native post-mortem: last IBs in {}", p.display());
         }
     }
@@ -59,7 +75,7 @@ pub fn exit_check() {
     if let Some(t) = backend_amd::watchdog::stalled_at_exit(Duration::from_secs(1)) {
         crate::error!("native post-mortem (quit with stalled GPU work): last IBs of {} queues", t.stalled.len());
         if let Some(dir) = crate::run_dir() {
-            for p in backend_amd::watchdog::write_dumps(&t, dir) {
+            for p in write_dumps(&t, dir) {
                 crate::info!("native post-mortem: last IBs in {}", p.display());
             }
         }
