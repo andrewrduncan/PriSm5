@@ -11044,7 +11044,8 @@ impl Images {
         let one = |(k, i): &(&ImageKey, &Image)| {
             format!("{:#x} {}x{}x{} {:?} {} MiB {}used {} flips ago{}", k.base, k.width, k.height, k.layers, k.format, i.bytes >> 20, if i.gpu_written { "GPU-written " } else if !i.gpu_parts.is_empty() { "GPU-written in part " } else { "" }, frame.saturating_sub(i.used.get()), if self.refreshing.contains_key(*k) { " refreshing" } else if self.shown.contains(*k) { ", shown: stays" } else if self.holds_block_views(k) { ", block views in it: stays" } else { "" })
         };
-        format!("{} images, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
+        let held = v.iter().filter(|x| self.holds_block_views(x.0)).fold((0, 0), |(n, b), x| (n + 1, b + x.1.bytes));
+        format!("{} images, {} MiB ({} of them, {} MiB, stay for the block views in them): {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, held.0, held.1 >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
     }
 
     /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
@@ -13974,6 +13975,7 @@ mod promote_tests {
         im.copied.insert(other, Copied { into: copied, image: hal::Image::default(), seq: 0, thread: std::thread::current().id(), ticket: super::super::exec::quiet_ticket(), rec: None });
         assert_eq!(im.written_to_promote(100, u64::MAX), [plain]);
         assert_eq!(im.promote_image(stored), Ok(false), "placed since it was named");
+        assert!(im.system_census(100, 0).starts_with("3 images, 13 MiB (2 of them, 12 MiB, stay for the block views in them)"));
         im.placed.remove(&view);
         assert_eq!(im.written_to_promote(100, u64::MAX), [stored, plain]);
         im.copied.remove(&other);
