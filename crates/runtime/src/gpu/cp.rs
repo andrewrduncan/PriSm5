@@ -6593,13 +6593,14 @@ impl Cp {
             e.note_held_reads(reads, 4);
         }
         // A label held back (`late_label`) that this read covers: written, and the work before it
-        // completed. (Madden 27 zeroes a GDS counter's save slot with one at a frame's end and
+        // completed. (Madden NFL 27 zeroes a GDS counter's save slot with one at a frame's end and
         // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
         // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
-        if cfg!(target_os = "macos") && self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) && self.held.is_none() {
+        if self.held.is_none() && self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) {
             if let Some(e) = self.exec.as_mut() {
                 e.write_late_labels();
             }
+            super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
             self.sync();
             return true;
         }
