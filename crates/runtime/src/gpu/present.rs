@@ -36,6 +36,7 @@ pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hd
 
 /// Shows 8-bit `data` (`width`x`height`; BGRA).
 pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
+    capture_upload(&data, width, height);
     #[cfg(gpu_vulkan)]
     super::vk::present::present(super::vk::present::Source::Pixels { data, width, height });
     #[cfg(gpu_metal)]
@@ -105,29 +106,54 @@ impl DisplayReadback {
     }
 }
 
-pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
-    // The native backend: the display buffer is in guest memory (linear only for now).
-    if super::backend::native() {
-        let (_, attr) = (0..16)
-            .find_map(|i| crate::hle::libs::videoout::display_buffer(i).filter(|(b, _)| b.addr == buffer))
-            .ok_or("not a registered display buffer")?;
-        if attr.tiling != 0 {
-            return Err(format!("tiled display buffer (tiling {}) is not read back natively yet", attr.tiling));
-        }
-        let (width, height, pitch) = (attr.width, attr.height, attr.pitch.max(attr.width));
-        let bytes = pitch as usize * height as usize * 4;
-        if bytes == 0 || !super::cp::guest_readable(buffer, bytes as u64) {
-            return Err("display buffer is not readable guest memory".into());
-        }
-        // SAFETY: readable guest memory of the buffer's registered extent.
-        let src = unsafe { std::slice::from_raw_parts(buffer as *const u8, bytes) };
-        let mut raw = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in src.chunks_exact(pitch as usize * 4) {
-            raw.extend_from_slice(&row[..width as usize * 4]);
-        }
-        let format = if crate::hle::libs::videoout::packs_10_10_10_2(attr.pixel_format) { hal::Format::A2B10G10R10_UNORM_PACK32 } else { hal::Format::R8G8B8A8_UNORM };
-        return Ok(DisplayReadback { raw, format, width, height });
+// Native present synchronously hands its final BGRA upload to pixels() on the
+// vblank thread. Capture just that call, after scaling and display conversion,
+// before overlays. No previous frame is retained or guest memory reread.
+enum NativeShot {
+    Idle,
+    Requested,
+    Captured(DisplayReadback),
+}
+
+thread_local! {
+    static NATIVE_SHOT: std::cell::RefCell<NativeShot> = const { std::cell::RefCell::new(NativeShot::Idle) };
+}
+
+pub(crate) fn read_native_flip(present: impl FnOnce()) -> Result<DisplayReadback, String> {
+    NATIVE_SHOT.set(NativeShot::Requested);
+    present();
+    match NATIVE_SHOT.replace(NativeShot::Idle) {
+        NativeShot::Captured(frame) => Ok(frame),
+        _ => Err("no native pixels for this flip".into()),
     }
+}
+
+fn capture_upload(data: &[u8], width: u32, height: u32) {
+    NATIVE_SHOT.with_borrow_mut(|slot| {
+        if matches!(slot, NativeShot::Requested) {
+            let bytes = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+            if bytes == Some(data.len()) && !data.is_empty() {
+                *slot = NativeShot::Captured(DisplayReadback {
+                    raw: data.to_vec(), format: hal::Format::B8G8R8A8_SRGB, width, height,
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn native_shot_is_the_current_upload_only() {
+    let mut upload = [9, 40, 230, 0, 66, 55, 44, 7];
+    capture_upload(&upload, 2, 1);
+    assert!(read_native_flip(|| {}).is_err());
+    let frame = read_native_flip(|| capture_upload(&upload, 2, 1)).unwrap();
+    upload.fill(0);
+    assert_eq!(frame.rgba8(false).unwrap(), (vec![230, 40, 9, 255, 44, 55, 66, 255], 2, 1));
+    assert!(read_native_flip(|| {}).is_err());
+    assert!(read_native_flip(|| capture_upload(&upload, 2, 2)).is_err());
+}
+
+pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
     if !ready() || !super::exec::enabled() {
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
     }

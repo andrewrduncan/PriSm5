@@ -502,16 +502,17 @@ fn vblank_thread() {
             if let Some(a) = attr {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
-            maybe_screenshot(&b, n);
-            #[cfg(windows)]
-            crate::gpu::present::shown_flip(n as u64);
-            #[cfg(unix)]
-            if !crate::gpu::framegen::adaptive_mode() {
+            maybe_screenshot(&b, n, || {
+                #[cfg(windows)]
                 crate::gpu::present::shown_flip(n as u64);
-            }
-            crate::displayclock::note_present();
-            stage(3);
-            present_buffer(&b);
+                #[cfg(unix)]
+                if !crate::gpu::framegen::adaptive_mode() {
+                    crate::gpu::present::shown_flip(n as u64);
+                }
+                crate::displayclock::note_present();
+                stage(3);
+                present_buffer(&b);
+            });
             crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
     }
@@ -1082,7 +1083,7 @@ fn load_offset(base: u64, flip: u64, offsets: &[u64]) -> Option<u64> {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-native"))]
-fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
+fn maybe_screenshot(b: &DisplayBuffer, flip: u64, present: impl FnOnce()) {
         let request = SHOT_REQUEST.lock().take();
         let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
         if request.is_some() || listed {
@@ -1092,10 +1093,11 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
                 Err(e) => crate::warn!("Metal screenshot failed: {e}"),
             }
         }
+        present();
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
-fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
+fn maybe_screenshot(b: &DisplayBuffer, flip: u64, present: impl FnOnce()) {
     let probe = {
         let mut g = PROBE.lock();
         let r = *g;
@@ -1163,50 +1165,59 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
     let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
     if requested.is_none() && !listed {
-        return;
+        return present();
     }
     let pending = pending.unwrap_or_else(PendingShot::new);
     // The buffer is read back here (as flipped); its conversion, PNG encoding
     // and write run on a thread of their own: on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
-    let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
-        let readback = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b))?;
-        let dir = crate::run_dir().ok_or("no run directory")?;
-        let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-        let name = match &requested {
-            Some(n) if !n.is_empty() => format!("{n}.png"),
-            _ => format!("screenshot-{flip}.png"),
-        };
-        Ok((readback, dir.join(name), hdr))
-    };
-    let addr = b.addr;
-    match read() {
-        Ok((readback, path, hdr)) => {
-            let write = move || {
-                let _pending = pending;
-                let r = readback.rgba8(hdr).and_then(|(rgba, w, h)| {
-                    if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
-                        crate::gpu::images::picture_channel_check(n, &rgba, w, h);
-                    }
-                    let (rgba, w, h) = match crop {
-                        Some(c) => crop_rgba(&rgba, w, h, c),
-                        None => (rgba, w, h),
-                    };
-                    let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
-                    let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
-                    std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
-                });
-                match r {
-                    Ok(()) => crate::info!("screenshot of flip {flip} (buffer {addr:#x}): {}", path.display()),
-                    Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
-                }
+    let save = |frame: Result<crate::gpu::present::DisplayReadback, String>, hdr: bool| {
+        let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
+            let readback = frame?;
+            let dir = crate::run_dir().ok_or("no run directory")?;
+            let name = match &requested {
+                Some(n) if !n.is_empty() => format!("{n}.png"),
+                _ => format!("screenshot-{flip}.png"),
             };
-            if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
-                crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
+            Ok((readback, dir.join(name), hdr))
+        };
+        let addr = b.addr;
+        match read() {
+            Ok((readback, path, hdr)) => {
+                let write = move || {
+                    let _pending = pending;
+                    let r = readback.rgba8(hdr).and_then(|(rgba, w, h)| {
+                        if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
+                            crate::gpu::images::picture_channel_check(n, &rgba, w, h);
+                        }
+                        let (rgba, w, h) = match crop {
+                            Some(c) => crop_rgba(&rgba, w, h, c),
+                            None => (rgba, w, h),
+                        };
+                        let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
+                        let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
+                        std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
+                    });
+                    match r {
+                        Ok(()) => crate::info!("screenshot of flip {flip} (buffer {addr:#x}): {}", path.display()),
+                        Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
+                    }
+                };
+                if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
+                    crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
+                }
             }
+            Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
         }
-        Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
+    };
+    if crate::gpu::backend::native() {
+        // The native upload already includes any HDR conversion.
+        save(crate::gpu::present::read_native_flip(present), false);
+    } else {
+        let frame = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b));
+        save(frame, display_hdr(b.set));
+        present();
     }
 }
 
