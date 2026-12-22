@@ -171,10 +171,18 @@ fn is_debug_assert_trap(i: &Inst) -> bool {
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
 pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
-    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default(), false)
+    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default(), false, false)
 }
 
-fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>, replace_image_resources: bool) -> Result<crate::HashMap<u32, u128>, Refusal> {
+/// General-purpose SGPRs whose value at entry no path of the program reads: on every path the
+/// first access is a write of the whole register. Refused when control flow is not all known.
+fn unread_at_entry(code: &[Inst]) -> Result<u128, Refusal> {
+    let entry = code.first().ok_or_else(|| Refusal("empty program".into()))?.pc;
+    let free = scratch_sgprs_before_with_relative(code, &[entry], &crate::HashSet::default(), false, true)?;
+    free.get(&entry).copied().ok_or_else(|| Refusal("the program's entry is in no block".into()))
+}
+
+fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>, replace_image_resources: bool, scalar_results: bool) -> Result<crate::HashMap<u32, u128>, Refusal> {
     const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
     let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
     let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
@@ -242,7 +250,13 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // V_READLANE ignores EXEC: it always writes its SGPR (the borrowed-octet restore
             // that follows a host-table MIMG relies on this kill).
             "v_readlane_b32" if replace_image_resources => range(bits(i.w0, 0, 8) as u16, 1),
-            _ if replace_image_resources && i.enc == Enc::Smem => {
+            // (Scalar arithmetic ignores EXEC and always writes its whole destination.)
+            _ if scalar_results && i.enc == Enc::Sop2 => match name.rsplit('_').next() {
+                Some("b32" | "u32" | "i32") => range(i.sdst(), 1),
+                Some("b64" | "u64" | "i64") => range(i.sdst(), 2),
+                _ => 0,
+            },
+            _ if (replace_image_resources || scalar_results) && i.enc == Enc::Smem => {
                 let width = match name {
                     "s_load_dword" | "s_buffer_load_dword" => 1,
                     "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
@@ -1204,7 +1218,7 @@ pub fn common_subset_with_image_uses(
         let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).chain(table_mimgs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
-        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false)?;
+        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false, false)?;
         if masks.len() != pcs.len() {
             return Err(Refusal("descriptor shim PC outside the program".into()));
         }
@@ -2278,7 +2292,7 @@ mod tests {
         plain.end();
         let code = crate::decode_words(&plain.words()).unwrap();
         assert_eq!(code[0].base_name(), Some("image_load"));
-        let free = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        let free = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true, false).unwrap()[&0];
         assert_eq!((free >> 32) & 0xff, 0);
         let borrowed = with_borrowed_block(&code[0], (1u128 << 32) - 1, &mimg_sgprs(&code[0]), 40, |_| Ok(mimg.to_vec())).unwrap();
         let mut a = Asm::new();
@@ -2287,7 +2301,7 @@ mod tests {
         a.end();
         let code = crate::decode_words(&a.words()).unwrap();
         let at = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
-        let free = scratch_sgprs_before_with_relative(&code, &[at], &crate::HashSet::default(), true).unwrap()[&at];
+        let free = scratch_sgprs_before_with_relative(&code, &[at], &crate::HashSet::default(), true, false).unwrap()[&at];
         assert_eq!((free >> 32) & 0xff, 0xff, "the borrowed block s[32:39] is dead at the MIMG");
     }
 
@@ -2357,7 +2371,7 @@ mod tests {
         let code = crate::decode_words(&words).unwrap();
         assert_eq!((code[0].mimg_srsrc(), code[0].mimg_ssamp(), code[1].sdst()), (32, 36, 48));
         let ordinary = scratch_sgprs_before(&code, &[0]).unwrap()[&0];
-        let replaced = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        let replaced = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true, false).unwrap()[&0];
         assert_eq!(ordinary & (15u128 << 32), 0);
         assert_eq!(replaced & (15u128 << 32), 15u128 << 32);
         assert_eq!(replaced & (15u128 << 36), 0);

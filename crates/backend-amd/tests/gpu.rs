@@ -2111,6 +2111,18 @@ s_endpgm
 #[test]
 #[ignore = "GPU: gfx1201 with ACO bridge, serialize under both rig locks"]
 fn gfx12_primitive_stage_samples_a_volume_through_the_table() {
+    volume_through_the_table(false);
+}
+
+/// The same, by a program that writes s20..s41: every pair the table's address could stay in.
+/// It arrives in s[20:21] and must be read from the pair it is copied to.
+#[test]
+#[ignore = "GPU: gfx1201 with ACO bridge, serialize under both rig locks"]
+fn gfx12_primitive_stage_samples_a_volume_with_the_table_pointer_copied_high() {
+    volume_through_the_table(true);
+}
+
+fn volume_through_the_table(every_low_pair: bool) {
     use backend_amd::device::GfxLevel;
     use backend_amd::native_images::{GuestTexture, LinearImagePlan};
     use backend_amd::pm4::{gfx::*, gfx12_state::{prepare_bringup_draw, ColorLayout, ColorTarget}, reemit::{parse_regset, Program}};
@@ -2131,6 +2143,9 @@ fn gfx12_primitive_stage_samples_a_volume_through_the_table() {
     a.sop2("s_sub_i32", 106, I(64), S(0));
     a.sopp("s_waitcnt", 0xff0f); // expcnt 0
     a.sop2("s_lshr_b64", 126, I(-1), S(106));
+    if every_low_pair {
+        (20..42).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
+    }
     for (v, shift) in [(1, 0), (2, 2), (3, 4)] {
         a.vop2("v_lshrrev_b32", v, I(shift), 5);
         a.vop2("v_and_b32", v, I(3), v);
@@ -2155,6 +2170,7 @@ fn gfx12_primitive_stage_samples_a_volume_through_the_table() {
     let snapshots = DescriptorSnapshots { samplers: &samplers, images: &images, ..Default::default() };
     let prepared = reenc::prepare_gfx12_single_instance_host_images(&program, snapshots, &is_image).unwrap_or_else(|e| panic!("{}", e.0));
     assert_eq!((prepared.table_user_sgpr, prepared.host_user_sgprs), (12, 14));
+    assert_eq!(prepared.prepared.listing.contains("s_mov_b64 s[42:43], s[20:21]"), every_low_pair, "{}", prepared.prepared.listing);
 
     let radv = radv();
     let dev = Arc::new(Device::open(radv.minor).unwrap());
