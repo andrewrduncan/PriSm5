@@ -121,6 +121,8 @@ impl Gfx12Backing {
         let bytes: Vec<_> = ring_desc.into_iter().flat_map(u32::to_le_bytes).collect();
         table.write(0xa0, &bytes);
         label.write(0, &0u32.to_le_bytes());
+        // SAFETY: the engine keeps this backing (`Gfx::gfx12`) for the life of the process.
+        unsafe { crate::watchdog::note_own_labels(label.va, label.cpu, 4096) };
         Ok(Self { ring, rings, table, label, ring_desc })
     }
 }

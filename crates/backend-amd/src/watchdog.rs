@@ -436,6 +436,97 @@ pub fn dump_text(st: &Stall) -> String {
     s
 }
 
+/// What the process says about a guest label address at a dump: its memory value now and the
+/// native VM state of its page (set once by the backend; rig R1 043536 stalled polling one).
+/// Label pages of the backend itself (address, words), which the guest reader does not know.
+static OWN_LABELS: Mutex<Vec<(u64, &'static [std::sync::atomic::AtomicU32])>> = Mutex::new(Vec::new());
+
+/// Notes a page of the backend's own labels for the hang dumps.
+///
+/// # Safety
+/// `words` stays mapped and unmoved until the process ends.
+pub(crate) unsafe fn note_own_labels(va: u64, words: *const u8, bytes: usize) {
+    // SAFETY: the caller's promise; the words are only ever read here, atomically.
+    let words = unsafe { std::slice::from_raw_parts(words.cast(), bytes / 4) };
+    OWN_LABELS.lock().unwrap().push((va, words));
+}
+
+fn own_label(va: u64) -> Option<String> {
+    OWN_LABELS.lock().unwrap().iter().find_map(|&(base, words)| {
+        let word = words.get(usize::try_from(va.checked_sub(base)?).ok()? / 4)?;
+        Some(format!("backend label {:#010x}", word.load(std::sync::atomic::Ordering::Acquire)))
+    })
+}
+
+static LABEL_READER: std::sync::OnceLock<Box<dyn Fn(u64) -> String + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Sets how a dump describes a label address (first call wins).
+pub fn set_label_reader(f: Box<dyn Fn(u64) -> String + Send + Sync>) {
+    let _ = LABEL_READER.set(f);
+}
+
+/// A label an IB writes or polls: (dword offset, what, address).
+#[derive(Debug, PartialEq, Eq)]
+pub struct LabelUse {
+    pub at: usize,
+    pub what: String,
+    pub va: u64,
+}
+
+/// Every memory label an IB's PM4 writes (WRITE_DATA to memory, RELEASE_MEM) or polls
+/// (WAIT_REG_MEM on memory), in order (pure).
+pub fn labels_in(words: &[u32]) -> Vec<LabelUse> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let h = words[i];
+        if h >> 30 != 3 {
+            i += 1;
+            continue;
+        }
+        let n = ((h >> 16) & 0x3fff) as usize + 1;
+        let op = (h >> 8) & 0xff;
+        let p = |k: usize| words.get(i + 1 + k).copied();
+        let va = |lo: usize| Some(u64::from(p(lo)?) | u64::from(p(lo + 1)?) << 32);
+        match op {
+            0x37 if p(0).is_some_and(|c| (c >> 8) & 15 == 5) => {
+                if let (Some(a), Some(v)) = (va(1), p(3)) {
+                    out.push(LabelUse { at: i, what: format!("WRITE_DATA = {v:#x}"), va: a });
+                }
+            }
+            0x49 => {
+                if let (Some(e), Some(sel), Some(a), Some(v)) = (p(0), p(1), va(2), p(4)) {
+                    out.push(LabelUse { at: i, what: format!("RELEASE_MEM event {:#x} index {} data_sel {} = {v:#x}", e & 0x3f, (e >> 8) & 15, sel >> 29), va: a });
+                }
+            }
+            0x3c if p(0).is_some_and(|c| c & 0x10 != 0) => {
+                if let (Some(c), Some(a), Some(r), Some(m)) = (p(0), va(1), p(3), p(4)) {
+                    out.push(LabelUse { at: i, what: format!("WAIT_REG_MEM function {} ref {r:#x} mask {m:#x}", c & 7), va: a });
+                }
+            }
+            _ => {}
+        }
+        i += 1 + n;
+    }
+    out
+}
+
+/// The labels of the stalled and queued IBs, each with what `describe` says of it now (pure).
+fn labels_text(t: &Trip, describe: &dyn Fn(u64) -> String) -> String {
+    let mut s = String::new();
+    for st in &t.stalled {
+        for (seq, w) in &st.recent {
+            if *seq <= st.completed {
+                continue;
+            }
+            for l in labels_in(w) {
+                let _ = writeln!(s, "queue {:?} IB {seq} +{:#x}: {} at {:#x}: {}", st.queue, 4 * l.at, l.what, l.va, describe(l.va));
+            }
+        }
+    }
+    s
+}
+
 /// Writes each stalled queue's dump to `dir/native-hang/queue-N.txt`; the paths written.
 pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let d = dir.join("native-hang");
@@ -497,6 +588,13 @@ pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
                     paths.push(p);
                 }
             }
+        }
+    }
+    // What the labels the unfinished IBs write or poll hold now (last: the VM query may wait).
+    if let Some(describe) = LABEL_READER.get() {
+        let p = d.join("labels.txt");
+        if std::fs::write(&p, labels_text(t, &|va| own_label(va).unwrap_or_else(|| describe(va)))).is_ok() {
+            paths.push(p);
         }
     }
     paths
@@ -628,6 +726,43 @@ mod tests {
         assert!(text.contains("2 descriptors"), "{text}");
         assert!(text.contains("  1: 00000008 00000009 0000000a 0000000b 0000000c 0000000d 0000000e 0000000f"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dump_reads_the_backends_own_labels() {
+        static PAGE: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0x4368) }; 4];
+        let base = 0xffff_8001_1234_0000;
+        // SAFETY: a static.
+        unsafe { note_own_labels(base, PAGE.as_ptr().cast(), 16) };
+        assert_eq!(own_label(base + 12).as_deref(), Some("backend label 0x00004368"));
+        assert_eq!(own_label(base + 16), None);
+        assert_eq!(own_label(base - 4), None);
+    }
+
+    /// Rig R1 043536: the stalled IB reset a label, released 1 to it at end of pipe and polled it.
+    /// The dump lists the three with what the label holds now, for unfinished IBs only.
+    #[test]
+    fn a_dump_reads_the_labels_its_unfinished_ibs_write_and_poll() {
+        let ib = vec![
+            0xc0065800, 0, 0xffffffff, 0x00ffffff, 0, 0, 0x0a, 0xc180,
+            0xc0033700, 0x00100500, 0x6da00c00, 4, 0,
+            0xc0064900, 0x528, 0x20000000, 0x6da00c00, 4, 1, 0, 0,
+            0xc0053c00, 0x13, 0x6da00c00, 4, 1, 0xffffffff, 4,
+            0xc0033700, 0x00100200, 0x1000, 0, 7, // WRITE_DATA to a register: not a label
+            0xffff1000,
+        ];
+        let uses = labels_in(&ib);
+        assert_eq!(uses.iter().map(|u| (u.at, u.va)).collect::<Vec<_>>(), [(8, 0x4_6da0_0c00), (13, 0x4_6da0_0c00), (21, 0x4_6da0_0c00)]);
+        assert_eq!(uses[0].what, "WRITE_DATA = 0x0");
+        assert_eq!(uses[1].what, "RELEASE_MEM event 0x28 index 5 data_sel 1 = 0x1");
+        assert_eq!(uses[2].what, "WAIT_REG_MEM function 3 ref 0x1 mask 0xffffffff");
+        let st = |seq: u64| Stall { queue: QueueId(0), submitted: 3, completed: 1, stalled_for: Duration::ZERO, recent: vec![(seq, ib.clone())] };
+        let describe = |va: u64| format!("memory {:#x}", va & 0xff);
+        let text = labels_text(&Trip { stalled: vec![st(2)], others: Vec::new() }, &describe);
+        assert_eq!(text.lines().count(), 3);
+        assert_eq!(text.lines().last().unwrap(), "queue QueueId(0) IB 2 +0x54: WAIT_REG_MEM function 3 ref 0x1 mask 0xffffffff at 0x46da00c00: memory 0x0");
+        // A completed IB's labels are history.
+        assert_eq!(labels_text(&Trip { stalled: vec![st(1)], others: Vec::new() }, &describe), "");
     }
 
     #[test]

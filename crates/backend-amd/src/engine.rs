@@ -611,11 +611,20 @@ impl NativeBackend {
         let rings = dev.info.compute_rings.max(1);
         let mut engines = vec![Engine::Gfx];
         engines.extend((0..COMPUTE_LANES as u32).map(|i| Engine::Compute { ring: i % rings }));
+        let label_vm = vm.clone();
         let queues = Queues::new(&dev, vm, &engines)?;
         let sink = Arc::new(SinkAdapter { lanes: RwLock::new(vec![QueueId(0)]), sink: RwLock::new(None) });
         queues.set_sink(sink.clone());
         let reader = host.clone();
         queues.set_guest_reader(Arc::new(move |va| reader.read_u32(va)));
+        // (Rig R1: what a stalled IB's labels hold at the dump, and their pages' VM state.)
+        let label_host = host.clone();
+        crate::watchdog::set_label_reader(Box::new(move |va| {
+            let value = label_host.read_u32(va).map_or("unreadable".to_string(), |v| format!("{v:#010x}"));
+            let page = va & !0xfff;
+            format!("memory {value}; native VM page {page:#x}: gpu_live {}, unaliased {}, unbacked {:x?}",
+                label_vm.gpu_live(page, 0x1000), label_vm.unaliased(va, 4), label_vm.unbacked_in(page, 0x1000))
+        }));
         let caps = Caps {
             backend: BackendKind::Native,
             device: format!("{:?} (device {:#06x})", gfx, dev.info.device_id),
@@ -1021,7 +1030,7 @@ impl NativeBackend {
                     let table_key = ((r(sh::PGM_LO) as u64) | (r(sh::PGM_LO + 1) as u64 & 0xff) << 32, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
                     if before_read.is_none() && TABLE_FIRST.lock().unwrap().as_ref().is_some_and(|set| set.contains(&table_key)) {
                         let t0 = Instant::now();
-                        let item = self.table_dispatch(list, index, &writes_so_far(out));
+                        let item = self.table_dispatch(list, index, &writes_so_far(out), None);
                         time(if item.is_ok() { "dispatch: image table first" } else { "dispatch: image table first refused" }, t0.elapsed());
                         match item {
                             Ok((item, table_access, writes)) => {
