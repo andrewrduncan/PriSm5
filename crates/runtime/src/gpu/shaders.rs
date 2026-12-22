@@ -4055,11 +4055,9 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
 
 /// What the title promises of the depth a pixel program exports (`Spec::depth_side`:
 /// DB_SHADER_CONTROL bit 0 Z_EXPORT_ENABLE, bits 13-14 CONSERVATIVE_Z_EXPORT).
-/// `DS_DEPTH_SIDE=0`: nothing, as before it was passed on.
 fn depth_side(ctx: &dyn Fn(u32) -> u32) -> translate::DepthSide {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let dsc = ctx(DB_SHADER_CONTROL);
-    if dsc & 1 == 0 || !*ON.get_or_init(|| std::env::var("DS_DEPTH_SIDE").ok().as_deref() != Some("0")) {
+    if dsc & 1 == 0 {
         return translate::DepthSide::Any;
     }
     translate::DepthSide::of(dsc >> 13 & 3)
