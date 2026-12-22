@@ -29,8 +29,6 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
-    /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
-    static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `checked` of a shadow whose guest bytes a known GPU write changes: checked again at its
@@ -206,6 +204,78 @@ pub(super) struct TableState {
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
 pub(super) const GUEST_PIPES_LOG2: u32 = 4;
+
+/// Owns precisely one submission's intervals and its fence reservation.
+/// Dropping before publication cancels only this reservation. A queue error
+/// after possible publication is finished explicitly with a missing ticket.
+pub(super) struct WatchSubmission<'a> {
+    reservation: Option<&'a Mutex<TableState>>,
+    writes: Vec<(u64, u64)>,
+    unbounded: bool,
+}
+
+impl<'a> WatchSubmission<'a> {
+    fn new(writes: &[(u64, u64)], unbounded: bool) -> Self {
+        let writes = writes.iter().filter(|w| w.1 != 0)
+            .map(|&(va, n)| (va, va.saturating_add(n))).collect();
+        Self { reservation: None, writes, unbounded }
+    }
+
+    fn reserve(&mut self, table: &'a Mutex<TableState>, state: &mut TableState) {
+        state.begin_watch_write(&self.writes, self.unbounded);
+        self.reservation = Some(table);
+    }
+
+    fn finish(mut self, state: &mut TableState, ticket: Option<sync::Ticket>) {
+        if self.reservation.take().is_some() {
+            state.fence.publish(ticket, self.unbounded);
+        }
+        if let Some(ticket) = ticket {
+            state.writers.extend(self.writes.drain(..).map(|(a, b)| (a, b, ticket)));
+        }
+    }
+}
+
+impl Drop for WatchSubmission<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.reservation.take() {
+            let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+            t.fence.submitting -= 1;
+            // Unwinding from inside queue submission has no publication proof.
+            if std::thread::panicking() { t.fence.failed = true; }
+        }
+    }
+}
+
+#[test]
+fn declined_composite_write_cancels_only_its_own_reservation() {
+    let table = Mutex::new(TableState::default());
+    let reserve = || {
+        let mut s = WatchSubmission::new(&[(0x1000, 4)], true);
+        s.reserve(&table, &mut table.lock().unwrap());
+        s
+    };
+    let decline = || -> Result<(), &'static str> {
+        let _submission = reserve();
+        // The outer error of submit_after_access guarantees no publication.
+        Err("incomplete Composite access")?
+    };
+    let snapshot = || table.lock().unwrap().fence.snapshot(|| sync::TicketSet::EMPTY);
+    let before = snapshot().unwrap();
+    assert!(decline().is_err());
+    assert!(snapshot().is_some_and(|serial| serial > before));
+    assert!(table.lock().unwrap().writers.is_empty());
+    let active = reserve();
+    assert!(decline().is_err());
+    assert!(snapshot().is_none());
+    drop(active);
+    assert!(snapshot().is_some());
+    // An inner error could have published a prefix. It must not cancel.
+    let ambiguous = reserve();
+    ambiguous.finish(&mut table.lock().unwrap(), None);
+    assert_eq!(table.lock().unwrap().fence.submitting, 0);
+    assert!(snapshot().is_none());
+}
 
 impl TableState {
     fn begin_watch_write(&mut self, writes: &[(u64, u64)], unbounded: bool) {
@@ -1559,22 +1629,22 @@ impl NativeBackend {
     /// the GPU writes land on top: dirty ones now, ones earlier lists are still writing once
     /// those lists finish. Clean shadows of them are checked again after the list completes
     /// (`table_submitted` records it; `shadow` waits for it).
-    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)], unbounded: bool) {
-        let writes: Vec<(u64, u64)> = writes.iter().filter(|w| w.1 != 0).map(|&(va, n)| (va, va.saturating_add(n))).collect();
-        WRITES.with(|w| *w.borrow_mut() = writes.clone());
-        if writes.is_empty() && !unbounded { return; }
-        let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
+    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)], unbounded: bool) -> WatchSubmission<'_> {
+        let mut submission = WatchSubmission::new(writes, unbounded);
+        if submission.writes.is_empty() && !unbounded { return submission; }
         let earlier: Vec<sync::Ticket> = {
             let mut t = self.table.lock().unwrap();
             if reuse_enabled() {
-                t.begin_watch_write(&writes, unbounded);
+                submission.reserve(&self.table, &mut t);
             }
             if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() {
-                return;
+                return submission;
             }
+            let writes = &submission.writes;
+            let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
             // Only the idempotent STALE notes repeat. Never skip recording
-            // WRITES, waiting on tickets, or flushing newly dirty shadows.
-            if !reuse_enabled() || !t.notes.repeat(&writes) {
+            // the intervals, waiting on tickets, or flushing newly dirty shadows.
+            if !reuse_enabled() || !t.notes.repeat(writes) {
                 for entry in t.images.values_mut() {
                     if hits(entry.0.guest_range()) {
                         entry.2 = STALE;
@@ -1589,7 +1659,8 @@ impl NativeBackend {
                 eprintln!("native shadow: an earlier shadow writer did not finish in 5 s; its write-back may land over a later GPU write");
             }
         }
-        self.table_make_current_all(&writes);
+        self.table_make_current_all(&submission.writes);
+        submission
     }
 
     /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
@@ -1644,16 +1715,10 @@ impl NativeBackend {
         complete
     }
 
-    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>, unbounded: bool) {
+    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>, submission: WatchSubmission<'_>) {
         let keeps = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        let writes = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let mut t = self.table.lock().unwrap();
-        if reuse_enabled() && (unbounded || !writes.is_empty()) {
-            t.fence.publish(ticket, unbounded);
-        }
-        if let Some(ticket) = ticket {
-            t.writers.extend(writes.into_iter().map(|(a, b)| (a, b, ticket)));
-        }
+        submission.finish(&mut t, ticket);
         match ticket {
             Some(ticket) if !keeps.is_empty() => t.retiring.push((ticket, keeps)),
             Some(_) => {}

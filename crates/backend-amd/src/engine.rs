@@ -1201,7 +1201,7 @@ impl NativeBackend {
         let unbounded = shader.unbounded || access.writes.is_none();
         let mut known_writes = shader.texture_ranges(&access);
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
-        self.table_before_writes(&known_writes, unbounded);
+        let submission = self.table_before_writes(&known_writes, unbounded);
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
             .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
@@ -1241,7 +1241,7 @@ impl NativeBackend {
             result
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
-        self.table_submitted(result.as_ref().ok().copied(), unbounded);
+        self.table_submitted(result.as_ref().ok().copied(), submission);
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
