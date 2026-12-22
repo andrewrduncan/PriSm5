@@ -62,6 +62,19 @@ pub trait NativeHost: Send + Sync {
     fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {
         f(&|va| self.read_u32(va))
     }
+    /// Poll a CP label under one mapping guard. GPU-visible labels can lack guest CPU access.
+    fn read_label(&self, a: u64, wide: bool) -> Option<u64> {
+        a.checked_add(if wide { 8 } else { 4 })?;
+        let mut value = None;
+        self.read_with(&mut |read| {
+            value = if wide {
+                read(a).zip(read(a + 4)).map(|(lo, hi)| u64::from(lo) | (u64::from(hi) << 32))
+            } else {
+                read(a).map(u64::from)
+            };
+        });
+        value
+    }
     /// The guest program at `code_base`, to its end.
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>>;
     /// Exact current code identity; hosts may avoid an allocation on a match.
@@ -1578,21 +1591,7 @@ impl Backend for NativeBackend {
         if !cond.at.compares_memory() {
             return false;
         }
-        let a = cond.at.address;
-        let bytes = if cond.at.wide { 8 } else { 4 };
-        if a.checked_add(bytes).is_none() {
-            return false;
-        }
-        let mut value = None;
-        self.host.read_with(&mut |read| {
-            value = if cond.at.wide {
-                read(a).zip(a.checked_add(4).and_then(read))
-                    .map(|(low, high)| u64::from(low) | (u64::from(high) << 32))
-            } else {
-                read(a).map(u64::from)
-            };
-        });
-        value.is_some_and(|v| cond.test.satisfied(v))
+        self.host.read_label(cond.at.address, cond.at.wide).is_some_and(|v| cond.test.satisfied(v))
     }
 
     fn submitted_wait(&self, q: QueueId, cond: &WaitCond) -> Option<Ticket> {

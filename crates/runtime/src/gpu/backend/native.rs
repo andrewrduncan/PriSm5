@@ -99,7 +99,52 @@ const ENDPGM: u32 = 0xBF81_0000;
 /// The longest program looked for without a registered size.
 const PROGRAM_MAX: u64 = 0x10000;
 
+// A WAIT_REG_MEM is a GPU read. The guest may deny CPU reads while the host
+// mapping still permits the command processor to observe the label.
+fn poll_label(table: &platform::guestmem::MappingRead<'_, crate::mem::RuntimeMemoryHooks>, va: u64, wide: bool) -> Option<u64> {
+    if va % 4 != 0 || !table.host_readable(va, if wide { 8 } else { 4 }) {
+        return None;
+    }
+    // SAFETY: the guard keeps the whole label host-readable. Poll aligned
+    // 64-bit labels in one load, retaining dword reads for split alignment.
+    unsafe {
+        if wide && va % 8 == 0 {
+            return Some(std::ptr::read_volatile(va as *const u64));
+        }
+        let low = u64::from(std::ptr::read_volatile(va as *const u32));
+        Some(if wide { low | (u64::from(std::ptr::read_volatile((va + 4) as *const u32)) << 32) } else { low })
+    }
+}
+
+#[test]
+fn native_wait_repolls_gpu_only_label_after_cpu_write() {
+    use platform::guestmem::{MappingRead, Vma, VmaKind, PROT_GPU_READ, PROT_GPU_WRITE};
+    let label = std::cell::Cell::new(0u64);
+    let va = label.as_ptr() as u64;
+    let mut state = crate::mem::MemState::new(0, crate::mem::RuntimeMemoryHooks);
+    state.vmas.insert(va, Vma {
+        start: va, size: 8, kind: VmaKind::Direct, prot: PROT_GPU_READ | PROT_GPU_WRITE,
+        phys: 0, mtype: 0, name: String::new(), slots: 0, off: 0, born: 0,
+    });
+    let lock = crate::memlock::Lock::with_wait_trace(state, || false, |_, _| {});
+    let poll = |addr, wide| poll_label(&MappingRead::shared(lock.try_read().unwrap()), addr, wide);
+    assert_eq!(poll(va, true), Some(0));
+    label.set(2);
+    assert_eq!(poll(va, true), Some(2));
+    label.set(0x1_0000_0001);
+    assert_eq!(poll(va, false), Some(1));
+    assert_eq!(poll(va, true), Some(0x1_0000_0001));
+    assert_eq!(poll(va + 4, true), None);
+    assert_eq!(poll(va + 1, false), None);
+    lock.lock().vmas.get_mut(&va).unwrap().prot = 0;
+    assert_eq!(poll(va, false), None);
+}
+
 impl NativeHost for Host {
+    fn read_label(&self, va: u64, wide: bool) -> Option<u64> {
+        guarded(|table| poll_label(table, va, wide))
+    }
+
     fn read_u32(&self, va: u64) -> Option<u32> {
         if va % 4 != 0 {
             return None;
