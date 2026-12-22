@@ -749,6 +749,31 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_page_matches_exact_word_checks_through_alias_and_remap() {
+        let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
+        let (base, alias, now) = (0x10_0000_0000, 0x20_0000_0000, TicketSet::EMPTY);
+        let check = |t: &mut Table| {
+            // Last V# on the page and one crossing the boundary, plus a
+            // misaligned word which takes the exact interval fallback.
+            for offset in [0, 4, 8, 12, 14, 16, 20, 24, 28] {
+                let va = base + PAGE - 16 + offset;
+                let exact = t.unaliased(va, 4);
+                assert_eq!(t.unique_load_source(va, 4), exact);
+            }
+        };
+        t.mapped(&mut k, base, 2 * PAGE, Some((D, 0)), &now);
+        check(&mut t);
+        t.mapped(&mut k, alias, PAGE, Some((D, PAGE)), &now);
+        check(&mut t);
+        t.unmapping(alias, PAGE, &now);
+        check(&mut t);
+        t.retire(&mut k, &now);
+        check(&mut t);
+        t.mapped(&mut k, base, PAGE, Some((D, PAGE)), &now);
+        check(&mut t);
+    }
+
+    #[test]
     fn load_source_cache_respects_page_boundaries_remaps_and_retirement() {
         let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
         let (base, alias, now) = (0x10_0000_0000, 0x20_0000_0000, TicketSet::EMPTY);
