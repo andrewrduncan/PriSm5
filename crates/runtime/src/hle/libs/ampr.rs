@@ -994,16 +994,13 @@ fn amm_fixed(a: &mut Amm) -> Result<(), i32> {
 }
 
 /// The ranges a title is told: [start, end, multimap start, multimap end]. One that already maps
-/// in the console's fixed area gets that area, as it tests its own addresses against the answer
-/// (NBA 2K27's loader drops a file whose buffer is outside it); the last 4 GiB, where its table
-/// has a separate heap, are the multimap part.
+/// in the console's fixed area gets all of that area, as it tests its own addresses against the
+/// answer: NBA 2K27's loader refuses a file whose buffer lies outside it, and it loads into each of
+/// its heaps, the one in the last 4 GiB too. The multimap part is then the runtime's own range's.
 fn amm_ranges(a: &mut Amm) -> Result<[u64; 4], i32> {
-    if a.fixed {
-        let split = AMM_FIXED.1 - (4 << 30);
-        return Ok([AMM_FIXED.0, split, split, AMM_FIXED.1]);
-    }
     let base = amm_base(a)?;
-    Ok([base, base + AMM_RANGE, base + AMM_RANGE, base + AMM_RANGE + AMM_MULTIMAP])
+    let (start, end) = if a.fixed { AMM_FIXED } else { (base, base + AMM_RANGE) };
+    Ok([start, end, base + AMM_RANGE, base + AMM_RANGE + AMM_MULTIMAP])
 }
 
 fn amm_check(a: &mut Amm, va: u64, size: u64) -> Result<(), i32> {
@@ -1460,9 +1457,12 @@ mod amm_record_tests {
         assert!(!amm_within(AMM_FIXED.1 - PAGE, 2 * PAGE, AMM_FIXED) && !amm_within(AMM_FIXED.0 - PAGE, PAGE, AMM_FIXED));
         assert!(!amm_within(AMM_FIXED.0, 0, AMM_FIXED) && !amm_within(AMM_FIXED.0 + 1, PAGE, AMM_FIXED) && !amm_within(u64::MAX & !(PAGE - 1), PAGE, AMM_FIXED));
         let amm = |base, fixed| Amm { base, fixed, pool: Default::default(), owned: Default::default() };
-        let [s, e, ms, me] = amm_ranges(&mut amm(0, true)).unwrap();
-        assert!(s <= 0x801_00c0_0000 && 0x860_0000_0000 < e && e == ms && ms == 0x87f_0000_0000 && me == AMM_FIXED.1);
-        assert_eq!(amm_ranges(&mut amm(AMM_HINT, false)).unwrap()[..2], [AMM_HINT, AMM_HINT + AMM_RANGE]);
+        // (A buffer in the highest heap is inside the answer too, up to the area's last byte.)
+        let multimap = [AMM_HINT + AMM_RANGE, AMM_HINT + AMM_RANGE + AMM_MULTIMAP];
+        let r = amm_ranges(&mut amm(AMM_HINT, true)).unwrap();
+        assert!(r[0] <= 0x800_0020_0000 && 0x87f_0000_1280 + 0x4_c2d8 < r[1] && r[1] == AMM_FIXED.1);
+        assert_eq!(r[2..], multimap);
+        assert_eq!(amm_ranges(&mut amm(AMM_HINT, false)).unwrap(), [AMM_HINT, AMM_HINT + AMM_RANGE, multimap[0], multimap[1]]);
         assert!(mem::TITLE_END <= AMM_FIXED.0 && mem::INTERNAL_BASE < AMM_FIXED.0 && AMM_FIXED.1 <= mem::GUEST_END);
     }
 
