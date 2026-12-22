@@ -10607,11 +10607,9 @@ fn xq_tracking() -> bool {
 pub(super) static ADDRESS_MERGES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
-/// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
-/// too).
+/// a hook at fixed addresses with no memory there (`Output::hook_loads`).
 fn reaches_computed(o: &rdna::translate::Output) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let hooks_only = !o.hook_loads.is_empty() && *ON.get_or_init(|| std::env::var("DS_HOOK_LOADS").ok().as_deref() != Some("0"));
+    let hooks_only = !o.hook_loads.is_empty();
     o.guest_reads && !(hooks_only && o.hook_loads.iter().all(|&a| !super::cp::guest_readable(a, 16)))
 }
 
