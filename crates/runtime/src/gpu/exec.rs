@@ -9556,8 +9556,13 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         Some(t) => hal::wait_timeline(t, r.seq, 2_000_000_000),
         None => Err("no compute queue".to_string()),
     };
+    // (A batch this late may be signalled by the kernel: a reset, 2 s after a hang, signals what it
+    // threw away, and only a submission is told that the device is lost. With every queue waiting
+    // on a label none would follow, and the run would stand still for good. Counted from its
+    // submission: this thread may come to the wait late.)
+    let done = || if r.submitted.elapsed() < LATE { (true, String::new()) } else { after_late(probe_submission()) };
     if let Ok(true) = first {
-        return (true, String::new());
+        return done();
     }
     if let Ok(false) = first {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -9577,7 +9582,7 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             None => Err("no compute queue".to_string()),
         };
         match res {
-            Ok(true) => return (true, String::new()),
+            Ok(true) => return done(),
             Ok(false) => {
                 let waited = t0.elapsed().as_secs();
                 let after = progress();
@@ -9604,6 +9609,51 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             Err(e) => return (false, format!("{e}")),
         }
     }
+}
+
+/// A batch signalled this long after its submission may have been thrown away by a reset (the
+/// kernel's timeout is 2 s on some cards, more on others).
+const LATE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// What a batch signalled late is worth: finished, unless the device takes no more work. (A probe
+/// not answered yet says nothing: a card with much queued is a healthy one.)
+fn after_late(probe: Result<bool, String>) -> (bool, String) {
+    match probe {
+        Ok(_) => (true, String::new()),
+        Err(e) => (false, format!("signalled late, and the device takes no more work: {e}")),
+    }
+}
+
+/// Submits an empty command buffer to the main queue: Err when the device refuses it, else whether
+/// it is through already. Nothing waits for it (the releasers free the slots recorders wait for):
+/// the refusal comes from the submission itself. One not through stays for the next call, and no
+/// second one is queued behind it.
+fn probe_submission() -> Result<bool, String> {
+    static OPEN: Mutex<Option<(hal::CmdPool, hal::Fence)>> = Mutex::new(None);
+    let mut open = OPEN.lock();
+    if let Some((pool, fence)) = *open {
+        if !hal::wait_fence(fence, 0)? {
+            return Ok(false);
+        }
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
+        *open = None;
+    }
+    let pool = hal::create_cmd_pool(hal::Queue::Main, false)?;
+    let fence = match hal::create_fence(false) {
+        Ok(f) => f,
+        Err(e) => {
+            hal::destroy_cmd_pool(pool);
+            return Err(e);
+        }
+    };
+    // (Kept on an error too: the device is lost then and the run ends.)
+    *open = Some((pool, fence));
+    let cmd = hal::allocate_cmds(pool, 1)?[0];
+    hal::begin(cmd, true)?;
+    hal::end(cmd)?;
+    hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?;
+    hal::wait_fence(fence, 0)
 }
 
 /// Batches waited for past 10 s while other GPU work completed (`wait_release_done`).
@@ -29170,6 +29220,14 @@ mod open_gen_tests {
     /// `reap_dead_images`'s rule: every executor's open work began after the burial.
     fn may_destroy(e: &OpenGen, buried: u64) -> bool {
         e.shared.load(Ordering::SeqCst) >= buried
+    }
+
+    #[test]
+    fn a_batch_signalled_by_a_reset_is_no_finished_batch() {
+        assert_eq!(after_late(Ok(true)), (true, String::new()));
+        assert_eq!(after_late(Ok(false)), (true, String::new()), "a full queue is no loss");
+        let (ok, why) = after_late(Err("the logical device has been lost".into()));
+        assert!(!ok && why.contains("the logical device has been lost"));
     }
 
     #[test]
