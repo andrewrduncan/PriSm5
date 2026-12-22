@@ -232,6 +232,9 @@ sysv! {
         0
     }
     fn sceKernelGetCpumode() -> i32 { 0 }
+    /// The hardware threads a title may use, one bit each: 13. libSceJobManager.prx refuses
+    /// more workers than bits here, and 1 to 13 is the count it takes at all.
+    fn sceKernelGetAvailableCpumask() -> u32 { 0x1FFF }
     fn sceKernelDebugRaiseException(code: u32, param: u64) {
         crate::error!("guest sceKernelDebugRaiseException code={code:#x} param={param:#x}");
         crate::fatal_exit(0xD511, "guest raised a debug exception");
@@ -325,7 +328,7 @@ pub fn register(r: &mut Registry) {
         __error, __tls_get_addr, __stack_chk_fail, sceKernelGetProcParam, _sceKernelRtldSetApplicationHeapAPI,
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
         sceKernelGetModuleList, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
-        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelDebugRaiseException,
+        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelGetAvailableCpumask, sceKernelDebugRaiseException,
         sceKernelDebugRaiseExceptionOnReleaseMode, sceKernelInstallExceptionHandler, sceKernelRemoveExceptionHandler, sceKernelRaiseException, _exit, getpid, getppid, signal, sigaction, sigfillset,
         sigemptyset, sigaddset, sigdelset, sigprocmask, _sigprocmask, getrusage, sysctl,
         sceKernelGetSanitizerMallocReplaceExternal, sceKernelGetSanitizerNewReplaceExternal,
