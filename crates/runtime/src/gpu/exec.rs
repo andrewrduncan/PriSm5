@@ -3827,14 +3827,45 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// no-copy buffer in the residency set: the OS can neither compress nor page them out), and
 /// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
 /// least `EVICT_COLD_FLIPS`.
+/// By default only while the machine wants memory back (`trim_applies`).
 fn import_trim_flips() -> u32 {
-    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
+    let set = import_trim_set();
     #[cfg(all(gpu_vulkan, target_os = "linux"))]
     let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
     #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
     let aged = || 0;
     set.unwrap_or_else(aged)
+}
+
+/// `DS_IMPORT_TRIM`'s flips, when it is set.
+fn import_trim_set() -> Option<u32> {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+}
+
+/// Whether unused imports are dropped now: `asked` for (`DS_IMPORT_TRIM`), or while the machine
+/// wants memory back (`sections::want_back`). An import is a second way to pages the title holds:
+/// dropping it frees none of them, it only lets them leave RAM where they are to. In Ratchet &
+/// Clank the driver counted 1.6 GB less with the trim and the machine had no more memory free,
+/// for 60 GB of windows dropped and imported again in three minutes (the rig, 2026-12-22).
+fn trim_applies(asked: bool, wanted_back: bool) -> bool {
+    asked || wanted_back
+}
+
+/// Whether the machine wants memory back (dma-buf imports: Linux only).
+fn memory_wanted_back() -> bool {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    return crate::sections::want_back();
+    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn unused_imports_are_dropped_only_where_it_helps_or_is_asked_for() {
+    assert!(!trim_applies(false, false), "memory to spare: they stay");
+    assert!(trim_applies(false, true));
+    assert!(trim_applies(true, false) && trim_applies(true, true));
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
@@ -3950,7 +3981,7 @@ fn evict_cold_imports() {
     // (The chunks no window uses first: all of them when the heap runs short.)
     let used = used.saturating_sub(free_unused_chunks(used.saturating_add(room) > budget));
     let short = used.saturating_add(room) > budget;
-    let trim = import_trim_flips();
+    let trim = if trim_applies(import_trim_set().is_some(), memory_wanted_back()) { import_trim_flips() } else { 0 };
     let trimming = !short && over_count == 0 && trim != 0;
     if !short && over_count == 0 && !trimming || !table && !trimming {
         return;
