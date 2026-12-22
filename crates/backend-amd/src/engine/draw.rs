@@ -223,6 +223,17 @@ fn vgpr_blocks(vgprs: u32, wave: u8) -> u32 {
     (vgprs.max(1) - 1) / if wave == 32 { 8 } else { 4 }
 }
 
+/// SPI writes the addressed inputs before the first PS instruction. The
+/// lifted code can leave some of those registers unused. Allocate for both.
+fn pixel_vgpr_blocks(used: u32, input_addr: u32, wave: u8) -> u32 {
+    // Perspective and linear barycentrics take pairs, pull model takes a
+    // triple. Line stipple and the position/coverage inputs take one each.
+    let inputs = 2 * (input_addr & 0x77).count_ones()
+        + 3 * ((input_addr >> 3) & 1)
+        + (input_addr & 0xff80).count_ones();
+    vgpr_blocks(used.max(inputs), wave)
+}
+
 /// The first resolved input of a stage that is not wholly live in the VM: a wave reading unmapped
 /// memory may never end, and the queue then waits for it for good. Null descriptors read nothing;
 /// of an image only the first page is checked (its views may be read through a host copy).
@@ -523,7 +534,7 @@ impl NativeBackend {
         super::time("draw: state targets", t0.elapsed());
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let es_user_words = es_p.user.len();
-        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
+        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | pixel_vgpr_blocks(ps.1.vgprs, read(0x286d0), ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
         s.set(0x28238, &[effective]);
         if let Some(t) = depth_target(&read) {
@@ -848,7 +859,7 @@ s_endpgm
         let es_p = reemit::Program { va: es.va, rsrc1: vgpr_blocks(es.vgprs, 64), rsrc2: es_rsrc2, user: es_user };
         let ps_count = ps_user.len() as u32;
         let ps_rsrc2 = ((ps_count & 31) << 1) | ((ps_count & 32) << 22);
-        let ps_p = reemit::Program { va: ps.va, rsrc1: vgpr_blocks(ps.vgprs, 64), rsrc2: ps_rsrc2, user: ps_user };
+        let ps_p = reemit::Program { va: ps.va, rsrc1: pixel_vgpr_blocks(ps.vgprs, read(0x286d0), 64), rsrc2: ps_rsrc2, user: ps_user };
         let n = self.graphics.draws.load(Ordering::Relaxed);
         let first_label = u32::try_from(n + 1).map_err(|_| "GFX12 draw sequence exhausted")?;
         let ctx = PreallocatedPieceContext {
@@ -1887,6 +1898,17 @@ mod stage_plan_tests {
         assert_eq!(check([0; 4], &[]), None);
         assert_eq!(check([0x30_0000, 16 << 16, 0, 0], &[]), None);
         assert_eq!(check([0; 4], &[(0x30_0000, 16)]), Some(("scalar load", 0x30_0000, 16)));
+    }
+
+    #[test]
+    fn pixel_allocation_covers_unread_spi_inputs_without_shrinking_code() {
+        assert_eq!(pixel_vgpr_blocks(0, 2, 64), 0);
+        assert_eq!(pixel_vgpr_blocks(0, 0x0a, 64), 1); // pull + center = 5
+        assert_eq!(pixel_vgpr_blocks(0, 0xff80, 32), 1); // 9 scalar inputs
+        assert_eq!(pixel_vgpr_blocks(0, 0xffff, 64), 5); // 24 registers
+        assert_eq!(pixel_vgpr_blocks(0, 0xffff, 32), 2);
+        assert_eq!(pixel_vgpr_blocks(9, 2, 64), 2);
+        assert_eq!(pixel_vgpr_blocks(0, 0xffff_0000, 64), 0);
     }
 
     #[test]
