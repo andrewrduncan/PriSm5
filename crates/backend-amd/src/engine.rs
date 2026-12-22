@@ -1673,7 +1673,9 @@ impl Backend for NativeBackend {
         // The walk still checks open CP writes and all submitted work separately.
         // Do not move register reads across interrupts or guest label publication.
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() != Ok("0"))
+        // The PS Studios workload had no disjoint launch-only descriptors.
+        // Keep this proof available for captures with inline resources.
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1"))
             || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
             matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
         {
