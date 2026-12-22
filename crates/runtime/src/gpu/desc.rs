@@ -82,6 +82,11 @@ pub struct Tsharp {
 
 impl Tsharp {
     pub fn decode(w: &[u32]) -> Tsharp {
+        let ty = bits(w[3], 28, 4);
+        // A multisampled texture (types 14 and 15) has one level: LAST_LEVEL and MAX_MIP hold
+        // log2 of its samples. Taken for levels, a rendered 2-sample target was not found again
+        // when a shader read it, and zeros were uploaded from guest memory instead.
+        let level = |v: u32| if matches!(ty, 14 | 15) { 0 } else { v };
         Tsharp {
             base: ((w[0] as u64) << 8) | ((bits(w[1], 0, 8) as u64) << 40),
             min_lod: bits(w[1], 8, 12),
@@ -89,15 +94,23 @@ impl Tsharp {
             width: (bits(w[1], 30, 2) | (bits(w[2], 0, 12) << 2)) + 1,
             height: bits(w[2], 14, 14) + 1,
             dst_sel: bits(w[3], 0, 12) as u16,
-            base_level: bits(w[3], 12, 4),
-            last_level: bits(w[3], 16, 4),
+            base_level: level(bits(w[3], 12, 4)),
+            last_level: level(bits(w[3], 16, 4)),
             sw_mode: bits(w[3], 20, 5),
-            ty: bits(w[3], 28, 4),
+            ty,
             depth: bits(w[4], 0, 13) + 1,
             base_array: bits(w[4], 16, 13),
-            max_mip: bits(w[5], 4, 4),
+            max_mip: level(bits(w[5], 4, 4)),
             raw: [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]],
         }
+    }
+
+    /// Whether this is a multisampled target's sample map (FORMAT 156 to 168, the FMASK8 to
+    /// FMASK64 formats), which says for each sample of a pixel which stored colour it has.
+    /// Targets are rendered with one sample here and have no such map in guest memory: read as
+    /// 0, it names colour 0 for every sample, the one there is.
+    pub fn is_fmask(&self) -> bool {
+        matches!(self.format, 156..=168)
     }
 
     /// The address of the image's DCC metadata, when its reads are compressed (COMPRESSION_EN,
@@ -118,6 +131,19 @@ mod tests {
         assert_eq!((t.base, t.metadata()), (0x11_de26_0000, Some(0x11_e222_0000)));
         let t = Tsharp::decode(&[0x12134000, 0xc0e00000, 0x021bc3bf, 0x91b0022c, 0, 0x00700000, 0, 0]);
         assert_eq!(t.metadata(), None);
+    }
+
+    #[test]
+    fn multisampled_tsharp() {
+        // A 2-sample 3840x2160 B10G11R11 target read by a tone mapping pass, and its sample map.
+        let t = Tsharp::decode(&[0x010f2300, 0xc2400008, 0x021bc3bf, 0xe1b103ac, 0, 0x00700010, 0, 0]);
+        assert_eq!((t.ty, t.format, t.width, t.height), (14, 36, 3840, 2160));
+        assert_eq!((t.base_level, t.last_level, t.max_mip, t.is_fmask()), (0, 0, 0, false));
+        let m = Tsharp::decode(&[0x01132100, 0xc9f00008, 0x021bc3bf, 0x91800004, 0, 0x00700000, 0, 0]);
+        assert_eq!((m.ty, m.format, m.is_fmask()), (9, 159, true));
+        // The same words as a plain 2D texture keep their levels; BC1 (169) is no sample map.
+        let d = Tsharp::decode(&[0x010f2300, 0xca900008, 0x021bc3bf, 0x91b103ac, 0, 0x00700010, 0, 0]);
+        assert_eq!((d.format, d.last_level, d.max_mip, d.is_fmask()), (169, 1, 1, false));
     }
 
     #[test]

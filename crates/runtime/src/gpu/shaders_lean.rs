@@ -648,7 +648,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
                 let dim = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0);
-                let none = dim.is_none() || !r.written && super::odd_null() && super::super::images::vk_format(t.format).is_none();
+                let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
                     let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {
