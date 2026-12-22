@@ -248,7 +248,7 @@ impl Drop for OtherTake {
     }
 }
 
-pub(crate) fn shadow_scan(base: u64, size: u64, token: Option<u64>) -> Option<(u64, bool)> {
+pub(crate) fn shadow_scan(base: u64, size: u64, token: Option<u64>) -> Option<(u64, Option<Vec<u64>>)> {
     if !enabled() || !unlocked_scan() || size == 0 { return None; }
     let lo = base & !(PAGE - 1);
     let hi = base.checked_add(size)?.checked_next_multiple_of(PAGE)?;
@@ -256,11 +256,12 @@ pub(crate) fn shadow_scan(base: u64, size: u64, token: Option<u64>) -> Option<(u
     let mut scans = SHADOW_SCANS.try_lock()?;
     let epoch = OTHER_TAKES.load(SeqCst);
     if ACTIVE_TAKES.load(SeqCst) != 0 { return None; }
-    scans.sample(token, lo, hi, epoch, || {
-        let mut pages = Vec::new();
+    let mut pages = Vec::new();
+    let (next, valid) = scans.sample(token, lo, hi, epoch, || {
         take_unlocked(base, size, &mut pages, true)?;
-        (OTHER_TAKES.load(SeqCst) == epoch).then(|| pages.is_empty())
-    })
+        (OTHER_TAKES.load(SeqCst) == epoch).then_some(true)
+    })?;
+    Some((next, valid.then_some(pages)))
 }
 
 #[test]

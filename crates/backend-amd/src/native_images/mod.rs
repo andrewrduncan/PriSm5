@@ -443,6 +443,32 @@ impl LinearImagePlan {
         Ok(())
     }
 
+    pub(crate) fn can_refresh_slices(&self) -> bool {
+        self.bc.is_none() && matches!(&self.guest.layout, GuestLayout::Planes(_, layers) if *layers > 1)
+    }
+
+    // Array slices contain complete mip chains, including shared tails.
+    // Refresh every level of each touched slice, never split a tail.
+    fn refresh_slices(&self, guest: &[u8], host: &mut [u8], pages: &[u64]) -> Result<bool, &'static str> {
+        let GuestLayout::Planes(layout, layers) = &self.guest.layout else { return Ok(false) };
+        if *layers < 2 || self.bc.is_some() || pages.is_empty() || pages.len() > 64 {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for layer in 0..*layers {
+            let start = self.guest.range.start + layout.slice_size * u64::from(layer);
+            let end = start + layout.slice_size;
+            if !pages.iter().any(|&p| p < end && start < p.saturating_add(4096)) { continue; }
+            for (level, mip) in self.layout.mips.iter().enumerate() {
+                let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
+                let pitch = mip.pitch as usize * self.guest.element_bytes;
+                self.guest.detile_plane(guest, level, layer, &mut host[base..], pitch)?;
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
         let host = host.get_mut(..self.size() as usize).ok_or("native image output size")?;
         if let Some(bc) = self.bc {
@@ -631,6 +657,16 @@ pub struct NativeImage {
 }
 
 impl NativeImage {
+    pub(crate) fn refresh_slices(&mut self, guest: &[u8], pages: &[u64]) -> bool {
+        // SAFETY: exclusive ownership, including no in-flight GPU keeps.
+        let host = unsafe { std::slice::from_raw_parts_mut(self.buffer.cpu, self.plan.size() as usize) };
+        let refreshed = self.plan.refresh_slices(guest, host, pages).unwrap_or(false);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: sfence has no preconditions.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        refreshed
+    }
+
     /// The caller keeps the image alive through its last submitted ticket.
     pub fn descriptor(&self) -> [u32; 8] {
         self.descriptor
@@ -771,6 +807,28 @@ mod tests {
             surface.detile_plane(&tiled, 1, 1, &mut output, 48).unwrap();
             assert!(output.iter().all(|&b| b == 17));
         }
+    }
+
+    #[test]
+    fn dirty_array_slice_matches_full_upload_including_tail() {
+        let mut words = SW9_R16;
+        words[1] = 0xc160_0000;
+        words[3] = 0xd092_1204;
+        words[4] = 1;
+        words[5] |= 2 << 4;
+        let plan = LinearImagePlan::new(GfxLevel::Gfx11_5, GuestTexture::decode(words), None).unwrap();
+        let r = plan.guest_range();
+        let mut guest = vec![3; (r.end - r.start) as usize];
+        let mut host = vec![0; plan.size() as usize];
+        plan.copy_into(&guest, &mut host).unwrap();
+        let mid = guest.len() / 2;
+        guest[mid..].fill(9);
+        let pages = (r.start + mid as u64..r.end).step_by(4096).collect::<Vec<_>>();
+        assert!(plan.refresh_slices(&guest, &mut host, &pages).unwrap());
+        let mut full = vec![0; host.len()];
+        plan.copy_into(&guest, &mut full).unwrap();
+        assert_eq!(host, full);
+        assert!(!plan.refresh_slices(&guest, &mut host, &[]).unwrap());
     }
 
     #[test]

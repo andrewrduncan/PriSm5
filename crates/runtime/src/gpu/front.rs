@@ -226,6 +226,7 @@ impl Host for Guest {
         }
         false
     }
+    fn rewound(&self) { self.backend.cpu_visibility_boundary(); }
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
         let passed = if cp::guest_readable(range.start, range.size) {
@@ -264,6 +265,7 @@ impl Host for Guest {
             super::labelhold::blocked(&self.name, 0, w.at.address);
         }
         // Guest submitters must be able to submit the work that releases this queue's label.
+        if passed { self.backend.cpu_visibility_boundary(); }
         self.wait_flag.store(!passed, Ordering::SeqCst);
         passed
     }
