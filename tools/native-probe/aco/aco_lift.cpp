@@ -862,6 +862,24 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          return (unsigned)regs.used_s.size();
       };
       unsigned limit = regs.used_s.size();
+      auto scratch_mod = [](auto& mods) {
+         return std::find_if(mods.begin(), mods.end(), [](const std::string& m) { return m.rfind("host_image_scratch:",0)==0; });
+      };
+      auto scratch_mask = [](const std::string& mod) {
+         int64_t octets;
+         if (!parse_int(mod.substr(19), &octets) || octets < 0 || octets > UINT32_MAX)
+            die("invalid host image scratch mask");
+         return (uint32_t)octets;
+      };
+      auto dead_octet = [limit](uint32_t octets, unsigned ptr, unsigned save) {
+         for (unsigned s = 32; s + 8 <= limit; s += 4) {
+            if (!(octets & (1u << (s / 4)))) continue;
+            if (s < ptr + 2 && ptr < s + 8) continue;
+            if (s < save + 2 && save < s + 8) continue;
+            return s;
+         }
+         return limit;
+      };
       int lane_pointer = -1;
       bool has_interp = std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_",0)==0; });
       unsigned descriptor = unused(8, 4);
@@ -874,8 +892,21 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          regs = graphics_registers(code, compute_image_table ? host_user + (unsigned)system_count : std::max(32u, host_user + (unsigned)system_count));
          descriptor = limit;
          pointer = unused_top(2, 2);
-         // No pair is free anywhere (compute): the pointer waits in lanes 0 and 1 of an unused
-         // VGPR, and each MIMG reads it into its own dead descriptor octet first.
+         // Even a globally unused pair can occupy the only dead octet at a
+         // particular MIMG. In that case use the same lane path as when no
+         // pair is free. Never invent scratch registers for an empty mask.
+         if (compute_image_table && !has_interp && pointer != limit && regs.highest_v <= 255) {
+            for (const Line& line : code) {
+               if (line.mn.rfind("image_", 0) != 0) continue;
+               auto mod = scratch_mod(line.mods);
+               if (mod == line.mods.end()) continue;
+               uint32_t mask = scratch_mask(*mod);
+               if (dead_octet(mask, pointer, limit) == limit && dead_octet(mask, limit, limit) != limit) {
+                  pointer = limit;
+                  break;
+               }
+            }
+         }
          if (pointer == limit && compute_image_table && !has_interp && regs.highest_v <= 255)
             lane_pointer = regs.highest_v;
          else if (pointer == limit) die("host image table requires unused scalar pointer registers");
@@ -907,22 +938,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                 !parse_int(mod->substr(17), &offset) || offset<0 || offset>0xfffff || offset%32)
                die("missing or invalid host image table offset");
             line.mods.erase(mod);
-            auto scratch = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_scratch:",0)==0; });
-            int64_t octets = 0;
+            auto scratch = scratch_mod(line.mods);
+            uint32_t octets = 0;
             if (scratch != line.mods.end()) {
-               if (!parse_int(scratch->substr(19), &octets) || octets < 0 || octets > UINT32_MAX)
-                  die("invalid host image scratch mask");
+               octets = scratch_mask(*scratch);
                line.mods.erase(scratch);
             }
             unsigned local = descriptor;
             if (local == limit) {
-               for (unsigned s = 32; s + 8 <= limit; s += 4) {
-                  if (!(octets & (1u << (s / 4)))) continue;
-                  if (s < pointer + 2 && pointer < s + 8) continue;
-                  if (s < interp_save + 2 && interp_save < s + 8) continue;
-                  local = s;
-                  break;
-               }
+               local = dead_octet(octets, pointer, interp_save);
                if (local == limit) die("host image table has no dead scalar descriptor octet");
             }
             std::string resource = range(local, 8);
