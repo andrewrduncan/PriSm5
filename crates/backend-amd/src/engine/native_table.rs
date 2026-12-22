@@ -637,18 +637,16 @@ fn gpu_retile_reasons_partition_the_existing_total() {
 
 // Publish the new equation before allowing in-place readers again. An
 // absent mapping or failed CPU conversion still belongs to the shadow.
-/// The ranges of other writers (`held`) that overlap a published `range`: still shadowed.
-fn still_held<'a>(range: &'a std::ops::Range<u64>, held: &'a [std::ops::Range<u64>]) -> impl Iterator<Item = &'a std::ops::Range<u64>> {
-    held.iter().filter(move |r| r.start < range.end && range.start < r.end)
-}
-
-fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>) -> bool {
+/// `owned`: another writer still holds exactly `range`, which stays shadowed.
+fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>, owned: bool) -> bool {
     if !published { return false; }
     reenc::unmark_host_tiled(range.start, range.end - range.start);
     if let Some(sw) = mode {
         reenc::mark_host_tiled(range.start, sw);
     }
-    reenc::unmark_shadowed(range.start, range.end);
+    if !owned {
+        reenc::unmark_shadowed(range.start, range.end);
+    }
     true
 }
 
@@ -710,22 +708,16 @@ mod spans_tests {
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (1, vec![b.clone()])], None).unwrap(), &b), "one writer");
     }
 
-    /// E-retire (MEM 07:44): B displaced A at the same [base, end); A's write-back publishes
-    /// and unmarks the range, but B still holds newer texels there: shadowed again.
+    /// E-retire (MEM 07:44/07:47): B displaced A at the same [base, end); A's write-back
+    /// publishes, but B still owns the range: it is never unmarked, not even for a moment.
     #[test]
     fn publishing_a_displaced_writer_keeps_the_new_one_shadowed() {
         let (base, end) = (0x7123_0abc_0000u64, 0x7123_0abc_4000u64);
         reenc::mark_shadowed(base, end); // A, then B over the same range
-        assert!(publish_layout(base..end, true, None));
-        assert!(!reenc::shadowed(base), "what the write-back alone leaves");
-        let held = [base..end, 0x7123_0bbc_0000..0x7123_0bbc_1000];
-        let again: Vec<_> = super::still_held(&(base..end), &held).cloned().collect();
-        assert_eq!(again, vec![base..end], "B only, not an unrelated writer");
-        for r in again {
-            reenc::mark_shadowed(r.start, r.end);
-        }
-        assert!(reenc::shadowed(base));
-        reenc::unmark_shadowed(base, end);
+        assert!(publish_layout(base..end, true, None, true));
+        assert!(reenc::shadowed(base), "B still owns the range");
+        assert!(publish_layout(base..end, true, None, false));
+        assert!(!reenc::shadowed(base), "B's own publication unmarks it");
     }
 
     #[test]
@@ -741,7 +733,7 @@ mod spans_tests {
             guest.copy_from_slice(&[1, 2, 3, 4]);
             Some(())
         });
-        assert!(publish_layout(base..end, published.is_some(), Some(27)));
+        assert!(publish_layout(base..end, published.is_some(), Some(27), false));
         assert_eq!(guest, [1, 2, 3, 4]);
         assert!(!reenc::shadowed(base) && !reenc::host_tiled(base, 16));
         assert!(reenc::host_tiled(base, 27));
@@ -768,7 +760,7 @@ mod spans_tests {
         reenc::mark_shadowed(base, end);
         for available in [false, false, false, false, true] {
             assert!(retries.worth_a_flush(&key));
-            let published = publish_layout(base..end, available, None);
+            let published = publish_layout(base..end, available, None, false);
             let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots {
                 images: &images, samplers: &samplers, ..Default::default()
             }));
@@ -784,10 +776,10 @@ mod spans_tests {
         let end = base + 4096;
         reenc::mark_shadowed(base, end);
         reenc::mark_host_tiled(base, 16);
-        assert!(!publish_layout(base..end, false, Some(27)));
+        assert!(!publish_layout(base..end, false, Some(27), false));
         assert!(reenc::shadowed(base) && reenc::host_tiled(base, 16));
         assert!(!reenc::host_tiled(base, 27));
-        assert!(publish_layout(base..end, true, Some(27)));
+        assert!(publish_layout(base..end, true, Some(27), false));
         assert!(!reenc::shadowed(base) && reenc::host_tiled(base, 27));
         reenc::unmark_host_tiled(base, 4096);
     }
@@ -1748,26 +1740,17 @@ impl NativeBackend {
             }
         });
         let mode = if for_cpu { image.host_mode() } else { image.written_host_mode() };
-        if !publish_layout(range.clone(), written_hash.is_some() || skipped_pages, mode) {
+        // (E-retire, MEM 07:44/07:47: B displaced A at the same [base, end) and still owns
+        // those bytes: A's publication must not unmark them. Decided and published under the
+        // table lock, so B's own publication cannot interleave; the mark is never dropped.)
+        let t = self.table.lock().unwrap();
+        let other_owner = |i: &Arc<NativeImage>| !std::ptr::eq(Arc::as_ptr(i), image) && i.guest_range() == range;
+        let owned = t.dirty.get(&range.start).is_some_and(other_owner)
+            || t.retiring.iter().flat_map(|(_, keeps)| keeps).any(|k| matches!(k, Keep::Image(i, true) if other_owner(i)));
+        if !publish_layout(range.clone(), written_hash.is_some() || skipped_pages, mode, owned) {
             return false;
         }
-        // (E-retire, MEM 07:44: publishing this one unmarks its whole range, but another
-        // writer of those bytes (the dirty one that displaced it, or one still running) still
-        // holds newer texels: its range is shadowed again.)
-        let other = |i: &Arc<NativeImage>| !std::ptr::eq(Arc::as_ptr(i), image);
-        let writer = |k: &Keep| match k {
-            Keep::Image(i, true) if other(i) => Some(i.guest_range()),
-            _ => None,
-        };
-        let mut held: Vec<std::ops::Range<u64>> = PENDING.with(|p| p.borrow().iter().filter_map(writer).collect());
-        {
-            let t = self.table.lock().unwrap();
-            held.extend(t.dirty.values().filter(|i| other(i)).map(|i| i.guest_range()));
-            held.extend(t.retiring.iter().flat_map(|(_, keeps)| keeps.iter()).filter_map(writer));
-        }
-        for r in still_held(&range, &held) {
-            reenc::mark_shadowed(r.start, r.end);
-        }
+        drop(t);
         self.watch_pages(range.start, range.end);
         let mut t = self.table.lock().unwrap();
         // The guest's bytes now hold exactly this shadow: its cache entry takes their hash, so
