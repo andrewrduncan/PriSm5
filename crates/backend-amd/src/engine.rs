@@ -376,6 +376,55 @@ thread_local! {
     static SHADER_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Programs refused by the image table and then, their shadows written back, in place as well.
+/// The write-back costs milliseconds and most refusals are the code's or the layout's, so a
+/// program refused `TRIES` times in a row is refused without it, and tried again now and then
+/// (its descriptors may change).
+#[derive(Default)]
+struct Retries(std::collections::BTreeMap<(u64, u32, u32), u32>);
+
+static IN_PLACE_RETRIES: Mutex<Retries> = Mutex::new(Retries(std::collections::BTreeMap::new()));
+
+impl Retries {
+    const TRIES: u32 = 4;
+    const AGAIN_AFTER: u32 = 1024;
+
+    fn worth_a_flush(&mut self, program: (u64, u32, u32)) -> bool {
+        let Some(refused) = self.0.get_mut(&program).filter(|n| **n >= Self::TRIES) else { return true };
+        *refused += 1;
+        if *refused < Self::AGAIN_AFTER {
+            return false;
+        }
+        *refused = Self::TRIES - 1;
+        true
+    }
+
+    fn note(&mut self, program: (u64, u32, u32), encoded: bool) {
+        if encoded {
+            self.0.remove(&program);
+        } else {
+            *self.0.entry(program).or_default() += 1;
+        }
+    }
+}
+
+#[test]
+fn a_program_refused_after_every_write_back_stops_asking_for_one() {
+    let (mut r, program, other) = (Retries::default(), (0x3088_ad900, 1, 2), (0x3088_e0900, 1, 2));
+    for _ in 0..Retries::TRIES {
+        assert!(r.worth_a_flush(program));
+        r.note(program, false);
+    }
+    assert!(!r.worth_a_flush(program));
+    assert!(r.worth_a_flush(other));
+    // Asked again after a while, and refused at once if that fails too.
+    assert_eq!((0..Retries::AGAIN_AFTER).filter(|_| r.worth_a_flush(program)).count(), 1);
+    r.note(program, false);
+    // A success clears it.
+    r.note(program, true);
+    assert!(r.worth_a_flush(program));
+}
+
 /// What the list being translated on this thread writes before its next node (`out`: its entries so
 /// far). None: not all known.
 fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
@@ -1155,12 +1204,21 @@ impl NativeBackend {
                                         time("dispatch: scalar offset veto before write-back", Duration::ZERO);
                                         return Err(format!("{e}; image table: {t}; in place: {pc:#x}: guest scalar buffer layout is unproved (unaligned or register offset)"));
                                     }
+                                    // (Nor for a program the retry has refused every time so far.)
+                                    Err(t) if e.contains("shadowed by a written native shadow")
+                                        && !IN_PLACE_RETRIES.lock().unwrap().worth_a_flush(table_key) =>
+                                    {
+                                        SHADOWED_BASES.with(|s| s.borrow_mut().clear());
+                                        time("dispatch: in place refused before write-back", Duration::ZERO);
+                                        return Err(format!("{e}; image table: {t}; in place: refused after each earlier write-back"));
+                                    }
                                     Err(t) if e.contains("shadowed by a written native shadow") => {
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
                                         self.table_flush_shadowed(&bases);
                                         let again = self.dispatch_program(list, index, &mut None);
                                         time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
+                                        IN_PLACE_RETRIES.lock().unwrap().note(table_key, again.is_ok());
                                         again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
                                     }
                                     Err(t) => return Err(format!("{e}; image table: {t}")),
