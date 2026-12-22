@@ -149,6 +149,9 @@ fixed! {
     sceHttpUriEscape => 0x8043_1003u32,
     sceHttp2SendRequest => 0x8043_1001u32,
     sceHttp2ReadData => 0x8043_1001u32,
+    sceHttp2SslEnableOption => 0,
+    // (Unnamed: the title gives a certificate set to the Ssl context; no connection is made.)
+    ds_ssl_load_certificates => 0,
     sceSslGetSerialNumber => 0x8095_F001u32,
     // AudioIn: no microphone.
     sceAudioInHqOpen => 0x8026_0007u32,
@@ -157,6 +160,8 @@ fixed! {
     // Share.
     sceShareUnregisterContentEventCallback => 0,
     sceShareTerminate => 0,
+    sceShareFeatureProhibit => 0,
+    sceShareFeaturePermit => 0,
     sceShareCaptureScreenshotExtended => 0,
     sceShareCaptureScreenshot => 0,
     // ContentExport (exports are cancelled, see sceContentExportFromData).
@@ -189,7 +194,9 @@ fixed! {
     sceConvertKeycodeGetImeKeyboardType => 0,
     sceConvertKeycodeGetVirtualKeycode => 0,
     // Shutdown hooks.
+    sceRemoteplayInitialize => 0,
     sceRemoteplayTerminate => 0,
+    sceSharePlayInitialize => 0,
     sceSharePlayTerminate => 0,
     // NpWebApi2 push events and responses (offline).
     sceNpWebApi2PushEventUnregisterCallback => 0,
@@ -205,6 +212,7 @@ fixed! {
     sceNpUniversalDataSystemEventPropertyObjectSetBool => 0,
     sceNpUniversalDataSystemDestroyContext => 0,
     sceNpUniversalDataSystemTerminate => 0,
+    sceNpUniversalDataSystemAbortHandle => 0,
     // VoiceChat: initialises, every request succeeds and nothing happens.
     sceVoiceChatRequestCreateGameSessionVoiceChatChannel => 0,
     sceVoiceChatRequestRegisterSession => 0,
@@ -269,10 +277,11 @@ pub fn register(r: &mut Registry) {
         _sceKernelRtldThreadAtexitDecrement, sceKernelUtimes, sceKernelChmod,
     ]);
     reg!(r, "libSceHttp", [sceHttpSetChunkedTransferEnabled, sceHttpAbortRequest, sceHttpUriEscape]);
-    reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData]);
+    reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData, sceHttp2SslEnableOption]);
     reg!(r, "libSceSsl", [sceSslGetSerialNumber]);
+    r.func_nid("libSceSsl", "Ab7+DH+gYyM", "Ab7+DH+gYyM (unnamed: certificates for a context)", ds_ssl_load_certificates as *const () as u64);
     reg!(r, "libSceAudioIn", [sceAudioInHqOpen, sceAudioInGetSilentState, sceAudioInIsPadEmbeddedMic]);
-    reg!(r, "libSceShare", [sceShareUnregisterContentEventCallback, sceShareTerminate, sceShareCaptureScreenshotExtended, sceShareCaptureScreenshot]);
+    reg!(r, "libSceShare", [sceShareUnregisterContentEventCallback, sceShareTerminate, sceShareFeatureProhibit, sceShareFeaturePermit, sceShareCaptureScreenshotExtended, sceShareCaptureScreenshot]);
     reg!(r, "libSceContentExport", [sceContentExportFromData, sceContentExportFinish, sceContentExportStart, sceContentExportTerm]);
     reg!(r, "libScePngDec", [scePngDecParseHeader, scePngDecDelete, scePngDecQueryMemorySize, scePngDecCreate, scePngDecDecode]);
     reg!(r, "libScePngEnc", [scePngEncDelete, scePngEncEncode, scePngEncCreate, scePngEncQueryMemorySize]);
@@ -281,8 +290,8 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libScePlayerInvitationDialog", [scePlayerInvitationDialogUpdateStatus, scePlayerInvitationDialogClose, scePlayerInvitationDialogTerminate, scePlayerInvitationDialogGetResult]);
     reg!(r, "libSceLibcInternalExt", [sceLibcInternalBacktraceForGame, sceLibcInternalHeapErrorReportForGame]);
     reg!(r, "libSceConvertKeycode", [sceConvertKeycodeGetImeKeyboardType, sceConvertKeycodeGetVirtualKeycode]);
-    reg!(r, "libSceRemoteplay", [sceRemoteplayTerminate]);
-    reg!(r, "libSceSharePlay", [sceSharePlayTerminate]);
+    reg!(r, "libSceRemoteplay", [sceRemoteplayInitialize, sceRemoteplayTerminate]);
+    reg!(r, "libSceSharePlay", [sceSharePlayInitialize, sceSharePlayTerminate]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,
         sceNpWebApi2PushEventDeleteFilter, sceNpWebApi2PushEventCreatePushContext, sceNpWebApi2GetHttpResponseHeaderValueLength,
@@ -290,7 +299,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceNpUniversalDataSystem", [
         sceNpUniversalDataSystemEventPropertyObjectSetInt64, sceNpUniversalDataSystemEventPropertyObjectSetBool,
-        sceNpUniversalDataSystemDestroyContext, sceNpUniversalDataSystemTerminate,
+        sceNpUniversalDataSystemDestroyContext, sceNpUniversalDataSystemTerminate, sceNpUniversalDataSystemAbortHandle,
     ]);
     reg!(r, "libSceVoiceChat", [
         sceVoiceChatRequestCreateGameSessionVoiceChatChannel, sceVoiceChatRequestRegisterSession, sceVoiceChatRequestDeleteGameSessionVoiceChatChannel,
