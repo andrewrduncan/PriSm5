@@ -25265,6 +25265,13 @@ impl Exec {
     /// stay without its copy). Called last of the reasons to drop a chunk (`Cp::worker_stale`).
     pub fn keep_uploads_over(&mut self, writes: &super::ranges::Ranges) -> bool {
         use super::resident::PAGE;
+        // (A held executor's batches may still be dropped after its chunk's turn, with the marks
+        // the check took: never kept here. Its chunks do not come here: `par::post_held`.)
+        debug_assert!(!self.held, "keep_uploads_over on a held executor");
+        if self.held {
+            UPLOAD_KEEP[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let Some((mbuf, _)) = super::resident::mirror_buffer() else { return false };
         // (Per batch: the pages its copies and `writes` share.)
         let mut plan: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
