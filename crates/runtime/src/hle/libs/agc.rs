@@ -14,6 +14,7 @@
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use parking_lot::Mutex;
+use std::sync::atomic::Ordering;
 
 /// AGC CommandBuffer (title-owned): {bottom, top, cursor_up, cursor_down,
 /// grow_callback, user_data, reserved_dw}.
@@ -39,18 +40,37 @@ unsafe fn wr64(a: u64, v: u64) {
 
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
 /// title's grow callback when needed) and returns their address, or 0.
+/// The cursor moves in one atomic step: threads that append to one buffer at a time get places
+/// of their own (Ghost of Yōtei's main thread and a worker do). No lock, since the callback is
+/// the title's code and may append to the buffer or wait for a thread that does.
 pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
     unsafe {
+        let cursor = std::sync::atomic::AtomicU64::from_ptr((buf + cb::CURSOR_UP) as *mut u64);
         let avail = |b: u64| -> u64 {
             let up = rd64(b + cb::CURSOR_UP) as i64;
             let down = rd64(b + cb::CURSOR_DOWN) as i64;
             let a = ((down - up) >> 2) as u64;
             a.saturating_sub(rd32(b + cb::RESERVED_DW) as u64)
         };
-        if (n as u64) > avail(buf) {
+        // (Asked again when another thread took the room it made.)
+        let mut asked = 0;
+        loop {
+            // (Read before the room is: a cursor moved since fails the exchange.)
+            let p = cursor.load(Ordering::Acquire);
+            if (n as u64) <= avail(buf) {
+                if cursor.compare_exchange(p, p + n as u64 * 4, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    nearly_full(buf);
+                    return p;
+                }
+                continue;
+            }
+            if asked == 4 {
+                crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
+                return 0;
+            }
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);
@@ -59,15 +79,12 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             out_of_space_census(buf, n, &format!("out of space for {n} dwords"));
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
-            if !ok || (n as u64) > avail(buf) {
+            if !ok {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
                 return 0;
             }
+            asked += 1;
         }
-        let p = rd64(buf + cb::CURSOR_UP);
-        wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
-        nearly_full(buf);
-        p
     }
 }
 
@@ -287,6 +304,14 @@ unsafe fn relocate(field: u64) {
             wr64(field, field.wrapping_add(v));
         }
     }
+}
+
+/// The code address of a shader object created before (a title may create one again from the
+/// same header, WWE 2K26): its pointers are addresses already and its program address holds
+/// that code's. None: a header as the title's file has it, its pointers small distances.
+unsafe fn created_code(h: u64) -> Option<u64> {
+    let (code, regs) = unsafe { (rd64(h + shader::CODE), rd64(h + shader::SH_REGS)) };
+    (code != 0 && (1 << 32..1 << 47).contains(&regs)).then_some(code)
 }
 
 const ERR_INVALID_SHADER_PROGRAM: i32 = 0x8A6C_0005u32 as i32;
@@ -524,13 +549,16 @@ sysv! {
             crate::error!("agc: shader code {code:#x} is not 256-byte aligned");
             return ERR_INVALID_SHADER_PROGRAM;
         }
-        for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
-            relocate(h + f);
-        }
-        let ud = rd64(h + USER_DATA);
-        if ud != 0 {
-            relocate(ud + UD_DIRECT);
-            for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+        let before = created_code(h);
+        if before.is_none() {
+            for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
+                relocate(h + f);
+            }
+            let ud = rd64(h + USER_DATA);
+            if ud != 0 {
+                relocate(ud + UD_DIRECT);
+                for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+            }
         }
         wr64(h + CODE, code);
         let stage = *((h + TYPE) as *const u8);
@@ -543,7 +571,8 @@ sysv! {
                 if rd32(e) == lo_reg && i + 1 < n && rd32(e + 8) == lo_reg + 1 {
                     let lo = rd32(e + 4) as u64;
                     let hi = rd32(e + 12);
-                    let addr = code + ((lo << 8) | (((hi & 0xFF) as u64) << 40));
+                    // (The program's place in its code: from the last code's address when created before.)
+                    let addr = code.wrapping_add(((lo << 8) | (((hi & 0xFF) as u64) << 40)).wrapping_sub(before.unwrap_or(0)));
                     *((e + 4) as *mut u32) = (addr >> 8) as u32;
                     *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
@@ -927,5 +956,77 @@ mod more_tests {
         let mut none = [0xEEEE_EEEEu32; 2];
         unsafe { interpolant_entries(none.as_mut_ptr() as u64, gs.as_ptr() as u64, ps.as_ptr() as u64, false) };
         assert_eq!(none, [0xEEEE_EEEE; 2]);
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::{alloc_dw, cb, rd32, rd64, sceAgcCreateShader, shader};
+
+    /// A shader created again from its header, at the same and at another code address, keeps
+    /// its pointers and has the program address of the code it is given.
+    #[test]
+    fn a_shader_is_created_again_from_its_header() {
+        // Header (0x60 bytes), then at 0x80 two SH registers: the pixel program's address pair,
+        // the program 0x100 into the code.
+        let mut mem = Box::new([0u64; 64]);
+        let h = mem.as_mut_ptr() as u64;
+        unsafe {
+            *(h as *mut u32) = shader::MAGIC;
+            *((h + 4) as *mut u32) = shader::VERSION;
+            *((h + shader::SH_REGS) as *mut u64) = 0x80 - shader::SH_REGS;
+            *((h + shader::TYPE) as *mut u8) = 1;
+            *((h + shader::NUM_SH) as *mut u8) = 2;
+            for (i, v) in [8u32, 1, 9, 0].into_iter().enumerate() {
+                *((h + 0x80 + 4 * i as u64) as *mut u32) = v;
+            }
+        }
+        let code = Box::new([0u64; 512]);
+        let first = (code.as_ptr() as u64).next_multiple_of(256);
+        for at in [first, first, first + 0x400, first] {
+            let mut out = 0u64;
+            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, at) }, 0);
+            let (lo, hi) = unsafe { (rd32(h + 0x84), rd32(h + 0x8C)) };
+            assert_eq!((lo as u64) << 8 | (hi as u64 & 0xFF) << 40, at + 0x100);
+            assert_eq!(unsafe { (out, rd64(h + shader::SH_REGS), rd64(h + shader::CODE)) }, (h, h + 0x80, at));
+        }
+    }
+
+    /// Threads that append to one command buffer get places of their own, one after another.
+    #[test]
+    fn threads_appending_to_one_buffer_share_no_place() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 4000;
+        let mut room = vec![0u32; (THREADS * EACH * 3) as usize];
+        let base = room.as_mut_ptr() as u64;
+        let mut buf = [0u64; 8];
+        buf[cb::BOTTOM as usize / 8] = base;
+        buf[cb::TOP as usize / 8] = base + 4 * room.len() as u64;
+        buf[cb::CURSOR_UP as usize / 8] = base;
+        buf[cb::CURSOR_DOWN as usize / 8] = base + 4 * room.len() as u64;
+        let b = buf.as_mut_ptr() as u64;
+        let start = std::sync::Barrier::new(THREADS as usize);
+        let mut places: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        (0..EACH).map(|i| 1 + (t + i) % 3).map(|n| (alloc_dw(b, n as u32), n)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        places.sort_unstable();
+        let mut at = base;
+        for (p, n) in places {
+            assert_eq!(p, at);
+            at += 4 * n;
+        }
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
+        // Full, with no callback to grow it: refused, the cursor stays.
+        assert_eq!(alloc_dw(b, room.len() as u32), 0);
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
     }
 }
