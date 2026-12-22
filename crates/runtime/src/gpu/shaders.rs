@@ -2246,7 +2246,13 @@ static BATCHABLE: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomi
 /// compiled at its next dispatch: 1-2's Gatehouse froze 684 ms on 2026-11-01
 /// night (cs 0x138a5ab900, 661 ms on queue 0x28, the graphics CP waiting on
 /// its label).
-static PENDING_BATCHED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+///
+/// Refused jobs retain their slots to prevent retries. Galactic Racer had
+/// 75 addresses but only 57 active programs. Give refusals room without
+/// enlarging the active table scanned on every dispatch.
+const PENDING_BATCH_CAPACITY: usize = 96;
+static PENDING_BATCHED: [std::sync::atomic::AtomicU64; PENDING_BATCH_CAPACITY] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
 
 thread_local! {
     /// The program a compile worker prepares batched (`compile::submit_batched`).
@@ -2297,7 +2303,22 @@ pub fn with_batched<T>(addr: u64, f: impl FnOnce() -> T) -> T {
 /// Whether program `addr` was marked batchable (batched, or waiting for its
 /// batched pipeline).
 pub fn batch_marked(addr: u64) -> bool {
-    batchable(addr) || PENDING_BATCHED.iter().any(|a| a.load(std::sync::atomic::Ordering::Relaxed) == addr)
+    batchable(addr) || pending_contains(&PENDING_BATCHED, addr)
+}
+
+fn pending_contains(slots: &[std::sync::atomic::AtomicU64], addr: u64) -> bool {
+    // claim_batch fills in order and never clears a slot. A concurrent
+    // claim missed here is checked again by compare_exchange.
+    for slot in slots {
+        let value = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if value == addr {
+            return true;
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    false
 }
 
 // tessellation-morph-interior/cs_main_70fc2a2e.csdr. Its batches dominate the
@@ -2395,6 +2416,20 @@ fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored:
     }
     // When the pending table fills, preserve immediate batching.
     BatchAction::MarkNow
+}
+
+#[test]
+fn refused_jobs_leave_room_for_late_batch_requests() {
+    use std::sync::atomic::AtomicU64;
+    let slots = [const { AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
+    // The first 18 requests remain pending after worker refusal. The
+    // next 57 should still reach workers even with no stored batch.
+    for addr in 1..=75 {
+        assert!(!pending_contains(&slots, addr));
+        assert_eq!(claim_batch(&slots, addr, |_| false), BatchAction::Queue);
+        assert!(pending_contains(&slots, addr));
+    }
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("refused")), BatchAction::AlreadyPending);
 }
 
 #[test]
