@@ -32,6 +32,8 @@ pub mod fiber;
 pub mod libc_internal;
 #[path = "libs/missing.rs"]
 pub mod missing;
+#[path = "libs/offline.rs"]
+pub mod offline;
 #[path = "libs/online.rs"]
 pub mod online;
 #[path = "libs/ps5svc.rs"]
@@ -55,6 +57,7 @@ pub fn register(r: &mut super::Registry) {
     videoout::register(r);
     videodec2::register(r);
     missing::register(r);
+    offline::register(r);
     ime_dialog::register(r);
     font::register(r);
     json2::register(r);
@@ -93,3 +96,15 @@ pub mod guest_pool;
 pub mod json2;
 #[path = "libs/json2_tree.rs"]
 pub mod json2_tree;
+
+#[cfg(test)]
+mod list_tests {
+    /// Linux keeps its own list of the libraries: one added to `libs/mod.rs` only is not served here.
+    #[test]
+    fn every_library_is_registered_on_linux_too() {
+        let calls = |s: &str| s.lines().filter_map(|l| l.trim().strip_suffix("::register(r);").map(String::from)).collect::<Vec<_>>();
+        let here = calls(include_str!("linux_libs.rs"));
+        let missing: Vec<_> = calls(include_str!("libs/mod.rs")).into_iter().filter(|m| !here.contains(m)).collect();
+        assert!(missing.is_empty(), "not registered in linux_libs.rs: {missing:?}");
+    }
+}
