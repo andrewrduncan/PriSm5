@@ -691,6 +691,13 @@ pub(crate) fn gfx12_shadow_view(
     descriptor
 }
 
+/// Whether a plain single-level shadow of (width, height, row pitch, texel bytes, buffer size)
+/// can stand for a private colour backing of (width, height, texel bytes).
+pub(crate) fn linear_colour_fit(plain: bool, (w, h, pitch, elem, size): (u32, u32, u64, u64, u64), (width, height, bytes): (u32, u32, u64)) -> bool {
+    plain && w == width && h == height && elem == bytes && pitch == u64::from(width) * bytes
+        && pitch.checked_mul(u64::from(height)).is_some_and(|n| n <= size)
+}
+
 pub struct NativeImage {
     plan: LinearImagePlan,
     buffer: GpuBuf,
@@ -826,6 +833,15 @@ impl NativeImage {
     /// The address a linear colour target over this shadow renders at: a plain 2D image (not
     /// an array, volume or block-compressed copy), whose first mip starts the buffer with the
     /// host's linear pitch (the one the CB derives from the width). None: not renderable.
+    /// Its buffer as a GFX12 linear colour target of `width`×`height` texels of `bytes`
+    /// (a private colour backing's shape): one plain 2D level, rows of exactly `width` texels.
+    pub fn linear_colour_va(&self, width: u32, height: u32, bytes: u64) -> Option<u64> {
+        let p = &self.plan;
+        linear_colour_fit(!p.array && !p.cube && !p.volume && p.bc.is_none() && p.layout.mips.len() == 1,
+            (p.host.width, p.host.height, p.host.row_pitch, p.guest.element_bytes as u64, self.buffer.size), (width, height, bytes))
+            .then_some(self.buffer.va)
+    }
+
     pub fn colour_target_va(&self) -> Option<u64> {
         (!self.plan.array && !self.plan.volume && self.plan.bc.is_none()).then_some(self.buffer.va)
     }

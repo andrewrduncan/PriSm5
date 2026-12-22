@@ -1001,6 +1001,26 @@ impl NativeBackend {
             }
             if !self.host.is_display_buffer(guest.base) {
                 if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
+                    // (R2 07:12, NATIVE 07:12: the zero lit targets.) A surface whose newest
+                    // texels are in a native shadow (a compute pass wrote it through the image
+                    // table) is rendered there, as on GFX11: a blend adds to the compute's result,
+                    // and the shadow's readers see the draw. The private backing is then outdated,
+                    // so samplers take the shadow too. (Without such a shadow: the private backing.)
+                    if !crate::watchdog::diag_off("colour-into-shadow")
+                        && let Some(image) = self.written_shadow_at(base)
+                        && let Some(va) = image.linear_colour_va(width, height, bytes)
+                    {
+                        super::time("draw: colour rendered into its shadow", Duration::ZERO);
+                        let size = u64::from(width) * u64::from(height) * bytes;
+                        self.invalidate_gfx12_colours(base, base + size);
+                        super::native_table::PENDING.with(|p| p.borrow_mut().push(super::native_table::Keep::Image(image, true)));
+                        render_targets.push(base);
+                        spans.writes.as_mut().unwrap().push((base, size));
+                        return Some(ColorTarget { va, width, height, layout });
+                    }
+                    if self.graphics.gfx12_colours.lock().unwrap().get(&key).is_some_and(|c| !c.rendered) {
+                        super::time("draw: colour backing outdated, no shadow", Duration::ZERO);
+                    }
                     match self.gfx12_colour_shadow(key, layout) {
                         Ok(target) => {
                             rendered_shadows.push(key);
@@ -2551,6 +2571,22 @@ mod stage_plan_tests {
         assert_eq!(waits, vec![1, 0], "the volume waits for its writer, the V# does not");
         // The old path (no image reads) refused, and an unknown Access is never a known empty one.
         assert!(gfx12_direct_reads(false, false, &[], &resources, &descriptors, |_, _| true).is_err());
+    }
+
+    /// R2 07:12: a draw onto a surface a compute pass wrote through its shadow renders into that
+    /// shadow only when it has the private backing's exact shape (MEM 07:12: 64x64 and
+    /// 2560x1440 targets share a base).
+    #[test]
+    fn a_colour_target_renders_into_a_shadow_of_its_own_shape_only() {
+        use crate::native_images::linear_colour_fit;
+        let lit = (2560, 1440, 8);
+        let shadow = (2560, 1440, 2560 * 8, 8, 2560 * 1440 * 8);
+        assert!(linear_colour_fit(true, shadow, lit));
+        assert!(!linear_colour_fit(true, shadow, (64, 64, 8)), "an alias at the same base");
+        assert!(!linear_colour_fit(false, shadow, lit), "an array, volume, BC or mip chain");
+        assert!(!linear_colour_fit(true, (2560, 1440, 2560 * 8 + 256, 8, 1 << 30), lit), "padded rows");
+        assert!(!linear_colour_fit(true, (2560, 1440, 2560 * 8, 4, 1 << 30), lit), "texel size");
+        assert!(!linear_colour_fit(true, (2560, 1440, 2560 * 8, 8, 2560 * 1440 * 8 - 1), lit), "short buffer");
     }
 
     #[test]
