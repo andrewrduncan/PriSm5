@@ -63,6 +63,20 @@ pub fn raise_eop(ctx: u32, source: u32) {
     }
 }
 
+/// The equeues GPU events were added to, each with its census (status line): which of them a
+/// thread polls without finding its end-of-pipe event (`equeue::census_line`).
+pub fn eq_events_line() -> String {
+    let list = EQ_EVENTS.lock().clone();
+    if list.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = list.iter().filter_map(|&(eq, id, _)| {
+        let q = unsafe { crate::hle::kernel::equeue::from_handle(eq) }?;
+        Some(format!("'{}' {eq:#x} id {id:#x}: {}", q.name, crate::hle::kernel::equeue::census_line(q)))
+    }).collect();
+    format!("    GPU event queues: {}\n", parts.join("; "))
+}
+
 /// Whether `raise_eop(_, source)` triggers an event on the equeue `eq`.
 pub fn eop_goes_to(source: u32, eq: u64) -> bool {
     let list = EQ_EVENTS.lock();
@@ -172,7 +186,7 @@ sysv! {
         let mut g = EQ_EVENTS.lock();
         g.retain(|(e, i, _)| !(*e == eq && *i == id));
         g.push((eq, id, udata));
-        crate::info!("sceAgcDriverAddEqEvent(equeue '{}', id {id:#x})", q.name);
+        crate::info!("sceAgcDriverAddEqEvent(equeue '{}' {eq:#x}, id {id:#x})", q.name);
         0
     }
     fn sceAgcDriverDeleteEqEvent(eq: u64, id: i32) -> i32 {

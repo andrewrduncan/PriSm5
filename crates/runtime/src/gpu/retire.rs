@@ -27,9 +27,40 @@ pub enum Effect {
 /// The end-of-pipe interrupts raised.
 pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
+/// Census of end-of-pipe interrupts (`eop_line`), [graphics queue, other queues]: how long after
+/// the command processor met the packet each was raised, in `AGE_BOUNDS_MS` buckets (the last for
+/// longer), the longest in µs, and how many were dropped with their work and never raised. Astro
+/// Bot's Draw Shadow thread polls its end-of-pipe queue with timeout 0 and takes another 24 KiB
+/// block of its command buffer when nothing came (2026-12-22): late or lost interrupts fill it.
+static AGES: [[AtomicU64; AGE_BOUNDS_MS.len() + 1]; 2] = [const { [const { AtomicU64::new(0) }; AGE_BOUNDS_MS.len() + 1] }; 2];
+static AGE_MAX_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const AGE_BOUNDS_MS: [u64; 5] = [1, 4, 16, 34, 100];
+
+fn note_age(queue: QueueId, us: u64) {
+    let q = (queue.0 != 0) as usize;
+    let b = AGE_BOUNDS_MS.iter().position(|&ms| us < ms * 1000).unwrap_or(AGE_BOUNDS_MS.len());
+    AGES[q][b].fetch_add(1, Ordering::Relaxed);
+    AGE_MAX_US[q].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The end-of-pipe census (status line).
+pub fn eop_line() -> String {
+    let mut s = String::from("    end-of-pipe interrupts, age from the packet met to raised");
+    for (q, name) in ["graphics", "other queues"].iter().enumerate() {
+        let n: Vec<u64> = AGES[q].iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let mut parts: Vec<String> = AGE_BOUNDS_MS.iter().zip(&n).map(|(ms, k)| format!("<{ms} ms {k}")).collect();
+        parts.push(format!("longer {}", n[AGE_BOUNDS_MS.len()]));
+        s += &format!("; {name}: {}, longest {} us, dropped with their work {}", parts.join(", "), AGE_MAX_US[q].load(Ordering::Relaxed), DROPPED[q].load(Ordering::Relaxed));
+    }
+    s += "\n";
+    s
+}
+
 pub struct Retire {
     next: AtomicU64,
-    waiting: Mutex<HashMap<(QueueId, u64), Effect>>,
+    /// (With when it was registered: the census's age.)
+    waiting: Mutex<HashMap<(QueueId, u64), (Effect, std::time::Instant)>>,
     perform: fn(QueueId, Effect),
     thread: Option<Mutex<Sender<(QueueId, Effect)>>>,
 }
@@ -53,7 +84,7 @@ impl Retire {
     /// Registers the effect of the packet `queue`'s command processor is at.
     pub fn item(&'static self, queue: QueueId, effect: Effect) -> Item {
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        self.waiting.lock().insert((queue, seq), effect);
+        self.waiting.lock().insert((queue, seq), (effect, std::time::Instant::now()));
         Item { retire: self, queue, seq }
     }
 }
@@ -63,7 +94,10 @@ impl CompletionSink for Retire {
         // (The sender's lock is held from before the item is taken: items go to the retire thread in
         // the order they are reported, whichever threads report them.)
         let thread = self.thread.as_ref().map(|t| t.lock());
-        let Some(effect) = self.waiting.lock().remove(&(queue, item)) else { return };
+        let Some((effect, met)) = self.waiting.lock().remove(&(queue, item)) else { return };
+        if matches!(effect, Effect::Interrupt { .. }) {
+            note_age(queue, met.elapsed().as_micros() as u64);
+        }
         // (Not for a replayed frame, `gpu::replay`: the title is held. Judged now: the replay may be
         // over when the retire thread gets to it.)
         if matches!(effect, Effect::Interrupt { .. }) && super::replay::replaying() {
@@ -98,7 +132,9 @@ impl Item {
 impl Drop for Item {
     fn drop(&mut self) {
         // (Reached: nothing is left to remove.)
-        self.retire.waiting.lock().remove(&(self.queue, self.seq));
+        if let Some((Effect::Interrupt { .. }, _)) = self.retire.waiting.lock().remove(&(self.queue, self.seq)) {
+            DROPPED[(self.queue.0 != 0) as usize].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
