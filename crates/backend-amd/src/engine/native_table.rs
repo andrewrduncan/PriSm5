@@ -37,6 +37,50 @@ thread_local! {
 /// next use, after that write completes.
 const STALE: u64 = u64::MAX;
 
+// Read-only shadows created together otherwise become due on the same flip.
+// A phase can bring the next check forward. A missed phase (unused view)
+// never extends its existing four-flip deadline. Use address bits above the
+// alignment so adjacent large allocations do not all select the same flip.
+fn shadow_phase(base_256: u32) -> u64 {
+    u64::from(base_256.wrapping_mul(0x9e37_79b9) >> 30)
+}
+
+fn reuse_by_age(checked: u64, generation: u64, phase: Option<u64>) -> bool {
+    checked != STALE && generation.checked_sub(checked).is_some_and(|age|
+        age == 0 || (age < 4 && phase != Some(generation & 3)))
+}
+
+#[test]
+fn phased_checks_only_shorten_the_first_interval_of_a_continuous_reader() {
+    for start in 0..4 {
+        for phase in 0..4 {
+            let phase = Some(phase);
+            let mut checked = start;
+            let mut due = Vec::new();
+            for generation in start..=start + 16 {
+                assert!(!reuse_by_age(STALE, generation, phase));
+                assert!(reuse_by_age(generation, generation, phase));
+                assert!(!reuse_by_age(generation, generation + 4, phase));
+                assert!(!reuse_by_age(generation, generation + 7, phase));
+                if !reuse_by_age(checked, generation, phase) {
+                    checked = generation;
+                    due.push(generation);
+                }
+            }
+            assert_eq!(due.len(), 4);
+            assert!(due.iter().all(|n| Some(n & 3) == phase));
+            assert!(due.windows(2).all(|w| w[1] - w[0] == 4));
+        }
+        for age in 0..8 {
+            assert_eq!(reuse_by_age(start, start + age, None), age < 4);
+        }
+    }
+    for step in [256, 4096, 65536, 131072] {
+        let phases: HashSet<_> = (0..64).map(|i| shadow_phase(i * step)).collect();
+        assert_eq!(phases.len(), 4);
+    }
+}
+
 // Reject a map racing the current scan. Across flips use the VM's narrower
 // backing generation so unrelated streaming mappings do not discard all watches.
 static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -1192,7 +1236,12 @@ impl NativeBackend {
             let known = match t.images.get(&words) {
                 // (Rechecked every 4 flips: a later change shows up to 4 flips late.)
                 // (A shadow about to be written for the first time needs its guest pages seen.)
-                Some((image, _, checked)) if *checked != STALE && generation < checked + 4 && (!written || image.pages_seen()) => return Ok(Some(image.clone())),
+                Some((image, _, checked)) if (!written || image.pages_seen()) && {
+                    static SPREAD: OnceLock<bool> = OnceLock::new();
+                    let spread = *SPREAD.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_SPREAD").as_deref() == Ok("1"));
+                    let phase = (spread && !written && !image.pages_seen()).then(|| shadow_phase(words[0]));
+                    reuse_by_age(*checked, generation, phase)
+                } => return Ok(Some(image.clone())),
                 Some((image, hash, _)) => Some((image.clone(), *hash)),
                 None => None,
             };
