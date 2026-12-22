@@ -878,11 +878,10 @@ fn a_lost_tree_begins_512_kib_before_its_last_read() {
 fn lost_tree_line(last: u64) -> String {
     let Some(t) = lost_tree(last) else { return String::new() };
     let now = crate::mem::vma_label(t).map_or("nothing mapped".into(), |(a, b, l)| format!("{a:#x}+{b:#x} {l}"));
-    // (Its first words tell a tree from memory the title gave something else; the entry, whether
-    // the GPU reads that same memory.)
+    // (Its first words tell a tree from memory the title gave something else; its entry, whether
+    // the GPU reads that same memory, with `DS_TRACE_PT`: `entries_aside`.)
     let words = peek_words(t).map_or("not readable".into(), |w| w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" "));
-    let entry = read_entry(t).map_or("not read".into(), |e| format!("{e:#x}"));
-    format!("; a tree may have begun at {t:#x} (now {now}, its entry {entry}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
+    format!("; a tree may have begun at {t:#x} (now {now}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
 }
 
 /// The 16 dwords at `a`, None where it cannot be read (no fault: the title may unmap it now).
@@ -915,13 +914,39 @@ pub fn page_in_misses() {
     let what = super::exec::import_missed(last);
     static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
-        let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
-        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}; {}{}; batch {} completed", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(last), lost_tree_line(last), super::exec::completed_seq());
+        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}; {}{}; batch {} completed", crate::hle::libs::ampr::history::of(last), lost_tree_line(last), super::exec::completed_seq());
+        if tracing() {
+            entries_aside([last].into_iter().chain(lost_tree(last)).collect(), |line| crate::info!("gpu: guest page table: {line}"));
+        }
     }
 }
 
-/// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
-/// (a synchronous copy into host memory).
+/// `DS_TRACE_PT=1` (diagnosis): the table's entries for the pages of `page_in_misses`, as the GPU
+/// has them, a line each.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TRACE_PT").is_ok_and(|v| v == "1"))
+}
+
+/// Diagnosis: `say` gets the entries for the guest pages `at`, read on a thread of their own. The
+/// read waits for all the work queued on the GPU: a thread that work waits for (the releases, the
+/// flips) must not wait for it.
+pub fn entries_aside(at: Vec<u64>, say: impl FnOnce(String) + Send + 'static) {
+    let read = move || say(entries_line(&at, read_entry));
+    if let Err(e) = crate::thread::spawn_host("pt-read", 1 << 20, Box::new(read)) {
+        crate::warn!("gpu: guest page table: no thread to read entries: {e}");
+    }
+}
+
+/// `at` with what `read` finds: a read that failed is "not read", never 0 or "none".
+fn entries_line(at: &[u64], read: impl Fn(u64) -> Option<u64>) -> String {
+    let one = |&a: &u64| read(a).map_or(format!("the entry for {a:#x} was not read"), |e| format!("the entry for {a:#x} is {e:#x}"));
+    at.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// Diagnosis: the table's entry for guest page `guest` as the GPU sees it (a synchronous copy into
+/// host memory, after all the GPU has queued: `entries_aside` where others wait for this thread).
+/// None: not read in time.
 pub fn read_entry(guest: u64) -> Option<u64> {
     let t = TABLE.get()?.as_ref()?;
     let (buf, page) = if (PT_BASE..PT_END).contains(&guest) {
@@ -1098,9 +1123,8 @@ pub fn status() -> String {
     }
     let (n, last) = misses();
     let why = if n > 0 {
-        let e = read_entry(last).map_or("unread".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
-        format!(" (its entry now {e}, import window {w})")
+        format!(" (import window {w})")
     } else {
         String::new()
     };
@@ -1160,6 +1184,12 @@ fn a_look_answers_until_something_changes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_not_read_is_not_an_empty_one() {
+        let line = entries_line(&[0x1000, 0x2000, 0x3000], |a| [Some(0), None, Some(0xabc1)][(a >> 12) as usize - 1]);
+        assert_eq!(line, "the entry for 0x1000 is 0x0, the entry for 0x2000 was not read, the entry for 0x3000 is 0xabc1");
+    }
 
     /// A read the GPU does not get to in time keeps what its submission uses until it is done.
     #[cfg(gpu_vulkan)]
