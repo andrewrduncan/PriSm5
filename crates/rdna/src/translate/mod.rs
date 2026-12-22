@@ -2334,6 +2334,8 @@ pub(crate) struct T<'a> {
     /// The primitive-ordered pixel shading waits' compares, by pc: their result once every earlier
     /// wave has left (`pops_waits`).
     pub pops_passed: crate::HashMap<u32, bool>,
+    /// The adds that read the exiting-wave counter for those compares (`pops_waits`).
+    pub pops_adds: crate::HashSet<u32>,
     pub warnings: Vec<String>,
     pub params: u32,
     pub mrt_mask: u32,
@@ -2775,6 +2777,8 @@ impl<'a> T<'a> {
             // (The apertures' 64-bit values have their base in the upper half: `alu::s64`.)
             235 | 237 => self.u(0),
             256..=511 => self.vreg((op - 256) as u32)?,
+            // (The exiting-wave counter of a matched POPS wait: its compare reads as passed.)
+            239 if self.pops_adds.contains(&ins.pc) => self.u(0),
             _ => {
                 self.warn(format!("{:#x}: unsupported operand {}", ins.pc, crate::operand_name(op)));
                 self.u(0)
@@ -4752,48 +4756,76 @@ impl Spec {
     }
 }
 
-/// The compares of primitive-ordered pixel shading (POPS) waits, with their result once every
-/// earlier overlapping wave has left. A POPS pixel shader waits in a loop until the hardware's
-/// exiting-wave counter (operand `src_pops_exiting_wave_id`) passes its own wave's: it adds the
-/// counter to a base and compares its own id with that sum, unsigned. We have no such counter
-/// and no value read for it ends every wave's wait (the ids wrap), so such a compare reads as
-/// passed: the exiting id taken as infinitely far ahead. Overlapping pixels then run unordered
-/// (possible blending-order artifacts) instead of a possible endless loop. Static: an SGPR holds
-/// such a sum from an `s_add`/`s_sub` reading the counter until another scalar write to it.
-pub(crate) fn pops_waits(code: &[Inst]) -> crate::HashMap<u32, bool> {
+/// The compares of primitive-ordered pixel shading (POPS) waits, with the result that leaves the
+/// wait, and the adds that read the counter for them. A POPS pixel shader sets its packer
+/// (s_setreg of HW_REG_POPS_PACKER), then waits in a loop until the hardware's exiting-wave
+/// counter (operand `src_pops_exiting_wave_id`) passes its own wave: it adds the counter to a
+/// base and compares that sum with its own id, unsigned. We have no such counter and no value
+/// read for it ends every wave's wait (the ids wrap), so the wait's compares read as passed: the
+/// exiting id taken as infinitely far ahead. Overlapping pixels then run unordered (possible
+/// blending-order artifacts) instead of a possible endless loop, or in order with pixel interlock
+/// (`Spec::pops_interlock`).
+///
+/// Only the exact shape is matched, so no ordinary compare is forced: after the packer set,
+/// - the loop: `T: s_sleep/s_nop*; A: s_add/s_sub sR, .., counter; A+4: s_cmp sR (or its other
+///   operand); A+8: s_cbranch_scc0/1 T`, its back edge (passed: the result that does not branch);
+/// - its entry test, optional: `s_add/s_sub sR' .. counter; s_cmp; s_cbranch_scc0/1 past the
+///   loop's back edge`, right before T (passed: the result that branches past the loop).
+/// The add is the instruction before its compare, so nothing else writes the sum in between.
+/// Anything else reading the counter keeps reading 0 and is reported as unsupported.
+pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::HashSet<u32>) {
     const EXITING: u16 = 239;
-    let mut sums: u128 = 0;
-    let mut out = crate::HashMap::default();
-    for i in code {
-        let Some(name) = i.name() else { continue };
-        let bit = |r: u16| if r < 128 { 1u128 << r } else { 0 };
-        if let Some(rest) = name.strip_prefix("s_cmp_") {
-            let (cmp, ty) = rest.rsplit_once('_').unwrap_or(("", ""));
-            if ty == "u32" || ty == "i32" {
-                let (a, b) = (sums & bit(i.ssrc0()) != 0, sums & bit(i.ssrc1()) != 0);
-                // own (a) against the sum (b): passed when own < sum; the sum first: when sum > own.
-                let passed = match (a, b, cmp) {
-                    (false, true, "lt" | "le" | "lg") | (true, false, "gt" | "ge" | "lg") => Some(true),
-                    (false, true, "gt" | "ge" | "eq") | (true, false, "lt" | "le" | "eq") => Some(false),
-                    _ => None,
-                };
-                if let Some(v) = passed {
-                    out.insert(i.pc, v);
-                }
-            }
+    const HW_REG_POPS_PACKER: u16 = 25;
+    let (mut cmps, mut adds) = (crate::HashMap::default(), crate::HashSet::default());
+    let name = |i: &Inst| i.name().unwrap_or("");
+    let packer = code.iter().position(|i| name(i).starts_with("s_setreg") && i.simm16() & 0x3f == HW_REG_POPS_PACKER);
+    let Some(packer) = packer else { return (cmps, adds) };
+    let at = |pc: u32| code.binary_search_by_key(&pc, |i| i.pc).ok();
+    // (An add of the counter into a register and the compare right after reading it: the compare's
+    // pc and whether the sum is its second operand.)
+    let sum_cmp = |k: usize| -> Option<bool> {
+        let (add, cmp) = (code.get(k)?, code.get(k + 1)?);
+        let n = name(add);
+        if add.enc != Enc::Sop2 || !(n.starts_with("s_add_") || n.starts_with("s_sub_")) || (add.ssrc0() != EXITING && add.ssrc1() != EXITING) {
+            return None;
+        }
+        let c = name(cmp).strip_prefix("s_cmp_")?;
+        if !(c.ends_with("_u32") || c.ends_with("_i32")) {
+            return None;
+        }
+        let d = add.sdst();
+        match (cmp.ssrc0() == d, cmp.ssrc1() == d) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    };
+    for k in packer + 1..code.len() {
+        if sum_cmp(k).is_none() {
             continue;
         }
-        if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem) {
-            let d = i.sdst();
-            let reads = matches!(i.enc, Enc::Sop2) && (i.ssrc0() == EXITING || i.ssrc1() == EXITING);
-            if reads && (name.starts_with("s_add_") || name.starts_with("s_sub_")) {
-                sums |= bit(d);
-            } else {
-                sums &= !bit(d);
+        let Some(br) = code.get(k + 2) else { continue };
+        let bn = name(br);
+        let (Some(t), true) = (br.branch_target(), bn == "s_cbranch_scc0" || bn == "s_cbranch_scc1") else { continue };
+        // The loop: back to T, T..A only sleeps or no-ops.
+        let Some(ti) = at(t) else { continue };
+        if ti > k || !code[ti..k].iter().all(|i| matches!(name(i), "s_sleep" | "s_nop")) || ti <= packer {
+            continue;
+        }
+        // Passed: the compare's result that falls out of the loop.
+        cmps.insert(code[k + 1].pc, bn == "s_cbranch_scc0");
+        adds.insert(code[k].pc);
+        // Its entry test, right before T, branching just past the back edge.
+        if ti >= 3 && ti - 3 > packer && sum_cmp(ti - 3).is_some() {
+            let eb = &code[ti - 1];
+            let en = name(eb);
+            if (en == "s_cbranch_scc0" || en == "s_cbranch_scc1") && eb.branch_target() == Some(br.pc + 4) {
+                cmps.insert(code[ti - 2].pc, en == "s_cbranch_scc1");
+                adds.insert(code[ti - 3].pc);
             }
         }
     }
-    out
+    (cmps, adds)
 }
 
 /// Whether the program runs as one ordered critical section (`Spec::pops_interlock`): a pixel
@@ -5280,7 +5312,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
-        pops_passed: pops_waits(code),
+        pops_passed: pops_waits(code).0,
+        pops_adds: pops_waits(code).1,
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
@@ -5921,6 +5954,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // Body. (A pixel program with POPS waits on a device with pixel interlock: the whole body is
     // its ordered critical section, begun here at the top level and ended at the return,
     // `pops_ordered`.)
+    if !tr.pops_passed.is_empty() {
+        let how = if pops_ordered(&tr) { "ordered by pixel interlock" } else { "unordered" };
+        tr.warn(format!("POPS wait passed, {how} ({} compares)", tr.pops_passed.len()));
+    }
     if pops_ordered(&tr) {
         tr.b.extension("SPV_EXT_fragment_shader_interlock");
         tr.b.capability(Capability::FragmentShaderPixelInterlockEXT);
@@ -12984,7 +13021,7 @@ mod pops {
     #[test]
     fn a_pops_wait_reads_as_passed() {
         let code = crate::decode_program(&WAIT).expect("decodes");
-        let w = super::pops_waits(&code);
+        let w = super::pops_waits(&code).0;
         // Both compares of the sum are 'own >= sum': false, the loop's exit (scc0 out, scc1 back).
         assert_eq!(w.get(&8), Some(&false));
         assert_eq!(w.get(&24), Some(&false));
@@ -13026,15 +13063,37 @@ mod pops {
     }
 
     #[test]
-    fn a_pops_wait_in_the_other_order_reads_as_passed() {
-        // s_cmp_lt_u32 vcc_lo, vcc_hi (sum < own: still waiting) is false; s_cmp_gt_u32 vcc_lo, vcc_hi true.
-        let mut lt = WAIT;
-        lt[2] = 0xbf0a_6b6a;
-        lt[6] = 0xbf08_6b6a;
-        let code = crate::decode_program(&lt).expect("decodes");
-        let w = super::pops_waits(&code);
-        assert_eq!(w.get(&8), Some(&false));
-        assert_eq!(w.get(&24), Some(&true));
+    fn the_loop_s_exit_branch_decides_the_passed_result() {
+        // Other compares (lt, gt), same branches: still the results that leave the wait.
+        let mut other = WAIT;
+        other[2] = 0xbf0a_6b6a;
+        other[6] = 0xbf08_6b6a;
+        let w = super::pops_waits(&crate::decode_program(&other).expect("decodes")).0;
+        assert_eq!((w.get(&8), w.get(&24)), (Some(&false), Some(&false)));
+        // The branches the other way (entry scc1 past the loop, back edge scc0): true leaves.
+        let mut flipped = WAIT;
+        flipped[3] = 0xbf85_0004;
+        flipped[7] = 0xbf84_fffc;
+        let w = super::pops_waits(&crate::decode_program(&flipped).expect("decodes")).0;
+        assert_eq!((w.get(&8), w.get(&24)), (Some(&true), Some(&true)));
+    }
+
+    /// Nothing is forced outside the exact shape (R2's four cases).
+    #[test]
+    fn near_misses_are_ordinary_compares() {
+        let none = |code: &[u32]| super::pops_waits(&crate::decode_program(code).expect("decodes")).0.is_empty();
+        // A v_cmp writing VCC between the add and the compare; an s_mov_b64 over the pair there.
+        for between in [0x7d84_0300, 0xbeea_0480] {
+            let code = [0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0005, 0xbf8e_0000, 0x816a_00ef, between, 0xbf09_6a6b, 0xbf85_fffb, 0xbf81_0000];
+            assert!(none(&code), "{between:#x} between");
+        }
+        // A branch around the add: the loop's compare reads a stale sum.
+        let around = [0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf82_0001, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xbf81_0000];
+        assert!(none(&around), "branch around the add");
+        // No packer set before it.
+        let mut no_packer = WAIT;
+        no_packer[0] = 0xbf80_0000;
+        assert!(none(&no_packer), "no packer set");
     }
 }
 
