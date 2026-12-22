@@ -881,7 +881,7 @@ fn lost_tree_line(last: u64) -> String {
     // (Its first words tell a tree from memory the title gave something else; the entry, whether
     // the GPU reads that same memory.)
     let words = peek_words(t).map_or("not readable".into(), |w| w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" "));
-    let entry = read_entry(t).map_or("none".into(), |e| format!("{e:#x}"));
+    let entry = read_entry(t).map_or("not read".into(), |e| format!("{e:#x}"));
     format!("; a tree may have begun at {t:#x} (now {now}, its entry {entry}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
 }
 
@@ -931,23 +931,67 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         let Some(&leaf) = l.of.get(&(guest >> PT_DIR_SHIFT)) else { return (guest < PT_SPACE).then_some(0) };
         (l.pools[(leaf / POOL_LEAVES) as usize].0, leaf % POOL_LEAVES * LEAF + (guest >> PT_PAGE_SHIFT) % LEAF)
     };
-    unsafe {
-        let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
-        let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
-        let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
-        let fence = hal::create_fence(false).ok()?;
-        hal::begin(cmd, true).ok();
-        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-        hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
-        hal::end(cmd).ok();
-        let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
-        let v = std::ptr::read_volatile(hp as *const u64);
-        hal::destroy_fence(fence);
-        hal::destroy_cmd_pool(pool);
-        hal::free_buffer(hb, hm);
-        ok.then_some(v)
+    read_back(buf, page * 8, 2_000_000_000)
+}
+
+/// A `read_back` the GPU had not finished in time: what its submission still uses.
+struct Unfinished {
+    fence: hal::Fence,
+    pool: hal::CmdPool,
+    buf: hal::Buffer,
+    mem: hal::Memory,
+}
+
+impl Unfinished {
+    fn free(self) {
+        hal::destroy_fence(self.fence);
+        hal::destroy_cmd_pool(self.pool);
+        hal::free_buffer(self.buf, self.mem);
     }
+}
+
+/// The reads given up on, until their fences signal. They were freed at once until 2026-12-22,
+/// with the submission still in the driver's queue: Ratchet's launch ended in the driver 9 ms
+/// after two such reads.
+static UNFINISHED: Mutex<Vec<Unfinished>> = Mutex::new(Vec::new());
+/// With this many given up on, no more are tried.
+const UNFINISHED_MOST: usize = 16;
+
+/// The 8 bytes at `at` of `buf` as the GPU has them; None when it did not get to them within
+/// `limit_ns` (they are not known then, which is not 0).
+fn read_back(buf: hal::Buffer, at: u64, limit_ns: u64) -> Option<u64> {
+    {
+        let mut u = UNFINISHED.lock();
+        let (done, left): (Vec<_>, Vec<_>) = u.drain(..).partition(|x| hal::fence_status(x.fence).unwrap_or(false));
+        *u = left;
+        let full = u.len() >= UNFINISHED_MOST;
+        drop(u);
+        done.into_iter().for_each(Unfinished::free);
+        if full {
+            return None;
+        }
+    }
+    let (hb, mem, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
+    let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
+    let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
+    let fence = hal::create_fence(false).ok()?;
+    let read = Unfinished { fence, pool, buf: hb, mem };
+    hal::begin(cmd, true).ok();
+    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+    hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: 8 }]);
+    hal::end(cmd).ok();
+    if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_err() {
+        read.free();
+        return None;
+    }
+    if hal::wait_fence_done(fence, limit_ns).is_err() {
+        UNFINISHED.lock().push(read);
+        return None;
+    }
+    let v = unsafe { std::ptr::read_volatile(hp as *const u64) };
+    read.free();
+    Some(v)
 }
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
@@ -1116,6 +1160,43 @@ fn a_look_answers_until_something_changes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read the GPU does not get to in time keeps what its submission uses until it is done.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_read_given_up_on_is_freed_only_once_the_gpu_is_done() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (src, src_mem, p) = hal::host_buffer(16, usage).unwrap();
+        unsafe { std::ptr::write_volatile((p as *mut u64).add(1), 0x1234_5678_9abc) };
+        assert_eq!(read_back(src, 8, 2_000_000_000), Some(0x1234_5678_9abc));
+        assert!(UNFINISHED.lock().is_empty());
+        // The queue held up: a submission waits for a value not signalled yet.
+        let gate = hal::create_timeline(0).unwrap();
+        let pool = hal::create_cmd_pool(hal::Queue::Main, false).unwrap();
+        let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
+        let fence = hal::create_fence(false).unwrap();
+        hal::begin(cmd, true).unwrap();
+        hal::end(cmd).unwrap();
+        hal::submit(hal::Queue::Main, &[cmd], &[(gate, 1, hal::Wait::All)], &[], Some(fence)).unwrap();
+        for n in 1..=2 {
+            assert_eq!(read_back(src, 8, 20_000_000), None, "not read, and not 0");
+            assert_eq!(UNFINISHED.lock().len(), n, "kept while the submission is queued");
+        }
+        hal::signal_timeline(gate, 1).unwrap();
+        hal::wait_fence_done(fence, 2_000_000_000).unwrap();
+        for u in UNFINISHED.lock().iter() {
+            hal::wait_fence_done(u.fence, 2_000_000_000).unwrap();
+        }
+        assert_eq!(read_back(src, 8, 2_000_000_000), Some(0x1234_5678_9abc));
+        assert!(UNFINISHED.lock().is_empty(), "freed once done");
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
+        hal::destroy_timeline(gate);
+        hal::free_buffer(src, src_mem);
+    }
 
     /// Guest ranges outside the table's span are cut at 2 MiB blocks and at the span; inside it
     /// none is left for the leaves.
