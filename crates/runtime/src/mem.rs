@@ -653,6 +653,23 @@ pub fn guest_readable(a: u64, len: u64) -> bool {
     in_guest_space(a, len) && readable(a, len)
 }
 
+/// Whether guest memory [a, a+len) is mapped and the title may write it. (Walks the map under its
+/// lock: for calls a title makes now and then, not for every packet.)
+#[track_caller]
+pub fn writable(a: u64, len: u64) -> bool {
+    use ::platform::guestmem::{PROT_CPU_WRITE, PROT_GPU_WRITE};
+    let Some(end) = a.checked_add(len.max(1)) else { return false };
+    let m = MEM.lock();
+    let mut p = a;
+    while p < end {
+        match m.find(p) {
+            Some(v) if v.kind != VmaKind::Reserved && v.prot & (PROT_CPU_WRITE | PROT_GPU_WRITE) != 0 => p = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Whether the guest range is accessible.
 #[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {
