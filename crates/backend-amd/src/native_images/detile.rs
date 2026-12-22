@@ -232,6 +232,42 @@ mod tests {
     /// the private queue round trip, and seeding the write-back destination.
     /// Excludes shadow lookup, VM admission, allocation and page publication.
     #[test]
+    #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_local_shadow_round_trip() {
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let pool = super::super::NativeImagePool::with_local_limit(dev.clone(), 96 << 20, 64);
+        let p = sized_plan(gfx, 71, 27, false, 1, 2560, 1440);
+        let a = Axes::new(&p).unwrap();
+        let n = p.guest_range().end - p.guest_range().start;
+        let src = GpuBuf::new(&dev, n, false, false).unwrap();
+        let output = GpuBuf::new(&dev, n, false, false).unwrap();
+        let input: Vec<_> = (0..n).map(|i| (i ^ (i >> 7) ^ (i >> 16)) as u8).collect();
+        src.write(0, &input);
+        let mut linear = vec![0; p.size() as usize];
+        let mut expected = vec![0xad; n as usize];
+        p.copy_into(&input, &mut linear).unwrap();
+        p.copy_back(&linear, &mut expected).unwrap();
+        let mut forward = Converter::new(&dev).unwrap();
+        let mut reverse = Converter::create(&dev, true).unwrap();
+        // Two live large surfaces fit locally. A third must fall back to GTT.
+        let pair = [pool.gpu_destination(p.size()).unwrap(), pool.gpu_destination(p.size()).unwrap()];
+        let (_, excess) = pool.gpu_destination(p.size()).unwrap();
+        assert!(!excess.is_local());
+        for (buffer, allocation) in &pair {
+            assert_eq!(allocation.is_local(), dev.info.has_dedicated_vram);
+            assert!(forward.run(gfx, &a, src.va, buffer, None).unwrap());
+            output.write(0, &vec![0xad; n as usize]);
+            assert!(reverse.run(gfx, &a, buffer.va, &output, None).unwrap());
+            let mut got = vec![0; n as usize];
+            output.read(0, &mut got);
+            assert_eq!(got.iter().zip(&expected).position(|(x, y)| x != y), None);
+        }
+        eprintln!("local shadow round trip {gfx:?} bytes={} local={}", p.size(), pair[0].1.is_local());
+        assert!(dev.new_fault().is_none());
+    }
+
+    #[test]
     #[ignore = "quiet native GPU under gpu.lock with DS_NATIVE_ACO"]
     fn gpu_layout_paired_transfers() {
         use std::time::Instant;

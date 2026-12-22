@@ -660,6 +660,10 @@ pub struct NativeImage {
 }
 
 impl NativeImage {
+    pub(crate) fn local_shadow(&self) -> bool {
+        self.allocation.as_ref().is_some_and(residency::Allocation::is_local)
+    }
+
     pub(crate) fn refresh_slices(&mut self, guest: &[u8], pages: &[u64]) -> bool {
         // SAFETY: exclusive ownership, including no in-flight GPU keeps.
         let host = unsafe { std::slice::from_raw_parts_mut(self.buffer.cpu, self.plan.size() as usize) };

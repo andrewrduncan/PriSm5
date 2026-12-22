@@ -14,6 +14,7 @@ pub struct NativeImagePool {
     device: Arc<Device>,
     converter: std::sync::OnceLock<Option<std::sync::Mutex<super::detile::Converter>>>,
     retile: std::sync::Mutex<Retile>,
+    local: Arc<Budget>,
     budget: Arc<Budget>,
     in_flight: HashMap<u64, (Arc<NativeImage>, TicketSet)>,
 }
@@ -33,28 +34,65 @@ struct Budget {
 pub(super) struct Allocation {
     bytes: u64,
     budget: Arc<Budget>,
+    local: Option<Arc<Budget>>,
 }
 
 impl Budget {
     // Keep fetch_update for the workspace MSRV. try_update requires a newer toolchain.
     #[allow(deprecated)]
-    fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Allocation> {
+    fn charge(&self, bytes: u64) -> Option<()> {
         self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|&next| next <= self.limit)
         }).ok()?;
-        Some(Allocation { bytes, budget: self.clone() })
+        Some(())
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Allocation> {
+        self.charge(bytes)?;
+        Some(Allocation { bytes, budget: self.clone(), local: None })
+    }
+}
+
+impl Allocation {
+    pub(super) fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    // The pool's overall cap still applies. Charge the VRAM sub-limit only
+    // while a local image is live, including submitted and retiring users.
+    fn try_local<T>(&mut self, budget: &Arc<Budget>, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+        if budget.limit == 0 || self.local.is_some() { return None; }
+        budget.charge(self.bytes)?;
+        let result = allocate();
+        if result.is_some() {
+            self.local = Some(budget.clone());
+        } else {
+            budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+        result
     }
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
+        if let Some(budget) = &self.local {
+            budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
         self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
 impl NativeImagePool {
     pub fn new(device: Arc<Device>, limit: u64) -> Self {
+        let mib = std::env::var("DS_NATIVE_SHADOW_VRAM_MIB").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Self::with_local_limit(device, limit, mib)
+    }
+
+    pub(super) fn with_local_limit(device: Arc<Device>, limit: u64, mib: u64) -> Self {
+        let local = if device.info.has_dedicated_vram { mib.saturating_mul(1 << 20).min(limit) } else { 0 };
         Self {
+            local: Arc::new(Budget { limit: local, used: AtomicU64::new(0) }),
             converter: Default::default(),
             retile: Default::default(),
             device, budget: Arc::new(Budget { limit, used: AtomicU64::new(0) }),
@@ -88,6 +126,18 @@ impl NativeImagePool {
         Ok(Arc::new(image))
     }
 
+    // Only GPU-converted images can opt into VRAM. CPU-visible allocations
+    // keep unsupported write-backs and partial CPU refreshes valid.
+    pub(super) fn gpu_destination(&self, size: u64) -> Result<(crate::queue::GpuBuf, Allocation), String> {
+        use crate::queue::GpuBuf;
+        let mut allocation = self.reserve_image(size.next_multiple_of(1 << 16)).ok_or("native image pool budget")?;
+        let buffer = match allocation.try_local(&self.local, || GpuBuf::vram_cpu_visible(&self.device, size, false).ok()) {
+            Some(local) => local,
+            None => GpuBuf::new(&self.device, size, false, false)?,
+        };
+        Ok((buffer, allocation))
+    }
+
     /// Try only inside the contiguous guest read guard, after retiring prior
     /// writers. None keeps the plan intact for the CPU path and its full hash.
     pub fn try_gpu_upload(
@@ -110,9 +160,8 @@ impl NativeImagePool {
                 .ok().map(std::sync::Mutex::new)
         }) else { return Ok(None) };
         let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
-        let allocation = self.reserve_image(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
-        let buffer = crate::queue::GpuBuf::new(&self.device, p.size(), false, false)?;
+        let (buffer, allocation) = self.gpu_destination(p.size())?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
         before_read();
         if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
@@ -188,6 +237,24 @@ impl NativeImagePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_shadows_charge_both_limits_and_refund_failed_allocations() {
+        let total = Arc::new(Budget { limit: 2 << 16, used: AtomicU64::new(0) });
+        let local = Arc::new(Budget { limit: 1 << 16, used: AtomicU64::new(0) });
+        let mut a = total.reserve(1 << 16).unwrap();
+        let mut b = total.reserve(1 << 16).unwrap();
+        assert_eq!(a.try_local(&local, || None::<()>), None);
+        assert_eq!(local.used.load(Ordering::Acquire), 0);
+        assert_eq!(a.try_local(&local, || Some(1)), Some(1));
+        assert_eq!(b.try_local(&local, || panic!("over cap")), None::<()>);
+        assert!(total.reserve(1).is_none());
+        drop(a);
+        assert_eq!(b.try_local(&local, || Some(2)), Some(2));
+        drop(b);
+        assert_eq!(total.used.load(Ordering::Acquire), 0);
+        assert_eq!(local.used.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn budget_charges_alignment_and_refunds_on_drop() {

@@ -1345,11 +1345,12 @@ impl NativeBackend {
                         if written {
                             image.set_pages_seen();
                         }
+                        let local = image.local_shadow();
                         // No CPU content sum was calculated.
                         result = Ok((image, None));
                         timing[1] = t0.elapsed().as_micros() as u64 + 1;
                         timing[2] = bytes.len() as u64;
-                        super::time("shadow: GPU detile", t0.elapsed());
+                        super::time(if local { "shadow: VRAM detile" } else { "shadow: GPU detile" }, t0.elapsed());
                         return;
                     }
                     Ok(None) => {}
@@ -1430,6 +1431,10 @@ impl NativeBackend {
             eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
         }
         let (image, hash) = result?;
+        static PLACEMENT: OnceLock<bool> = OnceLock::new();
+        if timing[1] != 0 && len >= 1 << 20 && *PLACEMENT.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_PLACEMENT_LOG").as_deref() == Ok("1")) {
+            eprintln!("native shadow placement guest={:#x} bytes={} contiguous={contiguous} written={written} vram={} upload_us={}", range.start, len, image.local_shadow(), timing[1] - 1);
+        }
         let mut t = self.table.lock().unwrap();
         t.stats[1] += 1;
         t.stats[2] += timing[0];
