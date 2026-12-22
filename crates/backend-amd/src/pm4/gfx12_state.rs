@@ -1040,6 +1040,13 @@ impl BringupIndirect {
 
 impl BringupBindings {
     fn bind(&self, state: &mut State) {
+        static DISABLE_EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disable = *DISABLE_EMPTY.get_or_init(||
+            std::env::var("DS_NATIVE_GFX12_DISABLE_EMPTY_CB").as_deref() == Ok("1"));
+        self.bind_with_colour_policy(state, disable);
+    }
+
+    fn bind_with_colour_policy(&self, state: &mut State, disable_empty: bool) {
         // GFX12 combines the pixel NUM_INTERP and the primitive shader's
         // VS_EXPORT_COUNT here. A one-interpolant fixture is not a draw ABI.
         let interpolants = state.regs[&0xb0c4];
@@ -1072,6 +1079,14 @@ impl BringupBindings {
         // depth-only draws and draws whose colour storage is quarantined.
         state.set(0x28654, &[self.exports]);
         state.set(0x28850, &[self.target_mask & writable, self.shader_mask]);
+        // A quarantined last attachment leaves no colour buffer. Match the
+        // no-attachment state without changing ROP3 or special resolve modes.
+        if disable_empty && writable == 0
+            && let Some(control) = state.regs.get_mut(&0x28858)
+            && *control & 0x70 == 0x10
+        {
+            *control &= !0x70;
+        }
     }
 }
 
@@ -1247,6 +1262,35 @@ mod tests {
             assert_eq!(template.state.regs[&(0x28760 + 4 * slot)], 0x0151_0151);
         }
         assert_eq!(template.state.regs[&0x28784], 0);
+    }
+
+    #[test]
+    fn empty_colour_control_only_changes_normal_mode_without_backing() {
+        let mut bindings = BringupBindings {
+            colours: [None; 8], target_mask: 15, shader_mask: 15, exports: 4,
+            instances: 1, index: None, indirect: None, param_exports: 0,
+        };
+        let bind = |b: &BringupBindings, control, enabled| {
+            let mut state = State::default();
+            state.set(0xb0c4, &[0]);
+            state.set(0x28858, &[control]);
+            b.bind_with_colour_policy(&mut state, enabled);
+            state.regs
+        };
+        let mut expected = bind(&bindings, 0xcc0010, false);
+        assert_eq!(expected[&0x28850], 0);
+        assert_eq!(expected[&0x28854], 15);
+        assert_eq!(expected[&0x28654], 4);
+        assert_eq!(expected.insert(0x28858, 0xcc0000), Some(0xcc0010));
+        assert_eq!(bind(&bindings, 0xcc0010, true), expected);
+        for control in [0xcc0000, 0xcc0020, 0xcc0030] {
+            assert_eq!(bind(&bindings, control, true), bind(&bindings, control, false));
+        }
+        bindings.colours[3] = Some(ColorTarget {
+            va: 0x4000_0000, width: 64, height: 64, layout: ColorLayout::Linear,
+        });
+        // Slot 3 exists even though the target mask selects only slot 0.
+        assert_eq!(bind(&bindings, 0xcc0010, true), bind(&bindings, 0xcc0010, false));
     }
 
     #[test]
