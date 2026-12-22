@@ -871,7 +871,7 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
 /// and sample-A normalization is off. Do not share it with graphics,
 /// host-patched, or host-image-table preparation modes.
 pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
-    class_of(&program.code, &program.plan, program.launch.host, proof)
+    class_of(&program.code, &program.plan, program.launch.host, proof, false)
 }
 
 /// A graphics stage's code and analysis, owned, for `GraphicsClassPlan::class`: what
@@ -888,12 +888,18 @@ impl GraphicsClassPlan {
     /// `prepare_graphics` the same descriptor uses, so the same program (the rest of its
     /// input is the code, launch and guest registers).
     pub fn class(&self, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
-        class_of(&self.code, &self.plan, self.host, proof)
+        class_of(&self.code, &self.plan, self.host, proof, false)
+    }
+
+    /// The class of `prepare_graphics_host_images` (descriptor uses through a host image
+    /// table): with it the table program is the same, its views aside.
+    pub fn host_image_class(&self, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
+        class_of(&self.code, &self.plan, self.host, proof, true)
     }
 }
 
-fn class_of(code: &[Inst], plan: &analysis::Plan, host: NativeGfx, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
-    let uses = descriptor_uses(code, plan, proof, host, false)?;
+fn class_of(code: &[Inst], plan: &analysis::Plan, host: NativeGfx, proof: &DescriptorSnapshots<'_>, host_images: bool) -> Result<Vec<u32>, Refusal> {
+    let uses = descriptor_uses(code, plan, proof, host, host_images)?;
     let mut class = Vec::with_capacity(8 + uses.buffers.len() * 3 + uses.samplers.len() * 2 + uses.images.len() * 4);
     let count = |n: usize| u32::try_from(n).map_err(|_| Refusal("descriptor use count exceeds class encoding".into()));
     // Encode option presence and the complete per-use rewrite parameters, with

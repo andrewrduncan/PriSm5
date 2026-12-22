@@ -1278,9 +1278,30 @@ s_endpgm
         let class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && !crate::watchdog::diag_off("es-class"))
             .then(|| plan.classes.class(&DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() }).ok())
             .flatten();
-        let key: StageKey = match class {
-            Some(class) => (stage as u8 | 0x80, code_base, rsrc1, rsrc2, wave, owned_colour_input, vec![Some(class)], key_regs),
-            None => (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs),
+        // Off by default: with 2D-array pixel inputs admitted, the gfx1201 graphics ring stops in
+        // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
+        // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
+        static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
+        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() != Ok("0"));
+        let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && images.iter().flatten().count() == 1
+            && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
+            && resources.iter().all(|resource| !resource.written)
+            && gfx12_access_checked && plan.samples_only_arrays;
+        // A GFX12 pixel stage likewise (R2 06:06: refusals by class too, MEM 06:05: PS
+        // 309730800 and 30cf03f00 re-prepared ~9 ms per draw, then skipped): its in-place
+        // preparation reads descriptors only through the plain class, its image-table one
+        // through the host-image class, and the table's views are rebuilt from this draw's
+        // descriptors on a hit. A refused class keeps what the fallback below branches on.
+        // (PS storage keeps the word key: its storage range is this draw's descriptor.)
+        let ps_class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel) && storage.is_none() && !crate::watchdog::diag_off("ps-class"))
+            .then(|| {
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                ps_class_key(plan.classes.class(&snap).map_err(|e| e.0), plan.classes.host_image_class(&snap).map_err(|e| e.0), sampled_array_input, table_entry)
+            });
+        let key: StageKey = match (class, ps_class) {
+            (Some(class), _) | (None, Some(class)) => (stage as u8 | 0x80, code_base, rsrc1, rsrc2, wave, owned_colour_input, vec![Some(class)], key_regs),
+            (None, None) => (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs),
         };
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
@@ -1292,7 +1313,14 @@ s_endpgm
         let es = matches!(stage, GraphicsStage::Primitive);
         if let Some(v) = cache.lock().unwrap().get(&key) {
             super::time(if es { "draw: ES placed hit" } else { "draw: PS placed hit" }, Duration::ZERO);
-            return v.clone().map(|s| (stage_writes, s));
+            return v.clone().map(|mut s| {
+                // (Keyed by class: the table's views are this draw's.)
+                if key.0 & 0x80 != 0 && let Some(table) = &mut s.table {
+                    table.views = images.iter().enumerate()
+                        .filter_map(|(i, w)| w.map(|w| (i, w, resources[i].kind == ResKind::Image && resources[i].written))).collect();
+                }
+                (stage_writes, s)
+            });
         }
         let t_miss = Instant::now();
         note_stage_miss(&key, resources);
@@ -1438,6 +1466,30 @@ fn cb_format_bytes(format: u32) -> Option<u64> {
 /// Whether a write of `[start, end)` reaches a private colour target of `size` bytes at `base`.
 fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
     start < base.saturating_add(size) && base < end
+}
+
+/// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only
+/// what the image-table fallback branches on (its text's kind), then its host-image class or
+/// that it is refused, and whether a sampled array admits the fallback and the table can be
+/// entered (`table_entry`: from the T# words and the PS input registers).
+fn ps_class_key(in_place: Result<Vec<u32>, String>, table: Result<Vec<u32>, String>, sampled_array_input: bool, table_entry: bool) -> Vec<u32> {
+    let mut key = vec![u32::from(sampled_array_input), u32::from(table_entry)];
+    match in_place {
+        Ok(class) => {
+            key.extend([0, class.len() as u32]);
+            key.extend(class);
+        }
+        Err(why) => key.extend([1, if why.contains("nontrivial host image layout") { 1 }
+            else if why.contains("is not converted for Gfx12") { 2 } else { 3 }]),
+    }
+    match table {
+        Ok(class) => {
+            key.extend([0, class.len() as u32]);
+            key.extend(class);
+        }
+        Err(_) => key.push(1),
+    }
+    key
 }
 
 /// Counts what changed in a placed-stage key that missed, against the last key of the same
@@ -2094,6 +2146,26 @@ mod stage_plan_tests {
         build(&mut a);
         a.end();
         StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    /// R2 06:06: a GFX12 pixel stage's refusal is cached by class. Two refusals of the same kind
+    /// (texts naming other addresses) share a key; a kind the fallback branches on differently,
+    /// another class, or the sampled-array switch does not.
+    #[test]
+    fn a_pixel_class_key_keeps_only_what_the_fallback_branches_on() {
+        let layout = |va: u32| Err::<Vec<u32>, _>(format!("0x{va:x}: T# requires a nontrivial host image layout (type 9 sw 24 read)"));
+        let table = || Ok::<_, String>(vec![1, 2, 3]);
+        assert_eq!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x78), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false),
+            ps_class_key(Err("T# type 13 with dimension 5 is not converted for Gfx12".into()), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(Err("other".into()), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), Err("refused".into()), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), Ok(vec![1, 2, 4]), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), table(), true, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), table(), false, true), "table entry");
+        assert_ne!(ps_class_key(Ok(vec![5]), table(), false, false), ps_class_key(Ok(vec![6]), table(), false, false));
+        // (A class and a refusal never share a key: [0, len, ..] against [1, kind].)
+        assert_ne!(ps_class_key(Ok(vec![1]), table(), false, false), ps_class_key(Err("x".into()), table(), false, false));
     }
 
     #[test]
