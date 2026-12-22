@@ -388,6 +388,36 @@ pub static FAST_CLEARS_LAYERED: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Of those, with the mip tail from a view of the tail block (`tune block_tails`).
 pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Block copies that copied (not placed), by destination texture: (base, width, height, format)
+/// -> (copies, texels copied). In the status line, the largest first (GR's 1.7 ms a flip of
+/// `sync_block_textures`, NATIVEC 2026-12-22).
+static BLOCK_COPY_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+/// Overwritten images reloaded in the command stream (`reload_on_gpu`), by image: (base, width,
+/// height, format) -> (reloads, guest bytes). In the status line beside `BLOCK_COPY_BY`.
+static GPU_RELOAD_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+
+/// The status line's part for `BLOCK_COPY_BY`: the eight textures copied into most, by texels.
+fn block_copy_line() -> String {
+    let g = BLOCK_COPY_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
+    let refused = super::images::PLACE_REFUSED.lock();
+    let r: Vec<String> = refused.iter().flatten().map(|((b, w, h), c)| format!("{b:#x} {w}x{h} [moved {}, texture {}, other thread {}]", c[0], c[1], c[2])).collect();
+    let stale = super::images::TWIN_READ_CPU_BYTES.load(Ordering::Relaxed);
+    format!("    block copies that copied, by texture (most texels first): {}; views not placed at a store: {}; reads through a twin while the named texture held the CPU's bytes: {stale}\n", parts.join(", "), r.join(", "))
+}
+
+/// The status line's part for `GPU_RELOAD_BY`: the eight images reloaded most, by bytes.
+fn gpu_reload_line() -> String {
+    let g = GPU_RELOAD_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB){}", t >> 20, super::images::overwritten_by(*b))).collect();
+    format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
+}
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Storage images bound one view per mip level (image_store_mip /
@@ -1188,6 +1218,58 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
 pub(crate) struct QuietTicket {
     generation: u64,
     seq: Option<u64>,
+}
+
+/// Whether work recorded on another executor (`rec`: its `open_gen.shared`, passed by the one that
+/// records it, `sync_block_textures`) when `t` was
+/// taken is ordered before what this thread records from now on, without waiting for it to
+/// finish: that executor's batch holding it was queued (its `open_gen` moved past `t`: queued
+/// batches take their sequence, and are submitted, in order), every batch goes to the one
+/// queue (no compute queue), and each batch begins with a barrier after all earlier work
+/// (`tune skip_barriers` 64 clear). This thread's open batch is queued later, so it follows.
+pub(crate) fn copy_pushed(t: &QuietTicket, rec: Option<&std::sync::Arc<AtomicU64>>) -> bool {
+    pushed_past(t.generation, rec.map(|g| g.load(Ordering::SeqCst)), hal::timelines().compute.is_some(), super::tune::skip_barriers() & 64 != 0)
+}
+
+fn pushed_past(ticket: u64, open: Option<u64>, compute_queue: bool, no_lead_barrier: bool) -> bool {
+    !compute_queue && !no_lead_barrier && open.is_some_and(|g| g >= ticket)
+}
+
+#[cfg(test)]
+mod copy_pushed_tests {
+    use super::*;
+
+    /// R3's F1: one thread records for two executors in turn. The copy belongs to the one that
+    /// records it, so it counts as pushed only once that executor's batch is queued, whatever
+    /// the other did since.
+    #[test]
+    fn two_executors_on_one_thread() {
+        let compute = OpenGen::new();
+        let gfx = OpenGen::new();
+        compute.open();
+        gfx.open();
+        let ticket = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let pushed = |rec: &OpenGen| pushed_past(ticket, Some(rec.shared.load(Ordering::SeqCst)), false, false);
+        // Graphics' batch is queued; the copy, on compute's open batch, is not.
+        gfx.none_left();
+        assert!(pushed(&gfx), "what the thread-local named: wrongly pushed");
+        assert!(!pushed(&compute));
+        compute.none_left();
+        assert!(pushed(&compute));
+    }
+
+    #[test]
+    fn queued_on_one_queue_only() {
+        // Still recording the batch that holds the copy (opened before the ticket).
+        assert!(!pushed_past(10, Some(7), false, false));
+        // Queued and not recording (MAX), or recording a later batch.
+        assert!(pushed_past(10, Some(u64::MAX), false, false));
+        assert!(pushed_past(10, Some(12), false, false));
+        // Another queue, no leading barrier, or no executor known: wait for it as before.
+        assert!(!pushed_past(10, Some(u64::MAX), true, false));
+        assert!(!pushed_past(10, Some(u64::MAX), false, true));
+        assert!(!pushed_past(10, None, false, false));
+    }
 }
 
 pub(crate) fn quiet_ticket() -> QuietTicket {
@@ -21700,6 +21782,17 @@ impl Exec {
             2 => self.flush_for("image reload"),
             _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for r in &list {
+                if let Some(k) = keys.iter().find(|k| k.base == r.base) {
+                    let e = m.entry((k.base, k.width, k.height, k.format)).or_default();
+                    e.0 += 1;
+                    e.1 += r.size;
+                }
+            }
+        }
         super::images::with(|im| im.reloaded_on_gpu(keys));
         true
     }
@@ -21779,7 +21872,9 @@ impl Exec {
             }
             return;
         }
-        let copies = super::images::with(|im| im.take_block_copies(keys));
+        // (Credited to this executor, the one that records them: R3's F1, a thread recording for two.)
+        let rec = self.open_gen.shared.clone();
+        let copies = super::images::with(|im| im.take_block_copies(keys, rec));
         if !copies.is_empty() {
             self.xq_image_work();
         }
@@ -21820,6 +21915,13 @@ impl Exec {
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
+            if !b.placed && (!b.mips.is_empty() || b.tail.is_some()) {
+                let texels: u64 = b.mips.iter().map(|&l| ((b.width >> l).max(1) * b.scale) as u64 * ((b.height >> l).max(1) * b.scale) as u64 * b.layers as u64).sum();
+                let mut g = BLOCK_COPY_BY.lock();
+                let e = g.get_or_insert_with(HashMap::new).entry((b.key.base, b.key.width, b.key.height, b.key.format)).or_default();
+                e.0 += 1;
+                e.1 += texels;
+            }
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
@@ -29016,6 +29118,8 @@ pub fn status() -> String {
             MIP_VIEW_BINDINGS.load(Ordering::Relaxed),
             draw::ATTACHLESS.load(Ordering::Relaxed)
         )
+        + &block_copy_line()
+        + &gpu_reload_line()
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
@@ -29288,5 +29392,44 @@ mod open_gen_tests {
         assert!(!may_destroy(&e, bury()), "the outer draw goes on");
         e.work_ends(outer, true);
         assert!(may_destroy(&e, bury()));
+    }
+}
+
+#[cfg(test)]
+mod block_copy_line_tests {
+    use super::*;
+
+    #[test]
+    fn largest_texel_count_first() {
+        *BLOCK_COPY_BY.lock() = None;
+        assert_eq!(block_copy_line(), "");
+        {
+            let mut g = BLOCK_COPY_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 2048, 2048, hal::Format::BC7_UNORM_BLOCK), (3, 3 * 512 * 512));
+            m.insert((0x2000, 11440, 11440, hal::Format::BC3_UNORM_BLOCK), (1, 2860 * 2860 * 16));
+        }
+        let l = block_copy_line();
+        let a = l.find("0x2000").unwrap();
+        let b = l.find("0x1000").unwrap();
+        assert!(a < b, "{l}");
+        assert!(l.contains("0x1000 2048x2048 BC7_UNORM_BLOCK 3 copies (0 Mtexels)"), "{l}");
+        *BLOCK_COPY_BY.lock() = None;
+    }
+
+    #[test]
+    fn reloads_most_bytes_first() {
+        *GPU_RELOAD_BY.lock() = None;
+        assert_eq!(gpu_reload_line(), "");
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 1920, 1080, hal::Format::R8G8B8A8_UNORM), (10, 10 << 20));
+            m.insert((0x2000, 3840, 2160, hal::Format::R16G16B16A16_SFLOAT), (2, 128 << 20));
+        }
+        let l = gpu_reload_line();
+        assert!(l.find("0x2000").unwrap() < l.find("0x1000").unwrap(), "{l}");
+        assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
+        *GPU_RELOAD_BY.lock() = None;
     }
 }
