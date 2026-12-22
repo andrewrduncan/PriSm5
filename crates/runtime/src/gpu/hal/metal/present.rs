@@ -631,13 +631,27 @@ fn reencode(format: Format) -> bool {
     is_srgb(format) && pixel_format(format).is_some()
 }
 
-/// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020.
-pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool) {
+/// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020; `swap_rb`:
+/// red and blue shown from each other's channel (the display buffer's channel order,
+/// `gpu::present::swapped_order`).
+pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool, swap_rb: bool) {
     let Some(layer) = target() else { return };
     // SAFETY: the core keeps the display buffer's image alive while it is shown.
     let Some(tex) = (unsafe { image_object(image) }) else {
         STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
         return;
+    };
+    let swapped;
+    let tex = if swap_rb {
+        match swapped_view(&tex) {
+            Some(v) => {
+                swapped = v;
+                &swapped
+            }
+            None => tex,
+        }
+    } else {
+        tex
     };
     let srgb = reencode(format);
     // Frame generation (`gpu::framegen`): the frame interpolated from the last one and this one
@@ -647,6 +661,31 @@ pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool)
         crate::gpu::framegen::present(image, |t| show(layer, t, srgb, false, None));
     }
     show(layer, tex, srgb, hdr, None);
+}
+
+/// A view of `tex` with red and blue traded (kept per texture: one per display buffer).
+fn swapped_view(tex: &ProtocolObject<dyn MTLTexture>) -> Option<Mtl<dyn MTLTexture>> {
+    use objc2_foundation::NSRange;
+    use objc2_metal::{MTLTextureSwizzle as S, MTLTextureSwizzleChannels};
+    struct View(Mtl<dyn MTLTexture>);
+    // SAFETY: Metal textures may be used from any thread.
+    unsafe impl Send for View {}
+    static VIEWS: parking_lot::Mutex<Vec<(usize, View)>> = parking_lot::Mutex::new(Vec::new());
+    let key = tex as *const _ as *const () as usize;
+    let mut views = VIEWS.lock();
+    if let Some((_, v)) = views.iter().find(|(k, _)| *k == key) {
+        return Some(v.0.clone());
+    }
+    let sw = MTLTextureSwizzleChannels { red: S::Blue, green: S::Green, blue: S::Red, alpha: S::Alpha };
+    let v = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(tex.pixelFormat(), tex.textureType(), NSRange::new(0, 1), NSRange::new(0, 1), sw) }?;
+    resident_add(v.as_ref());
+    // (Display buffers are few; a texture gone and its address reused would find a stale view,
+    // so the list is bounded and the oldest dropped.)
+    if views.len() >= 16 {
+        views.remove(0);
+    }
+    views.push((key, View(v.clone())));
+    Some(v)
 }
 
 /// Shows RGBA8 `data` (`width`x`height`).

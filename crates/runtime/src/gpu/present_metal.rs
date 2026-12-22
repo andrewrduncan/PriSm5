@@ -11,8 +11,8 @@ pub fn ready() -> bool {
 
 /// Shows `image` (`format`, `width`x`height`), the display buffer at guest `_buffer`; `hdr`:
 /// PQ-encoded BT.2020.
-pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, _buffer: u64) {
-    hal::metal::present::image(image, format, width, height, hdr);
+pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, _buffer: u64, swap_rb: bool) {
+    hal::metal::present::image(image, format, width, height, hdr, swap_rb);
 }
 
 /// Shows RGBA8 `data` (`width`x`height`).
