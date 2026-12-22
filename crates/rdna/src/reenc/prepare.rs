@@ -956,10 +956,11 @@ mod tests {
     fn a_gfx12_primitive_class_ignores_buffer_addresses_but_not_formats() {
         use crate::asm::{Asm, Src::I};
         let mut a = Asm::new();
-        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.mubuf("buffer_load_format_x", 1, 0, 8, I(0), 0, false, true);
         a.end();
         let words = a.words();
-        let launch = GraphicsLaunch { code_base: 0x10000, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        // (NGG user data starts at s8: the V# in s[8:11] is launch data.)
+        let launch = GraphicsLaunch { code_base: 0x10000, rsrc1: 0, rsrc2: 0x10, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
         let plan = GraphicsPlan::new(&words, launch).unwrap();
         let classes = plan.class_plan();
         let n = plan.resources().resources.len();
