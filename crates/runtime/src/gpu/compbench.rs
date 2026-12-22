@@ -229,7 +229,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
                 };
                 if norm(&g) == actual {
                     var_equal[1] += 1;
-                } else if super::shaders::guess_dim_variants(&g, if super::shaders::dim_by_instructions() { let (a, b) = super::shaders::d2_resources(&insts, &plan); a | b } else { 0 }).iter().any(|v| norm(v) == actual) {
+                } else if super::shaders::guess_dim_variants(&g, { let (a, b) = super::shaders::d2_resources(&insts, &plan); a | b }).iter().any(|v| norm(v) == actual) {
                     var_equal[0] += 1;
                 } else if g.resources.len() == actual.resources.len() {
                     // Upper bounds: the guess with every image's dimension as learned, then also
@@ -531,11 +531,9 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             let mut specs = vec![spec];
             if engine {
                 // (2D arrays the dispatches key by their instructions are not flipped to 2D.)
-                let keyed2d = if super::shaders::dim_by_instructions() {
+                let keyed2d = {
                     let (a, b) = super::shaders::d2_resources(&insts, &plan);
                     a | b
-                } else {
-                    0
                 };
                 specs.extend(super::shaders::guess_dim_variants(&specs[0], keyed2d));
                 variants += specs.len() as u64 - 1;
