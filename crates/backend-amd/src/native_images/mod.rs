@@ -224,6 +224,20 @@ impl SharedBytes {
     }
 }
 
+/// "native linear format N": the guest format the shadow has no host format for, named in
+/// the skip table (one leaked string per format).
+fn unmapped_format(guest: u16) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(u16, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap();
+    if let Some(&(_, name)) = names.iter().find(|(g, _)| *g == guest) {
+        return name;
+    }
+    let label = rdna::format::gfx10(guest).map_or("unknown", |f| f.name);
+    let name: &'static str = Box::leak(format!("native linear format {guest} ({label})").into_boxed_str());
+    names.push((guest, name));
+    name
+}
+
 fn host_format(guest: u16) -> Option<HostImageFormat> {
     use HostImageFormat::*;
     Some(match guest {
@@ -246,6 +260,19 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
         71 => Rgba16Float,
         77 => Rgba32Float,
         130 => Rgba8Srgb,
+        2 => R8Snorm,
+        15 => Rg8Snorm,
+        23 => Rg16Unorm,
+        24 => Rg16Snorm,
+        27 => Rg16Uint,
+        44 => Rgb10A2Unorm,
+        50 => A2Bgr10Unorm,
+        57 => Rgba8Snorm,
+        65 => Rgba16Unorm,
+        66 => Rgba16Snorm,
+        69 => Rgba16Uint,
+        128 => R8Srgb,
+        129 => Rg8Srgb,
         _ => return None,
     })
 }
@@ -282,7 +309,7 @@ impl LinearImagePlan {
         let bc = Bc::of(texture.format());
         let format = match bc {
             Some(bc) => bc.host_format(texture.format()),
-            None => host_format(texture.format()).ok_or("native linear format")?,
+            None => host_format(texture.format()).ok_or_else(|| unmapped_format(texture.format()))?,
         };
         let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
         let (width, height) = texture.dimensions();
@@ -612,6 +639,28 @@ mod tests {
     use super::*;
 
     const SW9_R16: [u32; 8] = [0x3092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+
+    #[test]
+    fn shadow_formats_are_the_shims_and_keep_the_guest_element_size() {
+        let mut mapped = 0;
+        for guest in 1..=255u16 {
+            let Some(host) = host_format(guest) else {
+                assert!(unmapped_format(guest).starts_with(&format!("native linear format {guest} (")));
+                continue;
+            };
+            mapped += 1;
+            // The T# shim converts the same guest format to the same host number.
+            let mut words = SW9_R16;
+            words[1] = (words[1] & !(0x1ff << 20)) | u32::from(guest) << 20;
+            let shim = rdna::reenc::gfx11_host_tsharp(&words).expect("the shim converts every shadow format");
+            assert_eq!((shim[1] >> 20) & 0x1ff, host as u32, "guest format {guest}");
+            // A linear shadow copies elements: the sizes must agree.
+            assert_eq!(host.texel_bytes(), u64::from(rdna::format::gfx10(guest).unwrap().bytes()), "guest format {guest}");
+        }
+        assert_eq!(mapped, 32);
+        assert!(std::ptr::eq(unmapped_format(181), unmapped_format(181)), "one string per format");
+        assert_eq!(unmapped_format(181), "native linear format 181 (BC7_UNORM)");
+    }
 
     #[test]
     fn sw9_r16_round_trip_preserves_guest_padding() {
