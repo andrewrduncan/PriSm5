@@ -175,12 +175,62 @@ fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
     assert!(!w.valid(&w.range, 1, 35, Some(27)));
 }
 
+// Residency follows actual submissions, independently of the content
+// check (STALE is u64::MAX) and of CPU-side lookups by refused draws.
+// A submission in generation g protects the image through the boundary
+// at g+1. Two further idle flips are enough to release it at g+3.
+const IDLE_FLIPS: u64 = 2;
+
+#[derive(Default)]
+struct ImageUses(HashMap<u64, u64>);
+
+impl ImageUses {
+    fn submit(&mut self, va: u64, generation: u64) {
+        self.0.insert(va, generation);
+    }
+
+    fn expire(&mut self, generation: u64) {
+        self.0.retain(|_, last| generation.saturating_sub(*last) <= IDLE_FLIPS);
+    }
+
+    // A pending or retiring list, another lookup, or a failed publication
+    // owns a separate Arc. All must keep the cache binding too.
+    fn idle<T>(&self, va: u64, image: &Arc<T>, owners: usize) -> bool {
+        !self.0.contains_key(&va) && Arc::strong_count(image) == owners
+    }
+}
+
+#[test]
+fn submitted_image_outlives_unused_decode_even_when_stale() {
+    let mut uses = ImageUses::default();
+    let decode = Arc::new(1);
+    let output = Arc::new(2);
+    uses.submit(2, 10);
+    uses.expire(11);
+    assert!(uses.idle(1, &decode, 1), "a refused draw did not use the decode");
+    assert!(!uses.idle(2, &output, 1));
+    uses.submit(2, 11);
+    uses.expire(13);
+    assert!(!uses.idle(2, &output, 1));
+    uses.expire(14);
+    let pending = output.clone();
+    assert!(!uses.idle(2, &output, 1));
+    let dirty = output.clone();
+    assert!(!uses.idle(2, &output, 2), "do not publish across pending use");
+    drop(pending);
+    assert!(uses.idle(2, &output, 2), "cache + dirty may publish");
+    assert!(!uses.idle(2, &output, 1), "failed publication keeps ownership");
+    drop(dirty);
+    assert!(uses.idle(2, &output, 1));
+}
+
 #[derive(Default)]
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
     /// Per exact T#: its shadow, the guest bytes' hash it was uploaded from, and the flip it
     /// was last checked in (checked again once per flip).
     images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
+    uses: ImageUses,
     notes: WriteNotes,
     watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
@@ -864,7 +914,7 @@ impl NativeBackend {
         }
     }
 
-    /// A flip: shadows older than the previous flip leave the cache (in-flight users keep them).
+    /// A flip: release unused shadows once their users and dirty writes retire.
     ///
     /// Written shadows go back into the guest's bytes lazily (unless
     /// DS_NATIVE_SHADOW_WRITEBACK=1, every flip): when another view's shadow reads their range,
@@ -877,21 +927,25 @@ impl NativeBackend {
         let flush = {
             let mut t = self.table.lock().unwrap();
             t.generation += 1;
-            // (Views unused for a few flips leave; their in-flight users keep them alive.)
-            let keep_from = t.generation.saturating_sub(4);
-            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
+            let generation = t.generation;
+            t.uses.expire(generation);
             let images = if every_flip {
                 std::mem::take(&mut t.dirty).into_values().collect()
             } else {
-                let mut out = Vec::new();
-                for image in leaving {
+                // A replaced entry can still be dirty without being in
+                // images. Count only the exact cached Arc and dirty owner.
+                let mut leaving = Vec::new();
+                for (image, ..) in t.images.values() {
                     let base = image.guest_range().start;
-                    if t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, &image)) {
-                        t.dirty.remove(&base);
-                        out.push(image);
+                    if t.uses.idle(image.host_va(), image, 2)
+                        && t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, image))
+                    {
+                        leaving.push(base);
                     }
                 }
-                out
+                leaving.extend(t.dirty.iter().filter_map(|(&base, image)|
+                    t.uses.idle(image.host_va(), image, 1).then_some(base)));
+                leaving.into_iter().filter_map(|base| t.dirty.remove(&base)).collect()
             };
             Self::start_writing(&mut t, images)
         };
@@ -900,12 +954,30 @@ impl NativeBackend {
         self.finish_writing(flush, if every_flip { "retile: flip" } else { "retile: eviction" });
         FOR_CPU.with(|f| f.set(false));
         let mut t = self.table.lock().unwrap();
-        let keep_from = t.generation.saturating_sub(4);
-        t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
-        let TableState { images, watches, .. } = &mut *t;
+        // Recheck after the unlocked publication: another list could
+        // have acquired or submitted an image in the meantime.
+        let TableState { images, watches, uses, .. } = &mut *t;
+        let mut released = Vec::new();
+        images.retain(|_, (image, ..)| {
+            if !uses.idle(image.host_va(), image, 1) { return true; }
+            released.push(image.clone());
+            false
+        });
         watches.retain(|key, _| images.contains_key(key));
+        let bytes: u64 = released.iter().map(|image| image.allocation_size()).sum();
+        let count = released.len();
         if t.tables.len() > 4096 {
             t.tables.clear();
+        }
+        drop(t);
+        // BO destruction can enter the kernel. Do it outside the table lock.
+        if count != 0 {
+            let start = Instant::now();
+            drop(released);
+            super::time("shadow: idle eviction", start.elapsed());
+            if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+                eprintln!("native idle eviction: {count} images, {bytes} bytes");
+            }
         }
     }
 
@@ -2048,7 +2120,15 @@ impl NativeBackend {
             t.writers.extend(writes.into_iter().map(|(a, b)| (a, b, ticket)));
         }
         match ticket {
-            Some(ticket) if !keeps.is_empty() => t.retiring.push((ticket, keeps)),
+            Some(ticket) if !keeps.is_empty() => {
+                let generation = t.generation;
+                for keep in &keeps {
+                    if let Keep::Image(image, _) = keep {
+                        t.uses.submit(image.host_va(), generation);
+                    }
+                }
+                t.retiring.push((ticket, keeps));
+            }
             Some(_) => {}
             // (A failed submission's work may still run: never free what it may use.)
             None => std::mem::forget(keeps),
