@@ -374,11 +374,47 @@ fn note_ps_storage_writes(views: &[(usize, [u32; 8], bool)]) {
     }
 }
 
+fn ps_storage_enabled() -> bool {
+    static PS_STORAGE: OnceLock<bool> = OnceLock::new();
+    *PS_STORAGE.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_STORAGE").as_deref() == Ok("1"))
+}
+
+// A storage draw needs both stages' reads for the array alias check. Plain
+// S_LOADs go through descriptor_snapshot. Immediate S_BUFFER_LOADs use the
+// same closed V# ranges as vector reads, provided the full load fits.
+fn storage_draw_loads(plan: &rdna::analysis::Plan, code: &[rdna::Inst], ends: &mut [u64])
+    -> Option<Vec<super::ScalarLoad>>
+{
+    let mut loads = Vec::new();
+    for i in code.iter().filter(|i| i.enc == rdna::Enc::Smem) {
+        let bytes = match i.base_name()? {
+            "s_buffer_load_dword" => 4,
+            "s_buffer_load_dwordx2" => 8,
+            "s_buffer_load_dwordx4" => 16,
+            "s_buffer_load_dwordx8" => 32,
+            "s_buffer_load_dwordx16" => 64,
+            _ => {
+                loads.push(super::plain_scalar_load(i, plan).ok()?.clone());
+                continue;
+            }
+        };
+        let offset = u64::try_from(i.smem_offset()).ok()?;
+        if offset % 4 != 0 || i.smem_soffset() != rdna::OP_NULL || rdna::bits(i.w0, 13, 5) != 0 {
+            return None;
+        }
+        let &(slot, _) = plan.inst_res.get(&i.pc)?;
+        if plan.resources.get(slot)?.kind != ResKind::Buffer { return None; }
+        let end = ends.get_mut(slot)?;
+        *end = (*end).max(offset + bytes);
+    }
+    Some(loads)
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
     resources: Vec<rdna::analysis::Resource>,
-    /// Its scalar loads, when every one has a known address (`scalar_read_uses`).
+    buffer_ends: Vec<u64>,
     scalar_loads: Option<Vec<super::ScalarLoad>>,
     pixel_writes_memory: bool,
     array_store: Option<usize>,
@@ -392,11 +428,39 @@ struct StagePlan {
 }
 
 impl StagePlan {
+    // Run before either stage cache. Even the [2, 2] colour-reader path
+    // must never supply a writable table proof from resource.written alone.
+    fn ps_storage(&self, descriptors: &[Option<Vec<u32>>], enabled: bool)
+        -> Result<Option<std::ops::Range<u64>>, String>
+    {
+        if !self.resources.iter().any(|r| r.written && matches!(r.kind, ResKind::Image | ResKind::ImageTable)) {
+            return Ok(None);
+        }
+        let allowed = enabled && self.resources.len() == descriptors.len()
+            && self.resources.iter().zip(descriptors).all(|(r, d)| !r.runtime && !r.picked && !r.open
+                && match r.kind {
+                    ResKind::Buffer | ResKind::Sampler => !r.written,
+                    ResKind::Image => r.written || d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9 && w[4] == 0),
+                    _ => false,
+                });
+        let surface = self.array_store.filter(|_| allowed).and_then(|slot|
+            ps_storage_surface(descriptors.get(slot)?.as_deref()?.try_into().ok()?));
+        surface.map(Some).ok_or_else(|| "GFX12 PS image write lacks storage admission".into())
+    }
+
     fn new(words: &[u32], launch: GraphicsLaunch) -> Result<Self, String> {
         let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
         let code = rdna::decode_words(words).map_err(|e| e.0)?;
+        let mut buffer_ends = Vec::new();
+        let scalar_loads = if launch.host == NativeGfx::Gfx12 && ps_storage_enabled() {
+            buffer_ends.resize(plan.resources().resources.len(), 0);
+            storage_draw_loads(plan.resources(), &code, &mut buffer_ends)
+        } else {
+            scalar_read_uses(plan.resources(), &code)
+        };
         Ok(Self {
-            scalar_loads: scalar_read_uses(plan.resources(), &code),
+            scalar_loads,
+            buffer_ends,
             pixel_writes_memory: plan.pixel_writes_memory(),
             array_store: ps_array_store(&code, plan.resources()),
             loads_memory: !plan.resources().loads.is_empty(),
@@ -1122,30 +1186,20 @@ s_endpgm
             }
         }
         let gfx12_access_checked = gfx12_access.is_some();
-        static PS_STORAGE: OnceLock<bool> = OnceLock::new();
-        let storage = if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
-            && gfx12_access_checked && plan.array_store.is_some()
-            && *PS_STORAGE.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_STORAGE").as_deref() == Ok("1"))
-            && gfx12_ps_table_entry([read(0x286cc), read(0x286d0)], wave, rsrc2)
-            && !crate::watchdog::diag_off("ps-table")
-            && resources.iter().zip(&descriptors).all(|(r, d)| !r.runtime && !r.picked && !r.open
-                && match r.kind {
-                    ResKind::Buffer | ResKind::Sampler => !r.written,
-                    ResKind::Image => r.written || d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9 && w[4] == 0),
-                    _ => false,
-                })
-        {
-            plan.array_store.and_then(|slot| ps_storage_surface(descriptors.get(slot)?.as_deref()?.try_into().ok()?))
+        let storage = if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel) {
+            plan.ps_storage(&descriptors, gfx12_access_checked && ps_storage_enabled()
+                && gfx12_ps_table_entry([read(0x286cc), read(0x286d0)], wave, rsrc2)
+                && !crate::watchdog::diag_off("ps-table"))?
         } else { None };
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                if (plan.pixel_writes_memory && storage.is_none()) || (!display && plan.loads_memory) {
+                if (plan.pixel_writes_memory && storage.is_none()) || (!display && plan.loads_memory && !ps_storage_enabled()) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
                 let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
                 reads.extend(scalar);
-                for (resource, words) in resources.iter().zip(&descriptors) {
+                for (slot, (resource, words)) in resources.iter().zip(&descriptors).enumerate() {
                     if storage.is_some() && resource.written {
                         // Table images have a separate writer ticket (Keep::Image).
                         // They are not direct guest writes or reads: adding either
@@ -1180,7 +1234,11 @@ s_endpgm
                         return Err("GFX12 draw needs a closed un-swizzled read-only V#".into());
                     }
                     let base = u64::from(*lo) | u64::from(hi & 0xffff) << 32;
-                    let len = u64::from(stride.max(1)) * u64::from(*records) + 15;
+                    let extent = u64::from(stride.max(1)) * u64::from(*records);
+                    if plan.buffer_ends.get(slot).is_some_and(|&end| end > extent) {
+                        return Err("GFX12 scalar buffer read exceeds its V#".into());
+                    }
+                    let len = extent + 15;
                     if base == 0 || *records == 0 || !self.queues.vm().gpu_live(base, len) {
                         return Err("GFX12 draw V# lies outside the live VM".into());
                     }
@@ -2084,6 +2142,24 @@ mod stage_plan_tests {
     }
 
     #[test]
+    fn owned_colour_input_cannot_bypass_ps_storage_admission() {
+        // 2D image_load s[0:7] followed by an array image_store s[8:15].
+        let words = [0xf000_0108, 4 << 8, 0xf020_0128, (2 << 16) | (4 << 8), 0xbf81_0000];
+        let launch = GraphicsLaunch { rsrc2: 16 << 1, ..launch() };
+        let plan = StagePlan::new(&words, launch).unwrap();
+        let input = vec![0x03815000, 0xc3800000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0, 0];
+        let output = vec![0x038d7000, 0xc1400000, 0x0167c27f, 0xd1b00204, 3, 0x00700000, 0, 0];
+        let mut views = [Some(input), Some(output)];
+        let entry = gfx12_ps_table_entry([2, 2], launch.wave, launch.rsrc2);
+        assert!(plan.ps_storage(&views, false).is_err());
+        assert_eq!(plan.ps_storage(&views, entry).unwrap().unwrap().start, 0x38d700000);
+        views[1].as_mut().unwrap()[3] |= 1 << 12;
+        assert!(plan.ps_storage(&views, entry).is_err());
+        views[1] = None;
+        assert!(plan.ps_storage(&views, entry).is_err());
+    }
+
+    #[test]
     fn ps_storage_requires_one_array_writer_and_a_full_typed_view() {
         // image_load + image_store through one s[0:7] array descriptor.
         let words = [0xf000_0128, 4 << 8, 0xf020_0128, 4 << 8, 0xbf81_0000];
@@ -2160,6 +2236,22 @@ mod stage_plan_tests {
         assert!(put_es_table(&mut ring.clone(), 5, Some(8), 4, 6, 0).is_err());
         assert!(put_es_table(&mut ring.clone(), 3, Some(4), 4, 6, 0).is_err());
         assert!(put_es_table(&mut ring.clone(), 3, Some(8), 4, 8, 0).is_err());
+    }
+
+    #[test]
+    fn storage_draw_tracks_plain_and_buffer_scalar_reads_separately() {
+        let check = |offset| {
+            // s_load_dword s8, s[4:5], 0x10; s_buffer_load_dwordx8 s[16:23], s[0:3], offset
+            let words = [0xf400_0202, 0xfa00_0010, 0xf42c_0400, offset, 0xbf81_0000];
+            let p = GraphicsPlan::new(&words, launch()).unwrap();
+            let code = rdna::decode_words(&words).unwrap();
+            let mut ends = [0];
+            let loads = storage_draw_loads(p.resources(), &code, &mut ends)?;
+            Some((loads.len(), ends[0]))
+        };
+        assert_eq!(check(0xfa00_0030), Some((1, 0x50)));
+        assert_eq!(check(0xfa00_0031), None);
+        assert_eq!(check(0x0c00_0030), None); // s6 offset
     }
 
     #[test]
