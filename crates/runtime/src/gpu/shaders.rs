@@ -7732,7 +7732,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
-                if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
+                // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
+                if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
                     let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
                     let (dim, class) = null_shape(plan_key, i, inst);
