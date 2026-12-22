@@ -636,3 +636,21 @@ lifetimes are kept for a write-watch check of the range's pages, with pages
 rewritten every frame left unwatched. The native arm64 fault watch
 (`platform/macos/write_watch.rs`) builds only with `metal-native` today. The
 switch stays off.
+
+Plan for the write-watch check (not started):
+1. Build the native watch in the default `metal` build, enabled only by a
+   switch, because `resident` changes texture tracking when `enabled()`.
+2. A kept copy arms its pages and stores their stamp before copying. A
+   lookup reuses it while every page is still armed at that stamp. This check
+   needs a lock-free path: `stamp()` takes the guest readers gate, the
+   residency arm guard and a global mutex on every call.
+3. GPU, CP, host and mapping writes do not fault. They drop kept copies at the
+   points that call `precache::invalidate`.
+4. Ranges whose stamp changes on consecutive frames get ordinary snapshots for
+   a while, as the `metal-native` texture path does. Its faults cost 10–14 ms
+   a flip on title threads.
+
+Expected: most of `snapshot_as`'s ~1.2 ms/flip on `gpu-gfx`, plus less GPU
+batch-slot waiting. This is not a halving. The censuses above put the large
+remaining shortcut opportunities at submission latency and GPU encoding, not
+at per-draw translation.
