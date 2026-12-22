@@ -1231,7 +1231,7 @@ impl App {
                 j.eta.left().map_or(String::new(), |t| format!(", about {} more", setup_core::shaders::duration_text(t))),
                 ASK_FOR.saturating_sub(asked.map_or(Duration::ZERO, |t| t.elapsed())).as_secs()
             ),
-            Some(g) => format!("{}{}", setup_core::shaders::stage_text(&g.stage), j.eta.left().map_or(String::new(), |t| format!(", about {} left", setup_core::shaders::duration_text(t)))),
+            Some(g) => format!("{}{}{}", g.why.as_deref().map_or(String::new(), |w| format!("{w}. ")), setup_core::shaders::stage_text(&g.stage), j.eta.left().map_or(String::new(), |t| format!(", about {} left", setup_core::shaders::duration_text(t)))),
             None => "Starting…".to_string(),
         };
         let title = format!("Preparing shaders for {}", j.title);

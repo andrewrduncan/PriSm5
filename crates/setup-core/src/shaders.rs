@@ -296,6 +296,9 @@ pub struct Progress {
     pub all: u64,
     /// The bar's measure (compile: code words, which track the time better than programs).
     pub measure: Option<(u64, u64)>,
+    /// Why the prepared shaders are made again (the runtime's `<progress>.why`: another driver,
+    /// another translator), for the card (R2 2026-12-22: an update's preparation is no surprise).
+    pub why: Option<String>,
 }
 
 impl Progress {
@@ -310,14 +313,15 @@ impl Progress {
 pub fn read_progress(paths: &Paths, title_id: &str) -> Option<Progress> {
     if cfg!(windows) {
         let ((done, all), measure) = parse_counts(&std::fs::read_to_string(windows_progress(paths)).ok()?)?;
-        return Some(Progress { stage: "compile".into(), step: 1, steps: 1, done, all, measure });
+        return Some(Progress { stage: "compile".into(), step: 1, steps: 1, done, all, measure, why: None });
     }
     let status = parse_status(&std::fs::read_to_string(root(paths, title_id).join("status.txt")).ok()?);
     let counts = status.progress.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_counts(&t));
     let ((done, all), measure) = counts.unwrap_or(((0, 0), None));
     // (The self-play's second line is its bar in steps: only the compile stage's is code words.)
     let measure = if status.stage == "compile" { measure } else { None };
-    Some(Progress { stage: status.stage, step: status.step, steps: status.steps, done, all, measure })
+    let why = status.progress.as_ref().and_then(|p| std::fs::read_to_string(p.with_extension("why")).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    Some(Progress { stage: status.stage, step: status.step, steps: status.steps, done, all, measure, why })
 }
 
 /// What a stage is called on the page.

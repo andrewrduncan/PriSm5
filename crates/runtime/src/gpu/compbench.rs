@@ -589,6 +589,13 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
             super::fixedva::NotPrepared::PlayFirst(_) => crate::prepplay::EXIT_NO_ADDRESSES,
         };
     }
+    // (Why the prepared shaders are made again, for the launcher's card: `<progress>.why`.)
+    if let Some(p) = progress {
+        let _ = match marker.and_then(again_why) {
+            Some(w) => std::fs::write(p.with_extension("why"), format!("{w}\n")),
+            None => std::fs::remove_file(p.with_extension("why")),
+        };
+    }
     if let Some(m) = marker.filter(|m| translator_changed(m)) {
         // (A first preparation finds an empty store: nothing to check, the cost is none.)
         crate::info!("precompile all: the store's pipelines are of another translator or unknown ({}): each held one is checked, the changed ones made again", m.display());
@@ -888,6 +895,23 @@ static OTHER_TRANSLATOR: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// after a translator change counted the stale ones as held and the game made them again at
 /// their first draws (ARCH-IR and R2 2026-12-22; the translation fingerprint, its check, is empty
 /// for games whose shader files the scan cannot read, GR and Wolverine among them).
+/// Why a preparation after a completed one makes shaders again, in the player's words: the
+/// graphics driver or card changed (its pipelines are all made again), or PriSm5's shader
+/// translator did (the changed ones are). None: neither, or no completed preparation.
+fn again_why(marker: &std::path::Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(marker).ok()?;
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).map(String::from);
+    let id = crate::gpu::hal::identity();
+    let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    if get("cache_uuid = ").is_some_and(|u| u != uuid) || get("driver = ").is_some_and(|d| d != id.driver.to_string()) {
+        return Some("The graphics driver changed, so its shaders are made again");
+    }
+    if get("translator = ").is_some_and(|t| t != rdna::SOURCE_HASH) {
+        return Some("PriSm5's shader translator changed: the changed shaders are made again");
+    }
+    None
+}
+
 pub fn translator_changed(marker: &std::path::Path) -> bool {
     let text = std::fs::read_to_string(marker).unwrap_or_default();
     let kept = text.lines().find_map(|l| l.strip_prefix("translator = ")).map(str::trim);
