@@ -1937,6 +1937,57 @@ fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
 /// Whether colour slot `n` is drawn to: written by the mask and given a format. A slot whose
 /// CB_COLORn_INFO.FORMAT is COLOR_INVALID (0) is off in the hardware, whatever its base, on
 /// both hosts (the gfx12 path counted such slots as "colour target has no backing").
+/// Every guest range a draw with these registers could write through its attachments (bound
+/// colour planes and their DCC, depth and stencil planes and their HTILE), generously for the
+/// metadata: none when a footprint is not known (CMASK, samples, an odd layout). For the
+/// open-list Load proof (DS_NATIVE_BATCH_LOAD_DRAWS): a Load disjoint from all of them, of a draw
+/// whose stages store nothing, cannot be changed by the draw.
+fn draw_attachment_spans(read: &dyn Fn(u32) -> u32) -> Option<Vec<std::ops::Range<u64>>> {
+    // (DCC keeps at most a byte for 256 bytes of data, HTILE a dword for 64 texels; both with
+    // margin, and a 64 KiB floor for alignment.)
+    let meta = |base: u64, data: u64, per: u64| base..base.saturating_add(data / per + (64 << 10));
+    let mut spans = Vec::new();
+    let mask = read(0x28238);
+    for slot in 0..8 {
+        let colour = color_regs(read, slot);
+        if !colour_slot_bound(mask, colour.info, slot) || colour.base == 0 {
+            continue;
+        }
+        let plain = crate::native_images::attachments::ColorRegs { info: colour.info & !(1 << 28), ..colour };
+        let plane = plain.footprints(None).ok()?.data.into_iter().next()?;
+        if colour.info & (1 << 28) != 0 {
+            spans.push(meta(colour.dcc_base, plane.end - plane.start, 64));
+        }
+        spans.push(plane);
+    }
+    let depth = depth_regs(read);
+    if depth.z_info & 3 != 0 || depth.stencil_info & 1 != 0 {
+        let plain = crate::native_images::attachments::DepthRegs { z_info: depth.z_info & !(1 << 29), ..depth };
+        let planes = plain.footprints(None).ok()?.data;
+        if depth.z_info & (1 << 29) != 0 {
+            let data: u64 = planes.iter().map(|p| p.end - p.start).sum();
+            spans.push(meta(depth.htile_base, data, 16));
+        }
+        spans.extend(planes);
+    }
+    Some(spans)
+}
+
+impl NativeBackend {
+    /// Whether the draw at `state` of the open `list` might write `range` (the open-list Load
+    /// proof, DS_NATIVE_BATCH_LOAD_DRAWS): yes when a stage stores, an attachment footprint is
+    /// unknown, or a footprint overlaps it.
+    pub(super) fn draw_load_hazard(&self, list: &WorkList, state: guest_gpu::worklist::StateId, range: super::GuestRange) -> bool {
+        let read = |a: u32| if (0x28000..0x29000).contains(&a) { list.register(state, Bank::Context, ((a - 0x28000) / 4) as usize) } else { 0 };
+        let sh = |i: usize| list.register(state, Bank::Shader, i);
+        if self.no_attachment_draw_writes(&sh, &read).is_none_or(|writes| !writes.is_empty()) {
+            return true;
+        }
+        let end = range.start.saturating_add(range.size);
+        draw_attachment_spans(&read).is_none_or(|spans| spans.iter().any(|s| s.start < end && range.start < s.end))
+    }
+}
+
 fn colour_slot_bound(mask: u32, info: u32, n: u32) -> bool {
     (mask >> (4 * n)) & 15 != 0 && (info >> 2) & 31 != 0
 }
@@ -2112,6 +2163,31 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    /// DS_NATIVE_BATCH_LOAD_DRAWS: a draw's attachment spans, its DCC generously, and none
+    /// for a footprint it cannot know (a CMASK fast clear).
+    #[test]
+    fn a_draw_may_write_its_planes_and_their_metadata_only() {
+        let regs = |info: u32| move |a: u32| match a {
+            0x28238 => 0xf,
+            0x28c60 => 0x1000000 >> 8,
+            0x28c70 => info,
+            0x28c94 => 0x3000000 >> 8,
+            0x28ec0 => (3839 << 14) | 2159,
+            0x28ee0 => 1 << 24,
+            _ => 0,
+        };
+        let plain = draw_attachment_spans(&regs(8 << 2)).unwrap();
+        assert_eq!(plain, [0x1000000..0x2fa4000]);
+        let dcc = draw_attachment_spans(&regs(8 << 2 | 1 << 28)).unwrap();
+        assert_eq!(dcc[0].start, 0x3000000);
+        assert!(dcc[0].end >= 0x3000000 + (0x2fa4000 - 0x1000000) / 256);
+        assert_eq!(dcc[1], 0x1000000..0x2fa4000);
+        assert_eq!(draw_attachment_spans(&regs(8 << 2 | 1 << 13)), None);
+        // A slot the mask leaves out writes nothing.
+        let masked = move |a: u32| if a == 0x28238 { 0 } else { regs(8 << 2)(a) };
+        assert_eq!(draw_attachment_spans(&masked).unwrap(), []);
+    }
 
     #[test]
     fn a_slot_without_a_format_is_not_drawn_to() {
