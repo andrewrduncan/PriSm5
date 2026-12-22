@@ -928,6 +928,16 @@ impl NativeBackend {
                                     // Only a written shadow kept it off the in-place path, and the
                                     // table cannot take it: that shadow's writers finish and it goes
                                     // back to the guest's bytes; then the in-place program reads them.
+                                    // The in-place program would refuse its scalar offsets after the
+                                    // write-back too (code only, checked on the current words):
+                                    // no flush and retry for it (CODEX 04:15, 4.1 ms a movie flip).
+                                    Err(t) if e.contains("shadowed by a written native shadow")
+                                        && let Some(pc) = self.scalar_offset_veto(list, index) =>
+                                    {
+                                        SHADOWED_BASES.with(|s| s.borrow_mut().clear());
+                                        time("dispatch: scalar offset veto before write-back", Duration::ZERO);
+                                        return Err(format!("{e}; image table: {t}; in place: {pc:#x}: guest scalar buffer layout is unproved (unaligned or register offset)"));
+                                    }
                                     Err(t) if e.contains("shadowed by a written native shadow") => {
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -1042,6 +1052,15 @@ impl NativeBackend {
 
     /// The guest launch registers of dispatch `index`, for diagnostics. The
     /// exact current code identity is returned by `admit_dispatch_identity`.
+    /// `ComputePlan::gfx12_scalar_offset_veto` of dispatch `index`'s analysed program, when its
+    /// plan is cached and its words are the current code at its address.
+    fn scalar_offset_veto(&self, list: &WorkList, index: usize) -> Option<u32> {
+        let key = Self::dispatch_key(list, index)?;
+        let info = self.code.lock().unwrap().plans.get(&key).cloned()?;
+        let pc = info.plan.as_ref().ok()?.gfx12_scalar_offset_veto()?;
+        self.host.program_matches(key.0, &info.words).then_some(pc)
+    }
+
     pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         let work = &list.work()[index];
         let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return None };

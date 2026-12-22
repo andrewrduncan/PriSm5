@@ -44,6 +44,19 @@ impl<'a> ComputePlan<'a> {
         Ok(Self { words, code, launch, plan })
     }
 
+    /// On a GFX12 host: the pc of a scalar buffer load whose offset the V# lowering cannot
+    /// prove aligned. Every `s_buffer_*` instruction goes through `scalar_buffer_use`, so a
+    /// preparation of this code refuses whatever its descriptors (in place or image table).
+    /// It depends on the code alone: a refusal known before any descriptor work or flush.
+    pub fn gfx12_scalar_offset_veto(&self) -> Option<u32> {
+        if self.launch.host != NativeGfx::Gfx12 {
+            return None;
+        }
+        self.code.iter()
+            .find(|i| i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !super::scalar_buffer_offset_aligned(&self.code, i))
+            .map(|i| i.pc)
+    }
+
     pub fn resources(&self) -> &analysis::Plan {
         &self.plan
     }
@@ -829,6 +842,20 @@ mod tests {
         images[image].as_mut().unwrap()[1] |= 3 << 30;
         images[image].as_mut().unwrap()[2] = 39 | (1 << 14);
         assert_ne!(no_pitch, gfx12_class(&images).unwrap());
+    }
+
+    #[test]
+    fn gfx12_scalar_offset_veto_is_code_only() {
+        // s_mul_i32 s14, 3, s14 (unaligned factor), s_add, s_buffer_load_dword with register
+        // offset s14, s_endpgm: GFX12 refuses it whatever the descriptors; GFX11 does not veto.
+        let (add, load, end) = (0x810e_810e, [0xf424_1a84, 0xd400_0010], 0xbf81_0000);
+        let unaligned = [0x936a_830e, add, load[0], load[1], end];
+        let aligned = [0x936a_900e, add, load[0], load[1], end];
+        let launch = ComputeLaunch { code_base: 0x1070000000, rsrc1: 0x402c01c3, rsrc2: 8, wave: 64, host: NativeGfx::Gfx12 };
+        let veto = |words: &[u32], host| ComputePlan::new(words, ComputeLaunch { host, ..launch }).unwrap().gfx12_scalar_offset_veto();
+        assert_eq!(veto(&unaligned, NativeGfx::Gfx12), Some(8));
+        assert_eq!(veto(&aligned, NativeGfx::Gfx12), None);
+        assert_eq!(veto(&unaligned, NativeGfx::Gfx11), None);
     }
 
     #[test]
