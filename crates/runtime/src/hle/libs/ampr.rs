@@ -933,14 +933,17 @@ mod amm_op {
 }
 
 struct Amm {
+    /// The range given to a title that asks for one (`amm_base`).
     base: u64,
+    /// The console's fixed area is reserved (`amm_fixed`).
+    fixed: bool,
     /// Free pool pages: physical start -> length.
     pool: std::collections::BTreeMap<u64, u64>,
     /// Pages AMM mapped from the pool or from free direct memory: va -> (phys, len, pooled).
     owned: std::collections::BTreeMap<u64, (u64, u64, bool)>,
 }
 
-static AMM: Mutex<Amm> = Mutex::new(Amm { base: 0, pool: std::collections::BTreeMap::new(), owned: std::collections::BTreeMap::new() });
+static AMM: Mutex<Amm> = Mutex::new(Amm { base: 0, fixed: false, pool: std::collections::BTreeMap::new(), owned: std::collections::BTreeMap::new() });
 
 /// The range, reserved on first use.
 fn amm_base(a: &mut Amm) -> Result<u64, i32> {
@@ -961,10 +964,56 @@ fn amm_base(a: &mut Amm) -> Result<u64, i32> {
     Ok(a.base)
 }
 
-fn amm_check(a: &mut Amm, va: u64, size: u64) -> Result<(), i32> {
+/// The console's fixed AMM area.
+const AMM_FIXED: (u64, u64) = (::platform::guestmem::FIXED_AMM_BASE, mem::GUEST_END);
+
+/// Whether [va, va+size), whole pages, lies in [lo, hi).
+fn amm_within(va: u64, size: u64, (lo, hi): (u64, u64)) -> bool {
+    size != 0 && va % PAGE == 0 && size % PAGE == 0 && va >= lo && va.checked_add(size).is_some_and(|e| e <= hi)
+}
+
+/// Reserves the console's fixed area, at the first record that names an address in it: titles
+/// built for the console's layout map there without asking for a range (NBA 2K27's heaps, from
+/// 0x801_0000_0000 up).
+fn amm_fixed(a: &mut Amm) -> Result<(), i32> {
+    if !a.fixed {
+        let (lo, hi) = AMM_FIXED;
+        let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |_, _| mem::image_mapping_tickets_for(&[(lo, hi - lo)]));
+        if m.vmas_over(lo, hi).next().is_some() {
+            crate::error!("amm: the console's fixed area {lo:#x}..{hi:#x} is in use");
+            return Err(ENOMEM);
+        }
+        m.map(lo, hi - lo, VmaKind::Reserved, 0, 0, 0, "amm").map_err(|e| {
+            crate::error!("amm: reserving the fixed area {lo:#x}..{hi:#x} failed: {e:?}");
+            ENOMEM
+        })?;
+        crate::info!("amm: the console's fixed area {lo:#x}..{hi:#x} in use");
+        a.fixed = true;
+    }
+    Ok(())
+}
+
+/// The ranges a title is told: [start, end, multimap start, multimap end]. One that already maps
+/// in the console's fixed area gets that area, as it tests its own addresses against the answer
+/// (NBA 2K27's loader drops a file whose buffer is outside it); the last 4 GiB, where its table
+/// has a separate heap, are the multimap part.
+fn amm_ranges(a: &mut Amm) -> Result<[u64; 4], i32> {
+    if a.fixed {
+        let split = AMM_FIXED.1 - (4 << 30);
+        return Ok([AMM_FIXED.0, split, split, AMM_FIXED.1]);
+    }
     let base = amm_base(a)?;
-    if size == 0 || va % PAGE != 0 || size % PAGE != 0 || va < base || va.checked_add(size).is_none_or(|e| e > base + AMM_RANGE + AMM_MULTIMAP) {
-        crate::warn!("amm: range {va:#x}+{size:#x} outside {base:#x}+{:#x}", AMM_RANGE + AMM_MULTIMAP);
+    Ok([base, base + AMM_RANGE, base + AMM_RANGE, base + AMM_RANGE + AMM_MULTIMAP])
+}
+
+fn amm_check(a: &mut Amm, va: u64, size: u64) -> Result<(), i32> {
+    if amm_within(va, size, AMM_FIXED) {
+        return amm_fixed(a);
+    }
+    let base = amm_base(a)?;
+    let range = (base, base + AMM_RANGE + AMM_MULTIMAP);
+    if !amm_within(va, size, range) {
+        crate::warn!("amm: range {va:#x}+{size:#x} outside {:#x}..{:#x} and the fixed {:#x}..{:#x}", range.0, range.1, AMM_FIXED.0, AMM_FIXED.1);
         return Err(EINVAL);
     }
     Ok(())
@@ -1400,11 +1449,28 @@ fn amm_decode(rec: &[u8]) -> (u8, i32, i32, u64, u64, u64) {
 
 #[cfg(test)]
 mod amm_record_tests {
+    /// The fixed area takes the addresses titles have built in (the lowest and the highest NBA 2K27
+    /// names) and lies apart from what a title or the runtime maps elsewhere.
+    #[test]
+    fn the_fixed_area_holds_built_in_addresses() {
+        for va in [0x800_0020_0000, 0x801_00c0_0000, 0x860_0000_0000, 0x87f_0000_0000] {
+            assert!(amm_within(va, 0x20_0000, AMM_FIXED), "{va:#x}");
+        }
+        assert!(amm_within(AMM_FIXED.0, AMM_FIXED.1 - AMM_FIXED.0, AMM_FIXED));
+        assert!(!amm_within(AMM_FIXED.1 - PAGE, 2 * PAGE, AMM_FIXED) && !amm_within(AMM_FIXED.0 - PAGE, PAGE, AMM_FIXED));
+        assert!(!amm_within(AMM_FIXED.0, 0, AMM_FIXED) && !amm_within(AMM_FIXED.0 + 1, PAGE, AMM_FIXED) && !amm_within(u64::MAX & !(PAGE - 1), PAGE, AMM_FIXED));
+        let amm = |base, fixed| Amm { base, fixed, pool: Default::default(), owned: Default::default() };
+        let [s, e, ms, me] = amm_ranges(&mut amm(0, true)).unwrap();
+        assert!(s <= 0x801_00c0_0000 && 0x860_0000_0000 < e && e == ms && ms == 0x87f_0000_0000 && me == AMM_FIXED.1);
+        assert_eq!(amm_ranges(&mut amm(AMM_HINT, false)).unwrap()[..2], [AMM_HINT, AMM_HINT + AMM_RANGE]);
+        assert!(mem::TITLE_END <= AMM_FIXED.0 && mem::INTERNAL_BASE < AMM_FIXED.0 && AMM_FIXED.1 <= mem::GUEST_END);
+    }
+
     use super::*;
 
     #[test]
     fn owned_intersection_plan_matches_committed_removal() {
-        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        let mut a = Amm { base: 0, fixed: false, pool: Default::default(), owned: Default::default() };
         a.owned.insert(0x1000, (0x5000, 0x3000, false));
         a.owned.insert(0x5000, (0x9000, 0x4000, true));
         let mut plan: Vec<_> = owned_intersections(&a, 0x2000, 0x5000).collect();
@@ -1440,7 +1506,7 @@ mod amm_record_tests {
     #[ignore = "isolated CPU guest mapping fixture"]
     fn prt_allocate_keeps_reservation_until_backed() {
         mem::reserve_guest_range().unwrap();
-        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        let mut a = Amm { base: 0, fixed: false, pool: Default::default(), owned: Default::default() };
         let va = {
             let mut m = MEM.lock();
             let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
@@ -1465,7 +1531,7 @@ mod amm_record_tests {
     fn direct_replacements_keep_adjacent_amm_aliases_in_one_slot() {
         mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on());
-        let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
+        let mut a = Amm { base: 0, fixed: false, pool: Default::default(), owned: Default::default() };
         let prot = 0x33;
         let (va, phys) = {
             let mut m = MEM.lock();
@@ -1723,11 +1789,11 @@ sysv! {
         0
     }
     fn sceAmprAmmGetVirtualAddressRanges(start: *mut u64, end: *mut u64, mstart: *mut u64, mend: *mut u64) -> i32 {
-        let base = match amm_base(&mut AMM.lock()) { Ok(b) => b, Err(e) => return sce(e) };
-        if !start.is_null() { *start = base; }
-        if !end.is_null() { *end = base + AMM_RANGE; }
-        if !mstart.is_null() { *mstart = base + AMM_RANGE; }
-        if !mend.is_null() { *mend = base + AMM_RANGE + AMM_MULTIMAP; }
+        let [s, e, ms, me] = match amm_ranges(&mut AMM.lock()) { Ok(r) => r, Err(e) => return sce(e) };
+        if !start.is_null() { *start = s; }
+        if !end.is_null() { *end = e; }
+        if !mstart.is_null() { *mstart = ms; }
+        if !mend.is_null() { *mend = me; }
         0
     }
     /// {u64 sizeInBytes, u16 page-table pool entries, u16 allocated, u16 high water, u16, u32 idle rings}
