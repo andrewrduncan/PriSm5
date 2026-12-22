@@ -969,45 +969,6 @@ fn native_ib_timestamps_use_the_device_clock_on_both_rings() {
         (0x3_0000_0000, 0x800_0000_0000)).unwrap());
     let queues = Queues::new(&dev, vm, &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
     for _ in 0..2 {
-        let start = queues.ib_clock().expect("DS_NATIVE_IB_TIMES=1 and AMDGPU_INFO_TIMESTAMP");
-        assert!(queues.ib_trace(true).is_empty());
-        let mut submitted = Vec::new();
-        for lane in [QueueId(0), QueueId(1)] {
-            for _ in 0..8 {
-                submitted.push(queues.submit(lane, &[Entry { item_seq: 0, item: Item::Barrier }]).unwrap());
-            }
-        }
-        for &t in &submitted {
-            assert!(queues.wait(t, Duration::from_secs(3)).unwrap());
-        }
-        let records = queues.ib_trace(false);
-        let end = queues.ib_clock().unwrap();
-        assert_eq!(records.len(), submitted.len());
-        for ((ticket, a, b, kind, counts), expected) in records.into_iter().zip(submitted) {
-            assert_eq!(ticket, expected);
-            assert!(start <= a && a <= b && b <= end, "{ticket:?} [{start}, {end}] vs [{a}, {b}]");
-            assert_eq!(kind, "sync");
-            assert_eq!(counts.unwrap().partial, 1);
-        }
-        assert!(queues.ib_trace(false).is_empty());
-    }
-    assert!(queues.device_lost().is_none() && dev.new_fault().is_none());
-}
-
-#[test]
-#[ignore = "GPU: requires DS_NATIVE_IB_TIMES=1 and the GPU lock"]
-fn native_ib_timestamps_use_the_device_clock_on_both_rings() {
-    use crate::vm::{kernel::SectionFiles, table::Section};
-    struct NoSections;
-    impl SectionFiles for NoSections {
-        fn fd(&self, _: Section) -> Option<std::os::fd::RawFd> { None }
-        fn size(&self, _: Section) -> u64 { 0 }
-    }
-    let dev = Arc::new(Device::open_owned(128).unwrap());
-    let vm = Arc::new(VmManager::new_standalone(dev.clone(), Arc::new(NoSections),
-        (0x3_0000_0000, 0x800_0000_0000)).unwrap());
-    let queues = Queues::new(&dev, vm, &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
-    for _ in 0..2 {
         let start = queues.ib_clock().expect("DS_NATIVE_IB_TIMES=1 and CP calibration");
         assert!(queues.ib_trace(true).is_empty());
         let mut submitted = Vec::new();
