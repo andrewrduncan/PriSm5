@@ -15,6 +15,7 @@
 //! atlas passes, particle-lightmap-update) compile in the background the
 //! same way.
 
+use gpu_backend::Backend as _;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,14 +40,32 @@ static ENGINE_ASYNC: RwLock<Option<HashSet<u64>>> = RwLock::new(None);
 /// programs whose last instruction ends before their code size].
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// Reads the bundles in the game's files (its folder or archive) on a
-/// background thread; until it is done no program counts as a particle one.
+/// Reads the bundles to classify the Vulkan translator's pipelines. Native
+/// executes the title's particle dispatches through its ordinary work lists.
 pub fn start(src: dsconfig::zar::Source) {
-    // (Demon's Souls' cooked particle shader bundles: another game has none at that path.)
-    if !crate::game::is_demons_souls() {
-        return;
+    let demons_souls = crate::game::is_demons_souls();
+    if super::backend::on_backend!(b => should_scan(b.caps().backend, demons_souls)) {
+        let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
     }
-    let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
+}
+
+fn should_scan(backend: gpu_backend::BackendKind, demons_souls: bool) -> bool {
+    // The cooked shader bundles at these paths belong to Demon's Souls.
+    demons_souls && backend == gpu_backend::BackendKind::Vulkan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_scan;
+    use gpu_backend::BackendKind;
+
+    #[test]
+    fn only_the_vulkan_translator_scans_demons_souls_bundles() {
+        assert!(should_scan(BackendKind::Vulkan, true));
+        assert!(!should_scan(BackendKind::Native, true));
+        assert!(!should_scan(BackendKind::Metal, true));
+        assert!(!should_scan(BackendKind::Vulkan, false));
+    }
 }
 
 fn scan(src: &dsconfig::zar::Source) {
