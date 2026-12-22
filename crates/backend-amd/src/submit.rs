@@ -112,6 +112,28 @@ impl Item {
     }
 }
 
+/// A leading partial flush reads no memory. Defer the initial acquire through
+/// that flush so the first barrier can perform both invalidations. Any other
+/// first item (including a wait that could split the IB) keeps the preamble.
+fn start_list(ib: &mut Ib, list: &[Entry], initial: CacheInvalidate, combine: bool) -> Option<CacheInvalidate> {
+    if combine && matches!(list.first().map(|entry| &entry.item), Some(Item::Barrier | Item::CpBarrier { .. })) {
+        Some(initial)
+    } else {
+        ib.acquire_cache(initial);
+        None
+    }
+}
+
+fn acquire_barrier(ib: &mut Ib, pending: &mut Option<CacheInvalidate>, mut scope: CacheInvalidate) {
+    if let Some(first) = pending.take() {
+        scope.instruction |= first.instruction;
+        scope.vector |= first.vector;
+        scope.scalar |= first.scalar;
+        scope.l2 |= first.l2;
+    }
+    ib.acquire_cache(scope);
+}
+
 /// What the barrier at `list[at]` invalidates. Work of one list reads what its shaders wrote through
 /// GL2, so between shaders only V$ and K$ are dropped, as RADV does; the CPU's writes were made
 /// visible by the acquire at the list's start. GL2 is written back and invalidated beside anything
@@ -357,7 +379,9 @@ impl Queues {
             ib
         };
         let mut ib = Ib::for_ring(gfx12, lane.mec);
-        ib.acquire_cache(cache);
+        static COMBINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let combine = *COMBINE.get_or_init(|| std::env::var("DS_NATIVE_LEAD_ACQUIRE").as_deref() == Ok("1"));
+        let mut leading = start_list(&mut ib, list, cache, combine);
         let mut body = false;
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = after.to_vec();
@@ -407,14 +431,14 @@ impl Queues {
                 Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
                 Item::Barrier => {
                     ib.cs_partial_flush();
-                    ib.acquire_cache(barrier_cache(list, at));
+                    acquire_barrier(&mut ib, &mut leading, barrier_cache(list, at));
                 }
                 Item::CpBarrier { instruction } => {
                     ib.cs_partial_flush();
                     if !lane.mec {
                         ib.ps_partial_flush();
                     }
-                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..barrier_cache(list, at) });
+                    acquire_barrier(&mut ib, &mut leading, CacheInvalidate { instruction: *instruction, ..barrier_cache(list, at) });
                 }
                 Item::PfpSyncMe => ib.pfp_sync_me(),
                 Item::OcclusionSample { va } => ib.occlusion_sample(*va),
@@ -707,6 +731,41 @@ mod tests {
             // The barrier next to it does it: these are not its neighbours.
             let far = [entry(item.clone()), barrier(), shader(), barrier(), shader(), barrier(), entry(item)];
             assert!(between_shaders(&far, 3));
+        }
+    }
+    #[test]
+    fn only_a_leading_barrier_can_absorb_the_initial_acquire() {
+        let entry = |item| Entry { item_seq: 0, item };
+        for gfx12 in [false, true] {
+            let first = CacheInvalidate { instruction: true, vector: false, scalar: false, l2: true };
+            let inner = CacheInvalidate { l2: false, ..CacheInvalidate::CONSERVATIVE };
+            for item in [Item::Barrier, Item::CpBarrier { instruction: false }] {
+                let mut ib = Ib::new(gfx12);
+                let mut pending = start_list(&mut ib, &[entry(item)], first, true);
+                assert!(ib.w.is_empty());
+                ib.cs_partial_flush();
+                acquire_barrier(&mut ib, &mut pending, inner);
+                assert!(pending.is_none());
+                acquire_barrier(&mut ib, &mut pending, inner);
+                let mut expected = Ib::new(gfx12);
+                expected.cs_partial_flush();
+                expected.acquire_cache(CacheInvalidate { instruction: true, ..CacheInvalidate::CONSERVATIVE });
+                expected.acquire_cache(inner);
+                assert_eq!(ib.w, expected.w);
+                assert_eq!(ib.gl2_invalidates, 1);
+            }
+            let mut original = Ib::new(gfx12);
+            original.acquire_cache(first);
+            for (list, combine) in [
+                (vec![], true),
+                (vec![entry(Item::Barrier)], false),
+                (vec![entry(Item::PfpSyncMe), entry(Item::Barrier)], true),
+                (vec![entry(Item::Notify), entry(Item::Barrier)], true),
+            ] {
+                let mut ib = Ib::new(gfx12);
+                assert!(start_list(&mut ib, &list, first, combine).is_none());
+                assert_eq!(ib.w, original.w);
+            }
         }
     }
 }
