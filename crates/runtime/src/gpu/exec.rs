@@ -9161,13 +9161,6 @@ fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
-/// 2026-12-17.
-fn clamp_early() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLAMP_EARLY").ok().as_deref() != Some("0"))
-}
-
 fn clamp_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
@@ -15208,7 +15201,7 @@ pub fn shader_profile() -> String {
             by[1]
         ));
         let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
-        s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
+        s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {}\n", c[0], c[1], c[2]));
         s.push_str(&format!("    submissions ended at a batch a thread waited for {} (`DS_SPLIT_AWAITED`)\n", SPLIT_AWAITED.load(Ordering::Relaxed)));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
@@ -20314,14 +20307,14 @@ impl Exec {
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
         let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
-        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
+        if !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
             let _ = self.open_pre();
             self.pre_clamps.push((set, pc));
             CLAMPED_HOW[0].fetch_add(1, Ordering::Relaxed);
         } else {
             let cmd = self.cmd();
             // (Work since the last barrier may write the arguments.)
-            if !clamp_early() || self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12) {
+            if self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12) {
                 global_barrier(cmd);
                 CLAMPED_HOW[2].fetch_add(1, Ordering::Relaxed);
             } else {
