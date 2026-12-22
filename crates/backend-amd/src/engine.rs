@@ -1969,6 +1969,8 @@ fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, draws: bool
         Op::Draw(_) if !draws => Some("load: proof gives up: a draw in the list"),
         Op::Release(_) => Some("load: proof gives up: a release in the list"),
         Op::Memory(_) => Some("load: proof gives up: a memory node in the list"),
+        // (Counter dumps, ZPASS_DONE and SAMPLE_PIPELINESTAT, write guest memory.)
+        Op::Sync(guest_gpu::ir::Sync::Event { counters: Some(_), .. }) => Some("load: proof gives up: a counter dump in the list"),
         _ => None,
     })
 }
@@ -2927,6 +2929,8 @@ mod access_tests {
         assert_eq!(load_proof_gives_up(true, false, 65, false, mem.iter()), Some("load: proof gives up: over 64 nodes"));
         assert_eq!(load_proof_gives_up(true, false, 2, false, mem.iter()), Some("load: proof gives up: a memory node in the list"));
         assert_eq!(load_proof_gives_up(true, false, 1, false, [Op::Nop].iter()), None);
+        let dump = Op::Sync(guest_gpu::ir::Sync::Event { event: 0x15, counters: Some(0x1000) });
+        assert_eq!(load_proof_gives_up(true, false, 1, true, [dump].iter()), Some("load: proof gives up: a counter dump in the list"));
     }
 
     #[test]
