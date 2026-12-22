@@ -39,7 +39,7 @@ fn check(get: impl Fn(&str) -> Option<String>) -> Result<Vec<&'static str>, Stri
 }
 
 /// Exits when a removed switch would change what the run tests, and logs an error for each one
-/// that does nothing. Called once at start, before a backend is chosen.
+/// that does nothing. Called once, as soon as the log is open: the prebuild modes end early.
 pub fn check_environment() {
     match check(|name| std::env::var(name).ok()) {
         Ok(set) => {
