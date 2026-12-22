@@ -666,11 +666,19 @@ impl Skipped {
     }
 }
 
-/// A skip reason without its addresses and numbers.
+/// A skip reason without its addresses and numbers, but those that name an image's kind (after
+/// "type", "dimension", "sw" and "format"): a volume and an array are not one class.
 fn skip_class(reason: &str) -> String {
+    let mut kind = false;
     reason
         .split(' ')
-        .filter(|w| !(w.starts_with("0x") || w.trim_end_matches([':', ',', ')']).starts_with("0x") || w.trim_end_matches([':', ',']).parse::<i64>().is_ok()))
+        .filter(|w| {
+            let number = w.trim_end_matches([':', ',', ')']);
+            let keep = kind && number.parse::<u16>().is_ok()
+                || !(w.starts_with("0x") || number.starts_with("0x") || w.trim_end_matches([':', ',']).parse::<i64>().is_ok());
+            kind = matches!(w.trim_start_matches('('), "type" | "dimension" | "sw" | "format");
+            keep
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -3120,6 +3128,11 @@ mod access_tests {
         let name = packet_name(&Op::Unmodelled, 0x68);
         assert_eq!(name, " (opcode 68h)");
         assert_eq!(skip_class(&format!("0x1000: {}{name}", unsupported(&Op::Unmodelled))), "a packet nothing models yet (opcode 68h)");
+        // (1,752 volumes in vertex shaders were once reported under an array's first example.)
+        let view = |pc: u32, ty: u32, dim: u32| skip_class(&format!("{pc:#x}: T# type {ty} with dimension {dim} is not converted for Gfx12"));
+        assert_ne!(view(0x34, 13, 5), view(0x34, 10, 2));
+        assert_eq!(view(0x34, 10, 2), view(0x98, 10, 2));
+        assert_eq!(skip_class("0x9: V# 12 at 0x30"), "V# at");
         assert_ne!(skip_class(&packet_name(&Op::Unknown { private: None }, 0x10)), skip_class(&packet_name(&Op::Unknown { private: None }, 0x11)));
         assert_eq!(packet_name(&Op::Unknown { private: Some(0x2a) }, 0), " (private operation 2ah)");
         assert_eq!(packet_name(&Op::Nop, 0x10), "");
