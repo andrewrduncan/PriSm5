@@ -203,22 +203,107 @@ impl RefusedKeeps {
 }
 
 #[derive(Default)]
-struct ImageUses(HashMap<u64, u64>);
+struct ImageUses {
+    last: HashMap<u64, u64>,
+    generation: u64,
+}
 
 impl ImageUses {
     fn submit(&mut self, va: u64, generation: u64, index: usize, refused: &RefusedKeeps) {
-        if !refused.contains(index) { self.0.insert(va, generation); }
+        if !refused.contains(index) { self.last.insert(va, generation); }
     }
 
     fn expire(&mut self, generation: u64) {
-        self.0.retain(|_, last| generation.saturating_sub(*last) <= IDLE_FLIPS);
+        self.generation = generation;
+        self.last.retain(|_, last| generation.saturating_sub(*last) < 120);
     }
 
     // A pending or retiring list, another lookup, or a failed publication
     // owns a separate Arc. All must keep the cache binding too.
     fn idle<T>(&self, va: u64, image: &Arc<T>, owners: usize) -> bool {
-        !self.0.contains_key(&va) && Arc::strong_count(image) == owners
+        self.last.get(&va).is_none_or(|last| self.generation.saturating_sub(*last) > IDLE_FLIPS)
+            && Arc::strong_count(image) == owners
     }
+}
+
+// REUSE-MAP T33: Vulkan images::note_refused, make_room and evict_longest_unused.
+// Cache the size of a cold miss, never a decision about guest contents. Only
+// gfx12 texture reads use this memo. Their storage key determines the size.
+#[derive(Default)]
+struct TextureRoom {
+    refused: HashMap<[u32; 8], u64>,
+    wanted: u64,
+}
+
+impl TextureRoom {
+    fn miss(&mut self, key: [u32; 8], bytes: u64) {
+        if self.refused.len() >= 4096 { self.refused.clear(); }
+        self.refused.insert(key, bytes);
+        self.wanted = self.wanted.max(bytes);
+    }
+
+    fn blocked(&mut self, key: &[u32; 8], cached: bool, used: u64, cap: u64) -> bool {
+        let Some(&bytes) = self.refused.get(key) else { return false };
+        if cached || bytes <= cap.saturating_sub(used) { return false; }
+        // Retry eviction at the next flip as pending owners may have retired.
+        self.wanted = self.wanted.max(bytes);
+        true
+    }
+
+    // Native has a separate admission cap for sampled textures. Apply the
+    // watermarks there, before compute inputs or outputs lose their reserve.
+    fn sweep(&mut self, used: u64, cap: u64) -> (u64, u64) {
+        let wanted = std::mem::take(&mut self.wanted);
+        if wanted > cap.saturating_sub(used) && wanted <= cap {
+            (IDLE_FLIPS + 1, (2 * wanted).clamp(128 << 20, 512 << 20))
+        } else if used > cap * 85 / 100 {
+            (30, used - cap * 75 / 100)
+        } else {
+            (120, 0)
+        }
+    }
+}
+
+// Only clean, unreferenced textures with actual submissions reach this
+// list. Never use the validation stamp: it may be STALE or refreshed on a
+// refused draw. Oldest first, with stable ordering for a tied generation.
+fn victims(mut idle: Vec<(u64, [u32; 8], u64)>, mut bytes: u64) -> Vec<[u32; 8]> {
+    idle.sort_unstable();
+    let mut out = Vec::new();
+    for (_, key, size) in idle {
+        if bytes == 0 { break; }
+        out.push(key);
+        bytes = bytes.saturating_sub(size);
+    }
+    out
+}
+
+#[test]
+fn refused_texture_retries_on_room_or_reuse() {
+    let mut room = TextureRoom::default();
+    let key = [1; 8];
+    let mut other = key;
+    other[7] += 1;
+    room.miss(key, 2 << 16);
+    assert!(room.blocked(&key, false, 9 << 16, 10 << 16));
+    assert!(!room.blocked(&other, false, 9 << 16, 10 << 16));
+    assert!(!room.blocked(&key, true, 9 << 16, 10 << 16), "cached shadow may hash-hit");
+    assert!(!room.blocked(&key, false, 8 << 16, 10 << 16), "exact fit after release");
+}
+
+#[test]
+fn texture_pressure_uses_admission_cap_and_oldest_first() {
+    let mut room = TextureRoom::default();
+    let mib = 1 << 20;
+    assert_eq!(room.sweep(85 * mib, 100 * mib), (120, 0));
+    assert_eq!(room.sweep(90 * mib, 100 * mib), (30, 15 * mib));
+    room.miss([0; 8], 80 * mib);
+    assert_eq!(room.sweep(50 * mib, 100 * mib), (3, 160 * mib));
+    assert_eq!(room.sweep(50 * mib, 100 * mib), (120, 0));
+    assert!(room.blocked(&[0; 8], false, 50 * mib, 100 * mib));
+    assert_eq!(room.sweep(50 * mib, 100 * mib).0, 3);
+    let candidates = vec![(8, [1; 8], 8), (3, [2; 8], 6), (4, [3; 8], 8)];
+    assert_eq!(victims(candidates, 10), vec![[2; 8], [3; 8]]);
 }
 
 #[test]
@@ -281,6 +366,7 @@ pub(super) struct TableState {
     /// was last checked in (checked again once per flip).
     images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
     uses: ImageUses,
+    room: TextureRoom,
     notes: WriteNotes,
     watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
@@ -1212,13 +1298,33 @@ impl NativeBackend {
         let mut t = self.table.lock().unwrap();
         // Recheck after the unlocked publication: another list could
         // have acquired or submitted an image in the meantime.
-        let TableState { images, watches, uses, .. } = &mut *t;
+        let TableState { images, watches, uses, pool, room, generation, .. } = &mut *t;
+        let (used, cap) = pool.as_ref().map_or((0, 0), |p| p.texture_room());
+        let (age, mut want) = room.sweep(used, cap);
         let mut released = Vec::new();
-        images.retain(|_, (image, ..)| {
-            if !uses.idle(image.host_va(), image, 1) { return true; }
+        let mut idle = Vec::new();
+        images.retain(|key, (image, ..)| {
+            let va = image.host_va();
+            if !uses.idle(va, image, 1) { return true; }
+            // Retain clean inputs only. Outputs still follow publication
+            // above; even a failed write-back has its own Arc.
+            if image.vram_extent().is_some() && !image.pages_seen() && let Some(&last) = uses.last.get(&va) {
+                if want != 0 && generation.saturating_sub(last) >= age {
+                    idle.push((last, *key, image.allocation_size()));
+                }
+                return true;
+            }
+            uses.last.remove(&va);
+            want = want.saturating_sub(image.allocation_size());
             released.push(image.clone());
             false
         });
+        for key in victims(idle, want) {
+            if let Some((image, ..)) = images.remove(&key) {
+                uses.last.remove(&image.host_va());
+                released.push(image);
+            }
+        }
         watches.retain(|key, _| images.contains_key(key));
         let bytes: u64 = released.iter().map(|image| image.allocation_size()).sum();
         let count = released.len();
@@ -1508,6 +1614,31 @@ impl NativeBackend {
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
+        // A later slot can make the entire table impossible. Check before
+        // preparing earlier slots, but never bypass a private backing or a
+        // cached image (including a stale image that might hash-hit).
+        let blocked = {
+            let mut t = self.table.lock().unwrap();
+            let TableState { images, pool, room, .. } = &mut *t;
+            if room.refused.is_empty() { None } else {
+                pool.as_ref().and_then(|pool| {
+                    let (used, cap) = pool.texture_room();
+                    views.iter().find_map(|&(_, words, written)| {
+                        if written { return None; }
+                        let key = storage_key(words);
+                        room.blocked(&key, images.contains_key(&key), used, cap).then_some(words)
+                    })
+                })
+            }
+        };
+        if let Some(words) = blocked
+            && gfx12_constant_texel(words).is_none()
+            && self.gfx12_colour_sample(words, render_targets).is_none()
+            && self.gfx12_depth_sample(words).is_none()
+        {
+            super::time("shadow: refused table memo", Duration::ZERO);
+            return Err("native image GTT budget".into());
+        }
         self.build_texture_table(views, slots, Some(render_targets), ImageUse::Texture)
     }
 
@@ -2156,6 +2287,9 @@ impl NativeBackend {
         // A guaranteed miss (no cached shadow to match, no slices to refresh) the budget cannot
         // take: refused before the bytes are read and hashed. (A hit never needs room.)
         if budget_preflight_refuses(known.is_some() || partial.is_some(), || pool.fits(&plan)) {
+            if self.gfx.is_gfx12() && usage == ImageUse::Texture {
+                self.table.lock().unwrap().room.miss(words, plan.size().next_multiple_of(1 << 16));
+            }
             super::time("shadow: budget refused before read", Duration::ZERO);
             return Err("native image GTT budget".into());
         }
@@ -2334,6 +2468,10 @@ impl NativeBackend {
             t.watches.insert(words, watch);
         }
         t.notes.changed();
+        t.room.refused.remove(&words);
+        // On a new allocation the driver may recycle an old VA. A hit or
+        // in-place refresh retains its existing use stamp.
+        if plan.is_none() { t.uses.last.remove(&image.host_va()); }
         t.images.insert(words, (image.clone(), hash, generation));
         Ok(Some(image))
     }

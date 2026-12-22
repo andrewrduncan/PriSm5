@@ -141,6 +141,10 @@ impl NativeImagePool {
         self.budget.fits(plan.size().next_multiple_of(1 << 16), plan.usage)
     }
 
+    pub(crate) fn texture_room(&self) -> (u64, u64) {
+        (self.used(), self.budget.cap(ImageUse::Texture))
+    }
+
     pub fn used(&self) -> u64 {
         self.budget.used.load(Ordering::Acquire)
     }
