@@ -23357,6 +23357,11 @@ impl Exec {
         }
     }
 
+    /// Whether a label held back (`late_label`) lies in one of `reads`.
+    pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
+        self.late_labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
+    }
+
     /// Whether a label at `a` is held back (`late_label`).
     pub fn label_is_late(&self, a: u64) -> bool {
         self.late_labels.iter().any(|l| l.0 & !7 == a & !7)

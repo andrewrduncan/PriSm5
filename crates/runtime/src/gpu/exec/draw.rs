@@ -917,7 +917,11 @@ fn draw_log_ps() -> Option<u64> {
 /// of the title draws a billion vertices, and such a draw, its count read from stale data, held
 /// the GPU until the device was lost (2026-11-23, a failing 16 GB first session: 1,056,800,768 x
 /// 1,029 at a level load).
-const ABSURD_DRAW: u64 = 1 << 30;
+///
+/// macOS: 2^28. Metal's GPU watchdog ends a command buffer after seconds, and the device with it:
+/// Madden 27's first quick-play frame draws 4 x 236,903,763 tile quads, its tile counter seeded
+/// once from a word an earlier pass had written (the title zeroes it after each use).
+const ABSURD_DRAW: u64 = if cfg!(target_os = "macos") { 1 << 28 } else { 1 << 30 };
 pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `draw` outcome when the vertex stage needs the start instance on the CPU
