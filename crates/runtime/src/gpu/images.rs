@@ -10790,6 +10790,11 @@ impl Images {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
     }
 
+    /// The guest bytes [start, end) of the GPU-written images whose layout is known.
+    pub fn written_spans(&self) -> Vec<(u64, u64)> {
+        self.map.iter().filter(|(_, i)| i.gpu_written && i.span > 0).map(|(k, i)| (k.base, k.base + i.span)).collect()
+    }
+
     /// Images the GPU wrote: (their count, the guest memory their spans cover together (an image
     /// never seen through a T# counted by its own size), the images whose span overlaps another's,
     /// those images' bytes). Many over little guest memory

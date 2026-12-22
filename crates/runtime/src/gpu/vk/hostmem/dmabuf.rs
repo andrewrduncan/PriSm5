@@ -421,18 +421,24 @@ fn note_asked(file: (u64, u64), fd: i32, from: u64, to: u64) {
 
 /// What a section file's pages hold, bytes: [filled, of those in whole parts of zeros, of those in
 /// parts no window asked for, of those in a live chunk]. The last is the most that chunks made of
-/// the asked parts alone would save. Reads filled parts only and fills nothing.
+/// the asked parts alone would save. Then [filled, zeros] in parts wholly under images only the GPU
+/// writes (`under`, bits as `asked`). Reads filled parts only and fills nothing.
 /// (One pass over the filled ranges: asked for each part anew, the kernel looked for the next hole
 /// through all the filled memory behind it, and no count of a game's ended.)
-fn count_parts(fd: i32, asked: &[u64], in_chunk: impl Fn(u64) -> bool) -> [u64; 4] {
-    let mut n = [0u64; 4];
+fn count_parts(fd: i32, asked: &[u64], under: &[u64], in_chunk: impl Fn(u64) -> bool) -> [u64; 6] {
+    let mut n = [0u64; 6];
+    let has = |bits: &[u64], p: u64| bits.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0);
     // (part, its filled bytes, whether they are zeros)
     let mut part = (0u64, 0u64, true);
     let mut close = |(p, bytes, zero): (u64, u64, bool)| {
         n[0] += bytes;
+        if has(under, p) {
+            n[4] += bytes;
+            n[5] += if zero { bytes } else { 0 };
+        }
         if zero {
             n[1] += bytes;
-            if asked.get((p / 64) as usize).is_none_or(|w| w & (1 << (p % 64)) == 0) {
+            if !has(asked, p) {
                 n[2] += bytes;
                 if in_chunk(p * PART) {
                     n[3] += bytes;
@@ -474,16 +480,33 @@ fn count_parts(fd: i32, asked: &[u64], in_chunk: impl Fn(u64) -> bool) -> [u64; 
     n
 }
 
+/// The parts of each section file that lie wholly under GPU-written images' guest bytes.
+fn parts_under_images() -> std::collections::HashMap<(u64, u64), Vec<u64>> {
+    let mut out: std::collections::HashMap<(u64, u64), Vec<u64>> = Default::default();
+    for (a, e) in crate::gpu::images::with(|im| im.written_spans()) {
+        for p in crate::platform::os::section_pieces(a as usize, (e - a) as usize).unwrap_or_default() {
+            // SAFETY: a zeroed stat, filled by the call on a valid descriptor.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(p.fd.as_raw_fd(), &mut st) } == 0 {
+                let (from, to) = (p.off.next_multiple_of(PART), (p.off + p.len) / PART * PART);
+                mark_parts(out.entry((st.st_dev as u64, st.st_ino as u64)).or_default(), from, to);
+            }
+        }
+    }
+    out
+}
+
 fn say_parts() {
     let t = std::time::Instant::now();
+    let images = parts_under_images();
     let files: Vec<((u64, u64), Option<OwnedFd>, Vec<u64>)> = ASKED.lock().as_ref().map_or(Vec::new(), |a| a.files.iter().map(|(&k, (fd, bits))| (k, fd.try_clone().ok(), bits.clone())).collect());
     for ((dev, ino), fd, asked) in files {
         let Some(fd) = fd else { continue };
         let cb = chunk_bytes().max(1);
         let live: std::collections::HashSet<u64> = CHUNKS.lock().as_ref().map_or(Default::default(), |c| c.by_key.keys().filter(|k| (k.0, k.1) == (dev, ino)).map(|k| k.2).collect());
-        let n = count_parts(fd.as_raw_fd(), &asked, |off| live.contains(&(off / cb))).map(|b| b >> 20);
+        let n = count_parts(fd.as_raw_fd(), &asked, images.get(&(dev, ino)).map_or(&[], |v| &v[..]), |off| live.contains(&(off / cb))).map(|b| b >> 20);
         let ever = asked.iter().map(|w| w.count_ones() as u64).sum::<u64>() * PART >> 20;
-        crate::info!("gpu: import parts of section inode {ino}: {} MiB filled, {} of them zeros in whole parts of {} KiB, {} of those in parts no window asked for, {} of those in the {} live chunks; asked for so far {ever} MiB; counted in {} ms", n[0], n[1], PART >> 10, n[2], n[3], live.len(), t.elapsed().as_millis());
+        crate::info!("gpu: import parts of section inode {ino}: {} MiB filled, {} of them zeros in whole parts of {} KiB, {} of those in parts no window asked for, {} of those in the {} live chunks; asked for so far {ever} MiB; under GPU-written images {} MiB filled, {} of them zeros; counted in {} ms", n[0], n[1], PART >> 10, n[2], n[3], live.len(), n[4], n[5], t.elapsed().as_millis());
     }
 }
 
@@ -504,13 +527,14 @@ fn only_zero_parts_nobody_asked_for_count_as_waste() {
     assert_eq!(asked, [0b1100]);
     let page = PART - holes(f.as_raw_fd(), 5 * PART, 6 * PART);
     let before = holes(f.as_raw_fd(), 0, 64 * PART);
-    let n = count_parts(f.as_raw_fd(), &asked, |off| off < 4 * PART);
-    assert_eq!(n, [4 * PART + page + 4096, 4 * PART + 4096, 2 * PART + 4096, PART]);
+    // (Parts 4 and 5 under an image: one of zeros, one of data.)
+    let n = count_parts(f.as_raw_fd(), &asked, &[0b11_0000], |off| off < 4 * PART);
+    assert_eq!(n, [4 * PART + page + 4096, 4 * PART + 4096, 2 * PART + 4096, PART, PART + page, PART]);
     assert_eq!(holes(f.as_raw_fd(), 0, 64 * PART), before, "nothing filled by counting");
     // A part filled in two pieces, one of them not zeros, is not one of zeros.
     f.write_all_at(&[0; 4096], 20 * PART).unwrap();
     f.write_all_at(&[1], 20 * PART + 8 * 4096).unwrap();
-    let two = count_parts(f.as_raw_fd(), &asked, |_| true);
+    let two = count_parts(f.as_raw_fd(), &asked, &[], |_| true);
     assert_eq!((two[0], two[1]), (n[0] + 2 * 4096, n[1]));
     // Much memory filled in one piece: one look for its end, not one a part.
     let f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"parts".as_ptr(), 0)) });
@@ -519,7 +543,7 @@ fn only_zero_parts_nobody_asked_for_count_as_waste() {
         f.write_all_at(&block, k << 20).unwrap();
     }
     let t = std::time::Instant::now();
-    assert_eq!(count_parts(f.as_raw_fd(), &[], |_| false), [256 << 20, 256 << 20, 256 << 20, 0]);
+    assert_eq!(count_parts(f.as_raw_fd(), &[], &[], |_| false), [256 << 20, 256 << 20, 256 << 20, 0, 0, 0]);
     assert!(t.elapsed().as_secs() < 5, "{} ms", t.elapsed().as_millis());
 }
 
