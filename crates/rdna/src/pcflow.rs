@@ -194,17 +194,27 @@ pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>
     Ok(out)
 }
 
+/// The mark of a joined pair ([`branch_to_back_half`]), in the unused second word of the front
+/// half's jump: what the analysis takes for granted of a merged stage it takes of joined pairs alone.
+const JOINED: u32 = u32::from_le_bytes(*b"JOIN");
+
+/// Whether `code` is a front half joined with its back half ([`branch_to_back_half`]).
+pub fn joined(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.w1 == JOINED && (i.name() == Some("s_branch") || i.name() == Some("s_setpc_b64") && i.ssrc0() == 6))
+}
+
 /// A fused front half's jumps to its linked back half (`s_setpc_b64 s[6:7]`, the back half's
 /// address a merged stage starts with) as the relative branches they amount to, where `target`
 /// (the back half's pc) is within an `s_branch`'s reach: with no program-counter instruction left
 /// the program is structured (no dispatcher), as real waves need (GT7's text counts its output
-/// with wave ballots). The number replaced.
+/// with wave ballots). The number replaced; the jumps are marked either way ([`joined`]).
 pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
     let mut n = 0;
     for i in code.iter_mut() {
         if !(i.enc == Enc::Sop1 && i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
             continue;
         }
+        i.w1 = JOINED;
         let words = (target as i64 - (i.pc as i64 + 4)) / 4;
         if target % 4 != 0 || !(i16::MIN as i64..=i16::MAX as i64).contains(&words) {
             continue;
@@ -212,6 +222,7 @@ pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
         let Ok(b) = decode_program(&[0xBF82_0000 | (words as i16 as u16 as u32)]) else { continue };
         let Some(mut b) = b.into_iter().next() else { continue };
         b.pc = i.pc;
+        b.w1 = JOINED;
         *i = b;
         n += 1;
     }
@@ -233,6 +244,7 @@ mod tests {
         assert_eq!(code[1].pc, 4);
         assert_eq!(code[1].branch_target(), Some(0x400));
         assert!(PcFlow::of(&code).is_none());
+        assert!(joined(&code) && !joined(&main));
     }
 
     #[test]
