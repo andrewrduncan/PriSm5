@@ -2119,6 +2119,30 @@ mod tests {
     }
 
     #[test]
+    fn des_metadata_fill_shim_sets_the_hardware_buffer_format() {
+        // DeS CS 0x80271be00, including the format_xyzw store at byte 0x18.
+        let guest = [
+            0xd746_0004, 0x0401_0c08, 0x7e00_0204, 0x7e02_0205, 0x7e04_0206,
+            0x7e06_0207, 0xe01c_2000, 0x8000_0004, 0xbf81_0000,
+        ];
+        let user = [0xb827_0000, 0x0010_0003, 0x0000_0800, 0x0004_bfac, 0, 0, 0, 0, 0];
+        let use_info = VsharpUse { pc: 0x18, guest_format: Some(75), scalar_byte_stride: false };
+        for dynamic_vsharp_formats in [false, true] {
+            let opts = Opts { dynamic_vsharp_formats, ..Opts::default() };
+            let (mut host, stats) = common_subset_with_vsharp_uses(&guest, &opts, &[use_info], 0x1ff).unwrap();
+            assert_eq!(stats.vsharp_shims, 1);
+            let code = crate::decode_words(&host).unwrap();
+            let store = code.iter().find(|i| i.base_name() == Some("buffer_store_format_xyzw")).unwrap();
+            let vsharp = store.buf_srsrc() as usize;
+            host.truncate(store.pc as usize / 4);
+            host.push(0xbf81_0000);
+            let (s, _) = run_code(&crate::decode_program(&host).unwrap(), 8, 0, user.to_vec());
+            assert_eq!(&s[..4], &user[..4]);
+            assert_eq!(&s[vsharp..vsharp + 4], &[user[0], user[1], user[2], 0x0003_dfac]);
+        }
+    }
+
+    #[test]
     fn formatted_vsharp_shim_handles_index_only_addresses() {
         use crate::asm::Src::{I, S};
         use crate::conformance::{Case, run_emu};
