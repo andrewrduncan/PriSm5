@@ -5151,6 +5151,42 @@ pub(crate) fn precompile_live() -> [u64; 6] {
     std::array::from_fn(|k| PRECOMPILE_LIVE[k].load(Ordering::Relaxed))
 }
 
+/// Only a rotating measurement has a plain dispatch variant to use while
+/// compile::submit_optional builds the measurement on demand.
+fn optional_lod_variant(spec: &rdna::translate::Spec, rotation: bool, background: bool, wait: bool) -> bool {
+    rotation && background && !wait && spec.stage == rdna::translate::Stage::Compute && spec.lod_stats && !spec.batched
+}
+
+pub(crate) static DEFERRED_LOD_PRECOMPILES: AtomicU64 = AtomicU64::new(0);
+
+fn defer_lod_precompile(spec: &rdna::translate::Spec, key: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_DEFER_LOD_PRECOMPILE").as_deref() == Ok("1"))
+        && super::tune::precompile() < 3
+        && optional_lod_variant(spec, shaders::cs_lod_rotation(), super::compile::enabled(), shaders::lod_cs_wait())
+        && !super::pipeuse::recent(key)
+}
+
+#[test]
+fn only_rotating_background_measurements_can_skip_store_creation() {
+    use rdna::translate::{Spec, Stage};
+    let mut s = Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
+    s.lod_stats = true;
+    s.batched = false;
+    assert!(optional_lod_variant(&s, true, true, false));
+    assert!(!optional_lod_variant(&s, false, true, false));
+    assert!(!optional_lod_variant(&s, true, false, false));
+    assert!(!optional_lod_variant(&s, true, true, true));
+    s.batched = true;
+    assert!(!optional_lod_variant(&s, true, true, false));
+    s.batched = false;
+    s.lod_stats = false;
+    assert!(!optional_lod_variant(&s, true, true, false));
+    s.lod_stats = true;
+    s.stage = Stage::Fragment;
+    assert!(!optional_lod_variant(&s, true, true, false));
+}
+
 /// The precompile's compute pipeline: made and kept (`precompile_translation`)
 /// when a recent session used it (`pipeuse`) and the job came with its
 /// shader object (`keep_ok`: not one queued at the session's start); else,
@@ -5168,6 +5204,10 @@ pub(crate) fn precompile_or_warm(tr: &std::sync::Arc<super::shaders::Translated>
     }
     if PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || PIPE_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || super::pcache::stored_for_precompile('c', key) {
         PRECOMPILE_LIVE[2].fetch_add(1, Ordering::Relaxed);
+        return Some(false);
+    }
+    if defer_lod_precompile(&tr.spec, key) {
+        DEFERRED_LOD_PRECOMPILES.fetch_add(1, Ordering::Relaxed);
         return Some(false);
     }
     PRECOMPILE_LIVE[1].fetch_add(1, Ordering::Relaxed);
