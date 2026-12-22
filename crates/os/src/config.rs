@@ -1,6 +1,6 @@
 //! PriSm5 OS's own settings, `os.txt` in PriSm5's user folder (`key = value` lines, as the
 //! launcher's): where the games are, where each game keeps its saves, which PriSm5 starts them,
-//! and the order they were last played in.
+//! the order they were last played in, and how PriSm5 updates itself (`update`).
 
 use dsconfig::paths::{read_kv, Paths};
 use std::path::{Path, PathBuf};
@@ -26,11 +26,16 @@ pub struct Config {
     pub fullscreen: bool,
     /// The games last played, most recent first (their file names in the games folder).
     pub recent: Vec<String>,
+    /// Updates: the channel followed, whether it is checked by itself, and the build the player
+    /// said Later to (not offered again; a newer one is).
+    pub update_channel: crate::update::Channel,
+    pub update_auto: bool,
+    pub update_later: Option<u64>,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, recent: Vec::new() }
+        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
     }
 }
 
@@ -54,6 +59,9 @@ impl Config {
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
+            update_channel: get("update_channel").and_then(crate::update::Channel::from_key).unwrap_or_default(),
+            update_auto: get("update_auto") != Some("0"),
+            update_later: get("update_later").and_then(|v| v.parse().ok()),
         }
     }
 
@@ -70,13 +78,17 @@ impl Config {
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside the app\n\
-             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\n",
+             # update_channel: dev (Developer) or stable; update_auto: 1 checks by itself; update_later: the build not offered again\n\
+             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
             p(&self.games),
             p(&self.saves),
             p(&self.saves_before),
             p(&self.program),
             self.fullscreen as u8,
-            self.recent.join(" | ")
+            self.recent.join(" | "),
+            self.update_channel.key(),
+            self.update_auto as u8,
+            self.update_later.map(|b| b.to_string()).unwrap_or_default()
         )
     }
 
@@ -188,7 +200,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()] };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }

@@ -190,6 +190,9 @@ sysv! {
         std::ptr::write_unaligned(info, mi);
         0
     }
+    /// As `sceKernelGetModuleInfo`; the caller's structure is the same 0x160 bytes (NBA 2K27).
+    fn sceKernelGetModuleInfo2(handle: i32, info: *mut ModuleInfo) -> i32 { sceKernelGetModuleInfo(handle, info) }
+    fn sceKernelGetModuleList2(handles: *mut i32, num: u64, actual: *mut u64) -> i32 { sceKernelGetModuleList(handles, num, actual) }
     fn sceKernelGetModuleList(handles: *mut i32, num: u64, actual: *mut u64) -> i32 {
         let mods = loader::MODULES.read();
         let n = mods.len().min(num as usize);
@@ -229,6 +232,9 @@ sysv! {
         0
     }
     fn sceKernelGetCpumode() -> i32 { 0 }
+    /// The hardware threads a title may use, one bit each: 13. libSceJobManager.prx refuses
+    /// more workers than bits here, and 1 to 13 is the count it takes at all.
+    fn sceKernelGetAvailableCpumask() -> u32 { 0x1FFF }
     fn sceKernelDebugRaiseException(code: u32, param: u64) {
         crate::error!("guest sceKernelDebugRaiseException code={code:#x} param={param:#x}");
         crate::fatal_exit(0xD511, "guest raised a debug exception");
@@ -317,11 +323,12 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    reg!(r, "libkernel_module_info", [sceKernelGetModuleInfo2, sceKernelGetModuleList2]);
     reg!(r, "libkernel", [
         __error, __tls_get_addr, __stack_chk_fail, sceKernelGetProcParam, _sceKernelRtldSetApplicationHeapAPI,
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
         sceKernelGetModuleList, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
-        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelDebugRaiseException,
+        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelGetAvailableCpumask, sceKernelDebugRaiseException,
         sceKernelDebugRaiseExceptionOnReleaseMode, sceKernelInstallExceptionHandler, sceKernelRemoveExceptionHandler, sceKernelRaiseException, _exit, getpid, getppid, signal, sigaction, sigfillset,
         sigemptyset, sigaddset, sigdelset, sigprocmask, _sigprocmask, getrusage, sysctl,
         sceKernelGetSanitizerMallocReplaceExternal, sceKernelGetSanitizerNewReplaceExternal,
