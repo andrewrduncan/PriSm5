@@ -1556,7 +1556,7 @@ impl NativeBackend {
         if let Some(d) = &mut detail { d.lap("gfx: make current"); }
         // (For later command reads: what this list's shaders may write.)
         let shader_writes = SHADER_WRITES.with(|w| w.borrow_mut().take());
-        if entries.iter().any(|e| matches!(e.item, Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. })) {
+        if entries.iter().any(|e| matches!(e.item, Item::Raw(_) | Item::Draw { .. } | Item::Dispatch(_) | Item::DispatchIndirect { .. })) {
             time(if shader_writes.is_some() { "list: shader writes known" } else { "list: shader writes unknown" }, Duration::ZERO);
         }
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;

@@ -72,6 +72,10 @@ pub enum Item {
     /// Ready PM4 words (a native draw: state, programs, draw packet, colour flush). Graphics
     /// queue only.
     Raw(Vec<u32>),
+    /// A native GFX12 draw that may share its acquire and drain with its neighbours
+    /// (`draw_runs`): its words, the span of its head's acquire, where its drain begins, and what
+    /// the run planner needs (None: never in a run).
+    Draw { words: Vec<u32>, acquire: (u32, u32), tail: u32, run: Option<Box<crate::draw_runs::DrawRunFacts>> },
     /// The GPU's 64-bit clock at `va` once earlier work is done (RELEASE_MEM's timestamp; the
     /// host clock, 100 MHz on RDNA like the console's).
     Timestamp { va: u64 },
@@ -649,6 +653,11 @@ impl Queues {
             Ok(())
         };
         let mut zero = ZeroRun::default();
+        // (DS_NATIVE_DRAW_RUNS: which draws keep their acquire and drain.)
+        let runs = crate::draw_runs::enabled().then(|| crate::draw_runs::plan(&list.iter().map(|e| match &e.item {
+            Item::Draw { run, .. } => run.as_deref(),
+            _ => None,
+        }).collect::<Vec<_>>()));
         for (at, e) in list.iter().enumerate() {
             let repeated = q.0 == 0 && !lane.mec && crate::engine::reuse_enabled()
                 && zero.repeated(&e.item);
@@ -670,6 +679,13 @@ impl Queues {
                 Item::OcclusionSample { va } => ib.occlusion_sample(*va),
                 Item::WriteData { va, data } => ib.write_data(*va, data),
                 Item::Raw(words) => ib.w.extend_from_slice(words),
+                Item::Draw { words, acquire, tail, .. } => {
+                    let keep = runs.as_ref().map_or((true, true), |r| r[at]);
+                    if keep != (true, true) {
+                        crate::engine::time(if keep.1 { "draw run: ended" } else { "draw run: drain left out" }, std::time::Duration::ZERO);
+                    }
+                    crate::draw_runs::emit(words, (acquire.0 as usize, acquire.1 as usize), *tail as usize, keep, &mut ib.w);
+                }
                 Item::PredicatedWriteData { va, data, address, control } => ib.predicated_write_data(*va, data, *address, *control),
                 Item::CopyData { src, dst, wide } => {
                     ib.copy_data(*src, *dst, *wide);
@@ -726,7 +742,7 @@ impl Queues {
                 let id = match &e.item {
                     Item::Dispatch(d) | Item::DispatchIndirect { d, .. } =>
                         Some(crate::watchdog::breadcrumb_dispatch(d.code_va, d.groups)),
-                    Item::Raw(words) if !words.is_empty() => Some(crate::watchdog::breadcrumb_draw(words)),
+                    Item::Raw(words) | Item::Draw { words, .. } if !words.is_empty() => Some(crate::watchdog::breadcrumb_draw(words)),
                     _ => None,
                 };
                 if let Some(id) = id {
@@ -736,7 +752,7 @@ impl Queues {
             if s.stamps.is_some() {
                 kinds.set(kinds.get() | match &e.item {
                     Item::Dispatch(_) | Item::DispatchIndirect { .. } => 1,
-                    Item::Raw(w) if !w.is_empty() => 2,
+                    Item::Raw(w) | Item::Draw { words: w, .. } if !w.is_empty() => 2,
                     Item::Barrier | Item::CpBarrier { .. } | Item::PfpSyncMe | Item::Notify => 0,
                     _ => 4,
                 });

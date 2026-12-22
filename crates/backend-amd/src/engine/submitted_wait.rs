@@ -78,7 +78,7 @@ pub(super) fn writes(entries: &[Entry]) -> Vec<Write> {
         match &entry.item {
             Item::LabelWrite { va, wide, value, when: When::EndOfPipe, .. } =>
                 writes.push(Write::Label { start: *va, bytes: if *wide { 8 } else { 4 }, value: *value }),
-            Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. } => writes.push(Write::Shader),
+            Item::Raw(_) | Item::Draw { .. } | Item::Dispatch(_) | Item::DispatchIndirect { .. } => writes.push(Write::Shader),
             item => writes.extend(item.cp_access().1
                 .map(|(start, bytes)| Write::Range { start, bytes })),
         }

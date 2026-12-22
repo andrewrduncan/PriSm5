@@ -1295,7 +1295,7 @@ s_endpgm
             colours, target_mask, shader_mask, exports, instances, index, indirect,
             param_exports,
         };
-        let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        let (mut ib, label, marks) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         lap("draw12: encode");
         // DS_NATIVE_DRAW_LOG=display and DS_NATIVE_DRAW_LOG_TARGET=VA (diagnosis, MAIN 07:32: the
         // NaN lit target): the first 64 GFX12 draws whose colour target is at VA, with their
@@ -1332,6 +1332,8 @@ s_endpgm
             self.skipped.note_unbound_colour(&reason);
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        // (The run marks, from the end: clears may still go in front.)
+        let from_end = (ib.w.len() - marks.acquire.0, ib.w.len() - marks.acquire.1, ib.w.len() - marks.tail);
         // (A check that cannot be made leaves the backing as it was, and is tried again.)
         let (colour_clears, checked, metadata_reads) = self.gfx12_colour_dcc_fills(&dcc_bound).unwrap_or_else(|why| {
             gfx12_state::warn_bringup(format!("colour metadata clear check: {why}"));
@@ -1340,6 +1342,8 @@ s_endpgm
         if let Some(reads) = &mut spans.reads {
             reads.extend(metadata_reads);
         }
+        // (Clears and DCC fills in front carry dispatches and barriers: such a draw is no run's.)
+        let runnable = clears.is_empty() && colour_clears.is_empty();
         if !clears.is_empty() {
             ib.w.splice(0..0, clears);
         }
@@ -1354,7 +1358,20 @@ s_endpgm
         // rendered when the node is accepted: `commit_node_rendered`, MEM 07:41.)
         NODE_RENDERED.with(|r| r.borrow_mut().extend(rendered_shadows));
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
-        Ok((Item::Raw(ib.w), spans))
+        let run = (runnable && crate::draw_runs::enabled()).then(|| draw_attachment_spans(&|a| read(a)).map(|spans_out| {
+            // (The bound targets and the area: every colour slot's registers, the depth
+            // target's, the screen and generic scissors.)
+            let mut key: Vec<u32> = (0..8).flat_map(|n| [0x28c60, 0x28c6c, 0x28c70, 0x28c74, 0x28c94].map(|r| read(r + 0x3c * n))
+                .into_iter().chain([read(0x28e40 + 4 * n), read(0x28ec0 + 4 * n), read(0x28ee0 + 4 * n)])).collect();
+            key.extend([0x28008, 0x2801c, 0x28040, 0x28044, 0x28048, 0x2804c, 0x28014, 0x28030, 0x28034, 0x28240, 0x28244, 0x28238].map(|r| read(r)));
+            Box::new(crate::draw_runs::DrawRunFacts {
+                key, targets: spans_out.into_iter().map(|r| (r.start, r.end - r.start)).collect(),
+                reads: spans.reads.clone(), writes: spans.writes.clone(),
+            })
+        })).flatten();
+        let len = ib.w.len();
+        let item = Item::Draw { acquire: ((len - from_end.0) as u32, (len - from_end.1) as u32), tail: (len - from_end.2) as u32, words: ib.w, run };
+        Ok((item, spans))
     }
 
     /// The guest program at `code_base` and its identity (`ProgramCodes`).

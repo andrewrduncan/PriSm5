@@ -1203,16 +1203,35 @@ impl BringupBindings {
     }
 }
 
+/// Where a single draw's words hold what a run of draws needs only once (DS_NATIVE_DRAW_RUNS,
+/// R2 09:13): the head's cache acquire `[acquire.0, acquire.1)` (one at the run's start) and,
+/// from `tail` on, the flushes, the label release and (added by the caller) the wait on it (one
+/// at the run's end).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawMarks {
+    pub acquire: (usize, usize),
+    pub tail: usize,
+}
+
 pub(crate) fn encode_bringup_draw(
     ctx: PreallocatedPieceContext, draw: PreallocatedPieceDraw<'_>,
     rings: Gfx12Rings, bindings: &BringupBindings,
-) -> Result<(Ib, u32), String> {
-    encode_preallocated_piece_with_depth(ctx, &[draw], None, rings, Some(bindings))
+) -> Result<(Ib, u32, DrawMarks), String> {
+    let mut marks = DrawMarks::default();
+    let (ib, label) = encode_marked(ctx, &[draw], None, rings, Some(bindings), Some(&mut marks))?;
+    Ok((ib, label, marks))
 }
 
 fn encode_preallocated_piece_with_depth(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
     rings: Gfx12Rings, bringup: Option<&BringupBindings>,
+) -> Result<(Ib, u32), String> {
+    encode_marked(ctx, draws, depth, rings, bringup, None)
+}
+
+fn encode_marked(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
+    rings: Gfx12Rings, bringup: Option<&BringupBindings>, mut marks: Option<&mut DrawMarks>,
 ) -> Result<(Ib, u32), String> {
     const MAX_DRAWS: usize = 16;
     if draws.is_empty() || draws.len() > MAX_DRAWS {
@@ -1271,7 +1290,11 @@ fn encode_preallocated_piece_with_depth(
             bindings.bind(&mut state);
         }
         preamble_gfx12_with_rings(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va, rings);
+        let acquire_start = ib.w.len();
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
+        if let Some(m) = marks.as_deref_mut() {
+            m.acquire = (acquire_start, ib.w.len());
+        }
         state.emit(&mut ib);
         if let Some(bindings) = bringup {
             if let Some(indirect) = &bindings.indirect {
@@ -1283,6 +1306,9 @@ fn encode_preallocated_piece_with_depth(
             }
         } else {
             ib.draw_auto(draw.template.count, 1);
+        }
+        if let Some(m) = marks.as_deref_mut() {
+            m.tail = ib.w.len();
         }
         if depth.is_some() {
             flush_d32s8_gfx12(&mut ib);
@@ -1463,7 +1489,7 @@ mod tests {
         let draw = PreallocatedPieceDraw {
             template: &template, target, es: &es, ps: &ps, es_bytes: 64, ps_bytes: 64,
         };
-        let (ib, _) = encode_bringup_draw(ctx, draw, Gfx12Rings::NAVI48, &bindings).unwrap();
+        let (ib, _, _) = encode_bringup_draw(ctx, draw, Gfx12Rings::NAVI48, &bindings).unwrap();
         let mut expected = Ib::new(true);
         expected.draw_indexed(0x9000_0000, 8, 6, 2, 3);
         assert!(ib.w.windows(expected.w.len()).any(|words| words == expected.w));

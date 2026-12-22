@@ -23,6 +23,7 @@ pub mod program;
 pub mod queue;
 #[cfg(target_os = "linux")]
 pub mod submit;
+pub mod draw_runs;
 pub mod sync;
 pub mod vm;
 #[cfg(target_os = "linux")]
