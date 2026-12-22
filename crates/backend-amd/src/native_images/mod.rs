@@ -41,6 +41,12 @@ impl GuestTexture {
         (((w1 >> 30) | ((w2 & 4095) << 2)) + 1, ((w2 >> 14) & 16383) + 1)
     }
 
+    // Decoded BC shadows are sampled as plain texels. No inverse encoder
+    // exists for publishing a store to the original blocks.
+    pub(crate) fn decoded_block_shadow(self) -> bool {
+        Bc::of(self.format()).is_some()
+    }
+
     pub fn is_compressed(self) -> bool {
         self.words[6] & (1 << 21) != 0
     }
@@ -1116,6 +1122,7 @@ mod bc_tests {
             // 7x5, touching partial blocks on two edges.
             let words = [0x0400_0000, format << 20 | 2 << 30, 1 | 4 << 14, 0x9090_0fac, 0, 0, 0x21, 0];
             let p = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), Some(4)).unwrap();
+            assert!(GuestTexture::decode(words).decoded_block_shadow());
             assert_eq!(p.host.format, host);
             assert_eq!(p.guest.extent(0, 0), Some((2, 2)));
             let mut guest = vec![0; (p.guest_range().end - p.guest_range().start) as usize];
