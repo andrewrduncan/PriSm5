@@ -256,6 +256,7 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
         let host = Arc::downgrade(host);
         let _ = std::thread::Builder::new().name("native-table-watch".into()).spawn(move || {
             let mut found = HashSet::new();
+            let mut ranges = CodeRanges::default();
             loop {
                 std::thread::sleep(WATCH_EVERY);
                 let Some(host) = host.upgrade() else { return };
@@ -264,7 +265,10 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
                     continue;
                 }
                 let t0 = Instant::now();
-                for (key, words) in loaded(keys, &mut found, |va| host.program(va)) {
+                // (REUSE-MAP T3/T4, MAIN 09:10: a code range whose pages no CPU store reached since
+                // the last read is not read again; the write watch's proof, or a read.)
+                let program = |va: u64| ranges.read_if_changed(va, |va, len, token| host.shadow_scan(va, len, token), |va| host.program(va));
+                for (key, words) in loaded(keys, &mut found, program) {
                     let Some(launch) = recipes().known.lock().unwrap().get(&key).and_then(|l| l.first()).map(Recipe::launch) else { continue };
                     super::time("table ahead: code found by the watch", Duration::ZERO);
                     code_seen(&words, launch);
@@ -276,6 +280,52 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
 }
 
 type CodeKey = (u64, u64, u32, u32, u8, bool);
+
+/// The code ranges the watch read and found no match in, each with a write-watch token taken
+/// just before that read (REUSE-MAP T3: a page is valid while armed and not written since).
+#[derive(Default)]
+struct CodeRanges(std::cell::RefCell<HashMap<u64, (u64, u64)>>);
+
+/// The bytes the watch proves unchanged for a code base it read as `len` bytes (or found no
+/// program at): at most one program's extent.
+const WATCH_SPAN: u64 = 0x10000;
+
+impl CodeRanges {
+    /// The program at `va`, read only when the write watch cannot prove its range unchanged
+    /// since the last read (`scan`: `NativeHost::shadow_scan`). Re-arms before each read, so a
+    /// store during the read is seen next time. None also when proven unchanged (nothing new).
+    fn read_if_changed(&self, va: u64, scan: impl Fn(u64, u64, Option<u64>) -> Option<(u64, Option<Vec<u64>>)>,
+        program: impl Fn(u64) -> Option<Arc<[u32]>>) -> Option<Arc<[u32]>> {
+        let prior = self.0.borrow().get(&va).copied();
+        let len = prior.map_or(WATCH_SPAN, |(_, len)| len);
+        match scan(va, len, prior.map(|(token, _)| token)) {
+            Some((next, pages)) => {
+                if prior.is_some() && pages.as_ref().is_some_and(|p| p.is_empty()) {
+                    self.0.borrow_mut().insert(va, (next, len));
+                    super::time("table ahead: code unchanged (write watch)", Duration::ZERO);
+                    return None;
+                }
+                let words = program(va);
+                // (The extent next time: what was read, never less than one page.)
+                let read = words.as_ref().map_or(WATCH_SPAN, |w| (w.len() as u64 * 4).max(4096));
+                if read == len {
+                    self.0.borrow_mut().insert(va, (next, len));
+                } else {
+                    // (A different extent needs its own baseline: arm it now, before the next read.)
+                    self.0.borrow_mut().remove(&va);
+                    if let Some((token, _)) = scan(va, read, None) {
+                        self.0.borrow_mut().insert(va, (token, read));
+                    }
+                }
+                words
+            }
+            None => {
+                self.0.borrow_mut().remove(&va);
+                program(va)
+            }
+        }
+    }
+}
 
 /// Of `keys`, those whose exact code (by its words' hash) is now in guest memory, with that
 /// code; each is noted in `found` and not returned again.
@@ -365,6 +415,18 @@ mod tests {
         let key = (words_hash(&code), 0x1000, 1, 2, 64, true);
         let mut found = HashSet::new();
         assert!(loaded(vec![key], &mut found, |_| None).is_empty(), "not loaded yet");
+        // (T3: an unchanged range is not read again; a store, a lost proof or no watch reads.)
+        let ranges = CodeRanges::default();
+        let reads = std::cell::Cell::new(0);
+        let read = |_: u64| { reads.set(reads.get() + 1); Some(other.clone()) };
+        let clean = |_: u64, _: u64, _: Option<u64>| Some((7, Some(Vec::new())));
+        assert!(ranges.read_if_changed(0x1000, clean, read).is_some(), "first look reads");
+        assert!(ranges.read_if_changed(0x1000, clean, read).is_none(), "unchanged: no read");
+        assert_eq!(reads.get(), 1);
+        assert!(ranges.read_if_changed(0x1000, |_, _, _| Some((8, Some(vec![0x1000]))), read).is_some(), "a store reads");
+        assert!(ranges.read_if_changed(0x1000, |_, _, _| Some((9, None)), read).is_some(), "no proof reads");
+        assert!(ranges.read_if_changed(0x1000, |_, _, _| None, read).is_some(), "no watch reads");
+        assert_eq!(reads.get(), 4);
         assert!(loaded(vec![key], &mut found, |_| Some(other.clone())).is_empty(), "other code at the address");
         let hit = loaded(vec![key], &mut found, |va| (va == 0x1000).then(|| code.clone()));
         assert_eq!(hit.len(), 1);
