@@ -511,3 +511,44 @@ stills sample discrete times. The comparison images were deleted.
 
 The default Metal release build, Vulkan and `metal-native` release
 checks, 19 command processor tests and crate dependency rules all passed.
+
+### Input waits and forwarded-copy readers (2026-12-21)
+
+The Metal profile now names the writer of a batch that `gpu-gfx` waits
+for before reading its inputs, and that batch's progress. In a 36.6 fps
+census almost all of it (0.66 ms/flip, 0.8 waits a flip) was a dispatch
+shader read waiting on compute queue `gpu-acb0x20` while its batch ran
+on the GPU. This is GPU-side latency, not CPU contention. The image cache
+and write-log locks together cost about 0.07 ms/flip, so splitting them
+is not worth it.
+
+A 10-second Time Profiler sample in gameplay put `forward::uncovered` at
+6.7% of `gpu-gfx` samples and 5.8% across the graphics threads and
+workers. Every change to the forwarded entries (hundreds a frame) made
+readers rebuild their copy of up to 256 entries: three `Arc` clones per
+entry, then the drops, while other threads spun or slept on the lock
+of the on-demand shared copy. Two behavior-preserving changes:
+
+1. Each entry's forwarded data (base, words, old words, earlier copies)
+   is one `Arc<Fwd>`. `uncovered` fell to 5.4% of `gpu-gfx`, but the
+   lock spinning remained.
+2. The writer publishes the readers' list in `note_span`, under the
+   entries' lock before `GEN` moves. Readers only clone the list's `Arc`.
+   `uncovered` fell to 2.0% of `gpu-gfx` and the publishing cost 3.1%,
+   for 5.1% net against 6.7%. Across all graphics threads the forwarding
+   cost fell from 5.8% to 3.1%.
+
+| Arm | Gameplay FPS | Scheduled `gpu-gfx` CPU (ms/flip) |
+|---|---:|---:|
+| Baseline | 35.9 / 36.2 / 34.8 | 20.19 / 20.44 / 19.75 |
+| 1: shared `Fwd` | 36.4 / 36.3 / 34.9 | 19.66 / 20.19 / 20.43 |
+| 1 + 2 | 35.0 / 34.8 | 20.72 / 20.64 |
+
+The third baseline and third arm-1 runs came last, after the 1 + 2 runs.
+All arms fell about 1 fps over the session, so the 1 + 2 runs compare
+with those. FPS and scheduled CPU do not resolve a change of this size.
+The changes are kept for the profiler result and simpler code. All frames
+showed the expected geometry. One arm-1 frame was brighter (6.3 against
+the others, which were within 1.0–1.7 of one another), like the
+unexplained one-off brightness change in the split-2 runs. Forward tests,
+Vulkan and `metal-native` checks and the crate dependency rules passed.
