@@ -15,7 +15,7 @@ fn translator_settings(dir: &std::path::Path, keys: &mut std::collections::BTree
             // constructs standalone replay specs, outside runtime translation.
             let src = std::fs::read_to_string(path).unwrap();
             for key in src.split('"') {
-                if (key.starts_with("DS_") || key.starts_with("RDNA_"))
+                if (key.starts_with("DS_") || key.starts_with("RDNA_")) && key != "DS_" && key != "RDNA_"
                     && key.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
                 {
                     keys.insert(key.to_owned());
