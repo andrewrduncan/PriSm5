@@ -91,12 +91,18 @@ impl CacheInvalidate {
 pub struct Ib {
     pub w: Vec<u32>,
     gfx12: bool,
+    mec: bool,
     pub(crate) gl2_invalidates: u32,
 }
 
 impl Ib {
+    /// Graphics ring, including compute dispatches issued on it.
     pub fn new(gfx12: bool) -> Ib {
-        Ib { w: Vec::with_capacity(256), gfx12, gl2_invalidates: 0 }
+        Self::for_ring(gfx12, false)
+    }
+
+    pub fn for_ring(gfx12: bool, mec: bool) -> Ib {
+        Ib { w: Vec::with_capacity(256), gfx12, mec, gl2_invalidates: 0 }
     }
 
     pub fn sh(&mut self, reg: u32, vals: &[u32]) {
@@ -132,7 +138,9 @@ impl Ib {
             gcr |= u32::from(cache.l2) << 5; // GLM_INV
             gcr |= u32::from(cache.scalar || cache.vector) << 9; // GL1_INV
         }
-        let size_hi = if self.gfx12 { 0xff } else { 0x00ff_ffff };
+        // Mesa ac_emit_cp_acquire_mem: on GFX11+ the graphics packet
+        // uses 24 high bits, while MEC sets only the low eight.
+        let size_hi = if self.mec { 0xff } else { 0x00ff_ffff };
         self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, size_hi, 0, 0, 0xA, gcr]);
         self.gl2_invalidates += u32::from(cache.l2);
     }
@@ -338,6 +346,72 @@ mod tests {
         let mut gfx = Ib::new(false);
         gfx.dispatch_indirect(&d, 0x12_3456_7890, false);
         assert_eq!(gfx.w[gfx.w.len() - 7..], [pkt3(SET_BASE, 2) | SHADER_TYPE_CS, 1, 0x3456_7890, 0x12, pkt3(DISPATCH_INDIRECT, 1) | SHADER_TYPE_CS, 0, 5]);
+    }
+
+    #[test]
+    fn full_acquire_size_tracks_ring_on_both_generations() {
+        for (gfx12, gcr) in [(false, 0xc3b0), (true, 0xc180)] {
+            for (mec, high) in [(false, 0xff_ffff), (true, 0xff)] {
+                let mut ib = Ib::for_ring(gfx12, mec);
+                for _ in 0..2 {
+                    ib.cs_partial_flush();
+                    ib.acquire_inv();
+                }
+                let pair = [0xc0004600, 0x407, 0xc0065800, 0, u32::MAX, high, 0, 0, 10, gcr];
+                assert_eq!(ib.w, pair.repeat(2));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native AMD GPU under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_repeated_compute_barriers() {
+        use crate::{device::Device, program::aco, queue::{Engine, GpuBuf, Queue}, sync::QueueId};
+        use std::{sync::Arc, time::Duration};
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let code = GpuBuf::shader_data(&dev, 4096, true).unwrap();
+        let data = GpuBuf::new(&dev, 65536, false, false).unwrap();
+        let tags = GpuBuf::with(&dev, 65536, false, false, true).unwrap();
+        // Each workgroup writes its lane numbers to a separate row.
+        let rsrc2 = (2 << 1) | (1 << 7);
+        let program = aco::bridge().unwrap().lift(gfx, "s_lshl_b32 s3, s2, 8
+v_lshlrev_b32 v1, 2, v0
+v_add_nc_u32 v1, s3, v1
+global_store_dword v1, v0, s[0:1]
+s_endpgm
+", Some(rsrc2), 0).unwrap();
+        code.write(0, &program.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        for (lane, engine) in [Engine::Gfx, Engine::Compute { ring: 0 }].into_iter().enumerate() {
+            let mut queue = Queue::new(&dev, QueueId(lane as u8), engine).unwrap();
+            data.write(0, &[0xff; 65536]);
+            tags.write(0, &[0; 4096]);
+            let mut ib = Ib::for_ring(gfx.is_gfx12(), lane != 0);
+            ib.acquire_inv();
+            for n in 0..20 {
+                let base = data.va + n * 2048;
+                ib.dispatch(&Dispatch {
+                    code_va: code.va, rsrc1: ((program.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
+                    rsrc2, rsrc3: 0, tmpring: 0, initiator: 1, groups: [8, 1, 1], threads: [64, 1, 1],
+                    user: vec![base as u32, (base >> 32) as u32],
+                });
+                ib.release(tags.va + n * 16, Some(n + 1), true, false);
+                for _ in 0..2 {
+                    ib.cs_partial_flush();
+                    ib.acquire_inv();
+                }
+                ib.write_data(tags.va + n * 16 + 8, &[n as u32 + 1, 0]);
+            }
+            let t = queue.submit(&mut ib, &[], 0).unwrap();
+            assert!(queue.wait(t.seq, Duration::from_secs(2)).unwrap());
+            for n in 0..20 {
+                assert_eq!(tags.read_u64(n * 16), n + 1);
+                assert_eq!(tags.read_u64(n * 16 + 8), n + 1);
+                for i in (0..512).step_by(2) {
+                    assert_eq!(data.read_u64(n * 2048 + i * 4), (i % 64) | (((i + 1) % 64) << 32));
+                }
+            }
+        }
     }
 
     #[test]
