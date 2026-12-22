@@ -5028,6 +5028,12 @@ pub(super) fn compute_key_prepared(key: u64) -> bool {
 /// The place of translation key `key`'s compute pipeline among those the last sessions used
 /// (`pipeuse::ahead_rank`), in a push mode whose pipeline the store holds: what a session's
 /// start makes ahead (`precompile::pipelines_ahead`). None: not used then, or not stored.
+/// The place of the compute pipeline of translation `key` in the last sessions' order of first
+/// use, stored or not (a preparation's order, `compbench::work_list`).
+pub(crate) fn compute_first_use(key: u64) -> Option<u32> {
+    [true, false].into_iter().filter_map(|m| super::pipeuse::ahead_rank(push_key(key, m))).min()
+}
+
 pub(crate) fn compute_ahead_rank(key: u64) -> Option<u32> {
     [true, false].into_iter().map(|m| push_key(key, m)).filter_map(|k| super::pipeuse::ahead_rank(k).filter(|_| super::pcache::stored_cheap('c', k))).min()
 }
@@ -5057,7 +5063,7 @@ pub(crate) fn compute_pipe_in_flight(tr: &super::shaders::Translated) -> bool {
 }
 
 /// The graphics pipeline of a draw scanned ahead of its use (`draw`).
-pub(crate) use draw::{gfx_ahead_rank, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
+pub(crate) use draw::{gfx_ahead_rank, gfx_first_use, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
 
 /// Creates the compute pipeline of a stage prepared ahead of its use
 /// (`gpu::compile` workers): Some(true) when it was created here,
