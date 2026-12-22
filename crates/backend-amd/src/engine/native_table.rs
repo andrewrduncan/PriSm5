@@ -1315,6 +1315,33 @@ impl NativeBackend {
                 super::time("shadow: partial upload", t0.elapsed());
                 return;
             }
+            // A newer shadow must settle before the GPU reads guest memory.
+            // Snapshot first-writer pages before dispatch, under the same guard.
+            if !ahead {
+                let upload = pool.try_gpu_upload(self.queues.vm(), &mut plan, bytes, || {
+                    if written {
+                        self.seen_pages.lock().unwrap().record(range.start, bytes);
+                    }
+                });
+                match upload {
+                    Ok(Some(image)) => {
+                        if written {
+                            image.set_pages_seen();
+                        }
+                        // No CPU content sum was calculated.
+                        result = Ok((image, None));
+                        timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                        timing[2] = bytes.len() as u64;
+                        super::time("shadow: GPU detile", t0.elapsed());
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        return;
+                    }
+                }
+            }
             let hash = fast_hash(bytes);
             timing[0] = t0.elapsed().as_micros() as u64;
             result = match &known {

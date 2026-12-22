@@ -12,6 +12,7 @@ use std::{
 /// BOs until all submitted users complete. The engine owns one pool per VM.
 pub struct NativeImagePool {
     device: Arc<Device>,
+    converter: std::sync::OnceLock<Option<std::sync::Mutex<super::detile::Converter>>>,
     budget: Arc<Budget>,
     in_flight: HashMap<u64, (Arc<NativeImage>, TicketSet)>,
 }
@@ -46,6 +47,7 @@ impl Drop for Allocation {
 impl NativeImagePool {
     pub fn new(device: Arc<Device>, limit: u64) -> Self {
         Self {
+            converter: Default::default(),
             device, budget: Arc::new(Budget { limit, used: AtomicU64::new(0) }),
             in_flight: HashMap::new(),
         }
@@ -64,6 +66,39 @@ impl NativeImagePool {
         assert_eq!(image.allocation_size(), bytes);
         image.allocation = Some(allocation);
         Ok(Arc::new(image))
+    }
+
+    /// Try only inside the contiguous guest read guard, after retiring prior
+    /// writers. None keeps the plan intact for the CPU path and its full hash.
+    pub fn try_gpu_upload(
+        &self, vm: &crate::vm::VmManager, plan: &mut Option<LinearImagePlan>, guest: &[u8], before_read: impl FnOnce(),
+    ) -> Result<Option<Arc<NativeImage>>, String> {
+        use super::detile::{Axes, Converter};
+        static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min = *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok()
+            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+        let Some(p) = plan.as_ref() else { return Ok(None) };
+        let range = p.guest_range();
+        if min == 0 || p.size() < min || guest.as_ptr() as u64 != range.start
+            || guest.len() as u64 != range.end - range.start
+        {
+            return Ok(None);
+        }
+        let Some(axes) = Axes::new(p) else { return Ok(None) };
+        let Some(converter) = self.converter.get_or_init(|| {
+            Converter::new(&self.device).map_err(|e| eprintln!("native GPU detile unavailable: {e}"))
+                .ok().map(std::sync::Mutex::new)
+        }) else { return Ok(None) };
+        let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
+        let allocation = self.budget.reserve(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
+        let gfx = self.device.info.gfx.ok_or("image hardware level")?;
+        let buffer = crate::queue::GpuBuf::new(&self.device, p.size(), false, false)?;
+        let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
+        before_read();
+        if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into() })))
     }
 
     /// Record a successful submission while the caller still owns its image.
