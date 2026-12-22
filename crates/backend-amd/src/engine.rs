@@ -1965,12 +1965,13 @@ fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, draws: bool
     if nodes > 64 {
         return Some("load: proof gives up: over 64 nodes");
     }
+    // (CP writes in the open list: releases, WRITE_DATA, COPY_DATA, DMA, counter dumps,
+    // LodStats. The walker knows their ranges exactly and ends the list at a Load over one
+    // before it asks here (`writes_open`, test a_load_over_an_open_cp_write_seals_whatever_the_
+    // shaders), as Vulkan's open batch knows its CP writes (REUSE-MAP S13, S28). So only
+    // shaders are this proof's to judge, and such nodes no longer end it.)
     ops.find_map(|op| match op {
         Op::Draw(_) if !draws => Some("load: proof gives up: a draw in the list"),
-        Op::Release(_) => Some("load: proof gives up: a release in the list"),
-        Op::Memory(_) => Some("load: proof gives up: a memory node in the list"),
-        // (Counter dumps, ZPASS_DONE and SAMPLE_PIPELINESTAT, write guest memory.)
-        Op::Sync(guest_gpu::ir::Sync::Event { counters: Some(_), .. }) => Some("load: proof gives up: a counter dump in the list"),
         _ => None,
     })
 }
@@ -2927,10 +2928,11 @@ mod access_tests {
         assert_eq!(load_proof_gives_up(false, true, 100, false, mem.iter()), Some("load: proof off"));
         assert_eq!(load_proof_gives_up(true, true, 100, false, mem.iter()), Some("load: proof gives up: CP items in the list"));
         assert_eq!(load_proof_gives_up(true, false, 65, false, mem.iter()), Some("load: proof gives up: over 64 nodes"));
-        assert_eq!(load_proof_gives_up(true, false, 2, false, mem.iter()), Some("load: proof gives up: a memory node in the list"));
         assert_eq!(load_proof_gives_up(true, false, 1, false, [Op::Nop].iter()), None);
+        // (CP writes are the walker's: it knows their ranges exactly.)
         let dump = Op::Sync(guest_gpu::ir::Sync::Event { event: 0x15, counters: Some(0x1000) });
-        assert_eq!(load_proof_gives_up(true, false, 1, true, [dump].iter()), Some("load: proof gives up: a counter dump in the list"));
+        assert_eq!(load_proof_gives_up(true, false, 3, true, [dump, copy.clone(), Op::Nop].iter()), None);
+        assert_eq!(load_proof_gives_up(true, false, 2, false, [copy, Op::Draw(guest_gpu::ir::Draw::Auto { count: 3 })].iter()), Some("load: proof gives up: a draw in the list"));
     }
 
     #[test]

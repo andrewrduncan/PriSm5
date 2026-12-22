@@ -852,6 +852,24 @@ mod tests {
         assert_eq!(h.lists[0].0.submitted_waits().len(), 1);
     }
 
+    /// REUSE-MAP S13/S28 for native (ARCH, MAIN 09:10): the open list's CP writes are known
+    /// exactly here, so a Load over bytes one of them writes ends the list whatever the
+    /// backend's shader proof says, and one elsewhere leaves it open. The backend's Load proof
+    /// relies on this and looks only at shaders.
+    #[test]
+    fn a_load_over_an_open_cp_write_seals_whatever_the_shaders() {
+        let pairs = DATA + 8;
+        for (target, seals) in [(pairs, vec![(2, Seal::Load), (1, Seal::BufferEnd)]), (DATA + 0x100, vec![(3, Seal::BufferEnd)])] {
+            let (mut w, mut h) = (walk(), Fake::default());
+            h.put(pairs, &[0x8c, 1]);
+            let write = packet(op::WRITE_DATA, &[5 << 8, target as u32, 0, 7]);
+            let load = packet(op::LOAD_SH_REG_INDEX, &[pairs as u32, 0, 1]);
+            start(&mut w, &mut h, &[draw(), write, load, draw()]);
+            assert_eq!(w.run(&mut h), Walked::Done);
+            assert_eq!(h.seals(), seals, "write at {target:#x}");
+        }
+    }
+
     #[test]
     fn an_open_writer_prevents_using_a_submitted_wait_receipt() {
         let writer = SubmittedWait { queue: 2, seq: 17 };
