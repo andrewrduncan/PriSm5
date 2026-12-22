@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -4360,7 +4360,7 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // this template and user data again while every word it read is unchanged, `PsFull`.)
     let cache = tkey != 0 && ps_full_on();
     if cache {
-        if let Some(p) = ps_full_take(slot, id, &user) {
+        if let Some(p) = ps_full_take(slot, addr, tkey, &user) {
             spec_vecs_back(spec);
             prep_lap_end();
             return Ok(p);
@@ -4369,36 +4369,61 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
     if cache {
         if let Ok(p) = &r {
-            ps_full_put(slot, id, &user, p);
+            ps_full_put(slot, addr, tkey, &user, p);
         }
     }
     spec_vecs_back(spec);
     r
 }
 
-/// A pixel stage's last full-path preparation per template slot (`prepare_ps_r2`): the lean
-/// lane refuses stages with texture tables, whose full preparation reads hundreds of descriptor
-/// ranges (one title's: 579 words in 406 ranges, 19 us). Taken again for the same template (its
-/// id: program, specialization registers, switches' generation, shader registrations, batched
-/// and LOD-measuring flags) and user data, on the same thread's run-time format memo, while
-/// every word it read is unchanged (`words_unchanged`: descriptors, samplers, texture tables and
-/// the records naming their entries alike; what it could not read is still unreadable) and its
-/// depth-comparison views hold (`depth_views_hold`: the only part that depends on the image
-/// cache; images themselves are looked up when the stage is bound). Not kept: preparations with
-/// probes, unread ranges or learned tables (whose lists grow with the GPU's reports).
+/// A pixel stage's last full-path preparations per template slot (`prepare_ps_r2`), `PS_FULL_WAYS`
+/// of them: the lean lane refuses stages with texture tables, whose full preparation reads
+/// hundreds of descriptor ranges (one title's: 579 words in 406 ranges, 19 us). Taken again for
+/// the same program, specialization (`tmpl_key`: the template's content, so a template made again
+/// after its slot held another still matches), switches' generation and shader registrations,
+/// user data and the thread's run-time format memo, while every word it read is unchanged
+/// (`words_unchanged`: descriptors, samplers, texture tables and the records naming their entries
+/// alike; what it could not read is still unreadable) and its depth-comparison views hold
+/// (`depth_views_hold`: the only part that depends on the image cache; images themselves are
+/// looked up when the stage is bound). Not kept: preparations with probes, unread ranges or
+/// learned tables (whose lists grow with the GPU's reports).
 struct PsFull {
-    id: u64,
-    user: [u32; 32],
-    fmt_gen: u64,
+    key: PsFullKey,
     p: Prepared,
+    /// `tmpl_tick` at its last use (the way replaced is the older).
+    used: u32,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PsFullKey {
+    addr: u64,
+    tkey: u64,
+    tune_gen: u64,
+    regs: u64,
+    fmt_gen: u64,
+    user: [u32; 32],
+}
+
+impl PsFullKey {
+    fn now(addr: u64, tkey: u64, user: &[u32; 32]) -> PsFullKey {
+        PsFullKey { addr, tkey, tune_gen: super::tune::generation(), regs: crate::hle::libs::agc::shader_registrations(), fmt_gen: FMT_GEN.with(|g| g.get()), user: *user }
+    }
+
+    /// The same stage but for its user data.
+    fn same_stage(&self, o: &PsFullKey) -> bool {
+        (self.addr, self.tkey, self.tune_gen, self.regs, self.fmt_gen) == (o.addr, o.tkey, o.tune_gen, o.regs, o.fmt_gen)
+    }
+}
+
+const PS_FULL_WAYS: usize = 2;
 
 thread_local! {
     static PS_FULL: std::cell::RefCell<Vec<Option<PsFull>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// [hits, first sight or another key, words changed, depth views changed, not kept, hit cycles].
-static PS_FULL_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// [hits, first sight, same stage with other user data, another stage, words changed, depth
+/// views changed, not kept, hit cycles].
+static PS_FULL_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// `DS_PS_CACHE=0`: every such stage prepared in full (A/B).
 fn ps_full_on() -> bool {
@@ -4410,61 +4435,94 @@ fn ps_full_stat(k: usize, n: u64) {
     PS_FULL_STATS[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn ps_full_take(slot: usize, id: u64, user: &[u32; 32]) -> Option<Prepared> {
-    let t0 = crate::hostarch::cycles();
-    let fmt_gen = FMT_GEN.with(|g| g.get());
-    let p = PS_FULL.with(|c| {
-        let c = c.borrow();
-        match c.get(slot).and_then(|e| e.as_ref()) {
-            Some(e) if e.id == id && e.user == *user && e.fmt_gen == fmt_gen => Ok(e.p.clone()),
-            _ => Err(1),
+/// The way of `ways` holding `key`, else why none does: 1 empty, 2 the same stage with other
+/// user data, 3 other stages only.
+fn ps_full_find(ways: &[Option<&PsFullKey>], key: &PsFullKey) -> Result<usize, usize> {
+    let mut why = 1;
+    for (i, e) in ways.iter().enumerate() {
+        let Some(e) = e else { continue };
+        if *e == key {
+            return Ok(i);
         }
-    });
-    let p = match p {
-        Ok(p) if !words_unchanged_fast(&p) => Err(2),
-        Ok(p) if !depth_views_hold(&p) => Err(3),
-        r => r,
-    };
-    match p {
-        Ok(p) => {
-            // (As a fresh preparation notes them.)
-            for r in p.resources.iter() {
-                match r {
-                    Resolved::Image(t) => super::lodstats::note(&t.raw),
-                    Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| super::lodstats::note(&t.raw)),
-                    _ => {}
-                }
-            }
-            ps_full_stat(0, 1);
-            ps_full_stat(5, crate::hostarch::cycles().wrapping_sub(t0));
-            Some(p)
-        }
-        Err(k) => {
-            ps_full_stat(k, 1);
-            if k != 1 {
-                PS_FULL.with(|c| {
-                    if let Some(e) = c.borrow_mut().get_mut(slot) {
-                        *e = None;
-                    }
-                });
-            }
-            None
+        if e.same_stage(key) {
+            why = 2;
+        } else if why == 1 {
+            why = 3;
         }
     }
+    Err(why)
 }
 
-fn ps_full_put(slot: usize, id: u64, user: &[u32; 32], p: &Prepared) {
-    let keep = p.unread.is_empty() && p.tr.spec.probe.is_none() && p.tr.spec.learn == translate::Learn::No;
-    if !keep {
-        ps_full_stat(4, 1);
+fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<Prepared> {
+    let t0 = crate::hostarch::cycles();
+    let key = PsFullKey::now(addr, tkey, user);
+    if prep_laps_on() {
+        ps_full_census(&key);
     }
-    let fmt_gen = FMT_GEN.with(|g| g.get());
+    let base = slot * PS_FULL_WAYS;
+    let found = PS_FULL.with(|c| {
+        let c = c.borrow();
+        let ways: [Option<&PsFullKey>; PS_FULL_WAYS] = std::array::from_fn(|i| c.get(base + i).and_then(|e| e.as_ref()).map(|e| &e.key));
+        ps_full_find(&ways, &key).map(|i| (base + i, c[base + i].as_ref().map(|e| e.p.clone())))
+    });
+    let (at, p) = match found {
+        Ok((at, Some(p))) => (at, p),
+        Ok(_) => return None,
+        Err(k) => {
+            ps_full_stat(k, 1);
+            return None;
+        }
+    };
+    let why = if !words_unchanged_fast(&p) {
+        4
+    } else if !depth_views_hold(&p) {
+        5
+    } else {
+        0
+    };
+    if why != 0 {
+        ps_full_stat(why, 1);
+        PS_FULL.with(|c| c.borrow_mut()[at] = None);
+        return None;
+    }
+    // (As a fresh preparation notes them.)
+    for r in p.resources.iter() {
+        match r {
+            Resolved::Image(t) => super::lodstats::note(&t.raw),
+            Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| super::lodstats::note(&t.raw)),
+            _ => {}
+        }
+    }
+    PS_FULL.with(|c| {
+        if let Some(Some(e)) = c.borrow_mut().get_mut(at) {
+            e.used = tmpl_tick();
+        }
+    });
+    ps_full_stat(0, 1);
+    ps_full_stat(7, crate::hostarch::cycles().wrapping_sub(t0));
+    Some(p)
+}
+
+fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared) {
+    if !(p.unread.is_empty() && p.tr.spec.probe.is_none() && p.tr.spec.learn == translate::Learn::No) {
+        ps_full_stat(6, 1);
+        return;
+    }
+    let key = PsFullKey::now(addr, tkey, user);
     PS_FULL.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() < PS_TMPL_SLOTS {
-            c.resize_with(PS_TMPL_SLOTS, || None);
+        if c.len() < PS_TMPL_SLOTS * PS_FULL_WAYS {
+            c.resize_with(PS_TMPL_SLOTS * PS_FULL_WAYS, || None);
         }
-        c[slot] = keep.then(|| PsFull { id, user: *user, fmt_gen, p: p.clone() });
+        let base = slot * PS_FULL_WAYS;
+        let ways = &mut c[base..base + PS_FULL_WAYS];
+        // (The same key's way, else an empty one, else the least recently used.)
+        let i = ways
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|e| e.key == key))
+            .or_else(|| ways.iter().position(|e| e.is_none()))
+            .unwrap_or_else(|| (0..PS_FULL_WAYS).min_by_key(|&i| ways[i].as_ref().map_or(0, |e| e.used)).unwrap_or(0));
+        ways[i] = Some(PsFull { key, p: p.clone(), used: tmpl_tick() });
     });
 }
 
@@ -4515,7 +4573,25 @@ fn words_match(reads: &[(u64, u64)], words: &[u32], now: &mut Vec<u32>, readable
 
 #[cfg(test)]
 mod ps_full_tests {
-    use super::words_match;
+    use super::{ps_full_find, words_match, PsFullKey};
+
+    fn key(addr: u64, user0: u32) -> PsFullKey {
+        let mut user = [0u32; 32];
+        user[0] = user0;
+        PsFullKey { addr, tkey: 7, tune_gen: 1, regs: 1, fmt_gen: 0, user }
+    }
+
+    #[test]
+    fn ways_find_the_key_or_say_why_not() {
+        let (a, b, c) = (key(0x100, 1), key(0x100, 2), key(0x200, 1));
+        assert_eq!(ps_full_find(&[None, None], &a), Err(1));
+        assert_eq!(ps_full_find(&[Some(&c), None], &a), Err(3));
+        assert_eq!(ps_full_find(&[Some(&c), Some(&b)], &a), Err(2));
+        assert_eq!(ps_full_find(&[Some(&b), Some(&c)], &a), Err(2));
+        // (Two tables alternating in one slot: both kept.)
+        assert_eq!(ps_full_find(&[Some(&b), Some(&a)], &a), Ok(1));
+        assert_eq!(ps_full_find(&[Some(&b), Some(&a)], &b), Ok(0));
+    }
 
     fn mem(a: u64) -> u32 {
         (a as u32).wrapping_mul(2654435761)
@@ -4563,16 +4639,49 @@ mod ps_full_tests {
     }
 }
 
+/// `DS_STEP_LAPS` census of the keys taken (what a larger store could hit): [keys looked up,
+/// seen before in the same flip on this thread, seen in the flip before (not this one)].
+static PS_FULL_CENSUS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn ps_full_census(key: &PsFullKey) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<u64, u64>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let mut h = super::fx::FxHasher::default();
+    (key.addr, key.tkey, key.tune_gen, key.regs, key.fmt_gen, key.user).hash(&mut h);
+    let k = h.finish();
+    let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let was = SEEN.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 1 << 20 {
+            m.retain(|_, f| *f + 1 >= flip);
+        }
+        m.insert(k, flip)
+    });
+    ps_full_census_add(0);
+    match was {
+        Some(f) if f == flip => ps_full_census_add(1),
+        Some(f) if f + 1 == flip => ps_full_census_add(2),
+        _ => {}
+    }
+}
+
+fn ps_full_census_add(i: usize) {
+    PS_FULL_CENSUS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The cache's profile line ("" unused).
 fn ps_full_line(hz: f64) -> String {
     let v: Vec<u64> = PS_FULL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
-    if v[..5].iter().all(|&x| x == 0) {
+    if v[..7].iter().all(|&x| x == 0) {
         return String::new();
     }
-    let per_hit = if v[0] == 0 { 0.0 } else { v[5] as f64 * 1e9 / hz / v[0] as f64 };
+    let per_hit = if v[0] == 0 { 0.0 } else { v[7] as f64 * 1e9 / hz / v[0] as f64 };
+    let c: Vec<u64> = PS_FULL_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let census = if c[0] == 0 { String::new() } else { format!("; keys looked up {}, seen before in the same flip on the thread {}, seen in the flip before only {}", c[0], c[1], c[2]) };
     format!(
-        "    pixel full preparations taken again (`DS_PS_CACHE`): {} hits ({:.0} ns each); misses: first sight or another key {}, words changed {}, depth views changed {}; not kept {}\n",
-        v[0], per_hit, v[1], v[2], v[3], v[4]
+        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {}{census}\n",
+        v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6]
     )
 }
 
