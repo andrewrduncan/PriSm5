@@ -25,10 +25,15 @@ pub type ResidencyImport = fn(RawFd, u64, u64) -> Result<(OwnedFd, Box<dyn Send>
 pub struct Prepared {
     bo: Bo,
     kms: u32,
+    pinned_bytes: u64,
     residency: Option<Box<dyn Send>>,
 }
 
 impl Prepared {
+    fn covers(&self, bo_offset: u64, len: u64) -> bool {
+        len != 0 && bo_offset.checked_add(len).is_some_and(|end| end <= self.pinned_bytes)
+    }
+
     fn release(self, dev: &Device) {
         // Release the second API's pin before removing the native pin entry.
         drop(self.residency);
@@ -137,10 +142,8 @@ impl Importer {
 
     fn prepare_pinned(&self, chunk: ChunkId, off: u64, len: u64) -> Result<Prepared, String> {
         let memfd = self.files.fd(chunk.sec).ok_or_else(|| format!("no file for section {:?}", chunk.sec))?;
-        let len = len.min(self.files.size(chunk.sec).saturating_sub(off));
-        if len == 0 {
-            return Err(format!("chunk {chunk:?} past the end of its section"));
-        }
+        let len = section_chunk_bytes(self.files.size(chunk.sec), off, len)
+            .ok_or_else(|| format!("chunk {chunk:?} past the end of its section"))?;
         let (dmabuf, residency) = match self.residency {
             Some(import) => {
                 let (fd, owner) = import(memfd, off, len)?;
@@ -162,8 +165,13 @@ impl Importer {
             return Err(format!("KMS handle of chunk {chunk:?}: {}", drm::errno_text(r)));
         }
         PINNED.lock().unwrap().get_or_insert_with(HashMap::new).insert(res.buf_handle as usize, (chunk.sec, off, len));
-        Ok(Prepared { bo: res.buf_handle, kms, residency })
+        Ok(Prepared { bo: res.buf_handle, kms, pinned_bytes: len, residency })
     }
+}
+
+fn section_chunk_bytes(section_size: u64, offset: u64, requested: u64) -> Option<u64> {
+    let len = requested.min(section_size.checked_sub(offset)?);
+    (len != 0).then_some(len)
 }
 
 fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, String> {
@@ -375,6 +383,12 @@ impl DrmKernel {
         }
     }
 
+    /// Adopted BO count and pinned section bytes. The last chunk of a
+    /// section can be shorter than the VM's nominal chunk size.
+    pub(super) fn imported_footprint(&self) -> (usize, u64) {
+        (self.bos.len(), self.bos.values().map(|bo| bo.pinned_bytes).sum())
+    }
+
     /// KMS handles of every imported chunk (for callers that build their own lists).
     pub fn handles(&self) -> Vec<u32> {
         self.bos.values().map(|b| b.kms).collect()
@@ -411,8 +425,11 @@ impl Kernel for DrmKernel {
     }
 
     fn map(&mut self, bo: BoId, bo_off: u64, va: u64, len: u64, replace: bool) -> Result<(), String> {
-        let b = self.bos.get(&bo).ok_or("map of an unknown BO")?.bo;
-        self.va_op(b, bo_off, va, len, GUEST_FLAGS, if replace { drm::VA_OP_REPLACE } else { drm::VA_OP_MAP })
+        let b = self.bos.get(&bo).ok_or("map of an unknown BO")?;
+        if !b.covers(bo_off, len) {
+            return Err(format!("map past the imported chunk: {bo_off:#x}+{len:#x}, BO size {:#x}", b.pinned_bytes));
+        }
+        self.va_op(b.bo, bo_off, va, len, GUEST_FLAGS, if replace { drm::VA_OP_REPLACE } else { drm::VA_OP_MAP })
     }
 
     fn clear(&mut self, va: u64, len: u64) -> Result<(), String> {
@@ -435,5 +452,27 @@ impl Drop for DrmKernel {
         for h in self.reserved.drain(..) {
             unsafe { (self.dev.drm.f.amdgpu_va_range_free)(h) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_tail_limits_both_import_and_native_mapping() {
+        const CHUNK: u64 = 256 << 20;
+        const TAIL: u64 = 16 << 20;
+        let section = CHUNK + TAIL;
+        assert_eq!(section_chunk_bytes(section, 0, CHUNK), Some(CHUNK));
+        assert_eq!(section_chunk_bytes(section, section, CHUNK), None);
+        assert_eq!(section_chunk_bytes(section, section + 1, CHUNK), None);
+        let pinned_bytes = section_chunk_bytes(section, CHUNK, CHUNK).unwrap();
+        assert_eq!(pinned_bytes, TAIL);
+        let tail = Prepared { bo: std::ptr::null_mut(), kms: 0, pinned_bytes, residency: None };
+        assert!(tail.covers(TAIL - 4096, 4096));
+        assert!(!tail.covers(TAIL - 4096, 8192));
+        assert!(!tail.covers(TAIL, 4096));
+        assert!(!tail.covers(u64::MAX - 1024, 4096));
     }
 }

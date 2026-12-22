@@ -403,7 +403,7 @@ mod manager {
             };
             let st = self.sh.st.lock().unwrap();
             let s: Stats = st.t.stats();
-            let (n, bytes) = st.t.imported();
+            let (n, bytes) = st.k.imported_footprint();
             let (va_bytes, used) = st.t.backing_bytes();
             out.push_str(&format!(
                 "vm: {n} chunks ({} MiB pinned for {} MiB of section bytes behind {} MiB of guest VA), {} MiB per chunk, maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
