@@ -36,6 +36,7 @@ mod cp;
 mod stream;
 mod movie;
 mod submitted_wait;
+mod label_audit;
 mod host_images;
 mod native_table;
 pub(crate) use native_table::reuse_enabled;
@@ -946,6 +947,7 @@ impl NativeBackend {
                 Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
                     out.truncate(mark);
+                    label_audit::skipped(lane, work.node.source.address, &work.node.op);
                     self.skipped.note(&e);
                     if let Some(seq) = item {
                         out.push(Entry { item_seq: 0, item: Item::Barrier });
@@ -1453,7 +1455,10 @@ impl NativeBackend {
         let completed = self.queues.completed();
         let result = self.queues.submit_after(lane, entries, cache, dependencies);
         match result {
-            Ok(ticket) => labels.record(q, ticket, completed, submitted_wait::writes(entries), shader_writes),
+            Ok(ticket) => {
+                label_audit::submitted(ticket, entries);
+                labels.record(q, ticket, completed, submitted_wait::writes(entries), shader_writes);
+            }
             Err(_) => labels.submit_failed(),
         }
         result
@@ -2220,7 +2225,7 @@ impl Backend for NativeBackend {
         }
     }
 
-    fn satisfied(&self, _q: QueueId, cond: &WaitCond) -> bool {
+    fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool {
         if !cond.at.compares_memory() {
             return false;
         }
@@ -2238,14 +2243,19 @@ impl Backend for NativeBackend {
                 read(a).map(u64::from)
             };
         });
-        value.is_some_and(|v| cond.test.satisfied(v))
+        let passed = value.is_some_and(|v| cond.test.satisfied(v));
+        label_audit::poll(q, cond, if passed { "passed" } else { "waiting" }, &self.queues);
+        passed
     }
 
     fn submitted_wait(&self, q: QueueId, cond: &WaitCond) -> Option<Ticket> {
         let labels = self.submitted_labels.lock().unwrap();
         let ticket = labels.writer(q, cond, self.queues.completed())?;
         let bytes = if cond.at.wide { 8 } else { 4 };
-        self.queues.vm().unaliased(cond.at.address, bytes).then_some(ticket)
+        let result = self.queues.vm().unaliased(cond.at.address, bytes).then_some(ticket);
+        drop(labels);
+        if result.is_some() { label_audit::poll(q, cond, "receipt", &self.queues); }
+        result
     }
 
     fn open_load_may_write(&self, list: &WorkList, range: GuestRange) -> bool {
