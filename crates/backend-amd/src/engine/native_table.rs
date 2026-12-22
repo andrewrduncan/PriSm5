@@ -442,12 +442,50 @@ fn an_unbounded_list_must_finish_on_every_lane_before_arming() {
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
 
+/// Rechecks of sparse and contiguous sources share bounded workers. Never
+/// run unrelated global-pool tasks here: callers can hold guest VM locks.
+/// The workers only touch the borrowed byte slices, and join before return.
+fn texture_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let limit = std::env::var("DS_NATIVE_TEXTURE_WORKERS").ok()?.parse::<usize>().ok()?;
+        let count = limit.min(16).min(std::thread::available_parallelism().ok()?.get());
+        if count < 2 { return None; }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|i| format!("texture-{i}"))
+            .build().ok()
+    }).as_ref()
+}
+
+// Hash only mapped bytes, preserving the old span boundaries, addresses
+// and order. Large individual spans can fan out inside the same pool.
+fn sparse_hash(spans: &[(u64, &[u8])]) -> u64 {
+    let fold = |h: u64, (at, hash): (u64, u64)| (h ^ at.rotate_left(17) ^ hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let piece = |&(at, bytes): &(u64, &[u8])| (at, fast_hash(bytes));
+    if spans.len() > 1 && let Some(pool) = texture_pool()
+        && spans.iter().map(|(_, b)| b.len()).sum::<usize>() >= 1 << 20
+    {
+        use rayon::prelude::*;
+        let hashes: Vec<_> = pool.install(|| spans.par_iter().map(piece).collect());
+        hashes.into_iter().fold(0x5bd1_e995, fold)
+    } else {
+        spans.iter().map(piece).fold(0x5bd1_e995, fold)
+    }
+}
+
 /// A fast content hash for change detection: four independent lanes of 8 bytes, and surfaces
 /// over 4 MiB hashed in 1 MiB pieces on several threads (the pieces' hashes combined in order).
 pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     const PIECE: usize = 1 << 20;
     if bytes.len() <= 4 * PIECE {
         return lanes_hash(bytes);
+    }
+    if let Some(pool) = texture_pool() {
+        use rayon::prelude::*;
+        // par_chunks is indexed: piece order is independent of completion.
+        let hashes: Vec<_> = pool.install(|| bytes.par_chunks(PIECE).map(lanes_hash).collect());
+        return combine_hashes(bytes.len(), &hashes);
     }
     let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
@@ -462,7 +500,11 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
             });
         }
     });
-    hashes.iter().fold(bytes.len() as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    combine_hashes(bytes.len(), &hashes)
+}
+
+fn combine_hashes(len: usize, hashes: &[u64]) -> u64 {
+    hashes.iter().fold(len as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 fn lanes_hash(bytes: &[u8]) -> u64 {
@@ -507,6 +549,47 @@ mod hash_tests {
         assert_eq!(hit, None);
         assert_ne!(new, hash);
         assert_eq!(super::detile_check(&guest, Some(&(8, Some(new)))).1, Some(8));
+    }
+
+    #[test]
+    fn large_texture_hash_keeps_piece_order_and_tail() {
+        let bytes: Vec<u8> = (0..(9 << 20) + 13).map(|i: usize| (i ^ (i >> 20)) as u8).collect();
+        let pieces: Vec<_> = bytes.chunks(1 << 20).map(super::lanes_hash).collect();
+        let want = super::combine_hashes(bytes.len(), &pieces);
+        let bench = std::env::var_os("DS_NATIVE_TRANSFER_BENCH").is_some();
+        let mut times = Vec::new();
+        for _ in 0..if bench { 21 } else { 2 } {
+            let now = std::time::Instant::now();
+            assert_eq!(fast_hash(&bytes), want);
+            times.push(now.elapsed().as_micros());
+        }
+        if bench {
+            times.sort_unstable();
+            eprintln!("9 MiB + 13 B texture hash median {} us", times[times.len()/2]);
+        }
+    }
+
+    #[test]
+    fn sparse_recheck_preserves_order_holes_and_short_tail() {
+        let bytes: Vec<_> = (0usize..(11 << 20) + 13).map(|n| (n ^ (n >> 17)) as u8).collect();
+        let mut spans = [(0u64, &bytes[..3]), (2 << 20, &bytes[3..8 << 20]), (300 << 20, &bytes[8 << 20..])];
+        let want = spans.iter().fold(0x5bd1_e995u64, |h, (at, b)|
+            (h ^ at.rotate_left(17) ^ fast_hash(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut times = Vec::new();
+        for _ in 0..if std::env::var_os("DS_NATIVE_TRANSFER_BENCH").is_some() { 21 } else { 1 } {
+            let start = std::time::Instant::now();
+            assert_eq!(super::sparse_hash(&spans), want);
+            times.push(start.elapsed().as_micros());
+        }
+        if times.len() > 1 {
+            times.sort_unstable();
+            eprintln!("11 MiB + 13 B sparse median {} us", times[times.len()/2]);
+        }
+        spans[1].0 += 4096;
+        assert_ne!(super::sparse_hash(&spans), want);
+        spans[1].0 -= 4096;
+        spans.swap(1, 2);
+        assert_ne!(super::sparse_hash(&spans), want);
     }
 
     #[test]
@@ -1830,9 +1913,7 @@ impl NativeBackend {
             let mut hash = None;
             let t0 = Instant::now();
             self.host.with_guest_spans(range.start, range.end - range.start, &mut |spans| {
-                hash = spans.map(|spans| spans.iter().fold(0x5bd1_e995u64, |h, (at, bytes)| {
-                    (h ^ at.rotate_left(17) ^ fast_hash(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                }));
+                hash = spans.map(sparse_hash);
             });
             timing[0] = t0.elapsed().as_micros() as u64;
             match (hash, &known) {
