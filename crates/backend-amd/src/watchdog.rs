@@ -125,6 +125,48 @@ pub fn snapshot() -> Trip {
     Trip { stalled, others: Vec::new() }
 }
 
+/// At exit: a queue whose work was outstanding (`before`: submitted, completed) and whose
+/// completed point has not moved since (`now`) is stalled (pure).
+pub fn still_stalled(before: (u64, u64), now: u64) -> bool {
+    let (submitted, completed) = before;
+    completed < submitted && now == completed
+}
+
+/// The queues stalled when the process is asked to quit: work outstanding and no progress for
+/// `wait`. A runner that stops the game on kernel fault lines can quit before the watchdog's
+/// limit (rig 921b2aa6-000904: quit about 1.8 s after the last flip, no dump); this keeps the
+/// IBs of that hang. None when nothing stalled or the watchdog is off.
+pub fn stalled_at_exit(wait: Duration) -> Option<Trip> {
+    if !running() {
+        return None;
+    }
+    let queues: Vec<Arc<Watched>> = QUEUES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+    let point = |q: &Watched| q.handle.lock().unwrap().as_ref().map(|h| h.point());
+    let before: Vec<Option<(u64, u64)>> = queues.iter().map(|q| point(q).map(|c| (q.submitted.load(Acquire), c))).collect();
+    let started = Instant::now();
+    let stalled = |now: &[Option<u64>]| -> Vec<usize> {
+        (0..queues.len()).filter(|&i| matches!((before[i], now[i]), (Some(b), Some(n)) if still_stalled(b, n))).collect()
+    };
+    loop {
+        let now: Vec<Option<u64>> = queues.iter().map(|q| point(q)).collect();
+        let stuck = stalled(&now);
+        if stuck.is_empty() {
+            return None;
+        }
+        if started.elapsed() >= wait {
+            let stalled = stuck.into_iter().map(|i| Stall {
+                queue: queues[i].id,
+                submitted: before[i].map_or(0, |b| b.0),
+                completed: now[i].unwrap_or(0),
+                stalled_for: wait,
+                recent: queues[i].recent.lock().unwrap().iter().cloned().collect(),
+            }).collect();
+            return Some(Trip { stalled, others: Vec::new() });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `step`, except that a lost (kernel-reset) context trips at once.
 pub fn verdict(prev: Option<Seen>, submitted: u64, completed: u64, lost: bool, now: Instant, limit: Duration) -> (Seen, bool) {
     let (s, stall) = step(prev, submitted, completed, now, limit);
@@ -291,6 +333,18 @@ mod tests {
         assert!(verdict(None, 5, 4, true, t, limit).1);
         // Idle but lost: still a trip (nothing completes on it again).
         assert!(verdict(None, 4, 4, true, t, limit).1);
+    }
+
+
+    #[test]
+    fn a_queue_with_outstanding_work_and_no_progress_at_exit_is_stalled() {
+        // Outstanding (6 submitted, 3 done) and still at 3: stalled.
+        assert!(still_stalled((6, 3), 3));
+        // Progress during the wait, or all done: not.
+        assert!(!still_stalled((6, 3), 4));
+        assert!(!still_stalled((6, 6), 6));
+        // Idle from the start.
+        assert!(!still_stalled((0, 0), 0));
     }
 
 }

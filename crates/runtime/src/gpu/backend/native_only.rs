@@ -52,6 +52,20 @@ pub fn post_mortem(why: &str) {
     }
 }
 
+/// At shutdown: GPU work outstanding with no progress for a second (the runner quit on kernel
+/// fault lines before the watchdog's limit) gets the watchdog's dump. A healthy queue finishes
+/// its outstanding work well within that.
+pub fn exit_check() {
+    if let Some(t) = backend_amd::watchdog::stalled_at_exit(Duration::from_secs(1)) {
+        crate::error!("native post-mortem (quit with stalled GPU work): last IBs of {} queues", t.stalled.len());
+        if let Some(dir) = crate::run_dir() {
+            for p in backend_amd::watchdog::write_dumps(&t, dir) {
+                crate::info!("native post-mortem: last IBs in {}", p.display());
+            }
+        }
+    }
+}
+
 /// Starts the watchdog: always for the standalone native backend (`standalone`) and native-only,
 /// on request (`DS_NATIVE_WATCHDOG=1`) beside Vulkan; `DS_NATIVE_WATCHDOG=0` turns it off.
 pub fn start_watchdog(standalone: bool) {

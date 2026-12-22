@@ -9,6 +9,9 @@ fn utc_stamp() -> String { dsconfig::utc_stamp() }
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
+    // (First, before anything else waits on the GPU: a hang the runner quit on keeps its IBs.)
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+    gpu::backend::native_only::exit_check();
     crate::bench::save_on_exit();
     control::rpc::stop();
     gpu::framegen::stop_presenter();
