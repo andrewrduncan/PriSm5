@@ -1671,13 +1671,11 @@ const TINY_SNAP_BYTES: u64 = 256;
 /// between recording and the end of their batch, "no CP or GPU write found"; the sky dome's
 /// vertices all at the origin). The title's large per-frame constants (17,904 bytes: the sky's
 /// atmosphere parameters) are among them; 64 KiB as data loads' snapshots (`snapshot_exact`).
-/// `DS_CPU_SNAP=0` turns it off.
 const CPU_SNAP_BYTES: u64 = 65536;
 
-/// A binding `cpu_snap` takes: a sized buffer of at most `CPU_SNAP_BYTES` (`DS_CPU_SNAP=0`: none).
+/// A binding `cpu_snap` takes: a sized buffer of at most `CPU_SNAP_BYTES`.
 fn cpu_snap_fits(size: u64, buffer: bool) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    buffer && size > 0 && size <= CPU_SNAP_BYTES && *ON.get_or_init(|| std::env::var("DS_CPU_SNAP").ok().as_deref() != Some("0"))
+    buffer && size > 0 && size <= CPU_SNAP_BYTES
 }
 
 /// The title's immediate-mode vertex program (code hash): the engine's 2D primitives,
