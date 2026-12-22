@@ -433,6 +433,46 @@ fn completed_retile<T>(attempt: Option<Result<T, String>>) -> Option<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication { Cpu, Front, Reads, Writes, Refresh, Retry }
+
+impl Publication {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "retile: guest CPU",
+            Self::Front => "retile: front end",
+            Self::Reads => "retile: submit reads",
+            Self::Writes => "retile: raw writes",
+            Self::Refresh => "retile: refresh shadow",
+            Self::Retry => "retile: compute retry",
+        }
+    }
+}
+
+// Keep a single timeline span. The breakdown partitions the existing
+// aggregate in the same locked snapshot, including across flip boundaries.
+fn count_retile(times: &mut super::Timings, reason: &'static str, elapsed: std::time::Duration) {
+    for key in ["shadow: GPU retile", reason] {
+        let entry = times.entry(key).or_default();
+        entry.0 += 1;
+        entry.1 += elapsed;
+    }
+}
+
+#[test]
+fn gpu_retile_reasons_partition_the_existing_total() {
+    use std::time::Duration;
+    use Publication::*;
+    let mut times = super::Timings::new();
+    for (i, reason) in [Cpu, Front, Reads, Writes, Refresh, Retry, Reads].into_iter().enumerate() {
+        count_retile(&mut times, reason.label(), Duration::from_micros(i as u64 + 1));
+    }
+    assert_eq!(times.len(), 7);
+    assert_eq!(times["retile: submit reads"], (2, Duration::from_micros(10)));
+    assert_eq!(times["retile: raw writes"], (1, Duration::from_micros(4)));
+    assert_eq!(times["shadow: GPU retile"], (7, Duration::from_micros(28)));
+}
+
 // Publish the new equation before allowing in-place readers again. An
 // absent mapping or failed CPU conversion still belongs to the shadow.
 fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>) -> bool {
@@ -467,6 +507,36 @@ mod spans_tests {
         assert!(!reenc::shadowed(base) && !reenc::host_tiled(base, 16));
         assert!(reenc::host_tiled(base, 27));
         reenc::unmark_host_tiled(base, 4096);
+    }
+
+    #[test]
+    fn identical_image_encodes_on_first_publication_after_four_failed_write_backs() {
+        use super::super::{Retries, RetryKey};
+        use rdna::reenc::{ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        let (image, sampler) = plan.resources().inst_res[&0];
+        let mut images = vec![None; plan.resources().resources.len()];
+        let mut samplers = vec![None; images.len()];
+        let view = [0x4000, (56 << 20) | 0x70, 0, 9 << 28, 0, 0, 0, 0];
+        let base = reenc::tsharp_base(&view);
+        let end = base + 4096;
+        images[image] = Some(view);
+        samplers[sampler.unwrap()] = Some([0; 4]);
+        let mut retries = Retries::default();
+        let key = RetryKey(1, view.to_vec());
+        reenc::mark_shadowed(base, end);
+        for available in [false, false, false, false, true] {
+            assert!(retries.worth_a_flush(&key));
+            let published = publish_layout(base..end, available, None);
+            let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots {
+                images: &images, samplers: &samplers, ..Default::default()
+            }));
+            retries.note(key.clone(), published, prepared.is_ok(), plan.impossible_image_layout(&images));
+            assert_eq!(prepared.is_ok(), available, "first publication must permit encoding");
+        }
+        assert!(!reenc::shadowed(base));
     }
 
     #[test]
@@ -745,7 +815,7 @@ impl NativeBackend {
         };
         // (Every flip: the eager mode is for the guest's CPU.)
         FOR_CPU.with(|f| f.set(every_flip));
-        self.finish_writing(flush, if every_flip { "flip" } else { "evicted" });
+        self.finish_writing(flush, if every_flip { "retile: flip" } else { "retile: eviction" });
         FOR_CPU.with(|f| f.set(false));
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
@@ -1084,7 +1154,7 @@ impl NativeBackend {
             let cpu = self.cpu_pages(r.start, r.end);
             self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
                 if let Some(bytes) = bytes {
-                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), pool.as_deref(), "partial host overwrite") {
+                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), pool.as_deref(), "retile: partial host overwrite") {
                         eprintln!("native shadow write-back {:#x}: {e}", r.start);
                     }
                 }
@@ -1109,22 +1179,22 @@ impl NativeBackend {
     /// `table_make_current` for the guest's CPU: write-backs in the equation it reads.
     pub(super) fn table_make_current_for_cpu(&self, start: u64, end: u64) {
         FOR_CPU.with(|f| f.set(true));
-        self.table_make_current(start, end);
+        self.publish_ranges(&[(start, end)], Publication::Cpu);
         FOR_CPU.with(|f| f.set(false));
     }
 
     pub(super) fn table_make_current(&self, start: u64, end: u64) {
-        self.table_make_current_all(&[(start, end)]);
+        self.publish_ranges(&[(start, end)], Publication::Front);
     }
 
     /// `table_make_current` for several ranges `[start, end)` at once (a list's reads).
     pub(super) fn table_make_current_all(&self, ranges: &[(u64, u64)]) {
-        self.publish_ranges(ranges, false);
+        self.publish_ranges(ranges, Publication::Reads);
     }
 
     // Only a retry needs positive evidence: every requested shadow must
     // have been published by this call, not merely absent from dirty.
-    fn publish_ranges(&self, ranges: &[(u64, u64)], confirm: bool) -> bool {
+    fn publish_ranges(&self, ranges: &[(u64, u64)], cause: Publication) -> bool {
         {
             let t = self.table.lock().unwrap();
             if t.dirty.is_empty() && t.retiring.is_empty() && t.writing.is_empty() {
@@ -1142,9 +1212,9 @@ impl NativeBackend {
             let images = bases.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
             Self::start_writing(&mut t, images)
         };
-        let covered = confirm && !ranges.is_empty() && ranges.iter().all(|&(a, b)|
+        let covered = cause == Publication::Retry && !ranges.is_empty() && ranges.iter().all(|&(a, b)|
             hit.iter().any(|(_, image)| image.guest_range() == (a..b)));
-        let published = self.finish_writing(hit, "read by the front end, host or GPU");
+        let published = self.finish_writing(hit, cause.label());
         for &(a, b) in ranges {
             self.wait_writing(a, b);
         }
@@ -1159,7 +1229,7 @@ impl NativeBackend {
 
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
-    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, pool: Option<&NativeImagePool>, why: &str) -> Result<usize, String> {
+    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, pool: Option<&NativeImagePool>, why: &'static str) -> Result<usize, String> {
         // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -1173,7 +1243,11 @@ impl NativeBackend {
             let t0 = Instant::now();
             fallback = if pool.is_some() { "converter" } else { "table" };
             let result = completed_retile(pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)));
-            if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
+            if result.is_some() {
+                let elapsed = t0.elapsed();
+                super::step("shadow: GPU retile", elapsed);
+                count_retile(&mut super::TIMES.lock().unwrap(), why, elapsed);
+            }
             result
         } else { None };
         let left = match gpu {
@@ -1243,7 +1317,7 @@ impl NativeBackend {
 
     /// Retile a written shadow into the guest's bytes: in the host's own equation when the
     /// shadow says so (`retile_in_host`), except for the guest's CPU (`for_cpu`).
-    fn write_back(&self, image: &NativeImage, why: &str) -> bool {
+    fn write_back(&self, image: &NativeImage, why: &'static str) -> bool {
         let for_cpu = FOR_CPU.with(|f| f.get());
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -1320,7 +1394,7 @@ impl NativeBackend {
                     (range.start, range.end)
                 };
                 self.table_wait_shadow_writers(start, end, None);
-                self.table_make_current(start, end);
+                self.publish_ranges(&[(start, end)], Publication::Refresh);
                 self.shadow_checked(words, written, true)?.ok_or_else(|| "shadow: not settled".into())
             }
         }
@@ -1412,7 +1486,7 @@ impl NativeBackend {
             Self::start_writing(&mut t, images)
         };
         let t_wb = Instant::now();
-        self.finish_writing(others, "overlapping view");
+        self.finish_writing(others, "retile: overlapping view");
         self.wait_writing(range.start, range.end);
         super::time("shadow: overlap write-back", t_wb.elapsed());
         // (Those write-backs set the bytes' equation: plan again if it changed.)
@@ -1731,7 +1805,7 @@ impl NativeBackend {
                 eprintln!("native shadow: an earlier shadow writer did not finish in 5 s; its write-back may land over a later GPU write");
             }
         }
-        self.table_make_current_all(&writes);
+        self.publish_ranges(&writes, Publication::Writes);
     }
 
     /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
@@ -1746,7 +1820,7 @@ impl NativeBackend {
         }
         // Always attempt all write-backs, even on timeout. A timeout,
         // competing publisher or new writer invalidates the retry evidence.
-        let published = self.publish_ranges(&ranges, true);
+        let published = self.publish_ranges(&ranges, Publication::Retry);
         if !done || !published || self.queues.device_lost().is_some() { return false; }
         let overlaps = |r: std::ops::Range<u64>| ranges.iter().any(|&(a, b)| a < r.end && r.start < b);
         let pending = |k: &Keep| matches!(k, Keep::Image(image, true) if overlaps(image.guest_range()));
@@ -1844,7 +1918,7 @@ impl NativeBackend {
             }
             Self::start_writing(&mut t, displaced)
         };
-        self.finish_writing(displaced, "displaced at its base");
+        self.finish_writing(displaced, "retile: displaced at its base");
     }
 
     /// Registers `images` as being written back (the caller took them out of `dirty` in the
@@ -1859,7 +1933,7 @@ impl NativeBackend {
         }).collect()
     }
 
-    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) -> bool {
+    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &'static str) -> bool {
         let mut complete = true;
         for (id, image) in images {
             let published = self.write_back(&image, why);
