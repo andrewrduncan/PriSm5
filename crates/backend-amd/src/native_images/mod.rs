@@ -830,6 +830,17 @@ impl NativeImage {
         (!self.plan.array && !self.plan.volume && self.plan.bc.is_none()).then_some(self.buffer.va)
     }
 
+    pub(crate) fn array_colour_va(&self, layer: u32) -> Option<u64> {
+        let p = &self.plan;
+        if !p.array || p.cube || p.bc.is_some() || layer >= p.layers || p.layout.mips.len() != 1
+            || p.host.row_pitch != u64::from(p.host.width) * 4 || p.host.row_pitch % 256 != 0
+            || p.layout.slice_size != p.host.row_pitch * u64::from(p.host.height)
+            || p.size() > self.buffer.size {
+            return None;
+        }
+        self.buffer.va.checked_add(p.layout.slice_size.checked_mul(u64::from(layer))?)
+    }
+
     pub fn allocation_size(&self) -> u64 {
         self.buffer.size
     }

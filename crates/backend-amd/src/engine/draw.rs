@@ -5,6 +5,7 @@
 //! guest's addresses, swizzle modes and metadata stay self-consistent. The backend adds what it
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
+mod array_cb;
 use std::sync::Arc;
 use super::*;
 use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11, Gfx12Rings};
@@ -733,7 +734,12 @@ impl NativeBackend {
         let mut rendered_shadows = Vec::new();
         let mut render_targets = Vec::new();
         let mut unbound_colours = Vec::new();
-        let colours = std::array::from_fn(|slot| {
+        let array = array_cb::ArrayCb::find(&read, target_mask)
+            .filter(|a| !self.host.is_display_buffer(a.base()));
+        let mut colours = std::array::from_fn(|slot| {
+            if array.as_ref().is_some_and(|a| a.contains(slot)) {
+                return None;
+            }
             let guest = color_regs(&read, slot as u32);
             if !colour_slot_bound(target_mask, guest.info, slot as u32) {
                 return None;
@@ -785,16 +791,20 @@ impl NativeBackend {
             let bytes = if *format == 1 { 2 } else { 4 };
             spans.writes.as_mut().unwrap().push((*z, u64::from(*width) * u64::from(*height) * bytes));
         }
-        let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
-            // (A depth-only draw is as large as its depth surface.)
-            if let Some((_, depth, _)) = &depth {
-                return ColorTarget { va: 0, width: depth.width, height: depth.height, layout: ColorLayout::Linear };
-            }
-            let dims = read(0x28ec0);
-            ColorTarget { va: 0, width: (dims >> 14 & 0x3fff) + 1,
-                height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
-        });
-        let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+        let prepare = |colours: &[Option<ColorTarget>; 8]| {
+            let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
+                // (A depth-only draw is as large as its depth surface.)
+                if let Some((_, depth, _)) = &depth {
+                    return ColorTarget { va: 0, width: depth.width, height: depth.height, layout: ColorLayout::Linear };
+                }
+                let dims = read(0x28ec0);
+                ColorTarget { va: 0, width: (dims >> 14 & 0x3fff) + 1,
+                    height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
+            });
+            let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+            Ok::<_, String>((target, template))
+        };
+        let prepared = if array.is_none() { Some(prepare(&colours)?) } else { None };
         lap("draw12: targets and state");
         let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
         lap("draw12: ES");
@@ -832,6 +842,17 @@ s_endpgm
             self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?.1
         };
         lap("draw12: PS");
+        // Delay the full-array upload until both stages have been admitted.
+        let array_image = if let Some(array) = array {
+            render_targets.push(array.base());
+            Some(array.bind(self, &mut colours, ps.table.as_ref(), &spans)?)
+        } else {
+            None
+        };
+        let (target, template) = match prepared {
+            Some(pair) => pair,
+            None => prepare(&colours)?,
+        };
         if let (Some(reads), Some(writes)) = (&spans.reads, &spans.writes) {
             if writes.iter().any(|&(va, bytes)| reads.iter().any(|&(start, len)| {
                 start < va.saturating_add(bytes) && va < start.saturating_add(len)
@@ -879,6 +900,9 @@ s_endpgm
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         lap("draw12: encode");
+        if let Some(image) = array_image {
+            self.publish_array_colour(image);
+        }
         for reason in unbound_colours {
             self.skipped.note_unbound_colour(&reason);
         }
