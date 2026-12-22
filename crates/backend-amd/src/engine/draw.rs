@@ -162,7 +162,7 @@ fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn
     }
     let display = is_display(va);
     if !display && colour.attrib3 >> 14 & 31 != 0 {
-        return Err("GFX12 tiled colour slot needs a matching owned backing".into());
+        return Err("tiled target, no private layout".into());
     }
     let layout = if display && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
         ColorLayout::LinearRgb10
@@ -582,6 +582,7 @@ impl NativeBackend {
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut rendered_shadows = Vec::new();
         let mut render_targets = Vec::new();
+        let mut unbound_colours = Vec::new();
         let colours = std::array::from_fn(|slot| {
             if target_mask >> (slot * 4) & 15 == 0 {
                 return None;
@@ -598,6 +599,7 @@ impl NativeBackend {
                         }
                         Err(error) => {
                             gfx12_state::warn_bringup(format!("colour slot {slot} shadow: {error}"));
+                            unbound_colours.push(format!("CB slot unbound: shadow allocation: {error}, slot {slot}"));
                             return None;
                         }
                     }
@@ -607,6 +609,7 @@ impl NativeBackend {
                 Ok(target) => target,
                 Err(error) => {
                     gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
+                    unbound_colours.push(format!("CB slot unbound: {error}, slot {slot}"));
                     return None;
                 }
             };
@@ -614,6 +617,7 @@ impl NativeBackend {
             let bytes = row_bytes * u64::from(target.height);
             if !self.queues.vm().gpu_live(target.va, bytes) {
                 gfx12_state::warn_bringup(format!("colour slot {slot}: linear range outside live VM"));
+                unbound_colours.push(format!("CB slot unbound: linear range outside live VM, slot {slot}"));
                 return None;
             }
             spans.writes.as_mut().unwrap().push((target.va, bytes));
@@ -671,6 +675,9 @@ impl NativeBackend {
             param_exports: es.ring.map_or(0, |ring| ring.param_exports),
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        for reason in unbound_colours {
+            self.skipped.note_unbound_colour(&reason);
+        }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
