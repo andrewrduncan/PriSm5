@@ -12798,6 +12798,28 @@ struct SegMark {
     /// write-back's counters before and after it (`Exec::wb_count_copy`;
     /// the address of four u32s in its slot's `wb_counts`), else 0.
     wb: usize,
+    /// What the segment it ends did, where its operation counts do not say (`seg_note`).
+    note: &'static str,
+}
+
+/// `what` kept for good, one copy of each: the images whose clears the GPU decides are few, and
+/// only the profile names them.
+fn seg_note(what: String) -> &'static str {
+    static SEEN: Mutex<std::collections::BTreeSet<&'static str>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut seen = SEEN.lock();
+    if let Some(&s) = seen.get(what.as_str()) {
+        return s;
+    }
+    let s: &'static str = Box::leak(what.into_boxed_str());
+    seen.insert(s);
+    s
+}
+
+#[cfg(test)]
+#[test]
+fn a_segment_note_is_kept_once() {
+    let (a, b) = (seg_note("a clear".into()), seg_note("a clear".into()));
+    assert!(std::ptr::eq(a, b) && a == "a clear");
 }
 
 /// GPU time by barrier segment (`seg_stamps`): per command key (a compute
@@ -12928,7 +12950,8 @@ fn collect_segments(pool: hal::QueryPool, shaders: &[u64], segs: &[SegMark], ops
     bs[0] = 1;
     bs[14] = pre_ns;
     bs[15] = (pre_ns != 0) as u64;
-    for w in bounds.windows(2) {
+    for (at, w) in bounds.windows(2).enumerate() {
+        let note = segs.get(at).map_or("", |m| m.note);
         let d = ((w[1].0 - w[0].0) as f64 * period) as u64;
         let (from, to) = (w[0].1, w[1].1.max(w[0].1));
         let cmds = &shaders[from..to];
@@ -12968,7 +12991,8 @@ fn collect_segments(pool: hal::QueryPool, shaders: &[u64], segs: &[SegMark], ops
                     if let Some((p, dw)) = wb {
                         return format!("{queue}: {} ({p} pages, {dw} dwords)", seg_kind(&w[0].2, &w[1].2));
                     }
-                    return format!("{queue}: {}", seg_kind(&w[0].2, &w[1].2));
+                    let kind = seg_kind(&w[0].2, &w[1].2);
+                    return if note.is_empty() { format!("{queue}: {kind}") } else { format!("{queue}: {kind}, {note}") };
                 }
                 let mut names: Vec<String> = Vec::new();
                 for &k in cmds {
@@ -15916,6 +15940,8 @@ pub struct Exec {
     /// The record the next segment mark ends (a write-back's: `SegMark::wb`)
     /// and the records the batch has used in its slot's `wb_counts`.
     seg_wb: usize,
+    /// The note of the segment the next mark ends (`SegMark::note`).
+    seg_note: &'static str,
     wb_counted: u32,
     /// The batch's last in-place fill (base, bytes, commands recorded before
     /// it), for `DS_FILL_LABELS`.
@@ -17698,6 +17724,7 @@ impl Exec {
                 since_draws: false,
                 segs: Vec::new(),
                 seg_wb: 0,
+                seg_note: "",
                 wb_counted: 0,
                 last_fill: None,
                 repeat: None,
@@ -18134,6 +18161,7 @@ impl Exec {
         self.ops = [0; OPS];
         self.segs.clear();
         self.seg_wb = 0;
+        self.seg_note = "";
         self.wb_counted = 0;
         self.last_fill = None;
         if super::tune::skip_barriers() & 64 == 0 {
@@ -21356,8 +21384,14 @@ impl Exec {
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let conds: Vec<ClearAttachment> = cs.iter().take(CLEAR_SLOTS as usize).map(|c| c.2).collect();
             record_gated_clear(cmd, (buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64), &g.views, g.key.format, &conds, clear_one_pass());
+            self.ops[OP_GPU_CLEARS] += 1;
+            // (The profile times each image's.)
+            if seg_stamps() {
+                let k = &g.key;
+                self.seg_note = seg_note(format!("{:#x} {}x{} {:?}, {} views, {} values", k.base, k.width, k.height, k.format, g.views.len(), conds.len()));
+                self.barrier();
+            }
         }
-        self.ops[OP_GPU_CLEARS] += list.len() as u64;
         self.barrier();
         if profiling() {
             for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
@@ -24208,7 +24242,7 @@ impl Exec {
             let query = self.segs.len() as u32;
             if qp != hal::QueryPool::default() && query < STAMPS * max_timed() {
                 hal::Cmd::raw(self.cmd()).write_timestamp(qp, query);
-                self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb) });
+                self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb), note: std::mem::take(&mut self.seg_note) });
             }
         }
         self.barrier_noted();
