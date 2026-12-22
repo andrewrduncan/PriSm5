@@ -112,9 +112,9 @@ impl NativeBackend {
         }
         let meta_bytes = meta_bytes(data);
         // (First bound, or with new metadata: checked at this draw.)
-        let next = targets.len() as u32;
+        let flag = (!targets.contains_key(&base)).then(|| free_slot(&targets)).flatten();
         let entry = targets.entry(base).or_insert(Dcc { meta: dcc_base, meta_bytes, check: true,
-            flag: (next < FLAGS).then_some(next), checked: false });
+            flag, checked: false });
         if (entry.meta, entry.meta_bytes) != (dcc_base, meta_bytes) {
             (entry.meta, entry.meta_bytes, entry.check) = (dcc_base, meta_bytes, true);
         }
@@ -238,6 +238,13 @@ impl NativeBackend {
     }
 }
 
+/// The lowest flag dword no target holds (CODEX 07:54: after a target is dropped, the map's size
+/// may name a dword another target still holds).
+fn free_slot(targets: &HashMap<u64, Dcc>) -> Option<u32> {
+    let held: std::collections::HashSet<u32> = targets.values().filter_map(|dcc| dcc.flag).collect();
+    (0..FLAGS).find(|slot| !held.contains(slot))
+}
+
 /// Checks run by an accepted node: done, and their flags hold a result.
 fn consume(targets: &mut HashMap<u64, Dcc>, bases: &[u64]) {
     for base in bases {
@@ -325,6 +332,23 @@ mod tests {
         assert!(targets[&0x1000].check && !targets[&0x1000].checked);
         consume(&mut targets, &[0x1000]);
         assert!(!targets[&0x1000].check && targets[&0x1000].checked);
+    }
+
+    /// CODEX 07:54: a dropped target's dword is reused, never one another target holds.
+    #[test]
+    fn every_target_has_its_own_flag() {
+        let dcc = |flag| Dcc { meta: 0, meta_bytes: 4, check: false, flag: Some(flag), checked: false };
+        let mut targets = HashMap::new();
+        targets.insert(1, dcc(0));
+        targets.insert(2, dcc(1));
+        targets.insert(3, dcc(2));
+        targets.remove(&1);
+        // (The map's size, 2, is target 3's dword.)
+        assert_eq!(free_slot(&targets), Some(0));
+        targets.insert(4, dcc(0));
+        assert_eq!(free_slot(&targets), Some(3));
+        let full: HashMap<u64, Dcc> = (0..FLAGS).map(|i| (u64::from(i), dcc(i))).collect();
+        assert_eq!(free_slot(&full), None);
     }
 
     #[test]
