@@ -431,6 +431,9 @@ pub struct Cp {
     /// `tune par_cut`: by a run's signature, the command its chunk dropped at its turn began
     /// with (the run ends before it when planned again) and the frame that was noted in.
     run_cuts: HashMap<u64, (usize, u64)>,
+    planned_dumps: PlannedDumps,
+    /// Records parts of others' runs (`run_chunk`): their planner wrote their counter dumps.
+    worker: bool,
     /// Its state while it records past a run or a label wait into held
     /// batches (`past_start`; None: recording as usual).
     pub(super) held: Option<Box<HeldCp>>,
@@ -788,6 +791,8 @@ struct PlanScan {
     passed: Vec<(u64, u64, bool)>,
     /// The run's timestamps (`RUN_PASS_TS`): addresses.
     stamps: Vec<u64>,
+    /// The run's occlusion-counter dumps (`gfx_handshakes` 2): packets and addresses.
+    dumps: Vec<(u64, u64)>,
     own_waits: Vec<u64>,
     cp_writes: Vec<(u64, u64, u64)>,
     sync: bool,
@@ -1278,14 +1283,70 @@ fn gfx_handshakes() -> bool {
 /// A packet a graphics run holds with `gfx_handshakes`: an acquire, a partial flush or a cache
 /// action (`w0`: its first word, `n` its length). Each orders GPU work, which barriers do
 /// here, and a later CP write after it (`Cp::fence_pending`, taken over at the chunk's
-/// collection). Not the occlusion counters' dumps: the CPU writes those, each greater than
-/// the one before, in the order the packets are met.
+/// collection). The occlusion counters' dumps only with `gfx_handshakes` 2: the CPU writes
+/// those, each greater than the one before, in the order the packets are met, so a run's are
+/// written by its planner (`PlanScan::dumps`).
 fn gfx_run_event(op: u32, n: u64, w0: u32) -> bool {
     match op {
         op::ACQUIRE_MEM => gfx_handshakes(),
-        op::EVENT_WRITE => !(matches!(w0 & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3) && gfx_handshakes(),
+        op::EVENT_WRITE => gfx_handshakes() && (!counter_dump(n, w0) || super::tune::gfx_handshake_dumps()),
         _ => false,
     }
+}
+
+/// Whether an EVENT_WRITE (`w0`: its first word, `n` its length) dumps the occlusion counters.
+fn counter_dump(n: u64, w0: u32) -> bool {
+    matches!(w0 & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3
+}
+
+/// Whether the counters dumped at `a` (16 of 8 bytes, 16 apart: taken as one range) meet one of
+/// `ranges` (start, bytes).
+fn dump_meets(a: u64, ranges: impl IntoIterator<Item = (u64, u64)>) -> bool {
+    ranges.into_iter().any(|(start, n)| start < a.saturating_add(16 * 16) && a < start.saturating_add(n))
+}
+
+#[test]
+fn a_counter_dump_over_a_draws_arguments_ends_the_run() {
+    let (a, count) = (0x1000u64, 4);
+    assert!(dump_meets(a, [(a, count)]) && dump_meets(a, [(a + 16, count)]), "a count in the counters");
+    assert!(dump_meets(a, [(0x800, 0x801)]), "records that reach into them");
+    assert!(!dump_meets(a, [(a - count, count), (a + 256, count)]), "one beside them stays in the run");
+    assert!(!dump_meets(a, []));
+}
+
+/// The counter dumps a run's planner wrote ahead, by their packets: the main command processor
+/// does not write one again that it meets while the run lasts. The title may have read the pair
+/// by then, and a begin written anew would be greater than its end.
+#[derive(Default)]
+struct PlannedDumps(Vec<u64>);
+
+impl PlannedDumps {
+    /// Whether the packet at `at`, met now, was planned.
+    fn met(&mut self, at: u64) -> bool {
+        match self.0.iter().position(|&x| x == at) {
+            Some(i) => {
+                self.0.swap_remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The run's workers went on to `to`: the packets before it are done. (The same packets
+    /// come again in a later flip, as new dumps.)
+    fn passed(&mut self, to: u64) {
+        self.0.retain(|&x| x >= to);
+    }
+}
+
+#[test]
+fn a_planned_counter_dump_is_written_once() {
+    let mut d = PlannedDumps(vec![16, 32, 48, 64]);
+    assert!(d.met(16) && !d.met(16), "met by the main command processor, then in a later flip");
+    d.passed(48);
+    assert!(!d.met(32), "a worker passed it: the next one there is new");
+    assert!(d.met(48) && d.met(64), "a chunk stopped before them");
+    assert!(d.0.is_empty());
 }
 
 /// `gfx_handshakes`: the pages of indirect draws' arguments that the CPU read while work of
@@ -3341,6 +3402,8 @@ impl Cp {
             run_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
             run_cuts: HashMap::new(),
+            planned_dumps: PlannedDumps::default(),
+            worker: false,
             last_wait_gpu: false,
             last_wait_kind: b'-',
             last_wait_func: 0,
@@ -3596,6 +3659,7 @@ impl Cp {
     /// returns the address of the packet where the executor stopped (it
     /// and the rest are left to the main command processor), or None.
     pub fn run_chunk(&mut self, from: u64, to: u64) -> Option<u64> {
+        self.worker = true;
         let f = Fetched::new(from, 0);
         let mut cur = from;
         let mut commands = 0u64;
@@ -4356,6 +4420,7 @@ impl Cp {
         // CP writes: label, value, bytes (labels) and packet, address, bytes.
         let mut passed: Vec<(u64, u64, bool)> = Vec::new();
         let mut stamps: Vec<u64> = Vec::new();
+        let mut dumps: Vec<(u64, u64)> = Vec::new();
         let mut own_waits: Vec<u64> = Vec::new();
         let mut cwrites: Vec<(u64, u64, u8)> = Vec::new();
         let mut cp_writes: Vec<(u64, u64, u64)> = Vec::new();
@@ -4453,12 +4518,29 @@ impl Cp {
             } else if par_event(opc, self.compute) {
                 sync = true;
             } else if gfx_hs && gfx_run_event(opc, n, p(0)) {
+                // (Written when planned: not where the run reads or writes a label or a draw's
+                // arguments before it, which would meet the counter, or hide it.)
+                if let Op::Sync(IrSync::Event { counters: Some(a), .. }) = node.op {
+                    let waits = passed.iter().map(|x| x.1).chain(own_waits.iter().map(|&pk| addr64(f.rd(pk + 8), f.rd(pk + 12))));
+                    let words = waits.chain(labels.iter().copied()).chain(label_values.iter().map(|l| l.0));
+                    if dump_meets(a, args.iter().copied().chain(words.map(|w| (w & !7, 8)))) {
+                        why = 0x200 + (p(0) & 0x3F) as usize;
+                        break c;
+                    }
+                }
                 sync = true;
                 hs_events += 1;
+                if let Op::Sync(IrSync::Event { counters: Some(a), .. }) = node.op {
+                    dumps.push((at, a));
+                }
             } else if gfx_hs && matches!(node.op, Op::Wait(w) if own_label_wait(&w, &label_values)) {
                 // (A wait for the value the run wrote there last: its chunk passes it on
                 // its batch's own write, `chunk_pass`.)
                 own_waits.push(at);
+            } else if matches!(node.op, Op::Release(r) if dumps.iter().any(|d| dump_meets(d.1, [(r.address & !7, 8)]))) {
+                // (A label or timestamp over a counter the run dumps before it: after the run.)
+                why = opc as usize;
+                break c;
             } else if let Some(k) = self.run_pass(&node.op) {
                 match node.op {
                     Op::Release(r) if k == RUN_PASS_TS => stamps.push(r.address),
@@ -4505,7 +4587,7 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, args, cpu_args, passed, stamps, dumps, own_waits, cp_writes, sync, sig, why, run_end }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -4718,7 +4800,7 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, mut args, cpu_args, passed, stamps, dumps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -4767,6 +4849,15 @@ impl Cp {
             if let (Some(t), Some(e)) = (cpu_timestamp(a), self.exec.as_ref()) {
                 e.title_stamp(a, t, true);
             }
+        }
+        // (Its counter dumps likewise. A held run has none, and is planned while the run before
+        // it may still have some.)
+        if !held_run && self.past.is_none() {
+            self.planned_dumps.0.clear();
+        }
+        for (at, a) in dumps {
+            zpass_dump(a);
+            self.planned_dumps.0.push(at);
         }
         // The label waits the run holds take their effect on this queue's
         // view now, as each would when reached (`end_copy_scope_after_wait`):
@@ -5072,6 +5163,7 @@ impl Cp {
             e.depend_on(seq, false);
         }
         self.set_chunk_state(&done.state);
+        self.planned_dumps.passed(done.stopped.unwrap_or(to));
         match done.stopped {
             Some(s) => {
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
@@ -5755,6 +5847,7 @@ impl Cp {
             }
             end_state = Some(done.state);
         }
+        self.planned_dumps.passed(stopped.as_ref().map_or(pr.end, |s| s.0));
         super::par::PAST[3].fetch_add(held.as_ref().map_or(0, |h| h.commands), Ordering::Relaxed);
         super::par::PAST[4].fetch_add(past.began.elapsed().saturating_sub(t.elapsed()).as_nanos() as u64, Ordering::Relaxed);
         super::par::PAST[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -7944,7 +8037,7 @@ impl Cp {
                 self.fence_pending = true;
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
-                        if let Some(a) = counters {
+                        if let Some(a) = counters.filter(|_| !self.worker && !self.planned_dumps.met(at)) {
                             zpass_dump(a);
                         }
                         (event & 0x3F) as u8
@@ -10126,7 +10219,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], dumps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();

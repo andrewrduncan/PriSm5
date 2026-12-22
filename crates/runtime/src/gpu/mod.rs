@@ -499,10 +499,15 @@ pub mod tune {
     }
 
     /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
-    /// flushes (`cp::gfx_handshakes`).
+    /// flushes (`cp::gfx_handshakes`). 2: and through its occlusion-counter dumps.
     #[inline]
     pub fn gfx_handshakes() -> bool {
         get(GFX_HANDSHAKES) != 0
+    }
+
+    #[inline]
+    pub fn gfx_handshake_dumps() -> bool {
+        get(GFX_HANDSHAKES) >= 2
     }
 
     /// The title's barriers before dispatches they guard nothing for are left out
