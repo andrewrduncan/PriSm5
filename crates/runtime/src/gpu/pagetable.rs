@@ -30,6 +30,8 @@ const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
 /// The table's size (8 bytes per page), then the feedback words' address, then the directory.
 pub const BYTES: u64 = PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8;
 const _: () = assert!(PT_DIR == PAGES * 8 + 256);
+// (Memory a title can have and the directory does not cover reads 0 in every program.)
+const _: () = assert!(PT_SPACE == crate::mem::GUEST_END && PT_SPACE % (1 << PT_DIR_SHIFT) == 0);
 /// Entries of a leaf (4 KiB).
 const LEAF: u64 = 1 << (PT_DIR_SHIFT - PT_PAGE_SHIFT);
 /// Leaves made at a time (4 MiB, mapping 2 GiB of guest memory).
@@ -1130,6 +1132,8 @@ mod tests {
         // Part of a page is that page; nothing for block 0 or past the directory.
         assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);
         assert!(blocks(0, block).is_empty() && blocks(PT_SPACE, PAGE).is_empty());
+        // (The last page of guest memory, in the Memory Manager's fixed area.)
+        assert_eq!(blocks(PT_SPACE - PAGE, 2 * PAGE), vec![((PT_SPACE >> PT_DIR_SHIFT) - 1, LEAF - 1, 1, PT_SPACE - PAGE)]);
         // (Where GTA VI maps its streamed memory.)
         assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }

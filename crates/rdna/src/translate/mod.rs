@@ -782,10 +782,12 @@ pub const PT_REGIONS: u64 = 64;
 pub const PT_DIR: u64 = PT_FEEDBACK + 256;
 /// Guest memory a directory entry covers (log2).
 pub const PT_DIR_SHIFT: u32 = 21;
-/// The end of the guest addresses the directory covers (its size: 32 MiB). GTA VI maps its
+/// The end of the guest addresses the directory covers (its size: 34 MiB): that of all guest
+/// memory, which the runtime's table checks as it is compiled. GTA VI maps its
 /// streamed memory from 0x400_0000_0000 up: with an end of 1 << 40 no program could read it, each
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
-pub const PT_SPACE: u64 = 1 << 43;
+/// NBA 2K27 keeps its heaps in the fixed area of the Memory Manager, 8 to 8.5 TiB.
+pub const PT_SPACE: u64 = 0x880_0000_0000;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
