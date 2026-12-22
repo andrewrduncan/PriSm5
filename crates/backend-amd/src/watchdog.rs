@@ -159,6 +159,16 @@ pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<
                     found.push((va, w));
                 }
             }
+            // A GFX12 graphics PGM_LO alone (its PGM_HI set apart): host code is in the high
+            // half, whose 48-bit form starts at bit 47 (the DeS menu hang's ES and PS).
+            for &lo in body {
+                let va = 1 << 47 | u64::from(lo) << 8;
+                if let Some(w) = known(va)
+                    && !found.iter().any(|(a, _)| *a == va)
+                {
+                    found.push((va, w));
+                }
+            }
         }
         i += 1 + n;
     }
@@ -779,6 +789,11 @@ mod tests {
         assert!(programs_in(&[0xc0004600, 0x407], &known).is_empty());
         // The registers carry 48 bits: a canonical high host address is found by its low 48.
         assert_eq!(va, 0xffff_8001_0690_0000u64 & ((1 << 48) - 1));
+        // The DeS menu hang's draw: SET_SH_REG 0x7 = [x, PS PGM_LO], 0x88 = [x, ES PGM_LO, ...].
+        let (ps, es) = (0x8001_06a8_e000u64, 0x8001_06a8_bb00u64);
+        let known = |a: u64| [(ps, "Pixel"), (es, "Export")].iter().find(|k| k.0 == a).map(|k| k.1.to_string());
+        let ib = [0xc0027600u32, 7, 0x0002_07ff, 0x0106_a8e0, 0xc0067600, 0x88, 0x05ff_0bff, 0x0106_a8bb, 0x000c_0002, 4, 0x6940_2248];
+        assert_eq!(programs_in(&ib, &known), [(ps, "Pixel".to_string()), (es, "Export".to_string())]);
     }
 
 }

@@ -982,6 +982,45 @@ pub(crate) struct BringupBindings {
     pub index: Option<(u64, u32, u32)>,
     pub indirect: Option<BringupIndirect>,
     pub param_exports: u32,
+    /// A diagnostic split of the draw (DS_NATIVE_SPLIT_DRAW; None in normal runs).
+    pub split: Option<SplitDraw>,
+}
+
+/// One-switch splits of a hanging draw (DeS menu hang, MAIN 05:31): which stage never ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitDraw {
+    /// The pixel shader runs and exports nothing: no colour format, no target writes.
+    NoExport,
+    /// Rasterization off (PA_CL_CLIP_CNTL.DX_RASTERIZATION_KILL): the ES alone.
+    NoRaster,
+    /// One instance of the first 3 indices (or vertices).
+    Triangle,
+}
+
+impl SplitDraw {
+    pub(crate) fn from_env() -> Option<Self> {
+        static SPLIT: std::sync::OnceLock<Option<SplitDraw>> = std::sync::OnceLock::new();
+        *SPLIT.get_or_init(|| match std::env::var("DS_NATIVE_SPLIT_DRAW").as_deref() {
+            Ok("noexport") => Some(SplitDraw::NoExport),
+            Ok("norast") => Some(SplitDraw::NoRaster),
+            Ok("tri") => Some(SplitDraw::Triangle),
+            _ => None,
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        match self {
+            SplitDraw::NoExport => {
+                state.set(0x28714, &[0]); // SPI_SHADER_COL_FORMAT
+                state.set(0x28238, &[0]); // CB_TARGET_MASK
+            }
+            SplitDraw::NoRaster => {
+                let clip = state.regs.get(&0x28810).copied().unwrap_or(0);
+                state.set(0x28810, &[clip | 1 << 22]);
+            }
+            SplitDraw::Triangle => {}
+        }
+    }
 }
 
 pub(crate) struct BringupIndirect {
@@ -1141,17 +1180,22 @@ fn encode_preallocated_piece_with_depth(
         }
         if let Some(bindings) = bringup {
             bindings.bind(&mut state);
+            if let Some(split) = bindings.split {
+                split.apply(&mut state);
+            }
         }
         preamble_gfx12_with_rings(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va, rings);
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
         state.emit(&mut ib);
         if let Some(bindings) = bringup {
-            if let Some(indirect) = &bindings.indirect {
+            let tri = bindings.split == Some(SplitDraw::Triangle);
+            let (count, instances) = if tri { (draw.template.count.min(3), 1) } else { (draw.template.count, bindings.instances) };
+            if let Some(indirect) = bindings.indirect.as_ref().filter(|_| !tri) {
                 indirect.emit(&mut ib, bindings.index, draw.es.user.len());
             } else if let Some((va, max, size)) = bindings.index {
-                ib.draw_indexed(va, max, draw.template.count, size, bindings.instances);
+                ib.draw_indexed(va, max, count, size, instances);
             } else {
-                ib.draw_auto(draw.template.count, bindings.instances);
+                ib.draw_auto(count, instances);
             }
         } else {
             ib.draw_auto(draw.template.count, 1);
@@ -1259,7 +1303,7 @@ mod tests {
         let bindings = BringupBindings {
             colours: [None, Some(target), None, None, None, None, None, None],
             target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
-            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2,
+            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2, split: None,
         };
         let ctx = PreallocatedPieceContext {
             code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,
@@ -1288,6 +1332,32 @@ mod tests {
         let mut expected = Ib::new(true);
         expected.draw_indexed(0x9000_0000, 8, 6, 2, 3);
         assert!(ib.w.windows(expected.w.len()).any(|words| words == expected.w));
+
+        // The menu-hang splits, one switch each: the same draw otherwise.
+        let has = |ib: &Ib, words: &[u32]| ib.w.windows(words.len()).any(|w| w == words);
+        let split = |s: SplitDraw| {
+            let b = BringupBindings {
+                colours: bindings.colours, target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
+                instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2, split: Some(s),
+            };
+            let draw = PreallocatedPieceDraw { template: &template, target, es: &es, ps: &ps, es_bytes: 64, ps_bytes: 64 };
+            encode_bringup_draw(ctx, draw, Gfx12Rings::NAVI48, &b).unwrap().0
+        };
+        let mut state = template.bind(target, &es, &ps, 64, 64).unwrap();
+        bindings.bind(&mut state);
+        let mut tri = Ib::new(true);
+        tri.draw_indexed(0x9000_0000, 8, 3, 2, 1);
+        let t = split(SplitDraw::Triangle);
+        assert!(has(&t, &tri.w) && !has(&t, &expected.w));
+        let n = split(SplitDraw::NoRaster);
+        assert!(has(&n, &expected.w));
+        let mut s = state.clone();
+        SplitDraw::NoRaster.apply(&mut s);
+        assert_eq!(s.regs[&0x28810], state.regs[&0x28810] | 1 << 22);
+        let mut s = state.clone();
+        SplitDraw::NoExport.apply(&mut s);
+        assert_eq!((s.regs[&0x28714], s.regs[&0x28238]), (0, 0));
+        assert!(has(&split(SplitDraw::NoExport), &expected.w));
     }
 
     #[test]
