@@ -8709,6 +8709,38 @@ fn clear_vetoes() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CLEAR_VETO").ok().as_deref() != Some("0"))
 }
 
+/// `DS_CLEAR_ONE_PASS=0`: a pass for each value a clear the GPU decides can have, as before
+/// 2026-12-22.
+fn clear_one_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLEAR_ONE_PASS").ok().as_deref() != Some("0"))
+}
+
+/// The rendering passes of a clear the GPU decides: the view of each and which of the clear's
+/// `codes` conditions it holds. A condition leaves out the clear, not its pass: opening and ending
+/// one costs the same where nothing is cleared, which is nearly always, so a view gets one
+/// (`one`), not one a condition. At most one condition of an aspect holds: their order is free.
+fn clear_passes(views: usize, codes: usize, one: bool) -> Vec<(usize, std::ops::Range<usize>)> {
+    match one {
+        _ if codes == 0 => Vec::new(),
+        true => (0..views).map(|v| (v, 0..codes)).collect(),
+        false => (0..codes).flat_map(|j| (0..views).map(move |v| (v, j..j + 1))).collect(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_clear_the_gpu_decides_takes_one_pass_a_view() {
+    assert_eq!(clear_passes(2, 6, true), [(0, 0..6), (1, 0..6)]);
+    assert_eq!(clear_passes(3, 0, true), []);
+    // Either way each view is cleared under each condition once.
+    for one in [true, false] {
+        let mut seen: Vec<_> = clear_passes(2, 6, one).into_iter().flat_map(|(v, js)| js.map(move |j| (v, j))).collect();
+        seen.sort();
+        assert_eq!(seen, (0..2).flat_map(|v| (0..6).map(move |j| (v, j))).collect::<Vec<_>>());
+    }
+}
+
 /// `DS_FIXES_OPEN=0`: a batch ends at each reload and fast clear, as before 2026-12-17.
 fn fixes_open() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -21170,20 +21202,22 @@ impl Exec {
         let cmd = hal::Cmd::raw(self.cmd());
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
-            for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
-                cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
-                for &(view, width, height) in &g.views {
-                    let area = hal::Rect { x: 0, y: 0, width, height };
-                    let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
-                    cmd.begin_rendering(&hal::RenderingDesc {
-                        colors: if depth { &[] } else { &color },
-                        depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
-                        area,
-                    });
-                    cmd.clear_attachments(&[c.2], &[area]);
-                    cmd.end_rendering();
+            let cs = &cs[..cs.len().min(CLEAR_SLOTS as usize)];
+            for (v, codes) in clear_passes(g.views.len(), cs.len(), clear_one_pass()) {
+                let (view, width, height) = g.views[v];
+                let area = hal::Rect { x: 0, y: 0, width, height };
+                let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+                cmd.begin_rendering(&hal::RenderingDesc {
+                    colors: if depth { &[] } else { &color },
+                    depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
+                    area,
+                });
+                for j in codes {
+                    cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
+                    cmd.clear_attachments(&[cs[j].2], &[area]);
+                    cmd.end_conditional();
                 }
-                cmd.end_conditional();
+                cmd.end_rendering();
             }
         }
         self.ops[OP_GPU_CLEARS] += list.len() as u64;

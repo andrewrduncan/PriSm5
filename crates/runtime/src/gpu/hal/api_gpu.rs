@@ -546,7 +546,8 @@ pub trait GpuBackend: super::Backend {
         false
     }
     /// Draws, dispatches and `clear_attachments` up to `end_conditional` run only where the dword
-    /// at `offset` of `buf` is not 0 when they execute. Render passes lie whole inside or outside.
+    /// at `offset` of `buf` is not 0 when they execute. A render pass lies whole
+    /// inside or outside, or the section whole inside a pass.
     fn begin_conditional(cmd: Self::Cmd, buf: Self::Buffer, offset: u64) {
         let _ = (cmd, buf, offset);
     }
