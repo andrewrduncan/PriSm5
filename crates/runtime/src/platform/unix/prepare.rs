@@ -216,6 +216,7 @@ const POLICY_ENV: &[&str] = &[
     "DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS",
     // Subgroup choice, resource handling and the set of programs accepted
     // at play. Some affect eligibility even when the spec itself is unchanged.
+    "DS_MESH", "DS_MESH_ONLY",
     "DS_WAVE_SG64", "DS_GPU_DATA_LOADS", "DS_PARTIAL_GROUPS", "DS_NULL_SHAPE",
     "DS_PICKED_WRITES", "DS_RUNTIME_BUFFER_WRITES", "DS_LEAN_RUNTIME", "DS_OPEN_BUFFER_KIB",
     // Settings in the key itself are absent from trcache's bypass list. The
@@ -540,6 +541,7 @@ mod tests {
         let base = policy_identity(vec![], "", b"").unwrap();
         let runtime = [
             "DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS",
+            "DS_MESH", "DS_MESH_ONLY",
             "DS_WAVE_SG64", "DS_GPU_DATA_LOADS", "DS_PARTIAL_GROUPS", "DS_NULL_SHAPE",
             "DS_PICKED_WRITES", "DS_RUNTIME_BUFFER_WRITES", "DS_LEAN_RUNTIME", "DS_OPEN_BUFFER_KIB",
         ];
