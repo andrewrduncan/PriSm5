@@ -2501,7 +2501,13 @@ pub(super) fn import_missed(a: u64) -> Missed {
         return why;
     }
     let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
-    if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
+    match (e > s).then(|| import_span(s, e - s)).flatten() {
+        Some((_, ws, we)) => {
+            note_window_use(ws, we);
+            Missed::Imported
+        }
+        None => Missed::Failed,
+    }
 }
 
 /// Pages in guest memory in [start, end) that shaders read through the guest page table without a
@@ -2514,6 +2520,8 @@ pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
     while a < end {
         if let Some((s, e, _, buf, _)) = window_buffer_of(a) {
             super::pagetable::map(s, e - s, hal::buffer_address(buf));
+            // (Read, by programs no binding of which names it.)
+            note_window_use(s, e);
             remapped += 1;
             found = true;
             a = e.max(a + 0x1000);
@@ -2536,7 +2544,8 @@ pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
                 p += 0x1_0000;
             }
             let s = a.max(vs) & !0xFFF;
-            if e > s && import_span(s, e - s).is_some() {
+            if let Some((_, ws, we)) = (e > s).then(|| import_span(s, e - s)).flatten() {
+                note_window_use(ws, we);
                 bytes += e - s;
                 found = true;
             }
@@ -2572,6 +2581,7 @@ fn revalidate_spans() {
         // memory imported once: the title's thread changed them already.
         if !super::dmempool::on() {
             super::pagetable::unmap(a, n);
+            super::pagetable::note_cleared(a, a + n, super::pagetable::Cleared::Remap);
         }
     }
     // Imports in progress over the changed pages are dropped when they end
@@ -2638,7 +2648,7 @@ fn revalidate_spans() {
         SPAN_GEN.fetch_add(1, Ordering::AcqRel);
         return;
     }
-    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, true);
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, super::pagetable::Cleared::Remap);
 }
 
 /// A dropped window to import again (`reimport_dropped`): its range, its
@@ -2658,7 +2668,7 @@ struct Reimport {
 /// buried. Batches recorded before the drop and submitted after it read
 /// them through the table (commands bind windows themselves, and keep the
 /// dropped one until they complete).
-fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: bool) {
+fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, why: super::pagetable::Cleared) {
     if super::pagetable::made() && !DEVICE_LOST.load(Ordering::Relaxed) {
         let oldest_open = oldest_open_gen();
         let pool = super::dmempool::on();
@@ -2677,7 +2687,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             // again at once, the old and the new pinned together at a level load: ~12 GB here for
             // a moment, more than a 16 GB PC's graphics share of memory.)
             if window_cold(r.start, r.end, cold_flips, oldest_open) {
-                if remapped {
+                if why == super::pagetable::Cleared::Remap {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
@@ -2727,6 +2737,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                         } else {
                             super::pagetable::unmap(x, n - x);
                         }
+                        super::pagetable::note_cleared(x, n, why);
                         x = n;
                     }
                 }
@@ -3692,7 +3703,26 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     // audio running dry on the full card, up to 34 s in all in a 16 GB boot. Before these rules,
     // 4 runs of 428 met that path. FINDINGS.md 2026-11-23. Asked last: the held map's scan costs
     // more than the stamps.)
-    unused && !super::fe2::c4_any_held(start, end)
+    // (Nor one programs read through the guest page table: no binding names it, so its stamp says
+    // nothing. Aged out, its entries went, the programs read zeros, the misses brought it back and
+    // the next pass dropped it again: 0.5-15 million such reads a Ratchet & Clank launch, from the
+    // first pass on, 2026-12-22.)
+    unused && !super::pagetable::programs_read(start, end) && !super::fe2::c4_any_held(start, end)
+}
+
+/// Memory programs read through the guest page table is never cold, however long no binding named it.
+#[cfg(test)]
+#[test]
+fn a_window_programs_read_through_the_table_is_never_cold() {
+    let a = rdna::translate::PT_END - (64 << 20);
+    let w = window_bytes();
+    let was = super::FRAMES.swap(1_000_000, Ordering::Relaxed);
+    let cold = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_missed(a + w / 2, true);
+    let read = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_missed(a + w / 2, false);
+    super::FRAMES.store(was, Ordering::Relaxed);
+    assert!(cold && !read);
 }
 
 /// Flips since the last use of any import window over [start, end) (`WIN_USE`; 0 outside guest
@@ -4128,7 +4158,7 @@ fn evict_cold_imports() {
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
     // (Cold, they are all left to their next use there; one used meanwhile is imported again.)
-    reimport_dropped(ranges_dead, flips, false);
+    reimport_dropped(ranges_dead, flips, if trimming { super::pagetable::Cleared::Aged } else { super::pagetable::Cleared::Short });
 }
 
 /// Whether a listed (not dropped) import covers guest page `addr` (None: the list busy).
@@ -4634,7 +4664,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
-    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, super::pagetable::Cleared::Replaced);
 }
 
 /// Import windows replaced by a window over them (`retire_contained`).

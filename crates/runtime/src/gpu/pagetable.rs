@@ -54,6 +54,104 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
+/// The regions a read through the table missed (`page_in_regions`), as [`KNOWN`].
+static MISSED: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; REGIONS.div_ceil(64)];
+
+/// The table's regions guest [start, end) touches (clipped to its span).
+fn regions_of(start: u64, end: u64) -> std::ops::Range<usize> {
+    let (a, b) = (start.max(PT_BASE), end.min(PT_END));
+    if a >= b {
+        return 0..0;
+    }
+    ((a - PT_BASE) >> PT_REGION_SHIFT) as usize..((b - PT_BASE).div_ceil(1 << PT_REGION_SHIFT)) as usize
+}
+
+/// Whether programs read guest [start, end) through the table (a region there was reported read, or
+/// missed). No binding names such memory, so nothing stamps its import window as used:
+/// `exec::window_cold` asks here.
+pub(super) fn programs_read(start: u64, end: u64) -> bool {
+    regions_of(start, end).any(|r| (KNOWN[r / 64].load(Ordering::Relaxed) | MISSED[r / 64].load(Ordering::Relaxed)) >> (r % 64) & 1 != 0)
+}
+
+/// Why a window's pages left the table (`note_cleared`; the names in `cause_line`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Cleared {
+    /// The title changed the mapping.
+    Remap = 1,
+    /// Dropped unused for `DS_IMPORT_TRIM` flips.
+    Aged = 2,
+    /// Dropped with the host heap short, or too many windows listed.
+    Short = 3,
+    /// Replaced by a window over it.
+    Replaced = 4,
+}
+
+/// Each region's last [`Cleared`] (0: never), and `MAPPED_SINCE` once pages of it were mapped after.
+static CLEARED_BY: [std::sync::atomic::AtomicU8; REGIONS] = [const { std::sync::atomic::AtomicU8::new(0) }; REGIONS];
+const MAPPED_SINCE: u8 = 0x80;
+/// Missed regions by [`Cleared`] (0: never cleared): [not mapped since, mapped since (a batch
+/// recorded or in flight before the entries were back)].
+static MISS_CAUSES: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+
+/// Pages of guest [start, end) left the table for `why`.
+pub(super) fn note_cleared(start: u64, end: u64, why: Cleared) {
+    for r in regions_of(start, end) {
+        CLEARED_BY[r].store(why as u8, Ordering::Relaxed);
+    }
+}
+
+fn note_mapped(start: u64, end: u64) {
+    for r in regions_of(start, end) {
+        if CLEARED_BY[r].load(Ordering::Relaxed) != 0 {
+            CLEARED_BY[r].fetch_or(MAPPED_SINCE, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A read missed region `r`: remembered, and counted by what cleared it last.
+fn note_missed(r: usize) {
+    MISSED[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    let c = CLEARED_BY[r].load(Ordering::Relaxed);
+    MISS_CAUSES[(c & MAPPED_SINCE != 0) as usize][((c & !MAPPED_SINCE) as usize).min(4)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tests: the region of guest `a` missed, or not.
+#[cfg(test)]
+pub(super) fn set_missed(a: u64, on: bool) {
+    for r in regions_of(a, a + 1) {
+        let b = 1 << (r % 64);
+        if on { MISSED[r / 64].fetch_or(b, Ordering::Relaxed) } else { MISSED[r / 64].fetch_and(!b, Ordering::Relaxed) };
+    }
+}
+
+fn cause_line() -> String {
+    let part = |k: usize| MISS_CAUSES[k].iter().zip(["never cleared", "remapped", "aged out", "dropped for room", "replaced"]).map(|(n, w)| format!("{w} {}", n.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ");
+    format!("    missed regions by what cleared them last: {}; mapped again before the miss was seen: {}\n", part(0), part(1))
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_region_is_read_from_then_on_and_counted_by_its_cause() {
+    // (Two regions near the span's end, which no other test uses.)
+    let a = PT_END - (4 << PT_REGION_SHIFT);
+    let size = 1u64 << PT_REGION_SHIFT;
+    let r = regions_of(a, a + 1);
+    assert_eq!(r.len(), 1);
+    assert_eq!(regions_of(a, a + size + 1).len(), 2);
+    assert!(regions_of(PT_END, PT_END + size).is_empty() && regions_of(PT_BASE - size, PT_BASE).is_empty());
+    let count = |k: usize, c: Cleared| MISS_CAUSES[k][c as usize].load(Ordering::Relaxed);
+    assert!(!programs_read(a, a + size));
+    note_cleared(a, a + size, Cleared::Aged);
+    let was = (count(0, Cleared::Aged), count(1, Cleared::Aged));
+    note_missed(r.start);
+    assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && !programs_read(a + size, a + 2 * size));
+    note_mapped(a, a + size);
+    note_missed(r.start);
+    assert_eq!((count(0, Cleared::Aged), count(1, Cleared::Aged)), (was.0 + 1, was.1 + 1));
+    MISSED[r.start / 64].fetch_and(!(1 << (r.start % 64)), Ordering::Relaxed);
+}
+
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
 /// their pages are checked and read in the mirror (`point_at_mirror`).
 pub fn note_regions() {
@@ -435,6 +533,7 @@ pub fn map(guest: u64, len: u64, dev: u64) {
         return;
     }
     STATS[0].fetch_add(push_outside(guest, len, dev), Ordering::Relaxed);
+    note_mapped(guest, guest.saturating_add(len));
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
@@ -967,6 +1066,7 @@ fn page_in_regions() {
         for r in a..b {
             // SAFETY: as above; cleared before the import, so a read meanwhile flags it again.
             unsafe { std::ptr::write_volatile(t.feedback.add(words + r), 0) };
+            note_missed(r);
         }
     }
     let spawned = std::thread::Builder::new().name("gpu-page-in".into()).spawn(move || {
@@ -1027,7 +1127,8 @@ fn missed_regions_are_paged_in_within_a_budget() {
 pub fn page_in_line() -> String {
     let v: Vec<u64> = PAGED_IN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (n, last) = misses();
-    format!("    guest page table misses: {n} reads (last {last:#x}); missed regions paged in: {} (256 KiB each), {} MiB imported, {} windows mapped again, {} regions with nothing to import (unmapped, reserved or no access)\n", v[0], v[1] >> 20, v[2], v[3])
+    let causes = cause_line();
+    format!("    guest page table misses: {n} reads (last {last:#x}); missed regions paged in: {} (256 KiB each), {} MiB imported, {} windows mapped again, {} regions with nothing to import (unmapped, reserved or no access)\n", v[0], v[1] >> 20, v[2], v[3]) + &causes
 }
 
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
