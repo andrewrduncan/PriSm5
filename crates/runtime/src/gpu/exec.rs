@@ -27346,9 +27346,6 @@ impl Exec {
             p = shaders::prepare_compute(cp, wave64)?;
         }
         taa_probe(&p);
-        if super::gr_census::enabled() && cp.in_gpu_list() {
-            super::gr_census::note(p.addr, &p.tr.spec, p.tr.plan.loads.len(), super::FRAMES.load(Ordering::Relaxed));
-        }
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
         }

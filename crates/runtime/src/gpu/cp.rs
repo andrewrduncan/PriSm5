@@ -443,8 +443,6 @@ pub struct Cp {
     past_wait: Option<Box<PastWait>>,
     /// Lists dumped, and whether the last one's end is to be (`DS_LIST_DUMP`).
     list_dumps: u32,
-    /// The command list the GPU wrote that a taken branch runs now (`gr_census`).
-    gpu_list: (u64, u64),
     list_dumped: bool,
     settling: bool,
     /// Label waits the stretch past a label wait passed on memory (`held_wait`, a held run's
@@ -3353,7 +3351,6 @@ impl Cp {
             past: None,
             past_wait: None,
             list_dumps: 0,
-            gpu_list: (0, 0),
             list_dumped: false,
             settling: false,
             held_polls: Vec::new(),
@@ -6954,11 +6951,6 @@ impl Cp {
         self.cur_packet
     }
 
-    /// Whether the packet being executed lies in a command list the GPU wrote (`gr_census`).
-    pub(super) fn in_gpu_list(&self) -> bool {
-        (self.gpu_list.0..self.gpu_list.1).contains(&self.cur_packet)
-    }
-
     /// START_INST_LOC for an indirect draw packet that names none (our Agc
     /// builders): the SH register of the bound primitive shader's
     /// instance-offset user SGPR (its shader object declares it, see
@@ -8531,9 +8523,6 @@ impl Cp {
                 self.sync_reads(&[(target, size as u64 * 4)]);
             }
             self.list_dump_before(at, target, size);
-            if self.main_gfx && size >= 4096 {
-                self.gpu_list = (target, target + 4 * size as u64);
-            }
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
             if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
                 let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
