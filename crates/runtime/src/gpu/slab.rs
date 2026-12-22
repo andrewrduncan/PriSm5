@@ -270,7 +270,11 @@ fn card_size() -> u64 {
 /// A slab's size: a 64th of the video memory, 64-256 MiB.
 fn slab_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
+    *SIZE.get_or_init(|| {
+        // (`DS_SLAB_MIB`: an experiment, smaller slabs run empty sooner.)
+        let set = std::env::var("DS_SLAB_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|m| (16..=256).contains(m));
+        set.map_or((card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1), |m| m << 20)
+    })
 }
 
 fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {

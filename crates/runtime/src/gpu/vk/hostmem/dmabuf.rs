@@ -149,7 +149,7 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if crate::sections::ahead::meminfo("MemTotal:") < 40 << 30 { 32 } else { 256 });
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if crate::sections::ahead::meminfo("MemTotal:") < crate::sections::ahead::SMALL_IMPORTS { 32 } else { 256 });
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
