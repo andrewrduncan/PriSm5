@@ -132,10 +132,10 @@ impl Aperture {
 }
 
 /// Whether an access goes to guest memory: its lane is active (`act`) and its address in none of
-/// `apertures`; None where that is not asked (no aperture, or [`bvh::paths`](crate::translate::bvh::paths)
+/// `apertures`; None where that is not asked (no aperture, or [`bvh::walk_paths`](crate::translate::bvh::walk_paths)
 /// leaves the way off).
 fn outside(tr: &mut T, apertures: &[Aperture], act: Word) -> R<Option<Word>> {
-    if apertures.is_empty() || !tr.spec.bvh_hw || crate::translate::bvh::paths() & 1 == 0 {
+    if apertures.is_empty() || crate::translate::bvh::walk_paths(tr) & 1 == 0 {
         return Ok(None);
     }
     let b = tr.t.bool_;

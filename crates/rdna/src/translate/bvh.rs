@@ -42,8 +42,8 @@ pub(crate) struct BvhFn {
 
 const MISS: u32 = u32::MAX;
 
-/// How the memory accesses around the card's ray test are translated (`DS_RT_PATHS`, a sum; programs
-/// with [`Spec::bvh_hw`](super::Spec::bvh_hw) only, part of their key). 1: a FLAT access whose
+/// How the memory accesses around a ray test are translated (`DS_RT_PATHS`, a sum; programs that
+/// test rays, [`walk_paths`]; part of the key where not the default). 1: a FLAT access whose
 /// lanes are all in the LDS or scratch aperture (a walk's stack) looks nothing up in the page
 /// table. 2: an address outside the table's span takes two loads to find, not three. 4 (an experiment
 /// for `--run-dispatch` with `DS_RUN_TITLE_MEMORY=3`): as if all memory lay in one piece, nothing is
@@ -51,6 +51,41 @@ const MISS: u32 = u32::MAX;
 pub(crate) fn paths() -> u32 {
     static PATHS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
+}
+
+/// The [`paths`] of programs that test rays in arithmetic: none, or with `DS_RT_PATHS_ARITH=1`
+/// those of 1 and 2 (off until its timing is settled).
+pub(crate) fn arith_paths() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = ARITH_PATHS.get() {
+        return p;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_RT_PATHS_ARITH").ok().as_deref() == Some("1")) { paths() & 3 } else { 0 }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`arith_paths`].
+    pub(crate) static ARITH_PATHS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`paths`] as program `tr` takes them: [`arith_paths`] where it tests rays in arithmetic
+/// (Wolverine's and GTA VI's tracers on stock drivers; both ways give the same values, they look
+/// less up); 4 only with the card's test. 0 for other programs.
+pub(crate) fn walk_paths(tr: &super::T) -> u32 {
+    if tr.spec.bvh_hw {
+        paths()
+    } else if tr.tests_rays {
+        arith_paths()
+    } else {
+        0
+    }
+}
+
+/// Whether `code` tests rays (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`).
+pub(crate) fn tests_rays(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
 }
 
 /// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
