@@ -2241,6 +2241,10 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
 /// Reserves the whole guest range (`reserve_guest_range_early`). Must run
 /// before anything else allocates widely.
 pub fn reserve_guest_range() -> Result<(), String> {
+    // (A run starts the clock first, linux_main.rs; mapping events carry its time stamp. Tests
+    // that map guest memory, often alone in a child process, start it here.)
+    #[cfg(test)]
+    crate::hle::kernel::time::init();
     // (Tried again for up to a second at the first allocation: `reserve_guest_range_early`.)
     reserve_guest_range_early();
     if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
