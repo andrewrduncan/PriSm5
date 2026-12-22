@@ -315,6 +315,36 @@ fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descr
     finish_gfx12_passthrough(program, prepared, instance)
 }
 
+/// User data starts at s8 of a merged stage; 28 words leave room for the attribute ring's V#.
+const MERGED_USER_DATA: u16 = 8;
+
+/// Where a primitive shader's image table address goes: the user data word it is given in, and
+/// the SGPR pair the program reads it from.
+fn table_pointer_pairs(code: &[crate::Inst], user: u16) -> Result<(u16, u16), Refusal> {
+    const FIRST: u16 = MERGED_USER_DATA;
+    let read = code.iter().fold(0, |mask, i| mask | super::scalar_reads(i));
+    let named = |r: u16| read >> r & 1 != 0 || code.iter().any(|i| crate::translate::may_write_sgpr(i, r));
+    let free = |s: u16| !named(s) && !named(s + 1);
+    let first = user.next_multiple_of(2);
+    if first > 26 {
+        return Err(Refusal("no user SGPR pair left for the primitive shader's image table".into()));
+    }
+    // A pair in user data that the program never names; else the first one after the guest's
+    // user data, copied at once to a high pair the program never names. (A merged stage's
+    // hardware SGPRs are s0..s7, so nothing else arrives there; the pair must hold nothing the
+    // guest reads: on every path its first access to either register is a write.)
+    Ok(match (first..=26).step_by(2).find(|&s| free(FIRST + s)) {
+        Some(slot) => (slot, FIRST + slot),
+        None => {
+            if super::unread_at_entry(code)? >> (FIRST + first) & 3 != 3 {
+                return Err(Refusal("the primitive shader may read the SGPR pair its image table would arrive in".into()));
+            }
+            (first, (40..=104).step_by(2).find(|&s| free(s))
+                .ok_or_else(|| Refusal("no SGPR pair the primitive shader leaves alone for its image table".into()))?)
+        }
+    })
+}
+
 /// The single-instance passthrough with every image read through a table of host T#s: a
 /// vertex shader's volumes, arrays and tiled views have no in-place form on GFX12. The table's
 /// address arrives in a user SGPR pair the guest program never names, after its own user data,
@@ -328,29 +358,8 @@ pub fn prepare_gfx12_single_instance_host_images(program: &GraphicsPlan<'_>, des
     if program.plan.resources.iter().any(|r| r.written) {
         return Err(Refusal("primitive host image table does not admit storage writes".into()));
     }
-    // User data starts at s8 of a merged stage; 28 leaves room for the attribute ring's V#.
-    const FIRST: u16 = 8;
-    let read = program.code.iter().fold(0, |mask, i| mask | super::scalar_reads(i));
-    let named = |r: u16| read >> r & 1 != 0 || program.code.iter().any(|i| crate::translate::may_write_sgpr(i, r));
-    let free = |s: u16| !named(s) && !named(s + 1);
-    let first = program.user.next_multiple_of(2);
-    if first > 26 {
-        return Err(Refusal("no user SGPR pair left for the primitive shader's image table".into()));
-    }
-    // A pair in user data that the program never names; else the first one after the guest's
-    // user data, copied at once to a high pair the program never names. (A merged stage's
-    // hardware SGPRs are s0..s7, so nothing else arrives there; the pair must hold nothing the
-    // guest reads: on every path its first access to either register is a write.)
-    let (slot, pointer) = match (first..=26).step_by(2).find(|&s| free(FIRST + s)) {
-        Some(slot) => (slot, FIRST + slot),
-        None => {
-            if super::unread_at_entry(&program.code)? >> (FIRST + first) & 3 != 3 {
-                return Err(Refusal("the primitive shader may read the SGPR pair its image table would arrive in".into()));
-            }
-            (first, (40..=104).step_by(2).find(|&s| free(s))
-                .ok_or_else(|| Refusal("no SGPR pair the primitive shader leaves alone for its image table".into()))?)
-        }
-    };
+    const FIRST: u16 = MERGED_USER_DATA;
+    let (slot, pointer) = table_pointer_pairs(&program.code, program.user)?;
     let host_user = slot + 2;
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, resources, &[])?;
     let mut uses = descriptor_uses(&program.code, &program.plan, &descriptors, launch.host, true)?;
@@ -1303,8 +1312,9 @@ mod tests {
         });
         let code = crate::decode_program(&descriptor).unwrap();
         assert!(code.iter().any(|i| i.base_name() == Some("s_buffer_load_dword") && i.smem_sbase() == 40));
-        let listing = prepare(&descriptor).unwrap_or_else(|e| panic!("{}", e.0)).prepared.listing;
-        assert!(listing.starts_with("  s_mov_b64 s[44:45], s[20:21]"), "{listing}");
+        assert_eq!(table_pointer_pairs(&code, 12).unwrap_or_else(|e| panic!("{}", e.0)), (12, 44));
+        let plain = crate::decode_program(&clobber(42)).unwrap();
+        assert_eq!(table_pointer_pairs(&plain, 12).unwrap_or_else(|e| panic!("{}", e.0)), (12, 42));
         // The guest reads the pair before it writes it, on one path or on all: refused.
         use crate::asm::Src::{I, S};
         let read_first = volume_primitive(|a| {
