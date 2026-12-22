@@ -1951,6 +1951,27 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
 
 /// Only immutable launch words may establish non-overlap. A guest-memory
 /// descriptor could change between this query and actual list translation.
+/// Why the open-list Load proof is not tried (None: it is), first reason first, as the time
+/// line it is counted under: the switch, CP items, the length cap, then the first node kind it
+/// cannot prove (a draw, a release, a memory node).
+fn load_proof_gives_up<'a>(enabled: bool, items: bool, nodes: usize, mut ops: impl Iterator<Item = &'a Op>) -> Option<&'static str> {
+    if !enabled {
+        return Some("load: proof off");
+    }
+    if items {
+        return Some("load: proof gives up: CP items in the list");
+    }
+    if nodes > 64 {
+        return Some("load: proof gives up: over 64 nodes");
+    }
+    ops.find_map(|op| match op {
+        Op::Draw(_) => Some("load: proof gives up: a draw in the list"),
+        Op::Release(_) => Some("load: proof gives up: a release in the list"),
+        Op::Memory(_) => Some("load: proof gives up: a memory node in the list"),
+        _ => None,
+    })
+}
+
 fn load_hazard(res: &rdna::analysis::Resource, bounded: bool, indexed: bool, user: &[u32], code: u64, range: GuestRange) -> bool {
     if !res.written && !res.atomic { return false; }
     if res.runtime || res.open || res.picked { return true; }
@@ -2463,10 +2484,11 @@ impl Backend for NativeBackend {
         // Do not move register reads across interrupts or guest label publication.
         static ENABLED: OnceLock<bool> = OnceLock::new();
         // This proof requires inline descriptors even for indexed stores.
-        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1"))
-            || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
-            matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
-        {
+        // (Why the proof gives up, first reason first, as time lines: what is left to prove.)
+        let gives_up = load_proof_gives_up(*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1")),
+            !list.items().is_empty(), list.work().len(), list.work().iter().map(|w| &w.node.op));
+        if let Some(why) = gives_up {
+            time(why, Duration::ZERO);
             return true;
         }
         let start = Instant::now();
@@ -2884,6 +2906,17 @@ mod access_tests {
         let barrier = Entry { item: Item::Barrier, item_seq: 0 };
         assert_eq!(light_submit(&[barrier], &[], &[]), Some("submit: barriers only"));
         assert_eq!(light_submit(&[Entry { item: Item::Notify, item_seq: 12 }], &[], &[]), None);
+    }
+
+    #[test]
+    fn the_load_proof_names_why_it_gives_up_first_reason_first() {
+        let copy = Op::Memory(guest_gpu::ir::Memory::Copy { source: 1, destination: 0, wide: false, from: 0, to: 0 });
+        let mem = [Op::Nop, copy.clone()];
+        assert_eq!(load_proof_gives_up(false, true, 100, mem.iter()), Some("load: proof off"));
+        assert_eq!(load_proof_gives_up(true, true, 100, mem.iter()), Some("load: proof gives up: CP items in the list"));
+        assert_eq!(load_proof_gives_up(true, false, 65, mem.iter()), Some("load: proof gives up: over 64 nodes"));
+        assert_eq!(load_proof_gives_up(true, false, 2, mem.iter()), Some("load: proof gives up: a memory node in the list"));
+        assert_eq!(load_proof_gives_up(true, false, 1, [Op::Nop].iter()), None);
     }
 
     #[test]
