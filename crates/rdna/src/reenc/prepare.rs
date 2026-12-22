@@ -328,7 +328,22 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12Instance
     }
     let mut output = String::new();
     use std::fmt::Write;
-    for line in GFX12_PASSTHROUGH_PROLOGUE[..2].iter().chain(&GFX12_PASSTHROUGH_PROLOGUE[6..]) {
+    // The guest's single-wave shift by (64 - count) wraps for zero. A
+    // preallocated subgroup may have a wave with only vertices or only
+    // primitives. BFE uses a seven-bit width, so both 0 and 64 are exact.
+    // Preserve the guest VCC pair at body entry. EXEC_LO is scratch only
+    // after the primitive export wait and before restoring vertex EXEC.
+    for line in [
+        GFX12_PASSTHROUGH_PROLOGUE[0],
+        GFX12_PASSTHROUGH_PROLOGUE[1],
+        "s_lshl_b32 vcc_lo, vcc_hi, 16",
+        "s_bfe_u64 exec, -1, vcc_lo",
+        GFX12_PASSTHROUGH_PROLOGUE[8], // primitive export
+        GFX12_PASSTHROUGH_PROLOGUE[9], // VCC_LO = 64 - vertices
+        GFX12_PASSTHROUGH_PROLOGUE[10], // wait for primitive export
+        "s_lshl_b32 exec_lo, s0, 16",
+        "s_bfe_u64 exec, -1, exec_lo",
+    ] {
         writeln!(output, "  {line}").unwrap();
     }
     // The incoming hardware EXEC is not known to cover every vertex. Copy
@@ -882,11 +897,42 @@ mod tests {
     }
 
     #[test]
+    fn gfx12_passthrough_masks_empty_and_full_waves_independently() {
+        let guest = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(&guest, Gfx12InstanceInput::Unused).unwrap();
+        let ops: Vec<_> = host.lines().map(str::trim).collect();
+        assert_eq!(&ops[2..9], &[
+            "s_lshl_b32 vcc_lo, vcc_hi, 16",
+            "s_bfe_u64 exec, -1, vcc_lo",
+            "exp prim v0, off, off, off done",
+            "s_sub_i32 vcc_lo, 64, s0",
+            "s_waitcnt expcnt(0)",
+            "s_lshl_b32 exec_lo, s0, 16",
+            "s_bfe_u64 exec, -1, exec_lo",
+        ]);
+        // Model the width and offset fields in each emitted extract. The
+        // preallocated path accepts wave64 only. Include wave32 endpoints.
+        let extract = |ctrl: u32| {
+            let width = (ctrl >> 16) & 127;
+            (u64::MAX >> (ctrl & 63)) & (1u64.checked_shl(width).unwrap_or(0).wrapping_sub(1))
+        };
+        for vertices in 0u32..=64 {
+            for prims in 0u32..=64 {
+                let s3 = vertices | (prims << 8);
+                let primitive = extract(((s3 >> 8) & 255) << 16);
+                let vertex = extract((s3 & 255) << 16);
+                assert_eq!(primitive, ((1u128 << prims) - 1) as u64);
+                assert_eq!(vertex, ((1u128 << vertices) - 1) as u64);
+            }
+        }
+    }
+
+    #[test]
     fn gfx12_passthrough_copies_vertex_id_after_vertex_exec() {
         let guest = "  s_bfe_u32 vcc_hi, s3, 0x80008\n  s_and_b32 s0, s3, 0xff\n  s_lshl_b32 vcc_lo, vcc_hi, 12\n  s_or_b32 m0, s0, vcc_lo\n  s_nop 0\n  s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)\n  s_sub_i32 vcc_lo, 64, vcc_hi\n  s_lshr_b64 exec, -1, vcc_lo\n  exp prim v0, off, off, off done\n  s_sub_i32 vcc_lo, 64, s0\n  s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v1, v5\n  s_endpgm\n";
         let host = gfx12_preallocated_passthrough_listing(guest, Gfx12InstanceInput::Unused).unwrap();
         assert!(!host.contains("MSG_GS_ALLOC_REQ"));
-        assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
+        assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshl_b32 exec_lo, s0, 16\n  s_bfe_u64 exec, -1, exec_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
         assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)"), Gfx12InstanceInput::Unused).is_err());
     }
 
@@ -904,7 +950,7 @@ mod tests {
         assert!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Zero).is_ok());
         let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
         let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Zero).unwrap();
-        assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, 0\n  v_mov_b32_e32 v9, v8"));
+        assert!(host.contains("s_bfe_u64 exec, -1, exec_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, 0\n  v_mov_b32_e32 v9, v8"));
         let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
         let words = a.words();
         let program = GraphicsPlan::new(&words, launch).unwrap();
@@ -918,7 +964,7 @@ mod tests {
     fn gfx12_hardware_instance_requires_zero_host_start_and_correct_guest_slot() {
         let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
         let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Hardware).unwrap();
-        assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, v4\n  v_mov_b32_e32 v9, v8"));
+        assert!(host.contains("s_bfe_u64 exec, -1, exec_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, v4\n  v_mov_b32_e32 v9, v8"));
         let mut a = crate::asm::Asm::new();
         a.vop1("v_mov_b32", 9, crate::asm::Src::V(8));
         a.end();
