@@ -2742,6 +2742,8 @@ struct Copied {
     /// The thread that records the copy: what it records later follows it.
     thread: std::thread::ThreadId,
     ticket: super::exec::QuietTicket,
+    /// The executor that records it (`exec::copy_pushed`).
+    rec: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// New images that started as zeros without an upload (`Images::only_gpu_zeros`): [images, bytes].
@@ -9491,7 +9493,7 @@ impl Images {
         let whole: Vec<ImageKey> = out.iter().filter(|c| { let d = dropped(&c.key); d > 0 && c.mips.iter().any(|&m| (m as u32) < d) }).map(|c| c.key).collect();
         for c in &out {
             if let Some(f) = c.from.filter(|f| !self.meta_now.contains_key(f) && !c.placed && c.scale == 1 && c.tail.is_none() && c.mips == [0] && block_viewable(&c.key) && f.levels == 1 && f.layers == 1 && !self.never_placed.contains(f)) {
-                self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket() });
+                self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket(), rec: super::exec::recording_here() });
             }
             if traced_image(c.key.base) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
@@ -9534,8 +9536,10 @@ impl Images {
             refuse(if now != Some(c.seq) { 0 } else { 1 });
             return None;
         }
-        // The copy must be behind this store: recorded earlier by this thread, or done.
-        if c.thread != std::thread::current().id() && !super::exec::quiet_done(&mut c.ticket) {
+        // The copy must be behind this store: recorded earlier by this thread, queued ahead of
+        // this thread's batch on the one queue (GR's 2048² sets: copied on async compute, stored
+        // from graphics, ~1,500 copies a run while waiting for it to be done), or done.
+        if c.thread != std::thread::current().id() && !super::exec::copy_pushed(&c.ticket, c.rec.as_ref()) && !super::exec::quiet_done(&mut c.ticket) {
             refuse(2);
             return None;
         }
