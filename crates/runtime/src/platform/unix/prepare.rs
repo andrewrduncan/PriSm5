@@ -404,6 +404,10 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
                 atomic_write(&root.join("summary.txt"), b"Not prepared: the game has not run on this graphics card and driver yet (its fixed addresses are unknown). Play it once, then prepare.\n")?;
                 return Ok(code);
             }
+            if code == crate::prepplay::EXIT_ADDRESSES_UNSTABLE {
+                atomic_write(&root.join("summary.txt"), b"Not prepared: the graphics driver gives the game other fixed addresses at each start, so prepared shaders would not be used.\n")?;
+                return Ok(code);
+            }
             if stage == "check-probe" && [20, 21, 22].contains(&code) {
                 state.invalidate_pipelines();
                 for i in 1..=3 { let _ = std::fs::remove_file(root.join(format!("tour-{i}.resume"))); }

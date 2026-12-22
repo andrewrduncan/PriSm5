@@ -584,7 +584,10 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     // game looks up; ARCH-IR, VULKAN and STEWARD 2026-12-22.)
     if let Err(e) = super::fixedva::init_for_preparation() {
         crate::error!("precompile all: not prepared: {e}");
-        return crate::prepplay::EXIT_NO_ADDRESSES;
+        return match e {
+            super::fixedva::NotPrepared::Unstable(_) => crate::prepplay::EXIT_ADDRESSES_UNSTABLE,
+            super::fixedva::NotPrepared::PlayFirst(_) => crate::prepplay::EXIT_NO_ADDRESSES,
+        };
     }
     let t_all = Instant::now();
     let (progs, recipes, total_words) = work_list(src, threads);
