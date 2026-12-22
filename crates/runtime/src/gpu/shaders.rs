@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -3284,7 +3284,7 @@ pub fn fmt_census_lines() -> String {
 
 pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
-    let mut s = lean::status() + &tmpl_census_line();
+    let mut s = lean::status() + &tmpl_census_line() + &ps_full_line(hz);
     for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
@@ -4356,9 +4356,224 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         }
     };
     prep_lap(2);
+    // (Pixel stages the lean lane leaves, texture tables above all: the last full preparation of
+    // this template and user data again while every word it read is unchanged, `PsFull`.)
+    let cache = tkey != 0 && ps_full_on();
+    if cache {
+        if let Some(p) = ps_full_take(slot, id, &user) {
+            spec_vecs_back(spec);
+            prep_lap_end();
+            return Ok(p);
+        }
+    }
     let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    if cache {
+        if let Ok(p) = &r {
+            ps_full_put(slot, id, &user, p);
+        }
+    }
     spec_vecs_back(spec);
     r
+}
+
+/// A pixel stage's last full-path preparation per template slot (`prepare_ps_r2`): the lean
+/// lane refuses stages with texture tables, whose full preparation reads hundreds of descriptor
+/// ranges (one title's: 579 words in 406 ranges, 19 us). Taken again for the same template (its
+/// id: program, specialization registers, switches' generation, shader registrations, batched
+/// and LOD-measuring flags) and user data, on the same thread's run-time format memo, while
+/// every word it read is unchanged (`words_unchanged`: descriptors, samplers, texture tables and
+/// the records naming their entries alike; what it could not read is still unreadable) and its
+/// depth-comparison views hold (`depth_views_hold`: the only part that depends on the image
+/// cache; images themselves are looked up when the stage is bound). Not kept: preparations with
+/// probes, unread ranges or learned tables (whose lists grow with the GPU's reports).
+struct PsFull {
+    id: u64,
+    user: [u32; 32],
+    fmt_gen: u64,
+    p: Prepared,
+}
+
+thread_local! {
+    static PS_FULL: std::cell::RefCell<Vec<Option<PsFull>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [hits, first sight or another key, words changed, depth views changed, not kept, hit cycles].
+static PS_FULL_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `DS_PS_CACHE=0`: every such stage prepared in full (A/B).
+fn ps_full_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PS_CACHE").ok().as_deref() != Some("0"))
+}
+
+fn ps_full_stat(k: usize, n: u64) {
+    PS_FULL_STATS[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ps_full_take(slot: usize, id: u64, user: &[u32; 32]) -> Option<Prepared> {
+    let t0 = crate::hostarch::cycles();
+    let fmt_gen = FMT_GEN.with(|g| g.get());
+    let p = PS_FULL.with(|c| {
+        let c = c.borrow();
+        match c.get(slot).and_then(|e| e.as_ref()) {
+            Some(e) if e.id == id && e.user == *user && e.fmt_gen == fmt_gen => Ok(e.p.clone()),
+            _ => Err(1),
+        }
+    });
+    let p = match p {
+        Ok(p) if !words_unchanged_fast(&p) => Err(2),
+        Ok(p) if !depth_views_hold(&p) => Err(3),
+        r => r,
+    };
+    match p {
+        Ok(p) => {
+            // (As a fresh preparation notes them.)
+            for r in p.resources.iter() {
+                match r {
+                    Resolved::Image(t) => super::lodstats::note(&t.raw),
+                    Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| super::lodstats::note(&t.raw)),
+                    _ => {}
+                }
+            }
+            ps_full_stat(0, 1);
+            ps_full_stat(5, crate::hostarch::cycles().wrapping_sub(t0));
+            Some(p)
+        }
+        Err(k) => {
+            ps_full_stat(k, 1);
+            if k != 1 {
+                PS_FULL.with(|c| {
+                    if let Some(e) = c.borrow_mut().get_mut(slot) {
+                        *e = None;
+                    }
+                });
+            }
+            None
+        }
+    }
+}
+
+fn ps_full_put(slot: usize, id: u64, user: &[u32; 32], p: &Prepared) {
+    let keep = p.unread.is_empty() && p.tr.spec.probe.is_none() && p.tr.spec.learn == translate::Learn::No;
+    if !keep {
+        ps_full_stat(4, 1);
+    }
+    let fmt_gen = FMT_GEN.with(|g| g.get());
+    PS_FULL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() < PS_TMPL_SLOTS {
+            c.resize_with(PS_TMPL_SLOTS, || None);
+        }
+        c[slot] = keep.then(|| PsFull { id, user: *user, fmt_gen, p: p.clone() });
+    });
+}
+
+/// `words_unchanged` without an allocation per range when forwarded copies are active (a
+/// texture table's preparation reads hundreds of ranges).
+fn words_unchanged_fast(p: &Prepared) -> bool {
+    if !super::forward::active() {
+        return words_unchanged(p);
+    }
+    thread_local! {
+        static NOW: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let checked = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen;
+    if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
+        return false;
+    }
+    NOW.with(|now| {
+        let mut now = now.borrow_mut();
+        words_match(&p.reads, &p.words, &mut now, |a, n| !checked || super::cp::guest_readable(a, n), |a, out| {
+            for (j, o) in out.iter_mut().enumerate() {
+                *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
+            }
+            super::forward::overlay(a, out);
+        })
+    })
+}
+
+/// Whether `read` gives every range of `reads` (bytes) the words `words` holds for them in
+/// order, every range `readable` and no word left over (`now`: scratch).
+fn words_match(reads: &[(u64, u64)], words: &[u32], now: &mut Vec<u32>, readable: impl Fn(u64, u64) -> bool, mut read: impl FnMut(u64, &mut [u32])) -> bool {
+    let mut k = 0usize;
+    for &(a, n) in reads {
+        let m = (n / 4) as usize;
+        if !readable(a, n) {
+            return false;
+        }
+        let Some(want) = words.get(k..k + m) else { return false };
+        now.clear();
+        now.resize(m, 0);
+        read(a, &mut now[..]);
+        if now[..] != *want {
+            return false;
+        }
+        k += m;
+    }
+    k == words.len()
+}
+
+#[cfg(test)]
+mod ps_full_tests {
+    use super::words_match;
+
+    fn mem(a: u64) -> u32 {
+        (a as u32).wrapping_mul(2654435761)
+    }
+
+    fn table() -> (Vec<(u64, u64)>, Vec<u32>) {
+        // (A texture table read as many scattered ranges: T#s of 8 words and 4-word samplers.)
+        let reads: Vec<(u64, u64)> = (0..406u64).map(|i| (0x1000_0000 + i * 0x100, if i % 2 == 0 { 32 } else { 16 })).collect();
+        let words = reads.iter().flat_map(|&(a, n)| (0..n / 4).map(move |j| mem(a + 4 * j))).collect();
+        (reads, words)
+    }
+
+    #[test]
+    fn unchanged_table_matches() {
+        let (reads, words) = table();
+        let mut now = Vec::new();
+        assert!(words_match(&reads, &words, &mut now, |_, _| true, |a, out| out.iter_mut().enumerate().for_each(|(j, o)| *o = mem(a + 4 * j as u64))));
+    }
+
+    #[test]
+    fn one_changed_word_anywhere_misses() {
+        let (reads, words) = table();
+        let mut now = Vec::new();
+        for &bad in &[reads[0].0, reads[205].0 + 8, reads[405].0 + 12] {
+            let r = words_match(&reads, &words, &mut now, |_, _| true, |a, out| {
+                out.iter_mut().enumerate().for_each(|(j, o)| {
+                    let at = a + 4 * j as u64;
+                    *o = if at == bad { mem(at) ^ 1 } else { mem(at) };
+                })
+            });
+            assert!(!r, "a change at {bad:#x} was not seen");
+        }
+    }
+
+    #[test]
+    fn unreadable_or_short_misses() {
+        let (reads, words) = table();
+        let mut now = Vec::new();
+        let read = |a: u64, out: &mut [u32]| out.iter_mut().enumerate().for_each(|(j, o)| *o = mem(a + 4 * j as u64));
+        assert!(!words_match(&reads, &words, &mut now, |a, _| a != reads[300].0, read));
+        assert!(!words_match(&reads, &words[..words.len() - 1], &mut now, |_, _| true, read));
+        let mut more = words.clone();
+        more.push(0);
+        assert!(!words_match(&reads, &more, &mut now, |_, _| true, read));
+    }
+}
+
+/// The cache's profile line ("" unused).
+fn ps_full_line(hz: f64) -> String {
+    let v: Vec<u64> = PS_FULL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v[..5].iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let per_hit = if v[0] == 0 { 0.0 } else { v[5] as f64 * 1e9 / hz / v[0] as f64 };
+    format!(
+        "    pixel full preparations taken again (`DS_PS_CACHE`): {} hits ({:.0} ns each); misses: first sight or another key {}, words changed {}, depth views changed {}; not kept {}\n",
+        v[0], per_hit, v[1], v[2], v[3], v[4]
+    )
 }
 
 /// Custom-interpolated inputs (bit n: SPI_PS_INPUT_CNTL_n's input) of each pixel program by
