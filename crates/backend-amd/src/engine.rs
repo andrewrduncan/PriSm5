@@ -404,13 +404,55 @@ static STEPS: OnceLock<StepSink> = OnceLock::new();
 
 pub fn set_step_sink(sink: StepSink) {
     let _ = STEPS.set(sink);
+    let _ = SUBMIT_DETAIL.set(std::env::var("DS_NATIVE_SUBMIT_DETAIL").as_deref() == Ok("1"));
 }
 
 /// Shorter steps stay off the timeline.
 const STEP_MIN: Duration = Duration::from_micros(150);
 
+// The timeline sink is installed at capture start. Keep fine-grained
+// callbacks local to the graphics walker and restore the old policy on
+// every exit, including a refused list or a nested submit.
+static SUBMIT_DETAIL: OnceLock<bool> = OnceLock::new();
+thread_local! { static FINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+struct SubmitDetail(bool, Instant);
+impl SubmitDetail {
+    fn start() -> Self {
+        Self(FINE.with(|f| f.replace(true)), Instant::now())
+    }
+    fn lap(&mut self, name: &str) {
+        step(name, self.1.elapsed());
+        self.1 = Instant::now();
+    }
+}
+impl Drop for SubmitDetail {
+    fn drop(&mut self) {
+        FINE.with(|f| f.set(self.0));
+    }
+}
+
+fn show_step(d: Duration) -> bool {
+    d >= STEP_MIN || (d >= Duration::from_micros(3) && FINE.with(|f| f.get()))
+}
+
+#[test]
+fn short_steps_only_inside_scoped_graphics_detail() {
+    let d = Duration::from_micros(3);
+    assert!(!show_step(d));
+    {
+        let _outer = SubmitDetail::start();
+        drop(SubmitDetail::start());
+        assert!(show_step(d));
+        assert!(!show_step(Duration::from_micros(2)));
+        assert!(!std::thread::spawn(move || show_step(d)).join().unwrap());
+    }
+    assert!(!show_step(d));
+    assert!(show_step(STEP_MIN));
+}
+
 fn step(name: &str, d: Duration) {
-    if d >= STEP_MIN && let Some(sink) = STEPS.get() {
+    if let Some(sink) = STEPS.get() && show_step(d) {
         sink(name, d);
     }
 }
@@ -1201,10 +1243,12 @@ impl NativeBackend {
     }
 
     fn try_submit_after_inner(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)], before_read: &mut Option<&mut DescriptorRead<'_>>, cpu_wait: Option<&mut CpuWait<'_>>) -> Result<Result<Ticket, QueueError>, String> {
+        let mut detail = (q.0 == 0 && SUBMIT_DETAIL.get() == Some(&true)).then(SubmitDetail::start);
         let lane = self.lane(q);
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut waits = Vec::new();
         let entries = self.translate(lane, list, &mut access, before_read, &mut waits)?;
+        if let Some(d) = &mut detail { d.lap("gfx: translate"); }
         if before_read.is_some() {
             // A memory-backed PM4 wait reads the same guest VM as the shader.
             // Include it in the caller's currentness and mapping receipt.
@@ -1221,11 +1265,13 @@ impl NativeBackend {
         let mut known_writes = access.writes.clone().unwrap_or_default();
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
         self.table_before_writes(&known_writes);
+        if let Some(d) = &mut detail { d.lap("gfx: before writes"); }
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
             .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
             .map(|(va, n)| (va, va.saturating_add(n))).collect();
         self.table_make_current_all(&reads);
+        if let Some(d) = &mut detail { d.lap("gfx: make current"); }
         // (For later command reads: what this list's shaders may write.)
         let shader_writes = SHADER_WRITES.with(|w| w.borrow_mut().take());
         if entries.iter().any(|e| matches!(e.item, Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. })) {
@@ -1259,8 +1305,10 @@ impl NativeBackend {
             }
             result
         };
+        if let Some(d) = &mut detail { d.lap("gfx: issue"); }
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.table_submitted(result.as_ref().ok().copied());
+        if let Some(d) = &mut detail { d.lap("gfx: table submitted"); }
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
