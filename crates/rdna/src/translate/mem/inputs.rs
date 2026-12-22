@@ -218,7 +218,8 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
 /// subgroup): s2 = GS_TG_INFO (k * n vertices in [20:12], n primitives in [30:22]), s3 = merged
 /// wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
 /// subgroup's waves in [31:28]), v0 = primitive t's first two vertices (16 bits each), v1 its
-/// third, v2 = primitive id, v5 = vertex index (vertex t's), v8 = instance.
+/// third, v2 = primitive id, v5 = vertex index (vertex t's; of a strip, its primitives' vertices
+/// one after the other), v8 = instance.
 pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let u = tr.t.u32;
     let n_in = tr.u(crate::translate::mesh::NGG_IN);
@@ -242,6 +243,8 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let n = word(tr, 1)?;
     let inst = word(tr, 2)?;
     let vpp = word(tr, 3)?;
+    let strip = word(tr, 4)?;
+    let first_prim = word(tr, 5)?;
     // (The subgroup's vertices: `vpp` per primitive, numbered in order.)
     let nverts = e(tr.b.i_mul(u, None, n, vpp))?;
     let w = if tr.spec.wave64 { 64 } else { 32 };
@@ -301,8 +304,29 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     for k in [3, 4, 6, 7] {
         tr.set_vreg_raw(k, z)?;
     }
-    tr.set_vreg_raw(2, idx)?;
-    let vid = e(tr.b.i_add(u, None, first, idx))?;
+    let prim_id = if tr.spec.fused_back != 0 { e(tr.b.i_add(u, None, first_prim, idx))? } else { idx };
+    tr.set_vreg_raw(2, prim_id)?;
+    let at = if tr.spec.fused_back != 0 {
+        // A triangle strip (`mesh::NGG_STRIP`): the subgroup holds each primitive's own three
+        // vertices, thread t vertex j = t % 3 of primitive p = t / 3, the draw's vertex p + j; of
+        // the odd primitives the second and third change places, so all face the same way.
+        let k3 = tr.u(3);
+        let p = e(tr.b.u_div(u, None, idx, k3))?;
+        let j = e(tr.b.u_mod(u, None, idx, k3))?;
+        let gp = e(tr.b.i_add(u, None, p, first_prim))?;
+        let odd = e(tr.b.bitwise_and(u, None, gp, k1))?;
+        let odd = e(tr.b.i_not_equal(tr.t.bool_, None, odd, z))?;
+        let later = e(tr.b.i_not_equal(tr.t.bool_, None, j, z))?;
+        let swap = e(tr.b.logical_and(tr.t.bool_, None, odd, later))?;
+        let other = e(tr.b.i_sub(u, None, k3, j))?;
+        let j = e(tr.b.select(u, None, swap, other, j))?;
+        let in_strip = e(tr.b.i_add(u, None, p, j))?;
+        let is_strip = e(tr.b.i_not_equal(tr.t.bool_, None, strip, z))?;
+        e(tr.b.select(u, None, is_strip, in_strip, idx))?
+    } else {
+        idx
+    };
+    let vid = e(tr.b.i_add(u, None, first, at))?;
     tr.set_vreg_raw(5, vid)?;
     tr.set_vreg_raw(8, inst)?;
     Ok(())

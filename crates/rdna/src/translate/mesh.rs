@@ -56,6 +56,8 @@ enum Kind {
     PositionMember(u32),
     /// Clip or cull distances (`translate::clip_bits`).
     Distances(BuiltIn),
+    /// The layer (`translate::POS_LAYER`).
+    Layer,
     Location(u32),
 }
 
@@ -537,8 +539,9 @@ fn copy_distances(b: &mut Builder, src: u32, sc: StorageClass, ty: u32, mesh_ver
 /// subgroup, and as many vertices and primitives as a subgroup can export.
 pub const NGG_THREADS: u32 = 256;
 /// Words of the private inputs (`ngg_in`): the subgroup's first vertex index, its input
-/// primitives, the instance, the vertices per input primitive.
-pub const NGG_IN: u32 = 4;
+/// primitives, the instance, the vertices per input primitive, whether they form a strip
+/// ([`NGG_STRIP`]), the draw's primitives before the subgroup's.
+pub const NGG_IN: u32 = 6;
 pub const NGG_IN_NAME: &str = "ngg_in";
 pub const NGG_PRIM_NAME: &str = "ngg_prim";
 pub const NGG_ALLOC_NAME: &str = "ngg_alloc";
@@ -557,6 +560,14 @@ pub const NGG_WORDS_AT: u32 = 1 << 27;
 /// line lists, as GT7's text: a fused geometry stage making a quad of each line). The count the
 /// draw gives is of vertices; the subgroups are of GE_CNTL.PRIM_GRP_SIZE primitives.
 pub const NGG_VPP_SHIFT: u32 = 16;
+/// Fourth push word: the vertices form a triangle strip (three vertices per primitive, each
+/// primitive one vertex on; the vertices they share run once for each).
+pub const NGG_STRIP: u32 = 1 << 18;
+
+/// Input primitives of `count` vertices, `vpp` to a primitive.
+pub fn ngg_prims(count: u32, vpp: u32, strip: bool) -> u32 {
+    if strip { count.saturating_sub(vpp - 1) } else { count / vpp }
+}
 pub const NGG_PUSH_BYTES: u32 = 16;
 
 /// Whether an NGG program makes its own primitives: it asks for its subgroup's output
@@ -631,6 +642,7 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         let kind = match builtin {
             Some(Operand::BuiltIn(BuiltIn::Position)) => Kind::Position,
             Some(Operand::BuiltIn(d @ (BuiltIn::ClipDistance | BuiltIn::CullDistance))) => Kind::Distances(d),
+            Some(Operand::BuiltIn(BuiltIn::Layer)) => Kind::Layer,
             Some(o) => return Err(format!("ngg mesh: output built-in {o:?} not supported")),
             None => match deco(&m, id, Decoration::Location) {
                 Some(l) => Kind::Location(l[0].unwrap_literal_bit32()),
@@ -740,12 +752,22 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let tri_ty = fresh_array(&mut b, uv3, kn);
     let tri_idx = global(&mut b, tri_ty, StorageClass::Output);
     b.decorate(tri_idx, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::PrimitiveTriangleIndicesEXT)]);
+    // The layer is the primitive's here and the vertex's on the console: each thread leaves its
+    // vertex's for the thread that writes the primitive (which takes its first vertex's).
+    let layer = vars.iter().find(|v| v.kind == Kind::Layer).map(|v| {
+        let ty = fresh_array(&mut b, u32t, kn);
+        (v.id, global(&mut b, ty, StorageClass::Workgroup))
+    });
     let per_prim_block = {
         let id = b.id();
-        let s = b.type_struct_id(Some(id), [boolt]);
+        let s = b.type_struct_id(Some(id), std::iter::once(boolt).chain(layer.map(|_| u32t)));
         b.decorate(s, Decoration::Block, []);
         b.member_decorate(s, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::CullPrimitiveEXT)]);
         b.member_decorate(s, 0, Decoration::PerPrimitiveEXT, []);
+        if layer.is_some() {
+            b.member_decorate(s, 1, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Layer)]);
+            b.member_decorate(s, 1, Decoration::PerPrimitiveEXT, []);
+        }
         s
     };
     let prims_ty = fresh_array(&mut b, per_prim_block, kn);
@@ -840,9 +862,18 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let vpp = b.bitwise_and(u32t, None, vpp, k3).map_err(er)?;
     let vpp = b.i_add(u32t, None, vpp, k1).map_err(er)?;
     let base = b.i_mul(u32t, None, gx, kg).map_err(er)?;
+    // (A strip, `NGG_STRIP`: a primitive from each vertex but the last two.)
+    let k_strip = c(&mut b, NGG_STRIP);
+    let strip = b.bitwise_and(u32t, None, pcw[3], k_strip).map_err(er)?;
+    let is_strip = b.i_not_equal(boolt, None, strip, k0).map_err(er)?;
     let vbase = b.i_mul(u32t, None, base, vpp).map_err(er)?;
+    let vbase = b.select(u32t, None, is_strip, base, vbase).map_err(er)?;
     let first = b.i_add(u32t, None, pcw[0], vbase).map_err(er)?;
     let prims = b.u_div(u32t, None, pcw[1], vpp).map_err(er)?;
+    let in_strip = b.i_sub(u32t, None, pcw[1], k2).map_err(er)?;
+    let short = b.u_less_than(boolt, None, pcw[1], k3).map_err(er)?;
+    let in_strip = b.select(u32t, None, short, k0, in_strip).map_err(er)?;
+    let prims = b.select(u32t, None, is_strip, in_strip, prims).map_err(er)?;
     let left = b.i_sub(u32t, None, prims, base).map_err(er)?;
     let glsl = b.ext_inst_import("GLSL.std.450");
     let umin = |b: &mut Builder, x: u32, y: u32| b.ext_inst(u32t, None, glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(x), Operand::IdRef(y)]).map_err(er);
@@ -852,7 +883,7 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let points = b.select(u32t, None, past, k0, points).map_err(er)?;
     let inst = b.i_add(u32t, None, pcw[2], gy).map_err(er)?;
     let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
-    for (k, val) in [first, points, inst, vpp].into_iter().enumerate() {
+    for (k, val) in [first, points, inst, vpp, strip, base].into_iter().enumerate() {
         let kk = c(&mut b, k as u32);
         let p = b.access_chain(p_priv, None, ngg_in, [kk]).map_err(er)?;
         b.store(p, val, None, []).map_err(er)?;
@@ -912,6 +943,12 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         for (k, &(src, ty, _)) in distances.iter().enumerate() {
             copy_distances(b, src, StorageClass::Private, ty, mesh_verts, li, k as u32 + 1).map_err(|e| format!("ngg {e}"))?;
         }
+        if let Some((src, shared)) = layer {
+            let val = b.load(u32t, None, src, None, []).map_err(er)?;
+            let p_wg = b.type_pointer(None, StorageClass::Workgroup, u32t);
+            let p = b.access_chain(p_wg, None, shared, [li]).map_err(er)?;
+            b.store(p, val, None, []).map_err(er)?;
+        }
         for &(ov, src, elem) in &params {
             let val = b.load(elem, None, src, None, []).map_err(er)?;
             let p_out = b.type_pointer(None, StorageClass::Output, elem);
@@ -920,6 +957,9 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         }
         Ok(())
     })?;
+    if layer.is_some() {
+        b.control_barrier(wg, wg, sem).map_err(er)?;
+    }
     // Primitive li.
     let has_p = b.u_less_than(boolt, None, li, np).map_err(er)?;
     when(&mut b, has_p, &mut |b| {
@@ -956,6 +996,14 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         let p_out_b = b.type_pointer(None, StorageClass::Output, boolt);
         let p = b.access_chain(p_out_b, None, mesh_prims, [li, k0]).map_err(er)?;
         b.store(p, cull, None, []).map_err(er)?;
+        if let Some((_, shared)) = layer {
+            let p_wg = b.type_pointer(None, StorageClass::Workgroup, u32t);
+            let p = b.access_chain(p_wg, None, shared, [idx[0]]).map_err(er)?;
+            let val = b.load(u32t, None, p, None, []).map_err(er)?;
+            let p_out_u = b.type_pointer(None, StorageClass::Output, u32t);
+            let p = b.access_chain(p_out_u, None, mesh_prims, [li, k1]).map_err(er)?;
+            b.store(p, val, None, []).map_err(er)?;
+        }
         Ok(())
     })?;
     b.ret().map_err(er)?;
