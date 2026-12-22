@@ -27,7 +27,7 @@ pub use llvm_listing::{listing, listing_decoder_id};
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-pub use prepare::{descriptor_class, prepare, prepare_graphics, prepare_gfx12_preallocated_passthrough, prepare_gfx12_preallocated_single_instance, prepare_gfx12_preallocated_instanced, Gfx12InstanceProof, prepare_graphics_vulkan_compatible, prepare_graphics_host_images, prepare_graphics_host_images_vulkan_compatible, prepare_gfx12_packed_xy_host_images, Gfx12PackedXyInputs, HostImageTableProof, PreparedHostImages, ComputeHostImageTableProof, PreparedComputeHostImages, prepare_compute_host_images, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
+pub use prepare::{descriptor_class, prepare, prepare_graphics, prepare_gfx12_preallocated_passthrough, prepare_gfx12_preallocated_single_instance, prepare_gfx12_preallocated_instanced, Gfx12InstanceProof, prepare_graphics_vulkan_compatible, prepare_graphics_host_images, prepare_gfx12_single_instance_host_images, prepare_graphics_host_images_vulkan_compatible, prepare_gfx12_packed_xy_host_images, Gfx12PackedXyInputs, HostImageTableProof, PreparedHostImages, ComputeHostImageTableProof, PreparedComputeHostImages, prepare_compute_host_images, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
