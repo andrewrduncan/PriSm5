@@ -27935,7 +27935,7 @@ impl Exec {
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
-        let fill = verify::fill_value(&p);
+        let fill = verify::whole_fill_value(&p, plain, threads_x);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
         // themselves move none of these generations: read before them, a

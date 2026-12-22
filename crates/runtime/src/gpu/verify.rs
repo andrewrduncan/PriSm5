@@ -318,6 +318,18 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
 }
 
+/// `fill_value` of a dispatch that stays one, when its threads reach every record: its range is
+/// the whole V#, and what a shorter dispatch leaves out keeps what it held (ordinary writes then:
+/// their value unknown). `plain`: the dispatch is direct, has no start and no partial groups, so
+/// `threads_x` is all of it.
+pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
+    fill_value(p).filter(|_| reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records))
+}
+
+fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
+    plain && threads_x >= records as u64
+}
+
 /// A dispatch of the fill kernel that stores one 32-bit word over all of
 /// [base, base + len): `fill_value`'s word in every component of a 32-bit
 /// format whose components fill the stride (identity swizzle, no thread-id
@@ -778,6 +790,17 @@ mod tests {
         low[0] = low[0] & !0xff | 1;
         low[7] = low[7] & !0xff | 1;
         assert_eq!(inline_fill_word(&code(&low)), None);
+    }
+
+    #[test]
+    fn a_fill_is_of_its_whole_buffer_only_when_its_threads_reach_every_record() {
+        assert!(reaches_all(true, 64 * 16, 1024));
+        assert!(reaches_all(true, 64 * 16, 1000));
+        assert!(!reaches_all(true, 64 * 16, 1025));
+        // Wolverine's: 4,000 groups of 64 against 983,040 records.
+        assert!(!reaches_all(true, 4000 * 64, 983_040));
+        // Indirect, started elsewhere or with partial groups: how far it reaches is not known here.
+        assert!(!reaches_all(false, 64 * 16, 1024));
     }
 
     #[test]
