@@ -614,7 +614,55 @@ pub struct Cut {
     pub light: bool,
 }
 
+impl List {
+    /// Takes [a, b) of buffer `dst` (`out`, sorted and disjoint) out of the copies into it from
+    /// the buffers `srcs`. Other copies into those bytes stay.
+    fn trim_copies(&mut self, srcs: &[vk::Buffer], dst: vk::Buffer, out: &[(u64, u64)]) {
+        for k in 0..self.ops.len() {
+            let Op::CopyBuffer(s, d, r) = self.ops[k] else { continue };
+            if d != dst || r.n == 0 || !srcs.contains(&s) {
+                continue;
+            }
+            let regions = unsafe { std::slice::from_raw_parts(self.arena.as_ptr().add(r.at as usize).cast::<vk::BufferCopy>(), r.n as usize) };
+            if !regions.iter().any(|c| out.iter().any(|&(a, b)| a < c.dst_offset + c.size && c.dst_offset < b)) {
+                continue;
+            }
+            let mut kept: Vec<vk::BufferCopy> = Vec::with_capacity(regions.len() + out.len());
+            for c in regions {
+                let shift = |x: u64, y: u64| vk::BufferCopy { src_offset: c.src_offset + (x - c.dst_offset), dst_offset: x, size: y - x };
+                let (mut x, end) = (c.dst_offset, c.dst_offset + c.size);
+                for &(a, b) in out {
+                    if b <= x || a >= end {
+                        continue;
+                    }
+                    if a > x {
+                        kept.push(shift(x, a));
+                    }
+                    x = b.min(end);
+                }
+                if x < end {
+                    kept.push(shift(x, end));
+                }
+            }
+            let r = self.put(kept.as_ptr(), kept.len() as u32);
+            self.ops[k] = Op::CopyBuffer(s, d, r);
+        }
+    }
+}
+
 impl Lists {
+    /// Takes ranges `out` of buffer `dst` out of the prologue's copies from `srcs`
+    /// (`List::trim_copies`). False: the prologue is not in a list (already with the driver).
+    pub fn trim_pre_copies(&mut self, srcs: &[vk::Buffer], dst: vk::Buffer, out: &[(u64, u64)]) -> bool {
+        match &mut self.0[1] {
+            (raw, Some(l)) if *raw != 0 && !l.ops.is_empty() => {
+                l.trim_copies(srcs, dst, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The batch's prologue buffer when its list holds commands (0: none).
     pub fn pre_raw(&self) -> u64 {
         if self.0[1].1.as_ref().is_some_and(|l| !l.ops.is_empty()) { self.0[1].0 } else { 0 }
@@ -1066,6 +1114,8 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::Dispatch(x, y, z) => (f0.cmd_dispatch)(cb, x, y, z),
                 Op::DispatchBase(v) => (f1.cmd_dispatch_base)(cb, v[0], v[1], v[2], v[3], v[4], v[5]),
                 Op::DispatchIndirect(b, o) => (f0.cmd_dispatch_indirect)(cb, b, o),
+                // (Every region left out by `trim_copies`: no command.)
+                Op::CopyBuffer(_, _, r) if r.n == 0 => {}
                 Op::CopyBuffer(s, d, r) => (f0.cmd_copy_buffer)(cb, s, d, r.n, at(r).cast()),
                 Op::CopyImage(s, sl, d, dl, r) => (f0.cmd_copy_image)(cb, s, sl, d, dl, r.n, at(r).cast()),
                 Op::BlitImage(s, sl, d, dl, r, f) => (f0.cmd_blit_image)(cb, s, sl, d, dl, r.n, at(r).cast(), f),
@@ -1819,6 +1869,33 @@ mod tests {
         l.ops.push(Op::FillBuffer(vk::Buffer::null(), 0, 65536, 0));
         full(&mut l); // kept: a dispatch
         assert_eq!(l2_census(&l, &[]), [3, 1, 1, 1]);
+    }
+
+    #[test]
+    fn trimmed_copies_leave_only_the_named_ranges_out() {
+        let copy = |s: u64, d: u64, n: u64| vk::BufferCopy { src_offset: s, dst_offset: d, size: n };
+        let left = |l: &List, k: usize| -> Vec<(u64, u64, u64)> {
+            let Op::CopyBuffer(_, _, r) = l.ops[k] else { panic!("not a copy") };
+            unsafe { std::slice::from_raw_parts(l.arena.as_ptr().add(r.at as usize).cast::<vk::BufferCopy>(), r.n as usize) }.iter().map(|c| (c.src_offset, c.dst_offset, c.size)).collect()
+        };
+        let (window, stage, mirror) = (vk::Buffer::from_raw(1), vk::Buffer::from_raw(2), vk::Buffer::from_raw(3));
+        let mut l = List::default();
+        for (src, dst, r) in [
+            (window, mirror, vec![copy(0x100000, 0x4000, 0x4000), copy(0x200000, 0x9000, 0x1000)]),
+            (stage, mirror, vec![copy(0, 0x5000, 4)]),
+            (window, stage, vec![copy(0, 0x5000, 0x1000)]),
+            (window, mirror, vec![copy(0x300000, 0x5000, 0x1000)]),
+        ] {
+            let r = l.put(r.as_ptr(), r.len() as u32);
+            l.ops.push(Op::CopyBuffer(src, dst, r));
+        }
+        l.trim_copies(&[window], mirror, &[(0x5000, 0x6000), (0x7000, 0x8000)]);
+        assert_eq!(left(&l, 0), [(0x100000, 0x4000, 0x1000), (0x102000, 0x6000, 0x1000), (0x200000, 0x9000, 0x1000)]);
+        // Words staged by the CPU, another destination: kept as they are.
+        assert_eq!(left(&l, 1), [(0, 0x5000, 4)]);
+        assert_eq!(left(&l, 2), [(0, 0x5000, 0x1000)]);
+        // A copy with nothing left has no region.
+        assert_eq!(left(&l, 3), []);
     }
 
     #[test]

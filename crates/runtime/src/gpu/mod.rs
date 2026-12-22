@@ -289,6 +289,7 @@ pub mod tune {
         Tunable { name: "clear_veto", env: "DS_CLEAR_VETO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_one_pass", env: "DS_CLEAR_ONE_PASS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clears_at_use", env: "DS_CLEARS_AT_USE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_trim", env: "DS_PAR_TRIM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -496,6 +497,14 @@ pub mod tune {
     #[inline]
     pub fn par_cut() -> bool {
         get(PAR_CUT) != 0
+    }
+
+    /// A parallel chunk whose uploads into the mirror cover pages an earlier part of its run both
+    /// copies there and writes leaves those pages out at its turn (`Exec::trim_uploads`) instead
+    /// of being dropped and recorded again (`par::commit`).
+    #[inline]
+    pub fn par_trim() -> bool {
+        get(PAR_TRIM) != 0
     }
 
     /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
@@ -799,6 +808,7 @@ pub mod tune {
     const CLEAR_VETO: usize = 237;
     const CLEAR_ONE_PASS: usize = 238;
     const CLEARS_AT_USE: usize = 239;
+    const PAR_TRIM: usize = 240;
 
     /// 0: an image is given its guest bytes before a clear the GPU decides whatever it decides
     /// (`Exec::clear_on_gpu`). Live; default 1.
@@ -1148,6 +1158,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[PAR_TRIM].name, "par_trim");
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");

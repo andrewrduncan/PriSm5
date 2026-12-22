@@ -6286,6 +6286,87 @@ fn lazy_barriers() -> bool {
     super::tune::lazy_barriers()
 }
 
+/// `Exec::trim_uploads`: [chunks kept by it, pages left out, chunks dropped as before: a page no
+/// earlier part copied or changed since, not in a list or not on the main queue].
+static TRIMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn trim_reset() {
+    for c in &TRIMS {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Status part: `TRIMS` ("" without any).
+pub(super) fn trim_line() -> String {
+    let t: [u64; 4] = std::array::from_fn(|k| TRIMS[k].load(Ordering::Relaxed));
+    if t == [0; 4] {
+        return String::new();
+    }
+    format!("    chunks' uploads over earlier writes (`tune par_trim`): {} chunks kept without them ({} pages an earlier part copied), dropped: {} for a page no earlier part copied, {} not in a list\n", t[0], t[1], t[2], t[3])
+}
+
+/// The pages of `up` that are `written`, as runs sorted and disjoint, if an earlier part copied
+/// (`copied`) every one of them; None: one it did not.
+fn pages_left_out(up: &[(u64, u64)], page: u64, written: impl Fn(u64) -> bool, copied: impl Fn(u64) -> bool) -> Option<Vec<(u64, u64)>> {
+    let mut pages: Vec<u64> = Vec::new();
+    for &(a, e) in up {
+        let mut p = a;
+        while p < e {
+            if written(p) {
+                if !copied(p) {
+                    return None;
+                }
+                pages.push(p);
+            }
+            p += page;
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for p in pages {
+        match out.last_mut() {
+            Some(l) if l.1 == p => l.1 = p + page,
+            _ => out.push((p, p + page)),
+        }
+    }
+    Some(out)
+}
+
+/// `from` without `out` (sorted, disjoint).
+fn ranges_without(from: &[(u64, u64)], out: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut left = Vec::with_capacity(from.len() + out.len());
+    for &(a, e) in from {
+        let mut x = a;
+        for &(s, t) in out {
+            if t <= x || s >= e {
+                continue;
+            }
+            if s > x {
+                left.push((x, s));
+            }
+            x = t.min(e);
+        }
+        if x < e {
+            left.push((x, e));
+        }
+    }
+    left
+}
+
+#[test]
+fn a_chunk_leaves_out_only_written_pages_an_earlier_part_copied() {
+    let up = [(0x4000, 0x8000), (0xa000, 0xb000), (0x5000, 0x6000)];
+    let written = |p: u64| [0x5000, 0x6000, 0xa000].contains(&p);
+    let out = pages_left_out(&up, 0x1000, written, |_| true).unwrap();
+    assert_eq!(out, [(0x5000, 0x7000), (0xa000, 0xb000)]);
+    assert_eq!(ranges_without(&up, &out), [(0x4000, 0x5000), (0x7000, 0x8000)]);
+    // One written page no earlier part copied: the chunk is dropped as before.
+    assert_eq!(pages_left_out(&up, 0x1000, written, |p| p != 0x6000), None);
+    // Nothing written: nothing left out, whoever copied it.
+    assert_eq!(pages_left_out(&up, 0x1000, |_| false, |_| false), Some(vec![]));
+}
+
 /// Records prologue copies grouped by (source, destination) buffer.
 fn record_copies(cmd: hal::CmdBuffer, copies: &mut Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>) {
     if copies.is_empty() {
@@ -25128,6 +25209,52 @@ impl Exec {
     /// Whether the CPU read something for the chunk that `writes` writes.
     pub fn chunk_reads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
+    }
+
+    /// This part of a parallel run was recorded before an earlier part had claimed the pages both
+    /// copy into the mirror (`fe2::run_claim`), and the earlier part's work writes some of them:
+    /// copied again, they would hold guest memory's older words. The earlier copy runs first and
+    /// the write after it, so the pages are current without this part's copy, which is left out
+    /// (`defer::Lists::trim_pre_copies`), if every such page is the earlier part's and has not
+    /// changed since. Else nothing is changed, and the chunk is dropped (`closed_uploads_over`).
+    pub fn trim_uploads(&mut self, writes: &super::ranges::Ranges, (run, part): (u64, u32)) {
+        if !self.closed_uploads_over(writes) {
+            return;
+        }
+        use super::resident::{MIRROR_BASE, PAGE};
+        // (Parts past RUN_CHUNKS share no claims: `fe2_share`.)
+        let shares = run != 0 && (1..=super::fe2::RUN_CHUNKS).contains(&part);
+        let Some((mbuf, _)) = super::resident::mirror_buffer().filter(|_| shares) else {
+            TRIMS[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let mut outs: Vec<Vec<(u64, u64)>> = Vec::with_capacity(self.closed.len());
+        for b in &self.closed {
+            let Some(out) = pages_left_out(&b.fe2_up, PAGE, |p| writes.overlaps(p, PAGE), |p| super::fe2::run_shared(p, run, part - 1)) else {
+                TRIMS[2].fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            // (On the compute family's queue its prologue has no order with the earlier copy; one
+            // recorded through the driver cannot be changed.)
+            if !out.is_empty() && (b.pre_on_c || b.on_c || !b.lists.as_ref().is_some_and(|l| l.pre_raw() != 0)) {
+                TRIMS[3].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            outs.push(out);
+        }
+        for (b, out) in self.closed.iter_mut().zip(outs) {
+            if out.is_empty() {
+                continue;
+            }
+            let srcs: Vec<hal::Buffer> = b.fe2_spans.iter().map(|s| s.1).collect();
+            let at: Vec<(u64, u64)> = out.iter().map(|&(a, e)| (a - MIRROR_BASE, e - MIRROR_BASE)).collect();
+            if !b.lists.as_mut().is_some_and(|l| l.trim_pre_copies(&srcs, mbuf, &at)) {
+                return;
+            }
+            b.fe2_up = ranges_without(&b.fe2_up, &out);
+            TRIMS[1].fetch_add(out.iter().map(|&(a, e)| (e - a) / PAGE).sum(), Ordering::Relaxed);
+        }
+        TRIMS[0].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
