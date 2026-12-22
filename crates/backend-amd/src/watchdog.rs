@@ -79,6 +79,18 @@ pub fn note_program(va: u64, what: impl FnOnce() -> String) {
     }
 }
 
+/// Guest code of placed programs by host address (`note_program_code`), for the dump.
+static CODE: Mutex<Option<std::collections::HashMap<u64, Vec<u32>>>> = Mutex::new(None);
+
+/// The guest words of the program placed at `va` (while the watchdog runs): a dump writes them
+/// beside the IBs that run it, `program-<va>.bin`, to replay the hang offline.
+pub fn note_program_code(va: u64, words: &[u32]) {
+    if !RUNNING.load(Relaxed) {
+        return;
+    }
+    CODE.lock().unwrap().get_or_insert_with(Default::default).entry(va & ((1 << 48) - 1)).or_insert_with(|| words.to_vec());
+}
+
 /// The programs an IB's SET_SH_REG writes point at (pure, given `known`): each consecutive
 /// register pair read as a PGM_LO/PGM_HI address ((lo | (hi & 0xff) << 32) << 8).
 pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<(u64, String)> {
@@ -357,6 +369,26 @@ pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             if std::fs::write(&path, text).is_ok() { paths.push(path); }
         }
     }
+    // The guest code of every program the stalled IBs run.
+    let code = CODE.lock().unwrap();
+    let known = |va: u64| code.as_ref().and_then(|m| m.get(&va)).map(|_| String::new());
+    let mut seen = Vec::new();
+    for st in &t.stalled {
+        for (_, w) in &st.recent {
+            for (va, _) in programs_in(w, &known) {
+                if seen.contains(&va) {
+                    continue;
+                }
+                seen.push(va);
+                let words = &code.as_ref().unwrap()[&va];
+                let p = d.join(format!("program-{va:x}.bin"));
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                if std::fs::write(&p, bytes).is_ok() {
+                    paths.push(p);
+                }
+            }
+        }
+    }
     paths
 }
 
@@ -447,6 +479,23 @@ mod tests {
         assert!(!still_stalled((0, 0), 0));
     }
 
+
+    #[test]
+    fn a_dump_writes_the_guest_code_of_the_programs_it_runs() {
+        // (The flag is the process's: set it only for the note, as `start` would.)
+        let was = RUNNING.swap(true, Relaxed);
+        let va = (0x0106_9000u64 | 0x80 << 32) << 8;
+        note_program_code(va, &[0xbf81_0000]);
+        RUNNING.store(was, Relaxed);
+        let ib = vec![0xc0027600u32, 0x20c, 0x0106_9000, 0x00ff_ff80];
+        let st = Stall { queue: QueueId(7), submitted: 2, completed: 1, stalled_for: Duration::from_secs(1), recent: vec![(2, ib)] };
+        let dir = std::env::temp_dir().join(format!("watchdog-code-{}", std::process::id()));
+        let paths = write_dumps(&Trip { stalled: vec![st], others: Vec::new() }, &dir);
+        let bin = dir.join(format!("native-hang/program-{va:x}.bin"));
+        assert!(paths.contains(&bin), "{paths:?}");
+        assert_eq!(std::fs::read(&bin).unwrap(), 0xbf81_0000u32.to_le_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_dump_names_the_programs_its_shader_registers_point_at() {
