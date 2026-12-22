@@ -104,6 +104,11 @@ pub fn shadowed(base: u64) -> bool {
     SHADOWED.read().unwrap().iter().any(|&(start, end)| (start..end).contains(&base))
 }
 
+/// Whether a written shadow holds newer bytes than guest memory somewhere in `[start, end)`.
+pub fn shadowed_overlap(start: u64, end: u64) -> bool {
+    SHADOWED.read().unwrap().iter().any(|&(a, b)| a < end && start < b)
+}
+
 /// Record that the host wrote the surface at `base` in swizzle `mode` (its own equation).
 pub fn mark_host_tiled(base: u64, mode: u32) {
     if !(16..=27).contains(&mode) || host_tiled(base, mode) {

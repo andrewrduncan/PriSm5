@@ -19,7 +19,7 @@ use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
-pub use image::{mark_shadowed, unmark_shadowed, shadowed, shadowed_ranges, tsharp_base, unmark_host_tiled, gfx11_host_tsharp, in_place_view, host_implements_swizzle_mode, host_swizzle_mode, host_tiled, mark_host_tiled, linear_image_uses, native_owned, set_native_owned, TsharpUse};
+pub use image::{mark_shadowed, unmark_shadowed, shadowed, shadowed_overlap, shadowed_ranges, tsharp_base, unmark_host_tiled, gfx11_host_tsharp, in_place_view, host_implements_swizzle_mode, host_swizzle_mode, host_tiled, mark_host_tiled, linear_image_uses, native_owned, set_native_owned, TsharpUse};
 #[cfg(target_os = "linux")]
 mod llvm_listing;
 #[cfg(target_os = "linux")]

@@ -347,6 +347,7 @@ impl NativeHost for Host {
         let packed = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
         let hdr = crate::hle::libs::videoout::display_hdr(b.set);
         let bytes = pitch as u64 * h as u64 * 4;
+        let copy = crate::gpu::timeline::mark();
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {
                 return None;
@@ -373,15 +374,20 @@ impl NativeHost for Host {
             }
             Some(out)
         });
+        crate::gpu::timeline::end("vblank", copy, || "scanout guarded read".into());
         match pixels {
             Some(p) if crate::gpu::present::ready() => {
                 let start = std::time::Instant::now();
+                let convert = crate::gpu::timeline::mark();
                 let pixels = display_upload_bgra(p, packed, hdr);
+                crate::gpu::timeline::end("vblank", convert, || "scanout conversion".into());
                 static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 30 == 0 {
                     crate::info!("native scanout {ow}x{oh} HDR={hdr} conversion {} us", start.elapsed().as_micros());
                 }
+                let upload = crate::gpu::timeline::mark();
                 crate::gpu::present::pixels(pixels, ow, oh);
+                crate::gpu::timeline::end("vblank", upload, || "present pixels".into());
             }
             Some(_) => {}
             None => {

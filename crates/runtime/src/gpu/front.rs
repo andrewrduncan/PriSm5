@@ -6,6 +6,7 @@
 use super::cp;
 use super::retire::{self, Effect};
 use gpu_backend::{Backend, GuestRange, QueueId, Ticket, WaitResult, WorkList};
+use super::timeline;
 use guest_gpu::ir::{Frame, Node, Op, Wait};
 use guest_gpu::registers::{Bank, Registers};
 use guest_gpu::state::GuestState;
@@ -124,6 +125,7 @@ struct Guest {
     last: Option<Ticket>,
     stream: Option<Box<dyn gpu_backend::SubmitStream>>,
     wait_flag: &'static AtomicBool,
+    trace_stop: std::cell::Cell<Option<(Stop, i64)>>,
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     submitted_at: std::cell::Cell<Instant>,
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
@@ -135,8 +137,21 @@ struct Guest {
 }
 
 impl Guest {
+    // Close at the successful test. The walk can submit many more lists before
+    // returning, so waiting for its return would charge those lists to this stop.
+    fn trace_resume(&self, stop: Stop) {
+        if let Some((old, start)) = self.trace_stop.get()
+            && old == stop
+        {
+            self.trace_stop.set(None);
+            timeline::end(&self.name, Some(start), || format!("stop {stop:x?}"));
+        }
+    }
+
     fn drain(&mut self) {
+        let drain = timeline::mark();
         if let Some(ticket) = self.stream.as_mut().and_then(|s| s.drain()) {
+            timeline::end(&self.name, drain, || format!("drain {ticket:?}"));
             self.last = Some(ticket);
         }
     }
@@ -217,7 +232,11 @@ impl Host for Guest {
         let range = GuestRange { start: r.start, size: r.bytes };
         #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         self.backend.make_current(self.queue, range, false);
-        self.pending_commands(range).is_some()
+        let pending = self.pending_commands(range).is_some();
+        if !pending {
+            self.trace_resume(Stop::Memory(r));
+        }
+        pending
     }
     fn shaders_write(&self, _: &WorkList, _: Range) -> bool {
         // (What a shader writes is known only once the backend has read its descriptors.)
@@ -274,6 +293,9 @@ impl Host for Guest {
         }
         // Guest submitters must be able to submit the work that releases this queue's label.
         self.wait_flag.store(!passed, Ordering::SeqCst);
+        if passed {
+            self.trace_resume(Stop::Wait(*w));
+        }
         passed
     }
     fn in_list_waits(&self) -> bool {
@@ -347,10 +369,14 @@ impl Host for Guest {
                 backend_metal::metal::trace_label(Instant::now(), self.queue, address, format_args!("front end sealed"));
             }
         }
+        let defer = timeline::mark();
         if self.stream.as_mut().is_some_and(|s| s.defer(&list)) {
+            timeline::end(&self.name, defer, || format!("defer {why:?}"));
             return Some(list.recycle());
         }
         self.drain();
+        let submit = timeline::mark();
+        let item = submit.and_then(|_| list.items().last().map(|&(_, seq)| seq));
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         #[cfg(all(target_os = "macos", feature = "metal-native"))]
         let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
@@ -359,10 +385,12 @@ impl Host for Guest {
             self.backend.submit(self.queue, list)
         } else {
             self.backend.submit_with_waits(self.queue, list, &mut |wait| {
+                let inline = timeline::mark();
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut warned = false;
                 while !super::shutting_down() {
                     if self.passes(wait) {
+                        timeline::end(&self.name, inline, || format!("inline wait {:#x}", wait.at.address));
                         return true;
                     }
                     if !warned && Instant::now() >= deadline {
@@ -374,6 +402,7 @@ impl Host for Guest {
                 false
             })
         };
+        timeline::end(&self.name, submit, || format!("submit {why:?} {ticket:?} last item {item:?}"));
         if ticket.seq != 0 {
             self.last = Some(ticket);
         }
@@ -410,6 +439,7 @@ impl Front {
         let queue = QueueId(cp::eop_source(name));
         let backend = super::backend::active();
         let guest = Guest { name: name.into(), queue, backend, stream: backend.submit_stream(queue), last: None, wait_flag,
+            trace_stop: std::cell::Cell::new(None),
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
             submitted_at: std::cell::Cell::new(Instant::now()),
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
@@ -442,7 +472,18 @@ impl Front {
         let mut waiting: Option<((Stop, Option<Ticket>), Instant, u32)> = None;
         let mut said = false;
         loop {
-            let step = self.walk.run_buffer(&mut self.guest, more);
+            // Display and rewind retries have no common success callback.
+            let retry = self.guest.trace_stop.get().and_then(|_| timeline::mark());
+            let result = self.walk.run_buffer(&mut self.guest, more);
+            if let Some((old, start)) = self.guest.trace_stop.get()
+                && (result != Walked::Stopped(old) || super::shutting_down())
+            {
+                self.guest.trace_stop.set(None);
+                if let Some(end) = retry {
+                    timeline::host_span(&self.guest.name, start, end, format!("stop {old:x?}"));
+                }
+            }
+            let step = result;
             if !more || matches!(step, Walked::Stopped(_)) || super::shutting_down() {
                 self.guest.drain();
             }
@@ -457,6 +498,9 @@ impl Front {
                 record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return false;
+            }
+            if self.guest.trace_stop.get().is_none() && timeline::on() {
+                self.guest.trace_stop.set(Some((stop, timeline::now())));
             }
             let polls = match &mut waiting {
                 Some(w) if w.0 == (stop, self.guest.last) => {
@@ -509,7 +553,9 @@ impl Front {
         }
         if let Stop::Memory(r) = stop {
             for t in self.guest.pending_commands(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
+                let start = timeline::mark();
                 self.guest.backend.wait(*t, Duration::from_millis(100));
+                timeline::end(&self.guest.name, start, || format!("memory fence {t:?}"));
             }
         } else if polls < 200 {
             std::hint::spin_loop();
@@ -521,7 +567,9 @@ impl Front {
     /// Everything submitted so far is done (or the device lost).
     pub fn finish(&self) {
         let Some(t) = self.guest.last else { return };
+        let start = timeline::mark();
         while self.guest.backend.wait(t, Duration::from_millis(100)) == WaitResult::Timeout && !super::shutting_down() {}
+        timeline::end(&self.guest.name, start, || format!("finish {t:?}"));
     }
 }
 

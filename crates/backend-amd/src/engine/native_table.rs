@@ -510,7 +510,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -647,7 +647,8 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
-        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &d.user, code_base, shadows);
+        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &d.user, code_base, shadows,
+            &|sources| self.settled(sources, before), &mut |va| self.host.read_u32(va));
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
         }

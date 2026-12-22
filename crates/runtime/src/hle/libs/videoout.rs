@@ -439,6 +439,7 @@ fn vblank_thread() {
             let due = if grid { tick && p.vblanks - p.last_flip_vblank >= interval } else { now + Duration::from_micros(50) >= last_flip + pace };
             if p.pending.front().is_some_and(|f| f.ready) && due {
                 let f = p.pending.pop_front().unwrap();
+                crate::gpu::timeline::end("vblank", crate::gpu::timeline::mark(), || format!("dequeue {} flip {}", f.ticket, p.flips() + 1));
                 p.current = f.index;
                 p.count += 1;
                 p.flip_arg = f.arg;
@@ -591,6 +592,7 @@ pub fn commit_flip(ticket: u64) {
     if let Some(p) = g.as_mut() {
         if let Some(f) = p.pending.iter_mut().find(|f| f.ticket == ticket) {
             f.ready = true;
+            crate::gpu::timeline::end("flip ready", crate::gpu::timeline::mark(), || format!("ready {ticket}"));
             FLIP_READY.wake();
         }
     }

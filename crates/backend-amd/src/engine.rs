@@ -315,6 +315,14 @@ thread_local! {
     static SHADER_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// What the list being translated on this thread writes before its next node (`out`: its entries so
+/// far). None: not all known.
+fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
+    let mut all = SHADER_WRITES.with(|w| w.borrow().clone())?;
+    all.extend(out.iter().filter_map(|e| e.item.cp_access().1));
+    Some(all)
+}
+
 fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
     SHADER_WRITES.with(|w| {
         let mut w = w.borrow_mut();
@@ -889,7 +897,7 @@ impl NativeBackend {
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
                                 let t0 = Instant::now();
-                                let item = self.table_dispatch(list, index);
+                                let item = self.table_dispatch(list, index, &writes_so_far(out));
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
                                     Ok((item, table_access, writes)) => {
@@ -928,10 +936,12 @@ impl NativeBackend {
                         descriptor_source_disjoint(va, size, p.access.writes.as_deref(), &[])?;
                     }
                     access.add(&p.access);
+                    let before = writes_so_far(out);
                     let writes = Self::dispatch_key(list, index).and_then(|key| {
                         let info = self.code.lock().unwrap().plans.get(&key).cloned()?;
                         let plan = info.plan.as_ref().ok()?;
-                        launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &user, key.0, None)
+                        launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &user, key.0, None,
+                            &|sources| self.settled(sources, &before), &mut |va| self.host.read_u32(va))
                     });
                     note_shader_writes(writes.as_deref());
                     let granule = if wave == 32 { 8 } else { 4 };
@@ -963,9 +973,13 @@ impl NativeBackend {
                 Op::Draw(d) if before_read.is_none() => {
                     let (item, writes) = self.draw(list, work, d, lane)?;
                     access.add(&writes);
-                    // (Depth, stencil and metadata writes are not in its ranges.)
-                    time("writes unknown: draw", Duration::ZERO);
-                    note_shader_writes(None);
+                    // A GFX12 draw binds colour targets only, all in its ranges, and refuses stages
+                    // that store. Others also write depth, stencil and metadata: unknown.
+                    let known = writes.writes.as_deref().filter(|_| self.gfx.is_gfx12());
+                    if known.is_none() {
+                        time("writes unknown: draw", Duration::ZERO);
+                    }
+                    note_shader_writes(known);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -1354,10 +1368,10 @@ fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
 }
 
 /// The guest ranges a dispatch writes through buffers, for a later command read to be cleared
-/// against: only from V#s in the launch's own registers (one in guest memory is read again by the
-/// GPU, and may have changed since). Its written images are the caller's (`images`: their ranges,
+/// against. The GPU reads a V# in guest memory again, so one counts only when `settled` says that
+/// nothing submitted before the dispatch may still write those bytes. Its written images are the caller's (`images`: their ranges,
 /// None when a view's is not known). None: something it writes has no known extent.
-fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>) -> Option<Vec<(u64, u64)>> {
+fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, settled: &dyn Fn(&[(u64, u64)]) -> bool, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
     let unknown = |why: &'static str| {
         time(why, Duration::ZERO);
         None
@@ -1365,6 +1379,7 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
     if stray {
         return unknown("writes unknown: store without a resource");
     }
+    let mut sources: Vec<(u64, u64)> = Vec::new();
     let mut all = Vec::new();
     let mut has_image = false;
     for (i, res) in resources.iter().enumerate().filter(|(_, res)| res.written || res.atomic) {
@@ -1379,11 +1394,25 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
         if res.runtime || res.open || res.picked {
             return unknown("writes unknown: buffer picked at run time");
         }
-        let words: Option<Vec<u32>> = res.dwords.iter().map(|p| word(&mut |_| None, p, user, base)).collect();
-        let Some(words) = words else { return unknown("writes unknown: V# in guest memory") };
+        let words: Option<Vec<u32>> = res.dwords.iter().map(|p| word(&mut |va| {
+            match sources.last_mut() {
+                Some((start, bytes)) if *start + *bytes == va => *bytes += 4,
+                _ => sources.push((va, 4)),
+            }
+            read(va)
+        }, p, user, base)).collect();
+        let Some(words) = words else { return unknown("writes unknown: V# not readable") };
         match resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false)) {
             Ok(range) => all.push(range),
-            Err(_) => return unknown("writes unknown: buffer extent"),
+            Err(why) => {
+                static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap();
+                if seen.len() < 40 && !seen.contains(&base) {
+                    seen.push(base);
+                    eprintln!("native writes unknown: CS {base:#x} V# {words:08x?} written {} atomic {} formatted {}: {why}", res.written, res.atomic, res.formatted);
+                }
+                return unknown(why);
+            }
         }
     }
     if has_image {
@@ -1391,6 +1420,11 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
             Some(images) => all.extend(images),
             None => return unknown("writes unknown: image bound in place"),
         }
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    if !sources.is_empty() && !settled(&sources) {
+        return unknown("writes unknown: V# in guest memory a pending list may write");
     }
     Some(all)
 }
@@ -1909,6 +1943,19 @@ impl Backend for NativeBackend {
         hazard
     }
 
+    /// Whether the guest bytes `sources` are what the GPU will read there for the node being
+    /// translated: no list still running may write them, nor this list before the node, and no
+    /// written shadow holds newer ones.
+    fn settled(&self, sources: &[(u64, u64)], before: &Option<Vec<(u64, u64)>>) -> bool {
+        let Some(before) = before else { return false };
+        sources.iter().all(|&(start, bytes)| {
+            let end = start.saturating_add(bytes);
+            !before.iter().any(|&(a, n)| a < end && start < a.saturating_add(n))
+                && !rdna::reenc::shadowed_overlap(start, end)
+                && self.pending_command_writer(GuestRange { start, size: bytes }).is_none()
+        })
+    }
+
     fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_CP_RANGES").as_deref() != Ok("0")) {
@@ -2288,7 +2335,7 @@ mod access_tests {
         let user = [0x1000, 0, 64, 0x30014204];
         let launch: Vec<Prov> = (0..4).map(Prov::User).collect();
         let buffer = |dwords: Vec<Prov>, written, atomic| rdna::analysis::Resource { dwords, atomic, ..res(ResKind::Buffer, true, written) };
-        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &user, 0x10000, images);
+        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &user, 0x10000, images, &|_| false, &mut |_| Some(64));
         let known = Some(vec![(0x1000, 67)]);
         assert_eq!(writes(&buffer(launch.clone(), true, false), false, None), known);
         assert_eq!(writes(&buffer(launch.clone(), false, true), false, None), known, "an atomic writes");
@@ -2297,7 +2344,10 @@ mod access_tests {
         // The GPU reads this V# again from guest memory: it may have changed.
         let mut loaded = launch.clone();
         loaded[2] = Prov::Mem(rdna::analysis::Ptr::User(0), 8);
-        assert_eq!(writes(&buffer(loaded, true, false), false, None), None);
+        let loaded = buffer(loaded, true, false);
+        assert_eq!(writes(&loaded, false, None), None);
+        let settled = |sources: &[(u64, u64)]| { assert_eq!(sources, [(0x1008, 4)]); true };
+        assert_eq!(launch_writes(std::slice::from_ref(&loaded), false, &[true], &user, 0x10000, None, &settled, &mut |_| Some(64)), known);
         let picked = rdna::analysis::Resource { picked: true, ..buffer(launch.clone(), true, false) };
         assert_eq!(writes(&picked, false, None), None);
         assert_eq!(writes(&res(ResKind::Global, false, true), false, None), None);

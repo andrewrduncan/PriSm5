@@ -54,6 +54,9 @@ impl Retire {
     pub fn item(&'static self, queue: QueueId, effect: Effect) -> Item {
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
         self.waiting.lock().insert((queue, seq), effect);
+        if let Effect::Flip { ticket } = effect {
+            super::timeline::end("flip reservation", super::timeline::mark(), || format!("reserve {ticket} {queue:?} item {seq}"));
+        }
         Item { retire: self, queue, seq }
     }
 }
@@ -62,8 +65,12 @@ impl CompletionSink for Retire {
     fn reached(&self, queue: QueueId, item: u64) {
         // (The sender's lock is held from before the item is taken: items go to the retire thread in
         // the order they are reported, whichever threads report them.)
+        let observed = super::timeline::mark();
         let thread = self.thread.as_ref().map(|t| t.lock());
         let Some(effect) = self.waiting.lock().remove(&(queue, item)) else { return };
+        if let Effect::Flip { ticket } = effect {
+            super::timeline::end("flip completion", observed, || format!("reached {ticket} {queue:?} item {item}"));
+        }
         // (Not for a replayed frame, `gpu::replay`: the title is held. Judged now: the replay may be
         // over when the retire thread gets to it.)
         if matches!(effect, Effect::Interrupt { .. }) && super::replay::replaying() {
