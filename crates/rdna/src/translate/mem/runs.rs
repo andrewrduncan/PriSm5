@@ -13,12 +13,6 @@ const PAGE: u32 = 1 << crate::translate::PT_PAGE_SHIFT;
 /// The most instructions between two loads of a run: a run's addresses stay in registers.
 const REACH: usize = 128;
 
-/// `DS_PAGE_RUNS=0`: each load looks its own address up.
-fn on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DS_PAGE_RUNS").ok().as_deref() != Some("0"))
-}
-
 /// `DS_BUF_RUNS`, bits. 1: the vector loads through one V# that is only known when the program
 /// runs, at constant offsets from the same index and offset registers, look their pages up once
 /// ([`Base::Buf`]). Without it each dword of each load looks its own address up, and each
@@ -147,9 +141,6 @@ impl Base {
 /// nothing, in place of a lookup of the V#'s base.)
 pub(in crate::translate) fn page_runs<'a>(block: impl Iterator<Item = &'a Inst>, rt: &dyn Fn(&Inst) -> bool) -> HashMap<u32, Member> {
     let mut out = HashMap::default();
-    if !on() {
-        return out;
-    }
     let block: Vec<&Inst> = block.collect();
     for (i, first) in block.iter().enumerate() {
         if out.contains_key(&first.pc) {
