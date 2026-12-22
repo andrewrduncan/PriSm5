@@ -5,7 +5,9 @@
 //! (`passmap <queue> flip <n>:` lines; consecutive equal lines on a thread collapse into a
 //! count). `tune par 0` keeps the graphics queue on one recorder, in order; the compute queues
 //! record on their own threads. On the display-sized target every change of program is a line
-//! (the output's passes and the HUD's), elsewhere only a change of attachments.
+//! (the output's passes and the HUD's), elsewhere only a change of attachments. Each program
+//! also by its code hash (`h <16 hex>`, `shaders::program_hash`): addresses differ from launch to
+//! launch, the hash is what the per-game shader tables are keyed by (MAIN 2026-12-22).
 
 use super::images::Target;
 use super::shaders::{Prepared, Resolved};
@@ -81,11 +83,16 @@ fn emit(queue: &str, flip: u64, line: String) {
     });
 }
 
+/// A program's code hash for the map ("-" when it cannot be read).
+fn hash(addr: u64) -> String {
+    super::shaders::program_hash(addr).map_or_else(|_| "-".into(), |h| format!("{h:016x}"))
+}
+
 /// A compute dispatch.
 pub fn dispatch(queue: &str, p: &Prepared, groups: [u32; 3]) {
     let Some(f) = in_window() else { return };
     let (r, w) = images(p);
-    emit(queue, f, format!("cs {:#x} {}x{}x{} writes [{}] reads [{}]", p.addr, groups[0], groups[1], groups[2], w.join(", "), r.join(", ")));
+    emit(queue, f, format!("cs {:#x} h {} {}x{}x{} writes [{}] reads [{}]", p.addr, hash(p.addr), groups[0], groups[1], groups[2], w.join(", "), r.join(", ")));
 }
 
 /// A draw that begins other attachments (`new_pass`), or any draw into a display-sized target.
@@ -102,5 +109,5 @@ pub fn draw(queue: &str, vs: u64, ps: Option<&Prepared>, colors: &[Option<Target
         .chain(depth.iter().map(|d| format!("z {:#x} {}x{}", d.key.base, d.width, d.height)))
         .collect();
     let (r, w) = ps.map(images).unwrap_or_default();
-    emit(queue, f, format!("draw vs {vs:#x} ps {:#x} targets [{}] reads [{}] stores [{}]", ps.map_or(0, |p| p.addr), t.join(", "), r.join(", "), w.join(", ")));
+    emit(queue, f, format!("draw vs {vs:#x} h {} ps {:#x} h {} targets [{}] reads [{}] stores [{}]", hash(vs), ps.map_or(0, |p| p.addr), ps.map_or_else(|| "-".into(), |p| hash(p.addr)), t.join(", "), r.join(", "), w.join(", ")));
 }
