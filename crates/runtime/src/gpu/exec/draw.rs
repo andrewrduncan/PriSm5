@@ -2747,6 +2747,26 @@ pub(crate) fn mesh_vpp(prim: u32, fused: bool) -> Option<u32> {
     }
 }
 
+/// Whether a mesh stage draws this: [`mesh_vpp`]'s topologies without indices, and with a geometry
+/// stage joined with its front half the lists with an index buffer too (the mesh stage reads the
+/// indices, `mesh::NGG_INDEXED`). Not strips, whose restart index cuts them, and not a count the
+/// GPU gives (`gpu`: `DrawArgs::gpu`).
+fn mesh_draws(prim: u32, fused: bool, indexed: bool, gpu: bool) -> bool {
+    mesh_vpp(prim, fused).is_some() && (!indexed || fused && prim & 0x3F != 6 && !gpu)
+}
+
+/// The mesh stage's index words: the form bits and the device address (low, high) of indices of
+/// `size` bytes at `at`. None: no address, or none the shader can read them at.
+fn mesh_index_words(at: u64, size: u32) -> Option<(u32, [u32; 2])> {
+    use rdna::translate::mesh::{NGG_INDEX32, NGG_INDEXED};
+    let bits = match size {
+        2 => NGG_INDEXED,
+        4 => NGG_INDEXED | NGG_INDEX32,
+        _ => return None,
+    };
+    (at != 0 && at % size as u64 == 0).then_some((bits, [at as u32, (at >> 32) as u32]))
+}
+
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
     let c = hal::caps();
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
@@ -3696,12 +3716,12 @@ impl Exec {
         let mut batched_guard = shaders::batched_draw(batched);
         let gpu_masks = gpu_pair.as_ref().filter(|_| batched).map(|d| [(d.stages[0].gpu_loads, d.stages[0].gpu_res), (d.stages[1].gpu_loads, d.stages[1].gpu_res)]);
         let masks_guard = shaders::gpu_draw_masks(gpu_masks);
-        // A mesh stage (`Spec::ngg_mesh`) takes point and line lists drawn without indices
-        // (`mesh_vpp`); other draws of the program prepare it as a vertex stage, every time it is
+        // A mesh stage (`Spec::ngg_mesh`) takes point and line lists drawn without indices, and a
+        // joined geometry stage's lists with them (`mesh_draws`); other draws of the program prepare it as a vertex stage, every time it is
         // prepared for this draw (prepared again as a mesh stage below, indexed triangles ran as
         // points and hung the GPU).
         let fused = shaders::draws_fused(cp);
-        let mesh_draw = mesh_vpp(prim, fused).is_some() && a.index.is_none();
+        let mesh_draw = mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
         if !mesh_draw && shaders::geometry_stage(reg(0x28B54)) {
             // (Its front half alone, as before 2026-12-22: nothing right comes of it.)
             static OTHER: AtomicU64 = AtomicU64::new(0);
@@ -5153,7 +5173,7 @@ impl Exec {
                     crate::warn!("gpu[{}]: mesh stage vs {:#x} drawn with pipeline {:#x}, not one made with its mesh stage (draw skipped)", self.name, vs.addr, hal::AsRaw::as_raw(pipeline));
                 }
             } else if vs.tr.spec.ngg_mesh && !mesh_draw {
-                return Err(format!("mesh stage vs {:#x} for a draw that is not a point or line list without indices (draw skipped)", vs.addr));
+                return Err(format!("mesh stage vs {:#x} for a draw it does not take (`mesh_draws`; draw skipped)", vs.addr));
             } else if vs.tr.spec.ngg_mesh {
                 static NOTED: AtomicU64 = AtomicU64::new(0);
                 if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
@@ -5174,12 +5194,40 @@ impl Exec {
                     4 => rdna::translate::mesh::NGG_SHRINK,
                     _ => 0,
                 };
+                // An index buffer: read by the mesh stage, from where the draw would have bound it.
+                let (index_form, index_at) = match a.index {
+                    None => (0, [0; 2]),
+                    Some((addr, size)) => {
+                        let (buffer, off) = match snap {
+                            Some((sbuf, soff, sbias)) => (sbuf, soff + sbias),
+                            None => {
+                                let bytes = a.count as u64 * size as u64;
+                                let Some((buffer, start, _)) = super::span(addr, bytes) else {
+                                    return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
+                                };
+                                if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
+                                    self.submit_behind(s);
+                                }
+                                (buffer, addr - start)
+                            }
+                        };
+                        let at = match hal::buffer_address(buffer) {
+                            0 => 0,
+                            b => b + off,
+                        };
+                        let Some(w) = mesh_index_words(at, size) else {
+                            return Err(format!("mesh stage vs {:#x}: indices of {size} bytes at {addr:#x} have no device address (draw skipped)", vs.addr));
+                        };
+                        w
+                    }
+                };
+                let form = form | index_form;
                 let words = match gpu_args {
                     Some((_, _, va)) => {
                         let at = va + 4 * rdna::kernels::ARGS_MESH_AT as u64;
-                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT | form]
+                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT | form, 0, 0]
                     }
-                    None => [base_vertex as u32, a.count, a.first_instance, group | mode | form],
+                    None => [base_vertex as u32, a.count, a.first_instance, group | mode | form, index_at[0], index_at[1]],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
@@ -6520,7 +6568,24 @@ mod window_tests {
 
 #[cfg(test)]
 mod geometry_stage_tests {
-    use super::{mesh_group, mesh_vpp, view_layers};
+    use super::{mesh_draws, mesh_group, mesh_index_words, mesh_vpp, view_layers};
+
+    #[test]
+    fn indexed_lists_take_a_joined_mesh_stage() {
+        // (prim, fused, indexed, gpu)
+        assert!(mesh_draws(4, true, true, false) && mesh_draws(2, true, true, false));
+        assert!(!mesh_draws(4, false, true, false) && !mesh_draws(1, false, true, false));
+        assert!(!mesh_draws(6, true, true, false) && mesh_draws(6, true, false, false));
+        assert!(!mesh_draws(4, true, true, true) && mesh_draws(1, false, false, true));
+    }
+
+    #[test]
+    fn index_words_of_a_mesh_draw() {
+        use rdna::translate::mesh::{NGG_INDEX32, NGG_INDEXED};
+        assert_eq!(mesh_index_words(0x12_3456_7892, 2), Some((NGG_INDEXED, [0x3456_7892, 0x12])));
+        assert_eq!(mesh_index_words(0x12_3456_7894, 4), Some((NGG_INDEXED | NGG_INDEX32, [0x3456_7894, 0x12])));
+        assert_eq!((mesh_index_words(0, 2), mesh_index_words(0x1002, 4), mesh_index_words(0x1000, 1)), (None, None, None));
+    }
 
     #[test]
     fn triangles_take_a_mesh_stage_only_with_a_geometry_stage() {
