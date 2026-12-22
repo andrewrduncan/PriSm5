@@ -594,6 +594,8 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
 pub fn install(fd: i32) -> std::io::Result<()> {
     REPORT_FD.store(fd, Ordering::Relaxed);
     ensure_installed()?;
+    // (`asked_to_end`'s deadline; an ignored one is inherited.)
+    unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         if unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) } != 0 {
@@ -612,6 +614,10 @@ pub fn install(fd: i32) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// How long a quit asked for from outside may take before SIGALRM's default action ends the
+/// process: more than the 10 s `quit::wait_for_saves` waits at most.
+const QUIT_SECONDS: u32 = if cfg!(test) { 1 } else { 30 };
 
 /// The main loop runs and looks at `quit::REQUESTED`.
 static LOOP_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -632,6 +638,9 @@ extern "C" fn asked_to_end(signal: i32) {
     end_compiles(0);
     if LOOP_RUNS.load(Ordering::SeqCst) {
         crate::quit::REQUESTED.store(true, Ordering::SeqCst);
+        // (A main thread that is stuck takes no quit up: a hung run ended by `timeout` would stay,
+        // and keep the GPU's lock.)
+        unsafe { libc::alarm(QUIT_SECONDS) };
     } else {
         // (SA_RESETHAND: the default action is back; it comes as this handler returns.)
         unsafe { libc::raise(signal) };

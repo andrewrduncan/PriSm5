@@ -155,12 +155,17 @@ mod tests {
                 }
                 // Asked to end before the main loop runs, and with it running: twice there, as
                 // the first is a quit the loop takes up.
-                "asked" | "asked-twice" => unsafe {
+                "asked" | "asked-twice" | "asked-stuck" => unsafe {
                     crate::platform::signals::install(2).unwrap();
-                    if how == "asked-twice" {
+                    if how != "asked" {
                         crate::platform::signals::main_loop_runs();
                         libc::raise(libc::SIGTERM);
                         if !crate::quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) { libc::_exit(3); }
+                    }
+                    // A main thread that never looks: the deadline ends it.
+                    if how == "asked-stuck" {
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        libc::_exit(5);
                     }
                     libc::raise(libc::SIGTERM);
                     libc::_exit(4);
@@ -178,7 +183,7 @@ mod tests {
             unreachable!();
         }
         // How the process ends; whether the other thread's compile, and its own, are held to blame.
-        for (how, other, own) in [("quit", false, false), ("asked", false, false), ("asked-twice", false, false), ("game", false, false), ("compile", false, true), ("elsewhere", true, false), ("kill", true, false)] {
+        for (how, other, own) in [("quit", false, false), ("asked", false, false), ("asked-twice", false, false), ("asked-stuck", false, false), ("game", false, false), ("compile", false, true), ("elsewhere", true, false), ("kill", true, false)] {
             let root = std::env::temp_dir().join(format!("prism5-journal-end-{how}-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             for _ in 0..super::MAX_INTERRUPTED {
@@ -186,7 +191,7 @@ mod tests {
                     .env(CHILD, how).env("PRISM5_JOURNAL_ROOT", &root).output().unwrap();
                 if how.starts_with("asked") {
                     use std::os::unix::process::ExitStatusExt;
-                    assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{how}: {:?}", out.status);
+                    assert_eq!(out.status.signal(), Some(if how == "asked-stuck" { libc::SIGALRM } else { libc::SIGTERM }), "{how}: {:?}", out.status);
                 }
                 assert_eq!(out.status.success(), how == "quit", "{how}: {}", String::from_utf8_lossy(&out.stderr));
                 assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"), "{how}: {}", String::from_utf8_lossy(&out.stderr));

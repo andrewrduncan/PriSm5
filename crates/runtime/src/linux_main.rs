@@ -10,6 +10,9 @@ fn utc_stamp() -> String { dsconfig::utc_stamp() }
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
+    // (The player's quit, or the game's own end: no compile under way counts as interrupted, also
+    // if something below does not return.)
+    platform::signals::end_compiles(0);
     crate::bench::save_on_exit();
     control::rpc::stop();
     gpu::framegen::stop_presenter();
@@ -19,8 +22,6 @@ fn shutdown(code: i32) -> ! {
     info!("{}", platform::sparse::status());
     hle::libs::savedata::flush_on_exit();
     gpu::shutdown();
-    // (The player's quit, or the game's own end: no compile under way counts as interrupted.)
-    platform::signals::end_compiles(0);
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     {
         gpu::backend::metal::log_status("exit");
