@@ -157,6 +157,8 @@ sysv! {
         let j = param_json();
         crate::info!("param.json: {} {} {}", j.get("titleId").and_then(|v| v.as_str()).unwrap_or("?"),
             j.get("contentId").and_then(|v| v.as_str()).unwrap_or("?"), j.get("contentVersion").and_then(|v| v.as_str()).unwrap_or("?"));
+        // (What the title asks of the kernel, the flexible memory it is given among it.)
+        crate::info!("param.json: kernel {}", j.get("kernel").map_or("(none)".to_string(), |v| v.to_string()));
         0
     }
     fn sceAppContentAppParamGetInt(id: i32, value: *mut i32) -> i32 {

@@ -3607,6 +3607,24 @@ fn combined_room_short() -> bool {
     false
 }
 
+/// About how many of an image's `bytes` its levels before `first` hold (by their texels).
+fn level_share(width: u32, height: u32, levels: u32, first: u32, bytes: u64) -> u64 {
+    let texels = |l: u32| (width >> l.min(31)).max(1) as u64 * (height >> l.min(31)).max(1) as u64;
+    let all: u64 = (0..levels.max(1)).map(texels).sum();
+    let before: u64 = (0..first.min(levels.max(1))).map(texels).sum();
+    (bytes as u128 * before as u128 / all as u128) as u64
+}
+
+#[cfg(test)]
+#[test]
+fn the_first_levels_share_of_an_image_is_by_its_texels() {
+    assert_eq!(level_share(1024, 1024, 11, 0, 1 << 20), 0);
+    let one = level_share(1024, 1024, 11, 1, 1 << 20);
+    assert!((one as f64 / (1u64 << 20) as f64 - 0.75).abs() < 0.001, "{one}");
+    assert_eq!(level_share(256, 256, 1, 1, 100), 100);
+    assert_eq!(level_share(0, 0, 0, 3, 100), 100);
+}
+
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
 pub fn top_out(key: &ImageKey) -> bool {
     dropped(key) > 0
@@ -10847,6 +10865,32 @@ impl Images {
         })
     }
 
+    /// Video memory of images no view can reach (a status line): of the textures' levels, below every
+    /// sampled view's first level and MIN_LOD; of arrays' layers, those no view names. Views of
+    /// earlier bindings count too, so it is what was never reached since the image was made.
+    fn unreached_line(&self) -> String {
+        let (mut lv, mut ly, mut n, mut m) = (0u64, 0u64, 0u64, 0u64);
+        let mut most: Vec<(u64, String)> = Vec::new();
+        for (k, i) in self.map.iter().filter(|(k, i)| !k.ty3d && !i.views.is_empty()) {
+            let first = i.views.keys().map(|v| v.2.max((v.7 >> 8) >> 8)).min().unwrap_or(0);
+            let mut seen = vec![false; k.layers.max(1) as usize];
+            for v in i.views.keys() {
+                seen.iter_mut().skip(v.4 as usize).take(v.5 as usize).for_each(|s| *s = true);
+            }
+            let layers = seen.iter().filter(|s| !**s).count() as u64;
+            let a = if i.gpu_written { 0 } else { level_share(k.width, k.height, k.levels, first, i.bytes) };
+            let b = (i.bytes - a) / seen.len() as u64 * layers;
+            (lv, ly, n, m) = (lv + a, ly + b, n + (a > 0) as u64, m + (b > 0) as u64);
+            if a + b >= 8 << 20 {
+                most.push((a + b, format!("{} of {} MiB of {}x{}x{} {:?} at {:#x}, first level {first} of {}, {layers} layers", (a + b) >> 20, i.bytes >> 20, k.width, k.height, k.layers, k.format, k.base, k.levels)));
+            }
+        }
+        most.sort_by(|x, y| y.0.cmp(&x.0));
+        most.truncate(4);
+        let most: Vec<String> = most.into_iter().map(|x| x.1).collect();
+        format!("    images' memory no view reaches: {} MiB in the first levels of {n} textures, {} MiB in layers of {m} arrays; the most: {}\n", lv >> 20, ly >> 20, most.join("; "))
+    }
+
     fn largest(&self, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().collect();
         v.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
@@ -13617,7 +13661,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &self.unreached_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
