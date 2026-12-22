@@ -1,6 +1,7 @@
 //! Guest image footprints and native-owned T# backing for the standalone AMD engine.
 
 pub mod attachments;
+mod bc7;
 mod gfx11;
 pub mod metadata;
 mod residency;
@@ -86,7 +87,9 @@ impl GuestSurface {
             Some(host) if surface::is_xor(sw) => surface::Equation::Gfx11(host),
             _ => surface::Equation::Guest(pipes),
         };
-        if texture.is_compressed() || w5 & 0xff00_000f != 0 || w6 & 0xff30_7fff != 0 || w7 != 0 {
+        // (Layout-neutral fields pass: w5 LOD_HDW_CNT_EN and BIG_PAGE, w6 COUNTER_BANK_ID and
+        // LLC_NOALLOC, Mesa gfx10-rsrc.json. PRT_DEFAULT, ARRAY_PITCH and DCC still refuse.)
+        if texture.is_compressed() || w5 & 0x7d00_000f != 0 || w6 & 0xff30_7c00 != 0 || w7 != 0 {
             return Err("image sparse or auxiliary data");
         }
         let (first_mip, last_mip, levels) = ((w3 >> 12) & 15, (w3 >> 16) & 15, ((w5 >> 4) & 15) + 1);
@@ -552,16 +555,20 @@ impl LinearImagePlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bc {
     Bc1,
+    Bc2,
     Bc3,
     Bc4,
     Bc5,
+    Bc7,
 }
 
 impl Bc {
     fn of(guest: u16) -> Option<Self> {
         Some(match guest {
             169 | 170 => Self::Bc1,
+            171 | 172 => Self::Bc2,
             173 | 174 => Self::Bc3,
+            181 | 182 => Self::Bc7,
             175 => Self::Bc4,
             177 => Self::Bc5,
             _ => return None,
@@ -570,8 +577,8 @@ impl Bc {
 
     fn host_format(self, guest: u16) -> HostImageFormat {
         match self {
-            Self::Bc1 | Self::Bc3 if guest & 1 == 0 => HostImageFormat::Rgba8Srgb,
-            Self::Bc1 | Self::Bc3 => HostImageFormat::Rgba8Unorm,
+            Self::Bc1 | Self::Bc2 | Self::Bc3 | Self::Bc7 if guest & 1 == 0 => HostImageFormat::Rgba8Srgb,
+            Self::Bc1 | Self::Bc2 | Self::Bc3 | Self::Bc7 => HostImageFormat::Rgba8Unorm,
             Self::Bc4 => HostImageFormat::R8Unorm,
             Self::Bc5 => HostImageFormat::Rg8Unorm,
         }
@@ -579,7 +586,7 @@ impl Bc {
 
     fn texel_bytes(self) -> usize {
         match self {
-            Self::Bc1 | Self::Bc3 => 4,
+            Self::Bc1 | Self::Bc2 | Self::Bc3 | Self::Bc7 => 4,
             Self::Bc4 => 1,
             Self::Bc5 => 2,
         }
@@ -590,6 +597,12 @@ impl Bc {
         let mut out = [0u8; 64];
         match self {
             Self::Bc1 => bc1(&block[..8], false, &mut out),
+            Self::Bc2 => {
+                bc1(&block[8..16], true, &mut out);
+                // Explicit 4-bit alpha, texel 0 in the low nibble.
+                (0..16).for_each(|i| out[i * 4 + 3] = ((block[i / 2] >> (4 * (i % 2))) & 15) * 17);
+            }
+            Self::Bc7 => out = bc7::decode(block),
             Self::Bc3 => {
                 bc1(&block[8..16], true, &mut out);
                 let a = bc4(&block[..8]);
@@ -840,6 +853,31 @@ mod tests {
     use super::*;
 
     const SW9_R16: [u32; 8] = [0x3092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+
+    #[test]
+    fn des_menu_bc_textures_plan_linear_shadows() {
+        // The DeS main menu's refused T#s (r15): BC7 with LOD_HDW_CNT_EN and a counter bank, and
+        // BC1 sRGB with a counter bank; both 2048x2048, 12 mips, 64KB_S.
+        let bc7 = [0x11057000, 0xcb500000, 0x81ffc1ff, 0x90900fac, 0, 0x020000b0, 0xb5, 0];
+        let bc1 = [0x1127a000, 0xcaa00000, 0x81ffc1ff, 0x90900fac, 0, 0x000000b0, 3, 0];
+        for words in [bc7, bc1] {
+            let plan = LinearImagePlan::new(GfxLevel::Gfx11_5, GuestTexture::decode(words), Some(4));
+            assert!(plan.is_ok(), "{words:08x?}: {:?}", plan.err());
+        }
+        // Sparse (PRT_DEFAULT) and DCC still refuse.
+        let mut prt = bc7;
+        prt[5] |= 1 << 26;
+        assert_eq!(LinearImagePlan::new(GfxLevel::Gfx11_5, GuestTexture::decode(prt), Some(4)).err(), Some("image sparse or auxiliary data"));
+        let mut dcc = bc7;
+        dcc[6] |= 1 << 21;
+        assert!(LinearImagePlan::new(GfxLevel::Gfx11_5, GuestTexture::decode(dcc), Some(4)).is_err());
+        // BC2: explicit alpha nibbles over an opaque BC1 colour block.
+        let mut block = [0u8; 16];
+        block[0] = 0xf0; // texel 0 alpha 0, texel 1 alpha 15
+        block[8..10].copy_from_slice(&0xffffu16.to_le_bytes()); // colour 0 white, indices 0
+        let texels = Bc::Bc2.decode(&block);
+        assert_eq!(&texels[..8], &[255, 255, 255, 0, 255, 255, 255, 255]);
+    }
 
     #[test]
     fn shadow_formats_are_the_shims_and_keep_the_guest_element_size() {
