@@ -1354,7 +1354,9 @@ s_endpgm
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
                 let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
+                let earlier = reads.len();
                 reads.extend(scalar);
+                let direct = reads.len();
                 // (CODEX 06:39: images and samplers of a primitive stage, read through its image
                 // table, are its reads too, not an unproved V#: refusing them cleared the draw's
                 // known ranges for the rest of the submission.)
@@ -1371,8 +1373,17 @@ s_endpgm
                         return Err("GFX12 PS storage array overlaps another view or lies outside the live VM".into());
                     }
                 }
-                if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
-                    return Err("GFX12 draw shader input lies outside the live VM".into());
+                if let Some((va, len)) = outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)) {
+                    // (A PS storage draw is refused for it: the skip table's example names the range.)
+                    let at = storage.as_ref().map_or(String::new(), |_| {
+                        let from = match reads.iter().position(|&r| r == (va, len)) {
+                            Some(i) if i < earlier => "earlier stage",
+                            Some(i) if i < direct => "scalar load",
+                            _ => "V# or T# range",
+                        };
+                        format!(" ({from} {va:#x}+{len:#x}, code {code_base:#x})")
+                    });
+                    return Err(format!("GFX12 draw shader input lies outside the live VM{at}"));
                 }
                 Ok(())
             })();
