@@ -494,7 +494,8 @@ pub fn labels_in(words: &[u32]) -> Vec<LabelUse> {
                     out.push(LabelUse { at: i, what: format!("WRITE_DATA = {v:#x}"), va: a });
                 }
             }
-            0x49 => {
+            // (DATA_SEL 0 writes nothing: an event alone, no label.)
+            0x49 if p(1).is_some_and(|sel| sel >> 29 != 0) => {
                 if let (Some(e), Some(sel), Some(a), Some(v)) = (p(0), p(1), va(2), p(4)) {
                     out.push(LabelUse { at: i, what: format!("RELEASE_MEM event {:#x} index {} data_sel {} = {v:#x}", e & 0x3f, (e >> 8) & 15, sel >> 29), va: a });
                 }
@@ -749,6 +750,7 @@ mod tests {
             0xc0064900, 0x528, 0x20000000, 0x6da00c00, 4, 1, 0, 0,
             0xc0053c00, 0x13, 0x6da00c00, 4, 1, 0xffffffff, 4,
             0xc0033700, 0x00100200, 0x1000, 0, 7, // WRITE_DATA to a register: not a label
+            0xc0064900, 0x80000528, 0, 0, 0, 0, 0, 0, // a release with no data: not a label
             0xffff1000,
         ];
         let uses = labels_in(&ib);
