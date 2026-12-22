@@ -183,6 +183,8 @@ pub(super) struct TableState {
     images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
     notes: WriteNotes,
     watches: HashMap<[u32; 8], ShadowWatch>,
+    /// The flip each cached shadow was last handed to a draw or dispatch in.
+    last_use: HashMap<[u32; 8], u64>,
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
     pool: Option<Arc<NativeImagePool>>,
@@ -490,6 +492,23 @@ mod spans_tests {
     use super::{SeenPages, Spans, completed_retile, publish_layout, reenc};
 
     #[test]
+    fn under_pressure_only_shadows_unused_for_two_flips_leave() {
+        let key = |n: u32| [n, 0, 0, 0, 0, 0, 0, 0];
+        // (key, flip checked in): 1 used this flip, 2 checked long ago but used last flip,
+        // 3 unused since flip 5, 4 unused but dirty, 5 checked last flip (no use recorded).
+        let entries = [(key(1), 3), (key(2), 2), (key(3), 5), (key(4), 1), (key(5), 9)];
+        use super::{unused_shadows, HashMap};
+        let last_use = HashMap::from([(key(1), 10), (key(2), 9), (key(3), 5)]);
+        let mut leaving = unused_shadows(entries.into_iter(), &last_use, &[key(4)], 10);
+        leaving.sort();
+        assert_eq!(leaving, vec![key(3)]);
+        // A flip later, 2 and 5 are two flips old too.
+        let mut leaving = unused_shadows(entries.into_iter(), &last_use, &[key(4)], 11);
+        leaving.sort();
+        assert_eq!(leaving, vec![key(2), key(3), key(5)]);
+    }
+
+    #[test]
     fn rejected_retile_uses_cpu_before_publishing_written_layout() {
         let base = 0x7000_0020_0000;
         let end = base + 4096;
@@ -670,6 +689,15 @@ fn dumped_shadows_are_named_by_hex_addresses() {
     assert!(!near_view(0x38d710000, 0x38d700000) && !near_view(0x380000000, 0x38d700000));
 }
 
+/// Cached shadows to drop under budget pressure: not used in this flip or the last (by
+/// `last_use`, else the flip they were checked in), and not `busy` (dirty or being written).
+fn unused_shadows(entries: impl Iterator<Item = ([u32; 8], u64)>, last_use: &HashMap<[u32; 8], u64>, busy: &[[u32; 8]], generation: u64) -> Vec<[u32; 8]> {
+    entries.filter(|(key, checked)| {
+        let used = last_use.get(key).copied().unwrap_or(*checked).max(*checked);
+        used + 2 <= generation && !busy.contains(key)
+    }).map(|(key, _)| key).collect()
+}
+
 fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
     words[1] &= !(0xfff << 8);
     words[3] &= !0x000f_f000;
@@ -843,8 +871,9 @@ impl NativeBackend {
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
-        let TableState { images, watches, .. } = &mut *t;
+        let TableState { images, watches, last_use, .. } = &mut *t;
         watches.retain(|key, _| images.contains_key(key));
+        last_use.retain(|key, _| images.contains_key(key));
         if t.tables.len() > 4096 {
             t.tables.clear();
         }
@@ -1472,6 +1501,43 @@ impl NativeBackend {
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
     fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
+        let image = self.shadow_settled(words, written)?;
+        let mut t = self.table.lock().unwrap();
+        let generation = t.generation;
+        t.last_use.insert(words, generation);
+        Ok(image)
+    }
+
+    /// Before an upload of `bytes` the pool would refuse: cached shadows no draw or dispatch
+    /// used this flip or the last leave the cache (clean ones only; written ones wait for
+    /// their write-back). Their memory returns once lists still reading them retire.
+    fn make_room(&self, pool: &NativeImagePool, bytes: u64, written: bool) {
+        if pool.fits(bytes, written) {
+            return;
+        }
+        let leaving: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            let busy: Vec<[u32; 8]> = t.images.iter().filter(|(_, (image, _, _))| {
+                t.dirty.values().any(|d| Arc::ptr_eq(d, image))
+                    || t.retiring.iter().any(|(_, keeps)| keeps.iter().any(|k| matches!(k, Keep::Image(i, true) if Arc::ptr_eq(i, image))))
+            }).map(|(k, _)| *k).collect();
+            let keys = unused_shadows(t.images.iter().map(|(k, (_, _, checked))| (*k, *checked)), &t.last_use, &busy, t.generation);
+            let out = keys.iter().filter_map(|k| t.images.remove(k).map(|(image, _, _)| image)).collect();
+            let TableState { images, watches, last_use, .. } = &mut *t;
+            watches.retain(|key, _| images.contains_key(key));
+            last_use.retain(|key, _| images.contains_key(key));
+            out
+        };
+        if !leaving.is_empty() {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                let freed: u64 = leaving.iter().map(|i| i.allocation_size()).sum();
+                eprintln!("native image budget: {} unused shadows leave the cache ({} MiB, pool {} MiB used)", leaving.len(), freed >> 20, pool.used() >> 20);
+            }
+        }
+    }
+
+    fn shadow_settled(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
         match self.shadow_checked(words, written, false)? {
             Some(image) => Ok(image),
             // The CPU wrote under a shadow that also holds newer texels. Those go back first,
@@ -1592,7 +1658,9 @@ impl NativeBackend {
         // A written view goes back in the host's own equation, as the same view written in
         // place would leave it: later in-place views of the surface then read it (not refused
         // as guest-tiled XOR). DS_NATIVE_SHADOW_GUEST_RETILE=1 keeps the guest's (A/B).
-        let mut plan = plan;
+        let mut plan = plan.for_writes(written);
+        // (Textures stop at 3/4 of the pool; unused shadows leave first when it is full.)
+        self.make_room(&pool, plan.size(), written);
         static GUEST_RETILE: OnceLock<bool> = OnceLock::new();
         if written && !self.gfx.is_gfx12() && reenc::host_implements_swizzle_mode(NativeGfx::Gfx11, sw) && (16..=27).contains(&sw)
             && !*GUEST_RETILE.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_GUEST_RETILE").as_deref() == Ok("1"))
