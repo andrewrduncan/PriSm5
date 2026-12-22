@@ -1487,6 +1487,11 @@ impl Backend for NativeBackend {
         self.table_host_wrote(range.start, range.size);
     }
 
+    fn before_host_access(&self, range: GuestRange) {
+        // (R2 00:06 (c): a guest CPU read of bytes a dirty shadow holds newer.)
+        self.table_make_current(range.start, range.start.saturating_add(range.size));
+    }
+
     fn host_wrote_pages(&self, pages: &[u64]) {
         // (Guest CPU stores the write watch found: newer than any shadow of those pages.)
         // (Runs of consecutive pages as one range each.)
