@@ -700,7 +700,7 @@ pub(crate) fn reads_special(i: &Inst, op: u16) -> bool {
 }
 
 /// Source operands a vector ALU instruction reads (its fields past them are unused).
-fn valu_sources(i: &Inst) -> usize {
+pub(crate) fn valu_sources(i: &Inst) -> usize {
     match i.enc {
         Enc::Vop1 => 1,
         Enc::Vop2 | Enc::Vopc => 2,

@@ -194,7 +194,8 @@ fn wide_scalar_reads(i: &Inst) -> u128 {
     match i.enc {
         Enc::Smem => read |= range(i.smem_sbase(), 4),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
-            for k in 0..3 {
+            // (A form with two sources leaves the third field 0, which is not a read of s0.)
+            for k in 0..crate::wavered::valu_sources(i) {
                 read |= range(i.src(k), valu_source_sgprs(i, k));
             }
             // (An SDWA scalar source is one register: `reads_sgpr` has it. An unknown
