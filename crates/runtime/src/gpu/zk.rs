@@ -1,27 +1,30 @@
 //! Zero-known guest pages: a zero fill's stores into guest memory left out where guest memory
 //! already holds zeros (FINDINGS.md 2026-11-15 evening).
 //!
-//! The title clears render-target pool memory with fill kernels every frame. Each such fill is
-//! recorded as a fill of front end 2's mirror (video memory: ~6 us for 15 MiB) and a store of
-//! the same zeros into guest memory across PCIe (~1.47 ms for 15 MiB, ~10.7 GB/s: ~14 MiB a
-//! frame in the 1-1 walk, ~85 MiB at the title screen). In a walk all 62,235 large fills found
-//! guest memory still zero from the fill before: nothing stores there between them (images
-//! rendered there stay in video memory).
+//! Titles clear memory with fill kernels every frame (render-target pools, scratch buffers).
+//! Each such fill is recorded as a fill of front end 2's mirror (video memory: ~6 us for 15 MiB)
+//! and a store of the same zeros into guest memory across PCIe (~1.47 ms for 15 MiB, ~10.7 GB/s).
+//! In a walk all 62,235 large fills of one title's render-target pool found guest memory still
+//! zero from the fill before; another title's large zero fills (~48 MiB a frame in the span)
+//! found 17,573 of 20,666 MiB zero already.
 //!
 //! A bitmap in video memory holds a bit per 4 KiB page of the span: set, guest memory's copy of
 //! the page is all zeros. `rdna::kernels::zero_store` stores the pages of a fill whose bit is
 //! clear and sets the bits of the pages it covers whole. Every other writer of guest memory
-//! clears the bits of the pages it stores into, in GPU order: front end 2's write-back kernel
+//! clears the bits of the pages it stores into: in GPU order front end 2's write-back kernel
 //! (every listed page, in the kernel), held pages' releases, other in-place fills, CP writes,
-//! homes' write-backs (`clear`). CPU writes and mapping changes: the pages any write-watch take
-//! finds written (`cpu_written`), the pages whose mapping changed (`cpu_dirty_range`) and a
-//! query of the fill's pages when it is recorded have their bits cleared before the store
-//! (`record_store`). The bits are set only for fills of the render-target pool's memory
-//! (`eligible`), so the clears are recorded only where a bit may be set (`TRACKED`).
+//! homes' write-backs (`clear`); before the next zero store over them resident shadows' merges
+//! and written bindings bound to guest memory directly (`gpu_wrote`), and the CPU: the pages any
+//! write-watch take finds written (`cpu_written`), file reads and other host writes into guest
+//! memory, mapping changes (`cpu_dirty_range`), and a query of the fill's pages when it is
+//! recorded (`record_store`). Bits are set for any eligible fill (`eligible`: at least 1 MiB in
+//! the span), only over words past their warm-up (`Warm`); clears are recorded only where a bit
+//! may be set (`TRACKED`).
 //!
 //! `tune zk` (`DS_ZK`, default 1): 0 stores every fill whole as before. `DS_ZK_AUDIT=1`
-//! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
-//! writer that left a bit set.
+//! (diagnosis, and the gate's check while this is young): pages left out are read and their
+//! non-zero dwords counted (status line; any is warned as "zk audit FAILED"): a writer that
+//! left a bit set.
 
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
@@ -59,8 +62,8 @@ static DIRTY: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 
 /// [zero stores recorded, bytes they covered, pages cleared before them for CPU writes, clears
 /// recorded for other writers, CPU writes found by the fills' queries (pages), fills left to
-/// the plain store (not eligible)].
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// the plain store (not eligible), eligible fills stored whole while their words warmed up].
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn dirty() -> &'static [AtomicU64] {
     DIRTY.get_or_init(|| (0..PAGES / 64).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice())
@@ -121,47 +124,111 @@ pub fn address() -> u64 {
     get().map_or(0, |z| z.bits_addr)
 }
 
-/// The render-target pool's engine allocator (`crate::engine`), looked up once it is known.
-fn rt_owner() -> Option<u8> {
-    static ID: AtomicU64 = AtomicU64::new(u64::MAX);
-    match ID.load(Ordering::Relaxed) {
-        u64::MAX => {
-            let id = crate::engine::allocators().into_iter().find(|a| a.name == "RTSharedAllocator")?.id;
-            ID.store(id as u64, Ordering::Relaxed);
-            Some(id)
-        }
-        v => Some(v as u8),
-    }
-}
+/// Smallest zero fill whose guest stores may be left out (smaller ones cost little to store).
+pub const ELIGIBLE_MIN: u64 = 1 << 20;
 
-/// A zero fill of [base, base + len) whose guest stores may be left out where known zero: front
-/// end 2's span, the render-target pool's memory (every MiB), at most 1 GiB.
+/// A zero fill of [base, base + len) whose guest stores may be left out where known zero: at
+/// least `ELIGIBLE_MIN`, at most 1 GiB, inside front end 2's span. (Any memory: every writer of
+/// guest memory clears the bits of what it writes, `clear` and `gpu_wrote`, and bits are set only
+/// over words armed after the warm-up, `Warm`. It was the render-target pool's memory of one
+/// engine, found by its allocator's name: no title without that allocator had any.)
 pub fn eligible(base: u64, len: u64) -> bool {
-    if len == 0 || len > 1 << 30 || base < MIRROR_BASE || base + len > MIRROR_END || !super::fe2::on() {
-        return false;
-    }
-    let Some(rt) = rt_owner() else { return false };
-    let mut m = base >> 20;
-    while m <= (base + len - 1) >> 20 {
-        if crate::engine::owner(m << 20) != rt {
-            return false;
-        }
-        m += 1;
-    }
-    true
+    span_ok(base, len) && super::fe2::on()
 }
 
-/// Whether any MiB of [lo, hi) is the render-target pool's (where zero stores set bits).
-fn rt_touched(lo: u64, hi: u64) -> bool {
-    let Some(rt) = rt_owner() else { return false };
-    let mut m = lo >> 20;
-    while m <= (hi - 1) >> 20 {
-        if crate::engine::owner(m << 20) == rt {
-            return true;
-        }
-        m += 1;
+fn span_ok(base: u64, len: u64) -> bool {
+    (ELIGIBLE_MIN..=1 << 30).contains(&len) && base >= MIRROR_BASE && base.checked_add(len).is_some_and(|e| e <= MIRROR_END)
+}
+
+/// Bitmap words a zero store may set bits in (a bit per word): tracked words armed by `Warm`.
+static ARMED: [AtomicU64; (WORDS / 64) as usize] = [const { AtomicU64::new(0) }; (WORDS / 64) as usize];
+
+fn armed(w0: u64, w1: u64) -> bool {
+    (w0..w1).all(|w| ARMED[(w / 64) as usize].load(Ordering::Acquire) & (1 << (w % 64)) != 0)
+}
+
+/// The warm-up of newly tracked bitmap words. A writer of guest memory records its clear only
+/// where the words are tracked when it is recorded: one recorded before the first zero store
+/// over a word marked it tracked, on any executor or queue, may still run on the GPU after a
+/// later zero store set the word's bits, and leave a non-zero page marked zero. So a word marked
+/// tracked at span generation `generation` is armed only once (1) every batch open at it was handed
+/// over (every executor's oldest open batch began at it or later: writers recorded from then on saw
+/// the word tracked), at which point the next sequence is `seq`, and (2) every batch before
+/// `seq` completed. Until then fills over it are stored whole and set no bits.
+#[derive(Default)]
+struct Warm {
+    /// (first word, end word, generation, the sequence once (1) held).
+    pending: Vec<(u64, u64, u64, Option<u64>)>,
+}
+
+impl Warm {
+    fn mark(&mut self, w0: u64, w1: u64, generation: u64) {
+        self.pending.push((w0, w1, generation, None));
     }
-    false
+
+    fn waiting(&self, w: u64) -> bool {
+        self.pending.iter().any(|&(a, b, _, _)| (a..b).contains(&w))
+    }
+
+    /// The word ranges armed now, given every executor's oldest open generation, the next
+    /// sequence and the last completed one (all earlier completed too).
+    fn poll(&mut self, oldest_open: u64, next: u64, done: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        self.pending.retain_mut(|p| {
+            if p.3.is_none() && oldest_open >= p.2 {
+                p.3 = Some(next);
+            }
+            match p.3 {
+                Some(s) if done + 1 >= s => {
+                    out.push((p.0, p.1));
+                    false
+                }
+                _ => true,
+            }
+        });
+        out
+    }
+}
+
+static WARM: parking_lot::Mutex<Option<Warm>> = parking_lot::Mutex::new(None);
+
+/// Whether bits may be set over words [w0, w1): words neither armed nor warming start their
+/// warm-up (`Warm`); armed ones are taken from the warm-up's poll.
+fn arm(w0: u64, w1: u64) -> bool {
+    if armed(w0, w1) {
+        return true;
+    }
+    let mut g = WARM.lock();
+    let warm = g.get_or_insert_with(Warm::default);
+    let mut w = w0;
+    while w < w1 {
+        if ARMED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 || warm.waiting(w) {
+            w += 1;
+            continue;
+        }
+        let mut e = w + 1;
+        while e < w1 && ARMED[(e / 64) as usize].load(Ordering::Relaxed) & (1 << (e % 64)) == 0 && !warm.waiting(e) {
+            e += 1;
+        }
+        // (The generation taken after the words were marked tracked: an executor opening a batch
+        // at it or later sees them tracked.)
+        warm.mark(w, e, super::exec::zk_generation());
+        w = e;
+    }
+    let (oldest_open, next, done) = super::exec::zk_view();
+    for (a, b) in warm.poll(oldest_open, next, done) {
+        for w in a..b {
+            ARMED[(w / 64) as usize].fetch_or(1 << (w % 64), Ordering::Release);
+        }
+    }
+    armed(w0, w1)
+}
+
+/// GPU work recorded now stores into guest [base, base + len) outside the paths that clear bits
+/// in GPU order (a resident shadow's merge, a written binding bound to guest memory directly):
+/// the pages' bits are cleared before the next zero store over them, as for CPU writes.
+pub fn gpu_wrote(base: u64, len: u64) {
+    cpu_dirty_range(base, len);
 }
 
 fn page_of(a: u64) -> u64 {
@@ -202,9 +269,9 @@ fn clear_if(cmd: Option<hal::CmdBuffer>, base: u64, len: u64) -> bool {
     }
     let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
     let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
-    // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
-    // zero store of a word, before it marked the word tracked, still clears in GPU order.)
-    if !tracked(p0 / 32, p1.div_ceil(32)) && !rt_touched(lo, hi) {
+    // (Tracked words: a writer recorded before the first zero store over a word marked it is
+    // waited out by the word's warm-up, `Warm`.)
+    if !tracked(p0 / 32, p1.div_ceil(32)) {
         return false;
     }
     if let Some(cmd) = cmd {
@@ -268,6 +335,11 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
     for w in p0 / 32..p1.div_ceil(32) {
         TRACKED[(w / 64) as usize].fetch_or(1 << (w % 64), Ordering::Relaxed);
     }
+    // (Words still warming up: stored whole, no bit set.)
+    if !arm(p0 / 32, p1.div_ceil(32)) {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     // CPU writes: pages written since their last take (a query that resets nothing) and pages
     // takes found written since the last store here (`DIRTY`).
     let mut written = Vec::new();
@@ -311,7 +383,8 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
         hal::Cmd::raw(cmd).dispatch(groups, 1, 1);
         let after = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
-        if STATS[0].fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
+        // (Audit: after every store, so a late status sees all but the stores still in flight.)
+        if STATS[0].fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 || audit() {
             let bytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
             hal::Cmd::raw(cmd).copy_buffer(z.counters, z.readback, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
@@ -332,13 +405,19 @@ pub fn note_plain() {
 pub fn status_line() -> String {
     let Some(z) = get() else { return String::new() };
     let s: Vec<u64> = STATS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
-    if s[0] == 0 && s[5] == 0 {
+    if s[0] == 0 && s[5] == 0 && s[6] == 0 {
         return String::new();
     }
     let g: Vec<u32> = (0..rdna::kernels::ZERO_STORE_COUNTERS as usize).map(|i| unsafe { std::ptr::read_volatile((z.readback_ptr as *const u32).add(i)) }).collect();
     let all = (g[0] as u64 + g[1] as u64).max(1);
+    if audit() && g[2] != 0 {
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        if WARNED.swap(g[2] as u64, Ordering::Relaxed) != g[2] as u64 {
+            crate::warn!("zk audit FAILED: {} non-zero dwords in pages left out as zero", g[2]);
+        }
+    }
     format!(
-        "    zero-known pages (`tune zk` {}): {} zero stores of eligible fills ({} MiB), the GPU's count as of its last copy: pages stored {}, left out as zero {} ({:.1}%){}; bits cleared before stores for CPU writes or mapping changes {} pages (CPU writes the fills' queries found {}), clears recorded for other writers {}; fills stored whole as before (not eligible) {}\n",
+        "    zero-known pages (`tune zk` {}): {} zero stores of eligible fills ({} MiB), the GPU's count as of its last copy: pages stored {}, left out as zero {} ({:.1}%){}; bits cleared before stores for CPU writes or mapping changes {} pages (CPU writes the fills' queries found {}), clears recorded for other writers {}; eligible fills stored whole while warming up {}; fills stored whole as before (not eligible) {}\n",
         super::tune::zk() as u8,
         s[0],
         s[1] >> 20,
@@ -349,6 +428,50 @@ pub fn status_line() -> String {
         s[2],
         s[4],
         s[3],
+        s[6],
         s[5]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eligible_needs_no_allocator_name() {
+        // (No engine allocator is known in a unit test: the old rule refused everything.)
+        assert!(span_ok(MIRROR_BASE + (1 << 30), 15 << 20));
+        assert!(span_ok(MIRROR_BASE, ELIGIBLE_MIN));
+        assert!(!span_ok(MIRROR_BASE, ELIGIBLE_MIN - 4096));
+        assert!(!span_ok(MIRROR_BASE, (1 << 30) + 4096));
+        assert!(!span_ok(MIRROR_BASE - 4096, 4 << 20));
+        assert!(!span_ok(MIRROR_END - (1 << 20), 2 << 20));
+        assert!(!span_ok(u64::MAX - 4096, 2 << 20));
+    }
+
+    #[test]
+    fn warm_up_waits_for_open_batches_then_their_completion() {
+        let mut w = Warm::default();
+        w.mark(10, 12, 100);
+        assert!(w.waiting(10) && w.waiting(11) && !w.waiting(12));
+        // A batch opened before generation 100 is still open: nothing armed, however much is done.
+        assert!(w.poll(99, 50, 49).is_empty());
+        // Every open batch began at 100 or later: batches up to 59 were handed over before it.
+        assert!(w.poll(100, 60, 49).is_empty());
+        assert!(w.poll(u64::MAX, 70, 58).is_empty());
+        // (The sequence was fixed at the first poll that found (1): 60, not 70.)
+        assert_eq!(w.poll(u64::MAX, 80, 59), vec![(10, 12)]);
+        assert!(!w.waiting(10));
+    }
+
+    #[test]
+    fn warm_up_ranges_are_independent() {
+        let mut w = Warm::default();
+        w.mark(0, 1, 5);
+        w.mark(7, 9, 8);
+        assert_eq!(w.poll(6, 20, 19), vec![(0, 1)]);
+        assert!(w.waiting(7));
+        assert!(w.poll(9, 30, 28).is_empty());
+        assert_eq!(w.poll(9, 40, 29), vec![(7, 9)]);
+    }
 }

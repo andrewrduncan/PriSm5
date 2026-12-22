@@ -738,6 +738,8 @@ impl Drop for HostWrite {
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     note_event("host write", base, len);
     super::precache::invalidate(base, len);
+    // (Zero-known bits: at the write's beginning too, so a zero store recorded during it stores.)
+    super::zk::cpu_dirty_range(base, len);
     super::resident::host_write_begin(base, len);
     super::fe2::host_write_begin(base, len);
     // (Front end 4's held pages: released first, their newest words put

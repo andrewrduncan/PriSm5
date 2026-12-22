@@ -3667,6 +3667,18 @@ fn window_idle(start: u64, end: u64) -> u32 {
         .unwrap_or(0)
 }
 
+/// A new span generation (`zk`'s warm-up: an executor opening a batch at it or later sees what
+/// was marked before).
+pub(super) fn zk_generation() -> u64 {
+    SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// `zk`'s warm-up: every executor's oldest open generation, the next sequence, the last done.
+pub(super) fn zk_view() -> (u64, u64, u64) {
+    let oldest_open = oldest_open_gen();
+    (oldest_open, next_seq(), done_seq())
+}
+
 /// SPAN_GEN when the oldest batch not yet submitted began, of every executor (u64::MAX: none).
 fn oldest_open_gen() -> u64 {
     EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX)
@@ -23759,6 +23771,10 @@ impl Exec {
                 }
             }
         }
+        // (The merges store into guest memory: zero-known bits over it cleared in GPU order.)
+        for sh in flushing.iter() {
+            super::zk::clear(self.cmd(), sh.guest, sh.range);
+        }
         if let Some(m) = merge {
             self.dyncache.cs_pipeline = m.pipeline;
         }
@@ -25572,6 +25588,11 @@ impl Exec {
                                     span = self::span(base, size);
                                 }
                             }
+                        }
+                        // (A written binding bound to guest memory itself: its stores clear the
+                        // zero-known bits of its pages before the next zero store over them.)
+                        if span.is_some() && found.tr.plan.resources[i].written {
+                            super::zk::gpu_wrote(base, size);
                         }
                         BindClock::mark(&mut clk, 6);
                         if super::tune::race_checks() && size > 0 && snap.is_none() && mirrored.is_none() && (home.is_some() || span.is_some()) {
