@@ -395,6 +395,12 @@ impl RetryKey {
     }
 }
 
+/// Whether a dispatch's in-place preparation refuses whatever happens to the bytes and
+/// ownership of its images: a view whose words alone have no in-place form.
+fn impossible_layout(inputs: &DispatchInputs) -> bool {
+    inputs.info.plan.as_ref().is_ok_and(|plan| plan.impossible_image_layout(&inputs.images))
+}
+
 /// Per backend. Eviction costs an extra retry, never an extra refusal.
 #[derive(Default)]
 struct Retries(HashMap<RetryKey, u32>);
@@ -1216,6 +1222,14 @@ impl NativeBackend {
                                 let retry = if e.contains("shadowed by a written native shadow") {
                                     inputs.as_ref().and_then(RetryKey::from_inputs)
                                 } else { None };
+                                // A view whose layout alone can never be used in place (its words:
+                                // no plain form, a swizzle mode the host neither shares nor
+                                // implements), in a snapshot with every descriptor resolved: the
+                                // write-back changes image bytes and ownership, not these words, so
+                                // the in-place retry would refuse it too (MAIN 07:01: 2.7 refused
+                                // retries a flip, ~8 ms each, in the level).
+                                let layout_veto = retry.is_some() && !crate::watchdog::diag_off("layout-veto")
+                                    && inputs.as_ref().is_some_and(|i| impossible_layout(i));
                                 let item = self.table_dispatch(list, index, &writes_so_far(out), inputs);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
@@ -1254,6 +1268,11 @@ impl NativeBackend {
                                         SHADOWED_BASES.with(|s| s.borrow_mut().clear());
                                         time("dispatch: scalar offset veto before write-back", Duration::ZERO);
                                         return Err(format!("{e}; image table: {t}; in place: {pc:#x}: guest scalar buffer layout is unproved (unaligned or register offset)"));
+                                    }
+                                    Err(t) if layout_veto => {
+                                        SHADOWED_BASES.with(|s| s.borrow_mut().clear());
+                                        time("dispatch: layout veto before write-back", Duration::ZERO);
+                                        return Err(format!("{e}; image table: {t}; in place: a view's layout is never usable in place"));
                                     }
                                     // (Nor for a program the retry has refused every time so far.)
                                     Err(t) if e.contains("shadowed by a written native shadow")
@@ -2970,6 +2989,31 @@ mod access_tests {
         assert_eq!(writes(&image, false, None), None, "bound in place");
         assert_eq!(writes(&image, false, Some(vec![(0x8000, 64)])), Some(vec![(0x8000, 64)]));
         assert_eq!(writes(&res(ResKind::ImageTable, false, true), false, Some(vec![])), None);
+    }
+
+    /// MAIN 07:01: a view whose words alone have no in-place form refuses before the write-back;
+    /// a plain view, or one the host could own after it, still goes to the write-back.
+    #[test]
+    fn a_layout_with_no_in_place_form_is_refused_before_the_write_back() {
+        use rdna::reenc::{ComputeLaunch, ComputePlan, NativeGfx};
+        let words: &'static [u32] = Box::leak(Box::new([0xf080_0f08u32, 0x0040_0514, 0xbf81_0000]));
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx12 };
+        let plan = ComputePlan::new(words, launch).unwrap();
+        let slot = plan.resources().inst_res[&0].0;
+        let n = plan.resources().resources.len();
+        let info = Arc::new(PlanInfo { scalar_veto: None, id: 1, words: words.into(), plan: Ok(plan), bounded_buffers: vec![false; n],
+            indexed_buffers: vec![false; n], stray_writes: false, scalar_loads: None });
+        let inputs = |view: Option<[u32; 8]>| {
+            let mut images = vec![None; n];
+            images[slot] = view;
+            DispatchInputs { info: info.clone(), descriptors: vec![None; n], buffers: vec![None; n], samplers: vec![None; n], images }
+        };
+        let plain = [0x1234, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        let mut sw24 = plain;
+        sw24[3] |= 24 << 20;
+        assert!(impossible_layout(&inputs(Some(sw24))));
+        assert!(!impossible_layout(&inputs(Some(plain))));
+        assert!(!impossible_layout(&inputs(None)));
     }
 
     /// CODEX's review of 6783c1c1: a V#'s writer that finishes between the read and the test left the
