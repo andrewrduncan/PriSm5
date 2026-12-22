@@ -869,10 +869,13 @@ mod tests {
         assert_eq!(name.len(), 48);
         let (a, b) = (tsc(), tsc());
         assert!(b >= a);
-        let t0 = tsc();
+        // 1 GHz: against the host's clock over the same interval (a sleep may last much longer
+        // than asked on a busy machine, CI's).
+        let (t0, i0) = (tsc(), std::time::Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let ms = (tsc() - t0) as f64 / 1e6;
-        assert!((19.0..40.0).contains(&ms), "{ms} ms");
+        let (t1, wall) = (tsc(), i0.elapsed().as_secs_f64() * 1e3);
+        let ms = (t1 - t0) as f64 / 1e6;
+        assert!(ms >= 19.0 && (ms / wall - 1.0).abs() < 0.05, "{ms} ms counted, {wall} ms passed");
     }
 }
 
