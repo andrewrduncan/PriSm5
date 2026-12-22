@@ -999,6 +999,19 @@ fn compare_op(f: u32) -> hal::CompareOp {
     }
 }
 
+fn cb_draws_watch() -> Option<u64> {
+    static W: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_CB_DRAWS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+}
+
+/// Draws skipped for a stencil test that never passes and nothing else they store.
+pub static NEVER_STENCIL_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+fn never_stencil_kept() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("DS_NEVER_STENCIL").is_ok_and(|v| v == "keep"))
+}
+
 /// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
 fn stencil_op(op: u32) -> hal::StencilOp {
     match op & 0xF {
@@ -4142,6 +4155,17 @@ impl Exec {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;
                         }
+                        // Diagnosis (`DS_CB_DRAWS=<hex base>`): each program pair drawing to
+                        // that colour target, once, with its draw's size.
+                        if let Some(w) = cb_draws_watch().filter(|&w| w == s.base) {
+                            static SEEN: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+                            let key = (vs.addr, ps.as_ref().map_or(0, |p| p.addr));
+                            let mut g = SEEN.lock();
+                            if g.len() < 400 && !g.contains(&key) {
+                                g.push(key);
+                                crate::info!("cb draws {w:#x}: vs {:#x} ps {:#x} count {} instances {} depth_ctl {:#x}", key.0, key.1, a.count, a.instances, reg(0x28800));
+                            }
+                        }
                         colors[i as usize] = Some(t);
                         color_metas[i as usize] = (s.meta, s.clear);
                         if s.cmask {
@@ -4217,6 +4241,24 @@ impl Exec {
                 }
                 lap.mark(6);
                 let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.as_ref().is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
+                // A stencil test that never passes, on both faces, with nothing it stores: the
+                // draw has no effect (`DS_NEVER_STENCIL=keep`: drawn as before, for A/B).
+                // Madden 27's interface draws its masks' shapes so (stencil_ctl 0x3003, write
+                // mask 0) between the ones that write them.
+                // (Metal only for now: Vulkan keeps drawing them, unchanged.)
+                let never = cfg!(gpu_metal)
+                    && s_test
+                    && dctl & (7 << 8) == 0
+                    && (dctl & (1 << 7) == 0 || dctl & (7 << 20) == 0)
+                    && !s_write
+                    && !clear_z
+                    && !clear_s
+                    && !mem_writes
+                    && !never_stencil_kept();
+                if never {
+                    NEVER_STENCIL_SKIPS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
                 if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
                     #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: no writable attachments", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
