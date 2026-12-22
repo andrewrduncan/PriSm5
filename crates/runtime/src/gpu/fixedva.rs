@@ -333,7 +333,8 @@ mod tests {
     const DEVICE: &str = "AMD Radeon 8060S Graphics (RADV STRIX_HALO) / driver 6802004 / af8e72e870b804eed3004620025917c1";
     const A: rdna::translate::FixedAddresses = rdna::translate::FixedAddresses { zero: 0xffff_bfff_ffbc_0000, table: 0xffff_bfea_f300_0000, mirror: 0xffff_ffea_ffa0_0000 };
     // (A memory token of 0 is legitimate: the mirror's, on RADV.)
-    const TOKENS: [Opaque; 3] = [(0xffff_bfff_ffbc_0000, 0xffff_bfff_ffbc_0000), (0xffff_bfea_f300_0000, 0xffff_bfea_f300_0000), (0, 0xffff_ffea_ffa0_0000)];
+    // (Tokens apart from the addresses, so that one taken for the other fails, STEWARD 2026-12-22.)
+    const TOKENS: [Opaque; 3] = [(0x1111_0000, 0x2222_0000), (0x3333_0000, 0x4444_0000), (0, 0x5555_0000)];
 
     #[test]
     fn a_preparation_takes_only_a_whole_record_of_this_device_and_tokens() {
@@ -354,8 +355,8 @@ mod tests {
         assert!(restore_from(Some(&kept), Some(&rec.replace("table ffffbfeaf3000000\n", "")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace("zero ffffbfffffbc0000", "zero x")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace("mirror ffffffeaffa00000", "mirror 0")), DEVICE).is_err());
-        assert!(restore_from(Some(&kept), Some(&rec.replace(" 0/ffffffeaffa00000", " /ffffffeaffa00000")), DEVICE).is_err());
-        assert!(restore_from(Some(&kept.replace("0 ffffffeaffa00000", "ffffffeaffa00000")), Some(&rec), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace(" 0/55550000", " /55550000")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept.replace("0 55550000", "55550000")), Some(&rec), DEVICE).is_err());
         // A field twice, even with the same value, or a sixth line.
         assert!(restore_from(Some(&kept), Some(&format!("{rec}zero ffffbfffffbc0000\n")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace("table ffffbfeaf3000000", "zero ffffbfffffbc0000")), DEVICE).is_err());
