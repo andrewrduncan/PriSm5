@@ -118,8 +118,9 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     let mut options = sh::Options::load(&paths);
     let mut game = None::<PathBuf>;
     let mut before_play = false;
+    let mut wait_all = false;
     let usage = || {
-        eprintln!("usage: prism5-os --prepare <game folder, .zar or .pkg> [--threads N] [--tour] [--before-play]");
+        eprintln!("usage: prism5-os --prepare <game folder, .zar or .pkg> [--threads N] [--tour] [--before-play [--wait-all]]");
         ExitCode::from(2)
     };
     while let Some(a) = args.next() {
@@ -132,6 +133,9 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
             // (What Play does first: only when the sessions met shaders no preparation made, only
             // those, threads capped by free memory too, two minutes at most.)
             "--before-play" => before_play = true,
+            // (With --before-play: no two-minute cap, all of it prepared; what Play's card does
+            // when the player chooses Keep preparing. For measured pairs, MAIN 2026-12-22.)
+            "--wait-all" => wait_all = true,
             s if s.starts_with("--") => return usage(),
             _ if game.is_none() => game = Some(PathBuf::from(a)),
             _ => return usage(),
@@ -184,7 +188,7 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
             break end;
         }
         if before_play {
-            if job.started.elapsed() >= std::time::Duration::from_secs(120) && !job.stopping() {
+            if !wait_all && job.started.elapsed() >= std::time::Duration::from_secs(120) && !job.stopping() {
                 println!("Two minutes: stopping, as Play does.");
                 job.stop(&game_paths);
             }

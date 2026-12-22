@@ -31,6 +31,10 @@ pub(crate) struct Game {
     pub(crate) addons: bool,
 }
 
+/// How long the card asks, at a preparation's two minutes before Play, before it plays
+/// (`App::prepare_then_play`).
+const ASK_FOR: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Home,
@@ -238,6 +242,12 @@ pub struct App {
     pub(crate) prepare_for_play: bool,
     /// A start waiting for that preparation (`safe`), and one that has had its check.
     pub(crate) play_after_prepare: Option<(bool, Instant)>,
+    /// The two minutes of a preparation before Play passed with programs left (MAIN 2026-12-22,
+    /// Wolverine's first preparation stopped at 80%): since when the card asks whether to keep
+    /// preparing; with no answer it plays, as the cap did. `prepare_keep`: the player chose to
+    /// wait for all of them.
+    pub(crate) prepare_asked: Option<Instant>,
+    pub(crate) prepare_keep: bool,
     pub(crate) play_checked: bool,
     pub(crate) sh_options: setup_core::shaders::Options,
     pub(crate) last_prepare: Option<setup_core::shaders::LastRun>,
@@ -314,6 +324,8 @@ impl App {
             prepare: None,
             prepare_for_play: false,
             play_after_prepare: None,
+            prepare_asked: None,
+            prepare_keep: false,
             play_checked: false,
             sh_options,
             last_prepare,
@@ -733,7 +745,10 @@ impl App {
                 }
             }
             Screen::PreparingToPlay => {
-                if matches!(a, Action::Back | Action::Options | Action::Menu | Action::Accept) {
+                // (Asked at the two minutes: Cross keeps preparing to the end, anything else plays now.)
+                if a == Action::Accept && self.prepare_asked.is_some() && !self.prepare_keep {
+                    self.prepare_keep = true;
+                } else if matches!(a, Action::Back | Action::Options | Action::Menu | Action::Accept) {
                     if let Some(p) = self.prepare.as_mut() {
                         p.job.stop(&p.paths);
                     }
@@ -1202,14 +1217,25 @@ impl App {
         let stopping = j.job.stopping();
         // (Programs, the count the player sees, not the code words the time left is measured by.)
         let (done, total) = j.progress.as_ref().map_or((0, 0), |g| (g.done, g.all));
+        let asked = self.prepare_asked.filter(|_| !self.prepare_keep && !stopping);
         let what = match &j.progress {
             _ if stopping => "Skipping… (the game starts next)".to_string(),
+            Some(g) if asked.is_some() => format!(
+                "Two minutes passed with {} programs left{}. Keep preparing, or play now (in {} s)",
+                g.all.saturating_sub(g.done),
+                j.eta.left().map_or(String::new(), |t| format!(", about {} more", setup_core::shaders::duration_text(t))),
+                ASK_FOR.saturating_sub(asked.map_or(Duration::ZERO, |t| t.elapsed())).as_secs()
+            ),
             Some(g) => format!("{}{}", setup_core::shaders::stage_text(&g.stage), j.eta.left().map_or(String::new(), |t| format!(", about {} left", setup_core::shaders::duration_text(t)))),
             None => "Starting…".to_string(),
         };
         let title = format!("Preparing shaders for {}", j.title);
         let amount = |frac: f32| format!("{done} of {total} programs   ·   {:.0}%", frac * 100.0);
-        if progress_card_with(ui, p, r, s, &title, &what, done, total, &amount, "Skip", stopping) {
+        let button = if asked.is_some() { "Play now" } else { "Skip" };
+        if asked.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        if progress_card_with(ui, p, r, s, &title, &what, done, total, &amount, button, stopping) {
             j.job.stop(&j.paths);
         }
     }
@@ -1219,11 +1245,20 @@ impl App {
     /// the card, and a hung compile never holds the start). A preparation that cannot begin
     /// starts the game at once.
     fn prepare_then_play(&mut self, ctx: &egui::Context) {
+        if self.prepare.is_none() {
+            self.prepare_asked = None;
+            self.prepare_keep = false;
+        }
         const CAP: Duration = Duration::from_secs(120);
         const SKIP_GRACE: Duration = Duration::from_secs(5);
         if let Some(p) = self.prepare.as_mut().filter(|_| self.prepare_for_play) {
-            if p.job.started.elapsed() >= CAP {
-                p.job.stop(&p.paths);
+            // (At the cap the player is asked; without an answer in ASK_FOR it plays, the cap's
+            // end as before. Kept on, a stuck compile is still ended by the runtime's own watchdog.)
+            if p.job.started.elapsed() >= CAP && !self.prepare_keep {
+                let asked = *self.prepare_asked.get_or_insert_with(Instant::now);
+                if asked.elapsed() >= ASK_FOR {
+                    p.job.stop(&p.paths);
+                }
             }
             p.job.enforce_stop(SKIP_GRACE);
             return;
@@ -1262,6 +1297,7 @@ impl App {
             Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
+            Screen::PreparingToPlay if self.prepare_asked.is_some() && !self.prepare_keep => &[(Glyph::Cross, "Keep preparing"), (Glyph::Circle, "Play now")],
             Screen::PreparingToPlay => &[(Glyph::Circle, "Skip")],
             Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
