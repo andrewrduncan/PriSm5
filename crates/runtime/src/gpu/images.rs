@@ -2029,6 +2029,29 @@ fn is_compressed(f: hal::Format) -> bool {
 
 /// Two formats can view the same image (MUTABLE_FORMAT): same texel size,
 /// both color, both compressed or both not.
+/// Whether block formats `a` and `b` are the same blocks read as sRGB by one and as UNORM by
+/// the other (a view of one's image in the other's format reads what the other would hold).
+fn srgb_twins(a: hal::Format, b: hal::Format) -> bool {
+    use hal::Format as F;
+    let pair = |x: F, y: F| (a == x && b == y) || (a == y && b == x);
+    pair(F::BC1_RGBA_SRGB_BLOCK, F::BC1_RGBA_UNORM_BLOCK) || pair(F::BC2_SRGB_BLOCK, F::BC2_UNORM_BLOCK) || pair(F::BC3_SRGB_BLOCK, F::BC3_UNORM_BLOCK) || pair(F::BC7_SRGB_BLOCK, F::BC7_UNORM_BLOCK)
+}
+
+#[cfg(test)]
+mod srgb_twin_tests {
+    use super::srgb_twins;
+    use crate::gpu::hal::Format as F;
+    #[test]
+    fn same_blocks_other_encoding_only() {
+        assert!(srgb_twins(F::BC3_SRGB_BLOCK, F::BC3_UNORM_BLOCK));
+        assert!(srgb_twins(F::BC1_RGBA_UNORM_BLOCK, F::BC1_RGBA_SRGB_BLOCK));
+        assert!(srgb_twins(F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK));
+        assert!(!srgb_twins(F::BC3_UNORM_BLOCK, F::BC3_UNORM_BLOCK));
+        assert!(!srgb_twins(F::BC3_SRGB_BLOCK, F::BC2_UNORM_BLOCK));
+        assert!(!srgb_twins(F::BC5_UNORM_BLOCK, F::BC5_SNORM_BLOCK));
+    }
+}
+
 fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
     a == b || (texel_bytes(a) != 0 && texel_bytes(a) == texel_bytes(b) && !is_depth(a) && !is_depth(b) && is_compressed(a) == is_compressed(b))
 }
@@ -9515,6 +9538,21 @@ impl Images {
     /// not counted yet) a view whose blocks are all in its texture becomes one: the title's memory
     /// is the same for both, so its stores need no copy from then on. (A pool of 130 MB was copied
     /// whole for each page streamed into it: ~1 ms of GPU time a frame.)
+    /// The texture a block view is placed in (`placed`) that block texture `k` is the sRGB or
+    /// UNORM twin of: the same address, size, levels and layers, its blocks read in the other
+    /// encoding. `k` is read through a view of that texture in its own format, and takes no
+    /// block copies from it (GR's 11440x11440 BC3 atlas: its UNORM texture copied the placed
+    /// sRGB one's 131 MB each time the view was written, 554 times in a three-minute run).
+    fn twin_of(&self, k: &ImageKey) -> Option<(ImageKey, hal::Image)> {
+        if self.placed.is_empty() || !is_compressed(k.format) || k.ty3d {
+            return None;
+        }
+        self.placed
+            .values()
+            .find(|(p, img)| p.base == k.base && p != k && srgb_twins(p.format, k.format) && p.width == k.width && p.height == k.height && p.levels == k.levels && p.layers == k.layers && !p.ty3d && p.cube == k.cube && self.map.get(p).is_some_and(|d| d.image == *img))
+            .copied()
+    }
+
     fn place_of(&mut self, k: &ImageKey, storage: bool) -> Option<(ImageKey, hal::Image)> {
         if let Some(&p) = self.placed.get(k) {
             if self.map.get(&p.0).is_some_and(|d| d.image == p.1) {
@@ -9748,6 +9786,10 @@ impl Images {
                 continue;
             }
             if !self.gpu_bases.contains(&k.base) {
+                continue;
+            }
+            // (Read through its placed twin: `twin_of`.)
+            if self.twin_of(k).is_some() {
                 continue;
             }
             let Some(dst) = self.map.get(k) else { continue };
@@ -13339,6 +13381,7 @@ impl Images {
         }
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
+        let place = place.or_else(|| if storage { None } else { self.twin_of(&key) });
         if storage && self.newer_depth(&key).is_some() {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
