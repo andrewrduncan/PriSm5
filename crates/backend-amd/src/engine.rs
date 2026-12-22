@@ -38,6 +38,7 @@ mod movie;
 mod submitted_wait;
 mod host_images;
 mod native_table;
+pub(crate) use native_table::reuse_enabled;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
@@ -165,6 +166,45 @@ struct PlanInfo {
     /// It may write memory through something the analysis ties to no resource (`stray_write`).
     stray_writes: bool,
     scalar_loads: Option<Vec<ScalarLoad>>,
+}
+
+/// Prepared from current guest words for one dispatch only. The in-place
+/// attempt and its immediate table fallback consume the same resource indices.
+/// Never retained across a write-back, another dispatch, or a classification.
+struct DispatchInputs {
+    info: Arc<PlanInfo>,
+    descriptors: Vec<Option<Vec<u32>>>,
+    buffers: Vec<Option<[u32; 4]>>,
+    samplers: Vec<Option<[u32; 4]>>,
+    images: Vec<Option<[u32; 8]>>,
+}
+
+impl DispatchInputs {
+    fn decode(info: Arc<PlanInfo>, descriptors: Vec<Option<Vec<u32>>>) -> Result<Self, String> {
+        let resources = &info.plan.as_ref().map_err(Clone::clone)?.resources().resources;
+        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
+        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
+            let Some(d) = d else { continue };
+            match r.kind {
+                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
+                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
+                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
+                _ => {}
+            }
+        }
+        Ok(Self { info, descriptors, buffers, samplers, images })
+    }
+
+    fn for_table(saved: Option<Self>, code: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, user: &[u32]) -> Result<Self, String> {
+        if let Some(inputs) = saved {
+            return Ok(inputs);
+        }
+        // An early refusal can precede descriptor capture.
+        let info = plan_for(code, host, launch)?;
+        let plan = info.plan.as_ref().map_err(Clone::clone)?;
+        let (raw, _, _) = descriptor_snapshot(host, &plan.resources().resources, info.scalar_loads.as_deref(), user, launch.code_base, &mut None)?;
+        Self::decode(info, raw)
+    }
 }
 
 struct Placed {
@@ -601,7 +641,7 @@ impl NativeBackend {
     }
 
     /// The host program for the dispatch, placed in executable memory.
-    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32], before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u64), String> {
+    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32], before_read: &mut Option<&mut DescriptorRead<'_>>, saved: &mut Option<DispatchInputs>) -> Result<(Arc<Placed>, u64), String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = Instant::now();
@@ -637,16 +677,8 @@ impl NativeBackend {
         } else {
             access.reads = None;
         }
-        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
-            let Some(d) = d else { continue };
-            match r.kind {
-                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
-                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
-                _ => {}
-            }
-        }
+        let DispatchInputs { buffers, samplers, images, descriptors, .. } =
+            &*saved.insert(DispatchInputs::decode(info.clone(), descriptors)?);
         // A view whose bytes are newest in a written native shadow reads that shadow (the image
         // table path), before any cached in-place program is reused.
         if let Some(i) = images.iter().position(|w| w.as_ref().is_some_and(|w| reenc::shadowed(reenc::tsharp_base(w)))) {
@@ -657,12 +689,12 @@ impl NativeBackend {
         if host == NativeGfx::Gfx11 && reenc::native_owned() {
             // Hang guard D4 (R2 20:04): a passed-through T# touches its whole host-computed extent;
             // it joins the node's reads, which the standalone loop checks against the live VM.
-            let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
+            let extents = texture_extents(images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
             if let Some(reads) = &mut access.reads {
                 reads.extend(extents);
             }
         }
-        let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        let snapshot = DescriptorSnapshots { buffers, samplers, images, ..Default::default() };
         time("program: access+extents", t_rest.elapsed());
         let t_class = Instant::now();
         let class = reenc::descriptor_class(plan, &snapshot).map_err(|e| e.0);
@@ -676,7 +708,7 @@ impl NativeBackend {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
                 if (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
-                    audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
+                    audit_unknown_access(&mut code, info.id, resources, descriptors, &info.bounded_buffers, scalar_unknown);
                 }
                 return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
@@ -693,7 +725,7 @@ impl NativeBackend {
         code.stats[4] += t_new.elapsed().as_micros() as u64;
         code.programs.insert(key, placed.clone());
         if placed.is_ok() && (access.reads.is_none() || access.writes.is_none()) && audit_programs() {
-            audit_unknown_access(&mut code, info.id, resources, &descriptors, &info.bounded_buffers, scalar_unknown);
+            audit_unknown_access(&mut code, info.id, resources, descriptors, &info.bounded_buffers, scalar_unknown);
         }
         drop(code);
         let (va, vgprs) = placed?;
@@ -902,7 +934,8 @@ impl NativeBackend {
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
                         let t0 = Instant::now();
-                        let first = self.dispatch_program(list, index, &mut None);
+                        let mut inputs = None;
+                        let first = self.dispatch_program_with_inputs(list, index, &mut None, &mut inputs);
                         time(if first.is_ok() { "dispatch: program" } else { "dispatch: program refused" }, t0.elapsed());
                         match first {
                             Ok(p) => p,
@@ -910,7 +943,7 @@ impl NativeBackend {
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
                                 let t0 = Instant::now();
-                                let item = self.table_dispatch(list, index, &writes_so_far(out));
+                                let item = self.table_dispatch(list, index, &writes_so_far(out), inputs);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
                                     Ok((item, table_access, writes)) => {
@@ -1012,6 +1045,10 @@ impl NativeBackend {
 
     /// The placed program of dispatch `index` of `list` and its launch registers.
     fn dispatch_program(&self, list: &WorkList, index: usize, before_read: &mut Option<&mut DescriptorRead<'_>>) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>, u64), String> {
+        self.dispatch_program_with_inputs(list, index, before_read, &mut None)
+    }
+
+    fn dispatch_program_with_inputs(&self, list: &WorkList, index: usize, before_read: &mut Option<&mut DescriptorRead<'_>>, saved: &mut Option<DispatchInputs>) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>, u64), String> {
         let work = &list.work()[index];
         let at = work.node.source.address;
         let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return Err(format!("{at:#x}: not a dispatch")) };
@@ -1035,7 +1072,7 @@ impl NativeBackend {
         let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
         let n_user = ((rsrc2 >> 1) & 31) as usize;
         let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
-        let (p, id) = self.program(code_base, rsrc1, rsrc2, wave, &user, before_read).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+        let (p, id) = self.program(code_base, rsrc1, rsrc2, wave, &user, before_read, saved).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
         Ok((p, rsrc1, rsrc2, wave, user, id))
     }
 
@@ -1858,6 +1895,7 @@ impl Backend for NativeBackend {
     }
 
     fn mapped(&self, ev: &MapEvent<'_>) {
+        native_table::mapping_changed();
         let Some((b, off)) = ev.backing else { return };
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
@@ -1868,6 +1906,7 @@ impl Backend for NativeBackend {
     }
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) {
+        native_table::mapping_changed();
         let mut labels = self.submitted_labels.lock().unwrap();
         labels.invalidate();
         let r = ev.mapping.range;
@@ -1924,7 +1963,11 @@ impl Backend for NativeBackend {
         movie::sample(playing, flip, us);
     }
 
-    fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
+    fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {
+        native_table::end_view_epoch();
+    }
+
+    fn cpu_visibility_boundary(&self) { native_table::end_view_epoch(); }
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
         self.try_submit(q, &list).unwrap_or_else(|e| self.refuse(&e))
@@ -2189,6 +2232,45 @@ mod tests {
         a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
         a.end();
         a.words()
+    }
+
+    #[test]
+    fn table_fallback_keeps_this_dispatch_snapshot_only() {
+        let host = PlanHost(Mutex::new(buffer_code().into()));
+        let cache = Mutex::new(Code::default());
+        let first = [0x1000, 0, 64, 7, 0x2000, 0, 32, 9];
+        let next = [0x3000, 0, 64, 7, 0x4000, 0, 32, 9];
+        let inputs = DispatchInputs::for_table(None, &cache, &host, launch(), &first).unwrap();
+        let id = inputs.info.id;
+        let saved = DispatchInputs::for_table(Some(inputs), &cache, &host, launch(), &next).unwrap();
+        assert_eq!(saved.info.id, id);
+        assert_eq!(saved.buffers[0], Some([0x1000, 0, 64, 7]));
+        assert_eq!(saved.buffers[1], Some([0x2000, 0, 32, 9]));
+        let fresh = DispatchInputs::for_table(None, &cache, &host, launch(), &next).unwrap();
+        assert_eq!(fresh.buffers[0], Some([0x3000, 0, 64, 7]));
+        assert_eq!(fresh.buffers[1], Some([0x4000, 0, 32, 9]));
+    }
+
+    /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes
+    /// must not stand for the placed one's (CODEX's review of the Load fix).
+    #[test]
+    fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
+        use rdna::asm::{Asm, Src::I};
+        let launch = launch();
+        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let host = PlanHost(Mutex::new(a.words().into()));
+        let cache = Mutex::new(Code::default());
+        let writer = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
+        let mut a = Asm::new();
+        a.end();
+        *host.0.lock().unwrap() = a.words().into();
+        let reader = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_none());
+        assert!(cache.lock().unwrap().same_plan(&key, reader.id).is_some());
     }
 
     #[test]
@@ -2477,28 +2559,6 @@ mod access_tests {
         assert_eq!(uses(I(0), true, true), [true], "the check covers a VGPR offset");
         assert_eq!(uses(I(0), true, false), [false], "no index");
         assert_eq!(uses(S(5), false, true), [false], "a run-time SOFFSET is outside the check");
-    }
-
-    /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes
-    /// must not stand for the placed one's (CODEX's review of the Load fix).
-    #[test]
-    fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
-        use rdna::asm::{Asm, Src::I};
-        let launch = super::tests::launch();
-        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
-        let mut a = Asm::new();
-        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
-        a.end();
-        let host = super::tests::PlanHost(Mutex::new(a.words().into()));
-        let cache = Mutex::new(Code::default());
-        let writer = plan_for(&cache, &host, launch).unwrap();
-        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
-        let mut a = Asm::new();
-        a.end();
-        *host.0.lock().unwrap() = a.words().into();
-        let reader = plan_for(&cache, &host, launch).unwrap();
-        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_none());
-        assert!(cache.lock().unwrap().same_plan(&key, reader.id).is_some());
     }
 
     #[test]

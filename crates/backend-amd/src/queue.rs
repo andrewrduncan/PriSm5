@@ -446,7 +446,36 @@ pub fn wait_any(dev: &Device, points: &[(u32, u64)], timeout: Duration) -> Resul
     }
 }
 
+/// Private queues have no guest retirement ticket to keep their borrowed
+/// resources live. Only confirmed completion permits returning to the caller.
+fn private_completion(wait: impl FnOnce(Duration) -> Result<bool, QueueError>) -> bool {
+    matches!(wait(Duration::from_secs(3)), Ok(true))
+}
+
+#[test]
+fn private_completion_has_one_deadline_and_requires_success() {
+    for (result, expected) in [
+        (Ok(true), true),
+        (Ok(false), false),
+        (Err(QueueError::Lost { guilty: true, vram_lost: false }), false),
+        (Err(QueueError::Submit("wait failed".into())), false),
+    ] {
+        assert_eq!(private_completion(|timeout| {
+            assert_eq!(timeout, Duration::from_secs(3));
+            result
+        }), expected);
+    }
+}
+
 impl Queue {
+    /// For private submissions borrowing caller-owned mappings and buffers.
+    /// Unlike guest queues, even a failed ticket must never count as success.
+    pub(crate) fn wait_private(&self, seq: u64) {
+        if self.failed(seq) || !private_completion(|timeout| self.wait(seq, timeout)) {
+            self.watch.fatal_wait();
+        }
+    }
+
     pub fn handle(&self) -> QueueHandle {
         QueueHandle { dev: self.dev.clone(), ctx: self.ctx, syncobj: self.syncobj }
     }
