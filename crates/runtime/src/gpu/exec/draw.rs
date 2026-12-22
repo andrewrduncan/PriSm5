@@ -4091,6 +4091,9 @@ impl Exec {
                 }
                 if pending {
                     super::RESOLVE_SITE.with(|s| s.set("draw"));
+                    if super::profiling() {
+                        super::RESOLVE_FOR.with(|s| *s.borrow_mut() = format!("draw vs {:#x} ps {ps_addr:#x}", vs.addr));
+                    }
                     self.resolve_fast_clears(&used);
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);

@@ -6391,6 +6391,80 @@ pub(super) struct GpuReload {
     unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
     /// With that: how its rows are stored into it by a shader (`rdna::kernels::rows_to_image`).
     store: Option<RowsStore>,
+    /// For the profile (`gate_probe`); empty without it.
+    what: String,
+}
+
+/// Reloads behind a gate the profile follows at once (`gate_probe`).
+const GATE_PROBES: usize = 4096;
+/// A followed gate: the sum it compared with, what is reloaded and for whom.
+type GateProbe = Option<(u32, String)>;
+struct GateProbes {
+    buf: hal::Buffer,
+    words: *const std::sync::atomic::AtomicU32,
+    at: usize,
+    open: Vec<GateProbe>,
+    /// By image and user: [gates found closed, found open].
+    seen: std::collections::BTreeMap<String, [u64; 2]>,
+}
+unsafe impl Send for GateProbes {}
+
+impl GateProbes {
+    /// Takes slot `i`'s answer, if the GPU has given one.
+    fn take(&mut self, i: usize) {
+        let now = unsafe { &*self.words.add(i) }.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((sum, _)) = &self.open[i] {
+            if now != gate_unanswered(*sum) {
+                let (sum, what) = self.open[i].take().unwrap();
+                self.seen.entry(what).or_default()[usize::from(now != sum)] += 1;
+            }
+        }
+    }
+}
+
+/// What a followed gate's word holds before the GPU writes the counters' sum there. (Not the sum
+/// itself, and far from what a sum grows to while it is followed.)
+fn gate_unanswered(sum: u32) -> u32 {
+    !sum
+}
+
+static GATE_PROBE: parking_lot::Mutex<Option<GateProbes>> = parking_lot::Mutex::new(None);
+
+/// `DS_PROFILE_GPU=1`: the sum gate `gb` compared is copied out, for `gates_line` to say how many
+/// reloads really stored something.
+fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, sum: u32, what: &str) {
+    if what.is_empty() {
+        return;
+    }
+    let mut g = GATE_PROBE.lock();
+    if g.is_none() {
+        let Ok((buf, _, ptr)) = hal::host_buffer(4 * GATE_PROBES as u64, hal::BufUsage::TRANSFER_DST) else { return };
+        *g = Some(GateProbes { buf, words: ptr as *const _, at: 0, open: vec![None; GATE_PROBES], seen: Default::default() });
+    }
+    let Some(p) = g.as_mut() else { return };
+    let i = p.at % GATE_PROBES;
+    p.take(i);
+    p.at += 1;
+    unsafe { &*p.words.add(i) }.store(gate_unanswered(sum), std::sync::atomic::Ordering::Release);
+    p.open[i] = Some((sum, what.to_string()));
+    let c = hal::Cmd::raw(cmd);
+    let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
+    c.barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[m], &[]);
+    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: 4 * rdna::kernels::GATE_SUM_AT as u64, dst_offset: 4 * i as u64, size: 4 }]);
+}
+
+/// The gated reloads by image and user, those that stored something first.
+fn gates_line() -> String {
+    let mut g = GATE_PROBE.lock();
+    let Some(p) = g.as_mut() else { return String::new() };
+    for i in 0..GATE_PROBES {
+        p.take(i);
+    }
+    let mut v: Vec<_> = p.seen.iter().collect();
+    v.sort_by_key(|(_, c)| std::cmp::Reverse((c[1], c[0])));
+    let total = v.iter().fold([0; 2], |a, (_, c)| [a[0] + c[0], a[1] + c[1]]);
+    let list: String = v.iter().take(40).map(|(k, c)| format!("      {} stored, {} left out: {k}\n", c[1], c[0])).collect();
+    format!("    reloads asked of the GPU: {} stored, {} left out (no page written)\n{list}", total[1], total[0])
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -6483,6 +6557,7 @@ impl GpuReload {
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE | hal::Access::MEMORY_READ);
             c.barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[m], &[]);
         }
+        gate_probe(cmd, gb, sum, &self.what);
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 
@@ -11425,7 +11500,13 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store });
+            let what = if unless_unwritten.is_some() && super::exec::profiling() {
+                let by = OVERWRITE_BY.lock().get(&k.base).copied().unwrap_or_default();
+                super::exec::RESOLVE_FOR.with(|s| format!("{:#x} {}x{} {:?}, write {:#x}+{:#x}, for {}", k.base, k.width, k.height, k.format, by.0, by.1, s.borrow()))
+            } else {
+                String::new()
+            };
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, what });
         }
         Some(out)
     }
@@ -13617,7 +13698,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &gates_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

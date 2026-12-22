@@ -7040,6 +7040,9 @@ thread_local! {
     static CLEAR_VIA: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
     /// Diagnosis: the caller of the coming `resolve_fast_clears` (a draw or a dispatch).
     pub(crate) static RESOLVE_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
+    /// Diagnosis (`profiling`): the dispatch the coming reloads are for, with its groups and its
+    /// images (`r` read, `w` stored to); empty for draws.
+    pub(crate) static RESOLVE_FOR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The binding that sent a stage's bindings under the image cache's lock (`Exec::bind_stage`):
@@ -9624,7 +9627,13 @@ const OP_FE2_SCATTERS: usize = 12;
 /// GPU-performed CP writes of labels a command processor of ours waits on
 /// (`cp::cp_waited`; `seg_stamps` names their segments apart).
 const OP_CP_WRITES_WAITED: usize = 13;
-const OPS: usize = 14;
+/// Overwritten images reloaded in the batch (`Exec::reload_on_gpu`), blocks copied into compressed
+/// textures (`sync_block_textures`), depth planes copied (`copy_depth_planes`): `seg_stamps` names
+/// their segments, which read as "barriers only" before.
+const OP_IMAGE_RELOADS: usize = 14;
+const OP_BLOCK_COPIES: usize = 15;
+const OP_DEPTH_COPIES: usize = 16;
+const OPS: usize = 17;
 
 fn ops_line(ops: &[u64; OPS]) -> String {
     let kib = |b: u64| b.div_ceil(1024);
@@ -9652,6 +9661,11 @@ fn ops_line(ops: &[u64; OPS]) -> String {
     }
     if ops[OP_FAST_CLEARS] > 0 {
         parts.push(format!("{} fast clears", ops[OP_FAST_CLEARS]));
+    }
+    for (op, what) in [(OP_IMAGE_RELOADS, "image reloads"), (OP_BLOCK_COPIES, "block copies"), (OP_DEPTH_COPIES, "depth copies")] {
+        if ops[op] > 0 {
+            parts.push(format!("{} {what}", ops[op]));
+        }
     }
     if parts.is_empty() {
         "no other operations".to_string()
@@ -12669,7 +12683,10 @@ static WB_SIZES: Mutex<([[u64; 4]; 7], [f64; 9])> = Mutex::new(([[0; 4]; 7], [0.
 
 /// What a segment without commands recorded (its operation counts' change).
 fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
-    const KINDS: [(usize, &str); 10] = [
+    const KINDS: [(usize, &str); 13] = [
+        (OP_IMAGE_RELOADS, "image reloads"),
+        (OP_BLOCK_COPIES, "block copies"),
+        (OP_DEPTH_COPIES, "depth copies"),
         (OP_FE2_SCATTERS, "front end 2 write-backs"),
         (OP_MERGES, "shadow merges"),
         (OP_SHADOWS_IN, "shadow copies in"),
@@ -21042,6 +21059,9 @@ impl Exec {
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
+        if profiling() {
+            RESOLVE_FOR.with(|s| *s.borrow_mut() = format!("a clear the GPU decides, by {}", self.name));
+        }
         self.resolve_overwrites(&over);
         if self.stopped {
             return false;
@@ -21505,6 +21525,7 @@ impl Exec {
                 }
                 Err(_) => return false,
             }
+            self.ops[OP_IMAGE_RELOADS] += 1;
         }
         // Another queue's command processor uses the images as they are once their marks are gone:
         // what it submits then must follow this reload.
@@ -21632,6 +21653,7 @@ impl Exec {
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
+            self.ops[OP_BLOCK_COPIES] += 1;
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
@@ -21720,6 +21742,7 @@ impl Exec {
         let cmd = self.cmd();
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
+        self.ops[OP_DEPTH_COPIES] += copies.len() as u64;
         for d in copies {
             // (16-bit depth held as floats: the buffer's first third takes the unorm texels, the
             // rest the floats, and a dispatch converts between them.)
@@ -27623,6 +27646,14 @@ impl Exec {
         let hz = image_hazards(&[&p], &mut keys);
         if self.held_hit(&keys) || hz {
             RESOLVE_SITE.with(|s| s.set("dispatch"));
+            if profiling() {
+                let images: Vec<String> = p.resources.iter().enumerate().filter_map(|(i, r)| {
+                    let Resolved::Image(t) = r else { return None };
+                    let x = p.tr.plan.resources.get(i)?;
+                    Some(format!("{:#x}{}{}", t.base, if x.read || !x.written { "r" } else { "" }, if x.written { "w" } else { "" }))
+                }).collect();
+                RESOLVE_FOR.with(|s| *s.borrow_mut() = format!("cs {:#x} groups {groups:?} of {local:?} images {}", p.addr, images.join(" ")));
+            }
             self.resolve_fast_clears(&keys);
             self.resolve_overwrites(&keys);
             self.sync_block_textures(&keys);
