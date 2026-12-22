@@ -1075,17 +1075,11 @@ impl BringupBindings {
             state.set(CB0_BASE_HI + 4 * slot, &[(va >> 40) as u32 & 255]);
             state.set(0x28ec0 + 4 * slot, &[info]);
         }
-        // Shader exports remain live with a zero target mask, including
-        // depth-only draws and draws whose colour storage is quarantined.
+        let effective = self.target_mask & writable;
         state.set(0x28654, &[self.exports]);
-        state.set(0x28850, &[self.target_mask & writable, self.shader_mask]);
-        // A quarantined last attachment leaves no colour buffer. Match the
-        // no-attachment state without changing ROP3 or special resolve modes.
-        if disable_empty && writable == 0
-            && let Some(control) = state.regs.get_mut(&0x28858)
-            && *control & 0x70 == 0x10
-        {
-            *control &= !0x70;
+        state.set(0x28850, &[effective, self.shader_mask]);
+        if disable_empty && effective == 0 {
+            state.disable_empty_colour(true);
         }
     }
 }
@@ -1265,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_colour_control_only_changes_normal_mode_without_backing() {
+    fn empty_colour_disables_cb_and_export_format_on_both_generations() {
         let mut bindings = BringupBindings {
             colours: [None; 8], target_mask: 15, shader_mask: 15, exports: 4,
             instances: 1, index: None, indirect: None, param_exports: 0,
@@ -1282,14 +1276,24 @@ mod tests {
         assert_eq!(expected[&0x28854], 15);
         assert_eq!(expected[&0x28654], 4);
         assert_eq!(expected.insert(0x28858, 0xcc0000), Some(0xcc0010));
+        expected.insert(0x28654, 0);
         assert_eq!(bind(&bindings, 0xcc0010, true), expected);
-        for control in [0xcc0000, 0xcc0020, 0xcc0030] {
-            assert_eq!(bind(&bindings, control, true), bind(&bindings, control, false));
-        }
+        let mut gfx11 = State::default();
+        gfx11.set(0x28808, &[0xcc0010]);
+        gfx11.set(0x28714, &[4]);
+        gfx11.disable_empty_colour(false);
+        assert_eq!(gfx11.regs[&0x28808], expected[&0x28858]);
+        assert_eq!(gfx11.regs[&0x28714], expected[&0x28654]);
         bindings.colours[3] = Some(ColorTarget {
             va: 0x4000_0000, width: 64, height: 64, layout: ColorLayout::Linear,
         });
         // Slot 3 exists even though the target mask selects only slot 0.
+        let masked = bind(&bindings, 0xcc0010, true);
+        assert_eq!(masked[&0x28654], 0);
+        assert_eq!(masked[&0x28858], 0xcc0000);
+        bindings.target_mask = 0xf000;
+        bindings.shader_mask = 0xf000;
+        bindings.exports = 0x4000;
         assert_eq!(bind(&bindings, 0xcc0010, true), bind(&bindings, 0xcc0010, false));
     }
 

@@ -204,6 +204,14 @@ impl Report {
 }
 
 impl State {
+    // Apply after masking away unavailable targets. Preserve ROP3 and all
+    // unrelated fields while disabling colour routing for an empty draw.
+    pub(crate) fn disable_empty_colour(&mut self, gfx12: bool) {
+        let (control, format) = if gfx12 { (0x28858, 0x28654) } else { (0x28808, 0x28714) };
+        *self.regs.entry(control).or_default() &= !0x70;
+        self.set(format, &[0]);
+    }
+
     /// The host state of a guest register set (nonzero registers by byte address).
     pub fn from_guest(guest: impl IntoIterator<Item = (u32, u32)>) -> (Self, Report) {
         let mut s = State::default();

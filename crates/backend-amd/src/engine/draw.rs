@@ -495,6 +495,9 @@ impl NativeBackend {
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
         s.set(0x28238, &[effective]);
+        if effective == 0 {
+            s.disable_empty_colour(false);
+        }
         if let Some(t) = depth_target(&read) {
             s.depth(&t);
         }
