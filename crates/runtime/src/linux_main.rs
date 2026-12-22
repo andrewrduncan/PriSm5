@@ -19,6 +19,8 @@ fn shutdown(code: i32) -> ! {
     info!("{}", platform::sparse::status());
     hle::libs::savedata::flush_on_exit();
     gpu::shutdown();
+    // (The player's quit, or the game's own end: no compile under way counts as interrupted.)
+    platform::signals::end_compiles(0);
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     {
         gpu::backend::metal::log_status("exit");
@@ -57,6 +59,13 @@ fn pgo_write() {
 }
 
 fn fatal_exit(code: u32, why: &str) -> ! {
+    // (Our own decision to end: the compiles under way did nothing wrong.)
+    platform::signals::end_compiles(0);
+    fatal_end(code, why)
+}
+
+/// `fatal_exit` with the compiles under way left as interrupted.
+fn fatal_end(code: u32, why: &str) -> ! {
     error!("{why}; exit {code:#x}");
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     gpu::backend::metal::log_status("fatal exit");
@@ -431,6 +440,7 @@ fn run() -> Result<(), String> {
     info!("Linux shared renderer: offscreen={offscreen} headless={headless} load_only={load_only}");
     std::panic::set_hook(Box::new(|p| {
         eprintln!("FATAL Linux runtime panic: {p}\n{}", std::backtrace::Backtrace::force_capture());
+        platform::signals::end_compiles(0);
         // A panic in the fault service must not strand a faulting guest forever.
         unsafe { libc::_exit(101) };
     }));
@@ -970,7 +980,8 @@ pub fn hung(why:&str,code:i32)->!{
         if let Err(e) = platform::hang::dump(dir, why) { eprintln!("hang evidence: {e}"); }
     }
     gpu::pcache::clear_crash_suspects_keep_inflight();
-    fatal_exit(code as u32,why)
+    // (A compile that does not return is one way to hang: those under way count.)
+    fatal_end(code as u32,why)
 }
 
 #[cfg(test)]

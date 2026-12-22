@@ -7,7 +7,7 @@ use super::vm;
 mod report;
 #[path = "fault_report.rs"]
 mod fault_report;
-pub use report::{CompileNote, compiler_crash_file};
+pub use report::{CompileMarker, CompileNote, compiler_crash_file, end_compiles, inflight_slot, inflight_table};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
