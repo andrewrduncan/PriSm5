@@ -3607,6 +3607,18 @@ fn combined_room_short() -> bool {
     false
 }
 
+/// The first level of `key`'s texture any layer of which `readable` (address, bytes) finds whole in
+/// guest memory, laid out as `t` says; its level count when none is, 0 when the layout isn't known.
+fn first_level_mapped(key: &ImageKey, t: &Tsharp, readable: impl Fn(u64, u64) -> bool) -> u32 {
+    let Some(el) = elem_log2(t.format) else { return 0 };
+    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return 0 };
+    let mapped = |mip: u32| (0..key.layers.max(1)).any(|layer| {
+        let (s, n) = part_range(&lay, 1 << el, mip as usize, layer);
+        readable(t.base + s, n)
+    });
+    (0..key.levels).find(|&mip| mapped(mip)).unwrap_or(key.levels)
+}
+
 /// About how many of an image's `bytes` its levels before `first` hold (by their texels).
 fn level_share(width: u32, height: u32, levels: u32, first: u32, bytes: u64) -> u64 {
     let texels = |l: u32| (width >> l.min(31)).max(1) as u64 * (height >> l.min(31)).max(1) as u64;
@@ -3623,6 +3635,23 @@ fn the_first_levels_share_of_an_image_is_by_its_texels() {
     assert!((one as f64 / (1u64 << 20) as f64 - 0.75).abs() < 0.001, "{one}");
     assert_eq!(level_share(256, 256, 1, 1, 100), 100);
     assert_eq!(level_share(0, 0, 0, 3, 100), 100);
+}
+
+#[cfg(test)]
+#[test]
+fn a_streamed_textures_first_mapped_level_is_found() {
+    // (256x256 RGBA8 in 64 KiB blocks: the smaller levels lie before the larger ones.)
+    let t = Tsharp { base: 0x1000_0000, format: 56, width: 256, height: 256, depth: 1, sw_mode: 27, ty: 9, max_mip: 8, ..Tsharp::decode(&[0; 8]) };
+    let mut key = Images::key_of(&t).unwrap();
+    let lay = tiling::layout(27, 2, 256, 256, key.levels, false).unwrap();
+    let top = part_range(&lay, 4, 0, 0).0;
+    assert!(key.levels == 9 && top > 0, "the first level lies behind the others");
+    assert_eq!(first_level_mapped(&key, &t, |_, _| true), 0);
+    assert_eq!(first_level_mapped(&key, &t, |a, n| a + n <= t.base + top), 1);
+    assert_eq!(first_level_mapped(&key, &t, |_, _| false), 9);
+    // (An array whose second layer alone has its first level.)
+    key.layers = 2;
+    assert_eq!(first_level_mapped(&key, &t, |a, _| a >= t.base + lay.slice_size), 0);
 }
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
@@ -10870,6 +10899,9 @@ impl Images {
     /// earlier bindings count too, so it is what was never reached since the image was made.
     fn unreached_line(&self) -> String {
         let (mut lv, mut ly, mut n, mut m) = (0u64, 0u64, 0u64, 0u64);
+        // (Levels no layer of which is mapped in guest memory now: [bytes, textures, bytes of those
+        // no view reaches either].)
+        let mut bare = [0u64; 3];
         let mut most: Vec<(u64, String)> = Vec::new();
         for (k, i) in self.map.iter().filter(|(k, i)| !k.ty3d && !i.views.is_empty()) {
             let first = i.views.keys().map(|v| v.2.max((v.7 >> 8) >> 8)).min().unwrap_or(0);
@@ -10880,6 +10912,14 @@ impl Images {
             let layers = seen.iter().filter(|s| !**s).count() as u64;
             let a = if i.gpu_written { 0 } else { level_share(k.width, k.height, k.levels, first, i.bytes) };
             let b = (i.bytes - a) / seen.len() as u64 * layers;
+            if let Some(t) = i.layout.as_ref().filter(|_| !i.gpu_written && k.levels > 1) {
+                let mapped = first_level_mapped(k, t, |a, n| crate::mem::rg_page_readable(a, n) != Some(false));
+                if mapped > 0 {
+                    bare[0] += level_share(k.width, k.height, k.levels, mapped, i.bytes);
+                    bare[1] += 1;
+                    bare[2] += level_share(k.width, k.height, k.levels, mapped.min(first), i.bytes);
+                }
+            }
             (lv, ly, n, m) = (lv + a, ly + b, n + (a > 0) as u64, m + (b > 0) as u64);
             if a + b >= 8 << 20 {
                 most.push((a + b, format!("{} of {} MiB of {}x{}x{} {:?} at {:#x}, first level {first} of {}, {layers} layers", (a + b) >> 20, i.bytes >> 20, k.width, k.height, k.layers, k.format, k.base, k.levels)));
@@ -10888,7 +10928,7 @@ impl Images {
         most.sort_by(|x, y| y.0.cmp(&x.0));
         most.truncate(4);
         let most: Vec<String> = most.into_iter().map(|x| x.1).collect();
-        format!("    images' memory no view reaches: {} MiB in the first levels of {n} textures, {} MiB in layers of {m} arrays; the most: {}\n", lv >> 20, ly >> 20, most.join("; "))
+        format!("    images' memory no view reaches: {} MiB in the first levels of {n} textures, {} MiB in layers of {m} arrays; first levels not mapped in guest memory: {} MiB in {} textures, {} MiB of it reached by no view; the most: {}\n", lv >> 20, ly >> 20, bare[0] >> 20, bare[1], bare[2] >> 20, most.join("; "))
     }
 
     fn largest(&self, n: usize) -> String {
