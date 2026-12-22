@@ -37,8 +37,8 @@ thread_local! {
 /// next use, after that write completes.
 const STALE: u64 = u64::MAX;
 
-// Mapping changes can introduce an alias even outside the sampled VA. Invalidate
-// all proofs without taking the image-table lock under the guest mapping lock.
+// Reject a map racing the current scan. Across flips use the VM's narrower
+// backing generation so unrelated streaming mappings do not discard all watches.
 static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn mapping_changed() {
@@ -795,9 +795,10 @@ impl NativeBackend {
             && *WATCH.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() != Ok("0"))
         {
             let start = Instant::now();
+            let backing = self.queues.vm().shadow_generation(range.start, len);
             let prior = self.table.lock().unwrap().watches.remove(&words)
-                .filter(|w| w.valid(&range, epoch, generation, host_now));
-            if self.queues.vm().unaliased(range.start, len)
+                .filter(|w| backing.is_some_and(|id| w.valid(&range, id, generation, host_now)));
+            if let Some(id) = backing
                 && let Some((token, clean)) = self.host.shadow_scan(range.start, len, prior.as_ref().map(|w| w.token))
             {
                 if clean && let (Some(old), Some((image, hash))) = (prior, &known) {
@@ -812,7 +813,7 @@ impl NativeBackend {
                         return Ok(image.clone());
                     }
                 }
-                arm = Some(ShadowWatch { range: range.clone(), epoch, token, hashed: generation, source_mode: host_now });
+                arm = Some(ShadowWatch { range: range.clone(), epoch: id, token, hashed: generation, source_mode: host_now });
             }
             super::time(if arm.is_some() { "shadow: watch dirty or cold" } else { "shadow: watch unavailable" }, start.elapsed());
         }

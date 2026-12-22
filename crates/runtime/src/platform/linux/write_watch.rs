@@ -345,7 +345,14 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
 
 /// Called under the memory manager's exclusive mapping guard, after its OS operation.
 pub fn remapped(base: u64, size: u64) {
-    OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Never wait under the exclusive remap guard for an in-progress scan
+    // that may itself be waiting for that guard.
+    if let Some(mut scans) = SHADOW_SCANS.try_lock() {
+        let end = base.saturating_add(size);
+        scans.spans.retain(|&(_, a, b)| b <= base || end <= a);
+    } else {
+        OTHER_TAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(Some(w)) = WATCH.get() { w.lock().forget(base & !(PAGE-1), base.saturating_add(size).next_multiple_of(PAGE)); }
 }
 
