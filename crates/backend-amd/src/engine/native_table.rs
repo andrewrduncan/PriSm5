@@ -646,6 +646,9 @@ impl NativeBackend {
         let range = plan.guest_range();
         // (Submitted work that writes these bytes finishes first: the upload reads its result.)
         self.table_wait_writers(range.start, range.end);
+        // (So do earlier lists still writing another view's shadow of them: GTASPEED/WCODEX
+        // 01:47, a decoder's UINT plane read as UNORM. Then that shadow is dirty, below.)
+        self.table_wait_shadow_writers(range.start, range.end, known.as_ref().map(|(image, _)| image));
         // Another view's written shadow over these bytes goes back first.
         let mine = known.as_ref().map(|(image, _)| image.clone());
         let others = {
@@ -761,6 +764,26 @@ impl NativeBackend {
             }
         }
         self.table_make_current_all(&writes);
+    }
+
+    /// Waits for earlier lists that write a shadow (other than `mine`) over `[start, end)`,
+    /// then retires them.
+    fn table_wait_shadow_writers(&self, start: u64, end: u64, mine: Option<&Arc<NativeImage>>) {
+        let tickets: Vec<sync::Ticket> = {
+            let t = self.table.lock().unwrap();
+            t.retiring.iter().filter(|(_, keeps)| keeps.iter().any(|k| matches!(k, Keep::Image(image, true)
+                if !mine.is_some_and(|m| Arc::ptr_eq(m, image)) && { let r = image.guest_range(); r.start < end && start < r.end })))
+                .map(|(ticket, _)| *ticket).collect()
+        };
+        if tickets.is_empty() {
+            return;
+        }
+        let t0 = Instant::now();
+        for ticket in tickets {
+            let _ = self.queues.wait(ticket, std::time::Duration::from_secs(5));
+        }
+        self.table_retire();
+        super::time("shadow: wait for shadow writers", t0.elapsed());
     }
 
     /// Waits for submitted work that writes `[start, end)` (and forgets completed writers).
