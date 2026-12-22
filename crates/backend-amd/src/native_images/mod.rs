@@ -663,6 +663,11 @@ pub struct NativeImage {
 }
 
 impl NativeImage {
+    pub(crate) fn vram_extent(&self) -> Option<(u32, u32)> {
+        self.vram.then_some((self.plan.host.width, self.plan.host.height))
+    }
+
+
     pub(crate) fn refresh_slices(&mut self, guest: &[u8], pages: &[u64]) -> bool {
         // SAFETY: exclusive ownership, including no in-flight GPU keeps.
         let host = unsafe { std::slice::from_raw_parts_mut(self.buffer.cpu, self.plan.size() as usize) };

@@ -889,7 +889,7 @@ impl NativeBackend {
             let cpu = self.cpu_pages(r.start, r.end);
             self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
                 if let Some(bytes) = bytes {
-                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref()) {
+                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), "partial host overwrite") {
                         eprintln!("native shadow write-back {:#x}: {e}", r.start);
                     }
                 }
@@ -949,7 +949,7 @@ impl NativeBackend {
 
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
-    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>) -> Result<usize, String> {
+    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, why: &str) -> Result<usize, String> {
         // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -958,9 +958,11 @@ impl NativeBackend {
         let publish = |guest: &mut [u8], new: &[u8]| {
             self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
         };
+        let mut fallback = "threshold";
         let gpu = if min > 0 && bytes.len() as u64 >= min {
             let t0 = Instant::now();
             let pool = self.table.try_lock().ok().and_then(|t| t.pool.clone());
+            fallback = if pool.is_some() { "converter" } else { "table" };
             let result = pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)).transpose()?;
             if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
             result
@@ -971,7 +973,17 @@ impl NativeBackend {
                 let mut new = copy.borrow_mut();
                 new.clear();
                 new.extend_from_slice(bytes);
+                let start = Instant::now();
                 if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
+                if let Some((width, height)) = image.vram_extent() {
+                    let elapsed = start.elapsed();
+                    super::time("shadow: CPU retile from VRAM", elapsed);
+                    static LOG: OnceLock<bool> = OnceLock::new();
+                    if *LOG.get_or_init(|| std::env::var("DS_NATIVE_VRAM_TRACE").as_deref() == Ok("1")) {
+                        eprintln!("native VRAM read flip={} base={:#x} size={} extent={width}x{height} us={} fallback={fallback} cpu={for_cpu} thread={:?} why={why}",
+                            self.skipped.flips.load(Ordering::Relaxed), range.start, bytes.len(), elapsed.as_micros(), std::thread::current().name());
+                    }
+                }
                 Ok::<_, String>(publish(bytes, &new))
             })?,
         };
@@ -1040,7 +1052,7 @@ impl NativeBackend {
         let mut skipped_pages = false;
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref()) {
+                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref(), why) {
                     // (With pages left as the CPU wrote them the shadow is not what they hold:
                     // its entry is checked, and taken again, at its next use.)
                     Ok(0) => written_hash = Some(fast_hash(bytes)),
