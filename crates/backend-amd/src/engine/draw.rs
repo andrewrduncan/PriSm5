@@ -631,10 +631,10 @@ impl NativeBackend {
         let mut render_targets = Vec::new();
         let mut unbound_colours = Vec::new();
         let colours = std::array::from_fn(|slot| {
-            if target_mask >> (slot * 4) & 15 == 0 {
+            let guest = color_regs(&read, slot as u32);
+            if !colour_slot_bound(target_mask, guest.info, slot as u32) {
                 return None;
             }
-            let guest = color_regs(&read, slot as u32);
             if !self.host.is_display_buffer(guest.base) {
                 if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
                     match self.gfx12_colour_shadow(key, layout) {
@@ -1083,6 +1083,13 @@ fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
     target & shader & formatted
 }
 
+/// Whether colour slot `n` is drawn to: written by the mask and given a format. A slot whose
+/// CB_COLORn_INFO.FORMAT is COLOR_INVALID (0) is off in the hardware, whatever its base, on
+/// both hosts (the gfx12 path counted such slots as "colour target has no backing").
+fn colour_slot_bound(mask: u32, info: u32, n: u32) -> bool {
+    (mask >> (4 * n)) & 15 != 0 && (info >> 2) & 31 != 0
+}
+
 /// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
 fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attachments::ColorRegs {
     let at = |reg: u32| read(reg + 0x3c * n);
@@ -1107,7 +1114,7 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
     let mask = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
     for n in 0..8 {
         let c = color_regs(read, n);
-        if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
+        if !colour_slot_bound(mask, c.info, n) {
             continue;
         }
         let sw = (c.attrib3 >> 14) & 31;
@@ -1238,6 +1245,15 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn a_slot_without_a_format_is_not_drawn_to() {
+        assert!(colour_slot_bound(0xf, 0x0004_0730, 0), "RGBA16F written");
+        assert!(!colour_slot_bound(0xf, 0x0000_0000, 0), "COLOR_INVALID: off whatever the base");
+        assert!(!colour_slot_bound(0xf, 0x1000_0000, 0), "DCC bit alone is no format");
+        assert!(!colour_slot_bound(0xf0, 0x0004_0730, 0), "masked out");
+        assert!(colour_slot_bound(0xf0, 0x0004_0730, 1));
+    }
 
     #[test]
     fn the_tsharp_liveness_guard_covers_both_hosts() {
