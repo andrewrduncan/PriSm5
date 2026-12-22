@@ -938,6 +938,12 @@ static PAGED_IN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// lists read as zeros and their walks never ended (Ratchet & Clank, 1M such reads, 2026-12-22).
 fn page_in_regions() {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    // (The imports, ~2.6 ms per 32 MiB, run on a thread of their own, not on the flip's (vblank);
+    // while one batch runs the regions stay flagged for a later flip.)
+    if PAGING_IN.swap(true, Ordering::AcqRel) {
+        PAGE_IN_LEFT.store(true, Ordering::Relaxed);
+        return;
+    }
     let words = PT_MISS_REGIONS as usize / 4;
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for r in 0..REGIONS {
@@ -950,24 +956,38 @@ fn page_in_regions() {
             _ => runs.push((r, r + 1)),
         }
     }
-    let mut spent = 0u64;
     let mut left = false;
-    for (a, b) in regions_within(&runs, PAGE_IN_BUDGET >> PT_REGION_SHIFT, &mut left) {
+    let take = regions_within(&runs, PAGE_IN_BUDGET >> PT_REGION_SHIFT, &mut left);
+    PAGE_IN_LEFT.store(left, Ordering::Relaxed);
+    if take.is_empty() {
+        PAGING_IN.store(false, Ordering::Release);
+        return;
+    }
+    for &(a, b) in &take {
         for r in a..b {
+            // SAFETY: as above; cleared before the import, so a read meanwhile flags it again.
             unsafe { std::ptr::write_volatile(t.feedback.add(words + r), 0) };
         }
-        let start = PT_BASE + ((a as u64) << PT_REGION_SHIFT);
-        let end = PT_BASE + ((b as u64) << PT_REGION_SHIFT);
-        let (bytes, remapped, none) = super::exec::page_in_range(start, end);
-        spent += bytes;
-        PAGED_IN[0].fetch_add((b - a) as u64, Ordering::Relaxed);
-        PAGED_IN[1].fetch_add(bytes, Ordering::Relaxed);
-        PAGED_IN[2].fetch_add(remapped, Ordering::Relaxed);
-        PAGED_IN[3].fetch_add(none as u64, Ordering::Relaxed);
     }
-    PAGE_IN_LEFT.store(left, Ordering::Relaxed);
-    let _ = spent;
+    let spawned = std::thread::Builder::new().name("gpu-page-in".into()).spawn(move || {
+        for (a, b) in take {
+            let start = PT_BASE + ((a as u64) << PT_REGION_SHIFT);
+            let end = PT_BASE + ((b as u64) << PT_REGION_SHIFT);
+            let (bytes, remapped, none) = super::exec::page_in_range(start, end);
+            PAGED_IN[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+            PAGED_IN[1].fetch_add(bytes, Ordering::Relaxed);
+            PAGED_IN[2].fetch_add(remapped, Ordering::Relaxed);
+            PAGED_IN[3].fetch_add(none as u64, Ordering::Relaxed);
+        }
+        PAGING_IN.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        PAGING_IN.store(false, Ordering::Release);
+    }
 }
+
+/// A batch of `page_in_regions` is being imported.
+static PAGING_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The first of `runs` (region ranges) that together hold at most `budget` regions; a run longer
 /// than the budget is cut. `left`: some were not taken.
