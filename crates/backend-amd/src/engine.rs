@@ -37,6 +37,7 @@ mod movie;
 mod submitted_wait;
 mod host_images;
 mod native_table;
+pub(crate) use native_table::reuse_enabled;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
@@ -83,9 +84,9 @@ pub trait NativeHost: Send + Sync {
     fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         f(None)
     }
-    /// Return a new CPU write-watch token and whether the prior token proves the
-    /// entire range clean. Unsupported hosts keep hashing on every refresh.
-    fn shadow_scan(&self, _va: u64, _len: u64, _token: Option<u64>) -> Option<(u64, bool)> { None }
+    /// New watch token and, only with uninterrupted tracking, every dirty
+    /// page since the prior token. An empty list proves the range clean.
+    fn shadow_scan(&self, _va: u64, _len: u64, _token: Option<u64>) -> Option<(u64, Option<Vec<u64>>)> { None }
     /// A copy of guest bytes `[va, va + len)` with unreadable pages (reserved, not yet
     /// committed: partly resident streamed textures) as zeros; None if nothing is readable.
     fn copy_guest_bytes_sparse(&self, _va: u64, _len: u64) -> Option<Vec<u8>> {
@@ -1682,7 +1683,11 @@ impl Backend for NativeBackend {
         movie::sample(playing, flip, us);
     }
 
-    fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
+    fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {
+        native_table::end_view_epoch();
+    }
+
+    fn cpu_visibility_boundary(&self) { native_table::end_view_epoch(); }
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
         self.try_submit(q, &list).unwrap_or_else(|e| self.refuse(&e))

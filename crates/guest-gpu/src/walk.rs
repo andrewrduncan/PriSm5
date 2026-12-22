@@ -120,6 +120,7 @@ pub trait Host {
     fn load_may_change(&self, open: &WorkList, r: Range) -> bool { self.shaders_write(open, r) }
     /// The queue may go on past `w` (`Backend::satisfied`). A wait on an unreadable address passes.
     fn passes(&self, w: &Wait) -> bool;
+    fn rewound(&self) {}
     /// The backend runs a memory wait that the open list's own CP write satisfies in queue order
     /// (the write comes first on the same ring, so the GPU's poll ends): such a wait stays in
     /// the list instead of sealing it and waiting on the CPU. Native only.
@@ -385,6 +386,7 @@ impl Walk {
                     self.seal(host, Seal::Rewind);
                     return Go::Stop(Stop::Rewind(at));
                 }
+                host.rewound();
             }
             // (A shader register's value may stay open, `Deferred`; another's the list must hold.)
             Op::Memory(Memory::Copy { source: 1 | 2, destination: 0, from, to, .. }) if matches!(register_at(to as u32), Some((Bank::Context | Bank::Uconfig, _))) => {

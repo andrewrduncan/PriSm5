@@ -126,7 +126,7 @@ impl NativeHost for Host {
     }
 
     #[cfg(target_os = "linux")]
-    fn shadow_scan(&self, va: u64, len: u64, token: Option<u64>) -> Option<(u64, bool)> {
+    fn shadow_scan(&self, va: u64, len: u64, token: Option<u64>) -> Option<(u64, Option<Vec<u64>>)> {
         crate::platform::write_watch::shadow_scan(va, len, token)
     }
 
