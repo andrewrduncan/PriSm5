@@ -920,6 +920,20 @@ impl NativeBackend {
         self.build_texture_table(views, slots, None)
     }
 
+    pub(super) fn array_colour_shadow(&self, words: [u32; 8]) -> Result<Arc<NativeImage>, String> {
+        self.shadow(storage_key(words), true)
+    }
+
+    pub(super) fn publish_array_colour(&self, image: Arc<NativeImage>) {
+        let r = image.guest_range();
+        self.invalidate_gfx12_colours(r.start, r.end);
+        reenc::mark_shadowed(r.start, r.end);
+        // Later LOADs must see this writer. Including it in direct VM writes
+        // would invalidate the very shadow holding the new pixels.
+        super::note_shader_writes(Some(&[(r.start, r.end - r.start)]));
+        PENDING.with(|p| p.borrow_mut().push(Keep::Image(image, true)));
+    }
+
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
         self.build_texture_table(views, slots, Some(render_targets))
     }
