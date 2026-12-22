@@ -191,7 +191,7 @@ impl Converter {
                 table as u32, (table >> 32) as u32, a.width, a.pitch, a.mask, a.width * 4, (a.width + a.height) * 4, a.stride],
         });
         ib.release(table + TABLE_BYTES, Some(1), false, true);
-        let reserved = self.queue.reserve(&mut ib).map_err(|e| format!("detile reserve: {e:?}"))?;
+        let reserved = self.queue.reserve(&mut ib).map_err(|e| self.queue.private_error(e))?;
         let submit = |list| self.queue.submit_reserved(reserved, &[], list);
         let result = match vm {
             Some((vm, len)) => match vm.with_live_bo_list(&[(src, len)], || {}, submit) {
@@ -201,7 +201,7 @@ impl Converter {
             // Fixtures and write-backs use only VM_ALWAYS_VALID buffers.
             None => submit(0),
         };
-        let ticket = result.map_err(|e| format!("detile submit: {e:?}"))?;
+        let ticket = result.map_err(|e| self.queue.private_error(e))?;
         self.queue.wait_private(ticket.seq);
         Ok(true)
     }

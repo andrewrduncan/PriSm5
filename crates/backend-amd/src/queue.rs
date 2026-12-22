@@ -476,6 +476,15 @@ impl Queue {
         }
     }
 
+    // A rejected private submit has no ticket and may fall back. A lost
+    // context can also have lost the source BO, so never copy it on the CPU.
+    pub(crate) fn private_error(&self, error: QueueError) -> String {
+        if matches!(error, QueueError::Lost { .. }) || crate::watchdog::stopped() {
+            self.watch.fatal_wait();
+        }
+        format!("private conversion: {error:?}")
+    }
+
     pub fn handle(&self) -> QueueHandle {
         QueueHandle { dev: self.dev.clone(), ctx: self.ctx, syncobj: self.syncobj }
     }
