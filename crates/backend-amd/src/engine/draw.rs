@@ -931,6 +931,7 @@ impl NativeBackend {
         for (&(z, s, w, h, format), surface) in self.graphics.gfx12_depths.lock().unwrap().iter() {
             write(format!("{flip}-depth-{:x}-{w}x{h}x{format}x{}.raw", if z != 0 { z } else { s }, surface.layers()), surface.buffer(), u64::MAX);
         }
+        self.dump_shadows(flip, dir);
         eprintln!("native target dump at flip {flip}: done");
     }
 

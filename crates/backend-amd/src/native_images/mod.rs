@@ -841,6 +841,20 @@ impl NativeImage {
         self.buffer.va.checked_add(p.layout.slice_size.checked_mul(u64::from(layer))?)
     }
 
+    /// For diagnosis: "BASE-WxH-pPITCH-sSLICE-xLAYERS-fFORMAT-vVA" (guest base and format, host
+    /// layout and address), and the host bytes.
+    pub(crate) fn dump(&self) -> (String, Vec<u8>) {
+        let p = &self.plan;
+        let mut bytes = vec![0; p.size().min(self.buffer.size) as usize];
+        self.buffer.read(0, &mut bytes);
+        (format!("{:x}-{}x{}-p{}-s{}-x{}-f{}-v{:x}", p.guest_range().start, p.host.width, p.host.height, p.host.row_pitch,
+            p.layout.slice_size, p.layers, (p.view_words[0] >> 20) & 0x1ff, self.buffer.va), bytes)
+    }
+
+    pub(crate) fn host_va(&self) -> u64 {
+        self.buffer.va
+    }
+
     pub fn allocation_size(&self) -> u64 {
         self.buffer.size
     }

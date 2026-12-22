@@ -647,6 +647,29 @@ mod spans_tests {
 /// The shadow's identity: the guest view with its window fields cleared (mip window, base array
 /// layer, MIN_LOD), so every view of one surface (a mip-chain pass's per-level views) shares
 /// one shadow and its writes; `view_descriptor` puts the window back.
+static LOG_VIEWS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dumped_addresses() -> &'static [u64] {
+    static AT: OnceLock<Vec<u64>> = OnceLock::new();
+    AT.get_or_init(|| std::env::var("DS_NATIVE_DUMP_SHADOWS").map(|v| parse_addresses(&v)).unwrap_or_default())
+}
+
+fn parse_addresses(text: &str) -> Vec<u64> {
+    text.split(',').filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect()
+}
+
+/// A view whose base is the address, or in the 64 MiB before it (a mip or slice of it).
+fn near_view(base: u64, address: u64) -> bool {
+    base <= address && address - base < 64 << 20
+}
+
+#[test]
+fn dumped_shadows_are_named_by_hex_addresses() {
+    assert_eq!(parse_addresses("0x38d700000,381500000,x"), [0x38d700000, 0x381500000]);
+    assert!(near_view(0x38d700000, 0x38d700000) && near_view(0x38d6f0000, 0x38d700000));
+    assert!(!near_view(0x38d710000, 0x38d700000) && !near_view(0x380000000, 0x38d700000));
+}
+
 fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
     words[1] &= !(0xfff << 8);
     words[3] &= !0x000f_f000;
@@ -950,6 +973,7 @@ impl NativeBackend {
         let table = self.table_for(&views, program.table_slots());
         super::time(if table.is_ok() { "table_for" } else { "table_for refused" }, t0.elapsed());
         let (va, slots) = table?;
+        self.log_dumped_views(work.node.source.address, code_base, &views);
         let mut d = Dispatch {
             code_va: code_base,
             rsrc1,
@@ -984,6 +1008,55 @@ impl NativeBackend {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
         }, access, writes))
+    }
+
+    /// `DS_NATIVE_DUMP_SHADOWS=ADDR[,ADDR...]` (hex; with `DS_NATIVE_DUMP_TARGETS`, at its flips):
+    /// every shadow over one of those guest addresses, as DIR/FLIP-shadow-NAME-STATE-gFLIP.raw
+    /// (`NativeImage::dump`; the state: dirty = newer than guest memory, and the flip it was last
+    /// checked in). The image-table dispatches of the next flip that view one are printed.
+    pub(super) fn dump_shadows(&self, flip: u64, dir: &std::path::Path) {
+        let at = dumped_addresses();
+        if at.is_empty() {
+            return;
+        }
+        let mut found: Vec<(Arc<NativeImage>, bool, u64)> = Vec::new();
+        {
+            let t = self.table.lock().unwrap();
+            let wanted = |image: &Arc<NativeImage>| at.iter().any(|a| image.guest_range().contains(a));
+            for image in t.dirty.values().filter(|i| wanted(i)) {
+                found.push((image.clone(), true, 0));
+            }
+            for (image, _, seen) in t.images.values().filter(|(i, ..)| wanted(i)) {
+                match found.iter_mut().find(|(f, ..)| Arc::ptr_eq(f, image)) {
+                    Some(f) => f.2 = *seen,
+                    None => found.push((image.clone(), false, *seen)),
+                }
+            }
+        }
+        for (image, dirty, seen) in found {
+            let (name, bytes) = image.dump();
+            let name = format!("{flip}-shadow-{name}-{}-g{seen}.raw", if dirty { "dirty" } else { "clean" });
+            if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(&name), bytes)) {
+                eprintln!("native shadow dump {name}: {e}");
+            }
+        }
+        LOG_VIEWS_AT.store(flip, Ordering::Relaxed);
+    }
+
+    /// One line for each view over a dumped address, in the flip after a dump.
+    fn log_dumped_views(&self, packet: u64, code: u64, views: &[(usize, [u32; 8], bool)]) {
+        let at = LOG_VIEWS_AT.load(Ordering::Relaxed);
+        if at == 0 || self.skipped.flips.load(Ordering::Relaxed) != at {
+            return;
+        }
+        for (slot, words, written) in views {
+            let texture = GuestTexture::decode(*words);
+            if dumped_addresses().iter().any(|&a| near_view(texture.base(), a)) {
+                let shadow = self.table.lock().unwrap().images.get(&storage_key(*words)).map(|(image, _, seen)| (image.host_va(), *seen));
+                eprintln!("native view after flip {at}: packet {packet:#x} CS {code:#x} slot {slot} {} {:#x} T# {words:08x?} shadow {shadow:x?}",
+                    if *written { "writes" } else { "reads" }, texture.base());
+            }
+        }
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
