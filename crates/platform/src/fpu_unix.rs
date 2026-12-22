@@ -38,14 +38,32 @@ pub unsafe fn set(c: Controls) {
     unsafe { std::arch::asm!("fldcw [{cw}]", "ldmxcsr [{mx}]", cw = in(reg) &c.x87, mx = in(reg) &c.mxcsr, options(nostack, preserves_flags)); }
 }
 
+/// `DS_FP_INHERIT=1`: a new guest thread keeps its creator's MXCSR modes (flush-to-zero,
+/// denormals-are-zero, rounding; exceptions masked, flags cleared), as POSIX's pthread_create
+/// gives it ("the floating-point environment shall be inherited from the calling thread"), and
+/// a new fiber those of the thread that makes it. Ratchet's HavokWorkerThreads are created from
+/// code running with FTZ and DAZ (MXCSR 0x9ff3) and started here with 0x1f80 (ARCH-IR
+/// 2026-12-22, its stairs; a test switch until the console's value is known).
+pub fn inherit() -> bool {
+    static I: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *I.get_or_init(|| std::env::var("DS_FP_INHERIT").ok().as_deref() == Some("1"))
+}
+
+/// MXCSR `m`'s modes as a guest thread or fiber starts with them: every exception masked, the
+/// sticky flags cleared.
+pub fn modes(m: u32) -> u32 {
+    (m & 0xffc0) | 0x1f80
+}
+
 #[cfg(target_arch = "x86_64")]
 pub fn enter(before_reset: impl FnOnce(Controls)) {
     let before = controls();
     before_reset(before);
+    let guest = if inherit() { Controls { x87: GUEST.x87, mxcsr: modes(before.mxcsr) } } else { GUEST };
     // Logging formats a floating-point timestamp and can set MXCSR exception flags.
     unsafe {
         std::arch::asm!("fninit", options(nostack));
-        set(GUEST);
+        set(guest);
     }
 }
 

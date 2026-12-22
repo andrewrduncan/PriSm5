@@ -649,7 +649,9 @@ unsafe fn prepare_stack(_fiber: u64, f: &Fiber) -> u64 {
         w(x - 48, 0); // r15
         w(x - 56, f.ctx + f.ctx_size); // TEB StackBase
         w(x - 64, f.ctx); // TEB StackLimit
-        w(x - 72, 0x1F80 | (0x037F << 32)); // MXCSR | x87 control word
+        // (With `DS_FP_INHERIT=1` the MXCSR modes of the thread making the fiber, `fpu::inherit`.)
+        let mxcsr = if ::platform::fpu::inherit() { ::platform::fpu::modes(::platform::fpu::controls().mxcsr) as u64 } else { 0x1F80 };
+        w(x - 72, mxcsr | (0x037F << 32)); // MXCSR | x87 control word
     }
     x - 72
 }
