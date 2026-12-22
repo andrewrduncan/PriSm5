@@ -22,6 +22,10 @@ pub(super) struct Gfx {
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
+    /// The same, for stages whose views read a written native shadow (prepared through the
+    /// host image table instead of in place): kept apart so the plain key's in-place stage
+    /// stays valid once the shadow goes back.
+    shadowed_stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
     /// Draws completed as no-ops (no effect: R2 23:23).
     pub(super) no_ops: AtomicU64,
@@ -184,6 +188,21 @@ fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn
     Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout })
 }
 
+/// What an indirect draw's CP reads: its argument records and the count word, if any.
+fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
+    let indexed_bytes = 20; // the larger record (DRAW_INDEX_INDIRECT): exact size is not needed here
+    match &indirect.multi {
+        None => vec![(indirect.args, indexed_bytes)],
+        Some(m) => {
+            let mut r = vec![(indirect.args, u64::from(m.stride) * u64::from(m.max_count.saturating_sub(1)) + indexed_bytes)];
+            if m.count_address != 0 {
+                r.push((m.count_address, 4));
+            }
+            r
+        }
+    }
+}
+
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
@@ -201,7 +220,7 @@ impl NativeBackend {
                 let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
                 (count, Some((control.index_base + first as u64 * size as u64, control.index_count.saturating_sub(first))))
             }
-            Draw::Indirect { indexed, offset, locations } if self.gfx.is_gfx12() => {
+            Draw::Indirect { indexed, offset, locations } => {
                 let args = control.draw_indirect_base.checked_add(u64::from(offset)).ok_or("indirect draw base overflow")?;
                 if args & 3 != 0 || !self.queues.vm().gpu_live(args, Draw::record_bytes(indexed)) {
                     return Err(format!("{at:#x}: indirect draw arguments are outside live VM or unaligned"));
@@ -209,8 +228,7 @@ impl NativeBackend {
                 indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: None });
                 (1, indexed.then_some((control.index_base, control.index_count)))
             }
-            Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride }
-                if self.gfx.is_gfx12() => {
+            Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride } => {
                 if max_count == 0 {
                     return Err(format!("{at:#x}: empty indirect multi-draw"));
                 }
@@ -228,7 +246,6 @@ impl NativeBackend {
                 indirect = Some(gfx12_state::BringupIndirect { args, locations, multi: Some(multi) });
                 (1, indexed.then_some((control.index_base, control.index_count)))
             }
-            Draw::Indirect { .. } | Draw::IndirectMulti { .. } => return Err(format!("{at:#x}: indirect draw (not built yet)")),
 
             Draw::MultiAuto | Draw::MultiInstanced => return Err(format!("{at:#x}: multi-draw packet")),
         };
@@ -403,6 +420,7 @@ impl NativeBackend {
         }
         super::time("draw: state targets", t0.elapsed());
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
+        let es_user_words = es_p.user.len();
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
         s.set(0x28238, &[effective]);
@@ -454,12 +472,15 @@ impl NativeBackend {
         preamble_gfx11(&mut ib, es.1.va, ring.va);
         s.emit(&mut ib);
         let instances = control.num_instances.max(1);
-        match index {
-            Some((va, max)) => {
+        match (&indirect, index) {
+            // The CP reads the counts from the guest's arguments (ES user data sits at the same
+            // host registers as the guest's, so the base-vertex/instance locations carry over).
+            (Some(indirect), _) => indirect.emit(&mut ib, native_index, es_user_words),
+            (None, Some((va, max))) => {
                 let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
                 ib.draw_indexed(va, max, count, size, instances)
             }
-            None => ib.draw_auto(count, instances),
+            (None, None) => ib.draw_auto(count, instances),
         }
         ib.flush_cb();
         let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
@@ -494,7 +515,7 @@ impl NativeBackend {
             w.extend(ps.0.as_ref()?);
             Some(w)
         });
-        Ok((Item::Raw(ib.w), super::Access { reads: Some(Vec::new()), writes }))
+        Ok((Item::Raw(ib.w), super::Access { reads: Some(indirect.as_ref().map_or_else(Vec::new, indirect_reads)), writes }))
     }
 
     fn gfx12_colour_shadow(&self, key: Gfx12ColourKey, layout: ColorLayout) -> Result<ColorTarget, String> {
@@ -832,7 +853,8 @@ impl NativeBackend {
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
             r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
         });
-        if !shadowed && let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
+        let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
+        if let Some(v) = cache.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -913,8 +935,8 @@ impl NativeBackend {
             }
             r => r,
         };
-        if shadowed {
-            if result.is_err() && plain_call {
+        if shadowed && result.is_err() {
+            if plain_call {
                 // The table cannot take it: the written shadows go back to the guest's bytes
                 // (their writers finish first) and the in-place stage reads them.
                 let bases: Vec<u64> = resources.iter().zip(&descriptors)
@@ -926,9 +948,10 @@ impl NativeBackend {
                     return self.gfx_stage(stage, (lo, rsrc, user_at), wave, sh, read, None);
                 }
             }
+            // (Not cached: the next call tries the write-back fallback again.)
             return result.map(|s| (stage_writes, s));
         }
-        let mut stages = self.graphics.stages.lock().unwrap();
+        let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }
@@ -1175,6 +1198,16 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn an_indirect_draw_reads_its_records_and_count() {
+        let locations = guest_gpu::ir::Locations { base_vertex: 0, start_instance: 0 };
+        let one = gfx12_state::BringupIndirect { args: 0x1000, locations, multi: None };
+        assert_eq!(indirect_reads(&one), vec![(0x1000, 20)]);
+        let multi = gfx12_state::BringupIndirect { args: 0x1000, locations, multi: Some(gfx12_state::BringupIndirectMulti {
+            draw_index: None, max_count: 3, count_address: 0x2000, stride: 32 }) };
+        assert_eq!(indirect_reads(&multi), vec![(0x1000, 2 * 32 + 20), (0x2000, 4)]);
+    }
 
     #[test]
     fn resummarize_is_a_no_op_without_htile_and_clears_still_need_it() {

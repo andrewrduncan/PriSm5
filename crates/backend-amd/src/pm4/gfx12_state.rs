@@ -998,7 +998,7 @@ pub(crate) struct BringupIndirectMulti {
 }
 
 impl BringupIndirect {
-    fn emit(&self, ib: &mut Ib, index: Option<(u64, u32, u32)>, es_user_words: usize) {
+    pub(crate) fn emit(&self, ib: &mut Ib, index: Option<(u64, u32, u32)>, es_user_words: usize) {
         use guest_gpu::opcodes::op;
         let user_reg = |location: u32| {
             let start = (ES_USER_BASE - 0xb000) / 4;
