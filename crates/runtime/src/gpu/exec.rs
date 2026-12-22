@@ -1078,6 +1078,56 @@ fn after_completion() {
     REAP_CV.notify_one();
 }
 
+/// The generation (SPAN_GEN) from which an executor may name images and imports, what the graves
+/// go by (`EXEC_GENS`): of its oldest batch not submitted yet, and, while it works on a draw or
+/// dispatch, of that one's beginning. A draw looks its targets up and may submit after that (an
+/// array merge, a fast clear's read-back) before it records them, in the next batch: with none
+/// open in between, an image dropped meanwhile was destroyed at once and the pass named it.
+struct OpenGen {
+    shared: std::sync::Arc<AtomicU64>,
+    /// The work's under way (u64::MAX: none).
+    work: u64,
+}
+
+impl OpenGen {
+    fn new() -> OpenGen {
+        OpenGen { shared: std::sync::Arc::new(AtomicU64::new(u64::MAX)), work: u64::MAX }
+    }
+
+    /// Held from now on, unless it is already.
+    fn open(&self) {
+        if self.shared.load(Ordering::Relaxed) == u64::MAX {
+            self.shared.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    /// A draw or dispatch begins, before its first lookup: what `work_ends` takes back (one inside
+    /// another keeps the outer's).
+    fn work_begins(&mut self) -> u64 {
+        let outer = self.work;
+        if outer == u64::MAX {
+            self.work = SPAN_GEN.load(Ordering::SeqCst);
+            if self.shared.load(Ordering::Relaxed) == u64::MAX {
+                self.shared.store(self.work, Ordering::SeqCst);
+            }
+        }
+        outer
+    }
+
+    /// It ended; `idle`: with no batch open or closed and not submitted.
+    fn work_ends(&mut self, outer: u64, idle: bool) {
+        self.work = outer;
+        if idle {
+            self.none_left();
+        }
+    }
+
+    /// No batch is left unsubmitted: only the work under way names anything.
+    fn none_left(&self) {
+        self.shared.store(self.work, Ordering::SeqCst);
+    }
+}
+
 /// Images the cache dropped (`images::Evicted`), destroyed once no batch can
 /// use them: as dead imports, SPAN_GEN when buried and, once every batch
 /// begun before was submitted, the last batch sequence submitted then.
@@ -15658,7 +15708,7 @@ pub struct Exec {
     closed: Vec<Closed>,
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
     /// none), registered in EXEC_GENS (`reap_spans`).
-    open_gen: std::sync::Arc<AtomicU64>,
+    open_gen: OpenGen,
     /// The graphics queue's family (command processor and parallel
     /// workers): batch-start copies are shared (`gpu::precache`).
     shares_pre: bool,
@@ -17502,9 +17552,9 @@ impl Exec {
                 sync_why: 0,
                 closed: Vec::new(),
                 open_gen: {
-                    let g = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+                    let g = OpenGen::new();
                     let mut gens = EXEC_GENS.lock();
-                    gens.push(g.clone());
+                    gens.push(g.shared.clone());
                     EXEC_GEN_NAMES.lock().push(name.to_string());
                     g
                 },
@@ -17788,9 +17838,7 @@ impl Exec {
         self.pre_failed = false;
         self.label_open = false;
         // Imports looked up from now on belong to this batch (`reap_spans`).
-        if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
-            self.open_gen.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
-        }
+        self.open_gen.open();
         if self.past && !self.past_grow && self.slots.get(self.cur).is_some_and(|s| s.seq == PENDING) {
             // Recording past a run: a slot holding one of its held batches
             // came round again.
@@ -18407,7 +18455,7 @@ impl Exec {
         }
         (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
         self.slots[i].seq = seq;
-        self.open_gen.store(u64::MAX, Ordering::SeqCst);
+        self.open_gen.none_left();
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
                 super::fe2::uploaded(&self.fe2_up, &self.fe2_gens, fe2_ep);
@@ -18508,7 +18556,7 @@ impl Exec {
         self.label_close();
         self.fixes_queued();
         if self.closed.is_empty() {
-            self.open_gen.store(u64::MAX, Ordering::SeqCst);
+            self.open_gen.none_left();
         }
         self.end_rendering();
         hal::end(self.cmd()).ok();
@@ -25113,7 +25161,7 @@ impl Exec {
         }
         // (Closed batches left, a held run's: their imports are still to be kept.)
         if !self.recording && self.closed.is_empty() {
-            self.open_gen.store(u64::MAX, Ordering::SeqCst);
+            self.open_gen.none_left();
         }
         last
     }
@@ -25178,7 +25226,7 @@ impl Exec {
         }
         self.held_promises.clear();
         if !self.recording {
-            self.open_gen.store(u64::MAX, Ordering::SeqCst);
+            self.open_gen.none_left();
         }
     }
 
@@ -26406,7 +26454,9 @@ impl Exec {
             }
             return;
         }
+        let outer = self.open_gen.work_begins();
         let r = self.dispatch_inner(cp, groups, initiator, None);
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
@@ -27189,7 +27239,9 @@ impl Exec {
             }
         }
         let t_prog = prog_census().then(std::time::Instant::now);
+        let outer = self.open_gen.work_begins();
         let r = self.dispatch_inner(cp, [1, 1, 1], initiator, Some(args));
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 1, t.elapsed().as_nanos() as u64);
         }
@@ -29077,5 +29129,46 @@ fn log_program(addr: u64) {
             crate::info!("gpu: program {addr:#x} ({} instructions):\n    {}", insts.len(), lines.join("\n    "));
         }
         Err(e) => crate::info!("gpu: program {addr:#x}: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod open_gen_tests {
+    use super::*;
+
+    /// `reap_dead_images`'s rule: every executor's open work began after the burial.
+    fn may_destroy(e: &OpenGen, buried: u64) -> bool {
+        e.shared.load(Ordering::SeqCst) >= buried
+    }
+
+    #[test]
+    fn an_image_looked_up_outlives_a_submission_inside_its_draw() {
+        let bury = || SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut e = OpenGen::new();
+        assert!(may_destroy(&e, bury()), "nothing open");
+        // A draw looks its targets up, submits, and one of them is dropped before the next batch.
+        e.open();
+        let outer = e.work_begins();
+        e.none_left();
+        let dropped = bury();
+        assert!(!may_destroy(&e, dropped));
+        e.open();
+        assert!(!may_destroy(&e, dropped), "the next batch may name it");
+        e.work_ends(outer, false);
+        assert!(!may_destroy(&e, dropped));
+        // That batch submitted: from here its sequence is waited for.
+        e.none_left();
+        assert!(may_destroy(&e, dropped));
+        // Every batch submitted inside a draw: what was dropped before that draw is still let go.
+        e.open();
+        let before = bury();
+        let outer = e.work_begins();
+        e.none_left();
+        assert!(may_destroy(&e, before));
+        let inner = e.work_begins();
+        e.work_ends(inner, true);
+        assert!(!may_destroy(&e, bury()), "the outer draw goes on");
+        e.work_ends(outer, true);
+        assert!(may_destroy(&e, bury()));
     }
 }
