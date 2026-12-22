@@ -267,7 +267,7 @@ fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
 }
 
 fn plane_view_format(gfx: GfxLevel, mut descriptor: [u32; 8], words: [u32; 8]) -> [u32; 8] {
-    use graphics::HostImageFormat;
+    use crate::program::graphics::HostImageFormat;
     let format = match GuestTexture::decode(words).format() {
         5 => HostImageFormat::R8Uint,
         18 => HostImageFormat::Rg8Uint,
