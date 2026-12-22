@@ -218,6 +218,20 @@ impl ImageUses {
 }
 
 #[test]
+fn budget_inventory_counts_surfaces_held_under_several_keys() {
+    let key = |w0: u32, w1: u32| [w0, w1, 0, 0, 0, 0, 0, 0];
+    let entries = vec![
+        (key(1, 0xa9 << 20), 0x100, 3 << 20, "2048x2048 Bc1Unorm".to_string()),
+        (key(1, 0xaa << 20), 0x100, 3 << 20, "2048x2048 Bc1Srgb".to_string()),
+        (key(2, 0), 0x200, 16 << 20, "1920x1080 Rgba16Float".to_string()),
+    ];
+    let lines = cache_inventory(&entries);
+    assert_eq!(lines[0], "3 entries, 22 MiB, 2 distinct guest bases; 2 entries share a base, 3 MiB beyond the largest of each");
+    assert!(lines[1].starts_with("base 0x100: 2 keys, words [1] differ"), "{}", lines[1]);
+    assert_eq!(lines[2], "1 x 1920x1080 Rgba16Float: 16 MiB");
+}
+
+#[test]
 fn submitted_image_outlives_unused_decode_even_when_stale() {
     let mut uses = ImageUses::default();
     let decode = Arc::new(1);
@@ -840,6 +854,45 @@ fn dumped_shadows_are_named_by_hex_addresses() {
     assert_eq!(parse_addresses("0x38d700000,381500000,x"), [0x38d700000, 0x381500000]);
     assert!(near_view(0x38d700000, 0x38d700000) && near_view(0x38d6f0000, 0x38d700000));
     assert!(!near_view(0x38d710000, 0x38d700000) && !near_view(0x380000000, 0x38d700000));
+}
+
+/// What the shadow cache holds, for the first budget refusal: totals, the bytes held by
+/// entries that share a guest base with another (one surface under several keys: format,
+/// swizzle or metadata words differ), and the ten largest (description) groups.
+fn cache_inventory(entries: &[([u32; 8], u64, u64, String)]) -> Vec<String> {
+    let total: u64 = entries.iter().map(|e| e.2).sum();
+    let mut by_base: HashMap<u64, Vec<&([u32; 8], u64, u64, String)>> = HashMap::new();
+    for e in entries {
+        by_base.entry(e.1).or_default().push(e);
+    }
+    let (mut shared, mut extra) = (0usize, 0u64);
+    let mut examples = Vec::new();
+    let mut bases: Vec<_> = by_base.values().filter(|g| g.len() > 1).collect();
+    bases.sort_by_key(|g| g[0].1);
+    for group in bases {
+        shared += group.len();
+        let largest = group.iter().map(|e| e.2).max().unwrap_or(0);
+        extra += group.iter().map(|e| e.2).sum::<u64>() - largest;
+        if examples.len() < 4 {
+            let differ: Vec<usize> = (0..8).filter(|&w| group[0].0[w] != group[1].0[w]).collect();
+            examples.push(format!("base {:#x}: {} keys, words {differ:?} differ ({:08x?} / {:08x?})", group[0].1, group.len(), group[0].0, group[1].0));
+        }
+    }
+    let mut groups: HashMap<&str, (usize, u64)> = HashMap::new();
+    for e in entries {
+        let g = groups.entry(e.3.as_str()).or_default();
+        g.0 += 1;
+        g.1 += e.2;
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
+    let mut out = vec![format!(
+        "{} entries, {} MiB, {} distinct guest bases; {shared} entries share a base, {} MiB beyond the largest of each",
+        entries.len(), total >> 20, by_base.len(), extra >> 20,
+    )];
+    out.extend(examples);
+    out.extend(groups.iter().take(10).map(|(d, (n, b))| format!("{n} x {d}: {} MiB", b >> 20)));
+    out
 }
 
 fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
@@ -2065,6 +2118,17 @@ impl NativeBackend {
         if result.is_err() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             let mem = GuestTexture::decode(plain).gfx11_data_range();
             eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
+        }
+        if result.as_ref().is_err_and(|e| e.contains("GTT budget")) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let t = self.table.lock().unwrap();
+                let entries: Vec<_> = t.images.iter().map(|(key, (image, _, _))| (*key, image.guest_range().start, image.allocation_size(), image.describe())).collect();
+                drop(t);
+                for line in cache_inventory(&entries) {
+                    eprintln!("native image budget inventory: {line}");
+                }
+            });
         }
         let (image, hash) = result?;
         if t_read.elapsed() >= super::STEP_MIN {
