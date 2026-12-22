@@ -23,6 +23,7 @@ pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
 pub mod missing;
+pub mod offline;
 pub mod online;
 pub mod ps5svc;
 pub mod random;
@@ -60,4 +61,5 @@ pub fn register(r: &mut Registry) {
     videoout::register(r);
     videodec2::register(r);
     missing::register(r);
+    offline::register(r);
 }
