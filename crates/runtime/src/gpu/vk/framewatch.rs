@@ -62,6 +62,13 @@ fn only_picture_shaped_viewports_tell_the_scene_size() {
     assert!(!is_scene(2048.0, 2048.0) && !is_scene(320.0, 180.0) && !is_scene(1280.0, 0.0));
 }
 
+/// A missed inline budget still goes through async_gfx_submit. That draw can
+/// finish in time, or count once there as omitted. Inline timeouts that do
+/// omit a draw already increment the same total.
+fn omitted_draws() -> u64 {
+    crate::gpu::exec::draw::ASYNC_GFX_STATS[0].load(Relaxed)
+}
+
 /// Large flashes' frames saved (`DS_FRAME_WATCH=2`).
 pub static SAVE: AtomicBool = AtomicBool::new(false);
 const RING: usize = 8;
@@ -427,7 +434,7 @@ impl Watch {
         self.pending_flip[slot] = SHOWN_FLIP.load(Relaxed);
         self.pending_draws[slot] = crate::gpu::cp::DRAWS.load(Relaxed);
         self.pending_scene[slot] = SCENE_WIDTH.swap(0, Relaxed);
-        self.pending_left[slot] = crate::gpu::exec::draw::ASYNC_GFX_STATS[0].load(Relaxed) + crate::gpu::exec::draw::INLINE_STATS[2].load(Relaxed);
+        self.pending_left[slot] = omitted_draws();
     }
 
     /// Saves the kept frames at the log times `times` (`SAVE`) as `flash_<ms>_<tag>.png`: copied
@@ -679,6 +686,26 @@ pub fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_budget_misses_are_not_extra_omissions() {
+        // Isolate the process-wide counters from other tests.
+        const CHILD: &str = "PRISM5_FRAMEWATCH_COUNTER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::inline_budget_misses_are_not_extra_omissions").split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        use crate::gpu::exec::draw::{ASYNC_GFX_STATS, INLINE_STATS};
+        INLINE_STATS[2].store(1, Relaxed);
+        assert_eq!(omitted_draws(), 0); // The pipeline was ready on recheck.
+        INLINE_STATS[2].store(2, Relaxed);
+        ASYNC_GFX_STATS[0].store(1, Relaxed);
+        assert_eq!(omitted_draws(), 1); // Only the second draw was omitted.
+    }
 
     /// The halvings of the sizes titles show, and a pixel's brightness in 1/256 display levels.
     #[test]
