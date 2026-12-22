@@ -2384,6 +2384,41 @@ mod stage_plan_tests {
         assert_eq!(gfx12_direct_reads(true, true, &written, &[None, descriptors[2].clone()], live).unwrap().len(), 1);
     }
 
+    /// R2 06:53: the ordering half. A node that writes a volume's bytes, then a primitive
+    /// stage reading that volume through its table: the draw's Access stays known and holds
+    /// the volume, and both orderings find the writer: a dirty shadow over it goes back first
+    /// (`overlapping`, as table_make_current_all), and a submitted writer of it is waited for.
+    #[test]
+    fn a_primitive_stage_reading_a_written_volume_waits_for_its_writer() {
+        use super::super::submitted_wait::{SubmittedLabels, Write};
+        use crate::sync::{QueueId, Ticket, TicketSet};
+        use rdna::asm::Src::I;
+        let buffer = plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false)).resources[0].clone();
+        let resources = [rdna::analysis::Resource { kind: ResKind::Image, ..buffer.clone() },
+            rdna::analysis::Resource { kind: ResKind::Sampler, ..buffer.clone() }, buffer];
+        let volume = vec![0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x47, 0x700000, 0, 0];
+        let descriptors = [Some(volume), Some(vec![0; 4]), Some(vec![0x10_0000, 16 << 16, 0x100, 0])];
+        let reads = gfx12_direct_reads(true, false, &resources, &descriptors, |_, _| true).unwrap();
+        let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+        access.add(&Access { reads: Some(reads), writes: Some(Vec::new()) });
+        let known = access.reads.clone().expect("the draw's reads stay known");
+        let (start, len) = known[0];
+        assert!(len > 0 && known.len() == 2);
+        // The writer: one compute node that wrote the volume's middle page.
+        let written = start + len / 2;
+        let dirty = [(start, start..start + len)];
+        assert_eq!(super::super::native_table::overlapping(dirty.iter().cloned(), written, written + 4096), vec![start]);
+        assert!(known.iter().any(|&(a, n)| a <= written && written < a + n));
+        let q = QueueId(0);
+        let mut labels = SubmittedLabels::default();
+        labels.record(gpu_backend::QueueId(0), Ticket { queue: q, seq: 1 }, TicketSet::EMPTY, vec![Write::Shader], Some(vec![(written, 4096)]));
+        labels.record(gpu_backend::QueueId(0), Ticket { queue: q, seq: 2 }, TicketSet::EMPTY, vec![Write::Shader], Some(vec![]));
+        let waits: Vec<u64> = known.iter().map(|&(a, n)| labels.last_conflict(q, 0, 2, a, n)).collect();
+        assert_eq!(waits, vec![1, 0], "the volume waits for its writer, the V# does not");
+        // The old path (no image reads) refused, and an unknown Access is never a known empty one.
+        assert!(gfx12_direct_reads(false, false, &resources, &descriptors, |_, _| true).is_err());
+    }
+
     #[test]
     fn a_draw_reading_unmapped_memory_is_refused() {
         use rdna::asm::Src::I;
