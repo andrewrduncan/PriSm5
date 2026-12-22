@@ -172,6 +172,12 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     if bytes.len() <= 4 * PIECE {
         return lanes_hash(bytes);
     }
+    if let Some(pool) = crate::native_images::texture_pool() {
+        use rayon::prelude::*;
+        // par_chunks is indexed: piece order is independent of completion.
+        let hashes: Vec<_> = pool.install(|| bytes.par_chunks(PIECE).map(lanes_hash).collect());
+        return combine_hashes(bytes.len(), &hashes);
+    }
     let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let per = pieces.len().div_ceil(threads);
@@ -185,7 +191,11 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
             });
         }
     });
-    hashes.iter().fold(bytes.len() as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    combine_hashes(bytes.len(), &hashes)
+}
+
+fn combine_hashes(len: usize, hashes: &[u64]) -> u64 {
+    hashes.iter().fold(len as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 fn lanes_hash(bytes: &[u8]) -> u64 {
@@ -208,6 +218,24 @@ fn lanes_hash(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod hash_tests {
     use super::fast_hash;
+
+    #[test]
+    fn large_texture_hash_keeps_piece_order_and_tail() {
+        let bytes: Vec<u8> = (0..(9 << 20) + 13).map(|i: usize| (i ^ (i >> 20)) as u8).collect();
+        let pieces: Vec<_> = bytes.chunks(1 << 20).map(super::lanes_hash).collect();
+        let want = super::combine_hashes(bytes.len(), &pieces);
+        let bench = std::env::var_os("DS_NATIVE_TRANSFER_BENCH").is_some();
+        let mut times = Vec::new();
+        for _ in 0..if bench { 21 } else { 2 } {
+            let now = std::time::Instant::now();
+            assert_eq!(fast_hash(&bytes), want);
+            times.push(now.elapsed().as_micros());
+        }
+        if bench {
+            times.sort_unstable();
+            eprintln!("9 MiB + 13 B texture hash median {} us", times[times.len()/2]);
+        }
+    }
 
     #[test]
     fn hash_sees_one_changed_byte_anywhere() {

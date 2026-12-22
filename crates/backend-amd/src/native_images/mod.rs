@@ -16,6 +16,22 @@ use crate::program::graphics::{HostImage2d, HostImageFormat, host_image_2d_descr
 use crate::queue::GpuBuf;
 use std::{ops::Range, sync::Arc};
 
+/// Large CPU transfers and change detection share bounded workers. Never
+/// run unrelated global-pool tasks here: callers can hold guest VM locks.
+/// The workers only touch the borrowed byte slices, and join before return.
+pub(crate) fn texture_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let limit = std::env::var("DS_NATIVE_TEXTURE_WORKERS").ok()?.parse::<usize>().ok()?;
+        let count = limit.min(16).min(std::thread::available_parallelism().ok()?.get());
+        if count < 2 { return None; }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|i| format!("texture-{i}"))
+            .build().ok()
+    }).as_ref()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GuestTexture {
     words: [u32; 8],
@@ -230,7 +246,18 @@ impl GuestSurface {
             Ok(())
         };
         // Planes over 1 MiB in row bands on several threads.
-        let threads = if row_bytes * height as usize >= 1 << 20 {
+        let large = row_bytes * height as usize >= 1 << 20;
+        if large && let Some(pool) = texture_pool() {
+            use rayon::prelude::*;
+            let bands = pool.current_num_threads().min(height as usize) as u32;
+            let per = height.div_ceil(bands);
+            pool.install(|| (0..bands).into_par_iter().try_for_each(|band| {
+                let y = band * per;
+                rows(y..(y + per).min(height))
+            }))?;
+            return Ok(row_bytes);
+        }
+        let threads = if large {
             std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(height as usize)
         } else {
             1
