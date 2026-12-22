@@ -30,7 +30,11 @@ use crate::vm;
 /// lost. (At most 8: `Vma::slots` is a byte of them. Fewer where the host's layout of so much
 /// address space was not tried.)
 pub const ALIAS_SLOTS: usize = if cfg!(target_os = "linux") { 8 } else { 3 };
-const ALIAS_BASE_DELTA: u64 = 0x800_0000_0000;
+const ALIAS_BASE_DELTA: u64 = 0x900_0000_0000;
+// (No slot's aliases reach into the guest range or another slot's, and the last ends below the
+// 47-bit user address space's end.)
+const _: () = assert!(ALIAS_BASE_DELTA >= crate::guestmem::GUEST_END - crate::guestmem::GUEST_BASE
+    && ALIAS_BASE_DELTA * ALIAS_SLOTS as u64 + crate::guestmem::GUEST_END < 0x7000_0000_0000);
 
 /// The address an alias of guest address `va` has in `slot`.
 pub fn alias_of(va: u64, slot: u8) -> u64 {
