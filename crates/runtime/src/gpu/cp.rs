@@ -286,6 +286,30 @@ pub fn repeat_ends_line() -> String {
     v.iter().take(6).map(|(c, k)| format!("{k:#x} {c}")).collect::<Vec<_>>().join(", ")
 }
 
+#[cfg(gpu_metal)]
+struct StageCacheRegs {
+    id: u64,
+    epochs: [u64; 2],
+    perdraw: bool,
+    masks: &'static super::shaders::DrawStageRegMasks,
+}
+
+#[cfg(gpu_metal)]
+impl StageCacheRegs {
+    fn new() -> Option<Self> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let perdraw = super::shaders::gpu_perdraw();
+        (*ON.get_or_init(|| std::env::var("DS_DRAW_CACHE").ok().as_deref() == Some("1")) || perdraw)
+            .then(|| Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                epochs: [0; 2],
+                perdraw,
+                masks: super::shaders::DrawStageRegMasks::get(),
+            })
+    }
+}
+
 pub struct Cp {
     pub name: String,
     /// The event id of this queue's end-of-pipe interrupts: 0 for graphics,
@@ -316,6 +340,8 @@ pub struct Cp {
     same_run: u32,
     pub compute: bool,
     pub regs: Regs,
+    #[cfg(gpu_metal)]
+    stage_cache: Option<StageCacheRegs>,
     /// `DS_IR_CHECK=1`: the work IR's own state and node beside this one's (`gpu::ircheck`).
     ir_check: Option<Box<super::ircheck::IrCheck>>,
     list_mode: bool,
@@ -2288,6 +2314,13 @@ thread_local! {
     /// The title submission the calling command processor runs (`Cp::new_submission`;
     /// the label log's events carry it: `label_dump`).
     static CUR_SUB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The guest address of the packet this thread runs (`DS_LEAN_POS` census only).
+    static PACKET_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The guest address of the packet the calling thread runs (0 unless `DS_LEAN_POS=1`).
+pub(super) fn packet_at() -> u64 {
+    PACKET_AT.with(|c| c.get())
 }
 
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
@@ -3303,6 +3336,8 @@ impl Cp {
             same_run: 0,
             compute,
             regs: Regs::new(),
+            #[cfg(gpu_metal)]
+            stage_cache: (!compute).then(StageCacheRegs::new).flatten(),
             ir_check: super::ircheck::on().then(|| Box::new(super::ircheck::IrCheck::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS, context_defaults()))),
             list_mode: false,
             list_completion: None,
@@ -3425,7 +3460,21 @@ impl Cp {
         }
     }
 
+    #[cfg(gpu_metal)]
+    pub(super) fn draw_stage_keys(&self) -> Option<[(u64, u64); 2]> {
+        self.stage_cache.as_ref().map(|s| s.epochs.map(|epoch| (s.id, epoch)))
+    }
+
+    #[cfg(gpu_metal)]
+    fn invalidate_draw_stages(&mut self) {
+        if let Some(s) = self.stage_cache.as_mut() {
+            s.epochs.iter_mut().for_each(|epoch| *epoch += 1);
+        }
+    }
+
     pub fn set_chunk_state(&mut self, s: &ChunkState) {
+        #[cfg(gpu_metal)]
+        self.invalidate_draw_stages();
         self.repeat_ok = false;
         self.ctx_dirty = true;
         self.ps_dirty = true;
@@ -6506,6 +6555,17 @@ impl Cp {
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(reads, 4);
         }
+        // A label held back (`late_label`) that this read covers: written, and the work before it
+        // completed. (Madden 27 zeroes a GDS counter's save slot with one at a frame's end and
+        // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
+        // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
+        if cfg!(target_os = "macos") && self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) && self.held.is_none() {
+            if let Some(e) = self.exec.as_mut() {
+                e.write_late_labels();
+            }
+            self.sync();
+            return true;
+        }
         let mut waited = false;
         if let Some(e) = self.exec.as_mut() {
             if e.flush_if_writes(reads) {
@@ -6635,6 +6695,8 @@ impl Cp {
     /// bottom-right corners 0x40004000: the title leaves these unprogrammed
     /// for ordinary draws).
     fn clear_context(&mut self) {
+        #[cfg(gpu_metal)]
+        self.invalidate_draw_stages();
         self.regs.ctx.fill(0);
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
@@ -7280,6 +7342,20 @@ impl Cp {
             if space == Space::Sh && (0x08..0x2C).contains(&index) && v[index as usize] != value {
                 self.ps_dirty = true;
             }
+            #[cfg(gpu_metal)]
+            if let Some(s) = self.stage_cache.as_mut().filter(|_| v[index as usize] != value) {
+                let mut stages = s.masks.mask(space, index);
+                if s.perdraw && space == Space::Sh {
+                    for kind in [super::shaders::StageKind::Vertex, super::shaders::StageKind::Pixel] {
+                        let base = super::shaders::draw_user_base(kind);
+                        if (base..base + 32).contains(&index) {
+                            stages &= !(1 << kind as u8);
+                        }
+                    }
+                }
+                s.epochs[0] += u64::from(stages & 1);
+                s.epochs[1] += u64::from(stages >> 1);
+            }
             v[index as usize] = value;
         }
         if let Some(c) = &mut self.ir_check {
@@ -7919,6 +7995,9 @@ impl Cp {
     /// names there (`ir::Body`) and for logs.
     fn packet_inner(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
         let (opcode, h, at, n) = (node.opcode(), node.header, node.source.address, node.payload());
+        if super::shaders::lean_pos_on() {
+            PACKET_AT.with(|c| c.set(at));
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::PacketDispatch);
         let _detail = super::timeline::detail(if is_state(opcode) { "record: state tracking" }
             else if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { "record: draw" }
@@ -9830,6 +9909,8 @@ impl Cp {
             State::Context(ContextStack::Push) => self.ctx_stack.push(self.regs.ctx.clone()),
             State::Context(ContextStack::Pop) => match self.ctx_stack.pop() {
                 Some(c) => {
+                    #[cfg(gpu_metal)]
+                    self.invalidate_draw_stages();
                     self.regs.ctx = c;
                     self.ctx_dirty = true;
                 }
@@ -9840,7 +9921,11 @@ impl Cp {
                 self.clear_context();
             }
             State::Context(ContextStack::Unknown(other)) => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
-            State::ResetShader => self.regs.sh.fill(0),
+            State::ResetShader => {
+                #[cfg(gpu_metal)]
+                self.invalidate_draw_stages();
+                self.regs.sh.fill(0);
+            }
             State::ContextControl => {}
         }
     }

@@ -83,7 +83,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **Frame rate:** 45 to 60 fps from the title through the opening scenes on the RX 9070 XT (2026-12-16).
 - **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing has been added since, but its effect in this game has not been checked ([GPU coverage](gpu-coverage.md#hardware-features)).
 - **Builds:** `5e5bdd99` (2026-12-16), `48cd06c7` (2026-12-13).
-- **macOS:** does not run ([why](../README.md#known-issues)).
+- **macOS:** does not run yet (2026-12-22, M4 Max, native arm64 build). Its code now translates: the translation passed the recompiler's 128 MiB branch reach and needed F16C `vcvtps2ph`, and both are fixed. The blocker is memory layout. The PS5's C library maps its heap at fixed addresses from 12 GiB, where a native macOS process has the system library cache (about 11.8 to 13.4 GiB). With those maps moved (`DS_FIXED_MOVE=1`, an experiment), the game loads data and then reads a bad index in a worker thread. The likely cause is code that reaches the heap by its fixed address. A general fix would place guest memory at an offset from host addresses ([why](../README.md#known-issues)).
 
 ### Ratchet & Clank: Rift Apart
 

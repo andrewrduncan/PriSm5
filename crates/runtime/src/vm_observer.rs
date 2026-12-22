@@ -115,6 +115,17 @@ impl VmObserver for RuntimeVmObserver {
         crate::gpu::imports_may_cover(base, len)
     }
 
+    fn import_in_use_in(&self, base: u64, len: u64, slot: u8) -> bool {
+        // (macOS: by the slot's views. Elsewhere by the guest range, as before: there an
+        // import of the range mapped again holds the old mapping's alias slot as well, until
+        // the range is no longer imported.)
+        if cfg!(target_os = "macos") {
+            crate::gpu::imports_may_cover_in(base, len, slot)
+        } else {
+            crate::gpu::imports_may_cover(base, len)
+        }
+    }
+
     fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64) {
         crate::gpu::dmempool::mapped_over_gpu_writes(base, len, direct, off);
     }

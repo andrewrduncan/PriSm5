@@ -189,6 +189,25 @@ sysv! {
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         if q.remove(id as u64, EVFILT_AMPR) { 0 } else { sce(ENOENT) }
     }
+    /// A one-shot high-resolution timer: the event (data 1) fires once `ts` has passed.
+    fn sceKernelAddHRTimerEvent(h: u64, id: i32, ts: *const [i64; 2], udata: u64) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        if ts.is_null() { return sce(EINVAL); }
+        let [sec, nsec] = *ts;
+        let after = Duration::from_secs(sec.max(0) as u64) + Duration::from_nanos(nsec.max(0) as u64);
+        q.add(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
+        let _ = std::thread::Builder::new().name("hrtimer".into()).spawn(move || {
+            std::thread::sleep(after);
+            if let Some(q) = unsafe { from_handle(h) } {
+                q.trigger(id as u64, EVFILT_HRTIMER, Some(1), None);
+            }
+        });
+        0
+    }
+    fn sceKernelDeleteHRTimerEvent(h: u64, id: i32) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        if q.remove(id as u64, EVFILT_HRTIMER) { 0 } else { sce(ENOENT) }
+    }
     fn sceKernelTriggerUserEvent(h: u64, id: i32, udata: u64) -> i32 {
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         if q.trigger(id as u64, EVFILT_USER, None, Some(udata)) { 0 } else { sce(ENOENT) }
@@ -211,5 +230,6 @@ pub fn register(r: &mut Registry) {
         sceKernelAddUserEventEdge, sceKernelTriggerUserEvent, sceKernelDeleteUserEvent, sceKernelGetEventId,
         sceKernelGetEventFilter, sceKernelGetEventData, sceKernelGetEventUserData, sceKernelGetEventFflags,
         sceKernelGetEventError, sceKernelAddAmprEvent, sceKernelAddAmprSystemEvent, sceKernelDeleteAmprEvent,
+        sceKernelAddHRTimerEvent, sceKernelDeleteHRTimerEvent,
     ]);
 }

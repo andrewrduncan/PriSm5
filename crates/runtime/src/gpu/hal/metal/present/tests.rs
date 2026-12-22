@@ -188,11 +188,11 @@ fn offscreen_layer_presents() {
         let p = pattern(320, 180);
         let src = texture(MTLPixelFormat::RGBA8Unorm, 320, 180, Some(&p), 4);
         for _ in 0..6 {
-            show(ptr, &src, false, false, None);
+            show(ptr, &src, false, false, None, false);
         }
-        show(ptr, &src, false, true, None);
+        show(ptr, &src, false, true, None, false);
         let tex = upload(&p, 320, 180).unwrap();
-        show(ptr, &tex.clone(), false, false, Some(tex));
+        show(ptr, &tex.clone(), false, false, Some(tex), false);
         let after = STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
         let presented = after[PRESENTED] - before[PRESENTED];
         let dropped = after[DROPPED] - before[DROPPED];

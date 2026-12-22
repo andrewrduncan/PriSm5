@@ -272,6 +272,10 @@ impl Lifter<'_> {
                 a.fmul_v(true, false, V4, x, V3);
                 a.frsqrts_v(true, false, V4, V4, V3);
                 a.fmul_v(true, false, d, V3, V4);
+                // (At 0 and infinity the step's x * e is 0 * inf, NaN: x86 gives the estimate,
+                // inf or 0, as frsqrte does. Lanes the step made NaN keep the estimate.)
+                a.fcmeq_v(true, false, V5, d, d);
+                a.bif_v(true, d, V3, V5);
             }),
             // Logic (any element type).
             M::Vandps | M::Vandpd | M::Vpand => self.binop(i, |a, d, x, y| a.and_v(true, d, x, y)),
@@ -290,6 +294,15 @@ impl Lifter<'_> {
             M::Vpaddsw => self.binop(i, |a, d, x, y| a.sqadd_v(true, 1, d, x, y)),
             M::Vpaddusw => self.binop(i, |a, d, x, y| a.uqadd_v(true, 1, d, x, y)),
             M::Vpsubusw => self.binop(i, |a, d, x, y| a.uqsub_v(true, 1, d, x, y)),
+            M::Vpaddsb => self.binop(i, |a, d, x, y| a.sqadd_v(true, 0, d, x, y)),
+            M::Vpaddusb => self.binop(i, |a, d, x, y| a.uqadd_v(true, 0, d, x, y)),
+            M::Vpsubsb => self.binop(i, |a, d, x, y| a.sqsub_v(true, 0, d, x, y)),
+            M::Vpsubsw => self.binop(i, |a, d, x, y| a.sqsub_v(true, 1, d, x, y)),
+            M::Vpsubusb => self.binop(i, |a, d, x, y| a.uqsub_v(true, 0, d, x, y)),
+            M::Vpavgb => self.binop(i, |a, d, x, y| a.urhadd_v(true, 0, d, x, y)),
+            M::Vpavgw => self.binop(i, |a, d, x, y| a.urhadd_v(true, 1, d, x, y)),
+            // (movhlps: the low quadword from the second source's high one, the high from the first's.)
+            M::Vmovhlps => self.binop(i, |a, d, x, y| a.zip2(true, 3, d, y, x)),
             M::Vpmulld => self.binop(i, |a, d, x, y| a.mul_v(true, 2, d, x, y)),
             M::Vpmullw => self.binop(i, |a, d, x, y| a.mul_v(true, 1, d, x, y)),
             M::Vpcmpeqb => self.binop(i, |a, d, x, y| a.cmeq_v(true, 0, d, x, y)),
@@ -348,8 +361,11 @@ impl Lifter<'_> {
                 a.frsqrte_s(false, V3, x);
                 a.fmul_v(false, false, V4, x, V3);
                 a.frsqrts_s(false, V4, V4, V3);
-                a.fmul_v(false, false, V3, V3, V4);
-                a.ins_s0(d, V3);
+                a.fmul_v(false, false, V4, V3, V4);
+                // (0 and infinity: the estimate, as for vrsqrtps.)
+                a.fcmeq_v(false, false, V5, V4, V4);
+                a.bif_v(false, V4, V3, V5);
+                a.ins_s0(d, V4);
             }),
             M::Vcvtss2sd => self.scalar1(i, |a, d, x| a.fcvt_s(true, d, x)),
             M::Vcvtsd2ss => self.scalar1(i, |a, d, x| a.fcvt_s(false, d, x)),
@@ -423,6 +439,7 @@ impl Lifter<'_> {
             M::Vshufpd => self.vshufpd(i),
             M::Vpermilpd => self.vpermilpd(i),
             M::Vpmuludq => self.vpmuludq(i),
+            M::Vpmuldq => self.vpmuldq(i),
             M::Vpsllvd => self.vshift_var(i, 2, 0),
             M::Vpsllvq => self.vshift_var(i, 3, 0),
             M::Vpsrlvd => self.vshift_var(i, 2, 1),
@@ -458,6 +475,7 @@ impl Lifter<'_> {
             M::Vpmaskmovd | M::Vmaskmovps => self.vmaskmov(i, 2),
             M::Vpmaskmovq | M::Vmaskmovpd => self.vmaskmov(i, 3),
             M::Vcvtph2ps => self.vcvtph2ps(i),
+            M::Vcvtps2ph => self.vcvtps2ph(i),
             M::Vpsadbw => self.vpsadbw(i),
             M::Vphminposuw => self.vphminposuw(i),
             M::Vstmxcsr | M::Vldmxcsr => self.mxcsr(i),
@@ -1433,6 +1451,21 @@ impl Lifter<'_> {
         Ok(())
     }
 
+    /// `vpmuldq`: each quadword the signed product of the two sources' even doublewords.
+    fn vpmuldq(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.xtn(false, 3, V3, x);
+            self.a.xtn(false, 3, V4, y);
+            self.a.smull_v(false, 2, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
     /// Shifts by per-element counts: `kind` 0 left, 1 right logical, 2 right arithmetic.
     /// Counts of the element size and beyond give 0 (or the sign).
     fn vshift_var(&mut self, i: &Instruction, size: u32, kind: u32) -> R<()> {
@@ -1792,6 +1825,33 @@ impl Lifter<'_> {
         }
         let d = Self::vreg(i, 0)?;
         self.a.fcvtl_h(false, d, x);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vcvtps2ph: singles to halves, rounded as imm8 says (bit 2 set: as MXCSR, which FPCR's
+    /// rounding mode follows); a 128-bit source's four halves fill the low 64 bits.
+    fn vcvtps2ph(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(2) as u32;
+        let set = imm & 4 == 0;
+        if set {
+            // x86 RC (nearest, down, up, toward zero) as FPCR.RMode (RN, RP, RM, RZ).
+            self.a.mrs_fpcr(T0);
+            self.a.mov(true, T1, T0);
+            self.a.mov_imm(false, T2, [0u64, 2, 1, 3][(imm & 3) as usize]);
+            self.a.bfi(true, T1, T2, 22, 2);
+            self.a.msr_fpcr(T1);
+        }
+        let x = self.vsrc(i, 1, 0, V0)?;
+        self.a.fcvtn_h(false, V1, x);
+        if i.op_register(1).is_ymm() {
+            let h = self.vsrc(i, 1, 1, V2)?;
+            self.a.fcvtn_h(true, V1, h);
+        }
+        if set {
+            self.a.msr_fpcr(T0);
+        }
+        self.vdst(i, 0, V1)?;
         self.clear_upper(i);
         Ok(())
     }

@@ -60,20 +60,31 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 c
             };
+            // (MRT1 as target 0's second blend source: location 0, index 1, no target of its own.)
+            let source1 = tgt == 1 && mrt.source1();
             let (ty, var) = match tr.out_mrt.get(&tgt) {
                 Some(&x) => x,
                 None => {
-                    let ty = match mrt.class {
-                        1 => tr.t.v4i,
-                        2 => tr.t.v4u,
-                        _ => tr.t.v4f,
-                    };
-                    let v = tr.output(ty, None, Some(tgt));
+                    let ty = mrt_type(tr, mrt);
+                    let v = if source1 { tr.output_indexed(ty, 0, 1) } else { tr.output(ty, None, Some(tgt)) };
                     tr.out_mrt.insert(tgt, (ty, v));
                     (ty, v)
                 }
             };
-            tr.mrt_mask |= 1 << tgt;
+            if !source1 {
+                tr.mrt_mask |= 1 << tgt;
+            }
+            // Target 0's blend reads source 1, and no MRT1 export came first: zeros there until one
+            // does (a program that exports none leaves the hardware's second source undefined; the
+            // host refuses a pipeline without the output).
+            if tgt == 0 && tr.spec.mrt[1].source1() && !tr.out_mrt.contains_key(&1) {
+                let ty1 = mrt_type(tr, tr.spec.mrt[1]);
+                let v1 = tr.output_indexed(ty1, 0, 1);
+                tr.out_mrt.insert(1, (ty1, v1));
+                let z = if ty1 == tr.t.v4f { tr.f(0.0) } else if ty1 == tr.t.v4i { tr.i(0) } else { tr.u(0) };
+                let zv = e(tr.b.composite_construct(ty1, None, [z, z, z, z]))?;
+                ok(tr.b.store(v1, zv, None, []))?;
+            }
             let mut cs = Vec::new();
             for c in comps {
                 cs.push(if ty == tr.t.v4f {
@@ -344,6 +355,15 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         _ => tr.warn(format!("export target {tgt} ignored")),
     }
     Ok(())
+}
+
+/// The vector type of colour output `mrt`: its target's number type (`MrtSpec::num_class`).
+fn mrt_type(tr: &T, mrt: crate::translate::MrtSpec) -> Word {
+    match mrt.num_class() {
+        1 => tr.t.v4i,
+        2 => tr.t.v4u,
+        _ => tr.t.v4f,
+    }
 }
 
 // ---------------------------------------------------------------------------

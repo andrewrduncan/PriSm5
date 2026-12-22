@@ -186,7 +186,10 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     // (The patches applied are part of what the translation depends on.)
     let key = recomp::cache::hash(elf, tk ^ recomp::cache::hash(report.join("\n").as_bytes(), 0x7061));
     let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{}-{key:016x}.bin", std::path::Path::new(name).file_name().map_or("module".into(), |n| n.to_string_lossy()))));
-    if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img))) {
+    crate::startprogress::set(if file.as_deref().is_some_and(|f| f.is_file()) { crate::startprogress::LOADING_CODE } else { crate::startprogress::TRANSLATING });
+    let tr = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img)));
+    crate::startprogress::set(if tr.is_some() { crate::startprogress::STARTING } else { crate::startprogress::TRANSLATING });
+    if let Some(tr) = tr {
         crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
         let more = recomp::translate::More::patched(img, patches).map_err(|e| format!("{name}: {e}"))?;
         return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
@@ -206,6 +209,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
             crate::warn!("{name}: keeping the translation: {e}");
         }
     }
+    crate::startprogress::set(crate::startprogress::STARTING);
     crate::info!(
         "{name}: translated {} functions, {} instructions ({} left to trap) into {} KiB in {:.2?}",
         tr.stats.functions,
@@ -254,6 +258,13 @@ pub fn bind_hle() {
         }
     }
     crate::info!("{n} host functions bound for translated code");
+    if crate::hle::LENIENT_IMPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let stubs = crate::hle::UNRESOLVED_STUBS.read().clone();
+        for &a in &stubs {
+            recomp::native::bind_host(a, crate::hle::lenient_native as usize as u64);
+        }
+        crate::info!("{} unresolved imports return 0 (`DS_LENIENT_IMPORTS`)", stubs.len());
+    }
 }
 
 /// A thread's state for running title code.

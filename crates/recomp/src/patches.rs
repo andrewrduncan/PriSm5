@@ -188,6 +188,17 @@ pub fn titles() -> Vec<Result<Title, String>> {
     title_packs::named("cpu.patches").map(|f| parse(&format!("{}/{}", f.pack, f.name), f.text)).collect()
 }
 
+/// The title's `env.defaults`: `KEY=VALUE` lines (`#` comments), settings it needs on the Mac.
+pub fn env_defaults(id: &str) -> Vec<(String, String)> {
+    title_packs::named("env.defaults")
+        .filter(|f| f.pack == id)
+        .flat_map(|f| f.text.lines())
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
 /// The patches of the title with this ID (none: the title has none, or its file doesn't read,
 /// which the tests rule out).
 pub fn for_title(id: &str) -> Option<Title> {

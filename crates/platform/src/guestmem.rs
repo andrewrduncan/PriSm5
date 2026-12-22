@@ -106,6 +106,12 @@ pub trait VmObserver: Send + Sync {
 
     /// Legacy Vulkan alias lifetime check. True while a host import prevents releasing it.
     fn import_in_use(&self, base: u64, len: u64) -> bool;
+    /// `import_in_use` for the alias views of `slot` alone: an import made through another
+    /// slot's views (the same guest range mapped again) does not hold this slot's.
+    fn import_in_use_in(&self, base: u64, len: u64, slot: u8) -> bool {
+        let _ = slot;
+        self.import_in_use(base, len)
+    }
 
     /// Legacy physical-reuse diagnostic before mapping section pages. DS_PHYS_WAIT can wait
     /// here under the table lock when explicitly enabled, independently of event delivery. Native memory
@@ -959,7 +965,7 @@ pub fn section_commit(observer: &impl VmObserver, hooks: crate::sections::Sectio
     if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot), hooks) {
         observer.log_memory(MemoryLogLevel::Warn, format_args!("mem: {e}"));
         if let Ok(slot) = alias {
-            sec::alias_unref(addr, size, slot, |_, _| false);
+            sec::alias_unref(addr, size, slot, |_, _, _| false);
         }
         if which == Sec::Anon {
             sec::anon_free(off, size);
@@ -1009,13 +1015,13 @@ pub fn section_release(observer: &impl VmObserver, v: &Vma) {
         crate::memlock::step(&mut t, "release: alias left for after the lock");
         return;
     }
-    release_alias_and_pages(later, |a, n| observer.import_in_use(a, n));
+    release_alias_and_pages(later, |a, n, s| observer.import_in_use_in(a, n, s));
     crate::memlock::step(&mut t, "release: alias");
 }
 
 /// A released mapping's alias references and anonymous pages (`section_release`).
-fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64), imported: impl Fn(u64, u64) -> bool) {
-    for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
+fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64), imported: impl Fn(u64, u64, u8) -> bool) {
+    for slot in 0..crate::sections::alias_slots() as u8 {
         if slots & (1 << slot) != 0 {
             crate::sections::alias_unref(start, size, slot, &imported);
         }
@@ -1039,14 +1045,14 @@ thread_local! {
 /// through it; a commit meanwhile finds the old alias still referenced and takes another slot
 /// (`alias_maps` checks what an alias maps); the anonymous pages come free a moment later.
 /// `DS_RELEASE_IN_LOCK=1`: as before, inside the lock.
-pub fn releases_after_the_lock(on: bool, imported: fn(u64, u64) -> bool) -> ReleasesAfter {
+pub fn releases_after_the_lock(on: bool, imported: fn(u64, u64, u8) -> bool) -> ReleasesAfter {
     let outer = RELEASES_LATER.with(|d| d.0.replace(on || d.0.get()));
     ReleasesAfter { outer, imported }
 }
 
 pub struct ReleasesAfter {
     outer: bool,
-    imported: fn(u64, u64) -> bool,
+    imported: fn(u64, u64, u8) -> bool,
 }
 
 impl Drop for ReleasesAfter {

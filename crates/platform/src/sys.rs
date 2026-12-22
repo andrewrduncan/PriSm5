@@ -142,6 +142,70 @@ pub const MAP_FIXED_NOREPLACE: i32 = libc::MAP_FIXED_NOREPLACE;
 #[cfg(target_os = "macos")]
 pub const MAP_FIXED_NOREPLACE: i32 = 0;
 
+/// `mmap`'s flag for "exactly [a, e), over no mapping": `MAP_FIXED_NOREPLACE` on Linux. macOS
+/// has none and ignores hints below 63 GiB (a native process's shared region spans ~11.8-63
+/// GiB, the dyld cache in its first ~1.6 GiB, the rest an empty placeholder kept for the cache's
+/// growth). With `DS_SHARED_TAIL=1` (experiment, off): `MAP_FIXED` where [a, e) lies wholly in
+/// that empty placeholder, which mapping over leaves the cache untouched (this process's view of
+/// the range only); elsewhere 0, a hint the caller checks. Makes no allocation.
+#[cfg(target_os = "linux")]
+pub fn fixed_noreplace(_a: usize, _e: usize) -> i32 {
+    libc::MAP_FIXED_NOREPLACE
+}
+#[cfg(target_os = "macos")]
+pub fn fixed_noreplace(a: usize, e: usize) -> i32 {
+    if a != 0 && shared_tail_enabled() && shared_region_spare(a as u64, e as u64) { libc::MAP_FIXED } else { 0 }
+}
+
+/// `DS_SHARED_TAIL=1`, read once without allocating.
+#[cfg(target_os = "macos")]
+fn shared_tail_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = unsafe { libc::getenv(c"DS_SHARED_TAIL".as_ptr()) };
+            let on = !v.is_null() && unsafe { *v } == b'1' as libc::c_char;
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// Whether nothing is mapped in [a, e) but, at most, the empty part of the shared region: no
+/// top-level entry there (a range given back after the placeholder was mapped over), or the
+/// entry is the region's submap and inside it [a, e) is one entry with no access and no object.
+#[cfg(target_os = "macos")]
+pub fn shared_region_spare(a: u64, e: u64) -> bool {
+    // (`vm_region_submap_info_64`: 21 words; protection at 0, max_protection 4, is_submap 48,
+    // object_id 56. The first entry at or after `a` at that depth.)
+    let entry = |depth: u32| -> Option<(u64, u64, u32, [u32; 21])> {
+        let (mut at, mut size, mut d, mut info, mut count) = (a, 0u64, depth, [0u32; 21], 21u32);
+        #[allow(deprecated)]
+        let task = unsafe { libc::mach_task_self() };
+        let r = unsafe { mach_vm_region_recurse(task, &mut at, &mut size, &mut d, info.as_mut_ptr(), &mut count) };
+        (r == 0).then_some((at, at + size, d, info))
+    };
+    // (A hole only below 63 GiB, where the kernel places nothing itself: no other thread's
+    // mapping can land there between this check and the caller's `MAP_FIXED`.)
+    const KERNEL_PLACES_FROM: u64 = 0xfc0000000;
+    let Some((s0, e0, _, top)) = entry(0) else { return e <= KERNEL_PLACES_FROM };
+    if s0 >= e {
+        return e <= KERNEL_PLACES_FROM;
+    }
+    if !(s0 <= a && e <= e0 && top[12] != 0) {
+        return false;
+    }
+    let Some((s1, e1, 1, sub)) = entry(1) else { return false };
+    s1 <= a && e <= e1 && sub[0] == 0 && sub[1] == 0 && sub[12] == 0 && sub[14] == 0
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mach_vm_region_recurse(task: libc::mach_port_t, address: *mut u64, size: *mut u64, depth: *mut u32, info: *mut u32, count: *mut u32) -> i32;
+}
+
 /// Copies `len` bytes from this process's address `from` to `to` without faulting on
 /// unmapped memory (Linux `process_vm_readv`; macOS `mach_vm_read_overwrite`). The bytes
 /// copied (all or nothing on macOS), or -1.

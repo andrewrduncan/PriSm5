@@ -1726,7 +1726,7 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
             }
             Err(e) => {
                 crate::warn!("mem: the mixed range's view at {w:#x}: {e} (the window stays private)");
-                sec::alias_unref(w, win, slot, |_, _| false);
+                sec::alias_unref(w, win, slot, |_, _, _| false);
             }
         }
         w += win;
@@ -1748,7 +1748,7 @@ fn mixed_view_release(w: u64) {
         VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
+        crate::sections::alias_unref(w, win, slot, |a, n, s| VM_OBSERVER.import_in_use_in(a, n, s));
     }
     VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1778,7 +1778,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
+        crate::sections::alias_unref(w, win, slot, |a, n, s| VM_OBSERVER.import_in_use_in(a, n, s));
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
@@ -2579,7 +2579,7 @@ pub use ::platform::guestmem::ReleasesAfter;
 pub fn releases_after_the_lock() -> ReleasesAfter {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = !*OFF.get_or_init(|| env_is("DS_RELEASE_IN_LOCK", "1")) && crate::sections::on();
-    ::platform::guestmem::releases_after_the_lock(on, |a, n| VM_OBSERVER.import_in_use(a, n))
+    ::platform::guestmem::releases_after_the_lock(on, |a, n, s| VM_OBSERVER.import_in_use_in(a, n, s))
 }
 
 pub use crate::gpu::dmempool::PENDING_STATS;
@@ -2612,7 +2612,7 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
     let target = |v: &Vma| if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
     // (An alias in the slot over a mapping counts only when it maps that
     // mapping's section pages: `sections::alias_maps`.)
-    let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+    let slot = (0..sec::alias_slots() as u8).find(|&slot| {
         vmas.iter().all(|v| {
             let (which, off) = target(v);
             sec::alias_maps(v.start, v.size, slot, which, off) || sec::alias_free(v.start, v.size, slot)
@@ -2652,7 +2652,7 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
     if p < end {
         return None;
     }
-    (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+    (0..sec::alias_slots() as u8).find(|&slot| {
         vmas.iter().all(|v| {
             let (lo, hi) = (v.start.max(start), v.end().min(end));
             let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };

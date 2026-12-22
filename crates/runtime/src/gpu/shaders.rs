@@ -351,6 +351,8 @@ impl<T> std::ops::Deref for Local<T> {
 pub struct Translated {
     pub program_hash: u64,
     pub binding_facts: super::record_opts::BindingFacts,
+    #[cfg(gpu_metal)]
+    pub vsharp_candidates: u64,
     pub out: Output,
     pub plan: Arc<Plan>,
     /// Cache key (program hash ^ specialization hash).
@@ -1811,6 +1813,7 @@ pub enum Resolved {
 /// threads share their reference counts, so a copy of a preparation
 /// touches only this block's (contended clones cost up to ~100 ns each on
 /// the development machine's Ryzen 9 5900X).
+#[cfg_attr(gpu_metal, derive(Clone))]
 pub struct Found {
     pub insts: Arc<Local<Vec<rdna::Inst>>>,
     pub tr: Arc<Local<Translated>>,
@@ -2105,6 +2108,13 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
+        // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
+        // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
+        // its MRT1 export at location 1 where the pipeline blends with source 1.)
+        // (Only where that is on: elsewhere each blend state would prepare the stage again.)
+        if cfg!(gpu_metal) || dual_source_on() {
+            ps_ctx.push(CB_BLEND0_CONTROL);
+        }
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
         let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
@@ -2118,6 +2128,154 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     });
     let e = &l[kind as usize];
     (&e.0, &e.1)
+}
+
+/// Register writes that invalidate a cached vertex or pixel preparation.
+#[cfg(gpu_metal)]
+pub(super) struct DrawStageRegMasks {
+    sh: [u8; super::cp::SH_DWORDS],
+    ctx: [u8; super::cp::CTX_DWORDS],
+}
+
+#[cfg(gpu_metal)]
+impl DrawStageRegMasks {
+    pub(super) fn get() -> &'static Self {
+        static MASKS: std::sync::OnceLock<DrawStageRegMasks> = std::sync::OnceLock::new();
+        MASKS.get_or_init(|| {
+            let mut sh = [0; super::cp::SH_DWORDS];
+            let mut ctx = [0; super::cp::CTX_DWORDS];
+            for (bit, kind) in [StageKind::Vertex, StageKind::Pixel].into_iter().enumerate() {
+                let (sh_regs, ctx_regs) = reg_lists(kind);
+                for &i in sh_regs {
+                    sh[i as usize] |= 1 << bit;
+                }
+                for &a in ctx_regs {
+                    ctx[((a - 0x28000) / 4) as usize] |= 1 << bit;
+                }
+            }
+            Self { sh, ctx }
+        })
+    }
+
+    pub(super) fn mask(&self, space: Space, index: u32) -> u8 {
+        match space {
+            Space::Sh => self.sh.get(index as usize).copied().unwrap_or(0),
+            Space::Ctx => self.ctx.get(index as usize).copied().unwrap_or(0),
+            Space::Uc => 0,
+        }
+    }
+}
+
+/// The SH user words used by each draw stage.
+#[cfg(gpu_metal)]
+pub(super) fn draw_user_base(kind: StageKind) -> u32 {
+    match kind {
+        StageKind::Vertex => GS_USER_DATA,
+        StageKind::Pixel => PS_USER_DATA,
+        StageKind::Compute => unreachable!("compute has no draw stage cache"),
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn gpu_perdraw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_PERDRAW").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn gpu_vsharp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    gpu_perdraw() && *ON.get_or_init(|| std::env::var("DS_GPU_VSHARP").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn use_vsharp_translation(p: &mut Prepared, mask: u64) -> bool {
+    // Keep alternate translations local to the recording thread, including
+    // failures, so a rejected translation takes the ordinary path on reuse.
+    thread_local! {
+        static VARIANTS: std::cell::RefCell<HashMap<(u64, u64), Option<Arc<Local<Translated>>>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let key = (p.tr.key, mask);
+    let variant = VARIANTS.with_borrow_mut(|variants| variants.entry(key).or_insert_with(|| {
+        let mut spec = p.tr.spec.clone();
+        spec.gpu_res = mask;
+        let (plan_key, spec_hash) = stored_spec_keys(p.code_hash, &spec);
+        let mut live = spec.clone();
+        live.code_base = p.addr;
+        let tr = translate_kept(p.addr, &p.insts, &p.tr.plan, plan_key, spec_hash, &live, spec).ok()?;
+        Some(Arc::new(Local(tr)))
+    }).clone());
+    let Some(tr) = variant else { return false };
+    Arc::make_mut(&mut p.found).tr = tr;
+    true
+}
+
+/// Read live register values and disqualify a preparation if it uses a register
+/// outside the list tracked by the command processor.
+#[cfg(gpu_metal)]
+pub(super) struct DrawStageRegs<'a> {
+    cp: &'a Cp,
+    masks: &'static DrawStageRegMasks,
+    bit: u8,
+    pub missed: std::cell::Cell<bool>,
+}
+
+#[cfg(gpu_metal)]
+impl<'a> DrawStageRegs<'a> {
+    pub(super) fn new(cp: &'a Cp, kind: StageKind) -> Self {
+        Self { cp, masks: DrawStageRegMasks::get(), bit: 1 << kind as u8, missed: std::cell::Cell::new(false) }
+    }
+}
+
+#[cfg(gpu_metal)]
+impl RegRead for DrawStageRegs<'_> {
+    fn sh(&self, i: u32) -> u32 {
+        if self.masks.mask(Space::Sh, i) & self.bit == 0 {
+            self.missed.set(true);
+        }
+        self.cp.sh(i)
+    }
+
+    fn ctx(&self, a: u32) -> u32 {
+        if self.masks.mask(Space::Ctx, (a - 0x28000) / 4) & self.bit == 0 {
+            self.missed.set(true);
+        }
+        self.cp.ctx(a)
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
+    static PROBE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PROBE_ENV.get_or_init(|| std::env::var_os("DS_PROBE").is_some())
+        || PROBE_ON.load(std::sync::atomic::Ordering::Acquire)
+        || super::capture::vs_dump_for(vs).is_some()
+        || ps_tests_census()
+        || mrtz_census()
+        || r2_check()
+        || lean::check_on()
+        || repeat_stats_on()
+    {
+        return None;
+    }
+    let registrations = crate::hle::libs::agc::shader_registrations();
+    (registrations == guest_gpu::shader_metadata::published_shader_registrations()).then(|| [
+        super::tune::generation(),
+        BATCH_GEN.load(std::sync::atomic::Ordering::Acquire),
+        registrations,
+    ])
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn cacheable_draw_program(p: &Prepared) -> bool {
+    // Registered code is immutable for one registration. Check that preparation
+    // kept the registered instructions, including when the full path links calls.
+    LOCAL_PROGRAMS.with(|m| {
+        m.borrow().get(&p.addr).is_some_and(|e| {
+            e.0 == crate::hle::libs::agc::shader_registrations() && Arc::ptr_eq(&e.2, &p.insts)
+        })
+    })
 }
 
 /// The registers a stage preparation reads, captured ahead of execution
@@ -2186,10 +2344,156 @@ impl RegRead for StageRegs {
 /// preparation kept them after the pages were mapped (DS_PREP_CHECK, run
 /// 20261013-064118).
 pub fn words_unchanged(p: &Prepared) -> bool {
+    compare_words(p, true)
+}
+
+/// A cache hit needs the same answer as a fresh reader, including the order
+/// in which that reader would discover stale forwarded entries.
+#[cfg(gpu_metal)]
+pub(super) fn draw_words_unchanged(p: &Prepared) -> bool {
+    super::forward::validate_unforwarded(&p.reads, || compare_words(p, false))
+}
+
+/// Which user words affect CPU resolution, and which scalar reads at the
+/// end of preparation can be refreshed independently into the draw's upload.
+#[cfg(gpu_metal)]
+pub(super) struct DrawPayload {
+    cpu_user: u32,
+    first_load: usize,
+    prefix_words: usize,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[cfg(gpu_metal)]
+impl DrawPayload {
+    pub(super) fn new(p: &Prepared) -> Option<Self> {
+        fn ptr(p: &Ptr) -> u32 {
+            let bit = |k: u16| 1u32.checked_shl(k as u32).unwrap_or(0);
+            match p {
+                Ptr::User(k) => bit(*k) | bit(*k + 1),
+                Ptr::Pair(lo, hi, _) => bit(*lo) | bit(*hi),
+                Ptr::Mem(p, _) | Ptr::Base(p, _) => ptr(p),
+                Ptr::Pc(_) => 0,
+            }
+        }
+
+        let plan = &p.tr.plan;
+        if p.tr.spec.batched || p.tr.spec.gpu_loads != 0 || !plan.calls.is_empty() {
+            return None;
+        }
+        let mut cpu_user = 0;
+        for r in &plan.resources {
+            // Table selection, open lengths and inferred descriptors can
+            // inspect more than their immediate provenance.
+            if r.runtime || r.open || r.picked || r.written {
+                return None;
+            }
+            for w in &r.dwords {
+                cpu_user |= match w {
+                    Prov::Const(_) => 0,
+                    Prov::User(k) => 1u32.checked_shl(*k as u32).unwrap_or(0),
+                    Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => ptr(p),
+                    _ => return None,
+                };
+            }
+        }
+        if p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if count_in_doubt(v))) {
+            return None;
+        }
+        let first_load = plan.loads.iter().enumerate().rposition(|(i, load)| {
+            !plan.load_data.get(i).copied().unwrap_or(false)
+                || !matches!(load.ptr, Ptr::User(_) | Ptr::Pair(..) | Ptr::Pc(_))
+        }).map_or(0, |i| i + 1);
+        for l in &plan.loads[..first_load] {
+            cpu_user |= ptr(&l.ptr);
+        }
+
+        let suffix = &plan.loads[first_load..];
+        let suffix_words = suffix.iter().map(|l| l.dwords as usize).sum::<usize>();
+        let prefix_words = p.words.len().checked_sub(suffix_words)?;
+        if !suffix.is_empty() {
+            let data = p.data_loads.get(p.data_loads.len().checked_sub(suffix.len())?..)?;
+            let first_slot = translate::SGPR_DATA_USER + plan.loads[..first_load].iter().map(|l| l.dwords).sum::<u32>();
+            if data[0].word as usize != prefix_words || data[0].sgpr != first_slot {
+                return None;
+            }
+        }
+        let mut remaining = prefix_words as u64 * 4;
+        let ranges = p.reads.iter().map_while(|&(a, n)| {
+            let take = n.min(remaining);
+            remaining -= take;
+            (take > 0).then_some((a, take))
+        }).collect();
+        Some(Self { cpu_user, first_load, prefix_words, ranges })
+    }
+
+    pub(super) fn refresh(&self, old: &Prepared, user: UserData) -> Option<Prepared> {
+        if old.user.len() != user.len() || old.user.iter().zip(user.iter()).enumerate()
+            .any(|(i, (a, b))| a != b && self.cpu_user & (1 << i) != 0) {
+            return None;
+        }
+        if !super::forward::validate_unforwarded(&self.ranges, || {
+            let mut offset = 0;
+            self.ranges.iter().all(|&(addr, bytes)| {
+                let n = (bytes / 4) as usize;
+                let words = &old.words[offset..offset + n];
+                offset += n;
+                words.iter().enumerate().all(|(i, &want)| {
+                    // The cache checks the mapping generation before calling.
+                    unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) == want }
+                })
+            })
+        }) {
+            return None;
+        }
+        let mut p = old.clone();
+        p.user = user;
+        p.sgpr_data[..user.len()].copy_from_slice(&user);
+        let loads = &old.tr.plan.loads[self.first_load..];
+        if loads.is_empty() {
+            return Some(p);
+        }
+
+        // Build exactly the read list a fresh preparation would use, so the
+        // regular post-preparation GPU-write checks still cover these bytes.
+        let first_data = old.data_loads.len() - loads.len();
+        let mut rd = Reader::new(old.addr);
+        rd.load_spans();
+        rd.reads.extend_from_slice(&self.ranges);
+        rd.words.extend_from_slice(&old.words[..self.prefix_words]);
+        let mut data_loads = pool::loads(old.data_loads.len());
+        data_loads.extend_from_slice(&old.data_loads[..first_data]);
+        for (l, saved) in loads.iter().zip(&old.data_loads[first_data..]) {
+            let addr = rd.ptr(&l.ptr, &user)?.checked_add(l.offset as u64)?;
+            let word = rd.words.len() as u32;
+            let start = saved.sgpr as usize;
+            if !rd.read_into(addr, &mut p.sgpr_data[start..start + l.dwords as usize]) {
+                return None;
+            }
+            data_loads.push(DataLoad { addr, word, ..*saved });
+        }
+        if !super::forward::validate_unforwarded(&rd.reads, || true) {
+            return None;
+        }
+        rd.save_spans();
+        let Reader { reads, words, unread, .. } = rd;
+        p.found = Arc::new(Found {
+            insts: old.insts.clone(), tr: old.tr.clone(), resources: old.resources.clone(),
+            res_addrs: old.res_addrs.clone(), reads, words, unread, data_loads,
+        });
+        Some(p)
+    }
+}
+
+fn compare_words(p: &Prepared, forward: bool) -> bool {
     let checked = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen;
     if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
         return false;
     }
+    #[cfg(gpu_metal)]
+    let mut small = [0u32; 32];
+    #[cfg(gpu_metal)]
+    let mut large = Vec::new();
     let mut k = 0usize;
     for &(a, n) in p.reads.iter() {
         let m = (n / 4) as usize;
@@ -2197,13 +2501,23 @@ pub fn words_unchanged(p: &Prepared) -> bool {
             return false;
         }
         let Some(want) = p.words.get(k..k + m) else { return false };
-        if super::forward::active() {
+        if forward && super::forward::active() {
             // As the reader sees them now (`gpu::forward`).
-            let mut now = vec![0u32; m];
+            #[cfg(gpu_metal)]
+            let now = if let Some(words) = small.get_mut(..m) {
+                words
+            } else {
+                large.resize(m, 0);
+                large.as_mut_slice()
+            };
+            #[cfg(not(gpu_metal))]
+            let mut storage = vec![0u32; m];
+            #[cfg(not(gpu_metal))]
+            let now = storage.as_mut_slice();
             for (j, o) in now.iter_mut().enumerate() {
                 *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
             }
-            super::forward::overlay(a, &mut now);
+            super::forward::overlay(a, now);
             if now != want {
                 return false;
             }
@@ -2613,6 +2927,11 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
+
+/// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
+pub(super) fn lean_pos_on() -> bool {
+    lean::pos_on()
+}
 pub(super) use lean::{join_content, join_items, join_keys_on, JoinFirst};
 
 /// What a compute stage's template is checked against besides its registers (`tune join`:
@@ -3966,6 +4285,18 @@ const DB_STENCILREFMASK_BF: u32 = 0x28434;
 const DB_ALPHA_TO_MASK: u32 = 0x28B70;
 const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
 const CB_COLOR0_INFO: u32 = 0x28C70;
+const CB_BLEND0_CONTROL: u32 = 0x28780;
+
+/// Dual-source blending translated (`MrtSpec::apply_dual_source`): off by default for now,
+/// `DS_DUAL_SOURCE=1` turns it on. With it, Madden 27's volumetric fog pass runs (its pipeline
+/// was refused before) and covers the whole field in flat grey: the translation matches the
+/// program (source 1 = (0, 0, 0, transmittance)), so an input of the fog (its froxel volumes or
+/// the depth it reads) is wrong and is being traced. Until then the passes stay refused, as
+/// before, rather than greying the picture.
+pub(super) fn dual_source_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() == Some("1"))
+}
 
 /// Whether the draw's state lets the depth and stencil tests run before a
 /// pixel program that writes no memory (`Spec::early_ok`): it exports no
@@ -4343,6 +4674,12 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         };
         // (The target's channel order: COMP_SWAP and the host format's, `images::cb_layout`.)
         *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) };
+    }
+    // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
+    // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).
+    // (Off unless `DS_DUAL_SOURCE=1` for now: `dual_source_on`.)
+    if dual_source_on() {
+        MrtSpec::apply_dual_source(&mut mrt, ctx(CB_BLEND0_CONTROL));
     }
     // A batched draw's pixel stage takes its SGPR data offset at the
     // `BATCH_VARYING` location: not batched when one of its own inputs is
@@ -6352,7 +6689,30 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     if atomic64_fallbacks != [0; 3] {
         note_atomic64_program(program_hash, atomic64_fallbacks);
     }
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+    #[cfg(gpu_metal)]
+    let vsharp_candidates = if gpu_vsharp() && key_spec.stage != Stage::Compute && plan.calls.is_empty() {
+        let mut mask = 0;
+        for (i, r) in plan.resources.iter().take(64).enumerate() {
+            if r.kind == ResKind::Buffer && !r.runtime && !r.written && !r.open && !r.picked && !r.formatted {
+                mask |= 1 << i;
+            }
+        }
+        // Match the translator's raw dword MUBUF path. Typed, scalar,
+        // sub-dword, LDS and TFE instructions retain their usual bindings.
+        for ins in insts {
+            let Some(&(i, _)) = plan.inst_res.get(&ins.pc) else { continue };
+            if i < 64 && mask & (1 << i) != 0
+                && !(ins.enc == rdna::Enc::Mubuf && ins.w0 & (1 << 16) == 0 && ins.w1 & (1 << 23) == 0
+                    && ins.name().is_some_and(|n| n.starts_with("buffer_load_dword")))
+            {
+                mask &= !(1 << i);
+            }
+        }
+        mask
+    } else {
+        0
+    };
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),

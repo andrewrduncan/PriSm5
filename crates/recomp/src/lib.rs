@@ -17,9 +17,11 @@ pub mod lift;
 pub mod glue;
 pub mod f80;
 pub mod interp;
+pub mod mmx;
 pub mod inventory;
 pub mod translate;
 pub mod patches;
+pub mod progress;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod rt;
 #[cfg(target_os = "macos")]

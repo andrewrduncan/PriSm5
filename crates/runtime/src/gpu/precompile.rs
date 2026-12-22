@@ -2070,6 +2070,17 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     // (Recipes written before the fill mode was kept: filled.)
     let fill = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
+    // (A recipe recorded before dual-source blending was translated, `MrtSpec::apply_dual_source`:
+    // its pixel stage writes source 1 to location 1 and its state binds a second target, a
+    // pipeline the host refuses. Left out; the draw records the recipe anew.)
+    // (On Vulkan only with `DS_DUAL_SOURCE=1`: without it the draw records the same recipe again,
+    // and its pipeline would never be made ahead.)
+    if (cfg!(gpu_metal) || super::shaders::dual_source_on())
+        && ps_seen.as_ref().is_some_and(|p| !p.mrt[1].source1())
+        && MrtSpec::blend_reads_source1(state.blend[0])
+    {
+        return None;
+    }
     Some(GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state })
 }
 

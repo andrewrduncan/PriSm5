@@ -179,6 +179,10 @@ sysv! {
         *dt = tick_to_dt(UNIX_EPOCH_TICK + t as u64 * 1_000_000);
         0
     }
+    fn sceRtcGetTime_t(dt: *const DateTime, t: *mut i64) -> i32 {
+        if dt.is_null() || t.is_null() { return ERR_INVALID; }
+        match dt_to_tick(&*dt) { Some(k) => { *t = (k as i64 - UNIX_EPOCH_TICK as i64).div_euclid(1_000_000); 0 } None => ERR_INVALID }
+    }
     fn sceRtcGetDayOfWeek(year: i32, month: i32, day: i32) -> i32 {
         let days = days_from_civil(year as i64, month as i64, day as i64);
         (days + 4).rem_euclid(7) as i32 // 1970-01-01 was a Thursday
@@ -200,7 +204,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceRtc", [
         sceRtcFormatRFC3339, sceRtcParseRFC3339,
         sceRtcGetTickResolution, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentTick, sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime,
-        sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t,
+        sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t, sceRtcGetTime_t,
         sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime,
     ]);
 }
