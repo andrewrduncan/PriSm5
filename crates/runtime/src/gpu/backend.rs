@@ -186,12 +186,17 @@ impl Backend for VulkanBackend {
         // The end of an actual host write, in the order HostWrite's guard used before M5.
         // Sparse write-watch samples still use the backend's bulk zk::cpu_written path.
         super::homes::cpu_written(range.start, range.size);
+        // (File reads and other host writes into guest memory: the kernel's stores may not mark
+        // the write watch.)
+        super::zk::cpu_dirty_range(range.start, range.size);
         super::resident::host_write_end(range.start, range.size);
         super::fe2::host_write_end(range.start, range.size);
     }
 
     fn remapped(&self, range: GuestRange, kind: RemapKind) {
         use super::track;
+        // (New pages under the range may hold anything: not known zero.)
+        super::zk::cpu_dirty_range(range.start, range.size);
         track::remapped(range.start, range.size, match kind {
             RemapKind::Commit => track::REMAP_COMMIT,
             RemapKind::Decommit => track::REMAP_DECOMMIT,
