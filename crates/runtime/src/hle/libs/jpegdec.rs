@@ -80,10 +80,14 @@ struct Context {
 const _: () = assert!(size_of::<CreateParam>() == 0xC && size_of::<ParseParam>() == 0x10);
 const _: () = assert!(size_of::<DecodeParam>() == 0x30 && size_of::<ImageInfo>() == 0x24);
 
-/// A guest range worth touching: memory the map knows, or the guest stacks (0xfb..), which
-/// `mem::readable` does not answer for.
+/// A guest range the title may read: mapped memory or a thread's stack.
 fn ok(a: u64, n: u64) -> bool {
-    a >= 0x10000 && (crate::mem::readable(a, n) || ((0xfb_0000_0000..0xfc_0000_0000).contains(&a) && a + n <= 0xfc_0000_0000))
+    a >= 0x10000 && (crate::mem::readable(a, n) || crate::thread::on_guest_stack(a, n))
+}
+
+/// The same for a range written here.
+fn ok_out(a: u64, n: u64) -> bool {
+    a >= 0x10000 && (crate::mem::writable(a, n) || crate::thread::on_guest_stack(a, n))
 }
 
 /// The block at `a`, or None for an address that holds none.
@@ -255,7 +259,7 @@ sysv! {
         let need = match work_size(&p) { Ok(n) => n, Err(e) => return e };
         if work == 0 { return INVALID_ADDR; }
         if size < need { return INVALID_SIZE; }
-        if !ok(handle, 8) || !ok(work, need as u64) { return INVALID_ADDR; }
+        if !ok_out(handle, 8) || !ok_out(work, need as u64) { return INVALID_ADDR; }
         let at = work.next_multiple_of(32);
         std::ptr::write(at as *mut Context, Context { this: at, max_width: p.max_width.next_multiple_of(32) });
         std::ptr::write_unaligned(handle as *mut u64, at);
@@ -271,7 +275,7 @@ sysv! {
         if p.jpeg == 0 { return INVALID_ADDR; }
         if p.jpeg_size == 0 { return INVALID_SIZE; }
         if !scale_ok(p.mode, p.down_scale) { return INVALID_PARAM; }
-        if !ok(info, size_of::<ImageInfo>() as u64) || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
+        if !ok_out(info, size_of::<ImageInfo>() as u64) || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
         let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
         std::ptr::write_unaligned(info as *mut ImageInfo, i);
@@ -292,12 +296,12 @@ sysv! {
         let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
         let pitch = match fit(&i, &p, texel, c.max_width) { Ok(n) => n, Err(e) => return e };
-        if !ok(p.image, pitch * i.out_height as u64) { return INVALID_ADDR; }
+        if !ok_out(p.image, pitch * i.out_height as u64) { return INVALID_ADDR; }
         let px = match decode(b, &i, p.down_scale as u32, p.format, p.alpha as u8) { Ok(px) => px, Err(e) => return e };
         for (y, row) in px.chunks_exact((i.out_width * texel) as usize).enumerate() {
             std::ptr::copy_nonoverlapping(row.as_ptr(), (p.image + y as u64 * pitch) as *mut u8, row.len());
         }
-        if ok(info, size_of::<ImageInfo>() as u64) {
+        if ok_out(info, size_of::<ImageInfo>() as u64) {
             std::ptr::write_unaligned(info as *mut ImageInfo, i);
         }
         if i.out_width > 32767 || i.out_height > 32767 { 0 } else { (i.out_width << 16 | i.out_height) as i32 }
@@ -366,6 +370,16 @@ mod tests {
         assert!(near(&px[..4], &[30, 30, 200, 0xff]), "{:?}", &px[..4]);
         let g = parse(GREY, 8).unwrap();
         assert!(near(&decode(GREY, &g, 8, 11, 0).unwrap(), &[40, 200]));
+    }
+
+    #[test]
+    fn blocks_on_a_stack_are_taken() {
+        let here = [0u64; 4];
+        let a = here.as_ptr() as u64;
+        assert!(ok(a, 32) && ok_out(a, 32));
+        let (lo, size) = crate::thread::current_stack().unwrap();
+        assert!(!crate::thread::on_guest_stack(lo + size - 8, 16) && !crate::thread::on_guest_stack(a, u64::MAX));
+        assert!(!ok(0, 8) && !ok_out(8, 8));
     }
 
     #[test]

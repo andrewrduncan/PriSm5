@@ -335,6 +335,13 @@ pub fn movie_playing() -> bool {
     MOVIE_THREADS.load(Ordering::Relaxed) != 0
 }
 
+/// Whether [a, a + len) lies in the calling thread's stack or another guest thread's: memory
+/// titles pass the address of, which `mem::readable` does not answer for.
+pub fn on_guest_stack(a: u64, len: u64) -> bool {
+    let own = |(lo, size): (u64, u64)| a >= lo && a.checked_add(len).is_some_and(|e| e <= lo + size);
+    in_guest_stacks(a, len) || current_stack().is_some_and(own)
+}
+
 /// The calling thread's stack as (lowest address, size): guest threads run on their host
 /// thread's stack, so this is the stack a title asks its own thread's attributes for.
 pub fn current_stack() -> Option<(u64, u64)> {
