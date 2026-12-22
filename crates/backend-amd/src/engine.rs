@@ -271,6 +271,9 @@ pub struct NativeBackend {
     skipped: Skipped,
     /// Host image-table compute over native shadows (`native_table`).
     table: Mutex<native_table::TableState>,
+    /// The guest pages under written shadows as last seen (its own lock: write-backs run
+    /// outside the table's).
+    seen_pages: Mutex<native_table::SeenPages>,
     /// Native draws (standalone).
     graphics: draw::Gfx,
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
@@ -466,6 +469,7 @@ impl NativeBackend {
             dispatches: AtomicU64::new(0),
             skipped: Skipped::default(),
             table: Mutex::default(),
+            seen_pages: Mutex::default(),
             graphics: draw::Gfx::default(),
             cp_predicates: Mutex::new([cp::Predicate::Off; MAX_QUEUES]),
             submitted_labels: Mutex::default(),
