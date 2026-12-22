@@ -304,6 +304,30 @@ fn ps_array_store(code: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Option<us
     stored.then_some(slot)
 }
 
+/// (resource, DIM) of every image instruction; None when one is not a plain read or its
+/// resource is not known. Static image resources do not retain their DIM field.
+fn image_reads(code: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Option<Vec<(usize, u32)>> {
+    code.iter().filter(|i| i.enc == rdna::Enc::Mimg).map(|i| {
+        let &(index, _) = plan.inst_res.get(&i.pc)?;
+        let name = i.base_name()?;
+        ["image_sample", "image_load", "image_gather4", "image_get_lod"].iter().any(|read| name.starts_with(read))
+            .then_some((index, i.mimg_dim()))
+    }).collect()
+}
+
+/// Whether a stage reads at least one 2D array, and every image it reads is a 2D or 2D-array
+/// view the image table can produce, read with that view's own dimension.
+fn gfx12_reads_arrays(reads: &[(usize, u32)], descriptors: &[Option<Vec<u32>>]) -> bool {
+    reads.iter().any(|&(_, dim)| dim == 5) && reads.iter().all(|&(slot, dim)| {
+        let words = descriptors.get(slot).and_then(|d| d.as_deref());
+        match dim {
+            1 => gfx12_static_view(words),
+            5 => words.and_then(|w| w.try_into().ok()).is_some_and(gfx12_sampled_array),
+            _ => false,
+        }
+    })
+}
+
 fn ps_storage_surface(words: [u32; 8]) -> Option<std::ops::Range<u64>> {
     let texture = crate::native_images::GuestTexture::decode(words);
     // Full, single-mip R32_UINT array. Require identity R, no metadata
@@ -342,8 +366,9 @@ struct StagePlan {
     loads_memory: bool,
     /// A buffer access adds a scalar register to its address.
     register_offset: bool,
-    /// Every image instruction samples a 2D array.
-    samples_only_arrays: bool,
+    /// The image resource and dimension of every image instruction, when all only read
+    /// through one known view each (`image_reads`).
+    image_reads: Option<Vec<(usize, u32)>>,
 }
 
 impl StagePlan {
@@ -356,8 +381,7 @@ impl StagePlan {
             array_store: ps_array_store(&code, plan.resources()),
             loads_memory: !plan.resources().loads.is_empty(),
             register_offset: code.iter().any(|i| i.enc == rdna::Enc::Mubuf && i.buf_soffset() != rdna::OP_NULL && i.buf_soffset() != 128),
-            samples_only_arrays: code.iter().filter(|i| i.enc == rdna::Enc::Mimg)
-                .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5),
+            image_reads: image_reads(&code, plan.resources()),
             resources: plan.resources().resources.clone(),
         })
     }
@@ -1183,14 +1207,20 @@ s_endpgm
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
         static PS_2D: OnceLock<bool> = OnceLock::new();
         let inputs = [read(0x286cc), read(0x286d0)];
+        // DS_NATIVE_GFX12_PS_ARRAYS=0 refuses 2D-array inputs (hang isolation).
+        static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
+        let sampled_array_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() != Ok("0"))
+            && gfx12_access_checked && resources.iter().all(|resource| !resource.written)
+            && plan.image_reads.as_ref().is_some_and(|reads| gfx12_reads_arrays(reads, &descriptors));
         let table_entry = host == NativeGfx::Gfx11 || inputs == [2; 2] || storage.is_some()
             || (matches!(stage, GraphicsStage::Pixel) && gfx12_access_checked
                 && *PS_2D.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_2D").as_deref() == Ok("1"))
                 && gfx12_ps_table_entry(inputs, wave, rsrc2) && !plan.pixel_writes_memory
-                && resources.iter().zip(&descriptors).any(|(r, d)| r.kind == ResKind::Image
-                    && d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9))
+                && (sampled_array_input || resources.iter().zip(&descriptors).any(|(r, d)| r.kind == ResKind::Image
+                    && d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9)))
                 && resources.iter().zip(&descriptors).all(|(r, d)| !r.written && r.kind != ResKind::ImageTable
-                    && (r.kind != ResKind::Image || (!r.runtime && !r.open && !r.picked && gfx12_static_view(d.as_deref())))));
+                    && (r.kind != ResKind::Image || (!r.runtime && !r.open && !r.picked && (sampled_array_input || gfx12_static_view(d.as_deref()))))));
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
         let owned_colour_input = storage.is_some() || !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
@@ -1246,16 +1276,6 @@ s_endpgm
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        // Off by default: with 2D-array pixel inputs admitted, the gfx1201 graphics ring stops in
-        // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
-        // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
-        static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
-        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() != Ok("0"));
-        let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
-            && images.iter().flatten().count() == 1
-            && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
-            && resources.iter().all(|resource| !resource.written)
-            && gfx12_access_checked && plan.samples_only_arrays;
         let prepared = if shadowed {
             Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
         } else if owned_colour_input {
@@ -1307,7 +1327,7 @@ s_endpgm
         static LOG_LAYOUT: OnceLock<bool> = OnceLock::new();
         if host == NativeGfx::Gfx12 && *LOG_LAYOUT.get_or_init(|| std::env::var("DS_NATIVE_LAYOUT_LOG").as_deref() == Ok("1")) {
             if let Err(e) = &result {
-                if e.contains("nontrivial host image layout") || e.contains("image table:") {
+                if e.contains("nontrivial host image layout") || e.contains("image table:") || e.contains("is not converted for") {
                     static SEEN: Mutex<Option<std::collections::HashSet<(u8, u64, [u32; 2], bool)>>> = Mutex::new(None);
                     let mut seen = SEEN.lock().unwrap();
                     let seen = seen.get_or_insert_with(Default::default);
@@ -2044,6 +2064,35 @@ mod stage_plan_tests {
             bad[i] ^= bit;
             assert_eq!(ps_storage_surface(bad), None);
         }
+    }
+
+    #[test]
+    fn a_stage_mixing_2d_and_array_views_reads_each_with_its_own_dimension() {
+        // image_load 2D through s[8:15], then image_load 2D array through s[0:7].
+        let words = [0xf000_0108, (2 << 16) | 4 << 8, 0xf000_0128, 4 << 8, 0xbf81_0000];
+        let reads = |w: &[u32]| StagePlan::new(w, GraphicsLaunch { rsrc2: 16 << 1, ..launch() }).unwrap().image_reads;
+        let mixed = reads(&words).unwrap();
+        assert_eq!(mixed.iter().map(|r| r.1).collect::<Vec<_>>(), [1, 5]);
+        let array = vec![0x0447_9000, 0xc820_0000, 0x83ff_c3ff, 0xd090_0fac, 4, 0, 0, 0];
+        let mut flat = array.clone();
+        flat[3] = flat[3] & 0x0fff_ffff | 9 << 28;
+        flat[4] = 0;
+        let views = |a: &[u32], b: &[u32]| {
+            let mut d = vec![None; 2];
+            d[mixed[0].0] = Some(a.to_vec());
+            d[mixed[1].0] = Some(b.to_vec());
+            d
+        };
+        assert!(gfx12_reads_arrays(&mixed, &views(&flat, &array)));
+        // A view of another dimension than its instruction, an unknown view, no array at all.
+        assert!(!gfx12_reads_arrays(&mixed, &views(&array, &array)));
+        assert!(!gfx12_reads_arrays(&mixed, &views(&flat, &flat)));
+        assert!(!gfx12_reads_arrays(&mixed, &[None, None]));
+        assert!(!gfx12_reads_arrays(&mixed[..1], &views(&flat, &array)));
+        // A store is not a read.
+        let mut store = words;
+        store[2] = 0xf020_0128;
+        assert_eq!(reads(&store), None);
     }
 
     #[test]
