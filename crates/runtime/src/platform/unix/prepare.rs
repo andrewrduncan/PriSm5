@@ -212,6 +212,15 @@ const POLICY_ENV: &[&str] = &[
     "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
     "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
     "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
+    // Effective modes used by the game when reconstructing a recorded spec.
+    "DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS",
+    // Settings in the key itself are absent from trcache's bypass list. The
+    // preparation child still needs them to reproduce the key used at play.
+    "DS_ADDRESS_CHECKS", "DS_BUF_RUNS", "DS_BVH_LIST_END", "DS_EXEC_VALUES",
+    "DS_FMA_CONTRACT", "DS_FRESH_HEADER_INSTS", "DS_INFO_ONCE", "DS_MARK_RUNS",
+    "DS_NATIVE_MASKS", "DS_NATIVE_WAVES", "DS_RT_PATHS", "DS_RT_PATHS_ARITH",
+    "DS_SCALAR_READS", "DS_UNDEF_REGS", "DS_WATCHDOG_SGPRS", "DS_TR_NATIVE_FLOAT",
+    "DS_TR_PICK_BITS",
 ];
 fn policy_switch(key: &str) -> bool {
     POLICY_ENV.contains(&key) || crate::gpu::trcache::TRANSLATOR_ENV.contains(&key) || key.starts_with("RDNA_")
@@ -517,6 +526,18 @@ mod tests {
         assert_eq!(base, policy_identity(vec![("DS_COMPILE_WORKERS".into(), "2".into())], "", b"").unwrap());
         assert_ne!(base, policy_identity(vec![], "Setting_PC_RenderScale=5", b"").unwrap());
     }
+    #[test]
+    fn preparation_child_keeps_translation_inputs() {
+        let base = policy_identity(vec![], "", b"").unwrap();
+        let runtime = ["DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS"];
+        for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',').filter(|k| k.starts_with("DS_")).chain(runtime) {
+            assert!(child_switch(key), "preparation drops {key}");
+            let changed = policy_identity(vec![(key.into(), "0".into())], "", b"").unwrap();
+            assert_ne!(base, changed, "preparation identity ignores {key}");
+        }
+        assert!(!child_switch("DS_LINUX_SHADER_CACHE"));
+    }
+
     #[test]
     fn child_failure_timeout_and_success() {
         let stop = std::env::temp_dir().join(format!("prism5-prepare-test-{}.stop", std::process::id()));
