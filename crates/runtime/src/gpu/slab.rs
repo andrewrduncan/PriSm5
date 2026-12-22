@@ -41,6 +41,11 @@ impl Mem {
         Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_system(size: u64) -> Self {
+        Self { size, slab: SYS, ..Self::test_empty() }
+    }
+
     /// Whether it is system memory (`SYS`), not video memory.
     pub fn in_system(&self) -> bool {
         self.slab == SYS
