@@ -2251,17 +2251,19 @@ fn until_made<T, E>(limit: std::time::Duration, mut make: impl FnMut() -> Result
     }
 }
 
+/// The wait between two tries of `until_made`.
+fn short_pause() -> std::time::Duration {
+    let step = std::time::Duration::from_millis(50);
+    std::thread::sleep(step);
+    step
+}
+
 /// A GPU-only buffer made once and needed from then on: video memory if there is any within
 /// `NEEDED_WAIT`, else host memory (slower, but right). (An allocation refused in a full moment
 /// ended the program: Ratchet & Clank, 2026-12-22, its 32 MiB of LDS slices.)
 fn needed_buffer(name: &str, size: u64, usage: hal::BufUsage) -> (hal::Buffer, hal::Memory) {
     let t0 = std::time::Instant::now();
-    let pause = || {
-        let step = std::time::Duration::from_millis(50);
-        std::thread::sleep(step);
-        step
-    };
-    match until_made(NEEDED_WAIT, || hal::device_buffer(size, usage), pause) {
+    match until_made(NEEDED_WAIT, || hal::device_buffer(size, usage), short_pause) {
         Ok(b) => {
             if t0.elapsed().as_millis() >= 50 {
                 crate::warn!("gpu: {name}: {size} bytes of video memory only after {} ms", t0.elapsed().as_millis());
@@ -2269,7 +2271,7 @@ fn needed_buffer(name: &str, size: u64, usage: hal::BufUsage) -> (hal::Buffer, h
             b
         }
         Err(e) => {
-            crate::warn!("gpu: {name}: {size} bytes in host memory, no video memory in {} ms ({e})", t0.elapsed().as_millis());
+            crate::warn!("gpu: {name}: {size} bytes in host memory for this session (slower), no video memory in {} ms ({e})", t0.elapsed().as_millis());
             let (buf, mem, _) = hal::host_buffer(size, usage).unwrap_or_else(|h| panic!("{name}: {e}; in host memory: {h}"));
             (buf, mem)
         }
@@ -2349,7 +2351,8 @@ fn fixed() -> &'static Fixed {
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = needed_buffer("dummy buffer", DUMMY_BYTES, usage);
-        let (zero, _, _) = hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage).expect("zero page");
+        // (Its address may be fixed, so it has no place in host memory instead: a longer wait for these few bytes.)
+        let (zero, _, _) = until_made(5 * NEEDED_WAIT, || hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage), short_pause).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
