@@ -47,6 +47,11 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
+    if buf % 8 != 0 {
+        // (Atomic accesses need it on every host; a CommandBuffer holds pointers.)
+        crate::error!("agc: command buffer {buf:#x} is not aligned to 8 bytes");
+        return 0;
+    }
     unsafe {
         let cursor = std::sync::atomic::AtomicU64::from_ptr((buf + cb::CURSOR_UP) as *mut u64);
         let avail = |b: u64| -> u64 {
@@ -64,6 +69,12 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
                 if cursor.compare_exchange(p, p + n as u64 * 4, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                     nearly_full(buf);
                     return p;
+                }
+                // (Another thread's packet took the place between the two reads.)
+                static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let met = MET.fetch_add(1, Ordering::Relaxed) + 1;
+                if met.is_power_of_two() {
+                    crate::info!("agc: threads met while appending to one command buffer ({buf:#x}): {met} times so far");
                 }
                 continue;
             }
