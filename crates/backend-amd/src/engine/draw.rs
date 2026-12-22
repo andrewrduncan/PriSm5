@@ -344,6 +344,8 @@ struct StagePlan {
     register_offset: bool,
     /// Every image instruction samples a 2D array.
     samples_only_arrays: bool,
+    /// For descriptor classes (GFX12 primitive stages: placed stages keyed by class).
+    classes: rdna::reenc::GraphicsClassPlan,
 }
 
 impl StagePlan {
@@ -359,6 +361,7 @@ impl StagePlan {
             samples_only_arrays: code.iter().filter(|i| i.enc == rdna::Enc::Mimg)
                 .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5),
             resources: plan.resources().resources.clone(),
+            classes: plan.class_plan(),
         })
     }
 }
@@ -1202,7 +1205,27 @@ s_endpgm
                     .any(|words| self.gfx12_depth_sample(words).is_some() || gfx12_colour_sample_key(words)
                         .is_some_and(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered)))
             };
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
+        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
+        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
+            let Some(d) = d else { continue };
+            match r.kind {
+                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
+                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
+                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
+                _ => {}
+            }
+        }
+        // A GFX12 primitive stage is prepared from its descriptors' class only (the GFX12
+        // passthrough below: prepare_graphics's descriptor uses; no image table), so its
+        // placed stage is keyed by that class, not by addresses that move every draw
+        // (MEM 06:02: ES 19 ms a flip of re-preparation on successful draws). Stage tag | 0x80.
+        let class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && !crate::watchdog::diag_off("es-class"))
+            .then(|| plan.classes.class(&DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() }).ok())
+            .flatten();
+        let key: StageKey = match class {
+            Some(class) => (stage as u8 | 0x80, code_base, rsrc1, rsrc2, wave, owned_colour_input, vec![Some(class)], key_regs),
+            None => (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs),
+        };
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -1217,16 +1240,6 @@ s_endpgm
         }
         let t_miss = Instant::now();
         note_stage_miss(&key, resources);
-        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
-            let Some(d) = d else { continue };
-            match r.kind {
-                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
-                ResKind::Image => images[i] = d.as_slice().try_into().ok(),
-                _ => {}
-            }
-        }
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let log_mode = std::env::var("DS_NATIVE_DRAW_LOG").ok();
         if matches!(log_mode.as_deref(), Some("1" | "display")) {
@@ -1366,7 +1379,7 @@ fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
 fn note_stage_miss(key: &StageKey, resources: &[rdna::analysis::Resource]) {
     static LAST: Mutex<Option<HashMap<(u8, u64), StageKey>>> = Mutex::new(None);
     static PRINTED: AtomicU64 = AtomicU64::new(0);
-    let es = key.0 == GraphicsStage::Primitive as u8;
+    let es = key.0 & 0x7f == GraphicsStage::Primitive as u8;
     let mut last = LAST.lock().unwrap();
     let last = last.get_or_insert_with(Default::default);
     if last.len() > 65536 {

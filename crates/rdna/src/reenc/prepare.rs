@@ -139,6 +139,11 @@ impl<'a> GraphicsPlan<'a> {
     }
 
     /// Pixel memory side effects must execute even when depth or stencil rejects output.
+    /// Its code and analysis for descriptor classes (`GraphicsClassPlan`).
+    pub fn class_plan(&self) -> GraphicsClassPlan {
+        GraphicsClassPlan { code: self.code.clone(), plan: self.plan.clone(), host: self.launch.host }
+    }
+
     pub fn pixel_writes_memory(&self) -> bool {
         matches!(self.launch.stage, GraphicsStage::Pixel) && crate::translate::writes_memory(&self.code)
     }
@@ -822,8 +827,29 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
 /// and sample-A normalization is off. Do not share it with graphics,
 /// host-patched, or host-image-table preparation modes.
 pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
-    let host = program.launch.host;
-    let uses = descriptor_uses(&program.code, &program.plan, proof, host, false)?;
+    class_of(&program.code, &program.plan, program.launch.host, proof)
+}
+
+/// A graphics stage's code and analysis, owned, for `GraphicsClassPlan::class`: what
+/// `prepare_graphics` (and the GFX12 passthrough built on it) reads of its descriptors.
+#[derive(Clone, Debug)]
+pub struct GraphicsClassPlan {
+    code: Vec<Inst>,
+    plan: analysis::Plan,
+    host: NativeGfx,
+}
+
+impl GraphicsClassPlan {
+    /// As `descriptor_class` for compute: two snapshots of one class give
+    /// `prepare_graphics` the same descriptor uses, so the same program (the rest of its
+    /// input is the code, launch and guest registers).
+    pub fn class(&self, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
+        class_of(&self.code, &self.plan, self.host, proof)
+    }
+}
+
+fn class_of(code: &[Inst], plan: &analysis::Plan, host: NativeGfx, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
+    let uses = descriptor_uses(code, plan, proof, host, false)?;
     let mut class = Vec::with_capacity(8 + uses.buffers.len() * 3 + uses.samplers.len() * 2 + uses.images.len() * 4);
     let count = |n: usize| u32::try_from(n).map_err(|_| Refusal("descriptor use count exceeds class encoding".into()));
     // Encode option presence and the complete per-use rewrite parameters, with
@@ -916,6 +942,44 @@ mod tests {
         let b = prepare(&owned, Descriptors::Guest(proof())).unwrap();
         assert_eq!(a.common_words, b.common_words);
         assert_eq!(a.listing, b.listing);
+    }
+
+    /// MAIN 05:31 / MEM 06:02: the GFX12 ES missed its placed stage whenever a V# moved. Its
+    /// class stays the same and so does its passthrough preparation; a format change does not.
+    #[test]
+    fn a_gfx12_primitive_class_ignores_buffer_addresses_but_not_formats() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let words = a.words();
+        let launch = GraphicsLaunch { code_base: 0x10000, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        let plan = GraphicsPlan::new(&words, launch).unwrap();
+        let classes = plan.class_plan();
+        let n = plan.resources().resources.len();
+        let good = vec![Some(crate::conformance::raw_buffer(0x1000, 64)); n];
+        let mut moved = good.clone();
+        for d in moved.iter_mut().flatten() {
+            d[0] = 0x5000;
+            d[1] = (d[1] & !0xffff) | 0x10;
+            d[2] = 128;
+        }
+        let g = DescriptorSnapshots { buffers: &good, ..Default::default() };
+        let m = DescriptorSnapshots { buffers: &moved, ..Default::default() };
+        assert_eq!(classes.class(&g).unwrap(), classes.class(&m).unwrap());
+        let first = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(g), 1, 0, None, &[]);
+        let second = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(m), 1, 0, None, &[]);
+        match (first, second) {
+            (Ok(a), Ok(b)) => assert_eq!((a.common_words, a.listing), (b.common_words, b.listing)),
+            (Err(a), Err(b)) => assert_eq!(a.0, b.0),
+            (a, b) => panic!("one class, different outcomes: {:?} / {:?}", a.map(|_| ()), b.map(|_| ())),
+        }
+        let mut reformatted = good.clone();
+        for d in reformatted.iter_mut().flatten() {
+            d[3] ^= 1 << 12;
+        }
+        let f = DescriptorSnapshots { buffers: &reformatted, ..Default::default() };
+        assert!(classes.class(&f).map_or(true, |c| c != classes.class(&g).unwrap()));
     }
 
     #[test]
