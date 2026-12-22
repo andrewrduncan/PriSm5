@@ -837,15 +837,16 @@ impl NativeBackend {
     /// `DS_NATIVE_DUMP_TARGETS=FLIP[,FLIP...]:DIR` (diagnosis): the bytes of every private colour
     /// and depth surface at those flips, as DIR/FLIP-colour-BASE-WxHxBYTES.raw (rows without
     /// padding) and DIR/FLIP-depth-BASE-WxHxFORMATxLAYERS.raw (64 KiB 2D). Draws still running
-    /// may be half in them.
+    /// may be half in them. `draws>N` for the flips: the 2nd, 8th and 16th flip of more than N
+    /// draws (a level's first frames, whose flip numbers differ from run to run).
     pub(super) fn dump_private_targets(&self, flip: u64) {
-        static AT: OnceLock<Option<(Vec<u64>, std::path::PathBuf)>> = OnceLock::new();
+        static AT: OnceLock<Option<(DumpFlips, std::path::PathBuf)>> = OnceLock::new();
         let Some((flips, dir)) = AT.get_or_init(|| {
             let value = std::env::var("DS_NATIVE_DUMP_TARGETS").ok()?;
             let (flips, dir) = value.split_once(':')?;
-            Some((flips.split(',').filter_map(|f| f.parse().ok()).collect(), dir.into()))
+            Some((DumpFlips::parse(flips), dir.into()))
         }) else { return };
-        if !flips.contains(&flip) {
+        if !flips.due(flip, self.graphics.draws.load(Ordering::Relaxed)) {
             return;
         }
         let write = |name: String, buffer: &GpuBuf, bytes: u64| {
@@ -1463,6 +1464,35 @@ s_endpgm
         }
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
+    }
+}
+
+/// The flips `dump_private_targets` writes at.
+enum DumpFlips {
+    At(Vec<u64>),
+    /// More draws than this in the flip; (draws at the last flip, such flips so far).
+    Heavy(u64, Mutex<(u64, u32)>),
+}
+
+impl DumpFlips {
+    fn parse(text: &str) -> Self {
+        match text.strip_prefix("draws>").and_then(|n| n.parse().ok()) {
+            Some(n) => Self::Heavy(n, Mutex::new((0, 0))),
+            None => Self::At(text.split(',').filter_map(|f| f.parse().ok()).collect()),
+        }
+    }
+
+    /// Asked once a flip, with the draws so far.
+    fn due(&self, flip: u64, draws: u64) -> bool {
+        match self {
+            Self::At(flips) => flips.contains(&flip),
+            Self::Heavy(more, seen) => {
+                let mut seen = seen.lock().unwrap();
+                let heavy = draws.saturating_sub(seen.0) > *more;
+                *seen = (draws, seen.1 + u32::from(heavy));
+                heavy && matches!(seen.1, 2 | 8 | 16)
+            }
+        }
     }
 }
 
@@ -2331,6 +2361,17 @@ mod stage_plan_tests {
         let mut store = words;
         store[2] = 0xf020_0128;
         assert_eq!(reads(&store), None);
+    }
+
+    #[test]
+    fn target_dumps_come_at_named_flips_or_at_a_levels_first_heavy_ones() {
+        let at = DumpFlips::parse("5,9");
+        assert_eq!((1..12).filter(|&f| at.due(f, 0)).collect::<Vec<_>>(), [5, 9]);
+        let heavy = DumpFlips::parse("draws>1000");
+        // Flips 1..10 of 100 draws, then 3,000 each.
+        let mut draws = 0;
+        let due: Vec<u64> = (1..40).filter(|&f| { draws += if f <= 10 { 100 } else { 3000 }; heavy.due(f, draws) }).collect();
+        assert_eq!(due, [12, 18, 26]);
     }
 
     #[test]
