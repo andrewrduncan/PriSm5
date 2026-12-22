@@ -3632,6 +3632,19 @@ fn first_level_mapped(key: &ImageKey, t: &Tsharp, mapped: impl Fn(u64, u64) -> b
     (0..key.levels).find(|&mip| mapped(mip)).unwrap_or(key.levels)
 }
 
+/// The classes of `written_ages_line`, in flips; older ones are a class of their own.
+const AGES: [u64; 4] = [8, 60, 600, 3600];
+
+fn age_class(age: u64) -> usize {
+    AGES.partition_point(|&a| a < age)
+}
+
+#[cfg(test)]
+#[test]
+fn an_images_age_has_its_class() {
+    assert_eq!([0, 8, 9, 60, 600, 601, 3600, 3601].map(age_class), [0, 0, 1, 1, 2, 3, 3, 4]);
+}
+
 /// About how many of an image's `bytes` its levels before `first` hold (by their texels).
 fn level_share(width: u32, height: u32, levels: u32, first: u32, bytes: u64) -> u64 {
     let texels = |l: u32| (width >> l.min(31)).max(1) as u64 * (height >> l.min(31)).max(1) as u64;
@@ -10957,6 +10970,34 @@ impl Images {
         format!("    images' memory no view reaches: {} MiB in the first levels of {n} textures, {} MiB in layers of {m} arrays; first levels not mapped in guest memory: {} MiB in {} textures, {} MiB of it reached by no view; the most: {}\n", lv >> 20, ly >> 20, bare[0] >> 20, bare[1], bare[2] >> 20, most.join("; "))
     }
 
+    /// The GPU-written images by flips since their last use (a status line): their count and MiB,
+    /// and the largest of those idle for longest. They are kept for the session, used or not.
+    fn written_ages_line(&self) -> String {
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut by = [(0u64, 0u64); AGES.len() + 1];
+        let mut idle: Vec<(u64, String)> = Vec::new();
+        // (Images whose guest range another GPU-written image used later lies over.)
+        let mut over = (0u64, 0u64);
+        let live: Vec<(u64, u64, u64)> = self.map.iter().filter(|(_, i)| i.gpu_written && i.span > 0).map(|(k, i)| (k.base, k.base + i.span, i.used.get())).collect();
+        for (k, i) in self.map.iter().filter(|(_, i)| i.gpu_written) {
+            let age = now.saturating_sub(i.used.get());
+            let c = age_class(age);
+            by[c].0 += 1;
+            by[c].1 += i.bytes;
+            if i.span > 0 && age > AGES[0] && live.iter().any(|&(a, b, used)| used > i.used.get() && a < k.base + i.span && k.base < b) {
+                over = (over.0 + 1, over.1 + i.bytes);
+            }
+            if c >= 3 && i.bytes >= 8 << 20 {
+                idle.push((i.bytes, format!("{}x{}x{} {:?} {} levels {} MiB at {:#x}, {age} flips", k.width, k.height, k.layers, k.format, k.levels, i.bytes >> 20, k.base)));
+            }
+        }
+        idle.sort_by(|a, b| b.0.cmp(&a.0));
+        idle.truncate(6);
+        let by: Vec<String> = by.iter().enumerate().map(|(n, (c, b))| format!("{} {c} ({} MiB)", AGES.get(n).map_or("longer ago".to_string(), |a| format!("within {a}")), b >> 20)).collect();
+        let idle: Vec<String> = idle.into_iter().map(|x| x.1).collect();
+        format!("    GPU-written images by flips since their last use: {}; idle, with their memory under an image used later: {} ({} MiB); the largest idle: {}\n", by.join(", "), over.0, over.1 >> 20, idle.join("; "))
+    }
+
     fn largest(&self, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().collect();
         v.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
@@ -13727,7 +13768,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &self.unreached_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &self.unreached_line() + &self.written_ages_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
