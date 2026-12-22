@@ -188,6 +188,15 @@ pub trait SubmitStream: Send {
     fn feed(&self, age: std::time::Duration) -> bool;
 }
 
+/// One completed native command buffer. Both samples use the device clock.
+pub struct IbSpan {
+    pub ticket: Ticket,
+    pub begin: u64,
+    pub end: u64,
+    pub kind: &'static str,
+    pub detail: String,
+}
+
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
@@ -243,6 +252,8 @@ pub trait Backend: Send + Sync {
     fn host_wrote_pages(&self, _pages: &[u64]) {}
 
     /// Presentation timestamps for movie pacing diagnostics, independent of queued flips.
+    fn ib_clock(&self) -> Option<u64> { None }
+    fn ib_trace(&self, _enable: bool) -> Vec<IbSpan> { Vec::new() }
     fn movie_sample(&self, _playing: bool, _flip: u64, _us: u64) {}
 
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
