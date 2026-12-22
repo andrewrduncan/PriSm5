@@ -74,7 +74,7 @@ body:
     id: version
     attributes:
       label: PriSm5 version or commit
-      placeholder: "0.3.0, or ce4f759e"
+      placeholder: "0.1.0, or ce4f759e"
     validations:
       required: true
   - type: textarea

@@ -5,21 +5,30 @@
 # - No pull_request trigger: the repository is public. Push and by hand only.
 # - cargo check (no linking, no packaging), with the registry and target cached.
 # - macOS is not here: the game's Mac build runs on the self-hosted Mac (release.yml).
-# The shader translator's tests (package rdna: decoder, translator, interpreter and the
-# conformance cases of rdna::conformance on the interpreter) run here too; their GPU run is
-# `prism5 --conformance` on the Mac and the rig.
+# Every crate's tests that can run on Linux run here too (job tests).
 name: Runtime check
 
 on:
+  # (main and v* tags: inside the release workflow, release.yml, which tests the commit it
+  # builds and publishes nothing unless these pass.)
   push:
-    branches: ['**']
+    branches-ignore: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to test (release.yml)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: runtime-${{ github.ref }}
+  # A newer push to a branch stops the run of the older one. (Called by release.yml: that
+  # run's own group, release.yml decides what runs.)
+  group: runtime-${{ github.workflow }}-${{ github.ref }}${{ github.workflow == 'Release packages' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -37,6 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Rust (stable)
         shell: bash
@@ -58,13 +68,19 @@ jobs:
         shell: bash
         run: cargo check --locked -p prism5
 
-  translator:
-    name: translator tests (rdna)
+  tests:
+    # Every crate's tests that run on Linux without a GPU, a game or a display (the shader
+    # translator's among them: decoder, translator, interpreter, the conformance cases on the
+    # interpreter; their GPU run is `prism5 --conformance` on the Mac and the rig). A test that
+    # needs one of those is #[ignore = "<why>"] (docs/building.md, "Tests in CI"); macOS-only
+    # crates are tested in ci.yml's macOS job.
+    name: tests (Linux, every crate)
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
@@ -74,7 +90,12 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: rdna-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rdna-${{ runner.os }}-
-      - name: cargo test -p rdna
-        run: cargo test --locked --release -p rdna
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: tests-${{ runner.os }}-
+      - name: SDL3 (scripts/ci-sdl3-linux.sh)
+        run: scripts/ci-sdl3-linux.sh
+      # (The translator's listing's AMD disassembler: libLLVM 22 or 21, loaded at run time.)
+      - name: LLVM (scripts/ci-llvm-linux.sh)
+        run: scripts/ci-llvm-linux.sh
+      - name: cargo test (workspace)
+        run: cargo test --locked --workspace --exclude backend-metal --exclude platform-macos --no-fail-fast
