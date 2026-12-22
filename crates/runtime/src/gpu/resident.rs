@@ -1397,7 +1397,7 @@ pub fn marks_mib() -> u64 {
 }
 
 /// Runs `record` in a one-off command buffer on the main queue and waits.
-fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
+pub(super) fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     {
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
