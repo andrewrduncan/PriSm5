@@ -167,6 +167,9 @@ pub struct List {
     arena: Vec<u64>,
     /// Host code recorded as commands (`Op::External`), taken at replay.
     externals: Vec<Option<ExternalFn>>,
+    /// `DS_RECORD_CHECK=1`: each rendering pass's attachments as they were made when it was
+    /// recorded (`Attachments::made`), by its colour attachments' place in the arena.
+    named: std::collections::HashMap<u32, Vec<Made>>,
     /// Seamless chunks (`seam_mark`): the ops [begin, end) of the batch
     /// close's write-back (SEAM_WB), its leading full barrier (SEAM_LEAD) and
     /// its host barrier (SEAM_TAIL).
@@ -359,6 +362,11 @@ unsafe extern "system" fn destroy_sampler(device: vk::Device, sampler: vk::Sampl
 /// RADV's framebuffer state, an attachment's image without memory).
 #[derive(Default)]
 struct Attachments {
+    /// Counts what was made; each image's and view's number, and the view's image's then. A
+    /// handle may come back for another object, and only the number tells them apart.
+    serial: u64,
+    image_serials: std::collections::HashMap<u64, u64>,
+    view_serials: std::collections::HashMap<u64, Made>,
     /// Image: what it was made as.
     images: std::collections::HashMap<u64, String>,
     /// View: its image.
@@ -373,7 +381,29 @@ struct Attachments {
     let_go: std::collections::HashMap<u64, (u64, String)>,
 }
 
+/// A view's own number and its image's (`Attachments::serial`; 0: never seen made).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Made {
+    view: u64,
+    image: u64,
+}
+
 impl Attachments {
+    fn made(&self, view: u64) -> Made {
+        self.view_serials.get(&view).copied().unwrap_or_default()
+    }
+
+    /// Whether `view`, recorded as `then`, names another object by now though its handles stand.
+    fn made_again(&self, view: u64, then: Made) -> Option<String> {
+        let now = self.made(view);
+        if now != then {
+            return Some(format!("view {view:#x} was made again since the pass was recorded (number {} then, {} now)", then.view, now.view));
+        }
+        let image = self.views.get(&view)?;
+        let made = self.image_serials.get(image).copied().unwrap_or_default();
+        (made != then.image).then(|| format!("the image {image:#x} of view {view:#x} was made again under it (number {} then, {made} now)", then.image))
+    }
+
     fn image_made(&mut self, image: u64, what: String, sparse: bool) {
         self.dead_images.remove(&image);
         self.let_go.remove(&image);
@@ -382,11 +412,16 @@ impl Attachments {
             self.bound.insert(image);
         }
         self.images.insert(image, what);
+        self.serial += 1;
+        self.image_serials.insert(image, self.serial);
     }
 
     fn view_made(&mut self, view: u64, image: u64) {
         self.dead_views.remove(&view);
         self.views.insert(view, image);
+        self.serial += 1;
+        let image = self.image_serials.get(&image).copied().unwrap_or_default();
+        self.view_serials.insert(view, Made { view: self.serial, image });
     }
 
     /// Whether `image`, named now by a pass of a recorder that holds what was buried after
@@ -506,14 +541,21 @@ unsafe extern "system" fn checked_destroy_image_view(device: vk::Device, view: v
     unsafe { destroy_image_view(device, view, allocator) }
 }
 
+/// An attachment's views, in the order `List::named` keeps them.
+fn attached(v: &vk::RenderingAttachmentInfo<'_>) -> impl Iterator<Item = u64> + use<> {
+    [v.image_view, v.resolve_image_view].into_iter().filter(|v| *v != vk::ImageView::null()).map(|v| v.as_raw())
+}
+
 /// Reports attachments of a pass about to be replayed that no longer stand (`Attachments`).
 #[cold]
-fn check_attachments<'a>(views: impl Iterator<Item = &'a vk::RenderingAttachmentInfo<'a>>) {
+fn check_attachments<'a>(views: impl Iterator<Item = &'a vk::RenderingAttachmentInfo<'a>>, named: Option<&Vec<Made>>) {
     let g = ATTACHMENTS.lock();
     let Some(a) = g.as_ref() else { return };
+    let mut named = named.into_iter().flatten();
     for (k, v) in views.enumerate() {
-        for view in [v.image_view, v.resolve_image_view].into_iter().filter(|v| *v != vk::ImageView::null()) {
-            if let Some(why) = a.problem(view.as_raw()) {
+        for view in attached(v) {
+            let then = named.next();
+            if let Some(why) = a.problem(view).or_else(|| a.made_again(view, *then?)) {
                 crate::error!("record_defer: a replayed rendering pass has an attachment ({k}) that does not stand: {why}; now {}", now_here());
             }
         }
@@ -627,6 +669,7 @@ fn recycle(mut l: Box<List>) {
     l.ops.clear();
     l.arena.clear();
     l.externals.clear();
+    l.named.clear();
     l.seams = [(0, 0); 3];
     l.pure_run = 0;
     l.run = 0;
@@ -1271,8 +1314,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     ri.p_depth_attachment = one(depth).cast();
                     ri.p_stencil_attachment = one(stencil).cast();
                     if CHECK.load(Ordering::Relaxed) {
+                        let at_colors = colors.at;
                         let colors = if colors.n == 0 { &[] } else { std::slice::from_raw_parts(ri.p_color_attachments, colors.n as usize) };
-                        check_attachments(colors.iter().chain(ri.p_depth_attachment.as_ref()).chain(ri.p_stencil_attachment.as_ref()));
+                        check_attachments(colors.iter().chain(ri.p_depth_attachment.as_ref()).chain(ri.p_stencil_attachment.as_ref()), l.named.get(&at_colors));
                     }
                     (f3.cmd_begin_rendering)(cb, &ri);
                 }
@@ -1874,6 +1918,15 @@ unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::
         for at in [depth, stencil].into_iter().filter(|&a| a != NONE) {
             l.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].p_next = null();
         }
+        if checking() {
+            let mut made = Vec::new();
+            attachments(|a| {
+                for s in [colors, Span { at: depth, n: 1 }, Span { at: stencil, n: 1 }].into_iter().filter(|s| s.at != NONE) {
+                    made.extend(l.items::<vk::RenderingAttachmentInfo<'static>>(s).iter().flat_map(attached).map(|v| a.made(v)));
+                }
+            });
+            l.named.insert(colors.at, made);
+        }
         l.ops.push(Op::BeginRendering(r.flags, r.render_area, r.layer_count, r.view_mask, colors, depth, stencil));
     }) {
         direct(cb);
@@ -1940,6 +1993,27 @@ mod tests {
         a.image_made(2, "sparse".into(), true);
         a.view_made(7, 2);
         assert_eq!(a.problem(7), None);
+    }
+
+    #[test]
+    fn a_handle_made_again_since_a_pass_was_recorded_is_told_apart() {
+        let mut a = Attachments::default();
+        a.image_made(1, "a target".into(), true);
+        a.view_made(7, 1);
+        let then = a.made(7);
+        assert_eq!(a.made_again(7, then), None);
+        // Both destroyed and both handles back for other objects: nothing looks wrong but the numbers.
+        a.dead_views.insert(7, "then".into());
+        a.dead_images.insert(1, "then".into());
+        a.image_made(1, "another".into(), true);
+        a.view_made(7, 1);
+        assert_eq!(a.problem(7), None);
+        assert!(a.made_again(7, then).unwrap().contains("made again since the pass was recorded"));
+        // Only the image's came back, under a view that stands.
+        let then = a.made(7);
+        a.image_made(1, "a third".into(), true);
+        assert!(a.made_again(7, then).unwrap().contains("made again under it"));
+        assert_eq!(a.made_again(9, a.made(9)), None, "one this never saw made");
     }
 
     #[test]
