@@ -14,6 +14,10 @@ const MAP_FAILED: u64 = u64::MAX;
 /// PS5 default flexible memory budget (param.json has no kernel override).
 const FLEXIBLE_TOTAL: u64 = 1024 << 20;
 
+fn flexible_total() -> u64 {
+    ::platform::guestmem::flexible_given(FLEXIBLE_TOTAL)
+}
+
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind: VmaKind) -> Result<u64, i32> {
     let align = align.max(PAGE);
@@ -156,7 +160,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
 fn flexible(addr_io: *mut u64, len: u64, prot: i32, flags: i32, name: &str) -> i32 {
     {
         let st = MEM.lock();
-        if st.flexible_used + mem::align_up(len, PAGE) > FLEXIBLE_TOTAL {
+        if st.flexible_used + mem::align_up(len, PAGE) > flexible_total() {
             crate::warn!("flexible memory exhausted ({:#x} used, {:#x} requested)", st.flexible_used, len);
             return sce(ENOMEM);
         }
@@ -218,7 +222,7 @@ struct VirtualQueryInfo {
 }
 
 sysv! {
-    fn sceKernelGetDirectMemorySize() -> u64 { mem::DMEM_SIZE }
+    fn sceKernelGetDirectMemorySize() -> u64 { ::platform::guestmem::dmem_given() }
     fn sceKernelAllocateDirectMemory(start: i64, end: i64, len: u64, align: u64, mtype: i32, out: *mut i64) -> i32 {
         if out.is_null() || len == 0 || len % PAGE != 0 || (align != 0 && !align.is_power_of_two()) { return sce(EINVAL); }
         match MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, len, align, mtype) {
@@ -234,7 +238,7 @@ sysv! {
         }
     }
     fn sceKernelAllocateMainDirectMemory(len: u64, align: u64, mtype: i32, out: *mut i64) -> i32 {
-        sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, len, align, mtype, out)
+        sceKernelAllocateDirectMemory(0, ::platform::guestmem::dmem_given() as i64, len, align, mtype, out)
     }
     fn sceKernelReleaseDirectMemory(start: i64, len: u64) -> i32 {
         mem::release_direct_memory_checked(start as u64, len);
@@ -299,14 +303,14 @@ sysv! {
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        *out = FLEXIBLE_TOTAL.saturating_sub(MEM.lock().flexible_used);
+        *out = flexible_total().saturating_sub(MEM.lock().flexible_used);
         0
     }
     /// The flexible memory the process was given (what `sceKernelAvailableFlexibleMemorySize`
     /// counts down from).
     fn sceKernelConfiguredFlexibleMemorySize(out: *mut u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        *out = FLEXIBLE_TOTAL;
+        *out = flexible_total();
         0
     }
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {

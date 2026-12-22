@@ -3,6 +3,34 @@ pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
 pub const DMEM_SIZE: u64 = 12800 << 20;
 
+/// A size in MiB from the environment, at most `most` bytes and in whole 2 MiB; `usual` without one.
+fn sized(set: Option<&str>, usual: u64, most: u64) -> u64 {
+    set.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m >= 256 && m % 2 == 0 && m <= most >> 20).map_or(usual, |m| m << 20)
+}
+
+/// The direct memory the title is told of and given: `DMEM_SIZE`, or `DS_DMEM_MIB` (an experiment:
+/// less, as a console may give it; the address space for it stays whole).
+pub fn dmem_given() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| sized(std::env::var("DS_DMEM_MIB").ok().as_deref(), DMEM_SIZE, DMEM_SIZE))
+}
+
+/// The flexible memory the title is given: `usual`, or `DS_FLEX_MIB` (an experiment, as above).
+pub fn flexible_given(usual: u64) -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| sized(std::env::var("DS_FLEX_MIB").ok().as_deref(), usual, 4096 << 20))
+}
+
+#[cfg(test)]
+#[test]
+fn a_size_from_the_environment_is_taken_only_within_its_bounds() {
+    let (usual, most) = (12800 << 20, 12800 << 20);
+    assert_eq!(sized(Some("12288"), usual, most), 12288 << 20);
+    for v in [None, Some(""), Some("x"), Some("12801"), Some("13824"), Some("0"), Some("777")] {
+        assert_eq!(sized(v, usual, most), usual, "{v:?}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmaKind {
     Reserved,
@@ -304,7 +332,7 @@ impl MappingTable {
 
     /// Largest free direct-memory block within [start, end).
     pub fn dmem_largest_free(&self, start: u64, end: u64) -> (u64, u64) {
-        let end = end.min(DMEM_SIZE);
+        let end = end.min(dmem_given());
         let mut best = (0u64, 0u64);
         let mut cursor = start;
         for (&s, b) in self.dmem.iter() {
@@ -330,7 +358,7 @@ impl MappingTable {
 
     fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
         let align = align.max(PAGE);
-        let end_limit = search_end.min(DMEM_SIZE);
+        let end_limit = search_end.min(dmem_given());
         let mut cand = align_up(search_start, align);
         for (&s, b) in self.dmem.iter() {
             if s + b.size <= cand {
