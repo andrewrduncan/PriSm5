@@ -99,6 +99,8 @@ pub enum Item {
 
 /// The walk's view of the process: guest memory, the backend's answers, and where lists go.
 pub trait Host {
+    fn stream_batches(&self) -> bool { false }
+    fn feed(&self, _age: std::time::Duration) -> bool { false }
     /// The walk reads command words from `r` next: a backend that keeps newer contents elsewhere
     /// (video memory) puts them back first (`Backend::make_current`).
     fn entering(&self, r: Range);
@@ -201,13 +203,14 @@ pub struct Walk {
     labels: Vec<(u64, u64, bool)>,
     /// The open list holds a draw or dispatch.
     shaders: bool,
+    opened: Option<std::time::Instant>,
     longest: usize,
 }
 
 impl Walk {
     /// `longest`: the work nodes of a list at most.
     pub fn new(builder: Builder, longest: usize) -> Self {
-        Self { builder, spare: None, buffers: Vec::new(), words: Vec::new(), held: None, writes: Vec::new(), labels: Vec::new(), shaders: false, longest: longest.max(1) }
+        Self { opened: None, builder, spare: None, buffers: Vec::new(), words: Vec::new(), held: None, writes: Vec::new(), labels: Vec::new(), shaders: false, longest: longest.max(1) }
     }
 
     pub fn state(&self) -> &GuestState<TrackedRegisters> {
@@ -222,14 +225,32 @@ impl Walk {
 
     /// Walks on until the buffer is done or the queue has to wait.
     pub fn run<H: Host>(&mut self, host: &mut H) -> Walked {
+        self.run_buffer(host, false)
+    }
+
+    /// Only carry cache commands across root buffers of one title submission.
+    /// Even a disjoint VA may alias the next buffer, so exclude all writers.
+    pub fn run_buffer<H: Host>(&mut self, host: &mut H, more: bool) -> Walked {
         loop {
             let Some(node) = self.held.take().or_else(|| self.fetch(host)) else {
                 if self.buffers.pop().is_some() && !self.buffers.is_empty() {
                     continue;
                 }
-                self.seal(host, Seal::BufferEnd);
+                let list = self.builder.list();
+                if !(more && self.opened.is_some() && list.items().is_empty()
+                    && list.submitted_waits().is_empty()
+                    && list.work().iter().all(|w| matches!(w.node.op, Op::Sync(ir::Sync::Acquire { .. }))))
+                {
+                    self.seal(host, Seal::BufferEnd);
+                }
                 return Walked::Done;
             };
+            // Before proving a wait, never between the proof and its consumer.
+            if let Some(start) = self.opened
+                && host.feed(start.elapsed())
+            {
+                self.seal(host, Seal::Length);
+            }
             // (Taken out for the packet: its words are read while the builder changes.)
             let words = std::mem::take(&mut self.words);
             let go = self.packet(host, &node, &|i| words.get(i as usize).copied().unwrap_or(0));
@@ -415,6 +436,9 @@ impl Walk {
         if self.builder.list().work().len() >= self.longest {
             self.seal(host, Seal::Length);
         }
+        if self.builder.list().is_empty() && host.stream_batches() {
+            self.opened = Some(std::time::Instant::now());
+        }
         let by = self.builder.push(*node, read).ok().flatten().expect("not state");
         if let Some(writer) = writer {
             self.builder.submitted_wait(by, writer);
@@ -579,6 +603,7 @@ impl Walk {
         for d in left {
             self.builder.defer(Deferred::EARLIER, &[d.register]);
         }
+        self.opened = None;
         self.writes.clear();
         self.labels.clear();
         self.shaders = false;
@@ -621,6 +646,8 @@ mod tests {
         shown: bool,
         full: bool,
         in_list: bool,
+        stream: bool,
+        hungry: bool,
         items: u64,
         lists: Vec<(WorkList, Seal)>,
         problems: Vec<Problem>,
@@ -639,6 +666,8 @@ mod tests {
     }
 
     impl Host for Fake {
+        fn stream_batches(&self) -> bool { self.stream }
+        fn feed(&self, _: std::time::Duration) -> bool { self.hungry }
         fn entering(&self, r: Range) {
             self.entered.borrow_mut().push(r);
         }
@@ -684,6 +713,26 @@ mod tests {
         }
         fn problem(&mut self, p: Problem) {
             self.problems.push(p);
+        }
+    }
+
+    #[test]
+    fn stream_only_carries_plain_acquires_and_feeds_before_proofs() {
+        let acquire = packet(op::ACQUIRE_MEM, &[0; 7]);
+        for (first, hungry, merged) in [
+            (acquire.clone(), false, true), (acquire.clone(), true, false),
+            (draw(), false, false), (packet(op::WRITE_DATA, &[5 << 8, DATA as u32, 0, 7]), false, false),
+        ] {
+            let mut w = walk();
+            let mut h = Fake { stream: true, hungry, ..Default::default() };
+            h.put(A, &first);
+            h.put(B, &acquire);
+            w.enter(&h, A, first.len() as u32);
+            assert!(matches!(w.run_buffer(&mut h, true), Walked::Done));
+            w.enter(&h, B, acquire.len() as u32);
+            assert!(matches!(w.run(&mut h), Walked::Done));
+            assert_eq!(h.lists.len(), if merged { 1 } else { 2 });
+            assert_eq!(h.lists.last().unwrap().1, Seal::BufferEnd);
         }
     }
 

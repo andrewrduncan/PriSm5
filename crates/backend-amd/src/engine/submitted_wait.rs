@@ -83,6 +83,25 @@ impl SubmittedLabels {
         lane.batches.push_back(Batch { guest_queue: queue, seq: ticket.seq, completed_before_submit: completed, writes });
     }
 
+    /// Wait through the newest possible writer, not later disjoint CP work.
+    /// A split submission records just its last ticket. Any gap encountered
+    /// before finding a writer requires the original broad wait. This never
+    /// grants a GPU label promise. Remaps discard history under the same mutex.
+    pub(super) fn last_conflict(&self, lane: QueueId, completed: u64, submitted: u64, start: u64, bytes: u64) -> u64 {
+        if submitted <= completed { return 0; }
+        if self.failed || bytes == 0 || start.checked_add(bytes).is_none() { return submitted; }
+        let lane = &self.lanes[lane.0 as usize];
+        if lane.forgotten > completed { return submitted; }
+        let mut next = submitted;
+        for b in lane.batches.iter().rev() {
+            if b.seq != next { return submitted; }
+            if b.writes.iter().any(|w| w.overlaps(start, bytes)) { return next; }
+            next -= 1;
+            if next <= completed { return 0; }
+        }
+        submitted
+    }
+
     /// Host writes or remaps can replace label values. Preserve the pending hazard even after
     /// discarding the proofs.
     pub(super) fn invalidate(&mut self) {
@@ -193,6 +212,29 @@ mod tests {
                 when: When::EndOfPipe, cpu_visible: false,
             },
         }
+    }
+
+    #[test]
+    fn command_read_requires_unbroken_nonoverlapping_history() {
+        let mut labels = SubmittedLabels::default();
+        let q = QueueId(0);
+        let ticket = |seq| Ticket { queue: q, seq };
+        let other = LABEL + 8;
+        labels.record(GuestQueue(0), ticket(2), TicketSet::EMPTY, writes(&[release()]));
+        assert_eq!(labels.last_conflict(q, 0, 2, other, 4), 2, "missing first ticket");
+        assert_eq!(labels.last_conflict(q, 1, 3, other, 4), 3, "unrecorded tail");
+        assert_eq!(labels.last_conflict(q, 1, 2, LABEL + 4, 4), 2, "overlap");
+        assert_eq!(labels.last_conflict(q, 1, 2, other, 4), 0);
+        labels.record(GuestQueue(0), ticket(3), TicketSet::EMPTY, vec![Write::Unknown]);
+        assert_eq!(labels.last_conflict(q, 1, 3, other, 4), 3);
+        labels.record(GuestQueue(0), ticket(4), TicketSet::EMPTY, vec![]);
+        assert_eq!(labels.last_conflict(q, 3, 4, other, 4), 0);
+        assert_eq!(labels.last_conflict(q, 1, 4, other, 4), 3, "skip only the disjoint suffix");
+        labels.invalidate();
+        assert_eq!(labels.last_conflict(q, 3, 4, other, 4), 4);
+        labels.record(GuestQueue(0), ticket(5), TicketSet::EMPTY, vec![]);
+        labels.submit_failed();
+        assert_eq!(labels.last_conflict(q, 4, 5, other, 4), 5);
     }
 
     #[test]
