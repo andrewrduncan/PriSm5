@@ -5159,9 +5159,22 @@ fn optional_lod_variant(spec: &rdna::translate::Spec, rotation: bool, background
 
 pub(crate) static DEFERRED_LOD_PRECOMPILES: AtomicU64 = AtomicU64::new(0);
 
+/// Defer optional store builds by default. DS_DEFER_LOD_PRECOMPILE=0
+/// restores eager warming without changing dispatch-time measurement.
+fn lod_deferral_enabled(setting: Option<&str>) -> bool {
+    setting != Some("0")
+}
+
+#[test]
+fn lod_store_deferral_defaults_on_and_allows_opt_out() {
+    assert!(lod_deferral_enabled(None));
+    assert!(lod_deferral_enabled(Some("1")));
+    assert!(!lod_deferral_enabled(Some("0")));
+}
+
 fn defer_lod_precompile(spec: &rdna::translate::Spec, key: u64) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("DS_DEFER_LOD_PRECOMPILE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| lod_deferral_enabled(std::env::var("DS_DEFER_LOD_PRECOMPILE").ok().as_deref()))
         && super::tune::precompile() < 3
         && optional_lod_variant(spec, shaders::cs_lod_rotation(), super::compile::enabled(), shaders::lod_cs_wait())
         && !super::pipeuse::recent(key)
