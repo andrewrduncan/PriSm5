@@ -43,6 +43,7 @@ fixed! {
     sceNpCommerceShowPsStoreIcon => 0,
     sceNpCommerceHidePsStoreIcon => 0,
     sceMsgDialogClose => 0,
+    sceWebBrowserDialogClose => 0,
     sceNpCheckNpReachability => 0,
     sceNpUnregisterNpReachabilityStateCallback => 0,
     sceNpGetUserIdByAccountId => 0x8055_0003u32,
@@ -75,6 +76,7 @@ pub fn register(r: &mut Registry) {
         sceNpCommerceHidePsStoreIcon,
     ]);
     reg!(r, "libSceMsgDialog", [sceMsgDialogClose]);
+    reg!(r, "libSceWebBrowserDialog", [sceWebBrowserDialogClose]);
     reg!(r, "libSceNpManager", [sceNpCheckNpReachability, sceNpUnregisterNpReachabilityStateCallback, sceNpGetUserIdByAccountId]);
     reg!(r, "libSceNpAuth", [sceNpAuthAbortRequest]);
     reg!(r, "libSceNet", [sceNetResolverAbort, sceNetResolverGetError, sceNetGetSockInfo, sceNetGetpeername]);
