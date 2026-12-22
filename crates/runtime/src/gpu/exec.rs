@@ -3864,6 +3864,22 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     }
 }
 
+/// Frees the dma-buf chunks kept without a window for long enough, or `all` of them; their bytes.
+fn free_unused_chunks(all: bool) -> u64 {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    if let Some(c) = super::vk::try_ctx() {
+        use super::vk::FreeTracked;
+        let (chunks, bytes) = super::vk::hostmem::dmabuf::unused_chunks(all);
+        for m in chunks {
+            // SAFETY: unlisted, and no window (so no buffer or batch) uses it since its last one was freed.
+            unsafe { c.device.free_tracked(m, None) };
+        }
+        return bytes;
+    }
+    let _ = all;
+    0
+}
+
 /// Four times a second, while memory is wanted (`sections::want_back`): pages of memory the title
 /// released leave RAM (`sections::give_back`), up to 64 MiB a turn (MB-14: a turn shuts imports
 /// out a step at a time and holds up this thread). On machines with memory to spare they stay, as
@@ -3884,6 +3900,7 @@ fn give_back_guest() {
             *l = Some(std::time::Instant::now());
         }
         if crate::sections::want_back() {
+            free_unused_chunks(true);
             super::vk::hostmem::dmabuf::give_back(64 << 20);
         }
     }
@@ -3930,6 +3947,8 @@ fn evict_cold_imports() {
     let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
     let (room, target, urgent) = host_margins(budget);
+    // (The chunks no window uses first: all of them when the heap runs short.)
+    let used = used.saturating_sub(free_unused_chunks(used.saturating_add(room) > budget));
     let short = used.saturating_add(room) > budget;
     let trim = import_trim_flips();
     let trimming = !short && over_count == 0 && trim != 0;

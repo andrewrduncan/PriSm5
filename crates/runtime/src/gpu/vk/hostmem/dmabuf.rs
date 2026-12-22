@@ -184,6 +184,74 @@ type ChunkKey = (u64, u64, u64);
 struct Chunks {
     by_key: std::collections::HashMap<ChunkKey, Chunk>,
     by_mem: std::collections::HashMap<u64, ChunkKey>,
+    /// Chunks kept without a window, and since when: the longest unused first.
+    idle: std::collections::VecDeque<(ChunkKey, std::time::Instant)>,
+}
+
+/// How long a chunk stays after its last window went, and how many bytes of such chunks at most
+/// (`DS_DMABUF_KEEP_MIB`, 0: each freed at once). A title that remaps its memory drops a chunk's last
+/// window and imports the same pages again soon after: a Galactic Racer session made 351 chunks of 243
+/// stretches, a quarter to a half of them within 22 s of the last time, 7 ms each on the thread that
+/// draws and up to 40 in a row (2026-12-22). A kept chunk's pages stay the section's own: `give_back`
+/// passes every listed chunk over, and what memory pressure wants back it takes first (`unused_chunks`).
+const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+fn keep_bytes() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| std::env::var("DS_DMABUF_KEEP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20)
+}
+
+impl Chunks {
+    /// One window more in chunk `key`, which is listed.
+    fn hold(&mut self, key: ChunkKey) {
+        let ch = self.by_key.get_mut(&key).expect("a listed chunk");
+        ch.refs += 1;
+        if ch.refs == 1 {
+            if let Some(i) = self.idle.iter().position(|e| e.0 == key) {
+                self.idle.remove(i);
+                CHUNK_STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// One window less in the chunk of memory `raw`: see `release_shared`.
+    fn release(&mut self, raw: u64, keep: u64, now: std::time::Instant) -> Option<Vec<u64>> {
+        let key = *self.by_mem.get(&raw)?;
+        let ch = self.by_key.get_mut(&key).expect("chunk of a listed memory");
+        ch.refs -= 1;
+        if ch.refs > 0 {
+            return Some(Vec::new());
+        }
+        if ch.len > keep {
+            self.unlist(key);
+            return None;
+        }
+        self.idle.push_back((key, now));
+        Some(self.unused(keep, std::time::Duration::MAX, now).0)
+    }
+
+    /// Unlists the kept chunks unused for `age`, and the longest unused until at most `most` bytes stay.
+    fn unused(&mut self, most: u64, age: std::time::Duration, now: std::time::Instant) -> (Vec<u64>, u64) {
+        let mut left: u64 = self.idle.iter().map(|e| self.by_key[&e.0].len).sum();
+        let (mut out, mut bytes) = (Vec::new(), 0);
+        while let Some(&(key, since)) = self.idle.front() {
+            if left <= most && now.saturating_duration_since(since) < age {
+                break;
+            }
+            self.idle.pop_front();
+            let ch = self.unlist(key);
+            left -= ch.len;
+            bytes += ch.len;
+            out.push(vk::Handle::as_raw(ch.mem));
+        }
+        (out, bytes)
+    }
+
+    fn unlist(&mut self, key: ChunkKey) -> Chunk {
+        let ch = self.by_key.remove(&key).expect("a listed chunk");
+        self.by_mem.remove(&vk::Handle::as_raw(ch.mem));
+        CHUNK_STATS[1].fetch_add(1, Ordering::Relaxed);
+        ch
+    }
 }
 
 /// Held shared while an import pins pages and is listed, alone while free ranges are given back.
@@ -239,8 +307,9 @@ pub static GIVE_BACK_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static HOST_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static CHUNKS: parking_lot::Mutex<Option<Chunks>> = parking_lot::Mutex::new(None);
-/// [chunks made, chunks freed, windows bound into chunks, windows imported alone]
-pub static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [chunks made, chunks freed, windows bound into chunks, windows imported alone, kept chunks used
+/// again]
+pub static CHUNK_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [bytes never touched before their chunk was made, which its import made pages of; those of them
 /// in the window the chunk was made for]
@@ -272,10 +341,10 @@ pub fn chunk_census() -> (usize, u64, u64) {
     g.as_ref().map_or((0, 0, 0), |c| (c.by_key.len(), c.by_key.values().map(|k| k.refs).sum(), c.by_key.values().map(|k| k.len).sum()))
 }
 
-/// `FreeTracked::free_tracked` of `mem`: true when `mem` is a shared chunk that other windows
-/// still use (the caller frees nothing); false when the caller frees it (not a chunk, or the
-/// chunk's last window: its entry is gone now).
-pub fn release_shared(mem: vk::DeviceMemory) -> bool {
+/// `FreeTracked::free_tracked` of `mem`: None when the caller frees it (not a chunk, or the last
+/// window of one that is not kept: its entry is gone now); else `mem` stays (other windows use it, or
+/// it is kept for the next one) and the caller frees the returned ones, unlisted now, instead.
+pub fn release_shared(mem: vk::DeviceMemory) -> Option<Vec<vk::DeviceMemory>> {
     let raw = vk::Handle::as_raw(mem);
     if ALONE_LIVE.load(Ordering::Acquire) != 0 {
         let mut g = ALONE.lock();
@@ -283,18 +352,17 @@ pub fn release_shared(mem: vk::DeviceMemory) -> bool {
             ALONE_LIVE.store(g.len() as u64, Ordering::Release);
         }
     }
+    let out = CHUNKS.lock().as_mut()?.release(raw, keep_bytes(), std::time::Instant::now())?;
+    Some(out.into_iter().map(vk::Handle::from_raw).collect())
+}
+
+/// Kept chunks no window uses, unlisted for the caller to free (`free_memory`) and their bytes: all
+/// of them (`all`: memory is wanted), else those unused for `KEEP_FOR`.
+pub fn unused_chunks(all: bool) -> (Vec<vk::DeviceMemory>, u64) {
     let mut g = CHUNKS.lock();
-    let Some(c) = g.as_mut() else { return false };
-    let Some(&key) = c.by_mem.get(&raw) else { return false };
-    let ch = c.by_key.get_mut(&key).expect("chunk of a listed memory");
-    ch.refs -= 1;
-    if ch.refs > 0 {
-        return true;
-    }
-    c.by_key.remove(&key);
-    c.by_mem.remove(&raw);
-    CHUNK_STATS[1].fetch_add(1, Ordering::Relaxed);
-    false
+    let Some(c) = g.as_mut() else { return (Vec::new(), 0) };
+    let (out, bytes) = c.unused(if all { 0 } else { u64::MAX }, if all { std::time::Duration::ZERO } else { KEEP_FOR }, std::time::Instant::now());
+    (out.into_iter().map(vk::Handle::from_raw).collect(), bytes)
 }
 
 /// The shared chunk `mem` is, as (an identity, its bytes); None when `mem` is not one. Its
@@ -383,8 +451,8 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
             c.device.destroy_buffer(buf, None);
             return Err(format!("bind a window into its dma-buf chunk: {e}"));
         }
-        ch.refs += 1;
         let mem = ch.mem;
+        chunks.hold(key);
         drop(g);
         CHUNK_STATS[2].fetch_add(1, Ordering::Relaxed);
         let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
@@ -516,6 +584,42 @@ fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u
     Ok(true)
 }
 
+#[test]
+fn a_chunk_without_windows_is_kept_for_the_next_one() {
+    use std::time::Duration;
+    const M: u64 = 1 << 20;
+    let t0 = std::time::Instant::now();
+    let at = |s| t0 + Duration::from_secs(s);
+    let mut c = Chunks::default();
+    let list = |c: &mut Chunks, k: u64| {
+        let key = (1, 1, k);
+        c.by_mem.insert(k + 1, key);
+        c.by_key.insert(key, Chunk { mem: vk::Handle::from_raw(k + 1), ty: 0, refs: 0, len: 32 * M });
+        c.hold(key);
+    };
+    for k in 0..4 {
+        list(&mut c, k);
+    }
+    c.hold((1, 1, 0));
+    assert_eq!(c.release(99, 64 * M, t0), None, "not a chunk: the caller's to free");
+    assert_eq!(c.release(1, 64 * M, t0), Some(vec![]), "another window uses it");
+    assert!(c.idle.is_empty());
+    assert_eq!(c.release(1, 64 * M, at(1)), Some(vec![]), "its last window: kept");
+    assert_eq!(c.release(2, 64 * M, at(2)), Some(vec![]));
+    assert!(c.by_key.contains_key(&(1, 1, 0)), "kept chunks stay listed: `give_back` passes them over");
+    // A window again: no longer to be freed, however old or many the kept ones are.
+    c.hold((1, 1, 0));
+    assert_eq!(c.release(3, 64 * M, at(3)), Some(vec![]));
+    assert_eq!(c.release(4, 64 * M, at(4)), Some(vec![2]), "over the most kept, the longest unused goes");
+    assert_eq!(c.unused(u64::MAX, KEEP_FOR, at(32)), (vec![], 0));
+    assert_eq!(c.unused(u64::MAX, KEEP_FOR, at(33)), (vec![3], 32 * M), "unused for as long as they are kept");
+    assert_eq!(c.unused(0, Duration::ZERO, at(33)), (vec![4], 32 * M), "memory wanted: all");
+    assert_eq!(c.by_key.len(), 1);
+    assert_eq!(c.by_mem.len(), 1);
+    assert_eq!(c.release(1, 0, at(34)), None, "nothing kept: the caller frees it");
+    assert!(c.by_key.is_empty() && c.by_mem.is_empty() && c.idle.is_empty());
+}
+
 // --- Sparse windows ---------------------------------------------------------------------------
 //
 // A window over several section pieces (a title mapping its pool's 64 KiB pages from scattered
@@ -636,13 +740,14 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
                     c.device.destroy_buffer(buf, None);
                     return refuse();
                 }
-                if !used.contains(&ch.mem) {
-                    ch.refs += 1;
-                    used.push(ch.mem);
-                }
                 match binds.last_mut() {
                     Some(l) if l.memory == ch.mem && l.memory_offset + l.size == off - chunk_off && l.resource_offset + l.size == at => l.size += n,
                     _ => binds.push(vk::SparseMemoryBind { resource_offset: at, size: n, memory: ch.mem, memory_offset: off - chunk_off, flags: vk::SparseMemoryBindFlags::empty() }),
+                }
+                let mem = ch.mem;
+                if !used.contains(&mem) {
+                    chunks.hold(key);
+                    used.push(mem);
                 }
                 at += n;
                 off += n;

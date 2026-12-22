@@ -2168,9 +2168,14 @@ pub trait FreeTracked {
 
 impl FreeTracked for ash::Device {
     unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>) {
-        // (A dma-buf chunk other import windows still use: `dmabuf::release_shared`.)
-        if mem != vk::DeviceMemory::null() && hostmem::release_shared(mem) {
-            return;
+        // (A dma-buf chunk other import windows still use, or the next will: `dmabuf::release_shared`.)
+        if mem != vk::DeviceMemory::null() {
+            if let Some(instead) = hostmem::release_shared(mem) {
+                for m in instead {
+                    unsafe { self.free_tracked(m, cb) };
+                }
+                return;
+            }
         }
         if mem != vk::DeviceMemory::null() {
             if let Some(m) = TRACKED.lock().as_mut() {
@@ -2241,7 +2246,7 @@ pub fn mem_owners_line() -> String {
         let wait = crate::sections::giving_back();
         let hl = hostmem::dmabuf::HOLE_STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, kept ones used again {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[4], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();
