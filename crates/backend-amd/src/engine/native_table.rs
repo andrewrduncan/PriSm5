@@ -646,6 +646,32 @@ fn gfx12_constant_texels_do_not_alias_the_movie_plane() {
     assert_eq!(gfx12_constant_texel(full_plane), None);
 }
 
+fn program_shape(kind: ResKind, words: Option<&[u32]>) -> Vec<u32> {
+    match (kind, words) {
+        // V# base and size stay dynamic. Stride, format and type shape the code.
+        (ResKind::Buffer | ResKind::ImageTable, Some(&[_, w1, _, w3])) => vec![w1 >> 16, w3],
+        // A scalar s_load table uses a base pair, like GLOBAL. DispatchInputs
+        // passes neither address to re-encoding. Keep the live pair in descriptors
+        // for access tracking and distinguish an unresolved snapshot below.
+        (ResKind::ImageTable, Some(&[_, _])) | (ResKind::Global, Some(_)) => vec![1],
+        (_, d) => d.unwrap_or(&[]).to_vec(),
+    }
+}
+
+#[test]
+fn scalar_table_base_is_dynamic_but_descriptor_shape_still_matters() {
+    let class = |d: &[u32]| program_shape(ResKind::ImageTable, Some(d));
+    let first = class(&[0xc7525a70, 4]);
+    assert_eq!(first, class(&[0xc7324590, 5]));
+    assert_ne!(first, program_shape(ResKind::ImageTable, None));
+    let buffer = class(&[1, 4, 128, 0x5204]);
+    assert_ne!(first, buffer);
+    assert_eq!(buffer, class(&[2, 5, 64, 0x5204]));
+    assert_ne!(buffer, class(&[1, 0x10004, 128, 0x5204]));
+    assert_ne!(buffer, class(&[1, 4, 128, 0x1204]));
+    assert_eq!(program_shape(ResKind::Sampler, Some(&[1, 2, 3, 4])), vec![1, 2, 3, 4]);
+}
+
 fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
     let mut h = Fnv::new();
     for w in words {
@@ -782,13 +808,7 @@ impl NativeBackend {
         // The program depends on the non-image descriptors (V# and S# conversion).
         // (Not a V#'s base or size, which the shim leaves dynamic: its format, type and stride.)
         let shape: Vec<Vec<u32>> = resources.iter().zip(&descriptors).filter(|(res, _)| res.kind != ResKind::Image)
-            .map(|(res, d)| match (res.kind, d.as_deref()) {
-                // (A V#'s base and size stay dynamic: its stride, format and type shape the code.)
-                (ResKind::Buffer | ResKind::ImageTable, Some(&[_, w1, _, w3])) => vec![w1 >> 16, w3],
-                // (A GLOBAL base is read from its SGPR pair at run time, as descriptor_class has it.)
-                (ResKind::Global, Some(_)) => vec![1],
-                (_, d) => d.unwrap_or(&[]).to_vec(),
-            }).collect();
+            .map(|(res, d)| program_shape(res.kind, d.as_deref())).collect();
         let class = hash_words(shape.iter().map(Vec::as_slice));
         let cached = self.table.lock().unwrap().programs.get(&(info.id, class)).cloned();
         super::time(if cached.is_some() { "table: program hit" } else { "table: program miss" }, std::time::Duration::ZERO);
