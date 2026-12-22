@@ -21,7 +21,7 @@ use crate::vm::kernel::SectionFiles;
 use crate::vm::table::Section;
 use crate::vm::VmManager;
 use gpu_backend::*;
-use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Memory, Op, Release, Sync as GuestSync};
+use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Marker, Memory, Op, Release, Sync as GuestSync};
 use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
 use guest_gpu::worklist::SubmittedWait;
@@ -43,6 +43,17 @@ struct PreparedWait {
     entry: usize,
     condition: WaitCond,
     writer: Ticket,
+}
+
+const BINK_GPU_MARKER: [u32; 2] = [u32::from_le_bytes(*b"Bink"), u32::from_le_bytes(*b"GPU\0")];
+
+fn movie_marker(depth: &mut usize, marker: Marker, body: &[u32]) {
+    match marker {
+        Marker::Push { .. } if *depth != 0 => *depth += 1,
+        Marker::Push { .. } if body.starts_with(&BINK_GPU_MARKER) => *depth = 1,
+        Marker::Pop => *depth = depth.saturating_sub(1),
+        Marker::Push { .. } | Marker::Set { .. } => {}
+    }
 }
 
 type CpuWait<'a> = dyn FnMut(&WaitCond) -> bool + 'a;
@@ -665,9 +676,17 @@ impl NativeBackend {
         // Standalone (no Composite caller): a node the engine cannot run is skipped and counted;
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
+        static TRACE_MOVIE: OnceLock<bool> = OnceLock::new();
+        let trace_movie = standalone && *TRACE_MOVIE.get_or_init(|| {
+            std::env::var("DS_NATIVE_BINK_TRACE").as_deref() == Ok("1")
+        });
+        let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
         let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
+            if trace_movie && let Op::Marker(marker) = work.node.op {
+                movie_marker(&mut movie_depth, marker, list.body(work));
+            }
             if receipts.peek().is_some_and(|(at, _)| *at as usize == index) {
                 let &(_, SubmittedWait { queue, seq }) = receipts.next().unwrap();
                 let Op::Wait(condition) = work.node.op else { unreachable!("writer receipt on non-wait node") };
@@ -704,6 +723,17 @@ impl NativeBackend {
             }
             if standalone {
                 writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
+            }
+            if movie_depth != 0 && matches!(work.node.op, Op::Dispatch(_) | Op::Draw(_)) {
+                let at = work.node.source.address;
+                let outcome = result.as_ref().err().map_or("encoded", String::as_str);
+                if let Some((code, _, _, _)) = Self::dispatch_key(list, index) {
+                    eprintln!("native BinkGPU lane {} packet {at:#x} CS {code:#x}: {outcome}", lane.0);
+                } else {
+                    let sh = |i| u64::from(list.register(work.state, Bank::Shader, i));
+                    let ps = (sh(8) | (sh(9) & 0xff) << 32) << 8;
+                    eprintln!("native BinkGPU lane {} packet {at:#x} PS {ps:#x}: {outcome}", lane.0);
+                }
             }
             match result {
                 Ok(()) => {}
@@ -2002,6 +2032,23 @@ mod access_tests {
         skipped.table(&mut report);
         assert!(report.starts_with("skipped 1 nodes (0.5 per flip), 3 unbound colour slots (1.5 per flip)"));
         assert!(report.contains("3 (1.50/flip) CB slot unbound: tiled target, no private layout"));
+    }
+
+    #[test]
+    fn bink_trace_stays_inside_the_movie_marker() {
+        let push = Marker::Push { text: guest_gpu::ir::Body { first: 0, count: 2 } };
+        let mut depth = 0;
+        movie_marker(&mut depth, push, &[u32::from_le_bytes(*b"Menu")]);
+        assert_eq!(depth, 0);
+        movie_marker(&mut depth, push, &BINK_GPU_MARKER);
+        assert_eq!(depth, 1);
+        movie_marker(&mut depth, push, &[]);
+        assert_eq!(depth, 2);
+        movie_marker(&mut depth, Marker::Pop, &[]);
+        assert_eq!(depth, 1);
+        movie_marker(&mut depth, Marker::Pop, &[]);
+        movie_marker(&mut depth, Marker::Pop, &[]);
+        assert_eq!(depth, 0);
     }
 
     #[test]

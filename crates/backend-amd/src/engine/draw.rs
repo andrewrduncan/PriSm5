@@ -884,12 +884,12 @@ impl NativeBackend {
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        let atlas_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+        let sampled_array_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
-            && images.iter().flatten().any(|words| gfx12_atlas_view(*words))
+            && images.iter().flatten().any(|words| gfx12_single_layer_sampled_array(*words))
             && resources.iter().all(|resource| !resource.written)
             && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
-                .all(|i| i.base_name() == Some("image_sample") && i.mimg_dim() == 5));
+                .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5));
         let prepared = if shadowed {
             Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
         } else if owned_colour_input {
@@ -914,7 +914,7 @@ impl NativeBackend {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
                 && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
                 && (owned_colour_input || e.contains("nontrivial host image layout")
-                    || atlas_input && e.contains("is not converted for Gfx12")) => {
+                    || sampled_array_input && e.contains("is not converted for Gfx12")) => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
@@ -964,14 +964,14 @@ fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics:
     Some(((texture.base(), width, height, bytes), format))
 }
 
-/// The captured atlas is one physical sRGB layer with a complete 2D mip
-/// chain. The broad dimension-conversion fallback stays disabled.
-fn gfx12_atlas_view(words: [u32; 8]) -> bool {
+/// Admit a single-layer 2D-array sample when the table can produce matching
+/// guest and host layouts, including the view's actual mip window.
+fn gfx12_single_layer_sampled_array(words: [u32; 8]) -> bool {
+    if words[3] >> 28 != 13 || words[4] != 0 {
+        return false;
+    }
     let texture = crate::native_images::GuestTexture::decode(words);
-    texture.format() == 130 && texture.dimensions() == (2048, 2048)
-        && words[3] >> 28 == 13 && (words[3] >> 20) & 31 == 9
-        && (words[3] >> 12) & 255 == 0xb0
-        && words[4] == 0 && words[5] == 0xb0 && words[6] == 0 && words[7] == 0
+    crate::native_images::LinearImagePlan::new(GfxLevel::Gfx12, texture, Some(super::native_table::GUEST_PIPES_LOG2)).is_ok()
 }
 
 fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
@@ -1336,13 +1336,16 @@ mod gfx12_draw_tests {
     }
 
     #[test]
-    fn gfx12_atlas_fallback_requires_the_captured_single_layer_view() {
+    fn gfx12_array_fallback_requires_a_plannable_single_layer_view() {
         let words = [0x0445_0000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0xb0, 0, 0];
-        assert!(gfx12_atlas_view(words));
-        for (index, bit) in [(3, 1 << 12), (3, 1 << 20), (4, 1), (5, 1 << 4), (6, 1 << 21)] {
+        assert!(gfx12_single_layer_sampled_array(words));
+        let mut window = words;
+        window[3] |= 1 << 12;
+        assert!(gfx12_single_layer_sampled_array(window));
+        for (index, bit) in [(4, 1), (4, 1 << 16), (5, 1 << 4), (6, 1 << 21)] {
             let mut variant = words;
             variant[index] ^= bit;
-            assert!(!gfx12_atlas_view(variant));
+            assert!(!gfx12_single_layer_sampled_array(variant));
         }
         let tiled = [0x0382_e500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0003_ac3f];
         let mut linear = tiled;

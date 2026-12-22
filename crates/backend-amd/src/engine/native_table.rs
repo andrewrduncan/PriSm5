@@ -108,6 +108,35 @@ mod hash_tests {
     }
 }
 
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    #[test]
+    fn movie_store_and_sample_share_bytes_with_distinct_typed_views() {
+        let planes = [
+            ([0x046f_e000, 0xc010_0000, 0x021b_c3bf, 0x9050_0204, 0, 0x0070_0000, 0, 0], 1, 5),
+            ([0x0470_5f80, 0xc0e0_0000, 0x010d_c1df, 0x9050_022c, 0, 0x0070_0000, 0, 0], 14, 18),
+        ];
+        for (read, unorm, uint) in planes {
+            let mut write = read;
+            write[1] = (write[1] & !(0x1ff << 20)) | uint << 20;
+            let key = storage_key(write);
+            assert_eq!(key, storage_key(read));
+            for (gfx, shift) in [(GfxLevel::Gfx11_5, 20), (GfxLevel::Gfx12, 17)] {
+                let plan = LinearImagePlan::new(gfx, GuestTexture::decode(key), Some(GUEST_PIPES_LOG2)).unwrap();
+                let descriptor = plan.descriptor(gfx, 0x200_0000, plan.size()).unwrap();
+                let read_view = plane_view_format(gfx, descriptor, read);
+                let write_view = plane_view_format(gfx, descriptor, write);
+                assert_eq!(read_view[1] >> shift & 0xff, unorm);
+                assert_eq!(write_view[1] >> shift & 0xff, uint);
+                assert_eq!(read_view[1] ^ write_view[1], (unorm ^ uint) << shift);
+                assert_eq!(read_view[2..], write_view[2..]);
+            }
+        }
+    }
+}
+
 /// Byte ranges as sorted disjoint spans, at most `Spans::CAP` of them: past that the two
 /// closest spans merge, so the set only grows (an absent byte stays a proof it was not added).
 #[derive(Default)]
@@ -213,7 +242,29 @@ fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
     words[1] &= !(0xfff << 8);
     words[3] &= !0x000f_f000;
     words[4] &= !(0x1fff << 16);
+    // R8 and RG8 movie planes use UINT stores and UNORM samples over the
+    // same texels. Both interpretations use the same tiled guest bytes and
+    // linear shadow bytes. The table restores the interpretation per view.
+    let format = GuestTexture::decode(words).format();
+    let storage_format = match format {
+        5 => 1,
+        18 => 14,
+        _ => format,
+    };
+    words[1] = (words[1] & !(0x1ff << 20)) | u32::from(storage_format) << 20;
     words
+}
+
+fn plane_view_format(gfx: GfxLevel, mut descriptor: [u32; 8], words: [u32; 8]) -> [u32; 8] {
+    use graphics::HostImageFormat;
+    let format = match GuestTexture::decode(words).format() {
+        5 => HostImageFormat::R8Uint,
+        18 => HostImageFormat::Rg8Uint,
+        _ => return descriptor,
+    };
+    let shift = if gfx.is_gfx12() { 17 } else { 20 };
+    descriptor[1] = (descriptor[1] & !(0xff << shift)) | (format as u32) << shift;
+    descriptor
 }
 
 /// The shadow's gfx11 descriptor narrowed to the guest view `words` (as LinearImagePlan's own
@@ -437,7 +488,7 @@ impl NativeBackend {
                             eprintln!("native written shadow: T# {words:08x?}");
                         }
                     }
-                    let descriptor = image.descriptor();
+                    let descriptor = plane_view_format(self.gfx, image.descriptor(), words);
                     table[slot] = if self.gfx.is_gfx12() {
                         crate::native_images::gfx12_shadow_view(
                             descriptor, words[3] & 0x000f_f000, words[4], (words[1] >> 8) & 4095,
