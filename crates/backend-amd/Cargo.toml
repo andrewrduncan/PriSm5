@@ -13,6 +13,7 @@ publish = false
 # for present and fallback.
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bcdec_rs = "0.2.1"
 gpu-backend = { path = "../gpu-backend" }
 guest-gpu = { path = "../guest-gpu" }
 libc = "0.2"
