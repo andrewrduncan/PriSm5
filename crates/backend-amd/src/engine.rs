@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod cp;
+mod movie;
 mod submitted_wait;
 mod host_images;
 mod native_table;
@@ -277,7 +278,8 @@ pub struct NativeBackend {
 }
 
 /// Standalone CPU time by node kind (count, total), printed with the skip table.
-static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
+type Timings = std::collections::BTreeMap<&'static str, (u64, Duration)>;
+static TIMES: Mutex<Timings> = Mutex::new(std::collections::BTreeMap::new());
 
 pub(crate) fn time(kind: &'static str, d: Duration) {
     let mut t = TIMES.lock().unwrap();
@@ -684,7 +686,16 @@ impl NativeBackend {
                 let kind = match &work.node.op {
                     Op::Draw(_) => "draw",
                     Op::Dispatch(_) => "dispatch",
-                    _ => "other node",
+                    Op::Memory(Memory::Dma(_)) => "other: DMA",
+                    Op::Memory(Memory::Write { .. }) => "other: write",
+                    Op::Memory(Memory::Copy { .. }) => "other: copy",
+                    Op::Sync(_) => "other: sync",
+                    Op::Wait(_) => "other: wait",
+                    Op::Release(_) => "other: release",
+                    Op::Frame(_) => "other: frame",
+                    Op::Marker(_) => "other: marker",
+                    Op::Control(_) => "other: control",
+                    _ => "other: misc",
                 };
                 time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
             }
@@ -1566,6 +1577,10 @@ impl Backend for NativeBackend {
         self.submitted_labels.lock().unwrap().host_wrote_pages(pages);
     }
 
+
+    fn movie_sample(&self, playing: bool, flip: u64, us: u64) {
+        movie::sample(playing, flip, us);
+    }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 

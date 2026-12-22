@@ -92,6 +92,24 @@ fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), In
     }
 }
 
+/// Sum of pause durations across queue threads, not elapsed frame time.
+pub(super) fn movie_sample(playing: bool, flip: u64) {
+    static WINDOW: std::sync::Mutex<Option<(u64, [u64; 5], [u64; 5])>> = std::sync::Mutex::new(None);
+    let mut window = WINDOW.lock().unwrap();
+    if playing {
+        let [memory, label, display] = PAUSE_NS.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let sample = [memory, label, display, SEALED[Seal::Wait as usize].load(Ordering::Relaxed),
+            SEALED[Seal::Load as usize].load(Ordering::Relaxed)];
+        window.get_or_insert((flip, sample, sample)).2 = sample;
+    } else if let Some((first, start, end)) = window.take() {
+        let n = flip.saturating_sub(first + 1);
+        if n == 0 { return; }
+        let delta = |i: usize| end[i].saturating_sub(start[i]) as f64 / n as f64;
+        eprintln!("native movie queue pauses per flip (thread ms) memory {:.3}, label {:.3}, display {:.3}. Seals per flip Wait {:.2}, Load {:.2}",
+            delta(0) / 1e6, delta(1) / 1e6, delta(2) / 1e6, delta(3), delta(4));
+    }
+}
+
 pub fn status() -> String {
     const KINDS: [Seal; 9] = [Seal::Wait, Seal::Load, Seal::Branch, Seal::Conditional, Seal::Rewind, Seal::Display, Seal::Buffer, Seal::BufferEnd, Seal::Length];
     let by: Vec<String> = KINDS.iter().map(|&k| format!("{k:?} {}", SEALED[k as usize].load(Ordering::Relaxed))).collect();
@@ -196,6 +214,10 @@ impl Host for Guest {
         // (What a shader writes is known only once the backend has read its descriptors.)
         FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
         true
+    }
+    fn batch_proved_waits(&self) -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_WAITS").as_deref() != Ok("0"))
     }
     fn load_may_change(&self, open: &WorkList, r: Range) -> bool {
         if self.backend.open_load_may_write(open, GuestRange { start: r.start, size: r.bytes }) {

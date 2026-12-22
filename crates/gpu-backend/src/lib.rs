@@ -232,6 +232,9 @@ pub trait Backend: Send + Sync {
     /// Pages the write watch found written by the CPU.
     fn host_wrote_pages(&self, _pages: &[u64]) {}
 
+    /// Presentation timestamps for movie pacing diagnostics, independent of queued flips.
+    fn movie_sample(&self, _playing: bool, _flip: u64, _us: u64) {}
+
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);

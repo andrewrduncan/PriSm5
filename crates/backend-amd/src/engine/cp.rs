@@ -72,7 +72,15 @@ impl NativeBackend {
         }
         let source = node.source.address;
         let error = |reason| format!("{source:#x}: {reason}");
-        let mapped = |at, bytes| self.queues.vm().gpu_live(at, bytes);
+        let mapped = |at, bytes| {
+            let start = std::time::Instant::now();
+            let live = self.queues.vm().gpu_live(at, bytes);
+            let elapsed = start.elapsed();
+            if elapsed.as_micros() >= 50 {
+                super::time("other: VM checks >=50us (nested)", elapsed);
+            }
+            live
+        };
         let validate = |item: &Item| {
             if item.cp_memory_ranges().all(|(at, bytes)| mapped(at, bytes)) {
                 Ok(())

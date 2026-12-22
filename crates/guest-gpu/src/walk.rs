@@ -114,6 +114,8 @@ pub trait Host {
     /// The shaders of `open`, not submitted yet, may write `r`. (What the CP itself writes in it the
     /// walk knows.) Yes costs a shorter list, a wrong no a read of old memory.
     fn shaders_write(&self, open: &WorkList, r: Range) -> bool;
+    /// Allow narrow label proofs and already satisfied comparisons on capable hosts.
+    fn batch_proved_waits(&self) -> bool { true }
     /// Register loads can use a more precise proof than waits or indirect command fetches.
     fn load_may_change(&self, open: &WorkList, r: Range) -> bool { self.shaders_write(open, r) }
     /// The queue may go on past `w` (`Backend::satisfied`). A wait on an unreadable address passes.
@@ -324,7 +326,7 @@ impl Walk {
                         // With no possible writer, an already satisfied wait needs only
                         // the backend barrier. Never speculate past an earlier receipt
                         // that can still fall back to a CPU wait at submission.
-                        if writer.is_none() && !self.builder.list().is_empty()
+                        if writer.is_none() && host.batch_proved_waits() && !self.builder.list().is_empty()
                             && self.builder.list().submitted_waits().is_empty() && !host.pending(range)
                         {
                             in_list = host.passes(&w);
@@ -462,7 +464,7 @@ impl Walk {
     /// no submitted work may still write it: the GPU passes `w` in queue order.
     fn proved_in_list<H: Host>(&self, host: &H, w: &Wait) -> bool {
         let address = w.at.address;
-        let Some(value) = self.label_value(w) else {
+        let Some(value) = self.label_value(w, host.batch_proved_waits()) else {
             return false;
         };
         w.test.satisfied(value) && !host.pending(Range { start: address, bytes: if w.at.wide { 8 } else { 4 } })
@@ -470,12 +472,12 @@ impl Walk {
 
     /// What the open list's last CP writes leave in `w`'s word: an exact label, or a 32-bit wait
     /// on either half of a 64-bit one.
-    fn label_value(&self, w: &Wait) -> Option<u64> {
+    fn label_value(&self, w: &Wait, halves: bool) -> Option<u64> {
         let a = w.at.address;
         self.labels.iter().rev().find_map(|&(l, v, wide)| match (wide, w.at.wide) {
             (x, y) if x == y && l == a => Some(v),
-            (true, false) if l == a => Some(v & 0xffff_ffff),
-            (true, false) if l.checked_add(4) == Some(a) => Some(v >> 32),
+            (true, false) if halves && l == a => Some(v & 0xffff_ffff),
+            (true, false) if halves && l.checked_add(4) == Some(a) => Some(v >> 32),
             _ => None,
         })
     }
