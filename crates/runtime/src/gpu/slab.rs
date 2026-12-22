@@ -637,6 +637,13 @@ pub fn idle_bytes() -> u64 {
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
+/// Free ranges of the slabs, bytes in all and the largest, and the spare slabs.
+pub fn free_room() -> (u64, u64, usize) {
+    let g = STATE.lock();
+    let free = || g.slabs.iter().flatten().flat_map(|s| s.free.iter().map(|f| f.1));
+    (free().sum(), free().max().unwrap_or(0), g.spare.len())
+}
+
 /// Status line part.
 pub fn status() -> String {
     let st: Vec<u64> = STATS.iter().map(|c| c.load(Relaxed)).collect();

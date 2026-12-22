@@ -7532,6 +7532,14 @@ impl Images {
                 super::vk::defer::digest::register_guest_image(*image, key);
             }
             note_made(&key);
+            #[cfg(gpu_vulkan)]
+            if let Ok((_, m, bytes)) = &r {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if <hal::B as hal::Backend>::in_system(m) && *bytes >= 4 << 20 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                    let (free, piece, spare) = super::slab::free_room();
+                    crate::info!("images: {:#x} {}x{}x{} {:?} ({} MiB) made in system memory{}; free in the slabs {} MiB, the largest piece {} MiB, {spare} spare slabs", key.base, key.width, key.height, key.layers, key.format, bytes >> 20, if system_first { ", asked for there" } else { "" }, free >> 20, piece >> 20);
+                }
+            }
         }
         r
     }
@@ -10925,22 +10933,24 @@ impl Images {
     }
 
     /// The images in system memory to move back to video memory next, after one flush
-    /// (`PROMOTE_FLUSH_MAX`, `PROMOTE_FLUSH_IMAGES`): the largest of at most `room` bytes that work used in the last `PROMOTE_USED` flips (`promote_written`), none the presenter
-    /// shows. Textures too: one drawn every flip is never `PROMOTE_AGE` flips unused, so `promote`
+    /// (`PROMOTE_FLUSH_MAX`, `PROMOTE_FLUSH_IMAGES`): those of at most `room`
+    /// bytes that work used in the last `PROMOTE_USED` flips (`promote_written`), none the presenter
+    /// shows; images the GPU writes first, the largest first among them and among the textures.
+    /// Textures too: one drawn every flip is never `PROMOTE_AGE` flips unused, so `promote`
     /// left it there for as long as it was in sight (Ratchet & Clank: 683 MiB with 3.8 GiB free in
     /// the slabs, 2026-12-22). Not one without its top levels: its memory is bound sparsely.
     fn written_to_promote(&self, frame: u64, room: u64) -> Vec<ImageKey> {
-        let mut v: Vec<(u64, ImageKey)> = self
+        let mut v: Vec<(bool, u64, ImageKey)> = self
             .map
             .iter()
             .filter(|(k, i)| {
                 <hal::B as hal::Backend>::in_system(&i.mem) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
-            .map(|(k, i)| (i.bytes, *k))
+            .map(|(k, i)| (i.gpu_written, i.bytes, *k))
             .collect();
-        v.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        v.sort_unstable_by_key(|x| std::cmp::Reverse((x.0, x.1)));
         let (mut out, mut sum) = (Vec::new(), 0u64);
-        for (bytes, k) in v {
+        for (_, bytes, k) in v {
             if out.len() < PROMOTE_FLUSH_IMAGES && sum + bytes <= if out.is_empty() { room } else { room.min(PROMOTE_FLUSH_MAX) } {
                 sum += bytes;
                 out.push(k);
@@ -13831,6 +13841,12 @@ mod promote_tests {
         assert_eq!(im.written_to_promote(50 + PROMOTE_USED, u64::MAX), [idle, large, small], "in use then");
         im.shown.insert(large);
         assert_eq!(im.written_to_promote(100, u64::MAX), [small]);
+        // What the GPU writes goes before larger textures.
+        im.map.get_mut(&small).unwrap().gpu_written = true;
+        im.shown.clear();
+        assert_eq!(im.written_to_promote(100, u64::MAX), [small, large]);
+        im.map.get_mut(&small).unwrap().gpu_written = false;
+        im.shown.insert(large);
         // One flush: 32 MiB, a larger image alone, and never more than a few copies.
         let big = put(&mut im, 0x7400_0000, 90 << 20, 100);
         assert_eq!(im.written_to_promote(100, u64::MAX), [big]);
