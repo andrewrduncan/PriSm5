@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_TABLE_CENSUS.iter()).chain(PS_USER_DIFF.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -4516,6 +4516,11 @@ fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared
         }
         let base = slot * PS_FULL_WAYS;
         let ways = &mut c[base..base + PS_FULL_WAYS];
+        if prep_laps_on() {
+            if let Some(old) = ways.iter().flatten().find(|e| e.key.same_stage(&key) && e.key.user != key.user) {
+                ps_table_census(&old.key, &old.p, &key, p);
+            }
+        }
         // (The same key's way, else an empty one, else the least recently used.)
         let i = ways
             .iter()
@@ -4670,6 +4675,41 @@ fn ps_full_census_add(i: usize) {
     PS_FULL_CENSUS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `DS_STEP_LAPS` census of a stage prepared again with other user data (what a memo per texture
+/// table would hit): [such stages with texture tables, every table decoded the same, a table's
+/// base address the same but its entries not, a table elsewhere], and per user word, how often
+/// it was among those that differed.
+static PS_TABLE_CENSUS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static PS_USER_DIFF: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+
+fn ps_table_census(ok: &PsFullKey, op: &Prepared, nk: &PsFullKey, np: &Prepared) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (i, (a, b)) in ok.user.iter().zip(nk.user.iter()).enumerate() {
+        if a != b {
+            PS_USER_DIFF[i].fetch_add(1, Relaxed);
+        }
+    }
+    let tables: Vec<usize> = (0..np.resources.len().min(op.resources.len())).filter(|&i| matches!((&op.resources[i], &np.resources[i]), (Resolved::ImageTable(_), Resolved::ImageTable(_)))).collect();
+    if tables.is_empty() {
+        return;
+    }
+    PS_TABLE_CENSUS[0].fetch_add(1, Relaxed);
+    let raw = |e: &Vec<Option<super::desc::Tsharp>>| e.iter().map(|t| t.as_ref().map(|t| t.raw)).collect::<Vec<_>>();
+    let mut worst = 1;
+    for i in tables {
+        let (Resolved::ImageTable(a), Resolved::ImageTable(b)) = (&op.resources[i], &np.resources[i]) else { continue };
+        let k = if raw(a) == raw(b) {
+            1
+        } else if op.res_addrs.get(i) == np.res_addrs.get(i) {
+            2
+        } else {
+            3
+        };
+        worst = worst.max(k);
+    }
+    PS_TABLE_CENSUS[worst].fetch_add(1, Relaxed);
+}
+
 /// The cache's profile line ("" unused).
 fn ps_full_line(hz: f64) -> String {
     let v: Vec<u64> = PS_FULL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -4678,9 +4718,20 @@ fn ps_full_line(hz: f64) -> String {
     }
     let per_hit = if v[0] == 0 { 0.0 } else { v[7] as f64 * 1e9 / hz / v[0] as f64 };
     let c: Vec<u64> = PS_FULL_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let t: Vec<u64> = PS_TABLE_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let mut words: Vec<(usize, u64)> = PS_USER_DIFF.iter().enumerate().map(|(i, c)| (i, c.load(std::sync::atomic::Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+    words.sort_by(|a, b| b.1.cmp(&a.1));
+    let tables = if t[0] == 0 && words.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; made again with other user data: with texture tables {} (every table the same {}, a table's descriptor at the same address but other entries {}, a table elsewhere {}), user words differing most {}",
+            t[0], t[1], t[2], t[3], words.iter().take(6).map(|(i, n)| format!("#{i} {n}")).collect::<Vec<_>>().join(", ")
+        )
+    };
     let census = if c[0] == 0 { String::new() } else { format!("; keys looked up {}, seen before in the same flip on the thread {}, seen in the flip before only {}", c[0], c[1], c[2]) };
     format!(
-        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {}{census}\n",
+        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {}{census}{tables}\n",
         v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6]
     )
 }
