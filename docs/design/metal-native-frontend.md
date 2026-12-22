@@ -654,3 +654,24 @@ Expected: most of `snapshot_as`'s ~1.2 ms/flip on `gpu-gfx`, plus less GPU
 batch-slot waiting. This is not a halving. The censuses above put the large
 remaining shortcut opportunities at submission latency and GPU encoding, not
 at per-draw translation.
+
+Upper bound, measured before building it: `DS_CPU_SNAP=0` binds every
+≤64 KiB read-only buffer in place, with no copy and no check. It is not
+race-safe and is used only as a bound. Two runs:
+
+- 35.9 fps, against 36.2 with snapshots;
+- `gpu-gfx` CPU at 20.08 ms/flip, against 21.03;
+- waits went up by about the same amount: parallel chunks 2.6 ms/flip
+  (against 1.3), and batch slots on the GPU 2.1 ms/flip (against 1.0);
+- the picture matched.
+
+Removing the snapshot work leaves the frame rate unchanged: the time saved on
+`gpu-gfx` is spent waiting for the parallel workers and the GPU. The
+write-watch plan above is shelved. A per-title "bind in place" assumption is
+not worth a title patch either.
+
+GPU side (Metal System Trace, 3.8 s of gameplay under tracing): the GPU is busy
+42% of the window. Idle time comes in about 20 gaps of 200 µs or more per
+frame, together about 16 ms/frame. The GPU waits for work that is recorded
+and submitted serially, while `gpu-gfx` waits on the GPU and the workers. This
+is a latency chain, not a throughput limit on either side.
