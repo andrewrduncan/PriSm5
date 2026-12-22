@@ -729,6 +729,8 @@ fn run() -> Result<(), String> {
     let mut cpu_window: Option<(std::time::Instant, u64, u32)> = None;
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
+    // (From here a SIGTERM is the player's quit: `quit::REQUESTED`, looked at below.)
+    platform::signals::main_loop_runs();
     while !finished.load(std::sync::atomic::Ordering::Acquire) {
         session_step(0);
         if let Some(dir) = crate::run_dir() {

@@ -593,7 +593,50 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
 /// Install once, before spawning guest threads. fd must remain open for the process lifetime.
 pub fn install(fd: i32) -> std::io::Result<()> {
     REPORT_FD.store(fd, Ordering::Relaxed);
-    ensure_installed()
+    ensure_installed()?;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // (Ignored, as under nohup, or another's already: left so.)
+        if action.sa_sigaction != libc::SIG_DFL {
+            continue;
+        }
+        action.sa_sigaction = asked_to_end as *const () as usize;
+        action.sa_flags = libc::SA_ONSTACK | libc::SA_RESTART | libc::SA_RESETHAND;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// The main loop runs and looks at `quit::REQUESTED`.
+static LOOP_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn main_loop_runs() {
+    LOOP_RUNS.store(true, Ordering::SeqCst);
+}
+
+/// A polite end from outside (SIGTERM: a desktop logout, the launcher or a task manager; SIGINT;
+/// SIGHUP). It is no compile's doing. With the main loop running it is the player's quit, saves
+/// waited for; before that, and at a second one, the process ends at once as by default.
+///
+/// SDL turns SIGTERM and SIGINT into a window close, but only while nobody else handles them,
+/// from its start on and with a window: this one is there first, so it must quit as cleanly.
+extern "C" fn asked_to_end(signal: i32) {
+    let errno = unsafe { crate::platform::sys::errno() };
+    let saved = unsafe { *errno };
+    end_compiles(0);
+    if LOOP_RUNS.load(Ordering::SeqCst) {
+        crate::quit::REQUESTED.store(true, Ordering::SeqCst);
+    } else {
+        // (SA_RESETHAND: the default action is back; it comes as this handler returns.)
+        unsafe { libc::raise(signal) };
+    }
+    unsafe { *errno = saved };
 }
 
 pub fn ensure_installed() -> std::io::Result<()> {
