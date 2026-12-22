@@ -64,17 +64,33 @@ thread_local! {
     static RUN: RefCell<Run> = RefCell::new(Run::default());
 }
 
-/// `DS_NATIVE_DRAW_REUSE=0`: every draw is prepared by itself. Also off with the draw logs, the
-/// probe and the draw limit, which want each draw's own preparation.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("DS_NATIVE_DRAW_REUSE").as_deref() != Ok("0")
-            && ["DS_NATIVE_DRAW_LOG", "DS_NATIVE_DRAW_PROBE", "DS_NATIVE_DRAW_MAX"].iter().all(|v| std::env::var_os(v).is_none())
-    })
+thread_local! {
+    static GFX12: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Work other than draws and state follows, or a list begins.
+/// Whether draws share anything: `DS_NATIVE_DRAW_REUSE` (0 or 1), else on gfx11 only (gfx12 waits
+/// for its pictures to be compared). Off with the draw logs, the probe and the draw limit, which
+/// want each draw's own preparation.
+fn on() -> bool {
+    static CHOSEN: OnceLock<(bool, Option<bool>)> = OnceLock::new();
+    let (whole, chosen) = *CHOSEN.get_or_init(|| (
+        ["DS_NATIVE_DRAW_LOG", "DS_NATIVE_DRAW_PROBE", "DS_NATIVE_DRAW_MAX"].iter().all(|v| std::env::var_os(v).is_none()),
+        match std::env::var("DS_NATIVE_DRAW_REUSE").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        },
+    ));
+    whole && chosen.unwrap_or(!GFX12.with(|g| g.get()))
+}
+
+/// A list begins.
+pub(super) fn begin(gfx12: bool) {
+    GFX12.with(|g| g.set(gfx12));
+    end();
+}
+
+/// Work other than draws and state follows.
 pub(super) fn end() {
     RUN.with(|r| {
         let mut r = r.borrow_mut();
@@ -222,6 +238,18 @@ mod tests {
         note(DIRECT, &regs, refused());
         end();
         assert!(repeats(&DIRECT, &regs).is_none());
+    }
+
+    #[test]
+    fn gfx12_shares_nothing_unless_told_to() {
+        let regs = [[0u32; 0x400]; 3];
+        begin(true);
+        note(DIRECT, &regs, refused());
+        assert!(repeats(&DIRECT, &regs).is_none());
+        begin(false);
+        note(DIRECT, &regs, refused());
+        assert!(repeats(&DIRECT, &regs).is_some());
+        end();
     }
 
     #[test]

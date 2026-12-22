@@ -672,7 +672,7 @@ impl NativeBackend {
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
         native_table::PENDING.with(|p| p.borrow_mut().clear());
-        draw_run::end();
+        draw_run::begin(self.gfx.is_gfx12());
         let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
             if receipts.peek().is_some_and(|(at, _)| *at as usize == index) {
