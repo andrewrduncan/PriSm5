@@ -197,26 +197,29 @@ impl NativeBackend {
 
     /// A shader's view of a guest depth surface whose newest texels are in a private one.
     pub(super) fn gfx12_depth_sample(&self, words: [u32; 8]) -> Option<[u32; 8]> {
-        let texture = GuestTexture::decode(words);
-        if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0 || words[4] != 0 {
-            return None;
-        }
-        let surfaces = self.graphics.gfx12_depths.lock().unwrap();
-        let (width, height) = texture.dimensions();
-        let format = host_format(texture.format())?;
-        let bytes = format.texel_bytes();
-        let (_, surface, at) = surfaces.iter().filter(|(_, surface)| surface.rendered).find_map(|(&(z, s, w, h, f), surface)| {
-            let at = if z == texture.base() && z_bytes(f) == bytes { 0 }
-                else if s == texture.base() && bytes == 1 { surface.stencil_offset } else { return None };
-            ((w, h) == (width, height) && texture.base() != 0).then_some((z, surface, at))
-        })?;
-        let mut descriptor = host_image_2d_descriptor(GfxLevel::Gfx12, HostImage2d {
-            va: surface.buffer.va + at, size: surface.buffer.size - at, width, height,
-            row_pitch: u64::from(width) * bytes, modifier: 0, format, dst_sel: (words[3] & 4095) as u16,
-        })?;
-        descriptor[3] |= 3 << 20; // 64 KiB 2D, as the depth block writes it
-        Some(descriptor)
+        sample(&self.graphics.gfx12_depths.lock().unwrap(), words)
     }
+}
+
+fn sample(surfaces: &HashMap<Key, Surface>, words: [u32; 8]) -> Option<[u32; 8]> {
+    let texture = GuestTexture::decode(words);
+    if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0 || words[4] != 0 {
+        return None;
+    }
+    let (width, height) = texture.dimensions();
+    let format = host_format(texture.format())?;
+    let bytes = format.texel_bytes();
+    let (_, surface, at) = surfaces.iter().filter(|(_, surface)| surface.rendered).find_map(|(&(z, s, w, h, f), surface)| {
+        let at = if z == texture.base() && z_bytes(f) == bytes { 0 }
+            else if s == texture.base() && bytes == 1 { surface.stencil_offset } else { return None };
+        ((w, h) == (width, height) && texture.base() != 0).then_some((z, surface, at))
+    })?;
+    let mut descriptor = host_image_2d_descriptor(GfxLevel::Gfx12, HostImage2d {
+        va: surface.buffer.va + at, size: surface.buffer.size - at, width, height,
+        row_pitch: u64::from(width) * bytes, modifier: 0, format, dst_sel: (words[3] & 4095) as u16,
+    })?;
+    descriptor[3] |= 3 << 20; // 64 KiB 2D, as the depth block writes it
+    Some(descriptor)
 }
 
 #[cfg(test)]
@@ -289,3 +292,6 @@ mod tests {
         assert!(dev.new_fault().is_none());
     }
 }
+
+#[cfg(test)]
+mod prepass;
