@@ -2733,15 +2733,15 @@ fn view_layers(view: u32) -> u32 {
 }
 
 /// The vertices per primitive of the topologies a mesh stage (`Spec::ngg_mesh`) draws without
-/// indices: point lists (Nanite's raster) and line lists (Gran Turismo 7's text, a fused
-/// geometry stage making a quad of each line); VGT_PRIMITIVE_TYPE in the low 6 bits.
-/// With a geometry stage joined with its front half (`fused`, `shaders::draws_fused`) triangle
-/// lists and strips too (Unreal fills its colour table with a strip an instance, the geometry
+/// indices: point lists (Nanite's raster); VGT_PRIMITIVE_TYPE in the low 6 bits. With a geometry
+/// stage joined with its front half (`fused`, `shaders::draws_fused`) line lists too (Gran Turismo
+/// 7's text, a quad made of each line; an ordinary vertex program's lines stay lines, which a mesh
+/// stage's triangles are not) and triangle lists and strips (Unreal fills its colour table with a strip an instance, the geometry
 /// stage choosing the slice: Silent Hill: The Short Message, Galactic Racer).
 pub(crate) fn mesh_vpp(prim: u32, fused: bool) -> Option<u32> {
     match prim & 0x3F {
         1 => Some(1),
-        2 => Some(2),
+        2 if fused => Some(2),
         4 | 6 if fused => Some(3),
         _ => None,
     }
@@ -6574,6 +6574,8 @@ mod geometry_stage_tests {
         assert!(mesh_draws(4, true, true, false) && mesh_draws(2, true, true, false));
         assert!(!mesh_draws(4, false, true, false) && !mesh_draws(1, false, true, false));
         assert!(!mesh_draws(6, true, true, false) && mesh_draws(6, true, false, false));
+        // (An ordinary vertex program's lines stay lines, R3's F1; its points go on.)
+        assert!(!mesh_draws(2, false, false, false) && mesh_draws(2, true, false, false) && mesh_draws(1, false, false, false));
         assert!(!mesh_draws(4, true, true, true) && mesh_draws(1, false, false, true));
     }
 
@@ -6587,7 +6589,7 @@ mod geometry_stage_tests {
 
     #[test]
     fn triangles_take_a_mesh_stage_only_with_a_geometry_stage() {
-        for (prim, plain, fused) in [(1, Some(1), Some(1)), (2, Some(2), Some(2)), (4, None, Some(3)), (6, None, Some(3)), (5, None, None), (0x11, None, None), (12, None, None)] {
+        for (prim, plain, fused) in [(1, Some(1), Some(1)), (2, None, Some(2)), (4, None, Some(3)), (6, None, Some(3)), (5, None, None), (0x11, None, None), (12, None, None)] {
             assert_eq!((mesh_vpp(prim, false), mesh_vpp(prim, true)), (plain, fused), "prim {prim}");
         }
     }
