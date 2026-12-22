@@ -1,0 +1,366 @@
+//! Draws of `--conformance`: a front half and a geometry half joined and run as a mesh stage
+//! (`shaders::draws_fused`), through the whole GPU path as `rundispatch`'s dispatches are.
+//!
+//! The front half leaves each vertex's number in LDS. The geometry half draws a triangle over the
+//! whole target for each input primitive, into the layer in the low three bits of the primitive's
+//! first vertex, and passes on the three numbers. The pixel stage stores, per layer and pixel, the
+//! three numbers and the layer it reads from its ancillary input. What is stored follows from the
+//! draw alone ([`expected`]); layers no primitive chose stay unwritten.
+
+use super::rundispatch::{guest, wait_label};
+use crate::mem;
+use rdna::asm::{Asm, Mods, Src, Src::*};
+
+/// The target's side in pixels, its layers.
+const SIDE: usize = 16;
+const LAYERS: usize = 8;
+const UNWRITTEN: u32 = 0xDEAD_BEEF;
+/// VGT_INDX_OFFSET of every draw (added to its vertex numbers).
+const FIRST: u32 = 8;
+
+const EXEC: u16 = 126;
+const M0: u16 = 124;
+const MINUS_ONE_F: Src = Code(243);
+const ONE_F: Src = Code(242);
+
+enum Vertices {
+    Count(u32),
+    /// Indices and their size in bytes; the first lies one index past the buffer's start.
+    Indexed(Vec<u32>, u32),
+}
+
+struct Case {
+    name: &'static str,
+    /// VGT_PRIMITIVE_TYPE: 4 triangle list, 6 strip.
+    prim: u32,
+    vertices: Vertices,
+}
+
+fn cases() -> Vec<Case> {
+    // Seven triangles in subgroups of four; the layers of the first vertices (low three bits) all differ, one is left out.
+    let indices: Vec<u32> = [5u32, 0, 3, 7, 2, 6, 1].iter().enumerate().flat_map(|(p, l)| [(11 * p as u32 + 3) * 8 + l, 1000 - 7 * p as u32, 40 + p as u32]).collect();
+    vec![
+        Case { name: "geometry stage: triangle list", prim: 4, vertices: Vertices::Count(21) },
+        Case { name: "geometry stage: triangle strip", prim: 6, vertices: Vertices::Count(9) },
+        Case { name: "geometry stage: 16-bit indices", prim: 4, vertices: Vertices::Indexed(indices.clone(), 2) },
+        Case { name: "geometry stage: 32-bit indices", prim: 4, vertices: Vertices::Indexed(indices.iter().map(|i| i + 0x2_0000).collect(), 4) },
+    ]
+}
+
+/// The vertex numbers of each input primitive.
+fn primitives(case: &Case) -> Vec<[u32; 3]> {
+    let raw: Vec<[u32; 3]> = match &case.vertices {
+        Vertices::Count(n) if case.prim == 6 => (0..n - 2).map(|p| if p % 2 == 0 { [p, p + 1, p + 2] } else { [p, p + 2, p + 1] }).collect(),
+        Vertices::Count(n) => (0..n / 3).map(|p| [3 * p, 3 * p + 1, 3 * p + 2]).collect(),
+        Vertices::Indexed(i, _) => i.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+    };
+    raw.into_iter().map(|t| t.map(|v| v + FIRST)).collect()
+}
+
+fn expected(case: &Case) -> Vec<u32> {
+    let mut out = vec![UNWRITTEN; LAYERS * SIDE * SIDE * 4];
+    for t in primitives(case) {
+        let layer = (t[0] & 7) as usize;
+        for px in out[layer * SIDE * SIDE * 4..][..SIDE * SIDE * 4].chunks_exact_mut(4) {
+            px.copy_from_slice(&[t[0], t[1], t[2], layer as u32]);
+        }
+    }
+    out
+}
+
+/// EXP of v[`v`] to `target`.
+fn exp(a: &mut Asm, target: u32, en: u32, done: bool, v: [u32; 4]) {
+    a.raw(&[0xF800_0000 | en | target << 4 | (done as u32) << 11, v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24]);
+}
+
+/// The lane's number in `v`.
+fn lane(a: &mut Asm, v: u16) {
+    a.vop3("v_mbcnt_lo_u32_b32", v, &[I(-1), I(0)], Mods::default());
+    a.vop3("v_mbcnt_hi_u32_b32", v, &[I(-1), V(v)], Mods::default());
+}
+
+/// EXEC = the lanes below s3's count at bit `at` (merged wave info: vertices at 0, primitives at 8).
+fn exec_below(a: &mut Asm, at: u32) {
+    a.sop2("s_bfe_u32", 20, S(3), L(8 << 16 | at));
+    a.sop2("s_lshl_b32", 20, S(20), I(16));
+    a.sop2("s_bfe_u64", EXEC, I(-1), S(20));
+}
+
+fn front() -> Vec<u32> {
+    let mut a = Asm::new();
+    exec_below(&mut a, 0);
+    lane(&mut a, 9);
+    a.vop2("v_lshlrev_b32", 9, I(2), 9);
+    a.ds("ds_write_b32", 0, 9, 5, 0, 0);
+    a.sop1("s_mov_b64", EXEC, I(-1));
+    a.sop1("s_setpc_b64", 0, S(6));
+    a.words()
+}
+
+fn back() -> Vec<u32> {
+    let mut a = Asm::new();
+    let m = Mods::default();
+    a.sop1("s_mov_b64", EXEC, I(-1));
+    a.sopp("s_barrier", 0);
+    lane(&mut a, 11);
+    // GS_ALLOC_REQ: as many vertices and primitives as came in.
+    a.sop2("s_bfe_u32", 22, S(2), L(9 << 16 | 12));
+    a.sop2("s_bfe_u32", 23, S(2), L(9 << 16 | 22));
+    a.sop2("s_lshl_b32", 23, S(23), I(12));
+    a.sop2("s_or_b32", M0, S(22), S(23));
+    a.sopp("s_sendmsg", 9);
+    // Primitives: the vertices v0 and v1 name (offsets of 4 per vertex).
+    exec_below(&mut a, 8);
+    a.vop3("v_bfe_u32", 12, &[V(0), I(2), I(14)], m);
+    a.vop2("v_lshrrev_b32", 13, I(18), 0);
+    a.vop2("v_lshlrev_b32", 13, I(10), 13);
+    a.vop2("v_lshrrev_b32", 14, I(2), 1);
+    a.vop2("v_lshlrev_b32", 14, I(20), 14);
+    a.vop3("v_or3_b32", 12, &[V(12), V(13), V(14)], m);
+    exp(&mut a, 20, 1, true, [12, 0, 0, 0]);
+    // Vertices: corner v17 of primitive v15.
+    exec_below(&mut a, 0);
+    a.vop2("v_mul_u32_u24", 15, L(0x5556), 11);
+    a.vop2("v_lshrrev_b32", 15, I(16), 15);
+    a.vop2("v_mul_u32_u24", 16, I(3), 15);
+    a.vop2("v_sub_u32", 17, V(11), 16);
+    a.vop2("v_lshlrev_b32", 16, I(2), 16);
+    for k in 0..3 {
+        a.ds("ds_read_b32", 20 + k, 16, 0, 0, 4 * k);
+    }
+    a.sopp("s_waitcnt", 0);
+    a.vop3("v_bfe_u32", 23, &[V(20), I(0), I(3)], m);
+    a.vop1("v_mov_b32", 26, L(3.0f32.to_bits()));
+    a.vop1("v_mov_b32", 27, I(0));
+    a.vop1("v_mov_b32", 28, ONE_F);
+    for (corner, v) in [(1, 24), (2, 25)] {
+        a.vopc("v_cmp_eq_u32", I(corner), 17);
+        a.vop2("v_cndmask_b32", v, MINUS_ONE_F, 26);
+    }
+    exp(&mut a, 12, 0xF, false, [24, 25, 27, 28]);
+    exp(&mut a, 13, 0x4, true, [27, 27, 23, 27]);
+    exp(&mut a, 32, 0xF, false, [20, 21, 22, 20]);
+    a.end();
+    a.words()
+}
+
+/// v0, v1 barycentrics, v2, v3 the pixel, v4 ancillary; s[0:3] the output's V#, s4 the primitive mask.
+fn pixel() -> Vec<u32> {
+    let mut a = Asm::new();
+    let m = Mods::default();
+    a.sop1("s_mov_b32", M0, S(4));
+    for k in 0..3 {
+        // v_interp_mov_f32 v[8 + k], p0, attr0.k
+        a.raw(&[0xC800_0000 | (8 + k) << 18 | 2 << 16 | k << 8 | 2]);
+    }
+    a.vop3("v_bfe_u32", 11, &[V(4), I(16), I(11)], m);
+    a.vop1("v_cvt_u32_f32", 6, V(2));
+    a.vop1("v_cvt_u32_f32", 7, V(3));
+    a.vop3("v_lshl_add_u32", 7, &[V(7), I(4), V(6)], m);
+    a.vop3("v_lshl_add_u32", 7, &[V(11), I(8), V(7)], m);
+    a.vop2("v_lshlrev_b32", 7, I(4), 7);
+    a.mubuf("buffer_store_dwordx4", 8, 7, 0, I(0), 0, true, false);
+    a.vop1("v_mov_b32", 0, I(0));
+    a.raw(&[0xF800_180F, 0]);
+    a.end();
+    a.words()
+}
+
+/// A PM4 type-3 packet.
+fn packet(cb: &mut Vec<u32>, op: u32, body: &[u32]) {
+    cb.push(3 << 30 | (body.len() as u32 - 1) << 16 | op << 8);
+    cb.extend_from_slice(body);
+}
+
+fn run(case: &Case) -> Result<Vec<u32>, String> {
+    let copy = |w: &[u32], name: &str| -> Result<u64, String> {
+        let at = guest(w.len() as u64 * 4, name)?;
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), at as *mut u32, w.len()) };
+        Ok(at)
+    };
+    // (Both halves in one piece of memory, as a title links them.)
+    let mut pair = front();
+    pair.resize(pair.len().next_multiple_of(64), 0xBF80_0000);
+    let back_at = pair.len() as u64 * 4;
+    pair.extend(back());
+    let es = copy(&pair, "run-draw program")?;
+    let gs = es + back_at;
+    let ps = copy(&pixel(), "run-draw pixel program")?;
+    let size = LAYERS * SIDE * SIDE * 4;
+    let out = copy(&vec![UNWRITTEN; size], "run-draw output")?;
+    // (Room for any pitch and layer alignment.)
+    let target = guest(1 << 20, "run-draw target")?;
+    let label = guest(mem::PAGE, "run-draw label")?;
+    unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+
+    let mut cb = Vec::new();
+    let half = (SIDE / 2) as f32;
+    let whole = (SIDE as u32) << 16 | SIDE as u32;
+    let context: &[(u32, u32)] = &[
+        (0x28C60, (target >> 8) as u32),
+        (0x28E40, (target >> 40) as u32),
+        (0x28C6C, (LAYERS as u32 - 1) << 13),
+        // 8_8_8_8 UNORM; linear, 2D.
+        (0x28C70, 10 << 2),
+        (0x28C74, 0),
+        (0x28EC0, (SIDE as u32 - 1) << 14 | (SIDE as u32 - 1)),
+        (0x28EE0, (LAYERS as u32 - 1) | 1 << 24),
+        (0x28238, 0xF),
+        (0x2823C, 0xF),
+        (0x28808, 0xCC_0010),
+        (0x28780, 0),
+        (0x28800, 0),
+        (0x2880C, 0),
+        (0x28040, 0),
+        (0x28044, 0),
+        (0x28714, 4),
+        (0x286CC, 0x2322),
+        (0x286D0, 0x2322),
+        (0x286D8, 1),
+        (0x28644, 1 << 10),
+        (0x28B54, 0x2030),
+        (0x28B90, 0),
+        // USE_VTX_RENDER_TARGET_INDX, VS_OUT_MISC_VEC_ENA.
+        (0x2881C, 1 << 18 | 1 << 21),
+        (0x28818, 0x43F),
+        (0x28810, 1 << 19),
+        (0x28814, 0),
+        (0x28408, FIRST),
+        (0x2843C, half.to_bits()),
+        (0x28440, half.to_bits()),
+        (0x28444, half.to_bits()),
+        (0x28448, half.to_bits()),
+        (0x2844C, 1f32.to_bits()),
+        (0x28450, 0),
+        (0x28030, 0),
+        (0x28034, whole),
+        (0x28204, 1 << 31),
+        (0x28208, whole),
+        (0x28240, 1 << 31),
+        (0x28244, whole),
+        (0x28250, 1 << 31),
+        (0x28254, whole),
+        (0x282D0, 0),
+        (0x282D4, 1f32.to_bits()),
+    ];
+    for &(at, v) in context {
+        packet(&mut cb, 0x69, &[(at - 0x28000) / 4, v]);
+    }
+    let v = rdna::conformance::raw_buffer(out, size as u32 * 4);
+    let shader: &[(u32, u32)] = &[
+        (0xC8, (es >> 8) as u32),
+        (0xC9, (es >> 40) as u32),
+        (0x88, (gs >> 8) as u32),
+        (0x89, (gs >> 40) as u32),
+        (0x8A, super::rundispatch::RSRC1_TITLE),
+        // No user data; LDS_SIZE 1 (128 dwords).
+        (0x8B, 1 << 19),
+        (0x08, (ps >> 8) as u32),
+        (0x09, (ps >> 40) as u32),
+        (0x0A, super::rundispatch::RSRC1_TITLE),
+        (0x0B, 4 << 1),
+        (0x0C, v[0]),
+        (0x0D, v[1]),
+        (0x0E, v[2]),
+        (0x0F, v[3]),
+    ];
+    for &(at, v) in shader {
+        packet(&mut cb, 0x76, &[at, v]);
+    }
+    // (Subgroups of 4 primitives, 64 vertices.)
+    for (at, v) in [(0x242, case.prim), (0x24A, 0), (0x25B, 4 | 64 << 9)] {
+        packet(&mut cb, 0x79, &[at, v]);
+    }
+    packet(&mut cb, 0x2F, &[1]);
+    match &case.vertices {
+        Vertices::Count(n) => packet(&mut cb, 0x2D, &[*n, 2]),
+        Vertices::Indexed(indices, bytes) => {
+            let mut data = vec![0xFFu8; *bytes as usize];
+            for i in indices {
+                data.extend_from_slice(&i.to_le_bytes()[..*bytes as usize]);
+            }
+            data.resize(data.len().next_multiple_of(4), 0xFF);
+            let words: Vec<u32> = data.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let at = copy(&words, "run-draw indices")? + *bytes as u64;
+            packet(&mut cb, 0x2A, &[(*bytes == 4) as u32]);
+            packet(&mut cb, 0x27, &[indices.len() as u32, at as u32, (at >> 32) as u32, indices.len() as u32, 0]);
+        }
+    }
+    let used = cb.len();
+    // The end-of-pipe label, by the library's writer (its cursor as in `Dispatch::run`).
+    let cb_len = 64 * 1024u64;
+    let cb_mem = guest(cb_len, "run-draw command buffer")?;
+    unsafe { std::ptr::copy_nonoverlapping(cb.as_ptr(), cb_mem as *mut u32, used) };
+    let mut st = [cb_mem, cb_mem + cb_len, cb_mem + used as u64 * 4, cb_mem + cb_len, 0, 0, 0u64, 0];
+    let stp = st.as_mut_ptr() as u64;
+    if unsafe { crate::hle::libs::agc_cmd::sceAgcCbReleaseMem(stp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } == 0 {
+        return Err("command buffer writers failed".into());
+    }
+    let dwords = ((unsafe { std::ptr::read_volatile((stp + 16) as *const u64) } - cb_mem) / 4) as u32;
+    super::submit(super::GFX, vec![(cb_mem, dwords)]);
+    super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
+    wait_label(label, cb_mem, dwords)?;
+    Ok(unsafe { std::slice::from_raw_parts(out as *const u32, size) }.to_vec())
+}
+
+/// Per layer, what differs (`x, y`: the first pixel that does).
+fn differences(want: &[u32], got: &[u32]) -> Vec<String> {
+    let n = SIDE * SIDE * 4;
+    let mut out = Vec::new();
+    for (l, (w, g)) in want.chunks_exact(n).zip(got.chunks_exact(n)).enumerate() {
+        let bad: Vec<usize> = (0..SIDE * SIDE).filter(|p| w[4 * p..][..4] != g[4 * p..][..4]).collect();
+        if let Some(&p) = bad.first() {
+            out.push(format!("layer {l}: {} of {} pixels; at ({}, {}) want {:x?} got {:x?}", bad.len(), SIDE * SIDE, p % SIDE, p / SIDE, &w[4 * p..][..4], &g[4 * p..][..4]));
+        }
+    }
+    out
+}
+
+/// Runs the cases; (failed, all). Without the mesh route (`DS_GS_MESH=1`): none, and says so.
+pub fn conformance() -> (usize, usize) {
+    if !super::shaders::gs_mesh_on() {
+        println!("SKIP geometry stage draws (DS_GS_MESH=1 and mesh shaders needed)");
+        return (0, 0);
+    }
+    let all = cases();
+    let mut failed = 0;
+    for case in &all {
+        let bad = run(case).map_or_else(|e| vec![e], |got| differences(&expected(case), &got));
+        println!("{} {}", if bad.is_empty() { "PASS" } else { "FAIL" }, case.name);
+        failed += !bad.is_empty() as usize;
+        for b in bad {
+            println!("  {b}");
+        }
+    }
+    (failed, all.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_decode_and_layers_differ() {
+        for (words, last) in [(front(), "s_setpc_b64"), (back(), "s_endpgm"), (pixel(), "s_endpgm")] {
+            let code = rdna::decode_program(&words).unwrap();
+            assert!(code.iter().all(|i| i.name().is_some()));
+            assert_eq!(code.last().unwrap().name(), Some(last));
+        }
+        for case in cases() {
+            let mut layers: Vec<u32> = primitives(&case).iter().map(|t| t[0] & 7).collect();
+            assert_eq!(layers.len(), 7, "{}", case.name);
+            layers.sort();
+            layers.dedup();
+            assert_eq!(layers.len(), 7, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_wrong_layer_is_told() {
+        let want = expected(&cases()[0]);
+        assert!(differences(&want, &want).is_empty());
+        let mut got = want.clone();
+        got[3] ^= 1;
+        assert_eq!(differences(&want, &got).len(), 1);
+    }
+}
