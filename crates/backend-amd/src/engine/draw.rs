@@ -315,6 +315,19 @@ fn ps_storage_surface(words: [u32; 8]) -> Option<std::ops::Range<u64>> {
     Some(plan.guest_range())
 }
 
+// A private table store is visible to a later indirect command read once
+// written back. Track it separately from direct VM destinations, as for CS.
+fn note_ps_storage_writes(views: &[(usize, [u32; 8], bool)]) {
+    for &(_, words, written) in views {
+        if written {
+            match ps_storage_surface(words) {
+                Some(r) => super::note_shader_writes(Some(&[(r.start, r.end - r.start)])),
+                None => super::note_shader_writes(None),
+            }
+        }
+    }
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
@@ -922,6 +935,9 @@ s_endpgm
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         lap("draw12: encode");
+        if let Some(table) = &ps.table {
+            note_ps_storage_writes(&table.views);
+        }
         for reason in unbound_colours {
             self.skipped.note_unbound_colour(&reason);
         }
@@ -1964,6 +1980,10 @@ mod stage_plan_tests {
         let t = [0x038d7000, 0xc1400000, 0x0167c27f, 0xd1b00204, 3, 0x00700000, 0, 0];
         let r = ps_storage_surface(t).unwrap();
         assert_eq!(r.start, 0x38d700000);
+        let prior = crate::engine::SHADER_WRITES.with(|w| w.replace(Some(Vec::new())));
+        note_ps_storage_writes(&[(0, [0; 8], false), (1, t, true)]);
+        let noted = crate::engine::SHADER_WRITES.with(|w| w.replace(prior));
+        assert_eq!(noted, Some(vec![(r.start, r.end - r.start)]));
         assert!(r.end - r.start >= 2560 * 1440 * 4 * 4);
         for (i, bit) in [(1, 1 << 20), (3, 1 << 12), (3, 4 << 28), (4, 1 << 16), (5, 16), (6, 1 << 21)] {
             let mut bad = t;
