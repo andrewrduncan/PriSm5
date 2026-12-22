@@ -405,7 +405,8 @@ fn block_copy_line() -> String {
     let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
     let refused = super::images::PLACE_REFUSED.lock();
     let r: Vec<String> = refused.iter().flatten().map(|((b, w, h), c)| format!("{b:#x} {w}x{h} [moved {}, texture {}, other thread {}]", c[0], c[1], c[2])).collect();
-    format!("    block copies that copied, by texture (most texels first): {}; views not placed at a store: {}\n", parts.join(", "), r.join(", "))
+    let stale = super::images::TWIN_READ_CPU_BYTES.load(Ordering::Relaxed);
+    format!("    block copies that copied, by texture (most texels first): {}; views not placed at a store: {}; reads through a twin while the named texture held the CPU's bytes: {stale}\n", parts.join(", "), r.join(", "))
 }
 
 /// The status line's part for `GPU_RELOAD_BY`: the eight images reloaded most, by bytes.
@@ -1219,18 +1220,8 @@ pub(crate) struct QuietTicket {
     seq: Option<u64>,
 }
 
-thread_local! {
-    /// The `open_gen.shared` of the executor recording on this thread (`copy_pushed`): at or past a
-/// ticket taken while it recorded only once the batch open then is queued (`OpenGen`).
-    static OPEN_GEN_HERE: std::cell::RefCell<Option<std::sync::Arc<AtomicU64>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The executor recording on this thread, for `copy_pushed` later (None: none has recorded here).
-pub(crate) fn recording_here() -> Option<std::sync::Arc<AtomicU64>> {
-    OPEN_GEN_HERE.with(|c| c.borrow().clone())
-}
-
-/// Whether work recorded on another executor (`rec`, from `recording_here` there) when `t` was
+/// Whether work recorded on another executor (`rec`: its `open_gen.shared`, passed by the one that
+/// records it, `sync_block_textures`) when `t` was
 /// taken is ordered before what this thread records from now on, without waiting for it to
 /// finish: that executor's batch holding it was queued (its `open_gen` moved past `t`: queued
 /// batches take their sequence, and are submitted, in order), every batch goes to the one
@@ -1246,7 +1237,27 @@ fn pushed_past(ticket: u64, open: Option<u64>, compute_queue: bool, no_lead_barr
 
 #[cfg(test)]
 mod copy_pushed_tests {
-    use super::pushed_past;
+    use super::*;
+
+    /// R3's F1: one thread records for two executors in turn. The copy belongs to the one that
+    /// records it, so it counts as pushed only once that executor's batch is queued, whatever
+    /// the other did since.
+    #[test]
+    fn two_executors_on_one_thread() {
+        let compute = OpenGen::new();
+        let gfx = OpenGen::new();
+        compute.open();
+        gfx.open();
+        let ticket = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let pushed = |rec: &OpenGen| pushed_past(ticket, Some(rec.shared.load(Ordering::SeqCst)), false, false);
+        // Graphics' batch is queued; the copy, on compute's open batch, is not.
+        gfx.none_left();
+        assert!(pushed(&gfx), "what the thread-local named: wrongly pushed");
+        assert!(!pushed(&compute));
+        compute.none_left();
+        assert!(pushed(&compute));
+    }
+
     #[test]
     fn queued_on_one_queue_only() {
         // Still recording the batch that holds the copy (opened before the ticket).
@@ -17914,12 +17925,6 @@ impl Exec {
         self.label_open = false;
         // Imports looked up from now on belong to this batch (`reap_spans`).
         self.open_gen.open();
-        OPEN_GEN_HERE.with(|c| {
-            let mut c = c.borrow_mut();
-            if !c.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, &self.open_gen.shared)) {
-                *c = Some(self.open_gen.shared.clone());
-            }
-        });
         if self.past && !self.past_grow && self.slots.get(self.cur).is_some_and(|s| s.seq == PENDING) {
             // Recording past a run: a slot holding one of its held batches
             // came round again.
@@ -21793,7 +21798,9 @@ impl Exec {
             }
             return;
         }
-        let copies = super::images::with(|im| im.take_block_copies(keys));
+        // (Credited to this executor, the one that records them: R3's F1, a thread recording for two.)
+        let rec = self.open_gen.shared.clone();
+        let copies = super::images::with(|im| im.take_block_copies(keys, rec));
         if !copies.is_empty() {
             self.xq_image_work();
         }

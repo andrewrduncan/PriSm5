@@ -9508,15 +9508,18 @@ impl Images {
         !self.gpu_bases.is_empty() && keys.iter().any(|k| is_compressed(k.format) && !k.ty3d && self.gpu_bases.contains(&k.base))
     }
 
-    pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
+    pub fn take_block_copies(&mut self, keys: &[ImageKey], rec: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Vec<BlockCopy> {
         let out = self.block_copies(keys);
+        // (An executor holding nothing open (MAX) would count as queued past the ticket before the
+        // copy is even recorded: then none is named, and the copy is waited for as before.)
+        let held = rec.load(std::sync::atomic::Ordering::SeqCst) != u64::MAX;
         // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
         // the image as it is, the levels it holds; it is made again whole at its next use, whose
         // block copies then write that level too.)
         let whole: Vec<ImageKey> = out.iter().filter(|c| { let d = dropped(&c.key); d > 0 && c.mips.iter().any(|&m| (m as u32) < d) }).map(|c| c.key).collect();
         for c in &out {
             if let Some(f) = c.from.filter(|f| !self.meta_now.contains_key(f) && !c.placed && c.scale == 1 && c.tail.is_none() && c.mips == [0] && block_viewable(&c.key) && f.levels == 1 && f.layers == 1 && !self.never_placed.contains(f)) {
-                self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket(), rec: super::exec::recording_here() });
+                self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket(), rec: held.then(|| rec.clone()) });
             }
             if traced_image(c.key.base) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
@@ -13385,7 +13388,13 @@ impl Images {
         }
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
-        let place = place.or_else(|| if storage { None } else { self.twin_of(&key) });
+        let twin = if place.is_some() || storage { None } else { self.twin_of(&key) };
+        let place = place.or(twin);
+        if twin.is_some() && self.map.get(&key).is_some_and(|i| !i.gpu_written) {
+            // (R3's N2: read through its twin while the texture named holds what the CPU wrote,
+            // which the twin does not have; counted, `exec::block_copy_line`.)
+            TWIN_READ_CPU_BYTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if traced_image(key.base) {
             trace_image_event(&key, format_args!("{} by shader {:#x} (level {}, {} levels, layers {}+{})", if storage { "stored to" } else { "sampled" }, BINDING_SHADER.with(|s| s.get()), t.base_level, levels, base_layer, layer_count));
         }
@@ -13850,4 +13859,7 @@ pub(super) fn overwritten_by(base: u64) -> String {
 /// Why `place_of` left a block view unplaced at a store, by view (base, width, height): [its
 /// write generation moved since the copy, its texture gone or GPU-written, the copy recorded on
 /// another thread and not done]. In the status line beside the block copy census.
+/// Sampled views read through a placed sRGB/UNORM twin while the texture the title named held
+/// bytes the CPU wrote (not GPU-written): the twin does not have them (R3's N2 on 5fc0fed2).
+pub(super) static TWIN_READ_CPU_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static PLACE_REFUSED: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32, u32), [u64; 3]>>> = parking_lot::Mutex::new(None);
