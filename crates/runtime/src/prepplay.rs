@@ -1642,9 +1642,9 @@ impl Play {
                 note_resume(RESUME_BASE.load(Relaxed) as usize + l - 1);
                 // (Video memory under pressure since the level before began, and this session has
                 // played a level: it ends here and the part goes on in a new one from this level,
-                // `EXIT_CONTINUE`. `DS_PREPARE_SPLIT=0`: as before, one session a part.)
+                // `EXIT_CONTINUE`.)
                 let spells = crate::gpu::images::PRESSURE_SPELLS.load(Relaxed);
-                if l >= 2 && spells > spells_at_level && std::env::var("DS_PREPARE_SPLIT").ok().as_deref() != Some("0") && SETUP.get().is_some_and(|s| s.chunk.is_some()) {
+                if l >= 2 && spells > spells_at_level && SETUP.get().is_some_and(|s| s.chunk.is_some()) {
                     crate::info!("prepare-play: video memory was under pressure {} times in the level before: this session ends here", spells - spells_at_level);
                     return Err(End::Continue);
                 }
