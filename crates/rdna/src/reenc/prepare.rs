@@ -44,6 +44,18 @@ impl<'a> ComputePlan<'a> {
         Ok(Self { words, code, launch, plan })
     }
 
+    /// A direct image use that cannot be converted in place on this
+    /// host, independently of address ownership, residency or shadow state.
+    pub fn impossible_image_layout(&self, images: &[Option<[u32; 8]>]) -> bool {
+        self.code.iter().filter(|i| super::image::image_user(i)).any(|i| {
+            let Some(&(slot, _)) = self.plan.inst_res.get(&i.pc) else { return false };
+            let Some(r) = self.plan.resources.get(slot) else { return false };
+            r.kind == analysis::ResKind::Image && !r.runtime && !r.picked
+                && images.get(slot).and_then(Option::as_ref)
+                    .is_some_and(|words| super::image::impossible_in_place(self.launch.host, words))
+        })
+    }
+
     /// On a GFX12 host: the pc of a scalar buffer load whose offset the V# lowering cannot
     /// prove aligned. Every `s_buffer_*` instruction goes through `scalar_buffer_use`, so a
     /// preparation of this code refuses whatever its descriptors (in place or image table).
@@ -946,6 +958,22 @@ mod tests {
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
         changed[input] = None;
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn retry_layout_veto_excludes_transient_shadow_and_host_tile_state() {
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx12 };
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        let slot = plan.resources().inst_res[&0].0;
+        let mut images = vec![None; plan.resources().resources.len()];
+        assert!(!plan.impossible_image_layout(&images));
+        images[slot] = Some([0x1234, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        assert!(!plan.impossible_image_layout(&images));
+        images[slot].as_mut().unwrap()[3] |= 24 << 20;
+        assert!(plan.impossible_image_layout(&images));
+        let other = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx11, ..launch }).unwrap();
+        assert!(!other.impossible_image_layout(&images));
     }
 
     #[test]

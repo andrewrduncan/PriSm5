@@ -130,6 +130,17 @@ pub fn host_tiled(base: u64, mode: u32) -> bool {
     HOST_TILED.read().unwrap().as_ref().is_some_and(|set| set.contains(&(base, mode)))
 }
 
+fn plain_view(words: &[u32; 8]) -> bool {
+    !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0)
+}
+
+/// Sufficient evidence of refusal even after a successful write-back.
+/// Give the view every possible host-tiling proof and ignore shadow state.
+pub(super) fn impossible_in_place(host: NativeGfx, words: &[u32; 8]) -> bool {
+    let sw = (words[3] >> 20) & 31;
+    !plain_view(words) && !host_swizzle_mode(host, sw) && !host_implements_swizzle_mode(host, sw)
+}
+
 /// Whether the guest view `words` can be used in place (its guest-encoded T# converted, its
 /// memory as it is). Native-owned: only in a swizzle mode with the guest's own equation, or
 /// one the host itself wrote (or is writing) in, never a write through a compressed view
@@ -139,7 +150,7 @@ pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
     if shadowed(tsharp_base(words)) {
         return false;
     }
-    let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
+    let plain = plain_view(words);
     let compressed = words[6] & 0x0030_0000 != 0;
     let sw = (words[3] >> 20) & 31;
     let same_equation = host_swizzle_mode(host, sw) ||
@@ -180,7 +191,7 @@ fn integer_atomic(name: &str) -> bool {
         | "image_atomic_and" | "image_atomic_or" | "image_atomic_xor")
 }
 
-fn image_user(i: &Inst) -> bool {
+pub(super) fn image_user(i: &Inst) -> bool {
     i.enc == Enc::Mimg && dim_type(i.mimg_dim()).is_some() && i.base_name().is_some_and(|name| {
         name.starts_with("image_load") || name.starts_with("image_store") ||
         name.starts_with("image_sample") || name.starts_with("image_gather4") ||
@@ -233,7 +244,7 @@ pub fn linear_image_uses(
         }
         // SW_MODE=linear, no PRT or LOD counter,
         // cache overrides, sample pattern, or write/read compression.
-        let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
+        let plain = plain_view(&words);
         let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
         let compressed = words[6] & 0x0030_0000 != 0;
         let sw = (words[3] >> 20) & 31;

@@ -1119,10 +1119,16 @@ impl NativeBackend {
 
     /// `table_make_current` for several ranges `[start, end)` at once (a list's reads).
     pub(super) fn table_make_current_all(&self, ranges: &[(u64, u64)]) {
+        self.publish_ranges(ranges, false);
+    }
+
+    // Only a retry needs positive evidence: every requested shadow must
+    // have been published by this call, not merely absent from dirty.
+    fn publish_ranges(&self, ranges: &[(u64, u64)], confirm: bool) -> bool {
         {
             let t = self.table.lock().unwrap();
             if t.dirty.is_empty() && t.retiring.is_empty() && t.writing.is_empty() {
-                return;
+                return false;
             }
         }
         self.table_retire();
@@ -1136,10 +1142,13 @@ impl NativeBackend {
             let images = bases.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
             Self::start_writing(&mut t, images)
         };
-        self.finish_writing(hit, "read by the front end, host or GPU");
+        let covered = confirm && !ranges.is_empty() && ranges.iter().all(|&(a, b)|
+            hit.iter().any(|(_, image)| image.guest_range() == (a..b)));
+        let published = self.finish_writing(hit, "read by the front end, host or GPU");
         for &(a, b) in ranges {
             self.wait_writing(a, b);
         }
+        covered && published
     }
 
     /// The pool for `write_back_over`. Taken before the guest's bytes are held, and waited for: a
@@ -1727,19 +1736,32 @@ impl NativeBackend {
 
     /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
     /// writing them finish (a shadow this list writes stays: its readers keep refusing).
-    pub(super) fn table_flush_shadowed(&self, bases: &[u64]) {
+    pub(super) fn table_flush_shadowed(&self, bases: &[u64]) -> bool {
         let mut ranges: Vec<(u64, u64)> = bases.iter().flat_map(|&b| reenc::shadowed_ranges(b)).collect();
         ranges.sort_unstable();
         ranges.dedup();
+        let mut done = !bases.is_empty();
         for &(start, end) in &ranges {
-            self.table_wait_shadow_writers(start, end, None);
+            done &= self.table_wait_shadow_writers(start, end, None);
         }
-        self.table_make_current_all(&ranges);
+        // Always attempt all write-backs, even on timeout. A timeout,
+        // competing publisher or new writer invalidates the retry evidence.
+        let published = self.publish_ranges(&ranges, true);
+        if !done || !published || self.queues.device_lost().is_some() { return false; }
+        let overlaps = |r: std::ops::Range<u64>| ranges.iter().any(|&(a, b)| a < r.end && r.start < b);
+        let pending = |k: &Keep| matches!(k, Keep::Image(image, true) if overlaps(image.guest_range()));
+        if PENDING.with(|p| p.borrow().iter().any(pending)) { return false; }
+        let t = self.table.lock().unwrap();
+        !t.dirty.values().any(|image| overlaps(image.guest_range()))
+            && !t.writing.iter().any(|&(a, b, _)| overlaps(a..b))
+            && !t.retiring.iter().any(|(_, keeps)| keeps.iter().any(pending))
+            && bases.iter().all(|&base| ranges.iter().any(|&(a, b)| a <= base && base < b))
+            && !ranges.iter().any(|&(a, b)| reenc::shadowed_overlap(a, b))
     }
 
     /// Waits for earlier lists that write a shadow (other than `mine`) over `[start, end)`,
     /// then retires them.
-    fn table_wait_shadow_writers(&self, start: u64, end: u64, mine: Option<&Arc<NativeImage>>) {
+    fn table_wait_shadow_writers(&self, start: u64, end: u64, mine: Option<&Arc<NativeImage>>) -> bool {
         let tickets: Vec<sync::Ticket> = {
             let t = self.table.lock().unwrap();
             t.retiring.iter().filter(|(_, keeps)| keeps.iter().any(|k| matches!(k, Keep::Image(image, true)
@@ -1747,14 +1769,16 @@ impl NativeBackend {
                 .map(|(ticket, _)| *ticket).collect()
         };
         if tickets.is_empty() {
-            return;
+            return true;
         }
         let t0 = Instant::now();
+        let mut done = true;
         for ticket in tickets {
-            let _ = self.queues.wait(ticket, std::time::Duration::from_secs(5));
+            done &= matches!(self.queues.wait(ticket, std::time::Duration::from_secs(5)), Ok(true));
         }
         self.table_retire();
         super::time("shadow: wait for shadow writers", t0.elapsed());
+        done
     }
 
     /// Waits for submitted work that writes `[start, end)` (and forgets completed writers).
@@ -1835,9 +1859,11 @@ impl NativeBackend {
         }).collect()
     }
 
-    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) {
+    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) -> bool {
+        let mut complete = true;
         for (id, image) in images {
             let published = self.write_back(&image, why);
+            complete &= published;
             let mut t = self.table.lock().unwrap();
             if !published {
                 // Retain ownership before releasing waiters. A newer writer at
@@ -1846,6 +1872,7 @@ impl NativeBackend {
             }
             t.writing.retain(|w| w.2 != id);
         }
+        complete
     }
 
     /// Waits for write-backs other threads have under way over `[start, end)`.
