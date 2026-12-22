@@ -1447,6 +1447,10 @@ impl NativeBackend {
             eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
         }
         let (image, hash) = result?;
+        if t_read.elapsed() >= super::STEP_MIN {
+            super::step(&format!("shadow take {:#x} {} KiB fmt {} written {written} {} hash {} us upload {} us", range.start, len >> 10, (words[1] >> 20) & 511,
+                known.as_ref().map_or("new", |(_, h)| if h.is_some() { "recheck" } else { "recheck without hash" }), timing[0], timing[1]), t_read.elapsed());
+        }
         let mut t = self.table.lock().unwrap();
         t.stats[1] += 1;
         t.stats[2] += timing[0];

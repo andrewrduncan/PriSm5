@@ -398,7 +398,25 @@ fn guest_program(host: u64) -> String {
     HOST_CODE.lock().unwrap().get(&host).map_or_else(|| format!("host {host:#x}"), |(guest, path)| format!("{path} {guest:#x}"))
 }
 
+/// Puts a step that just ended on the runtime's timeline.
+pub type StepSink = fn(name: &str, took: Duration);
+static STEPS: OnceLock<StepSink> = OnceLock::new();
+
+pub fn set_step_sink(sink: StepSink) {
+    let _ = STEPS.set(sink);
+}
+
+/// Shorter steps stay off the timeline.
+const STEP_MIN: Duration = Duration::from_micros(150);
+
+fn step(name: &str, d: Duration) {
+    if d >= STEP_MIN && let Some(sink) = STEPS.get() {
+        sink(name, d);
+    }
+}
+
 pub(crate) fn time(kind: &'static str, d: Duration) {
+    step(kind, d);
     let mut t = TIMES.lock().unwrap();
     let e = t.entry(kind).or_insert((0, Duration::ZERO));
     e.0 += 1;

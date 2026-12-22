@@ -290,6 +290,9 @@ pub fn start(flips: u32) -> Result<(), String> {
     }
     let native_start = native_clock();
     if native_start.is_some() { super::backend::active().ib_trace(true); }
+    if super::backend::native() {
+        backend_amd::engine::set_step_sink(|name, took| span_back(&crate::log::thread_name(), took, || name.to_owned()));
+    }
     let started = now();
     DETAIL_START.store(started, Ordering::Relaxed);
     for b in DETAILS.lock().iter() { b.spans.lock().clear(); }
