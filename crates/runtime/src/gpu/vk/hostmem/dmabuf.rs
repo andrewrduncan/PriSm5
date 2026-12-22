@@ -185,19 +185,15 @@ struct Chunks {
     idle: std::collections::VecDeque<(ChunkKey, std::time::Instant)>,
 }
 
-/// How long a chunk stays after its last window went, and how many bytes of such chunks at most
-/// (`DS_DMABUF_KEEP_MIB`, 0: each freed at once). A title that remaps its memory drops a chunk's last
+/// How long a chunk stays after its last window went, and how many bytes of such chunks at most. A title that remaps its memory drops a chunk's last
 /// window and imports the same pages again soon after: a Galactic Racer session made 351 chunks of 243
 /// stretches, a quarter to a half of them within 22 s of the last time, 7 ms each on the thread that
-/// draws and up to 40 in a row (2026-12-22). A kept chunk's pages stay the section's own: `give_back`
+/// draws and up to 40 in a row; kept, 0 or 1 a race were made again instead of 17 (2026-12-22). A kept chunk's pages stay the section's own: `give_back`
 /// passes every listed chunk over, and what memory pressure wants back it takes first (`unused_chunks`).
 const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+const KEEP_BYTES: u64 = 1 << 30;
 fn keep_bytes() -> u64 {
-    static K: OnceLock<u64> = OnceLock::new();
-    if MEMORY_SHORT.iter().any(|s| s.load(Ordering::Acquire)) {
-        return 0;
-    }
-    *K.get_or_init(|| std::env::var("DS_DMABUF_KEEP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20)
+    if MEMORY_SHORT.iter().any(|s| s.load(Ordering::Acquire)) { 0 } else { KEEP_BYTES }
 }
 
 /// Memory is short, each said and taken back by its own pass: the heap near its budget
@@ -583,6 +579,7 @@ fn a_chunk_without_windows_is_kept_for_the_next_one() {
     set_memory_short(Short::Heap, false);
     assert_eq!(keep_bytes(), 0, "one pass does not take back what the other said");
     set_memory_short(Short::WantedBack, false);
+    assert_eq!(keep_bytes(), KEEP_BYTES);
 }
 
 // --- Sparse windows ---------------------------------------------------------------------------
