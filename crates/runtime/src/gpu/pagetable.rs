@@ -54,8 +54,34 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
-/// The regions a read through the table missed (`page_in_regions`), as [`KNOWN`].
-static MISSED: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; REGIONS.div_ceil(64)];
+/// The flip programs were last found to read each region at (0: never): reported (`note_regions`) or
+/// missed (`page_in_regions`).
+static READ_AT: [std::sync::atomic::AtomicU32; REGIONS] = [const { std::sync::atomic::AtomicU32::new(0) }; REGIONS];
+
+/// The known regions whose entries do not say so for now ([`KNOWN_OFF`]): the next read reports again.
+static ASKED: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; REGIONS.div_ceil(64)];
+
+/// A known region is asked for again once in this many flips (each at its own flip of them, so that
+/// a level's regions are not all asked for at once).
+const ASK_FLIPS: u32 = 240;
+
+fn asked(r: usize) -> bool {
+    ASKED[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
+}
+
+fn flip_now() -> u32 {
+    super::FRAMES.load(Ordering::Relaxed) as u32
+}
+
+fn note_read(r: usize, now: u32) {
+    READ_AT[r].store(now.max(1), Ordering::Relaxed);
+}
+
+/// Whether a region read last at flip `at` counts as read in the last `flips` flips (at least the
+/// two rounds of asking a region read all the time can go without a report).
+fn read_lately(at: u32, now: u32, flips: u32) -> bool {
+    at != 0 && (now.wrapping_sub(at) as i32) < flips.max(2 * ASK_FLIPS) as i32
+}
 
 /// The table's regions guest [start, end) touches (clipped to its span).
 fn regions_of(start: u64, end: u64) -> std::ops::Range<usize> {
@@ -66,11 +92,11 @@ fn regions_of(start: u64, end: u64) -> std::ops::Range<usize> {
     ((a - PT_BASE) >> PT_REGION_SHIFT) as usize..((b - PT_BASE).div_ceil(1 << PT_REGION_SHIFT)) as usize
 }
 
-/// Whether programs read guest [start, end) through the table (a region there was reported read, or
-/// missed). No binding names such memory, so nothing stamps its import window as used:
-/// `exec::window_cold` asks here.
-pub(super) fn programs_read(start: u64, end: u64) -> bool {
-    regions_of(start, end).any(|r| (KNOWN[r / 64].load(Ordering::Relaxed) | MISSED[r / 64].load(Ordering::Relaxed)) >> (r % 64) & 1 != 0)
+/// Whether programs read guest [start, end) through the table in the last `flips` flips. No binding
+/// names such memory, so nothing stamps its import window as used: `exec::window_cold` asks here.
+pub(super) fn programs_read(start: u64, end: u64, flips: u32) -> bool {
+    let now = flip_now();
+    regions_of(start, end).any(|r| read_lately(READ_AT[r].load(Ordering::Relaxed), now, flips))
 }
 
 /// Why a window's pages left the table (`note_cleared`; the names in `cause_line`).
@@ -109,25 +135,30 @@ fn note_mapped(start: u64, end: u64) {
     }
 }
 
-/// A read missed region `r`: remembered, and counted by what cleared it last.
+/// A read missed region `r`: stamped as read, and counted by what cleared it last.
 fn note_missed(r: usize) {
-    MISSED[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    note_read(r, flip_now());
     let c = CLEARED_BY[r].load(Ordering::Relaxed);
     MISS_CAUSES[(c & MAPPED_SINCE != 0) as usize][((c & !MAPPED_SINCE) as usize).min(4)].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Tests: the region of guest `a` missed, or not.
+/// Tests: the region of guest `a` was read at flip `at` (0: never).
 #[cfg(test)]
-pub(super) fn set_missed(a: u64, on: bool) {
+pub(super) fn set_read_at(a: u64, at: u32) {
     for r in regions_of(a, a + 1) {
-        let b = 1 << (r % 64);
-        if on { MISSED[r / 64].fetch_or(b, Ordering::Relaxed) } else { MISSED[r / 64].fetch_and(!b, Ordering::Relaxed) };
+        READ_AT[r].store(at, Ordering::Relaxed);
     }
 }
 
 fn cause_line() -> String {
     let part = |k: usize| MISS_CAUSES[k].iter().zip(["never cleared", "remapped", "aged out", "dropped for room", "replaced"]).map(|(n, w)| format!("{w} {}", n.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ");
-    format!("    missed regions by what cleared them last: {}; mapped again before the miss was seen: {}\n", part(0), part(1))
+    let now = flip_now();
+    let (mut ever, mut lately) = (0, 0);
+    for a in READ_AT.iter().map(|a| a.load(Ordering::Relaxed)).filter(|&a| a != 0) {
+        ever += 1;
+        lately += read_lately(a, now, 0) as u32;
+    }
+    format!("    regions read through the table: {ever} ever, {lately} in the last {} flips\n    missed regions by what cleared them last: {}; mapped again before the miss was seen: {}\n", 2 * ASK_FLIPS, part(0), part(1))
 }
 
 #[cfg(test)]
@@ -141,31 +172,74 @@ fn a_missed_region_is_read_from_then_on_and_counted_by_its_cause() {
     assert_eq!(regions_of(a, a + size + 1).len(), 2);
     assert!(regions_of(PT_END, PT_END + size).is_empty() && regions_of(PT_BASE - size, PT_BASE).is_empty());
     let count = |k: usize, c: Cleared| MISS_CAUSES[k][c as usize].load(Ordering::Relaxed);
-    assert!(!programs_read(a, a + size));
+    assert!(!programs_read(a, a + size, 600));
     note_cleared(a, a + size, Cleared::Aged);
     let was = (count(0, Cleared::Aged), count(1, Cleared::Aged));
     note_missed(r.start);
-    assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && !programs_read(a + size, a + 2 * size));
+    assert!(programs_read(a, a + size, 600) && programs_read(a - size, a + 1, 600) && !programs_read(a + size, a + 2 * size, 600));
     note_mapped(a, a + size);
     note_missed(r.start);
     assert_eq!((count(0, Cleared::Aged), count(1, Cleared::Aged)), (was.0 + 1, was.1 + 1));
-    MISSED[r.start / 64].fetch_and(!(1 << (r.start % 64)), Ordering::Relaxed);
+    set_read_at(a, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_region_read_ages_and_a_flip_count_that_wraps_does_not_matter() {
+    assert!(!read_lately(0, 5, 600));
+    assert!(read_lately(1000, 1599, 600) && !read_lately(1000, 1600, 600));
+    // (Never less than two rounds of asking: a region read at every flip is reported once a round.)
+    assert!(read_lately(1000, 1000 + 2 * ASK_FLIPS - 1, 120) && !read_lately(1000, 1000 + 2 * ASK_FLIPS, 120));
+    assert!(read_lately(u32::MAX - 5, 10, 600));
+}
+
+#[cfg(test)]
+#[test]
+fn an_asked_regions_entries_lose_only_the_known_bit() {
+    let mut e = [0x1000 | PT_KNOWN | PT_IN_MIRROR, 0, 0x3000 | PT_KNOWN];
+    apply(&mut e, 0, KNOWN_OFF);
+    assert_eq!(e, [0x1000 | PT_IN_MIRROR, 0, 0x3000]);
+    apply(&mut e, 0, KNOWN_ON);
+    assert_eq!(e, [0x1000 | PT_KNOWN | PT_IN_MIRROR, 0, 0x3000 | PT_KNOWN]);
 }
 
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
-/// their pages are checked and read in the mirror (`point_at_mirror`).
+/// their pages are checked and read in the mirror (`point_at_mirror`). A known region's entries stop
+/// saying so once in `ASK_FLIPS` flips, until a read reports it again: when it was last read
+/// (`programs_read`).
 pub fn note_regions() {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    let now = flip_now();
     for (k, w) in KNOWN.iter().enumerate() {
         for b in 0..64.min(REGIONS - k * 64) {
             let r = k * 64 + b;
+            if w.load(Ordering::Relaxed) >> b & 1 != 0 {
+                let word = PT_REGIONS as usize / 4 + r;
+                let first = r as u64 * REGION_PAGES;
+                if !asked(r) {
+                    // (Its turn: the word first, so that a report after the entries change stays.)
+                    if (now.wrapping_add(r as u32)) % ASK_FLIPS == 0 {
+                        // SAFETY: as below.
+                        unsafe { std::ptr::write_volatile(t.feedback.add(word), 0) };
+                        ASKED[k].fetch_or(1 << b, Ordering::Relaxed);
+                        PENDING.lock().push(Run::table(first, REGION_PAGES, KNOWN_OFF));
+                    }
+                // SAFETY: as below.
+                } else if unsafe { std::ptr::read_volatile(t.feedback.add(word)) } != 0 {
+                    note_read(r, now);
+                    ASKED[k].fetch_and(!(1 << b), Ordering::Relaxed);
+                    PENDING.lock().push(Run::table(first, REGION_PAGES, KNOWN_ON));
+                }
+                continue;
+            }
             // SAFETY: host-visible words the shaders store 1 into.
-            if w.load(Ordering::Relaxed) >> b & 1 != 0 || unsafe { std::ptr::read_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r)) } == 0 {
+            if unsafe { std::ptr::read_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r)) } == 0 {
                 continue;
             }
             let first = r as u64 * REGION_PAGES;
             let mut p = PENDING.lock();
             w.fetch_or(1 << b, Ordering::Relaxed);
+            note_read(r, now);
             p.push(Run::table(first, REGION_PAGES, KNOWN_ON));
             for (&at, m) in MIRRORED.lock().range_mut(..=first) {
                 if at + 64 * m.bits.len() as u64 > first {
@@ -599,8 +673,9 @@ static MIRROR_AT: AtomicU64 = AtomicU64::new(0);
 /// In place of a device address in `PENDING`: the pages' entries gain or lose [`PT_IN_MIRROR`].
 const FLAG_ON: u64 = 1;
 const FLAG_OFF: u64 = 2;
-/// The same for [`PT_KNOWN`], which entries only gain.
+/// The same for [`PT_KNOWN`].
 const KNOWN_ON: u64 = 3;
+const KNOWN_OFF: u64 = 4;
 
 /// The entries as of the last update submitted, for the flags' updates (its lock held by the
 /// submitter alone; address space for the whole table, memory for the pages mapped).
@@ -615,7 +690,8 @@ fn apply(entries: &mut [u64], first: u64, dev: u64) {
             FLAG_ON => *x | PT_IN_MIRROR,
             FLAG_OFF => *x & !PT_IN_MIRROR,
             KNOWN_ON => *x | PT_KNOWN,
-            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) { PT_KNOWN } else { 0 },
+            KNOWN_OFF => *x & !PT_KNOWN,
+            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) && !asked(((first + k as u64) / REGION_PAGES) as usize) { PT_KNOWN } else { 0 },
         };
     }
 }
@@ -1163,7 +1239,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
 fn is_queued(runs: &[Run], buf: u32, at: u64) -> bool {
-    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_ON && (r.first..r.first + r.n).contains(&at))
+    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_OFF && (r.first..r.first + r.n).contains(&at))
 }
 
 #[cfg(test)]

@@ -3707,22 +3707,24 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     // nothing. Aged out, its entries went, the programs read zeros, the misses brought it back and
     // the next pass dropped it again: 0.5-15 million such reads a Ratchet & Clank launch, from the
     // first pass on, 2026-12-22.)
-    unused && !super::pagetable::programs_read(start, end) && !super::fe2::c4_any_held(start, end)
+    unused && !super::pagetable::programs_read(start, end, flips) && !super::fe2::c4_any_held(start, end)
 }
 
-/// Memory programs read through the guest page table is never cold, however long no binding named it.
+/// Memory programs read through the guest page table is in use, however long no binding named it.
 #[cfg(test)]
 #[test]
-fn a_window_programs_read_through_the_table_is_never_cold() {
+fn a_window_programs_read_through_the_table_is_cold_only_once_they_stop() {
     let a = rdna::translate::PT_END - (64 << 20);
     let w = window_bytes();
     let was = super::FRAMES.swap(1_000_000, Ordering::Relaxed);
     let cold = window_cold(a, a + w, 600, u64::MAX);
-    super::pagetable::set_missed(a + w / 2, true);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 500);
     let read = window_cold(a, a + w, 600, u64::MAX);
-    super::pagetable::set_missed(a + w / 2, false);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 700);
+    let left = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 0);
     super::FRAMES.store(was, Ordering::Relaxed);
-    assert!(cold && !read);
+    assert!(cold && !read && left);
 }
 
 /// Flips since the last use of any import window over [start, end) (`WIN_USE`; 0 outside guest
