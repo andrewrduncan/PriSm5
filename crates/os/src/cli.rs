@@ -117,8 +117,9 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     }
     let mut options = sh::Options::load(&paths);
     let mut game = None::<PathBuf>;
+    let mut before_play = false;
     let usage = || {
-        eprintln!("usage: prism5-os --prepare <game folder, .zar or .pkg> [--threads N] [--tour]");
+        eprintln!("usage: prism5-os --prepare <game folder, .zar or .pkg> [--threads N] [--tour] [--before-play]");
         ExitCode::from(2)
     };
     while let Some(a) = args.next() {
@@ -128,6 +129,9 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
                 None => return usage(),
             },
             "--tour" => options.tour = true,
+            // (What Play does first: only when the sessions met shaders no preparation made, only
+            // those, threads capped by free memory too, two minutes at most.)
+            "--before-play" => before_play = true,
             s if s.starts_with("--") => return usage(),
             _ if game.is_none() => game = Some(PathBuf::from(a)),
             _ => return usage(),
@@ -148,10 +152,21 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
         eprintln!("This game has no level tour here; preparing without it.");
     }
     let cfg = crate::config::Config::load(&paths);
-    let (game_paths, request) = match cfg.preparation(&paths, &dir, &game, &options) {
+    let (game_paths, mut request) = match cfg.preparation(&paths, &dir, &game, &options) {
         Ok(r) => r,
         Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; }
     };
+    if before_play {
+        let t = std::time::Instant::now();
+        let wants = sh::play_wants_preparing(&game_paths, &request.program);
+        println!("Before play: {} ({:.3} ms to decide).", if wants { "the last sessions met shaders no preparation made" } else { "nothing to prepare" }, t.elapsed().as_secs_f64() * 1e3);
+        if !wants {
+            return ExitCode::SUCCESS;
+        }
+        request.recorded_only = true;
+        request.tour = false;
+        request.threads = sh::memory_threads(request.threads);
+    }
     let build_stamp = sh::build_stamp(&request.program);
     println!("Preparing shaders for {} with {} threads{}.", game.id, request.threads, if request.tour { " and the level tour" } else { "" });
     let stop_asked = sh::stop_on_signals();
@@ -167,6 +182,13 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     let (code, stderr) = loop {
         if let Some(end) = job.ended() {
             break end;
+        }
+        if before_play {
+            if job.started.elapsed() >= std::time::Duration::from_secs(120) && !job.stopping() {
+                println!("Two minutes: stopping, as Play does.");
+                job.stop(&game_paths);
+            }
+            job.enforce_stop(std::time::Duration::from_secs(5));
         }
         if stop_asked.load(std::sync::atomic::Ordering::Relaxed) && !job.stopping() {
             println!("Stopping: the programs being compiled finish; preparing again resumes.");
@@ -195,6 +217,9 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     };
     let run = job.finish(&game_paths, code, &stderr);
     let _ = run.save(&paths, &build_stamp);
+    if run.result == sh::Result_::Prepared {
+        let _ = sh::note_prepared_build(&game_paths, &job.request.program);
+    }
     println!("{}", run.text());
     match run.result {
         sh::Result_::Prepared => ExitCode::SUCCESS,

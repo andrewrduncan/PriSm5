@@ -1041,7 +1041,13 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     let mut second = Vec::new();
     // The engine's image variants: [pipelines, code words].
     let mut variants = [0usize; 2];
-    for (h, code, specs) in bundle_compute(src) {
+    // (`DS_PREPARE_RECORDED=1`, a preparation before a start from PriSm5 OS: only what the
+    // game's sessions recorded, none of these guesses; R2 and STEWARD 2026-12-22.)
+    let recorded_only = std::env::var("DS_PREPARE_RECORDED").ok().as_deref() == Some("1");
+    if recorded_only {
+        crate::info!("precompile all: DS_PREPARE_RECORDED=1: recorded specs and recipes only, no guessed bundle variants");
+    }
+    for (h, code, specs) in if recorded_only { Vec::new() } else { bundle_compute(src) } {
         let n = code.len();
         // (The guess and, for the engine's programs, its image-dimension variants.)
         for (k, spec) in specs.into_iter().enumerate() {

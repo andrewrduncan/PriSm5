@@ -135,6 +135,7 @@ impl Config {
             title_id: game.id.clone(),
             threads: options.threads_for(setup_core::pc::threads()),
             tour: options.tour && setup_core::shaders::tour_offered(game),
+            recorded_only: false,
         };
         Ok((self.game_paths(paths, stem), request))
     }
