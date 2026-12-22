@@ -281,7 +281,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access), String> {
         let work = &list.work()[index];
         let (groups, initiator, args) = match work.node.op {
             Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => (groups, initiator, None),
@@ -299,25 +299,12 @@ impl NativeBackend {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = std::time::Instant::now();
-        let info = plan_for(&self.code, self.host.as_ref(), launch);
-        super::time("table: plan_for", t0.elapsed());
-        let info = info?;
+        let reused = inputs.is_some();
+        let DispatchInputs { info, descriptors, buffers, samplers, images } =
+            DispatchInputs::for_table(inputs, &self.code, self.host.as_ref(), launch, &user)?;
+        super::time(if reused { "table: reused snapshot" } else { "table: descriptors" }, t0.elapsed());
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
-        let t0 = std::time::Instant::now();
-        let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None);
-        super::time("table: descriptors", t0.elapsed());
-        let (descriptors, _, _) = snap?;
-        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
-        for (i, (res, d)) in resources.iter().zip(&descriptors).enumerate() {
-            let Some(d) = d else { continue };
-            match res.kind {
-                ResKind::Buffer => buffers[i] = d.as_slice().try_into().ok(),
-                ResKind::Sampler => samplers[i] = d.as_slice().try_into().ok(),
-                ResKind::Image => images[i] = <[u32; 8]>::try_from(d.as_slice()).ok(),
-                _ => {}
-            }
-        }
         let is_image: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image).collect();
         let written: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image && res.written).collect();
         // The program depends on the non-image descriptors (V# and S# conversion).
