@@ -654,9 +654,13 @@ impl NativeBackend {
         let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
         let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
         static PROBE_MOVIE_UV: OnceLock<bool> = OnceLock::new();
+        static FIRST_MOVIE_DRAW: OnceLock<Instant> = OnceLock::new();
         let probe_movie_uv = *PROBE_MOVIE_UV.get_or_init(|| std::env::var("DS_NATIVE_GFX12_MOVIE_UV").as_deref() == Ok("1"))
+            && (u64::from(sh(ES.0)) << 8 | u64::from(sh(ES.0 + 1) & 255) << 40) == 0x308a26600
             && (u64::from(sh(PS.0)) << 8 | u64::from(sh(PS.0 + 1) & 255) << 40) == 0x308a26c00
-            && count == 4 && exports == 4 && [read(0x286cc), read(0x286d0)] == [2; 2];
+            && count == 4 && exports == 4 && [read(0x286cc), read(0x286d0)] == [2; 2]
+            // Preserve the initial movie frames for the usual picture check.
+            && (4..6).contains(&FIRST_MOVIE_DRAW.get_or_init(Instant::now).elapsed().as_secs());
         let param_exports = es.ring.map_or(0, |ring| ring.param_exports);
         let ps = if probe_movie_uv {
             self.graphics.movie_uv.get_or_init(|| {
