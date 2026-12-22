@@ -67,6 +67,8 @@ pub struct Stats {
     pub debug_traps: u32,
     /// `s_getpc_b64` made the guest's address.
     pub getpcs: u32,
+    /// Typed sub-dword structured stores whose out-of-bounds lanes are masked off (D4).
+    pub oob_masked: u32,
     /// Buffer accesses with a copied native-layout V#.
     pub vsharp_shims: u32,
     /// Sampled image accesses with a copied native-layout S#.
@@ -673,9 +675,8 @@ pub fn plain_vsharp_uses(
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
         }
-        if typed_sub_dword_hang(i, guest_format) {
-            return Err(Refusal(format!("{:#x}: typed sub-dword structured store (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
-        }
+        // (A typed sub-dword structured store: the shim masks its out-of-bounds lanes,
+        // `oob_mask`, or refuses it.)
         uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
     Ok(uses)
@@ -845,7 +846,58 @@ fn spilled_vsharp_shim(i: &Inst, use_info: VsharpUse, reserved: u128, dynamic_fo
     with_borrowed_block(i, reserved, &[(i.buf_srsrc(), 4), (i.buf_soffset(), 1)], vgpr, |free| vsharp_shim(i, use_info, free, dynamic_formats))
 }
 
-fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
+/// The bytes a typed store writes: the components its opcode names that its format has.
+fn typed_store_bytes(i: &Inst, format: u8) -> Option<u32> {
+    let name = i.base_name()?;
+    let n = ["_xyzw", "_xyz", "_xy", "_x"].iter().position(|s| name.ends_with(s)).map(|k| 4 - k)?;
+    let f = crate::format::gfx10(format as u16)?;
+    let bits: u32 = f.bits.iter().take(n).map(|&b| u32::from(b)).sum();
+    (bits > 0 && bits % 8 == 0).then_some(bits / 8)
+}
+
+/// D4 lowering of the gfx1151 hang class (probe 9a11eb75, typed sub-dword structured stores
+/// out of bounds): before the store, exec keeps only the lanes the guest's own bounds check
+/// passes, so the host never sees an out-of-bounds one; the guest drops those stores, and so
+/// do we. Bounds from the guest V# in its own registers (the shim leaves them as they are):
+/// OOB_SELECT 0 (structured) checks index < NUM_RECORDS and offset + bytes <= STRIDE (offset:
+/// the VGPR when OFFEN, plus the instruction's; SOFFSET is outside the bound); 1 the index
+/// only; other modes no lane (no structured bound to fail). Emitted where SCC may be
+/// clobbered (the shim restores it after); returns the pair holding the saved exec, restored
+/// by `s_mov_b64 exec` after the store. Wave64 only.
+fn oob_mask(a: &mut crate::asm::Asm, i: &Inst, bytes: u32, free: &mut u128) -> Option<u16> {
+    use crate::asm::Src::{I, L, S, V};
+    let src = i.buf_srsrc();
+    let lim = take_sgprs(free, 1, 1)?;
+    let idx = take_sgprs(free, 1, 1)?;
+    let p = take_sgprs(free, 2, 2)?;
+    let q = take_sgprs(free, 2, 2)?;
+    // lim: STRIDE - (bytes - 1 + instruction offset), 0 when that is negative (no lane passes);
+    // an offset passes when it is below lim.
+    a.sop2("s_bfe_u32", lim, S(src + 1), L(0x000e_0010));
+    a.sop2("s_bfe_u32", idx, S(src + 3), L(0x0002_001c));
+    a.sopc("s_cmp_eq_u32", S(idx), I(0));
+    a.sop2("s_cselect_b32", lim, S(lim), I(-1));
+    a.sopc("s_cmp_lt_u32", S(idx), I(2));
+    a.sop2("s_cselect_b32", idx, S(src + 2), I(-1));
+    let sub = bytes - 1 + i.buf_offset();
+    if sub > 0 {
+        a.sop2("s_sub_u32", lim, S(lim), L(sub));
+        a.sop2("s_cselect_b32", lim, I(0), S(lim));
+    }
+    let offset = if i.buf_offen() { V(i.buf_vaddr() + 1) } else { I(0) };
+    a.vop3("v_cmp_lt_u32", p, &[offset, S(lim)], crate::asm::Mods::default());
+    a.vop3("v_cmp_gt_u32", q, &[S(idx), V(i.buf_vaddr())], crate::asm::Mods::default());
+    a.sop2("s_and_b64", p, S(p), S(q));
+    a.sop1("s_and_saveexec_b64", q, S(p));
+    Some(q)
+}
+
+fn vsharp_shim(i: &Inst, use_info: VsharpUse, free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
+    vsharp_shim_wave(i, use_info, free, dynamic_formats, false)
+}
+
+/// `vsharp_shim`; `wave64`: a typed sub-dword structured store is lowered with `oob_mask`.
+fn vsharp_shim_wave(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool, wave64: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
     let Some(formatted) = vsharp_user(i)? else {
@@ -902,6 +954,16 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: b
         prefix.sop2("s_and_b32", word3, S(word3), L(!(clear_host_fields | (0x3f << 12))));
         prefix.sop2("s_or_b32", word3, S(word3), format);
     }
+    let mut restore_exec = None;
+    let descriptor_format = use_info.guest_format.unwrap_or(0);
+    if typed_sub_dword_hang(i, descriptor_format) {
+        let format = if i.enc == Enc::Mtbuf { i.mtbuf_format() as u8 } else { descriptor_format };
+        if !wave64 || i.enc == Enc::Mubuf && dynamic_formats {
+            return Err(Refusal(format!("{:#x}: typed sub-dword structured store (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
+        }
+        let bytes = typed_store_bytes(i, format).ok_or_else(|| Refusal(format!("{:#x}: typed store size unknown", i.pc)))?;
+        restore_exec = Some(oob_mask(&mut prefix, i, bytes, &mut free).ok_or_else(unavailable)?);
+    }
     prefix.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
     // Gfx12 SOFFSET can name a scalar register or zero. Keep nonzero guest
     // inline offsets in the scalar operand rather than folding into OFFSET:
@@ -918,6 +980,11 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: b
     };
     let mut out = prefix.words();
     out.extend([i.w0, (i.w1 & !((0x1f << 16) | (0xff << 24))) | (descriptor as u32 / 4) << 16 | (scalar_offset as u32) << 24]);
+    if let Some(saved) = restore_exec {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(saved));
+        out.extend(a.words());
+    }
     Ok(out)
 }
 
@@ -1212,7 +1279,15 @@ pub fn common_subset_with_image_uses(
                 if use_info.scalar_byte_stride {
                     return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
                 }
-                match vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats) {
+                let wave64 = opts.guest_wave == Some(64);
+                let masked = typed_sub_dword_hang(i, use_info.guest_format.unwrap_or(0));
+                match vsharp_shim_wave(i, use_info, free, opts.dynamic_vsharp_formats, wave64) {
+                    // (A masked store ends with the exec restore: its copy is not reused.)
+                    Ok(words) if masked => {
+                        last_copy = None;
+                        st.oob_masked += 1;
+                        words
+                    }
                     Ok(mut words) => {
                         let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
                         last_copy = Some(copy);
@@ -1223,7 +1298,7 @@ pub fn common_subset_with_image_uses(
                     // reuse after it: they hold the program's values again).
                     Err(e) if e.0.contains("no scalar scratch registers") => {
                         with_borrowed_block(i, reserved_sgprs, &[(i.buf_srsrc(), 4), (i.buf_soffset(), 1)], top + 4,
-                            |free| vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats))?
+                            |free| vsharp_shim_wave(i, use_info, free, opts.dynamic_vsharp_formats, wave64))?
                     }
                     Err(e) => return Err(e),
                 }
@@ -2215,6 +2290,49 @@ mod tests {
             let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
+        }
+    }
+
+    /// D4 (SWAP 01:41: draw everything): a typed sub-dword structured store, the gfx1151 hang
+    /// class (probe 9a11eb75: a 16-bit typed store at offset == stride), is no longer refused:
+    /// the shim masks off the lanes the guest's bounds check fails, so the host never stores
+    /// out of bounds, and the program writes what the guest's does. Lanes past NUM_RECORDS,
+    /// lanes at or past STRIDE, with OOB_SELECT 0 (both checked) and 1 (the index only).
+    #[test]
+    fn a_typed_sub_dword_structured_store_masks_its_out_of_bounds_lanes() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        for mode in [0u32, 1] {
+            let mut a = Asm::new();
+            // s[4:7]: stride 8, 3 records, format 16_UINT (11), OOB_SELECT `mode`.
+            a.sop2("s_and_b32", 5, S(5), L(0xc000_ffff));
+            a.sop2("s_or_b32", 5, S(5), L(8 << 16));
+            a.sop1("s_mov_b32", 6, I(3));
+            a.sop2("s_and_b32", 7, S(7), L(!((3 << 28) | (0x7f << 12))));
+            a.sop2("s_or_b32", 7, S(7), L(mode << 28 | 11 << 12));
+            // Lane l: index l / 8 (0..7), offset (l % 8) * 2 (0..14), data 0x100 + l.
+            a.vop2("v_lshrrev_b32", 2, I(3), 0);
+            a.vop2("v_and_b32", 3, I(7), 0);
+            a.vop2("v_lshlrev_b32", 3, I(1), 3);
+            a.vop2("v_add_u32", 1, L(0x100), 0);
+            let pc = 4 * a.words().len() as u32;
+            a.mubuf("buffer_store_format_x", 1, 2, 4, I(0), 0, true, true);
+            a.end();
+            let mut case = Case {
+                name: "typed sub-dword structured store".into(), wave64: true, waves: 1, lds: 0,
+                code: a.words(), input: vec![0], expect: vec![crate::conformance::UNWRITTEN; 16], slots: vec![],
+            };
+            let guest = run_emu(&case).unwrap();
+            assert!(guest.iter().any(|&w| w != crate::conformance::UNWRITTEN), "the guest stores some lanes");
+            let use_info = VsharpUse { pc, guest_format: Some(11), scalar_byte_stride: false };
+            let opts = Opts { guest_wave: Some(64), ..Opts::default() };
+            let (out, st) = common_subset_with_vsharp_uses(&case.code, &opts, &[use_info], 0xff).unwrap();
+            assert_eq!(st.oob_masked, 1);
+            case.code = out;
+            assert_eq!(run_emu(&case).unwrap(), guest, "OOB_SELECT {mode}");
+            // Wave32 keeps the refusal.
+            let opts = Opts { guest_wave: Some(32), ..Opts::default() };
+            assert!(common_subset_with_vsharp_uses(&a.words(), &opts, &[use_info], 0xff).is_err());
         }
     }
 
