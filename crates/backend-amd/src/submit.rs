@@ -162,6 +162,8 @@ struct Shared {
     stop: AtomicBool,
     kick: (Mutex<u64>, Condvar),
     lost_logged: AtomicBool,
+    /// DS_NATIVE_VM_POKE=N (diagnostic): the buffer whose mapping changes every N graphics submits.
+    poke: Mutex<Option<queue::GpuBuf>>,
 }
 
 /// The native backend's queues, their completion and their retire thread.
@@ -211,6 +213,7 @@ impl Queues {
             stop: AtomicBool::new(false),
             kick: (Mutex::new(0), Condvar::new()),
             lost_logged: AtomicBool::new(false),
+            poke: Mutex::new(None),
         });
         let s2 = s.clone();
         let retire = std::thread::Builder::new().name("native-retire".into()).spawn(move || s2.retire_loop()).map_err(|e| e.to_string())?;
@@ -339,6 +342,14 @@ impl Queues {
         let mut flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
+            if let Some(memory) = &lane.breadcrumb {
+                // The CP marks each IB as it enters it: a stalled IB without its mark never
+                // began (the ring stands in the kernel's own packets before it).
+                let mut enter = Ib::new(gfx12);
+                enter.write_data(memory.va + 8, &[(queue.submitted() + 1) as u32]);
+                ib.w.splice(0..0, enter.w);
+                s.poke(queue.submitted());
+            }
             let t0 = std::time::Instant::now();
             let r = queue.reserve(ib)?;
             crate::engine::time("submit: reserve", t0.elapsed());
@@ -508,6 +519,19 @@ impl Queues {
 }
 
 impl Shared {
+    /// DS_NATIVE_VM_POKE=N (diagnostic): every N graphics submits a small buffer is mapped at a
+    /// new address and the last one unmapped, so the kernel flushes the GPU's address
+    /// translation before the next job. A GPU client that work left stuck then shows at once,
+    /// not when the title next maps memory.
+    fn poke(&self, submitted: u64) {
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("DS_NATIVE_VM_POKE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if every != 0 && submitted % every == 0 {
+            // (GpuBuf's own unmap and free; no GPU work names it.)
+            *self.poke.lock().unwrap() = queue::GpuBuf::new(&self.dev, 1 << 16, false, false).ok();
+        }
+    }
+
     /// Blocks until the guest label holds (an unhinted LabelWait). Earlier work on this queue is
     /// already submitted; nothing later is. Polls with a growing interval up to 1 ms.
     fn cpu_wait(&self, q: QueueId, va: u64, reference: u32, mask: u32, cmp: Cmp) -> Result<(), QueueError> {

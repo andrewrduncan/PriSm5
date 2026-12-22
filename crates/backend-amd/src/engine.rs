@@ -922,6 +922,9 @@ impl NativeBackend {
         if rsrc2 & 1 != 0 {
             return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
         }
+        if crate::watchdog::diag_off("dispatches") {
+            return Err(format!("{at:#x}: refused by DS_NATIVE_DIAG_OFF"));
+        }
         // DIAGNOSTIC (rig crash split, not for production): DS_ARCH_DIAG_REFUSE=0x30892a100,...
         // refuses dispatches of the named guest compute programs.
         static REFUSE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();

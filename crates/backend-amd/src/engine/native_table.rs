@@ -402,6 +402,9 @@ impl NativeBackend {
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
     pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access), String> {
+        if crate::watchdog::diag_off("cs-table") {
+            return Err("refused by DS_NATIVE_DIAG_OFF".into());
+        }
         let work = &list.work()[index];
         let (groups, initiator, args) = match work.node.op {
             Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => (groups, initiator, None),

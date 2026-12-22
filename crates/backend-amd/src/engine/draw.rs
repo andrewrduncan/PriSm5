@@ -313,6 +313,9 @@ impl NativeBackend {
             if lane != sync::QueueId(0) {
                 return Err(format!("{at:#x}: graphics packet on a compute queue"));
             }
+            if crate::watchdog::diag_off("draws") {
+                return Err(format!("{at:#x}: refused by DS_NATIVE_DIAG_OFF"));
+            }
             if work.node.predicated() {
                 gfx12_state::warn_bringup("draw predication approximated as enabled".into());
             }
@@ -874,7 +877,7 @@ s_endpgm
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
-        let owned_colour_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+        let owned_colour_input = !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && [read(0x286cc), read(0x286d0)] == [2; 2]
             && {
                 let colours = self.graphics.gfx12_colours.lock().unwrap();
@@ -921,7 +924,7 @@ s_endpgm
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        let sampled_array_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+        let sampled_array_input = !crate::watchdog::diag_off("ps-array") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
             && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
             && resources.iter().all(|resource| !resource.written)
@@ -949,6 +952,7 @@ s_endpgm
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
+                && !crate::watchdog::diag_off("ps-table")
                 && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
                 && (owned_colour_input || e.contains("nontrivial host image layout")
                     || sampled_array_input && e.contains("is not converted for Gfx12")) => {

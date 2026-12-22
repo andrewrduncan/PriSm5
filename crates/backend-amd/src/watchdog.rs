@@ -62,6 +62,13 @@ pub(crate) fn breadcrumb_draw(words: &[u32]) -> u32 {
     breadcrumb(format!("draw {names:x?}"))
 }
 
+/// DS_NATIVE_DIAG_OFF=a,b (hang isolation only): classes of native work refused.
+pub(crate) fn diag_off(class: &str) -> bool {
+    static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| std::env::var("DS_NATIVE_DIAG_OFF").unwrap_or_default().split(',').map(|s| s.trim().to_string()).collect())
+        .iter().any(|c| c == class)
+}
+
 /// The engine placed a host program at `va` for `what` (a guest stage and code address):
 /// a dump names it where an IB's shader registers point at it. Kept only while the watchdog runs.
 pub fn note_program(va: u64, what: impl FnOnce() -> String) {
@@ -400,7 +407,7 @@ pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }).collect();
     if let Some(state) = BREADCRUMBS.lock().unwrap().as_ref() {
         if let Some(memory) = state.memory.upgrade() {
-            let mut text = format!("GFX queue last GPU-completed work id: {}\n", memory.read_u64(0) as u32);
+            let mut text = format!("GFX queue last GPU-completed work id: {}\nGFX queue last IB the CP entered (low 32 bits of seq): {}\n", memory.read_u64(0) as u32, memory.read_u64(8) as u32);
             for (id, description) in &state.recent {
                 let _ = writeln!(text, "{id} {description}");
             }
