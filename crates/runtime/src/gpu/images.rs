@@ -3498,7 +3498,7 @@ pub fn written_to_promote() -> Option<Vec<ImageKey>> {
         let (used, budget) = hal::device_budget().unwrap_or_default();
         crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory, {} of textures", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed), PROMOTE_WENT[4].load(Relaxed));
     }
-    if out == 0 || under_pressure() {
+    if out == 0 {
         return None;
     }
     if ms < PROMOTE_NEXT_MS.load(Relaxed) {
@@ -3508,7 +3508,7 @@ pub fn written_to_promote() -> Option<Vec<ImageKey>> {
     let (used, budget) = hal::device_budget()?;
     let room = promote_room(used, hal::idle_image_bytes(), budget, super::tune::vram_high());
     let g = IMAGES.try_lock()?;
-    let v = g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room);
+    let v = g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room, under_pressure().then_some(slab_has_room as fn(u64) -> bool));
     (!v.is_empty()).then_some(v)
 }
 
@@ -3536,6 +3536,14 @@ static PROMOTE_FLUSHED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 pub fn promote_put_off() {
     PROMOTE_WENT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PROMOTE_NEXT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an image of `bytes` fits into free room of a slab.
+fn slab_has_room(bytes: u64) -> bool {
+    #[cfg(gpu_vulkan)]
+    return super::slab::has_room(bytes);
+    #[cfg(not(gpu_vulkan))]
+    return bytes == 0;
 }
 
 /// Whether the status line has something to say: `out` bytes of images in system memory, or moves
@@ -10950,12 +10958,16 @@ impl Images {
     /// Textures too: one drawn every flip is never `PROMOTE_AGE` flips unused, so `promote`
     /// left it there for as long as it was in sight (Ratchet & Clank: 683 MiB with 3.8 GiB free in
     /// the slabs, 2026-12-22). Not one without its top levels: its memory is bound sparsely.
-    fn written_to_promote(&self, frame: u64, room: u64) -> Vec<ImageKey> {
+    /// Under memory pressure (`pressed`: whether a slab has so many bytes free in one piece) only
+    /// what the GPU writes, into such a piece: it takes no new memory. (Ratchet drew into 602 MiB of
+    /// targets in system memory for seconds, 4 GiB free in the slabs, until the pressure's 10 s were
+    /// over.) Not textures: the eviction going on then would take them again.
+    fn written_to_promote(&self, frame: u64, room: u64, pressed: Option<fn(u64) -> bool>) -> Vec<ImageKey> {
         let mut v: Vec<(bool, u64, ImageKey)> = self
             .map
             .iter()
             .filter(|(k, i)| {
-                <hal::B as hal::Backend>::in_system(&i.mem) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
+                <hal::B as hal::Backend>::in_system(&i.mem) && pressed.is_none_or(|fits| i.gpu_written && fits(i.bytes)) && (i.gpu_written || dropped(k) == 0) && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
             .map(|(k, i)| (i.gpu_written, i.bytes, *k))
             .collect();
@@ -11008,6 +11020,10 @@ impl Images {
         }
         PROMOTE_FLUSHED.store(0, std::sync::atomic::Ordering::Relaxed);
         let Some(i) = self.map.get(&key) else { return Ok(false) };
+        // (The piece may have gone to another since it was named, the flush's own moves too.)
+        if under_pressure() && !(i.gpu_written && slab_has_room(i.bytes)) {
+            return Ok(false);
+        }
         if !i.gpu_written {
             return self.move_texture(key);
         }
@@ -13831,7 +13847,7 @@ mod promote_tests {
         im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
-        assert!(im.written_to_promote(0, u64::MAX).is_empty());
+        assert!(im.written_to_promote(0, u64::MAX, None).is_empty());
         assert_eq!(im.promote_image(k), Ok(false));
     }
 
@@ -13854,25 +13870,35 @@ mod promote_tests {
             k
         };
         let (small, large, idle) = (put(&mut im, 0x7300_0000, 1 << 20, 100), put(&mut im, 0x7310_0000, 8 << 20, 100), put(&mut im, 0x7320_0000, 16 << 20, 50));
-        assert_eq!(im.written_to_promote(100, u64::MAX), [large, small]);
-        assert_eq!(im.written_to_promote(100, 2 << 20), [small]);
-        assert_eq!(im.written_to_promote(50 + PROMOTE_USED, u64::MAX), [idle, large, small], "in use then");
+        assert_eq!(im.written_to_promote(100, u64::MAX, None), [large, small]);
+        assert_eq!(im.written_to_promote(100, 2 << 20, None), [small]);
+        assert_eq!(im.written_to_promote(50 + PROMOTE_USED, u64::MAX, None), [idle, large, small], "in use then");
         im.shown.insert(large);
-        assert_eq!(im.written_to_promote(100, u64::MAX), [small]);
+        assert_eq!(im.written_to_promote(100, u64::MAX, None), [small]);
         // What the GPU writes goes before larger textures.
         im.map.get_mut(&small).unwrap().gpu_written = true;
         im.shown.clear();
-        assert_eq!(im.written_to_promote(100, u64::MAX), [small, large]);
+        assert_eq!(im.written_to_promote(100, u64::MAX, None), [small, large]);
         im.map.get_mut(&small).unwrap().gpu_written = false;
+        im.shown.insert(large);
+        // Under pressure: only what the GPU writes, and only into a piece large enough.
+        im.shown.clear();
+        assert!(im.written_to_promote(100, u64::MAX, Some(|_| true)).is_empty(), "textures wait");
+        im.map.get_mut(&small).unwrap().gpu_written = true;
+        im.map.get_mut(&large).unwrap().gpu_written = true;
+        assert_eq!(im.written_to_promote(100, u64::MAX, Some(|_| true)), [large, small]);
+        assert_eq!(im.written_to_promote(100, u64::MAX, Some(|n| n <= 2 << 20)), [small]);
+        im.map.get_mut(&small).unwrap().gpu_written = false;
+        im.map.get_mut(&large).unwrap().gpu_written = false;
         im.shown.insert(large);
         // One flush: 32 MiB, a larger image alone, and never more than a few copies.
         let big = put(&mut im, 0x7400_0000, 90 << 20, 100);
-        assert_eq!(im.written_to_promote(100, u64::MAX), [big]);
+        assert_eq!(im.written_to_promote(100, u64::MAX, None), [big]);
         im.map.remove(&big);
         for n in 0..100 {
             put(&mut im, 0x7500_0000 + n * 0x1_0000, 16 << 10, 100);
         }
-        let v = im.written_to_promote(100, u64::MAX);
+        let v = im.written_to_promote(100, u64::MAX, None);
         assert_eq!((v.len(), v[0]), (PROMOTE_FLUSH_IMAGES, small));
     }
 
