@@ -10,8 +10,24 @@ mod hostarch;
 mod platform;
 mod boot;
 include!("diagnostics.rs");
+/// The commit this program was built from (build.rs), in one piece with its label: launchers read
+/// it out of the file and refuse a program that is not the commit its name says.
+pub(crate) const BUILT_FROM: &str = concat!("prism5-commit:", env!("PRISM5_COMMIT"), ";");
+
+#[cfg(test)]
+mod built_from_tests {
+    /// One label and one closing mark, a commit or "unknown" between: what the launchers look for.
+    #[test]
+    fn the_commit_is_one_marked_word() {
+        let c = super::BUILT_FROM.strip_prefix("prism5-commit:").and_then(|c| c.strip_suffix(';')).expect("marked");
+        assert!(!c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "{c}");
+    }
+}
+// (Logging is prism-util's; its macros stay `info!` and `crate::info!` here.)
 #[macro_use]
-mod log;
+extern crate prism_util;
+#[allow(unused_imports)]
+use prism_util::{debug, error, info, log, trace, warn};
 mod runs;
 mod ehframe;
 mod control;
@@ -43,8 +59,8 @@ mod pspad;
 mod pspad;
 mod mem;
 mod vm_observer;
-#[cfg(target_os = "linux")]
-mod native_vm;
+mod pagetrack;
+mod remapgate;
 mod memlock;
 mod sections;
 mod spatial;

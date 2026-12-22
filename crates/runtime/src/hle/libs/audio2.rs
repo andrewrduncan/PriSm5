@@ -1134,6 +1134,14 @@ sysv! {
     /// GTA 6 asks for 8 speakers and allocates this much before `sceAudioOut2SpeakerArrayCreate`.
     /// The mix here is made from the title's own channels, so the array is not used; the size is
     /// what the title's allocation needs to succeed (`speaker_array_bytes`).
+    /// 1hdjgLpYoY0 (unnamed), as NBA 2K27 calls it: (a constant description, 36 floats out, two
+    /// float arguments) for each of its five NGS2 channels: a direction's gains in the 5th-order
+    /// field. No sound comes from NGS2 here, so the gains are 0.
+    fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32) -> i32 {
+        if out.is_null() { return ERR_INVALID_PARAM; }
+        std::ptr::write_bytes(out, 0, 36);
+        0
+    }
     fn sceAudioOut2GetSpeakerArrayMemorySize(speakers: u32, a1: u32, a2: u32) -> u64 {
         speaker_array_bytes(speakers)
     }
@@ -1174,6 +1182,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    r.func_nid("libSceAudioOut2", "1hdjgLpYoY0", "1hdjgLpYoY0 (unnamed: a direction's field gains)", ds_audio_out2_field_gains as *const () as u64);
     reg!(r, "libSceAudioOut2", [
         sceAudioOut2Set3DLatency,
         sceAudioOut2Initialize, sceAudioOut2ContextResetParam, sceAudioOut2ContextQueryMemory,

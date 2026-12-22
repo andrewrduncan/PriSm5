@@ -597,6 +597,11 @@ impl Schedule {
 // ---------------------------------------------------------------------------
 // The player
 
+/// The place in a source of `duration_us` after `elapsed_us` of playback.
+fn position_ms(elapsed_us: u64, duration_us: u64, looping: bool) -> u64 {
+    (if looping && duration_us > 0 { elapsed_us % duration_us } else { elapsed_us.min(duration_us) }) / 1000
+}
+
 fn now_us() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
@@ -1353,6 +1358,14 @@ sysv! {
         g.enabled[if kind == STREAM_VIDEO { 0 } else { 1 }] = true;
         0
     }
+    fn sceAvPlayerDisableStream(h: u64, stream: u32) -> i32 {
+        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let mut g = p.inner.lock().unwrap();
+        let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
+        let Some(&kind) = Player::streams(m).get(stream as usize) else { return ERROR_INVALID_PARAMS };
+        g.enabled[if kind == STREAM_VIDEO { 0 } else { 1 }] = false;
+        0
+    }
     fn sceAvPlayerStart(h: u64) -> i32 {
         let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
         p.start()
@@ -1390,6 +1403,14 @@ sysv! {
         0
     }
     fn sceAvPlayerSetTrickSpeed(h: u64, speed: i32) -> i32 { if player(h).is_some() { 0 } else { ERROR_INVALID_PARAMS } }
+    /// Where playback is, in milliseconds of the source (Silent Hill: The Short Message makes 100 ns
+    /// units of it).
+    fn sceAvPlayerCurrentTime(h: u64) -> u64 {
+        let Some(p) = player(h) else { return 0 };
+        let g = p.inner.lock().unwrap();
+        let Some(m) = &g.media else { return 0 };
+        position_ms(g.clock.elapsed(now_us()), m.duration_us, g.looping)
+    }
     fn sceAvPlayerJumpToTime(h: u64, ms: u64) -> i32 {
         let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
@@ -1417,7 +1438,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAvPlayer", [
         sceAvPlayerInit, sceAvPlayerPostInit, sceAvPlayerAddSource, sceAvPlayerClose, sceAvPlayerIsActive,
         sceAvPlayerGetVideoDataEx, sceAvPlayerGetVideoData, sceAvPlayerGetAudioData, sceAvPlayerStreamCount,
-        sceAvPlayerGetStreamInfo, sceAvPlayerEnableStream, sceAvPlayerStart, sceAvPlayerStop, sceAvPlayerPause,
+        sceAvPlayerGetStreamInfo, sceAvPlayerEnableStream, sceAvPlayerCurrentTime, sceAvPlayerDisableStream, sceAvPlayerStart, sceAvPlayerStop, sceAvPlayerPause,
         sceAvPlayerResume, sceAvPlayerSetLooping, sceAvPlayerSetTrickSpeed, sceAvPlayerJumpToTime,
         sceAvPlayerSetAvSyncMode, sceAvPlayerInitEx, sceAvPlayerSetLogCallback, sceAvPlayerSetAvailableBandwidth,
         sceAvPlayerAddSourceEx, sceAvPlayerGetStreamInfoEx, sceAvPlayerChangeStream,
@@ -2015,5 +2036,15 @@ mod tests {
         assert_eq!(s.due(1), 21_333);
         assert!(s.due(3).abs_diff(64_000) <= 1);
         assert_eq!(s.due(469), 10_000_000);
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    #[test]
+    fn the_position_stops_at_the_end_or_starts_again() {
+        let p = super::position_ms;
+        assert_eq!((p(1_500_000, 4_000_000, false), p(9_000_000, 4_000_000, false)), (1500, 4000));
+        assert_eq!((p(9_000_000, 4_000_000, true), p(9, 0, true)), (1000, 0));
     }
 }

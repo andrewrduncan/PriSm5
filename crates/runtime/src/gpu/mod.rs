@@ -836,7 +836,9 @@ pub mod tune {
     /// SGPRs in the watchdog's record, 64 every native float part, 128 the fixed addresses,
     /// 256 and 512 `DS_BUF_RUNS`; and past those eight, 1024: a store's write marks remember
     /// the map word and page of the store before, `rdna::translate::mark_runs`; 2048: the words
-    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`). The fixed
+    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`; 4096: ray
+    /// walks tested in arithmetic take `DS_RT_PATHS` 1 and 2 too (`DS_RT_PATHS_ARITH=1`), the one
+    /// bit that also counts without 1: 4096 against 0 compares it alone). The fixed
     /// addresses need `DS_FIXED_ADDRS=1` at the start;
     /// the bit then says whether programs use them. A program is translated and compiled anew
     /// the first time it is used under a set, and found again after.
@@ -3103,8 +3105,6 @@ pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod drawcensus;
-#[cfg(target_os = "linux")]
-pub mod native_gfx;
 pub mod itemcensus;
 pub mod particles;
 pub mod forward;
@@ -4544,16 +4544,6 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         )
     ));
-    #[cfg(target_os = "linux")]
-    {
-        let native = backend_amd::queue::native_submits();
-        if native != 0 {
-            let gl2 = backend_amd::queue::gl2_invalidates();
-            let flips = FRAMES.load(Ordering::Relaxed);
-            s.push_str(&format!("    native cache: {gl2} GL2 invalidates in {native} IBs, {:.2} GL2 invalidates a flip\n",
-                gl2 as f64 / flips.max(1) as f64));
-        }
-    }
     s.push_str(&format!("    {}\n", throttle_status()));
     if front::on() {
         s.push_str(&format!("    {}\n", front::status()));

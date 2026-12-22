@@ -503,7 +503,10 @@ pub fn register(r: &mut Registry) {
         sceHttpsLoadCert,
     ]);
     reg!(r, "libSceSsl", [sceSslInit, sceSslTerm, sceSslGetCaCerts, sceSslFreeCaCerts]);
-    reg!(r, "libScePosix", [socket, bind, listen, accept, connect, getsockname]);
+    reg!(r, "libScePosix", [
+        socket, bind, listen, accept, connect, getsockname, recv, recvfrom, send, sendto, setsockopt, shutdown, select, fcntl, inet_ntop,
+        getpeername, getsockopt, inet_pton,
+    ]);
     reg!(r, "libSceNpManager", [sceNpGetSandboxInfo]);
     reg!(r, "libSceCommonDialog", [sceCommonDialogInitialize]);
     reg!(r, "libSceMsgDialog", [sceMsgDialogInitialize, sceMsgDialogOpen, sceMsgDialogUpdateStatus, sceMsgDialogTerminate]);
@@ -522,6 +525,41 @@ pub fn register(r: &mut Registry) {
 const POSIX_ENETDOWN: i32 = 50;
 /// FreeBSD errno EBADF.
 const POSIX_EBADF: i32 = 9;
+const POSIX_EINVAL: i32 = 22;
+const POSIX_ENOSPC: i32 = 28;
+const POSIX_ENOTSOCK: i32 = 38;
+const POSIX_EAFNOSUPPORT: i32 = 47;
+/// FreeBSD's FD_SETSIZE.
+const FD_SETSIZE: i32 = 1024;
+
+/// What a socket call on `fd` fails with: no descriptor is a socket (`socket`), so an open one is
+/// a file.
+fn no_socket(fd: i32) -> i32 {
+    crate::hle::kernel::set_errno(if crate::hle::kernel::fs::is_open(fd) { POSIX_ENOTSOCK } else { POSIX_EBADF });
+    -1
+}
+
+/// The descriptors below `nfds` in a set, counted, or None where one is not open.
+unsafe fn set_ready(set: *const u64, nfds: i32, open: &dyn Fn(i32) -> bool) -> Option<i32> {
+    let named = (0..nfds).filter(|&fd| !set.is_null() && unsafe { *set.add(fd as usize / 64) } >> (fd % 64) & 1 != 0);
+    let mut n = 0;
+    for fd in named {
+        if !open(fd) {
+            return None;
+        }
+        n += 1;
+    }
+    Some(n)
+}
+
+/// An address as text: AF_INET (2) or FreeBSD's AF_INET6 (28).
+fn address_text(af: i32, src: &[u8; 16]) -> Option<String> {
+    match af {
+        2 => Some(std::net::Ipv4Addr::new(src[0], src[1], src[2], src[3]).to_string()),
+        28 => Some(std::net::Ipv6Addr::from(*src).to_string()),
+        _ => None,
+    }
+}
 
 sysv! {
     /// No socket is made: the network is down (as `sceNetSocket`). STAR WARS Galactic Racer's
@@ -534,6 +572,69 @@ sysv! {
     fn listen(fd: i32, backlog: i32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
     fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
     fn connect(fd: i32, addr: *const u8, len: u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    fn recv(fd: i32, buf: *mut u8, n: u64, flags: i32) -> i64 { no_socket(fd) as i64 }
+    fn recvfrom(fd: i32, buf: *mut u8, n: u64, flags: i32, from: *mut u8, len: *mut u32) -> i64 { no_socket(fd) as i64 }
+    fn send(fd: i32, buf: *const u8, n: u64, flags: i32) -> i64 { no_socket(fd) as i64 }
+    fn sendto(fd: i32, buf: *const u8, n: u64, flags: i32, to: *const u8, len: u32) -> i64 { no_socket(fd) as i64 }
+    fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32 { no_socket(fd) }
+    fn shutdown(fd: i32, how: i32) -> i32 { no_socket(fd) }
+    /// `select(nfds, read, write, except, timeval*)`: files are always ready to read and write and
+    /// have no exceptions, a descriptor that is not open is EBADF. With none named it is a sleep:
+    /// for the timeout, or for good without one.
+    fn select(nfds: i32, read: *mut u64, write: *mut u64, except: *mut u64, timeout: *const i64) -> i32 {
+        use crate::hle::kernel::{fs::is_open, set_errno, guest_exception};
+        if nfds < 0 { set_errno(POSIX_EINVAL); return -1; }
+        let nfds = nfds.min(FD_SETSIZE);
+        let wait = if timeout.is_null() { None } else {
+            let (s, us) = (*timeout, *timeout.add(1));
+            if s < 0 || !(0..1_000_000).contains(&us) { set_errno(POSIX_EINVAL); return -1; }
+            Some(std::time::Duration::new(s as u64, us as u32 * 1000))
+        };
+        let (Some(r), Some(w), Some(_)) = (set_ready(read, nfds, &is_open), set_ready(write, nfds, &is_open), set_ready(except, nfds, &is_open)) else {
+            set_errno(POSIX_EBADF);
+            return -1;
+        };
+        if r + w == 0 {
+            match wait {
+                Some(d) => guest_exception::sleep(d, crate::thread::short_sleep),
+                None => loop { guest_exception::sleep(std::time::Duration::from_secs(3600), std::thread::sleep) },
+            }
+        }
+        if !except.is_null() { std::ptr::write_bytes(except, 0, (nfds as usize).div_ceil(64)); }
+        r + w
+    }
+    /// `fcntl` on an open file: the close-on-exec flag (F_GETFD 1, F_SETFD 2) means nothing without
+    /// exec, and the status flags to set (F_SETFL 4: O_NONBLOCK) do not change a file's reads.
+    fn fcntl(fd: i32, cmd: i32, arg: u64) -> i32 {
+        if !crate::hle::kernel::fs::is_open(fd) { crate::hle::kernel::set_errno(POSIX_EBADF); return -1; }
+        match cmd {
+            1 | 2 | 4 => 0,
+            _ => {
+                crate::warn!("fcntl: command {cmd} on file {fd} is not implemented (EINVAL)");
+                crate::hle::kernel::set_errno(POSIX_EINVAL);
+                -1
+            }
+        }
+    }
+    fn inet_ntop(af: i32, src: *const u8, dst: *mut u8, size: u32) -> *mut u8 {
+        let mut a = [0u8; 16];
+        if matches!(af, 2 | 28) { std::ptr::copy_nonoverlapping(src, a.as_mut_ptr(), if af == 2 { 4 } else { 16 }); }
+        let Some(s) = address_text(af, &a) else { crate::hle::kernel::set_errno(POSIX_EAFNOSUPPORT); return std::ptr::null_mut() };
+        if s.len() >= size as usize { crate::hle::kernel::set_errno(POSIX_ENOSPC); return std::ptr::null_mut(); }
+        crate::hle::write_cstr(dst, size as usize, &s);
+        dst
+    }
+    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
+    /// 1: written; 0: not an address of that family.
+    fn inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32 {
+        let s = cstr(src);
+        match af {
+            2 => match s.parse::<std::net::Ipv4Addr>() { Ok(a) => { std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 4); 1 } Err(_) => 0 },
+            28 => match s.parse::<std::net::Ipv6Addr>() { Ok(a) => { std::ptr::copy_nonoverlapping(a.octets().as_ptr(), dst, 16); 1 } Err(_) => 0 },
+            _ => { crate::hle::kernel::set_errno(POSIX_EAFNOSUPPORT); -1 }
+        }
+    }
     fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
     /// The CA certificates (SceSslCaCerts {certs*, u64 count, pool*}): none, as no TLS
     /// connection is made.
@@ -548,5 +649,40 @@ sysv! {
         if out.is_null() { return 0x8055_0003u32 as i32; } // INVALID_ARGUMENT
         crate::hle::write_cstr(out, 0x50, "NP");
         0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn posix_socket_helpers() {
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[127, 0, 0, 1]);
+    assert_eq!((address_text(2, &a).as_deref(), address_text(1, &a)), (Some("127.0.0.1"), None));
+    let mut six = [0u8; 16];
+    six[15] = 1;
+    assert_eq!(address_text(28, &six).as_deref(), Some("::1"));
+    // Descriptors 3 and 70 named; only those below nfds count, and one that is not open fails.
+    let set = [1u64 << 3, 1 << 6];
+    let ready = |nfds, open: &dyn Fn(i32) -> bool| unsafe { set_ready(set.as_ptr(), nfds, open) };
+    assert_eq!((ready(71, &|_| true), ready(70, &|_| true), ready(3, &|_| false)), (Some(2), Some(1), Some(0)));
+    assert_eq!((ready(71, &|fd| fd == 3), unsafe { set_ready(std::ptr::null(), 71, &|_| false) }), (None, Some(0)));
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn inet_pton_reads_what_inet_ntop_writes() {
+        unsafe {
+            for (af, text) in [(2, c"192.168.0.1"), (28, c"fe80::1")] {
+                let (mut a, mut s) = ([0u8; 16], [0u8; 64]);
+                assert_eq!(inet_pton(af, text.as_ptr() as _, a.as_mut_ptr()), 1);
+                assert!(!inet_ntop(af, a.as_ptr(), s.as_mut_ptr(), 64).is_null());
+                assert_eq!(cstr(s.as_ptr()), text.to_str().unwrap());
+            }
+            assert_eq!(inet_pton(2, c"300.1.1.1".as_ptr() as _, [0u8; 16].as_mut_ptr()), 0);
+            assert_eq!(inet_pton(9, c"x".as_ptr() as _, [0u8; 16].as_mut_ptr()), -1);
+        }
     }
 }

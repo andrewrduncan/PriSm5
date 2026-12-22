@@ -282,6 +282,18 @@ unsafe fn mutex_init(slot: *mut u64, attr: *mut u64, name: &str) -> i32 {
     0
 }
 
+/// A type outside 1-4 is refused and the attribute keeps the one it has (Madden 27 sets 0 and then
+/// locks the mutex again from its owner, which an error-checking one answers with EDEADLK).
+unsafe fn mattr_settype(slot: *mut u64, kind: i32) -> i32 {
+    match unsafe { mattr_ref(slot) } {
+        Some(a) if (MUTEX_ERRORCHECK..=MUTEX_ADAPTIVE).contains(&kind) => {
+            a.kind = kind;
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
 unsafe fn mattr_init(slot: *mut u64) -> i32 {
     if slot.is_null() {
         return EINVAL;
@@ -671,10 +683,8 @@ sysv! {
     fn scePthreadMutexattrDestroy(attr: *mut u64) -> i32 {
         if let Some(a) = mattr_ref(attr) { a.magic = 0; drop(Box::from_raw(a as *mut MutexAttr)); *attr = 0; 0 } else { sce(EINVAL) }
     }
-    // (The console's thread library refuses a type outside 1-4, the attribute keeping its type:
-    // Madden sets 0 and then relocks its error-checking mutexes.)
     fn scePthreadMutexattrSettype(attr: *mut u64, kind: i32) -> i32 {
-        match mattr_ref(attr) { Some(_) if !(MUTEX_ERRORCHECK..=MUTEX_ADAPTIVE).contains(&kind) => sce(EINVAL), Some(a) => { a.kind = kind; 0 } None => sce(EINVAL) }
+        match mattr_settype(attr, kind) { 0 => 0, e => sce(e) }
     }
     fn scePthreadMutexattrGettype(attr: *mut u64, kind: *mut i32) -> i32 {
         match mattr_ref(attr) { Some(a) => { *kind = a.kind; 0 } None => sce(EINVAL) }
@@ -754,7 +764,7 @@ sysv! {
         if let Some(a) = mattr_ref(attr) { a.magic = 0; drop(Box::from_raw(a as *mut MutexAttr)); *attr = 0; 0 } else { EINVAL }
     }
     fn pthread_mutexattr_settype(attr: *mut u64, kind: i32) -> i32 {
-        match mattr_ref(attr) { Some(_) if !(MUTEX_ERRORCHECK..=MUTEX_ADAPTIVE).contains(&kind) => EINVAL, Some(a) => { a.kind = kind; 0 } None => EINVAL }
+        mattr_settype(attr, kind)
     }
     fn pthread_mutexattr_setprotocol(attr: *mut u64, p: i32) -> i32 {
         match mattr_ref(attr) { Some(a) => { a.protocol = p; 0 } None => EINVAL }
@@ -813,7 +823,7 @@ sysv! {
         }
     }
     fn sceKernelWaitSema(h: u64, need: i32, timeout: *mut u32) -> i32 {
-        crate::gpu::labelhold::cpu_sync("semaphore", None);
+        crate::gpu::backend::cpu_waits("semaphore", None);
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         if need < 1 || need > s.max { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "sema".into(), if timeout.is_null() { 0 } else { *timeout as u64 });
@@ -956,7 +966,7 @@ sysv! {
         0
     }
     fn sceKernelWaitEventFlag(h: u64, pat: u64, mode: u32, result: *mut u64, timeout: *mut u32) -> i32 {
-        crate::gpu::labelhold::cpu_sync("event flag", None);
+        crate::gpu::backend::cpu_waits("event flag", None);
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         if mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "event flag".into(), if timeout.is_null() { 0 } else { *timeout as u64 });
@@ -1171,6 +1181,24 @@ mod title_words_tests {
             let m = mutex_from(&mut slot).expect("still a mutex");
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mutexattr_tests {
+    use super::*;
+
+    #[test]
+    fn a_type_that_does_not_exist_is_refused() {
+        unsafe {
+            let (mut attr, mut kind) = (0u64, 0);
+            assert_eq!(mattr_init(&mut attr), 0);
+            assert_eq!(scePthreadMutexattrSettype(&mut attr, MUTEX_RECURSIVE), 0);
+            assert_eq!(scePthreadMutexattrSettype(&mut attr, 0), sce(EINVAL));
+            assert_eq!(pthread_mutexattr_settype(&mut attr, 5), EINVAL);
+            assert_eq!(scePthreadMutexattrGettype(&mut attr, &mut kind), 0);
+            assert_eq!(kind, MUTEX_RECURSIVE);
         }
     }
 }

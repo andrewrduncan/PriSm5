@@ -192,6 +192,40 @@ fn is_fill(p: &Prepared) -> bool {
 /// (cs 0x107f04fb00, 2026-12-15): not known, each clear was read back after a GPU drain.
 const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
 
+/// The fill kernel (`FILL`) storing an inline 0 or -1 in all four components instead of s[4:7]
+/// (Wolverine's cs 0x11d0288a00, ~15 dispatches a frame, ~1.1 ms of GPU time on the evo): its
+/// word and destination, as `fill_value`'s.
+fn inline_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if p.user.len() < 4 {
+        return None;
+    }
+    let word = inline_fill_word(&p.insts)?;
+    let d = Vsharp::decode(&p.user[0..4]);
+    Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), word))
+}
+
+/// The word `inline_fill_value`'s kernel stores (0 or -1), when its code is that kernel: the four
+/// components the same inline constant, stored through s[0:3] at the index it computed.
+fn inline_fill_word(i: &[rdna::Inst]) -> Option<u32> {
+    if !matches(i, FILL) {
+        return None;
+    }
+    let (ix, st) = (&i[0], &i[5]);
+    // (The index must survive the four moves: computed into one of v0..v3, it is overwritten by
+    // the constant before the store uses it.)
+    if ix.vdst() <= 3 {
+        return None;
+    }
+    let src = i[1].src(0);
+    if !matches!(src, 128 | 193) || !(0..4).all(|k| i[1 + k].src(0) == src && i[1 + k].vdst() == k as u16) {
+        return None;
+    }
+    if st.buf_srsrc() != 0 || st.vdst() != 0 || st.buf_vaddr() != ix.vdst() || !st.buf_idxen() {
+        return None;
+    }
+    Some(if src == 128 { 0 } else { u32::MAX })
+}
+
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
@@ -284,6 +318,18 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
 }
 
+/// `fill_value` of a dispatch that stays one, when its threads reach every record: its range is
+/// the whole V#, and what a shorter dispatch leaves out keeps what it held (ordinary writes then:
+/// their value unknown). `plain`: the dispatch is direct, has no start and no partial groups, so
+/// `threads_x` is all of it.
+pub fn whole_fill_value(p: &Prepared, plain: bool, threads_x: u64) -> Option<((u64, u64), u32)> {
+    fill_value(p).filter(|_| reaches_all(plain, threads_x, Vsharp::decode(&p.user[0..4]).num_records))
+}
+
+fn reaches_all(plain: bool, threads_x: u64, records: u32) -> bool {
+    plain && threads_x >= records as u64
+}
+
 /// A dispatch of the fill kernel that stores one 32-bit word over all of
 /// [base, base + len): `fill_value`'s word in every component of a 32-bit
 /// format whose components fill the stride (identity swizzle, no thread-id
@@ -294,7 +340,10 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// (`Exec::fill_in_place`). The caller checks the dispatch has no base and
 /// no partial groups.
 pub fn full_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, u32)> {
-    let (_, v) = fill_value(p)?;
+    // (The inline-word variant here only: `full_fill_range` trims the range to the threads
+    // dispatched, while `fill_value`'s range is the whole V#, which Wolverine's dispatches of it
+    // cover a quarter of: 3,000-4,000 groups of 64 against 983,040 records.)
+    let (_, v) = fill_value(p).or_else(|| inline_fill_value(p))?;
     match full_fill_range(p, groups, local, threads_x, v) {
         Ok(r) => Some(r),
         Err(why) => {
@@ -360,13 +409,22 @@ pub fn pattern_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: 
     }
 }
 
+/// Where the pattern fill kernel reads its count and mask in s[8:11]: (count, mask) offsets. The
+/// first load is the count the thread index is compared with, the second the mask it is ANDed
+/// with: count at +0 and mask at +4 in Ratchet & Clank's build, the other way round in Wolverine's
+/// (cs 0x11d0288800, ~20 dispatches and ~4.6 ms of GPU time a frame on the evo while missed).
+fn count_mask_offsets(i: &[rdna::Inst]) -> Option<(i32, i32)> {
+    let (co, mo) = (i[2].smem_offset(), i[6].smem_offset());
+    (i[2].smem_sbase() == 8 && i[6].smem_sbase() == 8 && matches!((co, mo), (0, 4) | (4, 0))).then_some((co, mo))
+}
+
 fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Result<(u64, u64, u32), &'static str> {
     let i = &p.insts;
     // Operands: the counts from s[8:11] at offsets 0 and 4, the pattern load and the store.
     let (ld, st) = (&i[9], &i[11]);
-    if i[2].smem_sbase() != 8 || i[6].smem_sbase() != 8 || i[2].smem_offset() != 0 || i[6].smem_offset() != 4 {
+    let Some((co, mo)) = count_mask_offsets(i) else {
         return Err("counts not s[8:11] at offsets 0 and 4");
-    }
+    };
     if ld.buf_srsrc() != 0 || !ld.buf_idxen() || ld.buf_offen() || ld.buf_offset() != 0 || st.buf_srsrc() != 4 || st.buf_vaddr() != 0 || !st.buf_idxen() || st.buf_offen() || st.buf_offset() != 0 {
         return Err("pattern load or store operands");
     }
@@ -396,7 +454,7 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
         return Err("counts unreadable");
     }
     let rd = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
-    let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
+    let (count, mask) = (rd(cb.base + co as u64) as u64, rd(cb.base + mo as u64) as u64);
     let n = threads_x.min(count).min(dst.num_records as u64);
     if n == 0 {
         return Err("nothing to fill");
@@ -685,6 +743,64 @@ mod tests {
 
     fn decode(code: &[u32]) -> Vec<rdna::Inst> {
         rdna::decode_program(code).expect("decodes")
+    }
+
+    /// The pattern fill kernel (assembled here, not a title's code) with its count at `count` and
+    /// its mask at `mask` in s[8:11].
+    fn pattern_fill_code(count: u32, mask: u32) -> [u32; 20] {
+        [
+            0xbfa0_0001, 0xd746_0000, 0x0401_0c0c, 0xf420_1a84, 0xfa00_0000 | count, 0xbf8c_c07f, 0x7da8_006a, 0xbf88_0009, 0xf420_1a84, 0xfa00_0000 | mask,
+            0xbf8c_c07f, 0x3602_006a, 0xe000_2000, 0x8000_0101, 0xbf8c_3f70, 0xe010_2000, 0x8001_0100, 0xbf81_0000, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn the_pattern_fill_reads_count_and_mask_in_either_order() {
+        let code = |c, m| decode(&pattern_fill_code(c, m)[..18]);
+        assert!(matches(&code(0, 4), PATTERN_FILL));
+        assert_eq!(count_mask_offsets(&code(0, 4)), Some((0, 4)));
+        assert_eq!(count_mask_offsets(&code(4, 0)), Some((4, 0)));
+        // Other places are not the kernel's.
+        assert_eq!(count_mask_offsets(&code(0, 8)), None);
+        assert_eq!(count_mask_offsets(&code(4, 4)), None);
+    }
+
+    /// v4 = (s2 << 6) + v0; v0..v3 = 0; s[0:3][v4] = v[0:3] (assembled here).
+    const INLINE_FILL_CODE: [u32; 11] = [0xd746_0004, 0x0401_0c02, 0x7e00_0280, 0x7e02_0280, 0x7e04_0280, 0x7e06_0280, 0xe01c_2000, 0x8000_0004, 0xbf81_0000, 0, 0];
+
+    #[test]
+    fn the_fill_with_an_inline_word_is_known() {
+        let code = |c: &[u32]| decode(&c[..9]);
+        assert_eq!(inline_fill_word(&code(&INLINE_FILL_CODE)), Some(0));
+        // -1 in all four (inline 193).
+        let mut m1 = INLINE_FILL_CODE;
+        for k in 2..6 {
+            m1[k] = m1[k] & !0x1ff | 193;
+        }
+        assert_eq!(inline_fill_word(&code(&m1)), Some(u32::MAX));
+        // One component another constant (1), or stored through another resource.
+        let mut one = INLINE_FILL_CODE;
+        one[4] = one[4] & !0x1ff | 129;
+        assert_eq!(inline_fill_word(&code(&one)), None);
+        let mut other = INLINE_FILL_CODE;
+        other[7] |= 1 << 16;
+        assert_eq!(inline_fill_word(&code(&other)), None);
+        // The index computed into v1 (one of the four the constant then goes to) and stored at.
+        let mut low = INLINE_FILL_CODE;
+        low[0] = low[0] & !0xff | 1;
+        low[7] = low[7] & !0xff | 1;
+        assert_eq!(inline_fill_word(&code(&low)), None);
+    }
+
+    #[test]
+    fn a_fill_is_of_its_whole_buffer_only_when_its_threads_reach_every_record() {
+        assert!(reaches_all(true, 64 * 16, 1024));
+        assert!(reaches_all(true, 64 * 16, 1000));
+        assert!(!reaches_all(true, 64 * 16, 1025));
+        // Wolverine's: 4,000 groups of 64 against 983,040 records.
+        assert!(!reaches_all(true, 4000 * 64, 983_040));
+        // Indirect, started elsewhere or with partial groups: how far it reaches is not known here.
+        assert!(!reaches_all(false, 64 * 16, 1024));
     }
 
     #[test]

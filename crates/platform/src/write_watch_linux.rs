@@ -253,15 +253,9 @@ impl<J: DirtyJournal, H: WatchHooks> Watch<J, H> {
 /// take). Only across a hole or an unregistered mapping does another one begin.
 fn push_part(parts: &mut Vec<(u64, u64)>, a: u64, e: u64) {
     match parts.last_mut() {
-        Some(l) if l.0 == e && join_scans() => l.0 = a,
+        Some(l) if l.0 == e => l.0 = a,
         _ => parts.push((a, e)),
     }
-}
-
-/// `DS_LINUX_WW_JOIN=0`: a scan per mapping, as before 2026-12-17.
-fn join_scans() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LINUX_WW_JOIN").ok().as_deref() != Some("0"))
 }
 
 #[cfg(test)]

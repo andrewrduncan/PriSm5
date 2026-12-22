@@ -167,6 +167,9 @@ pub struct List {
     arena: Vec<u64>,
     /// Host code recorded as commands (`Op::External`), taken at replay.
     externals: Vec<Option<ExternalFn>>,
+    /// `DS_RECORD_CHECK=1`: each rendering pass's attachments as they were made when it was
+    /// recorded (`Attachments::made`), by its colour attachments' place in the arena.
+    named: std::collections::HashMap<u32, Vec<Made>>,
     /// Seamless chunks (`seam_mark`): the ops [begin, end) of the batch
     /// close's write-back (SEAM_WB), its leading full barrier (SEAM_LEAD) and
     /// its host barrier (SEAM_TAIL).
@@ -235,7 +238,7 @@ thread_local! {
 /// not claim.
 static REAL: OnceLock<ash::Device> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against
+/// `DS_RECORD_CHECK=1`: attachments checked at replay (`Attachments`), and claims of every thread (`ANY`) checked against
 /// the commands sent to the driver.
 static CHECK: AtomicBool = AtomicBool::new(false);
 static ANY: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
@@ -353,6 +356,212 @@ unsafe extern "system" fn destroy_sampler(device: vk::Device, sampler: vk::Sampl
     unsafe { (real().fp_v1_0().destroy_sampler)(device, sampler, allocator) }
 }
 
+/// `DS_RECORD_CHECK=1`: images and views by handle, for the attachments of a replayed rendering
+/// pass. A list names them from its recording to its replay; the driver reads one destroyed in
+/// between without a word (2026-12-22: Galactic Racer's load with video memory full, a fault in
+/// RADV's framebuffer state, an attachment's image without memory).
+#[derive(Default)]
+struct Attachments {
+    /// Counts what was made; each image's and view's number, and the view's image's then. A
+    /// handle may come back for another object, and only the number tells them apart.
+    serial: u64,
+    image_serials: std::collections::HashMap<u64, u64>,
+    view_serials: std::collections::HashMap<u64, Made>,
+    /// Image: what it was made as.
+    images: std::collections::HashMap<u64, String>,
+    /// View: its image.
+    views: std::collections::HashMap<u64, u64>,
+    /// Destroyed since, and not made again under the same handle: who and when.
+    dead_images: std::collections::HashMap<u64, String>,
+    dead_views: std::collections::HashMap<u64, String>,
+    /// Images memory was bound to (sparse ones count from their creation).
+    bound: std::collections::HashSet<u64>,
+    /// Images the cache let go of (`exec::bury_images`), not made again under the same handle: the
+    /// generation they were buried at, who and when.
+    let_go: std::collections::HashMap<u64, (u64, String)>,
+}
+
+/// A view's own number and its image's (`Attachments::serial`; 0: never seen made).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Made {
+    view: u64,
+    image: u64,
+}
+
+impl Attachments {
+    fn made(&self, view: u64) -> Made {
+        self.view_serials.get(&view).copied().unwrap_or_default()
+    }
+
+    /// Whether `view`, recorded as `then`, names another object by now though its handles stand.
+    fn made_again(&self, view: u64, then: Made) -> Option<String> {
+        let now = self.made(view);
+        if now != then {
+            return Some(format!("view {view:#x} was made again since the pass was recorded (number {} then, {} now)", then.view, now.view));
+        }
+        let image = self.views.get(&view)?;
+        let made = self.image_serials.get(image).copied().unwrap_or_default();
+        (made != then.image).then(|| format!("the image {image:#x} of view {view:#x} was made again under it (number {} then, {made} now)", then.image))
+    }
+
+    fn image_made(&mut self, image: u64, what: String, sparse: bool) {
+        self.dead_images.remove(&image);
+        self.let_go.remove(&image);
+        self.bound.remove(&image);
+        if sparse {
+            self.bound.insert(image);
+        }
+        self.images.insert(image, what);
+        self.serial += 1;
+        self.image_serials.insert(image, self.serial);
+    }
+
+    fn view_made(&mut self, view: u64, image: u64) {
+        self.dead_views.remove(&view);
+        self.views.insert(view, image);
+        self.serial += 1;
+        let image = self.image_serials.get(&image).copied().unwrap_or_default();
+        self.view_serials.insert(view, Made { view: self.serial, image });
+    }
+
+    /// Whether `image`, named now by a pass of a recorder that holds what was buried after
+    /// generation `held`, may be destroyed under it: buried at or before that (the reaper's rule).
+    /// Buried later it stands until that recorder's batches are done.
+    fn unheld(&self, image: u64, held: u64) -> Option<String> {
+        let (generation, when) = self.let_go.get(&image)?;
+        (held >= *generation).then(|| {
+            let what = self.images.get(&image).map_or("an unknown image", String::as_str);
+            format!("image {image:#x}, {what}, let go of {when} (generation {generation}, held from {held})")
+        })
+    }
+
+    /// What is wrong with `view` as an attachment now, if anything. (One this never saw made, the
+    /// window's, is taken as good.)
+    fn problem(&self, view: u64) -> Option<String> {
+        let image = self.views.get(&view).copied();
+        let what = image.and_then(|i| self.images.get(&i)).map_or("an unknown image", String::as_str);
+        if let Some(when) = self.dead_views.get(&view) {
+            return Some(format!("view {view:#x} of {what} was destroyed {when}"));
+        }
+        let image = image?;
+        if let Some(when) = self.dead_images.get(&image) {
+            return Some(format!("the image {image:#x} of view {view:#x}, {what}, was destroyed {when}"));
+        }
+        (self.images.contains_key(&image) && !self.bound.contains(&image)).then(|| format!("the image {image:#x} of view {view:#x}, {what}, never got memory"))
+    }
+}
+
+static ATTACHMENTS: Mutex<Option<Attachments>> = Mutex::new(None);
+
+fn attachments(f: impl FnOnce(&mut Attachments)) {
+    f(ATTACHMENTS.lock().get_or_insert_with(Default::default));
+}
+
+/// Passes `note_named` looked at, and those naming an image nothing holds.
+static NAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn checking() -> bool {
+    CHECK.load(Ordering::Relaxed)
+}
+
+/// `DS_RECORD_CHECK=1`: the image cache let go of `images` at `generation`.
+#[cold]
+pub(crate) fn note_let_go(images: impl Iterator<Item = u64>, generation: u64) {
+    let when = now_here();
+    attachments(|a| a.let_go.extend(images.map(|i| (i, (generation, when.clone())))));
+}
+
+/// `DS_RECORD_CHECK=1`: a pass is recorded with `images` as attachments, by a recorder holding what
+/// was buried after `held`. Says which may be destroyed before it is replayed, whether or not the
+/// reaper gets to it in time: the crash needs both, the mistake is there without.
+#[cold]
+pub(crate) fn note_named(images: impl Iterator<Item = u64>, held: u64) {
+    NAMED[0].fetch_add(1, Ordering::Relaxed);
+    attachments(|a| {
+        for why in images.filter_map(|i| a.unheld(i, held)) {
+            if NAMED[1].fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::error!("record_defer: a pass is recorded with an attachment nothing holds: {why}; now {}", now_here());
+            }
+        }
+    });
+}
+
+/// The status line of `note_named` (empty without the check).
+fn named_line() -> String {
+    if !checking() {
+        return String::new();
+    }
+    format!("    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n", NAMED[0].load(Ordering::Relaxed), NAMED[1].load(Ordering::Relaxed))
+}
+
+fn now_here() -> String {
+    format!("at flip {} on {}", super::super::FRAMES.load(Ordering::Relaxed), crate::log::thread_name())
+}
+
+unsafe extern "system" fn checked_create_image(device: vk::Device, ci: *const vk::ImageCreateInfo<'_>, allocator: *const vk::AllocationCallbacks<'_>, image: *mut vk::Image) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().create_image)(device, ci, allocator, image) };
+    if r == vk::Result::SUCCESS {
+        let (ci, image) = unsafe { (&*ci, *image) };
+        let what = format!("{}x{}x{} {:?} made {}", ci.extent.width, ci.extent.height, ci.array_layers, ci.format, now_here());
+        attachments(|a| a.image_made(image.as_raw(), what, ci.flags.contains(vk::ImageCreateFlags::SPARSE_BINDING)));
+    }
+    r
+}
+
+unsafe extern "system" fn checked_bind_image_memory(device: vk::Device, image: vk::Image, memory: vk::DeviceMemory, at: vk::DeviceSize) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().bind_image_memory)(device, image, memory, at) };
+    if r == vk::Result::SUCCESS {
+        attachments(|a| {
+            a.bound.insert(image.as_raw());
+        });
+    }
+    r
+}
+
+unsafe extern "system" fn checked_create_image_view(device: vk::Device, ci: *const vk::ImageViewCreateInfo<'_>, allocator: *const vk::AllocationCallbacks<'_>, view: *mut vk::ImageView) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().create_image_view)(device, ci, allocator, view) };
+    if r == vk::Result::SUCCESS {
+        attachments(|a| unsafe { a.view_made((*view).as_raw(), (*ci).image.as_raw()) });
+    }
+    r
+}
+
+// (Noted before the driver destroys it: its handle may come back at once on another thread.)
+unsafe extern "system" fn checked_destroy_image(device: vk::Device, image: vk::Image, allocator: *const vk::AllocationCallbacks<'_>) {
+    attachments(|a| {
+        a.dead_images.insert(image.as_raw(), now_here());
+    });
+    unsafe { destroy_image(device, image, allocator) }
+}
+
+unsafe extern "system" fn checked_destroy_image_view(device: vk::Device, view: vk::ImageView, allocator: *const vk::AllocationCallbacks<'_>) {
+    attachments(|a| {
+        a.dead_views.insert(view.as_raw(), now_here());
+    });
+    unsafe { destroy_image_view(device, view, allocator) }
+}
+
+/// An attachment's views, in the order `List::named` keeps them.
+fn attached(v: &vk::RenderingAttachmentInfo<'_>) -> impl Iterator<Item = u64> + use<> {
+    [v.image_view, v.resolve_image_view].into_iter().filter(|v| *v != vk::ImageView::null()).map(|v| v.as_raw())
+}
+
+/// Reports attachments of a pass about to be replayed that no longer stand (`Attachments`).
+#[cold]
+fn check_attachments<'a>(views: impl Iterator<Item = &'a vk::RenderingAttachmentInfo<'a>>, named: Option<&Vec<Made>>) {
+    let g = ATTACHMENTS.lock();
+    let Some(a) = g.as_ref() else { return };
+    let mut named = named.into_iter().flatten();
+    for (k, v) in views.enumerate() {
+        for view in attached(v) {
+            let then = named.next();
+            if let Some(why) = a.problem(view).or_else(|| a.made_again(view, *then?)) {
+                crate::error!("record_defer: a replayed rendering pass has an attachment ({k}) that does not stand: {why}; now {}", now_here());
+            }
+        }
+    }
+}
+
 /// The device to record with: `device` with its command functions replaced
 /// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
 pub fn install(device: ash::Device) -> ash::Device {
@@ -369,6 +578,13 @@ pub fn install(device: ash::Device) -> ash::Device {
         f0.destroy_image = destroy_image;
         f0.destroy_image_view = destroy_image_view;
         f0.destroy_sampler = destroy_sampler;
+    }
+    if CHECK.load(Ordering::Relaxed) {
+        f0.create_image = checked_create_image;
+        f0.bind_image_memory = checked_bind_image_memory;
+        f0.create_image_view = checked_create_image_view;
+        f0.destroy_image = checked_destroy_image;
+        f0.destroy_image_view = checked_destroy_image_view;
     }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
@@ -453,6 +669,7 @@ fn recycle(mut l: Box<List>) {
     l.ops.clear();
     l.arena.clear();
     l.externals.clear();
+    l.named.clear();
     l.seams = [(0, 0); 3];
     l.pure_run = 0;
     l.run = 0;
@@ -1096,6 +1313,11 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     ri.p_color_attachments = at(colors).cast();
                     ri.p_depth_attachment = one(depth).cast();
                     ri.p_stencil_attachment = one(stencil).cast();
+                    if CHECK.load(Ordering::Relaxed) {
+                        let at_colors = colors.at;
+                        let colors = if colors.n == 0 { &[] } else { std::slice::from_raw_parts(ri.p_color_attachments, colors.n as usize) };
+                        check_attachments(colors.iter().chain(ri.p_depth_attachment.as_ref()).chain(ri.p_stencil_attachment.as_ref()), l.named.get(&at_colors));
+                    }
                     (f3.cmd_begin_rendering)(cb, &ri);
                 }
                 Op::EndRendering => (f3.cmd_end_rendering)(cb),
@@ -1696,6 +1918,15 @@ unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::
         for at in [depth, stencil].into_iter().filter(|&a| a != NONE) {
             l.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].p_next = null();
         }
+        if checking() {
+            let mut made = Vec::new();
+            attachments(|a| {
+                for s in [colors, Span { at: depth, n: 1 }, Span { at: stencil, n: 1 }].into_iter().filter(|s| s.at != NONE) {
+                    made.extend(l.items::<vk::RenderingAttachmentInfo<'static>>(s).iter().flat_map(attached).map(|v| a.made(v)));
+                }
+            });
+            l.named.insert(colors.at, made);
+        }
         l.ops.push(Op::BeginRendering(r.flags, r.render_area, r.layer_count, r.view_mask, colors, depth, stencil));
     }) {
         direct(cb);
@@ -1734,7 +1965,7 @@ pub fn status() -> String {
         L2_STALE[1].load(Ordering::Relaxed),
         L2_STALE[2].load(Ordering::Relaxed),
         L2_STALE[3].load(Ordering::Relaxed)
-    ) + &record_report()
+    ) + &record_report() + &named_line()
 }
 
 #[cfg(test)]
@@ -1742,6 +1973,61 @@ mod tests {
     use super::*;
 
     const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
+
+    #[test]
+    fn an_attachment_stands_while_its_view_image_and_memory_do() {
+        let mut a = Attachments::default();
+        assert_eq!(a.problem(7), None, "one this never saw made");
+        a.image_made(1, "a target".into(), false);
+        a.view_made(7, 1);
+        assert!(a.problem(7).unwrap().contains("never got memory"));
+        a.bound.insert(1);
+        assert_eq!(a.problem(7), None);
+        a.dead_images.insert(1, "then".into());
+        assert!(a.problem(7).unwrap().contains("a target, was destroyed then"));
+        // The handles made again: good once the new image has memory.
+        a.image_made(1, "another".into(), false);
+        assert!(a.problem(7).unwrap().contains("never got memory"));
+        a.dead_views.insert(7, "later".into());
+        assert!(a.problem(7).unwrap().contains("destroyed later"));
+        a.image_made(2, "sparse".into(), true);
+        a.view_made(7, 2);
+        assert_eq!(a.problem(7), None);
+    }
+
+    #[test]
+    fn a_handle_made_again_since_a_pass_was_recorded_is_told_apart() {
+        let mut a = Attachments::default();
+        a.image_made(1, "a target".into(), true);
+        a.view_made(7, 1);
+        let then = a.made(7);
+        assert_eq!(a.made_again(7, then), None);
+        // Both destroyed and both handles back for other objects: nothing looks wrong but the numbers.
+        a.dead_views.insert(7, "then".into());
+        a.dead_images.insert(1, "then".into());
+        a.image_made(1, "another".into(), true);
+        a.view_made(7, 1);
+        assert_eq!(a.problem(7), None);
+        assert!(a.made_again(7, then).unwrap().contains("made again since the pass was recorded"));
+        // Only the image's came back, under a view that stands.
+        let then = a.made(7);
+        a.image_made(1, "a third".into(), true);
+        assert!(a.made_again(7, then).unwrap().contains("made again under it"));
+        assert_eq!(a.made_again(9, a.made(9)), None, "one this never saw made");
+    }
+
+    #[test]
+    fn an_image_let_go_of_before_what_a_recorder_holds_is_named_in_error() {
+        let mut a = Attachments::default();
+        a.image_made(1, "a target".into(), false);
+        assert_eq!(a.unheld(1, 5), None, "still the cache's");
+        a.let_go.insert(1, (5, "then".into()));
+        assert_eq!(a.unheld(1, 4), None, "looked up before it was buried, and held since");
+        assert!(a.unheld(1, 5).unwrap().contains("a target, let go of then"));
+        assert!(a.unheld(1, 9).is_some());
+        a.image_made(1, "another".into(), false);
+        assert_eq!(a.unheld(1, 9), None, "the handle made again");
+    }
 
     fn barrier(l: &mut List, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, to: vk::AccessFlags) {
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(to);

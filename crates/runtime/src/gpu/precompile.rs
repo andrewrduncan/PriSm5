@@ -730,6 +730,11 @@ fn init_graphics_prebuild_profile() -> Result<(), String> {
 #[cfg(all(unix, gpu_vulkan))]
 pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
+    use super::hal::gfx_replay::Replay;
+
+    const REPAIR_ATTEMPTS: usize = 8;
+    const REPAIR_ADMISSION: std::time::Duration = std::time::Duration::from_secs(10);
+    let missing_only = std::env::var("DS_GFX_PREBUILD_INCREMENTAL").as_deref() == Ok("1");
 
     super::pcache::background_process();
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
@@ -741,50 +746,93 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
     }
 
     let began = std::time::Instant::now();
+    let first = if missing_only { replay_set.repair_start() } else { 0 };
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
+    let requested = if missing_only { 1 } else { requested };
     let workers = bounded_translation_workers(requested).min(graphics.len());
     crate::info!("graphics prebuild: {} live graphics captures on {workers} workers", graphics.len());
     let next = AtomicUsize::new(0);
+    let existing = AtomicUsize::new(0);
     let succeeded = AtomicUsize::new(0);
     let quarantined = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let stopped = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                if stopped.lock().is_some() {
-                    break;
-                }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = graphics.get(i) else { break };
-                match super::hal::gfx_replay::replay(path) {
-                    Ok(true) => { succeeded.fetch_add(1, Ordering::Relaxed); }
-                    Ok(false) => { quarantined.fetch_add(1, Ordering::Relaxed); }
-                    Err(e) => {
-                        if e.contains("DEVICE_LOST") {
-                            stopped.lock().get_or_insert_with(|| e.clone());
+            scope.spawn(|| {
+                let mut attempts = 0;
+                let mut last_examined = None;
+                loop {
+                    if stopped.lock().is_some() {
+                        break;
+                    }
+                    if missing_only && (attempts >= REPAIR_ATTEMPTS || began.elapsed() >= REPAIR_ADMISSION) {
+                        if let Some(path) = last_examined
+                            && let Err(e) = replay_set.checkpoint_repair(path)
+                        {
+                            stopped.lock().get_or_insert_with(|| format!("repair checkpoint: {e}"));
                         }
-                        if failed.fetch_add(1, Ordering::Relaxed) < 12 {
-                            crate::warn!("graphics prebuild: {}: {e}", path.display());
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= graphics.len() { break; }
+                    let path = graphics[(first + i) % graphics.len()].as_path();
+                    last_examined = Some(path);
+                    let result = super::hal::gfx_replay::replay(path, missing_only, || {
+                        if missing_only {
+                            if let Err(e) = replay_set.checkpoint_repair(path) {
+                                let reason = format!("repair checkpoint: {e}");
+                                stopped.lock().get_or_insert_with(|| reason.clone());
+                                return Err(reason);
+                            }
+                            attempts += 1;
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(Replay::Stored) => { existing.fetch_add(1, Ordering::Relaxed); }
+                        Ok(Replay::Replayed) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                            if missing_only {
+                                crate::info!("graphics prebuild: persisted {}", path.file_name().unwrap_or_default().to_string_lossy());
+                                crate::log::flush();
+                            }
+                        }
+                        Ok(Replay::Quarantined) => { quarantined.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => {
+                            if e.contains("DEVICE_LOST") {
+                                stopped.lock().get_or_insert_with(|| e.clone());
+                            }
+                            if failed.fetch_add(1, Ordering::Relaxed) < 12 {
+                                crate::warn!("graphics prebuild: {}: {e}", path.display());
+                            }
                         }
                     }
-                }
-                if super::pcache::store_full() || super::pcache::store_unwritable() {
-                    stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    if super::pcache::store_full() || super::pcache::store_unwritable() {
+                        stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    }
                 }
             });
         }
     });
+    let existing = existing.into_inner();
     let succeeded = succeeded.into_inner();
     let failed = failed.into_inner();
     let quarantined = quarantined.into_inner();
     let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
-    crate::info!("graphics prebuild: {succeeded} created or replayed, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    crate::info!("graphics prebuild: {succeeded} created or replayed, {existing} existing, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
     if let Some(reason) = stopped.into_inner() {
         crate::error!("graphics prebuild stopped: {reason}");
         return Ok(2);
     }
-    Ok(i32::from(failed != 0 || quarantined != 0 || write_failures != 0))
+    let deferred = graphics.len().saturating_sub(next.into_inner());
+    if missing_only && deferred != 0 {
+        crate::info!("graphics prebuild: {deferred} records deferred until the next pass");
+    }
+    if failed != 0 || quarantined != 0 || write_failures != 0 {
+        return Ok(1);
+    }
+    Ok(if missing_only && deferred != 0 { 3 } else { 0 })
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
@@ -876,6 +924,40 @@ pub(crate) fn learned_compute() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>
 /// is made (`shaders::mark_batchable`).
 pub(crate) fn learned_unbatched_only(code_hash: u64) -> bool {
     learned(|m| m.get(&code_hash).is_some_and(|(_, v)| !v.is_empty() && v.iter().all(|s| !s.batched))) && code_of(code_hash).is_some()
+}
+
+/// A draw with a prebuilt pipeline no longer scans later dispatches while
+/// waiting. At the first streak we may therefore need to choose a form
+/// before a worker has activated an already stored batched pipeline.
+pub(crate) fn prefer_stored_batch(addr: u64, code_hash: u64) -> bool {
+    // Only predict from a single learned batched shape. With other shapes
+    // the address alone cannot tell us which resources the dispatch binds.
+    let Some(mut seen) = learned(|m| match m.get(&code_hash)?.1.as_slice() {
+        [s] if s.batched => Some(s.clone()),
+        _ => None,
+    }) else { return false };
+    let batched = seen.spec(addr, code_hash);
+    if !batched.batched {
+        return false;
+    }
+    let batched_key = super::shaders::key_for_spec(code_hash, &batched);
+    seen.batched = false;
+    // dispatch_variants puts the plain (non-measuring) dispatch first.
+    let variants = super::shaders::dispatch_variants(seen.spec(addr, code_hash));
+    let plain_key = super::shaders::key_for_spec(code_hash, &variants[0]);
+    prefer_batch(super::exec::compute_key_available(plain_key), super::exec::compute_key_stored(batched_key))
+}
+
+fn prefer_batch(plain_available: bool, batched_stored: bool) -> bool {
+    !plain_available && batched_stored
+}
+
+#[test]
+fn first_streak_prefers_only_a_stored_batch_without_a_plain_pipeline() {
+    assert!(!prefer_batch(false, false));
+    assert!(prefer_batch(false, true));
+    assert!(!prefer_batch(true, false));
+    assert!(!prefer_batch(true, true));
 }
 
 fn code_of(h: u64) -> Option<std::sync::Arc<Vec<u32>>> {
@@ -1213,7 +1295,9 @@ fn worker() {
                 live_done();
             }
             Some((_, Job::Code(h))) => run_code(h),
-            Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
+            Some((r, Job::Gfx(i))) => {
+                run_gfx(i, r & STARTUP == 0);
+            }
         }
         lower();
     }
@@ -1294,10 +1378,17 @@ fn classify(addr: u64) {
     }
 }
 
+/// Only a non-indexed point list can select a mesh stage in draw_inner.
+/// Legacy recipes lack the index flag and GS registers, so keep the guard
+/// for points and unknown classes. Lines and triangles always use a VS.
+fn ambiguous_mesh_recipe(class: u8, makes_primitives: impl FnOnce() -> bool) -> bool {
+    !matches!(class, 1 | 2) && makes_primitives()
+}
+
 /// Makes the learned graphics pipeline `i` from the programs of the
-/// objects created for its stages.
-fn run_gfx(i: usize, keep_ok: bool) {
-    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+/// objects created for its stages. Returns whether this recipe was made or found.
+fn run_gfx(i: usize, keep_ok: bool) -> bool {
+    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return false };
     let (vs_addr, ps_addr) = {
         let m = HASH_ADDR.lock();
         let m = m.as_ref();
@@ -1313,18 +1404,14 @@ fn run_gfx(i: usize, keep_ok: bool) {
     };
     let t = std::time::Instant::now();
     let live = LIVE_ONLY.load(Ordering::Relaxed);
-    // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
-    // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
-    // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
-    // vertex program of GTA VI is such a shader (449 of 449 learned ones, 2026-12-20): the
-    // recipe is left out only where its pipeline would be compiled without knowing that one
-    // was used, not where the record of uses names the pipeline (`pipelines_ahead`) nor where
-    // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
-    // pipeline, before `learn_gfx` left them out, give a key no draw used.)
+    // Live replay already has evidence that this exact pipeline key was
+    // used. Translation-only jobs never create a pipeline.
     let mesh = !live
         && !TR_ONLY.load(Ordering::Relaxed)
         && crate::gpu::hal::caps().mesh_shader
-        && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
+        && ambiguous_mesh_recipe(r.state.topology_class, || {
+            code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)))
+        });
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
             return Ok(None);
@@ -1389,14 +1476,17 @@ fn run_gfx(i: usize, keep_ok: bool) {
         Ok(Some(true)) => {
             GFX_DONE[0].fetch_add(1, Ordering::Relaxed);
             GFX_DONE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            true
         }
         Ok(Some(false)) => {
             GFX_DONE[2].fetch_add(1, Ordering::Relaxed);
+            true
         }
         Ok(None) | Err(_) => {
             if GFX_DONE[3].fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_default());
             }
+            false
         }
     }
 }
@@ -1436,9 +1526,8 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
 pub(crate) fn prepare_gfx(i: usize) -> bool {
-    let before = GFX_DONE[3].load(Ordering::Relaxed);
-    run_gfx(i, false);
-    GFX_DONE[3].load(Ordering::Relaxed) == before
+    // Other workers can increment GFX_DONE[3] during this job.
+    run_gfx(i, false)
 }
 
 /// Graphics pipelines made from objects: [created, their ns, present
@@ -1617,7 +1706,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
             None => {
-                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::gpu_lengths())));
+                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::GPU_LENGTHS)));
                 plans.len() - 1
             }
         };
@@ -1661,7 +1750,7 @@ fn run_code(h: u64) {
             let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
                 Some(k) => k,
                 None => {
-                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::gpu_lengths())));
+                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::GPU_LENGTHS)));
                     plans.len() - 1
                 }
             };
@@ -2170,10 +2259,11 @@ pub fn status() -> String {
     }
     let diffs: Vec<String> = DIFF_NAMES.iter().enumerate().filter(|(k, _)| s[DIFF + k] > 0).map(|(k, n)| format!("{n} {}", s[DIFF + k])).collect();
     let m: Vec<u64> = MODIFIER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let deferred = super::exec::DEFERRED_LOD_PRECOMPILES.load(Ordering::Relaxed);
     let d: Vec<u64> = DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let made = if super::tune::precompile() >= 2 {
         format!(
-            "; made from objects ({} of them done, {} waiting, {} guessed in a module's image): {} pipelines ({:.1} s), {} present already, {} objects with no spec to make, {} failed, {} raised for a waiting thread",
+            "; made from objects ({} of them done, {} waiting, {} guessed in a module's image): {} pipelines ({:.1} s), {} present already, {} objects with no spec to make, {} failed, {} raised for a waiting thread{deferred_note}",
             d[5],
             {
                 let q = QUEUE.lock();
@@ -2182,10 +2272,11 @@ pub fn status() -> String {
             MODULE_GUESSES.load(Ordering::Relaxed),
             d[0],
             d[1] as f64 / 1e9,
-            d[2],
+            d[2].saturating_sub(deferred),
             d[3],
             d[4],
-            BOOSTS.load(Ordering::Relaxed)
+            BOOSTS.load(Ordering::Relaxed),
+            deferred_note = if deferred == 0 { String::new() } else { format!("; {deferred} optional LOD precompiles deferred") }
         )
     } else {
         String::new()
@@ -2258,6 +2349,21 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_recipe_mesh_guard_follows_draw_topology() {
+        for class in [1, 2] {
+            assert!(!ambiguous_mesh_recipe(class, || panic!("non-point draws always select the vertex path")));
+        }
+        assert!(ambiguous_mesh_recipe(0, || true));
+        assert!(!ambiguous_mesh_recipe(0, || false));
+        assert!(ambiguous_mesh_recipe(u8::MAX, || true));
+    }
+
+    #[test]
+    fn missing_graphics_recipe_is_not_prepared() {
+        assert!(!prepare_gfx(usize::MAX));
+    }
 
     /// A code record as `keep_code` appends it.
     fn code_record(words: &[u32]) -> Vec<u8> {

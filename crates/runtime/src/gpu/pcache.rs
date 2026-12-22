@@ -578,6 +578,55 @@ pub(super) fn lock_prebuild_key(key: u64) -> parking_lot::MutexGuard<'static, ()
     LOCKS[(key % LOCKS.len() as u64) as usize].lock()
 }
 
+/// Look for exactly the recorded graphics identity without submitting any
+/// driver work. Ordinary live reuse still validates the binary and shared data.
+#[cfg(unix)]
+pub(super) fn exact_graphics_prebuild_entry(key: u64, fp: u64) -> Result<bool, String> {
+    let Some(driver) = ctx().pbin.as_ref() else {
+        return Err("incremental graphics prebuild requires Vulkan pipeline binaries".into());
+    };
+    let dir = BIN_DIR.get().ok_or("incremental graphics prebuild store is not open")?;
+    exact_graphics_binary(dir, &driver.global, key, fp)
+}
+
+#[cfg(unix)]
+fn exact_graphics_binary(dir: &Path, global: &[u8], key: u64, fp: u64) -> Result<bool, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_PROBE: u64 = 8 << 20;
+    for (primary, name) in [(true, format!("g{key:016x}.pb")), (false, variant_name('g', key, fp))] {
+        let path = dir.join(name);
+        let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > MAX_PROBE {
+            return Err(format!("{} exceeds the incremental binary read budget", path.display()));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_PROBE {
+            return Err(format!("{} grew beyond the incremental binary read budget", path.display()));
+        }
+        if let Some(parts) = decode_pb(&bytes, global, fp) {
+            return Ok(parts.iter().all(|part| match part {
+                super::vk::pbin::Part::Own(_, data) => !data.is_empty(),
+                super::vk::pbin::Part::Shared(key, hash) => dir.join(shared_name(global, key, *hash))
+                    .metadata().is_ok_and(|info| info.is_file() && info.len() > 8),
+            }));
+        }
+        // The live lookup tries a variant only when the primary is absent or
+        // is a compatible-driver binary for another fingerprint.
+        if primary && pb_rejection(&bytes, global, fp) != "other_code_or_contract" {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 /// Removes the files (extension `ext`) used longest ago while the directory
 /// is over `budget`.
 fn prune(dir: &Path, ext: &str, budget: u64) {
@@ -2070,6 +2119,41 @@ mod tests {
         assert_ne!(v, format!("c{:016x}.pb", 0x5621aff4786e5be5u64));
         // (`write_file`'s temporary name keeps the variant apart from the key's own.)
         assert!(p.with_extension("1-2.tmp").to_string_lossy().starts_with("c5621aff4786e5be5.511f94b333b57ffd."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_graphics_uses_the_live_primary_and_variant_rules() {
+        let dir = std::env::temp_dir().join(format!("prism5-gfx-incremental-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let global = [3; 36];
+        let key = 1;
+        let target = 2;
+        let primary = dir.join(format!("g{key:016x}.pb"));
+        let variant = dir.join(variant_name('g', key, target));
+        let parts = [(vec![3; 8], vec![4; 32])];
+        let old = encode_pb_with(&global, 42, &parts, |_, _| true).unwrap();
+        let exact = encode_pb_with(&global, target, &parts, |_, _| true).unwrap();
+        let present = || exact_graphics_binary(&dir, &global, key, target).unwrap();
+
+        std::fs::write(&primary, old).unwrap();
+        assert!(!present(), "a different fingerprint at the draw key is missing");
+        std::fs::write(&variant, &exact).unwrap();
+        assert!(present(), "the live fallback can consume the exact variant");
+        std::fs::write(&primary, b"corrupt").unwrap();
+        assert!(!present(), "the corrupt primary masks the variant in live lookup");
+        std::fs::remove_file(&primary).unwrap();
+        assert!(present(), "a missing primary allows the exact variant");
+
+        let shared_key = vec![7; 8];
+        let shared_bytes = vec![9; SHARED_MIN];
+        let shared = dir.join(shared_name(&global, &shared_key, Some(fnv64(&shared_bytes))));
+        let encoded = encode_pb_with(&global, target, &[(shared_key, shared_bytes.clone())], |_, _| true).unwrap();
+        std::fs::write(&primary, encoded).unwrap();
+        assert!(!present(), "an exact primary needs its shared data on disk");
+        assert!(store_shared_at(&shared, &shared_bytes));
+        assert!(present());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

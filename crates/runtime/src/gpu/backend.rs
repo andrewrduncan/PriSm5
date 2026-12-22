@@ -4,7 +4,7 @@
 use gpu_backend::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
-use parking_lot::{Mutex, RwLock as RecorderLock, RwLockReadGuard};
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -13,20 +13,14 @@ use super::{dmempool, exec, present};
 pub(super) mod immediate;
 #[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(crate) mod metal;
-mod raw_writes;
-#[cfg(target_os = "linux")]
-pub(crate) mod composite;
 #[cfg(target_os = "linux")]
 pub(crate) mod native;
+#[cfg(target_os = "linux")]
+pub(crate) mod removed;
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
 pub use super::exec::Exec as VulkanQueue;
-
-/// Publish a raw reservation between complete work-list recordings. Native
-/// callers acquire the reservation before taking guest mapping exclusion:
-/// a recorder can itself need the mapping lock while it records.
-static RAW_RECORDERS: RecorderLock<()> = RecorderLock::new(());
 
 pub struct VulkanBackend {
     caps: OnceLock<Caps>,
@@ -37,20 +31,6 @@ pub struct VulkanBackend {
 impl VulkanBackend {
     const fn new() -> Self {
         Self { caps: OnceLock::new(), sink: RwLock::new(None), queues: OnceLock::new() }
-    }
-
-    fn recording_guard(&self, q: QueueId, ranges: Option<&[(u64, u64)]>, kind: raw_writes::WaitKind) -> Result<Option<RwLockReadGuard<'static, ()>>, ()> {
-        if !native() { return Ok(None); }
-        loop {
-            let guard = RAW_RECORDERS.read();
-            let pending = raw_writes::pending(ranges);
-            if pending.tickets().is_empty() { return Ok(Some(guard)); }
-            drop(guard);
-            // A recorder must submit its earlier work before deferring,
-            // without holding its own lock or the raw publication guard.
-            self.queue(q).lock().flush_work_queue();
-            if !raw_writes::wait_recording(&pending, kind) { return Err(()); }
-        }
     }
 
     fn queue(&self, id: QueueId) -> Arc<Mutex<super::cp::Cp>> {
@@ -103,47 +83,46 @@ macro_rules! on_backend {
 }
 pub(crate) use on_backend;
 
+/// `on_backend!` for the memory manager's notifications about copies, imports and held writes, and
+/// for the runtime's other notifications whose work is in the shared code.
+/// (The `metal-native` build answers them from the shared trackers whatever is installed, as it
+/// always has.)
+macro_rules! on_memory {
+    ($b:ident => $e:expr) => {{
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
+        {
+            let $b = $crate::gpu::backend::vulkan();
+            $e
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
+        {
+            $crate::gpu::backend::on_backend!($b => $e)
+        }
+    }};
+}
+pub(crate) use on_memory;
+
+/// `Backend::write_fault` of the process's backend, for the fault handlers.
+pub(crate) fn write_fault(address: u64) -> bool { on_memory!(b => b.write_fault(address)) }
+
+/// `Backend::written_near` of the process's backend, for the crash reports.
+pub(crate) fn written_near(address: u64) -> Option<String> { on_memory!(b => b.written_near(address)) }
+
+/// `Backend::cpu_waits` of the process's backend, for the kernel's waits.
+pub(crate) fn cpu_waits(call: &'static str, equeue: Option<u64>) { on_memory!(b => b.cpu_waits(call, equeue)) }
+
+/// `Backend::render_size_left` of the process's backend.
+pub(crate) fn render_size_left(width: u32, height: u32) { on_memory!(b => b.render_size_left(width, height)) }
+
+/// `Backend::flipped` of the process's backend.
+pub(crate) fn flipped() { on_memory!(b => b.flipped()) }
+
+/// `Backend::streamed` of the process's backend.
+pub(crate) fn streamed(start: u64, size: u64) { on_memory!(b => b.streamed(GuestRange { start, size })) }
+
 /// Whether the native backend runs this process.
 pub fn native() -> bool {
     ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
-}
-
-/// Publish a shader registration between native raw-write reservations, and
-/// wait for any already-reserved overlapping write before the program can be cached.
-pub(crate) fn register_shader_code(base: u64, size: u64, register: impl FnOnce()) -> bool {
-    if native() {
-        loop {
-            let recording = RAW_RECORDERS.read();
-            let pending = raw_writes::pending(Some(&[(base, size)]));
-            if pending.tickets().is_empty() {
-                register();
-                return true;
-            }
-            drop(recording);
-            if !raw_writes::wait_recording(&pending, raw_writes::WaitKind::ShaderRegistration) {
-                return false;
-            }
-        }
-    }
-    register();
-    true
-}
-
-/// Pending raw writes cannot use Vulkan's cached mirrors. The recorder
-/// barrier must have resolved them before a resource is bound.
-pub(in crate::gpu) fn pending_raw_write(base: u64, size: u64) -> bool {
-    raw_writes::overlaps(base, size)
-}
-
-/// Raw-access registrations include reads, unlike raw cache invalidation.
-pub(crate) fn raw_mapping_tickets_active() -> bool { raw_writes::mapping_active() }
-
-pub(crate) fn pending_raw_mapping_tickets(base: u64, size: u64) -> TicketSet {
-    raw_writes::mapping_pending(base, size)
-}
-
-pub(crate) fn raw_mapping_ticket_ranges(ticket: Ticket) -> Vec<(u64, u64)> {
-    raw_writes::mapping_ranges(ticket)
 }
 
 /// Makes `b` the process's backend, once.
@@ -155,6 +134,14 @@ pub(crate) fn install(b: &'static dyn Backend) {
 }
 
 impl Backend for VulkanBackend {
+    fn gdeflate_decoder(&self) -> Option<GDeflateDecode> {
+        #[cfg(gpu_vulkan)]
+        if super::vk::gdeflate::enabled() {
+            return Some(super::vk::gdeflate::decode);
+        }
+        None
+    }
+
     fn caps(&self) -> &Caps {
         static UNOPENED: OnceLock<Caps> = OnceLock::new();
         #[cfg(gpu_metal)]
@@ -203,38 +190,56 @@ impl Backend for VulkanBackend {
         super::fe2::host_write_end(range.start, range.size);
     }
 
-    fn reserve_gpu_writes(&self, q: QueueId, ranges: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> {
-        if !native() || !super::front::on() || q.0 >= 0x7fff_ffff { return None; }
-        let mut writes = super::ranges::Ranges::new();
-        for r in ranges {
-            if r.size != 0 && !super::cp::valid(r.start, r.size) { return None; }
-            writes.insert(r.start, r.size);
-        }
-        if writes.is_empty() { return None; }
-        let _parked = RAW_RECORDERS.write();
-        Some(raw_writes::reserve(q, writes))
+    fn remapped(&self, range: GuestRange, kind: RemapKind) {
+        use super::track;
+        track::remapped(range.start, range.size, match kind {
+            RemapKind::Commit => track::REMAP_COMMIT,
+            RemapKind::Decommit => track::REMAP_DECOMMIT,
+            RemapKind::Protect => track::REMAP_PROTECT,
+        });
     }
 
-    fn reserve_gpu_access(&self, q: QueueId, ranges: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> {
-        if !native() || !super::front::on() || q.0 >= 0x7fff_ffff { return None; }
-        let mut writes = super::ranges::Ranges::new();
-        for r in ranges {
-            if r.size != 0 && !super::cp::valid(r.start, r.size) { return None; }
-            writes.insert(r.start, r.size);
-        }
-        let _parked = RAW_RECORDERS.write();
-        Some(raw_writes::reserve_access(q, writes))
+    fn remap_settled(&self, range: GuestRange) {
+        // (Front end 4's held pages there: their pending words died with the mapping; marks and
+        // held bits cleared.)
+        super::fe2::c4_forgotten(range.start, range.size);
+        super::fe2::hash_clear_range(range.start, range.size);
     }
 
-    fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
-        if ranges.iter().all(|r| r.size == 0) { return by.clone(); }
-        let &[physical] = by.tickets() else { panic!("raw write notification requires one native segment ticket"); };
-        // A mixed caller should reserve before submit, so this direct form
-        // requires external exclusion of readers until publication.
-        self.reserve_gpu_writes(physical.queue, ranges)
-            .expect("native raw writes require a valid mixed work-list segment")
-            .gpu_wrote(source, by)
+    fn write_protected(&self, address: u64) { super::fe2::adopt_armed(address); }
+
+    fn flipped(&self) {
+        // The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26.
+        super::upscale::free_retired();
     }
+
+    fn render_size_left(&self, width: u32, height: u32) { super::images::note_left_size(width, height); }
+
+    fn cpu_waits(&self, call: &'static str, equeue: Option<u64>) { super::labelhold::cpu_sync(call, equeue); }
+
+    fn streamed(&self, range: GuestRange) { super::images::stream_chunk_done(range.start, range.size); }
+
+    fn imports(&self, range: GuestRange) -> bool { super::imports_may_cover(range.start, range.size) }
+
+    fn reusing(&self, range: GuestRange, backing: Backing, offset: u64) {
+        dmempool::mapped_over_gpu_writes(range.start, range.size, backing == Backing::Direct, offset);
+    }
+
+    fn unmapped(&self, range: GuestRange) { dmempool::unmapped(range.start, range.start + range.size); }
+
+    fn before_host_access(&self, range: GuestRange) { super::resident::release_range(range.start, range.size); }
+
+    fn release_held(&self, range: GuestRange) { super::fe2::c4_release_sync(range.start, range.size, false); }
+
+    fn drop_held(&self, range: GuestRange) { super::fe2::c4_drop_sync(range.start, range.size); }
+
+    fn unprotect_for_host(&self, range: GuestRange) { super::resident::disarm_for_host(range.start, range.size); }
+
+    fn write_fault(&self, address: u64) -> bool { super::track::on_write_fault(address) }
+
+    fn written_near(&self, address: u64) -> Option<String> { super::resident::writeback_history(address) }
+
+    fn host_wrote_pages(&self, pages: &[u64]) { super::zk::cpu_written(pages); }
 
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
         self.queue(q).lock().begin_work_submission(index, submitted_at);
@@ -242,58 +247,22 @@ impl Backend for VulkanBackend {
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
         let sink = self.sink.read().unwrap().clone().expect("work-list submission requires a completion sink");
-        // Vulkan may cache resources whose access set is not known from the
-        // WorkList alone. Wait before any lookup, with the recorder flushed
-        // and its lock released (ARCH-SPEC §15 F14/F18).
-        let ranges = if raw_writes::any_pending() { raw_writes::list_ranges(&list) } else { None };
-        let kind = if ranges.is_some() { raw_writes::WaitKind::KnownList } else { raw_writes::WaitKind::UnresolvedList };
-        let Ok(_recording) = self.recording_guard(q, ranges.as_deref(), kind) else {
-            // Device loss or shutdown: discard without signalling completion
-            // items, whose writes did not run (CompletionSink contract).
-            return Ticket { queue: q, seq: exec::completed_seq() };
-        };
         let seq = self.queue(q).lock().execute_work_list(q, list, &sink);
         Ticket { queue: q, seq }
     }
 
     fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool {
-        let recording = native().then(|| RAW_RECORDERS.read());
-        if cond.at.compares_memory() {
-            let size = if cond.at.wide { 8 } else { 4 };
-            if !raw_writes::pending(Some(&[(cond.at.address, size)])).tickets().is_empty() {
-                drop(recording);
-                raw_writes::defer_label();
-                self.queue(q).lock().flush_work_queue();
-                return false;
-            }
-        }
         self.queue(q).lock().work_wait_satisfied(cond)
     }
 
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
-        let mut tickets = raw_writes::pending(Some(&[(range.start, range.size)]));
-        if let Some(seq) = exec::pending_writes(range.start, range.size) {
-            tickets.insert(Ticket::global(seq));
-        }
-        (!tickets.tickets().is_empty()).then_some(tickets)
+        let mut tickets = TicketSet::default();
+        tickets.insert(Ticket::global(exec::pending_writes(range.start, range.size)?));
+        Some(tickets)
     }
 
     fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
         if range.size == 0 || !super::cp::valid(range.start, range.size) { return; }
-        let ranges = [(range.start, range.size)];
-        let kind = if raw_writes::any_pending() && super::homes::any_stale(&ranges) {
-            raw_writes::WaitKind::HomeWriteback
-        } else {
-            raw_writes::WaitKind::MakeCurrent
-        };
-        let Ok(_recording) = self.recording_guard(q, Some(&ranges), kind) else { return; };
-        // In mixed mode guest memory, not a Vulkan mirror, is the native
-        // segment's address space. Release held dirty words before native
-        // reads or partial stores, including FE4 and resident mirrors.
-        if native() {
-            super::fe2::c4_release_reads(&[(range.start, range.size)]);
-            super::resident::release_range(range.start, range.size);
-        }
         // (As `Cp::before_fetch`: no home is made over pages that hold commands.)
         if commands { super::homes::note_cp_code(range.start, range.size); }
         if super::homes::any_stale(&[(range.start, range.size)]) {
@@ -302,12 +271,10 @@ impl Backend for VulkanBackend {
     }
 
     fn done(&self, t: Ticket) -> bool {
-        if t.queue.is_raw_receipt() { return raw_writes::done(t); }
         exec::completed_seq() >= t.seq || exec::DEVICE_LOST.load(Ordering::Acquire)
     }
 
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
-        if t.queue.is_raw_receipt() { return raw_writes::wait(t, timeout); }
         if exec::DEVICE_LOST.load(Ordering::Acquire) { return WaitResult::Failed; }
         let done = exec::wait_done_for(t.seq, timeout);
         if exec::DEVICE_LOST.load(Ordering::Acquire) { WaitResult::Failed }
@@ -335,6 +302,5 @@ impl Backend for VulkanBackend {
 
     fn status(&self, out: &mut String) {
         out.push_str(&exec::status());
-        raw_writes::status(out);
     }
 }

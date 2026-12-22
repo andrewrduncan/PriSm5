@@ -371,6 +371,17 @@ sysv! {
         crate::info!("scePadOpen user {user} type {kind} index {index} -> 1 (a controller {}; keyboard via window)", if crate::input::xinput_state().is_some() { "connected" } else { "not connected yet" });
         1
     }
+    /// Special controllers (wheels, sticks): none is connected.
+    fn scePadOpenExt(user: i32, kind: i32, index: i32, param: *const u8) -> i32 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("scePadOpenExt user {user} type {kind} index {index}: no special controller connected");
+        }
+        0x80920007u32 as i32 // DEVICE_NOT_CONNECTED
+    }
+    fn scePadGetExtControllerInformation(h: i32, info: *mut u8) -> i32 {
+        0x80920003u32 as i32 // INVALID_HANDLE: OpenExt never gives one
+    }
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
         if h != 1 || data.is_null() { return 0x80920003u32 as i32; }
         note_pad_buffer(data, "scePadReadState");
@@ -481,6 +492,7 @@ fixed! {
     sceAudioInClose => 0x8026_0007u32,
     sceAudioInInput => 0x8026_0007u32,
     sceVoiceInit => 0,
+    sceVoiceInitHQ => 0,
     sceVoiceEnd => 0,
     sceVoiceStart => 0,
     sceVoiceStop => 0,
@@ -491,6 +503,10 @@ fixed! {
     sceVoiceGetPortInfo => 0x8082_0001u32,
     sceVoiceReadFromOPort => 0x8082_0001u32,
     sceVoiceWriteToIPort => 0x8082_0001u32,
+    sceVoiceGetPortAttr => 0x8082_0001u32,
+    sceVoiceSetVolume => 0x8082_0001u32,
+    // (Unnamed; NBA 2K27 calls it for a port.)
+    ds_voice_port_call => 0x8082_0001u32,
 }
 
 pub fn register(r: &mut Registry) {
@@ -498,7 +514,7 @@ pub fn register(r: &mut Registry) {
         sceAudioOutInit, sceAudioOutOpen, sceAudioOutClose, sceAudioOutOutput, sceAudioOutSetVolume, sceAudioOutGetPortState,
     ]);
     reg!(r, "libScePad", [
-        scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
+        scePadInit, scePadOpen, scePadOpenExt, scePadGetExtControllerInformation, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
         scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadGetTriggerEffectState, scePadSetMotionSensorState,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
         scePadSetVibrationMode, scePadIsRemoteController, scePadDeviceClassGetExtendedInformation, scePadDeviceClassParseData, scePadResetLightBar,
@@ -508,8 +524,9 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceVoice", [
         sceVoiceInit, sceVoiceEnd, sceVoiceStart, sceVoiceStop, sceVoiceCreatePort, sceVoiceDeletePort,
         sceVoiceConnectIPortToOPort, sceVoiceDisconnectIPortFromOPort, sceVoiceGetPortInfo, sceVoiceReadFromOPort,
-        sceVoiceWriteToIPort,
+        sceVoiceWriteToIPort, sceVoiceInitHQ, sceVoiceGetPortAttr, sceVoiceSetVolume,
     ]);
+    r.func_nid("libSceVoice", "udAxvCePkUs", "udAxvCePkUs (unnamed: a port call)", ds_voice_port_call as *const () as u64);
 }
 
 #[cfg(test)]

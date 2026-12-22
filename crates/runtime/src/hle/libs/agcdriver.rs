@@ -70,11 +70,6 @@ pub fn eop_goes_to(source: u32, eq: u64) -> bool {
     list.iter().any(|&(q, id, _)| q == eq && (!routed || id as u32 == source))
 }
 
-/// Name of the registered resource containing `addr`, if any (diagnostics).
-pub fn resource_at(addr: u64) -> Option<Resource> {
-    RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()
-}
-
 sysv! {
     fn sceAgcDriverGetResourceRegistrationMaxNameLength() -> u32 { MAX_NAME }
     fn sceAgcDriverQueryResourceRegistrationUserMemoryRequirements(size: *mut u64) -> i32 {

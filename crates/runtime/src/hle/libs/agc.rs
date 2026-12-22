@@ -14,6 +14,7 @@
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use parking_lot::Mutex;
+use std::sync::atomic::Ordering;
 
 /// AGC CommandBuffer (title-owned): {bottom, top, cursor_up, cursor_down,
 /// grow_callback, user_data, reserved_dw}.
@@ -27,30 +28,72 @@ pub mod cb {
     pub const RESERVED_DW: u64 = 0x30;
 }
 
+/// Eight bytes at a dword boundary: one access where the host allows it, valid for a buffer that
+/// is not aligned to 8.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Qword(u64);
+
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const u64) }
+    unsafe { std::ptr::read_volatile(a as *const Qword).0 }
 }
 unsafe fn rd32(a: u64) -> u32 {
     unsafe { std::ptr::read_volatile(a as *const u32) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(a as *mut Qword, Qword(v)) }
 }
 
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
 /// title's grow callback when needed) and returns their address, or 0.
+/// The cursor moves in one atomic step: threads that append to one buffer at a time get places
+/// of their own (Ghost of Yōtei's main thread and a worker do). No lock, since the callback is
+/// the title's code and may append to the buffer or wait for a thread that does.
 pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
     unsafe {
+        // (An atomic access needs 8-byte alignment on every host. A CommandBuffer holds pointers and
+        // has it; one that does not is moved in two steps, as one thread at a time needs no more.)
+        let at = buf + cb::CURSOR_UP;
+        let cursor = (at % 8 == 0).then(|| std::sync::atomic::AtomicU64::from_ptr(at as *mut u64));
         let avail = |b: u64| -> u64 {
             let up = rd64(b + cb::CURSOR_UP) as i64;
             let down = rd64(b + cb::CURSOR_DOWN) as i64;
             let a = ((down - up) >> 2) as u64;
             a.saturating_sub(rd32(b + cb::RESERVED_DW) as u64)
         };
-        if (n as u64) > avail(buf) {
+        // (Asked again when another thread took the room it made.)
+        let mut asked = 0;
+        loop {
+            // (Read before the room is: a cursor moved since fails the exchange.)
+            let p = cursor.map_or_else(|| rd64(at), |c| c.load(Ordering::Acquire));
+            if (n as u64) <= avail(buf) {
+                let next = p + n as u64 * 4;
+                let moved = match cursor {
+                    Some(c) => c.compare_exchange(p, next, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
+                    None => {
+                        wr64(at, next);
+                        true
+                    }
+                };
+                if moved {
+                    nearly_full(buf);
+                    return p;
+                }
+                // (Another thread's packet took the place between the two reads.)
+                static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let met = MET.fetch_add(1, Ordering::Relaxed) + 1;
+                if met.is_power_of_two() {
+                    crate::info!("agc: threads met while appending to one command buffer ({buf:#x}): {met} times so far");
+                }
+                continue;
+            }
+            if asked == 4 {
+                crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
+                return 0;
+            }
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);
@@ -59,15 +102,12 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             out_of_space_census(buf, n, &format!("out of space for {n} dwords"));
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
-            if !ok || (n as u64) > avail(buf) {
+            if !ok {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
                 return 0;
             }
+            asked += 1;
         }
-        let p = rd64(buf + cb::CURSOR_UP);
-        wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
-        nearly_full(buf);
-        p
     }
 }
 
@@ -104,7 +144,7 @@ fn out_of_space_census(buf: u64, n: u32, why: &str) {
     let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     let mut a = bottom;
     let mut bad = 0u64;
-    while a + 4 <= up && crate::gpu::cp::guest_readable(a, 4) {
+    while a + 4 <= up && crate::mem::guest_readable(a, 4) {
         let h = unsafe { rd32(a) };
         let size = if h >> 30 == 3 { ((h >> 16) & 0x3FFF) as u64 + 2 } else { 1 };
         let key = if h >> 30 != 3 {
@@ -147,28 +187,18 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 // ---------------------------------------------------------------------------
 // Register defaults
 
-/// ShaderRegister offset convention: dword index within the register's
-/// space (context 0x28000, SH 0xB000, uconfig 0x30000).
-pub fn reg_index(addr: u32) -> u32 {
-    match addr {
-        0x28000..=0x2FFFF => (addr - 0x28000) / 4,
-        0xB000..=0xBFFF => (addr - 0xB000) / 4,
-        0x30000..=0x3FFFF => (addr - 0x30000) / 4,
-        _ => addr / 4,
-    }
-}
-
 /// Builds a RegisterDefaults structure in guest memory mirroring the system
 /// library's shape: {tbl0..tbl3: ShaderRegister**, u32 counts[4],
 /// types: {u32 id, u32 loc, u32 0}*, u32 count}, loc = (pointer index << 2) | table
 /// plus run-shape bits (served verbatim).
 /// Pointer slots without a known entry are NULL (the title treats them as absent).
-fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
+fn build_defaults(defs: &[super::agc_defaults::Def], version: u32, what: &str) -> u64 {
+    let defs: Vec<&super::agc_defaults::Def> = defs.iter().map(|d| d.for_version(version)).collect();
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
         std::ptr::write_bytes(s as *mut u8, 0, 0x40);
         for table in 0..4u32 {
-            let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
+            let ds: Vec<&super::agc_defaults::Def> = defs.iter().copied().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
             if slots == 0 {
                 continue;
@@ -287,6 +317,14 @@ unsafe fn relocate(field: u64) {
             wr64(field, field.wrapping_add(v));
         }
     }
+}
+
+/// The code address of a shader object created before (a title may create one again from the
+/// same header, WWE 2K26): its pointers are addresses already and its program address holds
+/// that code's. None: a header as the title's file has it, its pointers small distances.
+unsafe fn created_code(h: u64) -> Option<u64> {
+    let (code, regs) = unsafe { (rd64(h + shader::CODE), rd64(h + shader::SH_REGS)) };
+    (code != 0 && (1 << 32..1 << 47).contains(&regs)).then_some(code)
 }
 
 const ERR_INVALID_SHADER_PROGRAM: i32 = 0x8A6C_0005u32 as i32;
@@ -439,12 +477,12 @@ sysv! {
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, &format!("public (v{version})")); }
+        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, version, &format!("public (v{version})")); }
         g.0
     }
     fn sceAgcGetRegisterDefaults2Internal(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, &format!("internal (v{version})")); }
+        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, version, &format!("internal (v{version})")); }
         g.1
     }
     /// Base PS5 (see sceKernelIsTrinityMode).
@@ -465,13 +503,16 @@ sysv! {
             crate::error!("agc: shader code {code:#x} is not 256-byte aligned");
             return ERR_INVALID_SHADER_PROGRAM;
         }
-        for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
-            relocate(h + f);
-        }
-        let ud = rd64(h + USER_DATA);
-        if ud != 0 {
-            relocate(ud + UD_DIRECT);
-            for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+        let before = created_code(h);
+        if before.is_none() {
+            for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
+                relocate(h + f);
+            }
+            let ud = rd64(h + USER_DATA);
+            if ud != 0 {
+                relocate(ud + UD_DIRECT);
+                for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+            }
         }
         wr64(h + CODE, code);
         let stage = *((h + TYPE) as *const u8);
@@ -484,7 +525,8 @@ sysv! {
                 if rd32(e) == lo_reg && i + 1 < n && rd32(e + 8) == lo_reg + 1 {
                     let lo = rd32(e + 4) as u64;
                     let hi = rd32(e + 12);
-                    let addr = code + ((lo << 8) | (((hi & 0xFF) as u64) << 40));
+                    // (The program's place in its code: from the last code's address when created before.)
+                    let addr = code.wrapping_add(((lo << 8) | (((hi & 0xFF) as u64) << 40)).wrapping_sub(before.unwrap_or(0)));
                     *((e + 4) as *mut u32) = (addr >> 8) as u32;
                     *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
@@ -507,13 +549,8 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
-                    let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
                     let instance_slot = instance_offset_slot_of(h, stage);
-                    if !crate::gpu::backend::register_shader_code(addr, extent, || {
-                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
-                    }) {
-                        return ERR_INVALID_SHADER_PROGRAM;
-                    }
+                    guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }
@@ -778,5 +815,92 @@ mod fuse_tests {
         assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6), 0x08B, 0x8B_0010]);
         // Two back halves are not a pair.
         assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::{alloc_dw, cb, rd32, rd64, sceAgcCreateShader, shader};
+
+    /// A shader created again from its header, at the same and at another code address, keeps
+    /// its pointers and has the program address of the code it is given.
+    #[test]
+    fn a_shader_is_created_again_from_its_header() {
+        // Header (0x60 bytes), then at 0x80 two SH registers: the pixel program's address pair,
+        // the program 0x100 into the code.
+        let mut mem = Box::new([0u64; 64]);
+        let h = mem.as_mut_ptr() as u64;
+        unsafe {
+            *(h as *mut u32) = shader::MAGIC;
+            *((h + 4) as *mut u32) = shader::VERSION;
+            *((h + shader::SH_REGS) as *mut u64) = 0x80 - shader::SH_REGS;
+            *((h + shader::TYPE) as *mut u8) = 1;
+            *((h + shader::NUM_SH) as *mut u8) = 2;
+            for (i, v) in [8u32, 1, 9, 0].into_iter().enumerate() {
+                *((h + 0x80 + 4 * i as u64) as *mut u32) = v;
+            }
+        }
+        let code = Box::new([0u64; 512]);
+        let first = (code.as_ptr() as u64).next_multiple_of(256);
+        for at in [first, first, first + 0x400, first] {
+            let mut out = 0u64;
+            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, at) }, 0);
+            let (lo, hi) = unsafe { (rd32(h + 0x84), rd32(h + 0x8C)) };
+            assert_eq!((lo as u64) << 8 | (hi as u64 & 0xFF) << 40, at + 0x100);
+            assert_eq!(unsafe { (out, rd64(h + shader::SH_REGS), rd64(h + shader::CODE)) }, (h, h + 0x80, at));
+        }
+    }
+
+    /// Threads that append to one command buffer get places of their own, one after another.
+    #[test]
+    fn a_misaligned_command_buffer_still_takes_packets() {
+        let mut room = [0u32; 16];
+        let base = room.as_mut_ptr() as u64;
+        let mut bytes = [0u64; 9];
+        let b = bytes.as_mut_ptr() as u64 + 4;
+        let put = |at: u64, v: u64| unsafe { ((b + at) as *mut u64).write_unaligned(v) };
+        put(cb::BOTTOM, base);
+        put(cb::TOP, base + 64);
+        put(cb::CURSOR_UP, base);
+        put(cb::CURSOR_DOWN, base + 64);
+        assert_eq!((alloc_dw(b, 3), alloc_dw(b, 5)), (base, base + 12));
+        assert_eq!(alloc_dw(b, 9), 0);
+    }
+
+    #[test]
+    fn threads_appending_to_one_buffer_share_no_place() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 4000;
+        let mut room = vec![0u32; (THREADS * EACH * 3) as usize];
+        let base = room.as_mut_ptr() as u64;
+        let mut buf = [0u64; 8];
+        buf[cb::BOTTOM as usize / 8] = base;
+        buf[cb::TOP as usize / 8] = base + 4 * room.len() as u64;
+        buf[cb::CURSOR_UP as usize / 8] = base;
+        buf[cb::CURSOR_DOWN as usize / 8] = base + 4 * room.len() as u64;
+        let b = buf.as_mut_ptr() as u64;
+        let start = std::sync::Barrier::new(THREADS as usize);
+        let mut places: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        (0..EACH).map(|i| 1 + (t + i) % 3).map(|n| (alloc_dw(b, n as u32), n)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        places.sort_unstable();
+        let mut at = base;
+        for (p, n) in places {
+            assert_eq!(p, at);
+            at += 4 * n;
+        }
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
+        // Full, with no callback to grow it: refused, the cursor stays.
+        assert_eq!(alloc_dw(b, room.len() as u32), 0);
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
     }
 }

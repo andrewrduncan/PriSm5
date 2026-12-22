@@ -169,6 +169,14 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
         }
     }
     unsafe { report_context(&mut line, g) };
+    // (The locals too: a checked read, so a trap in a frame at the stack's very top is safe.)
+    line.text(b"\n stack:");
+    let mut words = [0u64; 32];
+    let n = unsafe { crate::platform::sys::read_memory(g[crate::platform::sys::REG_RSP] as u64, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
+    for word in words.iter().take(n.max(0) as usize / 8) {
+        line.text(b" ");
+        line.hex(*word);
+    }
     line.text(b"\n");
     unsafe {
         line.write(libc::STDERR_FILENO);
@@ -416,7 +424,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             return;
         }
         if error & (2 | 16 | 32 | 64) == 2
-            && crate::gpu::resident::linux_write_fault(unsafe { (*info).si_addr() } as u64)
+            && crate::pagetrack::linux_write_fault(unsafe { (*info).si_addr() } as u64)
         {
             DIRECT.fetch_add(1, Ordering::Relaxed);
             RECOVERED.fetch_add(1, Ordering::Relaxed);
@@ -660,7 +668,7 @@ mod tests {
         use crate::gpu::resident as r;
         use crate::platform::os::*;
         crate::mem::reserve_guest_range().unwrap();
-        crate::gpu::resident::init_linux_faults();
+        crate::pagetrack::init_linux_faults();
         let _stack = super::SignalStack::new().unwrap();
         super::ensure_installed().unwrap();
         let a =
@@ -936,11 +944,11 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
 }
 fn answer(pointer: usize) {
     let r = unsafe { &*(pointer as *const Request) };
-    crate::gpu::resident::FAULT_RIP.with(|v| v.set(r.rip));
+    crate::pagetrack::FAULT_RIP.with(|v| v.set(r.rip));
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
-    let resident = crate::gpu::resident::on_fault(r.address, r.write);
-    let tracked = r.write && crate::gpu::track::on_write_fault(r.address);
+    let resident = crate::pagetrack::on_fault(r.address, r.write);
+    let tracked = r.write && crate::gpu::backend::write_fault(r.address);
     // (An armed page whose fault the handler could not answer during a remap.)
     let armed = !(split || resident || tracked) && crate::hosted::service_fault(r.address, r.write, r.rip);
     let tracked = tracked || armed;
@@ -1018,7 +1026,7 @@ fn start_service() -> std::io::Result<()> {
                     }
                 }
                 let address = unsafe { (*(pointer as *const Request)).address };
-                if crate::gpu::resident::fault_may_wait(address) {
+                if crate::pagetrack::fault_may_wait(address) {
                     if std::thread::Builder::new()
                         .name("linux-fault-readback".into())
                         .spawn(move || {

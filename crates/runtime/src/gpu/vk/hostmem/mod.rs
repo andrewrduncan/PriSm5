@@ -67,9 +67,9 @@ pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Impo
     c.import_host_pointer(ptr, size, usage)
 }
 
-/// Before freeing `mem`: true when it is a memory object other windows still share (the free
-/// is then only theirs to make).
-pub fn release_shared(mem: vk::DeviceMemory) -> bool {
+/// Before freeing `mem`: None when the caller frees it; else it stays (a memory object other windows
+/// share, or one kept for the next) and the caller frees the returned ones instead.
+pub fn release_shared(mem: vk::DeviceMemory) -> Option<Vec<vk::DeviceMemory>> {
     #[cfg(target_os = "linux")]
     {
         dmabuf::release_shared(mem)
@@ -77,7 +77,7 @@ pub fn release_shared(mem: vk::DeviceMemory) -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = mem;
-        false
+        None
     }
 }
 

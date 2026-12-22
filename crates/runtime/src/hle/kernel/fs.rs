@@ -624,27 +624,24 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
     read_archive_into_apr(path, a, node, buf, off, false)
 }
 
-/// The GPU decoder is only eligible for whole GDeflate blocks in large
-/// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
-fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
-    #[cfg(gpu_vulkan)]
-    if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
-        if let Archive::Zar(zar) = a {
-            return zar.has_gdeflate_blocks(node, off, len);
-        }
+/// Only large APR reads with whole GDeflate blocks can use an accelerator.
+fn archive_gpu_read(a: &Archive, node: u32, off: u64, len: usize) -> Option<(&dsconfig::zar::ZarArchive, gpu_backend::GDeflateDecode)> {
+    if len < 2 * 1024 * 1024 {
+        return None;
     }
-    let _ = (a, node, off, len);
-    false
+    use gpu_backend::Backend as _;
+    let decode = crate::gpu::backend::on_backend!(b => b.gdeflate_decoder())?;
+    match a {
+        Archive::Zar(zar) if zar.has_gdeflate_blocks(node, off, len) => Some((zar, decode)),
+        _ => None,
+    }
 }
 
 /// APR read into private, initialized host storage. Both read-ahead and
 /// direct GPU reads use this choice. The guest pages are untouched here.
 pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
-    #[cfg(gpu_vulkan)]
-    if archive_gpu_eligible(a, node, off, buf.len()) {
-        if let Archive::Zar(zar) = a {
-            return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));
-        }
+    if let Some((zar, decode)) = archive_gpu_read(a, node, off, buf.len()) {
+        return zar.read_at_with_gdeflate(node, off, buf, Some(&decode));
     }
     a.read_at(node, off, buf)
 }
@@ -653,7 +650,7 @@ pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -
 /// acquiring guest write guards: kernel-I/O retries must only retry the copy,
 /// never submit a second GPU batch. Limit scratch to one archive run.
 pub fn read_archive_into_apr(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64, apr: bool) -> std::io::Result<usize> {
-    if apr && archive_gpu_eligible(a, node, off, buf.len()) {
+    if apr && archive_gpu_read(a, node, off, buf.len()).is_some() {
         let size = buf.len().min(16 << 20);
         let mut staged = Vec::new();
         if staged.try_reserve_exact(size).is_ok() {
@@ -915,6 +912,11 @@ pub fn stat_path(path: &str, out: *mut Stat) -> i32 {
     }
 }
 
+/// Whether `fd` is an open file, folder or console stream.
+pub fn is_open(fd: i32) -> bool {
+    get_fd(fd).is_some()
+}
+
 pub fn fstat_fd(fd: i32, out: *mut Stat) -> i32 {
     let Some(f) = get_fd(fd) else { return sce(EBADF) };
     let st = match &f.kind {
@@ -1036,29 +1038,26 @@ pub fn truncate(path: &str, len: u64) -> i32 {
     }
 }
 
-/// `writev`/`pwritev`: each buffer of the `iovec` array written in turn (a short write ends it);
-/// the bytes written, or the kernel error.
-unsafe fn writev_fd(fd: i32, iov: *const [u64; 2], n: i32, off: Option<u64>) -> i64 {
-    let mut done = 0usize;
-    for i in 0..n.max(0) as usize {
-        let [base, len] = unsafe { *iov.add(i) };
+/// `writev`/`pwritev`: the buffers written in turn; the bytes written, or the error if none were.
+unsafe fn writev_fd(fd: i32, iov: *const [u64; 2], n: i32, off: Option<u64>) -> Result<usize, i32> {
+    if iov.is_null() || !(1..=1024).contains(&n) {
+        return Err(EINVAL);
+    }
+    let mut done = 0;
+    for &[base, len] in unsafe { std::slice::from_raw_parts(iov, n as usize) } {
         if len == 0 {
             continue;
         }
         let data = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
         match pwrite_fd(fd, data, off.map(|o| o + done as u64)) {
-            Ok(w) => {
-                done += w;
-                if w < len as usize {
-                    break;
-                }
-            }
-            Err(e) if done == 0 => return ret_len(Err(e)),
+            Ok(w) => done += w,
+            Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         }
     }
-    done as i64
+    Ok(done)
 }
+
 fn ret_len(r: Result<usize, i32>) -> i64 {
     match r {
         Ok(n) => n as i64,
@@ -1091,8 +1090,10 @@ sysv! {
     fn sceKernelPwrite(fd: i32, buf: *const u8, n: u64, off: i64) -> i64 {
         ret_len(pwrite_fd(fd, std::slice::from_raw_parts(buf, n as usize), Some(off as u64)))
     }
-    fn sceKernelWritev(fd: i32, iov: *const [u64; 2], n: i32) -> i64 { writev_fd(fd, iov, n, None) }
-    fn sceKernelPwritev(fd: i32, iov: *const [u64; 2], n: i32, off: i64) -> i64 { writev_fd(fd, iov, n, Some(off as u64)) }
+    fn sceKernelWritev(fd: i32, iov: *const [u64; 2], n: i32) -> i64 { ret_len(writev_fd(fd, iov, n, None)) }
+    fn sceKernelPwritev(fd: i32, iov: *const [u64; 2], n: i32, off: i64) -> i64 {
+        ret_len(if off < 0 { Err(EINVAL) } else { writev_fd(fd, iov, n, Some(off as u64)) })
+    }
     fn sceKernelLseek(fd: i32, off: i64, whence: i32) -> i64 { vfs_lseek(fd, off, whence) }
     fn sceKernelStat(path: *const u8, st: *mut Stat) -> i32 { stat_path(cstr(path), st) }
     fn sceKernelFstat(fd: i32, st: *mut Stat) -> i32 { fstat_fd(fd, st) }
@@ -1105,6 +1106,9 @@ sysv! {
     fn sceKernelFtruncate(fd: i32, len: i64) -> i32 { ftruncate(fd, len as u64) }
     fn sceKernelTruncate(path: *const u8, len: i64) -> i32 { truncate(cstr(path), len as u64) }
     fn sceKernelFsync(fd: i32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
+    fn sceKernelFdatasync(fd: i32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
+    /// Files here have no guest mode bits to change.
+    fn sceKernelFchmod(fd: i32, mode: u32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
     fn sceKernelCheckReachability(path: *const u8) -> i32 {
         if exists(cstr(path)) { 0 } else { sce(ENOENT) }
     }
@@ -1151,7 +1155,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelOpen, sceKernelClose, sceKernelRead, sceKernelWrite, sceKernelPread, sceKernelPwrite, sceKernelWritev, sceKernelPwritev, sceKernelLseek,
         sceKernelStat, sceKernelFstat, sceKernelMkdir, sceKernelRmdir, sceKernelUnlink, sceKernelRename,
-        sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync,
+        sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync, sceKernelFdatasync, sceKernelFchmod,
         sceKernelCheckReachability, _open, _close, _read, _write,
     ]);
     reg!(r, "libScePosix", [open, close, read, write, pread, pwrite, lseek, stat, fstat, flock, mkdir, rmdir, unlink, rename, getdents, fsync]);

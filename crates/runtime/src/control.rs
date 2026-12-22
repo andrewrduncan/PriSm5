@@ -433,7 +433,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // address (mask: all bits by default); logs old and new values.
                 let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
                 match (hex(parts.next()), hex(parts.next())) {
-                    (Some(a), Some(v)) if a % 8 == 0 && gpu::cp::guest_readable(a, 8) => {
+                    (Some(a), Some(v)) if a % 8 == 0 && crate::mem::guest_readable(a, 8) => {
                         let mask = hex(parts.next()).unwrap_or(u64::MAX);
                         let p = a as *mut u64;
                         let old = unsafe { p.read_volatile() };
@@ -734,7 +734,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                info!("status at flip {flip}:\n{}\n{}{}", crate::BUILT_FROM, thread_summary(), hle::libs::agc_cmd::emit_status());
                 Ok(())
             }
             "waits" => {
@@ -773,7 +773,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     (Some(a), Some(n)) if a % 4 == 0 && n % 4 == 0 && n > 0 && n <= 16 << 20 => {
                         if !gpu::fe2::in_span(a, n) || !gpu::resident::backed_now(a, n) {
                             Err(format!("{a:#x}+{n:#x} has no copy on the card"))
-                        } else if !gpu::cp::guest_readable(a, n) {
+                        } else if !crate::mem::guest_readable(a, n) {
                             Err(format!("{a:#x}+{n:#x} is not readable memory"))
                         } else if let Some(dir) = crate::run_dir() {
                             // (The title may unmap the range meanwhile, GTA VI's streamed memory:
@@ -785,7 +785,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                                 #[cfg(unix)]
                                 let ok = unsafe { crate::platform::sys::read_memory(a, v.as_mut_ptr() as _, v.len()) } == v.len() as isize;
                                 #[cfg(not(unix))]
-                                let ok = gpu::cp::guest_readable(a, n) && {
+                                let ok = crate::mem::guest_readable(a, n) && {
                                     unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), v.len()) };
                                     true
                                 };
@@ -981,7 +981,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let spec = parts.next().unwrap_or("");
                 let n = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(8).clamp(1, 0x100);
                 match debug_addr(spec) {
-                    Ok(a) if gpu::cp::guest_readable(a, n) || mem::os_readable(a, n) => {
+                    Ok(a) if crate::mem::guest_readable(a, n) || mem::os_readable(a, n) => {
                         let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
                         let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
                         info!("control: peek {spec} = {a:#x}: {}", hex.join(" "));
@@ -999,7 +999,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     (Some(a), Some(n)) if n > 0 && n <= 256 << 20 => {
                         // Guest memory GPU work may read, or any readable process
                         // memory (the title's heap objects live outside those ranges).
-                        if !gpu::cp::guest_readable(a, n) && !mem::os_readable(a, n) {
+                        if !crate::mem::guest_readable(a, n) && !mem::os_readable(a, n) {
                             Err(format!("{a:#x}+{n:#x} is not readable memory"))
                         } else if let Some(dir) = crate::run_dir() {
                             let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
@@ -1359,7 +1359,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     info!("{out}");
                 }
-                // (Shader memory: `DS_SPIRV_PACKED`, `DS_MSL_MAP_MIB`.)
+                // (Shader memory: packed SPIR-V, `DS_MSL_MAP_MIB`.)
                 {
                     use std::sync::atomic::Ordering::Relaxed;
                     let p = &gpu::shaders::SPIRV_PACK_STATS;
@@ -1434,7 +1434,7 @@ fn debug_addr(spec: &str) -> Result<u64, String> {
         None => hex(first)?,
     };
     for s in steps {
-        if !(gpu::cp::guest_readable(a, 8) || mem::os_readable(a, 8)) {
+        if !(crate::mem::guest_readable(a, 8) || mem::os_readable(a, 8)) {
             return Err(format!("{a:#x} is not readable"));
         }
         a = unsafe { (a as *const u64).read_unaligned() }.wrapping_add(hex(s)?);

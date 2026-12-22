@@ -4,8 +4,6 @@
 pub mod clocks;
 pub mod defer;
 pub mod hostmem;
-#[cfg(target_os = "linux")]
-pub mod image_export;
 pub mod markers;
 pub mod framewatch;
 pub mod pbin;
@@ -76,16 +74,6 @@ pub struct Ctx {
     /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux, `hostmem::dmabuf`).
     #[cfg(target_os = "linux")]
     pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
-    #[cfg(target_os = "linux")]
-    pub image_export: bool,
-    #[cfg(target_os = "linux")]
-    pub sampled_export_size: usize,
-    #[cfg(target_os = "linux")]
-    pub sampled_export_gfx12: bool,
-    #[cfg(target_os = "linux")]
-    pub storage_export_size: usize,
-    #[cfg(target_os = "linux")]
-    pub gfx11_image_export: bool,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -697,12 +685,6 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-        #[cfg(target_os = "linux")]
-        let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
-        // (M7a GPU edges: the batch timeline exported, native timelines imported.)
-        if external_edges() && dev_has(ash::khr::external_semaphore_fd::NAME) && !dexts.iter().any(|&e| CStr::from_ptr(e) == ash::khr::external_semaphore_fd::NAME) {
-            dexts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
-        }
         let has_fse = cfg!(windows) && surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
@@ -1243,22 +1225,6 @@ fn init_inner() -> Result<(), String> {
             crate::warn!("Vulkan: storage image arrays without non-uniform indexing (programs that select mip levels per lane may fail or write wrong levels)");
         }
         let device_addresses = f12_supported.buffer_device_address != 0;
-        #[cfg(target_os = "linux")]
-        let mut descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
-        #[cfg(target_os = "linux")]
-        let sampled_export_gfx12 = props.vendor_id == 0x1002 && props.device_id == 0x7550;
-        #[cfg(target_os = "linux")]
-        let (sampled_export_size, storage_export_size) = if image_export && props.vendor_id == 0x1002 && (props.device_id == 0x1586 || sampled_export_gfx12) && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
-            instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_export_features));
-            let mut dp = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
-            instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dp));
-            if descriptor_export_features.descriptor_buffer != 0 && matches!(dp.sampled_image_descriptor_size, 32 | 64) {
-                descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
-                dexts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
-                let storage = if matches!(dp.storage_image_descriptor_size, 32 | 64) { dp.storage_image_descriptor_size } else { 0 };
-                (dp.sampled_image_descriptor_size, storage)
-            } else { (0, 0) }
-        } else { (0, 0) };
         let draw_indirect_count = f12_supported.draw_indirect_count != 0;
         let host_query_reset = f12_supported.host_query_reset != 0;
         // (The title's samplers use the mirror-once address mode; without the feature they take
@@ -1392,8 +1358,6 @@ fn init_inner() -> Result<(), String> {
         binary_extensions.sort();
         let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{has_fault}|{has_stats}",
             has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
-        #[cfg(target_os = "linux")]
-        let binary_features = if sampled_export_size != 0 { binary_features + "|descriptor_buffer_export" } else { binary_features };
         let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
@@ -1461,10 +1425,6 @@ fn init_inner() -> Result<(), String> {
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
-        #[cfg(target_os = "linux")]
-        if sampled_export_size != 0 {
-            dci = dci.push_next(&mut descriptor_export_features);
-        }
         if native_float {
             dci = dci.push_next(&mut fma_features);
         }
@@ -1598,13 +1558,7 @@ fn init_inner() -> Result<(), String> {
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            // (Exportable for the native backend's GPU-side waits, M7a `DS_COMPOSITE_EDGES=gpu`.)
-            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
-            let mut ci = vk::SemaphoreCreateInfo::default().push_next(&mut tci);
-            if external_edges() {
-                ci = ci.push_next(&mut export);
-            }
-            device.create_semaphore(&ci, None).map_err(|e| format!("batch timeline semaphore: {e}"))?
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("batch timeline semaphore: {e}"))?
         };
         let cpu_done = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -1630,17 +1584,7 @@ fn init_inner() -> Result<(), String> {
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
             hostmem: hostmem_on,
             #[cfg(target_os = "linux")]
-            ext_fd: (hostmem_on || image_export).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
-            #[cfg(target_os = "linux")]
-            image_export,
-            #[cfg(target_os = "linux")]
-            sampled_export_size,
-            #[cfg(target_os = "linux")]
-            sampled_export_gfx12,
-            #[cfg(target_os = "linux")]
-            storage_export_size,
-            #[cfg(target_os = "linux")]
-            gfx11_image_export: sampled_export_size != 0 && props.vendor_id == 0x1002 && props.device_id == 0x1586,
+            ext_fd: hostmem_on.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {
@@ -2168,9 +2112,14 @@ pub trait FreeTracked {
 
 impl FreeTracked for ash::Device {
     unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>) {
-        // (A dma-buf chunk other import windows still use: `dmabuf::release_shared`.)
-        if mem != vk::DeviceMemory::null() && hostmem::release_shared(mem) {
-            return;
+        // (A dma-buf chunk other import windows still use, or the next will: `dmabuf::release_shared`.)
+        if mem != vk::DeviceMemory::null() {
+            if let Some(instead) = hostmem::release_shared(mem) {
+                for m in instead {
+                    unsafe { self.free_tracked(m, cb) };
+                }
+                return;
+            }
         }
         if mem != vk::DeviceMemory::null() {
             if let Some(m) = TRACKED.lock().as_mut() {
@@ -2241,7 +2190,7 @@ pub fn mem_owners_line() -> String {
         let wait = crate::sections::giving_back();
         let hl = hostmem::dmabuf::HOLE_STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, kept ones used again {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[4], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();
@@ -2745,18 +2694,7 @@ pub fn system_line() -> String {
 }
 
 /// Checkpoint marker kinds (high byte of the marker value).
-pub mod mark {
-    pub const DISPATCH: u64 = 1;
-    pub const DRAW: u64 = 2;
-    pub const SHADOW_IN: u64 = 3;
-    pub const SHADOW_OUT: u64 = 4;
-    pub const UPLOAD: u64 = 5;
-    pub const BATCH: u64 = 6;
-    /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
-    pub const RUN: u64 = 7;
-    /// Where a command buffer begins (value 0) and ends (1).
-    pub const EDGE: u64 = 8;
-}
+pub use crate::gpu::hal::mark;
 
 /// The device offers partitioned subgroup operations
 /// (VK_NV_shader_subgroup_partitioned, enabled when offered): write marks are
@@ -2987,6 +2925,7 @@ pub fn checkpoint_report() -> String {
                 mark::BATCH => "batch",
                 mark::RUN => "GPU-resolved run #",
                 mark::EDGE => "command buffer's start",
+                mark::OWN => mark::OWN_WORK.get((m & ((1 << 56) - 1)) as usize).copied().unwrap_or("the runtime's own work"),
                 _ => "?",
             };
             format!("{at}: {kind} {:#x}", m & ((1 << 56) - 1))
@@ -3554,8 +3493,6 @@ impl Ctx {
         } else {
             Vec::new()
         };
-        let mut ws = ws;
-        ws.extend(self.external_waits());
         let t0 = std::time::Instant::now();
         let q = self.queue.lock();
         let t1 = std::time::Instant::now();
@@ -3609,7 +3546,6 @@ impl Ctx {
                 if let (Some(s), true) = (cq, b.3 > 0) {
                     w.push(vk::SemaphoreSubmitInfo::default().semaphore(s).value(b.3).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
                 }
-                w.extend(self.external_waits());
                 w
             })
             .collect();
@@ -3689,8 +3625,7 @@ impl Ctx {
     /// Submits command buffers that execute in order (binary semaphores).
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
-        let mut ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
-        ws.extend(self.external_waits());
+        let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         ss.extend(self.progress_signal());
@@ -3698,74 +3633,6 @@ impl Ctx {
         let result = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         if result.is_ok() { defer::digest::submitted(0, cmds, !wait.is_empty() || !signal.is_empty()); }
         result
-    }
-}
-
-/// Whether cross-backend edges wait on the GPU (M7a, `DS_COMPOSITE_EDGES=gpu`): the batch
-/// timeline is exported and other APIs' timelines are waited for by main-queue submissions.
-pub fn external_edges() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_COMPOSITE_EDGES").as_deref() == Ok("gpu"))
-}
-
-/// Other APIs' timeline points every main-queue submission waits for until they are signalled
-/// (one entry per timeline, its highest point).
-static EXTERNAL_WAITS: Mutex<Vec<(vk::Semaphore, u64)>> = Mutex::new(Vec::new());
-
-impl Ctx {
-    /// The main queue's batch timeline as an opaque fd (`external_edges` only; the caller owns it).
-    #[cfg(target_os = "linux")]
-    pub fn export_batches_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
-        use std::os::fd::FromRawFd;
-        if !external_edges() {
-            return Err("the batch timeline is not exportable (DS_COMPOSITE_EDGES=gpu)".into());
-        }
-        let ext = ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device);
-        let fd = unsafe { ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(self.batches).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) }.map_err(|e| format!("batch timeline fd: {e}"))?;
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-    }
-
-    /// Imports another API's timeline (an opaque fd, consumed) as a timeline semaphore.
-    #[cfg(target_os = "linux")]
-    pub fn import_timeline(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, String> {
-        use std::os::fd::{AsRawFd, IntoRawFd};
-        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let sem = unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("imported timeline: {e}"))?;
-        let ext = ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device);
-        let import = vk::ImportSemaphoreFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD).fd(fd.as_raw_fd());
-        if let Err(e) = unsafe { ext.import_semaphore_fd(&import) } {
-            unsafe { self.device.destroy_semaphore(sem, None) };
-            return Err(format!("imported timeline: {e}"));
-        }
-        // (The driver owns the fd now.)
-        let _ = fd.into_raw_fd();
-        Ok(sem)
-    }
-
-    /// Main-queue work submitted from now on starts after `sem` reaches `value`.
-    pub fn wait_before_next(&self, sem: vk::Semaphore, value: u64) {
-        let mut w = EXTERNAL_WAITS.lock();
-        match w.iter_mut().find(|e| e.0 == sem) {
-            Some(e) => e.1 = e.1.max(value),
-            None => w.push((sem, value)),
-        }
-    }
-
-    /// The external waits a main-queue submission needs (those signalled already dropped).
-    fn external_waits(&self) -> Vec<vk::SemaphoreSubmitInfo<'static>> {
-        // (Only Composite's GPU edges add waits: no lock on the default path.)
-        if !external_edges() {
-            return Vec::new();
-        }
-        let mut w = EXTERNAL_WAITS.lock();
-        if w.is_empty() {
-            return Vec::new();
-        }
-        w.retain(|&(s, v)| unsafe { self.device.get_semaphore_counter_value(s) }.map_or(true, |now| now < v));
-        w.iter().map(|&(s, v)| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect()
     }
 }
 

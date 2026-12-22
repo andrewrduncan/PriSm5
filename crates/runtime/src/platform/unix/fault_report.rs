@@ -27,7 +27,7 @@ pub(super) fn unrecovered(address: u64, rip: u64, pointers: [u64; 4]) {
         crate::error!("fault context {name} {at:#x}: file-read history {:?}", crate::platform::file_hooks::read_history(at));
         let notes = crate::mem::unmaps_covering(at);
         crate::error!("fault context {name} {at:#x}: recent unmap/protection notes {notes:?}");
-        if let Some(history) = crate::gpu::resident::writeback_history(at) {
+        if let Some(history) = crate::gpu::backend::written_near(at) {
             crate::error!("fault context {name} {at:#x}: mirror write-backs {history}");
         }
     }

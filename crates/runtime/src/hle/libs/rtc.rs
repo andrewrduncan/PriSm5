@@ -183,6 +183,13 @@ sysv! {
         if dt.is_null() || t.is_null() { return ERR_INVALID; }
         match dt_to_tick(&*dt) { Some(k) => { *t = (k as i64 - UNIX_EPOCH_TICK as i64).div_euclid(1_000_000); 0 } None => ERR_INVALID }
     }
+    fn sceRtcTickAddTicks(out: *mut u64, tick: *const u64, add: i64) -> i32 {
+        if out.is_null() || tick.is_null() { return ERR_INVALID; }
+        *out = (*tick).wrapping_add_signed(add);
+        0
+    }
+    fn sceRtcTickAddSeconds(out: *mut u64, tick: *const u64, add: i64) -> i32 { sceRtcTickAddTicks(out, tick, add.wrapping_mul(1_000_000)) }
+    fn sceRtcIsLeapYear(year: i32) -> i32 { (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) as i32 }
     fn sceRtcGetDayOfWeek(year: i32, month: i32, day: i32) -> i32 {
         let days = days_from_civil(year as i64, month as i64, day as i64);
         (days + 4).rem_euclid(7) as i32 // 1970-01-01 was a Thursday
@@ -204,7 +211,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceRtc", [
         sceRtcFormatRFC3339, sceRtcParseRFC3339,
         sceRtcGetTickResolution, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentTick, sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime,
-        sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t, sceRtcGetTime_t,
+        sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t, sceRtcGetTime_t, sceRtcTickAddTicks, sceRtcTickAddSeconds, sceRtcIsLeapYear,
         sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime,
     ]);
 }
@@ -233,5 +240,22 @@ mod rfc3339_tests {
         assert_eq!(super::format_rfc3339(t, 0), "2026-12-11T10:20:30.25Z");
         assert_eq!(super::format_rfc3339(t, 60), "2026-12-11T11:20:30.25+01:00");
         assert_eq!(super::parse_rfc3339("2026-12-11T11:20:30.25+01:00"), Some(t));
+    }
+}
+
+#[cfg(test)]
+mod time_t_tests {
+    use super::*;
+
+    #[test]
+    fn time_t_comes_back() {
+        unsafe {
+            for t in [0i64, 951_782_400, 1_798_000_001] {
+                let (mut dt, mut back) = (tick_to_dt(0), -1i64);
+                assert_eq!(sceRtcSetTime_t(&mut dt, t), 0);
+                assert_eq!(sceRtcGetTime_t(&dt, &mut back), 0);
+                assert_eq!(back, t);
+            }
+        }
     }
 }

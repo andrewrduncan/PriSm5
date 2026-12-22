@@ -30,9 +30,6 @@ pub fn registered_shader_code_extent(size: usize) -> u64 {
 /// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
 /// programs stay valid while it is unchanged.
 static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Bumped after each insert into SHADERS: the recording threads' copies of
-/// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
-static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Code size of the program at `addr` (from its shader object), if known.
 #[inline]
@@ -66,7 +63,7 @@ pub fn instance_offset_slot(addr: u64, plan_fast: impl FnOnce() -> bool) -> Opti
         static LAST: std::cell::Cell<(u64, u64, Option<u32>)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, None)) };
         static MEMO: std::cell::RefCell<(u64, prism_util::fx::Map<u64, Option<u32>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
     }
-    let g = SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let g = shader_registrations();
     let (lg, la, lv) = LAST.get();
     if lg == g && la == addr && plan_fast() {
         return lv;
@@ -108,11 +105,14 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
 /// Publish a shader object and invalidate the recording threads’ memoized slots.
 pub fn register_shader(addr: u64, stage: u8, size: usize, instance_offset: impl FnOnce() -> Option<u8>) {
     let slot = instance_offset();
-    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let mut shaders = SHADERS.lock();
+    // Writers serialize here. Publishing before the insert would let a
+    // reader validate the previous program against the new generation
+    // and reuse it until the next registration.
+    let r = REGISTRATIONS.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
     shaders.largest_extent = shaders.largest_extent.max(registered_shader_code_extent(size));
     shaders.programs.insert(addr, (stage, size, slot, r));
-    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    REGISTRATIONS.store(r, std::sync::atomic::Ordering::Release);
 }
 #[cfg(test)]
 mod tests {
@@ -134,6 +134,29 @@ mod tests {
         register_shader(unknown_size, 0, 0, || None);
         assert!(writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64 - 1, 1)]));
         assert!(!writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64, 1)]));
+    }
+
+    #[test]
+    fn published_generation_matches_the_latest_registered_shader() {
+        // Readers can memoize an address until the generation changes. Even
+        // while another thread replaces it, the generation observed inside
+        // the registry lock must already have a corresponding entry.
+        let addr = 0x1234_7800;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready = start.clone();
+        let writer = std::thread::spawn(move || {
+            ready.wait();
+            for _ in 0..4096 {
+                register_shader(addr, 2, 32, || Some(5));
+            }
+        });
+        start.wait();
+        for _ in 0..4096 {
+            let shaders = SHADERS.lock();
+            let newest = shaders.programs.values().map(|entry| entry.3).max().unwrap_or(0);
+            assert_eq!(shader_registrations(), newest);
+        }
+        writer.join().unwrap();
     }
 
     #[test]

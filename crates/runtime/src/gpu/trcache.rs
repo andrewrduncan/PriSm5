@@ -30,9 +30,17 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const MAGIC: &[u8; 8] = b"DSTRANS4";
 
-/// Environment switches the translator reads (`rdna`; the dumps write files
-/// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 39] = [
+/// Translation overrides outside the key and diagnostics that need to run the
+/// translator. Other settings (e.g. the effective tr_set) enter Spec::hash_as_set
+/// or the file name and can share the store.
+pub(crate) const TRANSLATOR_ENV: &[&str] = &[
+    "DS_LDS_BARRIERS",
+    "DS_REAL_WAVES",
+    "DS_VS_OUTLIER_REGS",
+    "DS_TR_COUNTS",
+    "RDNA_GAPS_DUMP",
+    "RDNA_GS_DUMP",
+    "RDNA_WAVE_SG_DUMP",
     "DS_WAVE_SG_READS",
     "DS_FF1_PROVED",
     "DS_WIDE_EXEC_BLOCKS",
@@ -939,6 +947,110 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translator_settings_are_keyed_or_disable_reuse() {
+        for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',') {
+            match key {
+                // Spec::hash_as_set hashes the effective choices.
+                "DS_ADDRESS_CHECKS" | "DS_BUF_RUNS" | "DS_BVH_LIST_END" | "DS_EXEC_VALUES"
+                | "DS_FMA_CONTRACT" | "DS_FRESH_HEADER_INSTS" | "DS_INFO_ONCE" | "DS_MARK_RUNS"
+                | "DS_NATIVE_MASKS" | "DS_NATIVE_WAVES" | "DS_RT_PATHS" | "DS_RT_PATHS_ARITH"
+                | "DS_SCALAR_READS" | "DS_UNDEF_REGS" | "DS_WATCHDOG_SGPRS" => (),
+                "DS_TR_NATIVE_FLOAT" => (), // path() suffix and spec hash
+                "DS_TR_PICK_BITS" => assert!(TRANSLATOR_ENV.contains(&"DS_TR_PICK")),
+                // Build constant and inputs of standalone tests.
+                "RDNA_SOURCE_HASH" | "RDNA_RELATIVE_BIN" | "RDNA_TRY_DIR" | "RDNA_TRY_USER" => (),
+                _ => assert!(TRANSLATOR_ENV.contains(&key), "unclassified translator setting {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_translation_settings_change_the_store_name() {
+        use rdna::translate::{self, FixedAddresses, Spec};
+        use std::hash::{Hash, Hasher};
+        const CHILD: &str = "PRISM5_TEST_STORE_NAMES";
+        if std::env::var_os(CHILD).is_some() {
+            translate::set_fixed_addresses(FixedAddresses { zero: 4096, table: 8192, mirror: 16384 });
+            translate::set_native_float(true);
+            DIR.set(PathBuf::from("translations")).unwrap();
+            let mut spec = Spec::from_words("s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4").unwrap();
+            spec.tr_set = 0;
+            // Test both hardware ray instructions and the arithmetic path.
+            for hardware in [false, true] {
+                spec.bvh_hw = hardware;
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                spec.hash(&mut hash);
+                println!("store-name={}", path(1, hash.finish()).unwrap().display());
+            }
+            return;
+        }
+
+        let names = |setting: Option<(&str, &str)>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["keyed_translation_settings_change_the_store_name", "--nocapture"]).env(CHILD, "1");
+            for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',') {
+                cmd.env_remove(key);
+            }
+            if let Some((key, value)) = setting {
+                cmd.env(key, value);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{setting:?}: {log}");
+            let names: Vec<_> = log.lines().filter_map(|l| l.split_once("store-name=").map(|(_, s)| s.to_owned())).collect();
+            assert_eq!(names.len(), 2, "{log}");
+            names
+        };
+        let defaults = names(None);
+        for (key, value) in [
+            ("DS_ADDRESS_CHECKS", "0"), ("DS_BUF_RUNS", "1"), ("DS_BVH_LIST_END", "1"),
+            ("DS_EXEC_VALUES", "0"), ("DS_FMA_CONTRACT", "1"), ("DS_FRESH_HEADER_INSTS", "1234"),
+            ("DS_INFO_ONCE", "1"), ("DS_MARK_RUNS", "1"), ("DS_NATIVE_MASKS", "1"),
+            ("DS_NATIVE_WAVES", "0"), ("DS_RT_PATHS", "0"), ("DS_RT_PATHS_ARITH", "1"),
+            ("DS_SCALAR_READS", "0"), ("DS_UNDEF_REGS", "0"), ("DS_WATCHDOG_SGPRS", "1"),
+            ("DS_TR_NATIVE_FLOAT", "0"),
+        ] {
+            assert_ne!(defaults, names(Some((key, value))), "{key}={value} reused the default names");
+        }
+    }
+
+    // Exercise store_dir in a child so changing the environment cannot affect
+    // other tests (or the translator's process-wide OnceLocks).
+    #[test]
+    fn unkeyed_translation_overrides_bypass_the_store() {
+        const CHILD: &str = "PRISM5_TEST_TRANSLATION_OVERRIDE";
+        if let Ok(key) = std::env::var(CHILD) {
+            let base = std::path::Path::new("translations");
+            if key.is_empty() {
+                assert_eq!(store_dir(base).unwrap(), base.join(rdna::SOURCE_HASH));
+            } else {
+                assert_eq!(store_dir(base).unwrap_err(), format!("translation store: off while {key} is set"));
+            }
+            return;
+        }
+        let check = |key: &str, value: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("unkeyed_translation_overrides_bypass_the_store");
+            cmd.env_remove("DS_TRCACHE").env(CHILD, key);
+            for name in TRANSLATOR_ENV {
+                cmd.env_remove(name);
+            }
+            if !key.is_empty() {
+                cmd.env(key, value);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("1 passed"), "{key}={value}: {log}");
+        };
+        check("", "");
+        for key in ["DS_LDS_BARRIERS", "DS_REAL_WAVES", "DS_VS_OUTLIER_REGS"] {
+            for value in ["0", "1"] {
+                check(key, value);
+            }
+        }
+    }
 
     #[test]
     fn round_trip() {

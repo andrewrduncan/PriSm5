@@ -492,9 +492,7 @@ fn vblank_thread() {
         if let Some(n) = flipped {
             crate::framecap::shown(now);
             crate::gpu::timeline::flipped(n as u64);
-            // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
-            // outside the display's lock, which the completion thread needs.)
-            crate::gpu::upscale::free_retired();
+            crate::gpu::backend::flipped();
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();
