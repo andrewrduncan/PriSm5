@@ -172,7 +172,97 @@ pub fn holds(value: u32, reference: u32, mask: u32, cmp: Cmp) -> bool {
     }
 }
 
+/// Inspect the encoded stream, including draw packets embedded as raw words.
+/// Never count opcode-like register values. A partial decode is unusable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PacketCounts {
+    pub acquires: u32,
+    pub gl2: u32,
+    pub partial: u32,
+    pub waits: u32,
+    pub dispatches: u32,
+}
+
+fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
+    use crate::pm4::*;
+    let mut counts = PacketCounts::default();
+    while let Some(&header) = words.first() {
+        if header == NOP_PAD || header == 0x8000_0000 {
+            words = &words[1..];
+            continue;
+        }
+        if header >> 30 != 3 { return None; }
+        let length = 2 + ((header >> 16) & 0x3fff) as usize;
+        let packet = words.get(..length)?;
+        match (header >> 8) & 255 {
+            ACQUIRE_MEM => {
+                counts.acquires += 1;
+                counts.gl2 += u32::from(*packet.get(7)? & (3 << 14) != 0);
+            }
+            EVENT_WRITE if matches!(packet[1] & 0x3f, 7 | 16) => counts.partial += 1,
+            WAIT_REG_MEM => counts.waits += 1,
+            DISPATCH_DIRECT | DISPATCH_INDIRECT => counts.dispatches += 1,
+            _ => {}
+        }
+        words = &words[length..];
+    }
+    Some(counts)
+}
+
+#[test]
+fn trace_counts_raw_packets_and_skips_payload_words() {
+    let mut ib = Ib::new(true);
+    ib.acquire_inv();
+    let raw = ib.w.clone();
+    ib.write_data(0x1000, &raw);
+    ib.w.extend(raw);
+    ib.cs_partial_flush();
+    ib.ps_partial_flush();
+    ib.acquire_cache(CacheInvalidate { l2: false, ..CacheInvalidate::CONSERVATIVE });
+    ib.wait_mem(0x1000, 0, u32::MAX, Cmp::Equal);
+    ib.pad(256);
+    assert_eq!(packet_counts(&ib.w), Some(PacketCounts {
+        acquires: 3, gl2: 2, partial: 2, waits: 1, dispatches: 0,
+    }));
+    assert_eq!(packet_counts(&ib.w[..7]), None);
+    assert_eq!(packet_counts(&[crate::pm4::pkt3(crate::pm4::ACQUIRE_MEM, 0), 0]), None);
+}
+
+// Only during an explicit native timeline. Each pair of timestamps owns
+// its storage until device teardown, including work pending at capture end.
+const MAX_PAIRS: u64 = 65536;
+struct Stamps {
+    memory: queue::GpuBuf,
+    next: AtomicU64,
+    active: AtomicBool,
+    records: Mutex<Vec<(Ticket, u64, &'static str, Option<PacketCounts>)>>,
+}
+
+fn stamp_ib(ib: &mut Ib, gfx12: bool, va: u64) {
+    let mut first = Ib::new(gfx12);
+    first.copy_timestamp(va, true);
+    ib.w.splice(..0, first.w);
+    // BOTTOM_OF_PIPE_TS without an additional cache writeback.
+    ib.release(va + 8, None, true, false);
+}
+
+#[test]
+fn timestamps_surround_the_entire_ib_without_a_flush() {
+    for gfx12 in [false, true] {
+        let mut ib = Ib::new(gfx12);
+        ib.acquire_inv();
+        let body = ib.w.clone();
+        stamp_ib(&mut ib, gfx12, 0x1_0000_1230);
+        assert_eq!(ib.w[0], crate::pm4::pkt3(crate::pm4::COPY_DATA, 4));
+        assert_eq!(&ib.w[4..6], &[0x1230, 1]);
+        assert_eq!(&ib.w[6..6+body.len()], body);
+        let tail = &ib.w[6+body.len()..];
+        assert_eq!(tail, &[crate::pm4::pkt3(crate::pm4::RELEASE_MEM, 6), 0x528, 3 << 29, 0x1238, 1, 0, 0, 0]);
+    }
+}
+
 struct Shared {
+    stamps: Option<Stamps>,
     reader: Mutex<Option<GuestReader>>,
     /// CPU-resolved waits and the time spent in them (status).
     cpu_waits: AtomicU64,
@@ -224,7 +314,15 @@ impl Queues {
                 breadcrumb,
             });
         }
+        let stamps = if std::env::var("DS_NATIVE_IB_TIMES").as_deref() == Ok("1") {
+            Some(Stamps {
+                memory: queue::GpuBuf::with(dev, MAX_PAIRS * 16, false, false, true)?,
+                next: AtomicU64::new(0), active: AtomicBool::new(false),
+                records: Mutex::new(Vec::with_capacity(8192)),
+            })
+        } else { None };
         let s = Arc::new(Shared {
+            stamps,
             reader: Mutex::new(None),
             cpu_waits: AtomicU64::new(0),
             cpu_wait_us: AtomicU64::new(0),
@@ -240,6 +338,43 @@ impl Queues {
         let s2 = s.clone();
         let retire = std::thread::Builder::new().name("native-retire".into()).spawn(move || s2.retire_loop()).map_err(|e| e.to_string())?;
         Ok(Queues { s, retire: Some(retire) })
+    }
+
+    pub(crate) fn ib_clock(&self) -> Option<u64> {
+        self.s.stamps.as_ref()?;
+        let dev = &self.s.dev;
+        let mut clock = 0u64;
+        // SAFETY: AMDGPU_INFO_TIMESTAMP (0x05) returns one u64.
+        let rc = unsafe { (dev.drm.f.amdgpu_query_info)(dev.dev, 0x05, 8, (&mut clock as *mut u64).cast()) };
+        (rc == 0 && clock != 0).then_some(clock)
+    }
+
+    pub(crate) fn ib_trace(&self, enable: bool) -> Vec<(Ticket, u64, u64, &'static str, Option<PacketCounts>)> {
+        let Some(stamps) = &self.s.stamps else { return Vec::new() };
+        let mut records = stamps.records.lock().unwrap();
+        stamps.active.store(enable, Ordering::Release);
+        if enable {
+            records.clear();
+            return Vec::new();
+        }
+        let points: Vec<_> = self.s.lanes.iter().map(|l| l.h.point()).collect();
+        let count = records.len();
+        let mut spans = Vec::with_capacity(count);
+        for (ticket, slot, kind, counts) in records.drain(..) {
+            let index = ticket.queue.0 as usize;
+            if points[index] < ticket.seq || self.s.lanes[index].failed_from.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            // SAFETY: slot < MAX_PAIRS, its kernel fence signalled, and a
+            // later submission cannot reuse these two aligned u64 words.
+            let (a, b) = unsafe {
+                let p = stamps.memory.cpu.cast::<u64>().add(slot as usize * 2);
+                (p.read_volatile(), p.add(1).read_volatile())
+            };
+            if a != 0 && a <= b { spans.push((ticket, a, b, kind, counts)); }
+        }
+        eprintln!("native IB timestamps: {}/{} completed, {} slots used", spans.len(), count, stamps.next.load(Ordering::Relaxed));
+        spans
     }
 
     pub fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
@@ -361,6 +496,7 @@ impl Queues {
         let mut body = false;
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = after.to_vec();
+        let kinds = std::cell::Cell::new(0u8);
         let mut flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
@@ -372,6 +508,17 @@ impl Queues {
                 ib.w.splice(0..0, enter.w);
                 s.poke(queue.submitted());
             }
+            let kind = match kinds.replace(0) {
+                0 => "sync", 1 => "compute", 2 => "draw", 3 => "mixed", 4 => "cp",
+                5 => "compute+cp", 6 => "draw+cp", _ => "mixed+cp",
+            };
+            let sample = s.stamps.as_ref().filter(|st| st.active.load(Ordering::Acquire)).and_then(|st| {
+                let slot = st.next.fetch_add(1, Ordering::Relaxed);
+                if slot >= MAX_PAIRS { return None; }
+                let counts = packet_counts(&ib.w);
+                stamp_ib(ib, gfx12, st.memory.va + slot * 16);
+                Some((st, slot, counts))
+            });
             let t0 = std::time::Instant::now();
             let r = queue.reserve(ib)?;
             crate::engine::time("submit: reserve", t0.elapsed());
@@ -394,6 +541,9 @@ impl Queues {
             crate::engine::time("submit: ioctl (+bo list)", elapsed);
             crate::engine::time("submit: BO list and publication", publication);
             debug_assert_eq!(t.seq, next);
+            if let Some((st, slot, counts)) = sample {
+                st.records.lock().unwrap().push((t, slot, kind, counts));
+            }
             waits.clear();
             if let Some(seq) = effect {
                 lane.effects.lock().unwrap().push_back((t.seq, seq));
@@ -480,6 +630,14 @@ impl Queues {
                 if let Some(id) = id {
                     ib.release(memory.va, Some(u64::from(id)), false, true);
                 }
+            }
+            if s.stamps.is_some() {
+                kinds.set(kinds.get() | match &e.item {
+                    Item::Dispatch(_) | Item::DispatchIndirect { .. } => 1,
+                    Item::Raw(w) if !w.is_empty() => 2,
+                    Item::Barrier | Item::CpBarrier { .. } | Item::PfpSyncMe | Item::Notify => 0,
+                    _ => 4,
+                });
             }
             body = true;
             if e.item.effect() {

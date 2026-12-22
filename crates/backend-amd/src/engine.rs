@@ -1805,6 +1805,19 @@ impl Fnv {
 }
 
 impl Backend for NativeBackend {
+    fn ib_clock(&self) -> Option<u64> { self.queues.ib_clock() }
+
+    fn ib_trace(&self, enable: bool) -> Vec<IbSpan> {
+        let records = self.queues.ib_trace(enable);
+        let lanes = self.lanes.lock().unwrap();
+        records.into_iter().filter_map(|(t, begin, end, kind, counts)| {
+            let queue = *lanes.get(t.queue.0 as usize)?;
+            let detail = counts.map_or_else(|| "packets unknown".to_owned(), |c|
+                format!("acq {} gl2 {} partial {} waits {} dispatches {}", c.acquires, c.gl2, c.partial, c.waits, c.dispatches));
+            Some(IbSpan { ticket: Ticket { queue, seq: t.seq }, begin, end, kind, detail })
+        }).collect()
+    }
+
     fn submit_stream(&'static self, queue: QueueId) -> Option<Box<dyn SubmitStream>> {
         stream::open(self, queue)
     }

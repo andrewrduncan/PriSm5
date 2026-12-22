@@ -38,7 +38,44 @@ struct Span {
     t1: i64,
 }
 
+/// Device ticks, midpoint on the host clock, width of the sampled interval.
+type ClockPair = (u64, i64, i64);
+
+fn native_clock() -> Option<ClockPair> {
+    if !super::backend::native() { return None; }
+    let backend = super::backend::active();
+    let mut best: Option<ClockPair> = None;
+    for _ in 0..7 {
+        let before = now();
+        let gpu = backend.ib_clock()?;
+        let delta = now() - before;
+        if best.is_none_or(|(_, _, width)| delta < width) {
+            best = Some((gpu, before + delta / 2, delta));
+        }
+    }
+    best
+}
+
+fn ib_tick(first: ClockPair, last: ClockPair, tick: u64) -> Option<i64> {
+    if first.0 >= last.0 || first.1 >= last.1 || !(first.0..=last.0).contains(&tick) {
+        return None;
+    }
+    let elapsed = i128::from(tick - first.0) * i128::from(last.1 - first.1);
+    Some(first.1 + (elapsed / i128::from(last.0 - first.0)) as i64)
+}
+
+#[test]
+fn native_ib_clock_uses_both_anchors_and_rejects_outside_samples() {
+    let (a, b) = ((100, 200, 2), (400, 1100, 3));
+    assert_eq!(ib_tick(a, b, 200), Some(500));
+    assert_eq!(ib_tick(a, b, 99), None);
+    assert_eq!(ib_tick(a, b, 401), None);
+    assert_eq!(ib_tick(b, a, 300), None);
+    assert_eq!(ib_tick(a, a, 100), None);
+}
+
 struct State {
+    native_start: Option<ClockPair>,
     spans: Vec<Span>,
     details: Vec<(String, Vec<DetailSpan>)>,
     /// A GPU timestamp and the performance counter read together,
@@ -251,10 +288,12 @@ pub fn start(flips: u32) -> Result<(), String> {
     if !super::backend::native() && super::exec::batch_stamps() && cal.is_none() {
         crate::warn!("timeline: no calibrated timestamps (VK_EXT_calibrated_timestamps): GPU spans are left out");
     }
+    let native_start = native_clock();
+    if native_start.is_some() { super::backend::active().ib_trace(true); }
     let started = now();
     DETAIL_START.store(started, Ordering::Relaxed);
     for b in DETAILS.lock().iter() { b.spans.lock().clear(); }
-    *STATE.lock() = Some(State { spans: Vec::with_capacity(1 << 16), details: Vec::new(), cal, started });
+    *STATE.lock() = Some(State { native_start, spans: Vec::with_capacity(1 << 16), details: Vec::new(), cal, started });
     FLIPS_LEFT.store(flips.max(1), Ordering::SeqCst);
     ON.store(true, Ordering::SeqCst);
     Ok(())
@@ -331,7 +370,26 @@ pub fn flipped(n: u64) {
         WRITERS.fetch_add(1, Ordering::Release);
         let writer = Writer;
         ON.store(false, Ordering::SeqCst);
-        if let Some(mut st) = STATE.lock().take() {
+        let finished = STATE.lock().take();
+        if let Some(mut st) = finished {
+            if let Some(first) = st.native_start {
+                let records = super::backend::active().ib_trace(false);
+                if let Some(last) = native_clock() {
+                    let count = records.len();
+                    let mut added = 0;
+                    for r in records {
+                        let Some(t0) = ib_tick(first, last, r.begin) else { continue };
+                        let Some(t1) = ib_tick(first, last, r.end) else { continue };
+                        st.spans.push(Span {
+                            track: format!("native GPU q{}", r.ticket.queue.0),
+                            name: format!("IB {} {} ticks {} {} {}", r.ticket.seq, r.kind, r.begin, r.end, r.detail),
+                            t0, t1,
+                        });
+                        added += 1;
+                    }
+                    eprintln!("native IB clock: {added}/{count} spans, anchors {first:?} {last:?}, host Hz {}", freq());
+                }
+            }
             for b in DETAILS.lock().iter() {
                 st.details.push((b.track.clone(), std::mem::take(&mut *b.spans.lock())));
             }
