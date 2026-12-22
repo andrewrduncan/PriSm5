@@ -871,6 +871,24 @@ fn with_borrowed(i: &Inst, reserved: u128, avoid: &[(u16, u16)], vgpr: u16, coun
     Ok(out)
 }
 
+/// The SGPRs a scalar buffer load reads or writes: its V#, a register offset and its
+/// destination dwords.
+fn scalar_load_sgprs(i: &Inst) -> Vec<(u16, u16)> {
+    let dwords = match i.base_name().unwrap_or("") {
+        n if n.ends_with("x16") => 16,
+        n if n.ends_with("x8") => 8,
+        n if n.ends_with("x4") => 4,
+        n if n.ends_with("x3") => 3,
+        n if n.ends_with("x2") => 2,
+        _ => 1,
+    };
+    let mut sgprs = vec![(i.smem_sbase(), 4), (i.sdst(), dwords)];
+    if i.smem_soffset() < 128 {
+        sgprs.push((i.smem_soffset(), 1));
+    }
+    sgprs
+}
+
 /// The SGPRs a MIMG instruction reads: its T# and, for sampling, its S#.
 fn mimg_sgprs(i: &Inst) -> Vec<(u16, u16)> {
     vec![(i.mimg_srsrc(), 8), (i.mimg_ssamp(), 4)]
@@ -1313,7 +1331,16 @@ pub fn common_subset_with_image_uses(
             let rewritten = if i.enc == Enc::Smem {
                 // A scalar load can write its own source descriptor; every
                 // subsequent scalar use must read the new guest value.
-                scalar_vsharp_shim(&code, i, free, use_info.scalar_byte_stride)?
+                match scalar_vsharp_shim(&code, i, free, use_info.scalar_byte_stride) {
+                    // No dead SGPRs here (WRIG 06:10: CS 3088ad900, 3088e0900): borrow live ones
+                    // around the load, as the vector shims do. The block avoids the load's V#,
+                    // offset and destination (the result lands after the restore).
+                    Err(e) if e.0.contains("no scalar scratch registers") => {
+                        with_borrowed_block(i, reserved_sgprs, &scalar_load_sgprs(i), top + 4,
+                            |free| scalar_vsharp_shim(&code, i, free, use_info.scalar_byte_stride))?
+                    }
+                    r => r?,
+                }
             } else {
                 if use_info.scalar_byte_stride {
                     return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
@@ -1756,6 +1783,30 @@ mod tests {
     /// load whose register offset is not proved dword-aligned goes through a copy of the offset
     /// with its two low bits cleared, as the guest's scalar loads ignore them; the guest's
     /// register keeps its value. A negative or unaligned immediate, or M0, still refuses.
+    /// WRIG 06:10 (CS 3088ad900 pc 0x91c, 3088e0900 pc 0x4b0): with no dead SGPRs, a scalar
+    /// buffer load's shim borrows a block that holds none of the load's V#, offset or
+    /// destination, saved before and restored after.
+    #[test]
+    fn a_scalar_load_shim_borrows_a_block_clear_of_its_operands() {
+        // s_mul_i32 vcc_lo, s14, 3; s_add_i32 s14, s14, 1; s_buffer_load_dwordx2 vcc_lo, s[8:11], 16 + vcc_lo.
+        let code = crate::decode_words(&[0x936a_830e, 0x810e_810e, 0xf424_1a84, 0xd400_0010, 0xbf81_0000]).unwrap();
+        let load = &code[2];
+        assert!(scalar_vsharp_shim(&code, load, 0, false).unwrap_err().0.contains("no scalar scratch registers"));
+        let operands = scalar_load_sgprs(load);
+        let out = with_borrowed_block(load, 0, &operands, 40, |free| scalar_vsharp_shim(&code, load, free, false)).unwrap();
+        let out = crate::decode_words(&out).unwrap();
+        let saved: Vec<u16> = out.iter().filter(|x| x.base_name() == Some("v_writelane_b32")).map(|x| x.ssrc0()).collect();
+        assert_eq!(saved.len(), 8);
+        for &(start, n) in &operands {
+            assert!(saved.iter().all(|&s| s < start || s >= start + n), "{start}+{n} borrowed");
+        }
+        let restored = out.iter().filter(|x| x.base_name() == Some("v_readlane_b32")).count();
+        assert_eq!(restored, 8);
+        let at = out.iter().position(|x| x.enc == Enc::Smem).unwrap();
+        assert!(out[..at].iter().filter(|x| x.base_name() == Some("v_writelane_b32")).count() == 8, "saved before the load");
+        assert!(out[at..].iter().filter(|x| x.base_name() == Some("v_readlane_b32")).count() == 8, "restored after it");
+    }
+
     #[test]
     fn a_gfx12_scalar_load_aligns_an_unproved_register_offset() {
         // s_mul_i32 vcc_lo, s14, 3; s_add_i32 s14, s14, 1; s_buffer_load_dwordx2 vcc_lo, s[8:11], 16 + vcc_lo.
