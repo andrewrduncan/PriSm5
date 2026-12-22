@@ -109,4 +109,32 @@ mod tests {
         assert!(text.lines().next().unwrap().ends_with(" EOP"));
         assert!(text.ends_with(&format!("queue 1 dispatch {id} packet 0x123456789 guest 0x987654321 host {addr:#x} ENTERED without EOP\n")));
     }
+
+    #[test]
+    #[ignore = "native AMD GPU under gpu.lock"]
+    fn compute_progress_gpu_markers() {
+        use crate::queue::{Engine, Queue};
+        use crate::sync::QueueId;
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let progress = Progress::open(&dev).unwrap();
+        let gfx12 = dev.info.gfx.unwrap().is_gfx12();
+        for (lane, engine) in [Engine::Gfx, Engine::Compute { ring: 0 }].into_iter().enumerate() {
+            let mut q = Queue::new(&dev, QueueId(lane as u8), engine).unwrap();
+            let mut ib = Ib::new(gfx12);
+            // Omit the second release deliberately, without stalling the queue.
+            for id in [1, 2] {
+                let va = progress.buf.va + offset(lane, id);
+                let (before, after) = markers(va, id, 0x123456789, 0x987654321, 0xffff800102903e00, gfx12);
+                let (Item::Raw(b), Item::Raw(a)) = (before.item, after.item) else { panic!() };
+                ib.w.extend(b);
+                if id == 1 { ib.w.extend(a); }
+            }
+            let t = q.submit(&mut ib, &[], 0).unwrap();
+            assert!(q.wait(t.seq, std::time::Duration::from_secs(2)).unwrap());
+            let text = snapshot().unwrap();
+            for (id, state) in [(1, "EOP"), (2, "ENTERED without EOP")] {
+                assert!(text.contains(&format!("queue {lane} dispatch {id} packet 0x123456789 guest 0x987654321 host 0xffff800102903e00 {state}")), "{text}");
+            }
+        }
+    }
 }
