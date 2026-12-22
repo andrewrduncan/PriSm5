@@ -272,8 +272,9 @@ impl LinearImagePlan {
         let kind = w3 >> 28;
         let levels = ((w5 >> 4) & 15) + 1;
         let layers = if matches!(kind, 10 | 11 | 13) { (w4 & 8191) + 1 } else { 1 };
-        // 3D: one mip, a stack of linear 2D slices (as the 2D array layout) on gfx11.
-        let volume = kind == 10 && levels == 1 && !gfx.is_gfx12() && w4 >> 13 == 0;
+        // 3D: one mip, a stack of linear 2D slices (as the 2D array layout); on GFX12 too,
+        // whose linear slices use the same 256-byte-row slice stride as its arrays.
+        let volume = kind == 10 && levels == 1 && w4 >> 13 == 0;
         // Cubes (and cube arrays) address as 2D arrays of faces.
         if !(matches!(kind, 9 | 11 | 13) || volume) || (kind == 9 && w4 != 0) {
             return Err("native linear descriptor needs a plain 2D texture");
@@ -336,7 +337,11 @@ impl LinearImagePlan {
             let levels = (self.layout.mips.len() - 1) as u32;
             descriptor[1] |= levels << 12;
             descriptor[4] = 0; // use the default per-level 128-byte row pitch
-            if self.array {
+            if self.volume {
+                // (DEPTH: the last slice; the row pitch stays the default.)
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (10 << 28);
+                descriptor[4] = self.layers - 1;
+            } else if self.array {
                 descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
             }
             descriptor = gfx12_shadow_view(descriptor, mip_window, array_window, min_lod);
@@ -704,6 +709,35 @@ mod tests {
         let offset = (plan.layout.slice_size + mip.offset) as usize;
         assert_eq!(&host[offset..offset + 96], &[42; 96]);
         assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
+    }
+
+    #[test]
+    fn gfx12_volume_shadow_is_a_linear_3d_view_of_its_slices() {
+        // The rig's RGBA16F 214x120x72 volume (CS 308936600): a 3D, one-mip, linear shadow.
+        let mut words = SW9_R16;
+        words[1] = 0xc470_0000 | (1 << 30); // RGBA16_FLOAT (71), width-1 low bits.
+        let (w, h, d) = (214u32, 120u32, 72u32);
+        words[1] = (words[1] & 0x3fff_ffff) | ((w - 1) << 30);
+        words[2] = ((w - 1) >> 2) | ((h - 1) << 14);
+        words[3] = (words[3] & 0x0fff_ffff) | (10 << 28);
+        words[4] = d - 1;
+        words[5] &= !(15 << 4);
+        let texture = GuestTexture::decode(words);
+        assert_eq!(texture.format(), 71);
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, texture, None).unwrap();
+        assert!(plan.volume);
+        assert_eq!(plan.layers, d);
+        let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!(desc[3] >> 28, 10);
+        assert_eq!(desc[4], d - 1);
+        // 214 RGBA16F texels: 1712 bytes, 1792 at both the 128- and 256-byte row alignments.
+        assert_eq!(plan.layout.mips[0].pitch * 8, 1792);
+        assert_eq!(plan.layout.slice_size, 1792 * 120);
+        assert_eq!(plan.size(), 1792 * 120 * u64::from(d));
+        // GFX11 keeps its existing 3D view.
+        let plan = LinearImagePlan::new(GfxLevel::Gfx11_5, texture, None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx11_5, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!((desc[3] >> 28, desc[4]), (10, d - 1));
     }
 
     #[test]
