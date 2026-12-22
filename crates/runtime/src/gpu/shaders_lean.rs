@@ -1139,7 +1139,7 @@ pub(super) fn same(a: &Prepared, b: &Prepared) -> bool {
     differences(a, b).is_empty()
 }
 
-fn differences(a: &Prepared, b: &Prepared) -> Vec<&'static str> {
+pub(super) fn differences(a: &Prepared, b: &Prepared) -> Vec<&'static str> {
     let same_tr = Arc::ptr_eq(&a.found.tr.0, &b.found.tr.0) || a.tr.spec == b.tr.spec;
     [
         (!same_tr, "translation"),

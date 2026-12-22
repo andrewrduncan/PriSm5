@@ -2657,7 +2657,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_FULL_REFUSED.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(PS_FULL_STATS.iter()).chain(PS_FULL_CENSUS.iter()).chain(PS_FULL_REFUSED.iter()).chain(PARTIAL_STATS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -4361,17 +4361,62 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let cache = tkey != 0 && ps_full_on();
     if cache {
         if let Some(p) = ps_full_take(slot, addr, tkey, &user) {
+            // (`DS_PS_PARTIAL=2`: one taken with other user words, compared with a full one.)
+            if PARTIAL_USED.with(|u| u.replace(false)) && ps_partial() == 2 {
+                let mut s = spec.clone();
+                s.resources.clear();
+                if let Ok(full) = prepare_stage(addr, insts.clone(), code_hash, &user, &mut s, id, tkey) {
+                    PREP_KEPT.with(|k| k.borrow_mut().take());
+                    partial_stat(4, 1);
+                    let diffs = lean::differences(&p, &full);
+                    if !diffs.is_empty() && PARTIAL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                        crate::warn!("partial preparation check: pixel {addr:#x}: taken with other user words, differs from the full one in {}", diffs.join(", "));
+                    }
+                    spec_vecs_back(spec);
+                    spec_vecs_back(s);
+                    prep_lap_end();
+                    return Ok(full);
+                }
+            }
             spec_vecs_back(spec);
             prep_lap_end();
             return Ok(p);
         }
     }
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let check = cache && ps_partial() == 2 && PARTIAL_HINT.with(|h| h.borrow().is_some());
+    let t0 = crate::hostarch::cycles();
+    let mut r = prepare_stage(addr, insts.clone(), code_hash, &user, &mut spec, id, tkey);
+    PARTIAL_HINT.with(|h| h.borrow_mut().take());
+    let partial = PARTIAL_USED.with(|u| u.replace(false));
+    if partial {
+        partial_stat(6, crate::hostarch::cycles().wrapping_sub(t0));
+    }
+    if check && partial {
+        // (Prepared in full too, and compared; the full one is used.)
+        let kept = PREP_KEPT.with(|k| k.borrow_mut().take());
+        let mut s = spec.clone();
+        s.resources.clear();
+        let full = prepare_stage(addr, insts, code_hash, &user, &mut s, id, tkey);
+        if let (Ok(a), Ok(b)) = (&r, &full) {
+            partial_stat(4, 1);
+            let diffs = lean::differences(a, b);
+            if !diffs.is_empty() && PARTIAL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                crate::warn!("partial preparation check: pixel {addr:#x}: differs from the full one in {}", diffs.join(", "));
+            }
+        }
+        if full.is_ok() {
+            spec_vecs_back(std::mem::replace(&mut spec, s));
+            r = full;
+        } else {
+            PREP_KEPT.with(|k| *k.borrow_mut() = kept);
+        }
+    }
     if cache {
         if let Ok(p) = &r {
             ps_full_put(slot, addr, tkey, &user, p);
         }
     }
+    PREP_KEPT.with(|k| k.borrow_mut().take());
     spec_vecs_back(spec);
     r
 }
@@ -4394,6 +4439,159 @@ struct PsFull {
     used: u32,
     /// What it holds (`ps_full_bytes`).
     bytes: u64,
+    /// Its resources' part, for a partial preparation of the same stage (`DS_PS_PARTIAL`).
+    kept: Option<std::rc::Rc<Kept>>,
+    /// The user words anything it resolved depends on (`DS_PS_PARTIAL`; all of them otherwise):
+    /// a stage with only other words differing takes it with its user words replaced.
+    deps: u32,
+}
+
+/// A pixel preparation's resources part (`prepare`, under `DS_PS_PARTIAL`): what a preparation of
+/// the same stage with other user data takes as it is while no user word its resources depend on
+/// changed and every word they read is unchanged.
+pub(super) struct Kept {
+    /// The spec's resources, the picked tables' offsets, the buffers specialized to a format.
+    spec_res: Vec<ResSpec>,
+    picks: Vec<(usize, Vec<u32>)>,
+    specialized: u64,
+    /// The ranges read while resolving the resources (the first of the scalar loads' not merged
+    /// in) and the number of words they hold (the first of the preparation's words).
+    ranges: Vec<(u64, u64)>,
+    words: usize,
+    /// Its program had calls linked by user words (`link_calls`) or reads scalar registers at a
+    /// computed index (`indexes_sgprs`): every word counts.
+    linked: bool,
+}
+
+/// `DS_PS_PARTIAL`: 0 off (default), 1 a same-stage miss prepares only what changed, 2 that and a
+/// full preparation compared with it (the full one is used).
+pub(super) fn ps_partial() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PS_PARTIAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2))
+}
+
+thread_local! {
+    /// The same stage's kept preparation and the user words that differ from its (`ps_full_take`
+    /// for the `prepare` that follows).
+    static PARTIAL_HINT: std::cell::RefCell<Option<(Prepared, std::rc::Rc<Kept>, u32)>> = const { std::cell::RefCell::new(None) };
+    /// The resources part of the last pixel preparation (`prepare` for `ps_full_put`).
+    static PREP_KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+    /// Whether the last `prepare` took its resources as kept.
+    static PARTIAL_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `res_user_deps` by plan key.
+    static RES_DEPS: std::cell::RefCell<HashMap<u64, u32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// [partial preparations, refused: a resource depends on a changed user word, a word read
+/// changed, an open buffer; checked, differing, cycles of partial preparations, kept ones taken
+/// with other user words that nothing depends on].
+static PARTIAL_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn partial_stat(k: usize, n: u64) {
+    PARTIAL_STATS[k].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The user-data words a plan's resources depend on, through every pointer, record and table
+/// that leads to their descriptors (user word, pointer, table, record, T#): `user_deps` for the
+/// resources alone, with the loads that tables read at run-time offsets and the loads naming
+/// picked entries (`Plan::table_picks`).
+pub(super) fn res_user_deps(plan: &rdna::analysis::Plan) -> u32 {
+    fn walk_ptr(p: &Ptr, m: &mut u32) {
+        match p {
+            Ptr::User(i) => *m |= 3 << (*i).min(30),
+            Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
+            Ptr::Mem(inner, _) | Ptr::Base(inner, _) => walk_ptr(inner, m),
+            Ptr::Pc(_) => {}
+        }
+    }
+    fn walk_load(plan: &rdna::analysis::Plan, pc: u32, m: &mut u32, depth: u32) {
+        if let Some(&j) = plan.inst_load.get(&pc) {
+            if let Some(l) = plan.loads.get(j) {
+                walk_ptr(&l.ptr, m);
+            }
+        }
+        if let Some(b) = plan.table_picks.get(&pc) {
+            walk_buf(plan, b, m, depth);
+        }
+    }
+    fn walk_buf(plan: &rdna::analysis::Plan, b: &rdna::analysis::BufLoad, m: &mut u32, depth: u32) {
+        walk_ptr(&b.base, m);
+        walk(plan, &b.word1, m, depth);
+        walk(plan, &b.records, m, depth);
+        walk_expr(plan, &b.reg, m, depth);
+    }
+    fn walk_expr(plan: &rdna::analysis::Plan, e: &rdna::analysis::Expr, m: &mut u32, depth: u32) {
+        e.visit(&mut |leaf, ptr| {
+            if let Some(l) = leaf {
+                walk(plan, l, m, depth);
+            }
+            if let Some(p) = ptr {
+                walk_ptr(p, m);
+            }
+        });
+    }
+    fn walk(plan: &rdna::analysis::Plan, p: &Prov, m: &mut u32, depth: u32) {
+        // (Too deep: every word, as a dependency nobody followed.)
+        if depth > 16 {
+            *m = u32::MAX;
+            return;
+        }
+        match p {
+            Prov::User(i) => *m |= 1 << (*i).min(31),
+            Prov::Record(w) => {
+                walk_ptr(&w.base, m);
+                walk(plan, &w.word1, m, depth + 1);
+                walk(plan, &w.records, m, depth + 1);
+                walk(plan, &w.from, m, depth + 1);
+                walk(plan, &w.first, m, depth + 1);
+            }
+            Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
+            Prov::Table(pc, _) => walk_load(plan, *pc, m, depth + 1),
+            Prov::Expr(e) => walk_expr(plan, e, m, depth + 1),
+            Prov::Unknown | Prov::Const(_) => {}
+            #[allow(unreachable_patterns)]
+            _ => *m = u32::MAX,
+        }
+    }
+    let mut m = 0u32;
+    for r in &plan.resources {
+        for d in &r.dwords {
+            walk(plan, d, &mut m, 0);
+        }
+        if let Some(pc) = r.table {
+            walk_load(plan, pc, &mut m, 0);
+        }
+    }
+    m
+}
+
+/// Whether a program reads scalar registers at a computed index (`s_movrel*`): user words it may
+/// read are not those its plan names, so a kept preparation of it depends on all of them (R2).
+fn indexes_sgprs(plan_key: u64, insts: &[rdna::Inst]) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<u64, bool>> = std::cell::RefCell::new(HashMap::new());
+    }
+    SEEN.with(|m| *m.borrow_mut().entry(plan_key).or_insert_with(|| insts.iter().any(|i| i.base_name().is_some_and(|n| n.starts_with("s_movrel")))))
+}
+
+/// Whether the kept part's words still read as they did (as `words_unchanged_fast` for a hit).
+fn kept_words_hold(p: &Prepared, k: &Kept) -> bool {
+    thread_local! {
+        static NOW: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let Some(words) = p.words.get(..k.words) else { return false };
+    let checked = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen;
+    let fwd = super::forward::active();
+    NOW.with(|now| {
+        words_match(&k.ranges, words, &mut now.borrow_mut(), |a, n| !checked || super::cp::guest_readable(a, n), |a, out| {
+            for (j, o) in out.iter_mut().enumerate() {
+                *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
+            }
+            if fwd {
+                super::forward::overlay(a, out);
+            }
+        })
+    })
 }
 
 /// The bytes kept entries hold, every thread's (their preparations' found blocks counted whole,
@@ -4485,11 +4683,46 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
         let ways: [Option<&PsFullKey>; PS_FULL_WAYS] = std::array::from_fn(|i| c.get(base + i).and_then(|e| e.as_ref()).map(|e| &e.key));
         ps_full_find(&ways, &key).map(|i| (base + i, c[base + i].as_ref().map(|e| e.p.clone())))
     });
+    // (`DS_PS_PARTIAL`: the same stage with only user words differing that nothing it resolved
+    // depends on, taken with this draw's user words.)
+    let found = match found {
+        Err(2) if ps_partial() > 0 => PS_FULL.with(|c| {
+            let c = c.borrow();
+            (0..PS_FULL_WAYS)
+                .find(|&i| c.get(base + i).and_then(|e| e.as_ref()).is_some_and(|e| e.key.same_stage(&key) && (0..32).all(|j| e.deps & 1 << j == 0 || e.key.user[j] == key.user[j])))
+                .map(|i| {
+                    partial_stat(7, 1);
+                    PARTIAL_USED.with(|u| u.set(true));
+                    let mut p = c[base + i].as_ref().map(|e| e.p.clone());
+                    if let Some(p) = &mut p {
+                        p.user = UserData::new(user);
+                        let n = (translate::SGPR_DATA_USER as usize).min(user.len()).min(p.sgpr_data.len());
+                        p.sgpr_data[..n].copy_from_slice(&user[..n]);
+                    }
+                    (base + i, p)
+                })
+                .ok_or(2)
+        }),
+        f => f,
+    };
     let (at, p) = match found {
         Ok((at, Some(p))) => (at, p),
         Ok(_) => return None,
         Err(k) => {
             ps_full_stat(k, 1);
+            if k == 2 && ps_partial() > 0 {
+                // (The same stage's most recently used way, and the user words that differ.)
+                PS_FULL.with(|c| {
+                    let c = c.borrow();
+                    let way = (0..PS_FULL_WAYS).filter_map(|i| c.get(base + i).and_then(|e| e.as_ref())).filter(|e| e.key.same_stage(&key)).max_by_key(|e| e.used);
+                    if let Some(e) = way {
+                        if let Some(kept) = &e.kept {
+                            let d = (0..32).filter(|&j| e.key.user[j] != key.user[j]).fold(0u32, |m, j| m | 1 << j);
+                            PARTIAL_HINT.with(|h| *h.borrow_mut() = Some((e.p.clone(), kept.clone(), d)));
+                        }
+                    }
+                });
+            }
             return None;
         }
     };
@@ -4560,7 +4793,12 @@ fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared
         // (What the entries hold, every thread's: the replaced entry's bytes go.)
         let gone = ways[i].as_ref().map_or(0, |e| e.bytes);
         PS_FULL_BYTES.fetch_add(bytes.wrapping_sub(gone), std::sync::atomic::Ordering::Relaxed);
-        ways[i] = Some(PsFull { key, p: p.clone(), used: tmpl_tick(), bytes });
+        let kept = PREP_KEPT.with(|k| k.borrow_mut().take()).map(std::rc::Rc::new);
+        let deps = match &kept {
+            Some(k) if !k.linked => user_deps(&p.tr.plan) | res_user_deps(&p.tr.plan),
+            _ => u32::MAX,
+        };
+        ways[i] = Some(PsFull { key, p: p.clone(), used: tmpl_tick(), bytes, kept, deps });
     });
 }
 
@@ -4607,6 +4845,51 @@ fn words_match(reads: &[(u64, u64)], words: &[u32], now: &mut Vec<u32>, readable
         k += m;
     }
     k == words.len()
+}
+
+#[cfg(test)]
+mod ps_partial_tests {
+    use super::res_user_deps;
+    use rdna::analysis::{BufLoad, Expr, Plan, Prov, Ptr, RecordWord, ResKind, Resource, ScalarLoad, Shared};
+
+    fn res(kind: ResKind, dwords: Vec<Prov>, table: Option<u32>) -> Resource {
+        Resource { kind, dwords, written: false, read: true, formatted: false, atomic: false, table, extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false }
+    }
+
+    /// A buffer through a pointer in user words 4-5 and a texture table whose entries the draw's
+    /// records name, the records behind a pointer loaded from user words 8-9 and counted by word
+    /// 12: the resources depend on 4, 5, 8, 9 and 12, and on nothing a scalar load alone reads.
+    #[test]
+    fn resources_depend_on_user_words_through_pointers_tables_and_records() {
+        let mut plan = Plan::default();
+        plan.resources.push(res(ResKind::Buffer, vec![Prov::Mem(Ptr::User(4), 0), Prov::Mem(Ptr::User(4), 4)], None));
+        let records = Ptr::Mem(Shared::new(Ptr::User(8)), 0x10);
+        plan.table_picks.insert(0x40, BufLoad { base: records.clone(), word1: Prov::Const(0), records: Prov::User(12), at: 0, reg: Expr::Leaf(Prov::Const(0)) });
+        plan.resources.push(res(ResKind::ImageTable, vec![Prov::Mem(Ptr::User(2), 0)], Some(0x40)));
+        // (A scalar load of per-draw constants behind user words 0-1: the descriptors do not
+        // follow it.)
+        plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 4 });
+        let m = res_user_deps(&plan);
+        for w in [2, 3, 4, 5, 8, 9, 12] {
+            assert!(m & 1 << w != 0, "word {w}");
+        }
+        assert_eq!(m & 0b11, 0, "a scalar load's pointer alone");
+        // (The same words through a record word inside an expression.)
+        let mut plan = Plan::default();
+        let rec = RecordWord { base: Ptr::User(20), word1: Prov::User(22), records: Prov::Const(4), at: 0, step: 16, from: Prov::User(23), first: Prov::Const(0) };
+        plan.resources.push(res(ResKind::Image, vec![Prov::Expr(Shared::new(Expr::Leaf(Prov::Record(Shared::new(rec)))))], None));
+        assert_eq!(res_user_deps(&plan), 1 << 20 | 1 << 21 | 1 << 22 | 1 << 23);
+    }
+
+    /// A table read at a run-time offset (`Prov::Table`) depends on the load at that pc.
+    #[test]
+    fn a_table_entry_depends_on_its_loads_pointer() {
+        let mut plan = Plan::default();
+        plan.loads.push(ScalarLoad { ptr: Ptr::Mem(Shared::new(Ptr::User(6)), 8), offset: 0, dwords: 8 });
+        plan.inst_load.insert(0x80, 0);
+        plan.resources.push(res(ResKind::Image, vec![Prov::Table(0x80, 0)], None));
+        assert_eq!(res_user_deps(&plan), 0b11 << 6);
+    }
 }
 
 #[cfg(test)]
@@ -4726,10 +5009,27 @@ fn ps_full_line(hz: f64) -> String {
     }
     let per_hit = if v[0] == 0 { 0.0 } else { v[7] as f64 * 1e9 / hz / v[0] as f64 };
     let r: Vec<u64> = PS_FULL_REFUSED.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let q: Vec<u64> = PARTIAL_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let partial = if ps_partial() == 0 {
+        String::new()
+    } else {
+        format!(
+            "; partial (`DS_PS_PARTIAL` {}): taken with other user words nothing depends on {}, resources kept {} ({:.0} ns each), refused: a resource depends on a changed word {}, a word read changed {}, an open buffer {}; checked {}, differing {}",
+            ps_partial(),
+            q[7],
+            q[0],
+            if q[0] == 0 { 0.0 } else { q[6] as f64 * 1e9 / hz / q[0] as f64 },
+            q[1],
+            q[2],
+            q[3],
+            q[4],
+            q[5]
+        )
+    };
     let c: Vec<u64> = PS_FULL_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let census = if c[0] == 0 { String::new() } else { format!("; keys looked up {}, seen before in the same flip on the thread {}, seen in the flip before only {}", c[0], c[1], c[2]) };
     format!(
-        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {} (unread ranges {}, probes {}, learned tables {}); entries hold {:.1} MiB{census}\n",
+        "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {} (unread ranges {}, probes {}, learned tables {}); entries hold {:.1} MiB{partial}{census}\n",
         v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6], r[0], r[1], r[2], PS_FULL_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1 << 20) as f64
     )
 }
@@ -7840,6 +8140,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 }
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
+    let code_hash_in = code_hash;
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
     let tracing = traces(code_hash, &insts);
@@ -7953,7 +8254,46 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = translate::Learn::No;
     let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
-    for (i, res) in plan.resources.iter().enumerate() {
+    // (`DS_PS_PARTIAL`: the same stage's kept resources while no user word they depend on changed
+    // and every word they read is unchanged.)
+    let hint = if spec.stage == Stage::Fragment { PARTIAL_HINT.with(|h| h.borrow_mut().take()) } else { None };
+    let taken = hint.and_then(|(kp, kept, d)| {
+        let deps = RES_DEPS.with(|m| *m.borrow_mut().entry(plan_key).or_insert_with(|| res_user_deps(&plan)));
+        let why = if deps & d != 0 {
+            1
+        } else if plan.resources.iter().any(|r| r.open) {
+            3
+        } else if kp.resources.len() != plan.resources.len() || !kept_words_hold(&kp, &kept) {
+            2
+        } else {
+            0
+        };
+        if why != 0 {
+            partial_stat(why, 1);
+            return None;
+        }
+        Some((kp, kept))
+    });
+    if let Some((kp, kept)) = &taken {
+        partial_stat(0, 1);
+        PARTIAL_USED.with(|u| u.set(true));
+        resources.extend(kp.resources.iter().cloned());
+        res_addrs.extend(kp.res_addrs.iter().copied());
+        spec.resources.extend(kept.spec_res.iter().cloned());
+        picks = kept.picks.clone();
+        specialized = kept.specialized;
+        rd.reads.extend_from_slice(&kept.ranges);
+        rd.words.extend_from_slice(&kp.words[..kept.words]);
+        // (As a fresh preparation notes them.)
+        for r in resources.iter() {
+            match r {
+                Resolved::Image(t) => super::lodstats::note(&t.raw),
+                Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| super::lodstats::note(&t.raw)),
+                _ => {}
+            }
+        }
+    }
+    for (i, res) in plan.resources.iter().enumerate().take(if taken.is_some() { 0 } else { usize::MAX }) {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
             Some(Prov::Mem(ptr, off)) => rd.chain(plan.chain_ids.get(plan.loads.len() + i).copied().unwrap_or(u32::MAX), ptr, user).map(|b| b + *off as u64),
@@ -8356,6 +8696,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     }
     prep_lap(5);
     let res_reads = rd.reads.len();
+    let kept_part = (spec.stage == Stage::Fragment && ps_partial() > 0).then(|| (rd.reads[..res_reads].to_vec(), rd.words.len()));
     // Depth views keep the hardware comparison, color views emulate it: the
     // image cache decides, for the images comparison instructions sample
     // (the others' translation does not depend on it).
@@ -8572,6 +8913,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             _ => {}
         }
+    }
+    if let Some((ranges, words)) = kept_part {
+        PREP_KEPT.with(|k| *k.borrow_mut() = Some(Kept { spec_res: spec.resources.clone(), picks, specialized, ranges, words, linked: code_hash != code_hash_in || indexes_sgprs(plan_key, &insts) }));
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());
