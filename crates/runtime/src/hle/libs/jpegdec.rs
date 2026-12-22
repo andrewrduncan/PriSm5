@@ -1,141 +1,306 @@
-//! libSceJpegDec: bring-up probe. The parameter blocks' layouts are not known yet, so the first
-//! calls of each entry log their pointer arguments' first 64 bytes (and any JPEG stream, FF D8 FF,
-//! found through them) while answering as a decoder that accepted the work. A decoder follows
-//! once the layouts are read from these logs.
+//! libSceJpegDec: JPEG streams decoded on the host (zune-jpeg). The parameter blocks, checks and
+//! results are the console module's; its work memory only holds our handle.
 
 use crate::hle::Registry;
 use crate::{reg, sysv};
-use std::sync::atomic::{AtomicU32, Ordering};
+use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
-static SHOWN: AtomicU32 = AtomicU32::new(0);
-const ERROR_INVALID_PARAM: i32 = 0x8065_0002u32 as i32;
-const ERROR_DECODE: i32 = 0x8065_0010u32 as i32;
+const fn err(n: u32) -> i32 {
+    (0x8065_0000 | n) as i32
+}
+const INVALID_ADDR: i32 = err(1);
+const INVALID_SIZE: i32 = err(2);
+const INVALID_PARAM: i32 = err(3);
+const INVALID_HANDLE: i32 = err(4);
+const COEFFICIENT_MEMORY: i32 = err(5);
+const TOO_WIDE: i32 = err(6);
+const INVALID_DATA: i32 = err(0x10);
+const UNSUPPORTED_COLOUR: i32 = err(0x11);
+const DECODE_ERROR: i32 = err(0x12);
 
-/// A guest pointer worth reading: guest memory the map knows, or the guest stacks (0xfb..), which
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CreateParam {
+    size: u32,
+    /// 1: colour conversion for the usual samplings, 2: for all.
+    attribute: u32,
+    max_width: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ParseParam {
+    jpeg: u64,
+    jpeg_size: u32,
+    mode: u16,
+    down_scale: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecodeParam {
+    jpeg: u64,
+    image: u64,
+    coefficients: u64,
+    jpeg_size: u32,
+    image_size: u32,
+    coefficients_size: u32,
+    mode: u16,
+    down_scale: u16,
+    format: u16,
+    alpha: u16,
+    /// Bytes from row to row; 0: rows without a gap.
+    pitch: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct ImageInfo {
+    width: u32,
+    height: u32,
+    /// 0 unknown, 1 YCbCr, 2 grey.
+    colour_space: u16,
+    components: u16,
+    ids: [u8; 4],
+    sampling: [u8; 4],
+    coefficients_size: u32,
+    attribute: u32,
+    out_width: u32,
+    out_height: u32,
+}
+
+/// What a handle points at: the first 32-byte step inside the work memory.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Context {
+    this: u64,
+    max_width: u32,
+}
+
+const _: () = assert!(size_of::<CreateParam>() == 0xC && size_of::<ParseParam>() == 0x10);
+const _: () = assert!(size_of::<DecodeParam>() == 0x30 && size_of::<ImageInfo>() == 0x24);
+
+/// A guest range worth touching: memory the map knows, or the guest stacks (0xfb..), which
 /// `mem::readable` does not answer for.
 fn ok(a: u64, n: u64) -> bool {
-    a >= 0x10000 && (crate::mem::readable(a, n) || (0xfb_0000_0000..0xfc_0000_0000).contains(&a))
+    a >= 0x10000 && (crate::mem::readable(a, n) || ((0xfb_0000_0000..0xfc_0000_0000).contains(&a) && a + n <= 0xfc_0000_0000))
 }
 
-fn hex(a: u64, n: u64) -> String {
-    if !ok(a, n) {
-        return "-".into();
-    }
-    let b = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
-    b.chunks(8).map(|c| c.iter().map(|x| format!("{x:02x}")).collect::<String>()).collect::<Vec<_>>().join(" ")
+/// The block at `a`, or None for an address that holds none.
+unsafe fn read<T: Copy>(a: u64) -> Option<T> {
+    ok(a, size_of::<T>() as u64).then(|| std::ptr::read_unaligned(a as *const T))
 }
 
-/// The qwords of [a, a+64) that point at a JPEG stream.
-fn jpeg_refs(a: u64) -> String {
-    if !ok(a, 64) {
-        return String::new();
+/// The work memory a decoder of these parameters asks for.
+fn work_size(p: &CreateParam) -> Result<u32, i32> {
+    if p.size as usize != size_of::<CreateParam>() {
+        return Err(INVALID_SIZE);
     }
-    let mut s = String::new();
-    for i in 0..8 {
-        let p = unsafe { std::ptr::read_unaligned((a + 8 * i) as *const u64) };
-        if ok(p, 4) {
-            let b = unsafe { std::slice::from_raw_parts(p as *const u8, 4) };
-            if b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff {
-                s += &format!(" [+{:#x} -> JPEG at {p:#x}]", 8 * i);
+    if !matches!(p.attribute, 1 | 2) || !(1..=65535).contains(&p.max_width) {
+        return Err(INVALID_PARAM);
+    }
+    Ok(29536 + (p.max_width.next_multiple_of(32) + 16) * if p.attribute == 1 { 54 } else { 166 })
+}
+
+fn scale_ok(mode: u16, down_scale: u16) -> bool {
+    mode <= 1 && matches!(down_scale, 1 | 2 | 4 | 8)
+}
+
+/// The image a stream's frame header describes. None: no such header before the first scan.
+fn parse(b: &[u8], down_scale: u16) -> Option<ImageInfo> {
+    if !b.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let (mut at, mut jfif) = (2, false);
+    loop {
+        if *b.get(at)? != 0xff {
+            return None;
+        }
+        let marker = *b.get(at + 1)?;
+        match marker {
+            // (Fill bytes, and markers without a segment.)
+            0xff => {
+                at += 1;
+                continue;
+            }
+            0x01 | 0xd0..=0xd8 => {
+                at += 2;
+                continue;
+            }
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([*b.get(at + 2)?, *b.get(at + 3)?]) as usize;
+        let seg = b.get(at + 4..at + 2 + len.max(2))?;
+        jfif |= marker == 0xe0;
+        // SOF0 to SOF2: baseline, extended, progressive.
+        if matches!(marker, 0xc0..=0xc2) {
+            return frame(seg, marker == 0xc2, jfif, down_scale as u32);
+        }
+        at += 2 + len.max(2);
+    }
+}
+
+fn frame(seg: &[u8], progressive: bool, jfif: bool, scale: u32) -> Option<ImageInfo> {
+    let n = *seg.get(5)? as usize;
+    let parts = seg.get(6..6 + 3 * n)?;
+    let (h, w) = (u16::from_be_bytes([seg[1], seg[2]]) as u32, u16::from_be_bytes([seg[3], seg[4]]) as u32);
+    if w == 0 || h == 0 || !(1..=4).contains(&n) {
+        return None;
+    }
+    let mut i = ImageInfo { width: w, height: h, components: n as u16, out_width: w.div_ceil(scale), out_height: h.div_ceil(scale), ..Default::default() };
+    // The largest sampling of each direction, and the 8x8 blocks of one unit of all components.
+    let (mut hm, mut vm, mut blocks) = (1, 1, 0);
+    for (c, p) in parts.chunks_exact(3).enumerate() {
+        (i.ids[c], i.sampling[c]) = (p[0], p[1]);
+        let (ch, cv) = if n == 1 { (1, 1) } else { (p[1] as u32 >> 4, p[1] as u32 & 15) };
+        if ch == 0 || cv == 0 {
+            return None;
+        }
+        (hm, vm, blocks) = (hm.max(ch), vm.max(cv), blocks + ch * cv);
+    }
+    if n == 1 {
+        (i.colour_space, i.attribute) = (2, 1);
+    } else if n == 3 && (jfif || i.ids[..3] == [1, 2, 3]) {
+        (i.colour_space, i.attribute) = (1, if 12 / hm * blocks < 37 { 1 } else { 2 });
+    }
+    if progressive {
+        let units = w.div_ceil(8 * hm) as u64 * h.div_ceil(8 * vm) as u64;
+        i.coefficients_size = u32::try_from(units * blocks as u64 * 128 + 64).ok()?;
+    }
+    Some(i)
+}
+
+/// Bytes of a pixel in `format`: 0 RGBA, 1 BGRA, 11 one byte of luma.
+fn texel(format: u16) -> Option<u32> {
+    match format {
+        0 | 1 => Some(4),
+        11 => Some(1),
+        _ => None,
+    }
+}
+
+/// The bytes from row to row, once the image fits the memory given.
+fn fit(i: &ImageInfo, p: &DecodeParam, texel: u32, max_width: u32) -> Result<u64, i32> {
+    if i.coefficients_size != 0 && (p.coefficients == 0 || p.coefficients_size < i.coefficients_size) {
+        return Err(COEFFICIENT_MEMORY);
+    }
+    if i.colour_space == 0 {
+        return Err(UNSUPPORTED_COLOUR);
+    }
+    let row = i.out_width as u64 * texel as u64;
+    let pitch = if p.pitch != 0 { p.pitch as u64 } else { row };
+    let all = pitch * i.out_height as u64;
+    if p.pitch != 0 && (pitch < row || pitch % texel as u64 != 0 || all >= 1 << 31 || all > p.image_size as u64) {
+        return Err(INVALID_PARAM);
+    }
+    if all > p.image_size as u64 {
+        return Err(INVALID_SIZE);
+    }
+    if i.out_width.next_multiple_of(32) > max_width {
+        return Err(TOO_WIDE);
+    }
+    Ok(pitch)
+}
+
+/// The stream's pixels in `format`, rows without a gap.
+fn decode(b: &[u8], i: &ImageInfo, scale: u32, format: u16, alpha: u8) -> Result<Vec<u8>, i32> {
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), opts);
+    let rgb = d.decode().map_err(|e| {
+        crate::warn!("libSceJpegDec: a stream of {:#x} bytes does not decode: {e:?}", b.len());
+        DECODE_ERROR
+    })?;
+    let (w, h) = (i.width as usize, i.height as usize);
+    if rgb.len() != w * h * 3 {
+        return Err(DECODE_ERROR);
+    }
+    let (ow, oh, s) = (i.out_width as usize, i.out_height as usize, scale as usize);
+    let mut out = Vec::with_capacity(ow * oh * 4);
+    for y in 0..oh {
+        for x in 0..ow {
+            // (Scaled down: the mean of the pixels one stands for.)
+            let (mut sum, mut n) = ([0u32; 3], 0);
+            for sy in y * s..(y * s + s).min(h) {
+                for sx in x * s..(x * s + s).min(w) {
+                    let p = &rgb[(sy * w + sx) * 3..][..3];
+                    (sum[0], sum[1], sum[2], n) = (sum[0] + p[0] as u32, sum[1] + p[1] as u32, sum[2] + p[2] as u32, n + 1);
+                }
+            }
+            let [r, g, b] = sum.map(|v| (v + n / 2) / n);
+            match format {
+                0 => out.extend([r as u8, g as u8, b as u8, alpha]),
+                1 => out.extend([b as u8, g as u8, r as u8, alpha]),
+                _ => out.push(((77 * r + 150 * g + 29 * b) >> 8) as u8),
             }
         }
     }
-    s
+    Ok(out)
 }
 
-fn probe(name: &str, args: &[u64]) {
-    if SHOWN.fetch_add(1, Ordering::Relaxed) >= 12 {
-        return;
+unsafe fn context(handle: u64) -> Option<Context> {
+    if handle % 32 != 0 {
+        return None;
     }
-    let mut s = format!("libSceJpegDec probe: {name}(");
-    for (i, &a) in args.iter().enumerate() {
-        s += &format!("{}{a:#x}", if i > 0 { ", " } else { "" });
-    }
-    s += ")";
-    for (i, &a) in args.iter().enumerate() {
-        let h = hex(a, 64);
-        if h != "-" {
-            s += &format!("\n    arg{i} {a:#x}: {h}{}", jpeg_refs(a));
-        }
-    }
-    crate::info!("{s}");
+    read::<Context>(handle).filter(|c| c.this == handle)
 }
 
 sysv! {
-    fn sceJpegDecQueryMemorySize(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
-        probe("QueryMemorySize", &[a0, a1, a2, a3]);
-        0x4_0000
+    fn sceJpegDecQueryMemorySize(param: u64) -> i32 {
+        let Some(p) = read::<CreateParam>(param) else { return INVALID_ADDR };
+        work_size(&p).map_or_else(|e| e, |n| n as i32)
     }
-    fn sceJpegDecCreate(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
-        probe("Create", &[a0, a1, a2, a3]);
-        if ok(a3, 8) {
-            *(a3 as *mut u64) = 1;
-        }
+    fn sceJpegDecCreate(param: u64, work: u64, size: u32, handle: u64) -> i32 {
+        let Some(p) = read::<CreateParam>(param) else { return INVALID_ADDR };
+        let need = match work_size(&p) { Ok(n) => n, Err(e) => return e };
+        if work == 0 { return INVALID_ADDR; }
+        if size < need { return INVALID_SIZE; }
+        if !ok(handle, 8) || !ok(work, need as u64) { return INVALID_ADDR; }
+        let at = work.next_multiple_of(32);
+        std::ptr::write(at as *mut Context, Context { this: at, max_width: p.max_width.next_multiple_of(32) });
+        std::ptr::write_unaligned(handle as *mut u64, at);
         0
     }
-    fn sceJpegDecDelete(a0: u64) -> i32 {
-        probe("Delete", &[a0]);
+    fn sceJpegDecDelete(handle: u64) -> i32 {
+        if context(handle).is_none() { return INVALID_HANDLE; }
+        std::ptr::write(handle as *mut Context, Context { this: 0, max_width: 0 });
         0
     }
-    fn sceJpegDecParseHeader(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
-        probe("ParseHeader", &[a0, a1, a2, a3]);
-        // (Guess, to see what Decode is given next: arg0 {u64 stream, u32 size, ..}; arg1 the
-        // image info, width and height in its first words.)
-        if ok(a0, 16) && ok(a1, 16) {
-            let (data, size) = (*(a0 as *const u64), *((a0 + 8) as *const u32));
-            if ok(data, size as u64) && size > 0 {
-                let bytes = std::slice::from_raw_parts(data as *const u8, size as usize);
-                let mut d = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
-                if d.decode_headers().is_ok() {
-                    if let Some(i) = d.info() {
-                        crate::info!("libSceJpegDec probe: stream {data:#x}+{size:#x}: {}x{} components {}", i.width, i.height, i.components);
-                        for (k, v) in [i.width as u32, i.height as u32, i.width as u32, i.height as u32].into_iter().enumerate() {
-                            *((a1 + 4 * k as u64) as *mut u32) = v;
-                        }
-                    }
-                }
-            }
-        }
+    fn sceJpegDecParseHeader(param: u64, info: u64) -> i32 {
+        let Some(p) = read::<ParseParam>(param) else { return INVALID_ADDR };
+        if p.jpeg == 0 { return INVALID_ADDR; }
+        if p.jpeg_size == 0 { return INVALID_SIZE; }
+        if !scale_ok(p.mode, p.down_scale) { return INVALID_PARAM; }
+        if !ok(info, size_of::<ImageInfo>() as u64) || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
+        let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
+        let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
+        std::ptr::write_unaligned(info as *mut ImageInfo, i);
         0
     }
-    /// Decode param (layout read from GT7's calls): +0x00 u64 stream, +0x08 u64 output,
-    /// +0x18 u32 stream size, +0x1c u32 output size, +0x2a u8 alpha, +0x2c u32 row pitch in
-    /// bytes. Output: 8-bit RGBA rows (the alpha given).
-    fn sceJpegDecDecode(handle: u64, param: u64, a2: u64, a3: u64) -> i32 {
-        probe("Decode", &[handle, param, a2, a3]);
-        if !ok(param, 0x30) { return ERROR_INVALID_PARAM; }
-        let stream = *(param as *const u64);
-        let out = *((param + 8) as *const u64);
-        let size = *((param + 0x18) as *const u32) as u64;
-        let out_size = *((param + 0x1c) as *const u32) as u64;
-        let alpha = *((param + 0x2a) as *const u8);
-        let pitch = *((param + 0x2c) as *const u32) as u64;
-        if !ok(stream, size) || size == 0 || out == 0 { return ERROR_INVALID_PARAM; }
-        let bytes = std::slice::from_raw_parts(stream as *const u8, size as usize);
-        let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
-            .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
-        let mut d = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), opts);
-        let px = match d.decode() {
-            Ok(px) => px,
-            Err(e) => {
-                crate::warn!("libSceJpegDec: decode of {stream:#x}+{size:#x} failed: {e:?}");
-                return ERROR_DECODE;
-            }
+    /// Returns the image's width and height as 16 bits each. `info` may be null.
+    fn sceJpegDecDecode(handle: u64, param: u64, info: u64) -> i32 {
+        let Some(c) = context(handle) else { return INVALID_HANDLE };
+        let Some(p) = read::<DecodeParam>(param) else { return INVALID_ADDR };
+        if p.jpeg == 0 || p.image == 0 { return INVALID_ADDR; }
+        if p.jpeg_size == 0 || p.image_size == 0 { return INVALID_SIZE; }
+        if !scale_ok(p.mode, p.down_scale) || p.alpha > 255 { return INVALID_PARAM; }
+        let Some(texel) = texel(p.format) else {
+            crate::warn!("libSceJpegDec: pixel format {} is not written yet", p.format);
+            return INVALID_PARAM;
         };
-        let Some(info) = d.info() else { return ERROR_DECODE };
-        let (w, h) = (info.width as u64, info.height as u64);
-        let pitch = if pitch >= w * 4 { pitch } else { w * 4 };
-        let rows = if out_size > 0 { h.min(out_size / pitch) } else { h };
-        for y in 0..rows {
-            let dst = std::slice::from_raw_parts_mut((out + y * pitch) as *mut u8, (w * 4) as usize);
-            dst.copy_from_slice(&px[(y * w * 4) as usize..((y + 1) * w * 4) as usize]);
-            for a in dst.chunks_exact_mut(4) { a[3] = alpha; }
+        if p.image % texel as u64 != 0 || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
+        let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
+        let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
+        let pitch = match fit(&i, &p, texel, c.max_width) { Ok(n) => n, Err(e) => return e };
+        if !ok(p.image, pitch * i.out_height as u64) { return INVALID_ADDR; }
+        let px = match decode(b, &i, p.down_scale as u32, p.format, p.alpha as u8) { Ok(px) => px, Err(e) => return e };
+        for (y, row) in px.chunks_exact((i.out_width * texel) as usize).enumerate() {
+            std::ptr::copy_nonoverlapping(row.as_ptr(), (p.image + y as u64 * pitch) as *mut u8, row.len());
         }
-        static SAID: AtomicU32 = AtomicU32::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            crate::info!("libSceJpegDec: decoded {stream:#x}+{size:#x}: {w}x{h} RGBA to {out:#x} pitch {pitch} ({rows} rows)");
+        if ok(info, size_of::<ImageInfo>() as u64) {
+            std::ptr::write_unaligned(info as *mut ImageInfo, i);
         }
-        0
+        if i.out_width > 32767 || i.out_height > 32767 { 0 } else { (i.out_width << 16 | i.out_height) as i32 }
     }
 }
 
@@ -143,4 +308,77 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceJpegDec", [
         sceJpegDecQueryMemorySize, sceJpegDecCreate, sceJpegDecDelete, sceJpegDecParseHeader, sceJpegDecDecode,
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two flat 8x8 blocks each: grey 40 and 200; red (200,30,30) and blue (30,30,200).
+    const GREY: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x10,
+        0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07, 0x08, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        0x3f, 0x00, 0x74, 0xe8, 0xa0, 0x7f, 0xff, 0xd9,
+    ];
+    const COLOUR: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x10,
+        0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x1c, 0x00, 0x00,
+        0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda,
+        0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00, 0x64, 0x0a, 0x23, 0xd5,
+        0x33, 0xe7, 0xe4, 0x73, 0x8f, 0xff, 0xd9,
+    ];
+
+    fn near(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 6)
+    }
+
+    #[test]
+    fn a_header_gives_size_colour_and_sampling() {
+        let g = parse(GREY, 1).unwrap();
+        assert_eq!((g.width, g.height, g.colour_space, g.components, g.attribute), (16, 8, 2, 1, 1));
+        let c = parse(COLOUR, 4).unwrap();
+        assert_eq!((c.width, c.height, c.colour_space, c.components), (16, 8, 1, 3));
+        assert_eq!((c.ids, c.sampling, c.out_width, c.out_height), ([1, 2, 3, 0], [0x11, 0x11, 0x11, 0], 4, 2));
+        assert_eq!(parse(&GREY[..20], 1), None);
+        assert_eq!(parse(b"no picture", 1), None);
+    }
+
+    #[test]
+    fn pixels_come_in_the_format_asked_for() {
+        let c = parse(COLOUR, 1).unwrap();
+        let px = decode(COLOUR, &c, 1, 0, 0x80).unwrap();
+        assert_eq!(px.len(), 16 * 8 * 4);
+        assert!(near(&px[..4], &[200, 30, 30, 0x80]) && near(&px[15 * 4..16 * 4], &[30, 30, 200, 0x80]), "{:?} {:?}", &px[..4], &px[60..64]);
+        let px = decode(COLOUR, &c, 1, 1, 0xff).unwrap();
+        assert!(near(&px[..4], &[30, 30, 200, 0xff]), "{:?}", &px[..4]);
+        let g = parse(GREY, 8).unwrap();
+        assert!(near(&decode(GREY, &g, 8, 11, 0).unwrap(), &[40, 200]));
+    }
+
+    #[test]
+    fn an_image_must_fit_its_memory_and_decoder() {
+        let c = parse(COLOUR, 1).unwrap();
+        let p = DecodeParam { jpeg: 1, image: 4, coefficients: 0, jpeg_size: 1, image_size: 512, coefficients_size: 0, mode: 0, down_scale: 1, format: 0, alpha: 255, pitch: 0 };
+        assert_eq!(fit(&c, &p, 4, 32), Ok(64));
+        assert_eq!(fit(&c, &DecodeParam { image_size: 511, ..p }, 4, 32), Err(INVALID_SIZE));
+        assert_eq!(fit(&c, &DecodeParam { pitch: 60, ..p }, 4, 32), Err(INVALID_PARAM));
+        assert_eq!(fit(&c, &DecodeParam { pitch: 256, image_size: 2048, ..p }, 4, 32), Ok(256));
+        assert_eq!(fit(&c, &p, 4, 0), Err(TOO_WIDE));
+        assert_eq!(fit(&ImageInfo { coefficients_size: 64, ..c }, &p, 4, 32), Err(COEFFICIENT_MEMORY));
+        assert_eq!(work_size(&CreateParam { size: 12, attribute: 1, max_width: 1920 }), Ok(29536 + 1936 * 54));
+        assert_eq!(work_size(&CreateParam { size: 12, attribute: 3, max_width: 1920 }), Err(INVALID_PARAM));
+    }
 }
