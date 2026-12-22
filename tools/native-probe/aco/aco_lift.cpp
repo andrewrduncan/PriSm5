@@ -931,6 +931,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       unsigned loads = 0;
       for (size_t i = 1; i < code.size(); ++i) {
          Line line = code[i];
+         unsigned borrowed = limit;
          if (line.mn.rfind("image_", 0) == 0) {
             auto mod = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_table:",0)==0; });
             int64_t offset;
@@ -940,13 +941,39 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             line.mods.erase(mod);
             auto scratch = scratch_mod(line.mods);
             uint32_t octets = 0;
-            if (scratch != line.mods.end()) {
+            bool annotated = scratch != line.mods.end();
+            if (annotated) {
                octets = scratch_mask(*scratch);
                line.mods.erase(scratch);
             }
             unsigned local = descriptor;
             if (local == limit) {
                local = dead_octet(octets, pointer, interp_save);
+               if (local == limit && compute_image_table && gfx == GFX12 && !has_interp &&
+                   regs.highest_v <= 255 && annotated) {
+                  // The T# itself is replaced by this load. Preserve all eight guest
+                  // words through the MIMG, including those live on a loop backedge.
+                  // Read/write-lane ignore EXEC and preserve SCC. Lanes 0:1 may
+                  // already hold the table pointer. The pointer SGPR pair, if any,
+                  // is globally unused and cannot be part of the guest resource.
+                  RegTok src;
+                  if (!parse_reg(line.ops[2], &src) || src.vgpr || src.dwords != 8 ||
+                      src.reg.reg() % 4 || src.reg.reg() + 8 > limit)
+                     die("cannot preserve image resource");
+                  local = src.reg.reg();
+                  for (size_t j = 3; j < line.ops.size(); ++j) {
+                     RegTok other;
+                     if (!parse_reg(line.ops[j], &other) ||
+                         (!other.vgpr && other.reg.reg() < local + 8 && local < other.reg.reg() + other.dwords))
+                        die("cannot preserve overlapping image operands");
+                  }
+                  borrowed = local;
+                  for (unsigned j = 0; j < 8; ++j) {
+                     lowered.push_back(Line{std::move(line.labels), "v_writelane_b32",
+                         {"v" + std::to_string(regs.highest_v), sgpr(local + j), std::to_string(j + 2)}, {}});
+                     line.labels.clear();
+                  }
+               }
                if (local == limit) die("host image table has no dead scalar descriptor octet");
             }
             std::string resource = range(local, 8);
@@ -964,6 +991,11 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             ++loads;
          }
          lowered.push_back(std::move(line));
+         if (borrowed != limit) {
+            for (unsigned j = 0; j < 8; ++j)
+               lowered.push_back(Line{{}, "v_readlane_b32",
+                   {sgpr(borrowed + j), "v" + std::to_string(regs.highest_v), std::to_string(j + 2)}, {}});
+         }
       }
       if (!loads) die("host image table has no image loads");
       code = std::move(lowered);
