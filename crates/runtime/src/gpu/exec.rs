@@ -388,6 +388,20 @@ pub static FAST_CLEARS_LAYERED: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Of those, with the mip tail from a view of the tail block (`tune block_tails`).
 pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Block copies that copied (not placed), by destination texture: (base, width, height, format)
+/// -> (copies, texels copied). In the status line, the largest first (GR's 1.7 ms a flip of
+/// `sync_block_textures`, NATIVEC 2026-12-22).
+static BLOCK_COPY_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+
+/// The status line's part for `BLOCK_COPY_BY`: the eight textures copied into most, by texels.
+fn block_copy_line() -> String {
+    let g = BLOCK_COPY_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
+    format!("    block copies that copied, by texture (most texels first): {}\n", parts.join(", "))
+}
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Storage images bound one view per mip level (image_store_mip /
@@ -21694,6 +21708,13 @@ impl Exec {
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
+            if !b.placed && (!b.mips.is_empty() || b.tail.is_some()) {
+                let texels: u64 = b.mips.iter().map(|&l| ((b.width >> l).max(1) * b.scale) as u64 * ((b.height >> l).max(1) * b.scale) as u64 * b.layers as u64).sum();
+                let mut g = BLOCK_COPY_BY.lock();
+                let e = g.get_or_insert_with(HashMap::new).entry((b.key.base, b.key.width, b.key.height, b.key.format)).or_default();
+                e.0 += 1;
+                e.1 += texels;
+            }
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
@@ -28881,6 +28902,7 @@ pub fn status() -> String {
             MIP_VIEW_BINDINGS.load(Ordering::Relaxed),
             draw::ATTACHLESS.load(Ordering::Relaxed)
         )
+        + &block_copy_line()
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
@@ -29077,5 +29099,28 @@ fn log_program(addr: u64) {
             crate::info!("gpu: program {addr:#x} ({} instructions):\n    {}", insts.len(), lines.join("\n    "));
         }
         Err(e) => crate::info!("gpu: program {addr:#x}: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod block_copy_line_tests {
+    use super::*;
+
+    #[test]
+    fn largest_texel_count_first() {
+        *BLOCK_COPY_BY.lock() = None;
+        assert_eq!(block_copy_line(), "");
+        {
+            let mut g = BLOCK_COPY_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 2048, 2048, hal::Format::BC7_UNORM_BLOCK), (3, 3 * 512 * 512));
+            m.insert((0x2000, 11440, 11440, hal::Format::BC3_UNORM_BLOCK), (1, 2860 * 2860 * 16));
+        }
+        let l = block_copy_line();
+        let a = l.find("0x2000").unwrap();
+        let b = l.find("0x1000").unwrap();
+        assert!(a < b, "{l}");
+        assert!(l.contains("0x1000 2048x2048 BC7_UNORM_BLOCK 3 copies (0 Mtexels)"), "{l}");
+        *BLOCK_COPY_BY.lock() = None;
     }
 }
