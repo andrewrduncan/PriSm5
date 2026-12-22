@@ -773,6 +773,9 @@ impl NativeBackend {
                         }
                         if resource.kind == ResKind::Image {
                             let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
+                            if super::native_table::gfx12_constant_texel(raw).is_some() {
+                                continue;
+                            }
                             let texture = crate::native_images::GuestTexture::decode(raw);
                             let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
                                 .map_err(|why| format!("GFX12 display PS source: {why}"))?;

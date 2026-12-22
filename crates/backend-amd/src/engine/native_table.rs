@@ -37,6 +37,7 @@ pub(super) struct TableState {
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
     pool: Option<Arc<NativeImagePool>>,
+    constant_texel: Option<Arc<GpuBuf>>,
     retiring: Vec<(sync::Ticket, Vec<Keep>)>,
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
@@ -291,6 +292,33 @@ fn view_descriptor(mut d: [u32; 8], words: &[u32; 8]) -> [u32; 8] {
     d
 }
 
+/// A non-mipped 1×1 sampled view whose selectors use only the hardware zero and one values.
+/// Its backing bytes are immaterial, even when its guest address aliases a full plane.
+pub(super) fn gfx12_constant_texel(words: [u32; 8]) -> Option<u16> {
+    let texture = GuestTexture::decode(words);
+    let selectors = (words[3] & 0xfff) as u16;
+    (texture.format() == 1 && texture.dimensions() == (1, 1)
+        && words[3] >> 12 == 0x90500 && words[4] == 0 && words[5] == 0x0070_0000
+        && words[6] == 0 && words[7] == 0
+        && (0..4).all(|channel| (selectors >> (channel * 3)) & 7 <= 1)).then_some(selectors)
+}
+
+#[test]
+fn gfx12_constant_texels_do_not_alias_the_movie_plane() {
+    let constant = [0x0461_f0a0, 0x0010_0000, 0, 0x9050_0249, 0, 0x0070_0000, 0, 0];
+    assert_eq!(gfx12_constant_texel(constant), Some(0x249));
+    let mut zero = constant;
+    zero[3] &= !0xfff;
+    assert_eq!(gfx12_constant_texel(zero), Some(0));
+    let mut reads_memory = constant;
+    reads_memory[3] = 0x9050_0204;
+    assert_eq!(gfx12_constant_texel(reads_memory), None);
+    let mut full_plane = constant;
+    full_plane[1] = 0xc010_0000;
+    full_plane[2] = 0x021b_c3bf;
+    assert_eq!(gfx12_constant_texel(full_plane), None);
+}
+
 fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
     let mut h = Fnv::new();
     for w in words {
@@ -477,6 +505,21 @@ impl NativeBackend {
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
             if !written {
+                if self.gfx.is_gfx12() && let Some(selectors) = gfx12_constant_texel(words) {
+                    use crate::program::graphics::{host_image_2d_descriptor, HostImage2d, HostImageFormat};
+                    let mut state = self.table.lock().unwrap();
+                    if state.constant_texel.is_none() {
+                        let buffer = GpuBuf::shader_data(&self.dev, 4096, false)?;
+                        buffer.write(0, &[0; 128]);
+                        state.constant_texel = Some(Arc::new(buffer));
+                    }
+                    let buffer = state.constant_texel.as_ref().unwrap();
+                    table[slot] = host_image_2d_descriptor(self.gfx, HostImage2d {
+                        va: buffer.va, size: buffer.size, width: 1, height: 1,
+                        row_pitch: 128, modifier: 0, format: HostImageFormat::R8Unorm, dst_sel: selectors,
+                    }).ok_or("cannot bind constant gfx1201 sample")?;
+                    continue;
+                }
                 if let Some(descriptor) = render_targets.and_then(|targets| self.gfx12_colour_sample(words, targets)) {
                     table[slot] = descriptor;
                     continue;
@@ -646,6 +689,17 @@ impl NativeBackend {
             if let Some(bytes) = bytes {
                 if let Err(e) = image.write_back_all(bytes) {
                     eprintln!("native shadow write-back {:#x}: {e}", range.start);
+                } else if self.gfx.is_gfx12() && bytes.len() > 1 << 20
+                    && matches!((image.descriptor()[1] >> 17) & 255, 1 | 14)
+                    && std::env::var("DS_NATIVE_MOVIE_PLANES").as_deref() == Ok("1")
+                {
+                    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+                    let mut seen = SEEN.lock().unwrap();
+                    let seen = seen.get_or_insert_with(Default::default);
+                    if seen.len() < 32 && seen.insert(range.start) {
+                        let nonzero = bytes.iter().step_by(257).filter(|&&value| value != 0).count();
+                        eprintln!("native movie plane write-back {:#x} bytes {} nonzero samples {nonzero} ({why})", range.start, bytes.len());
+                    }
                 }
             }
         });
