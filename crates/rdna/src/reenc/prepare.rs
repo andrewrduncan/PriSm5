@@ -503,7 +503,7 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             // The guest VOP2 add writes the complete dword; the host
             // spelling is v_add_nc_u32. Extensions were refused above.
             || i.enc == Enc::Vop2 && name == "v_add_u32"
-            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_mul_lo_u32"
+            || i.enc == Enc::Vop3 && matches!(name, "v_cvt_f32_u32" | "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_mul_lo_u32"
                 | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
         // Ordinary dword loads define their destination tuple. Keep
         // partial-width and fault-status returns out of this proof.
@@ -1236,6 +1236,29 @@ mod tests {
             let code = crate::decode_words(&a.words()).unwrap();
             assert_eq!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_ok(), v < 3);
         }
+    }
+
+    #[test]
+    fn gfx12_vertex_u32_to_f32_e64_defines_one_dword_in_active_lanes() {
+        use crate::{OP_EXEC_LO, asm::{Asm, Src::{Code, S, V}}};
+        let check = |read, after| {
+            let mut a = Asm::new();
+            a.sop1("s_and_saveexec_b64", 12, S(16));
+            // The common rewrite expands a WORD_0 conversion to this VOP3.
+            a.raw(&[0xd586_0003, 0x0000_0105]); // v_cvt_f32_u32_e64 v3, v5
+            if after {
+                a.sop1("s_mov_b64", OP_EXEC_LO, S(12));
+            }
+            a.vop1("v_mov_b32", 9, V(read));
+            if !after {
+                a.sop1("s_mov_b64", OP_EXEC_LO, S(12));
+            }
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(3, false).unwrap();
+        assert!(check(4, false).is_err());
+        assert!(check(3, true).is_err());
     }
 
     #[test]
