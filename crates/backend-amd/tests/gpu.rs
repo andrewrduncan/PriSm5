@@ -1886,6 +1886,12 @@ fn tri_state_nggc_1920(ib: &mut Ib, a: &TriAddrs) {
 #[test]
 #[ignore = "GPU: run on the EVO under the GPU lock"]
 fn gfx_ngg_passthrough_msg() {
+    let (ngg, ps) = passthrough_programs_gfx11();
+    let got = run_triangle(ngg, ps, tri_state_passthrough_msg);
+    check_triangle("guest NGG pattern, passthrough with GS_ALLOC_REQ", &got, Some([0x33u8, 0x66, 0x99, 0xcc].repeat(64 * 64)));
+}
+
+fn passthrough_programs_gfx11() -> (&'static [u32], &'static [u32]) {
     // g1/stepb.s (llvm-mc gfx1151 wave64).
     const NGG: [u32; 29] = [
         0x936bff03, 0x00080008, 0x8b00ff03, 0x000000ff, 0x846a8c6b, 0x8c7d6a00, 0xbf800000, 0xbfb60009, 0x81ea6bc0,
@@ -1895,11 +1901,14 @@ fn gfx_ngg_passthrough_msg() {
     ];
     const PS: [u32; 11] =
         [0xbfb50002, 0x7e0002ff, 0x36663266, 0x7e0202ff, 0x3a6638cc, 0xf8000803, 0x80800100, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000];
-    let got = run_triangle(&NGG, &PS, tri_state_passthrough_msg);
-    check_triangle("guest NGG pattern, passthrough with GS_ALLOC_REQ", &got, Some([0x33u8, 0x66, 0x99, 0xcc].repeat(64 * 64)));
+    (&NGG, &PS)
 }
 
 fn tri_state_passthrough_msg(ib: &mut Ib, a: &TriAddrs) {
+    passthrough_draw(ib, a, |ib| ib.draw_auto(3, 1));
+}
+
+fn passthrough_draw(ib: &mut Ib, a: &TriAddrs, draw: impl FnOnce(&mut Ib)) {
     use backend_amd::pm4::pkt3;
     let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
     ib.ctx(0x28204, &[0x00000000, 0x00400040]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
@@ -1988,11 +1997,111 @@ fn tri_state_passthrough_msg(ib: &mut Ib, a: &TriAddrs) {
     ib.ctx(0x283d0, &[0x00000051]); // PA_SC_VRS_OVERRIDE_CNTL
     ib.ctx(0x286cc, &[0x00000080]); // SPI_PS_INPUT_ENA
     ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
-    ib.draw_auto(3, 1);
+    draw(ib);
     ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
     ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
     ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
     ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// 42 triangles with 126 distinct vertices. At 128/128 a second wave
+/// can have vertices and zero primitives. The guest shift-based masks
+/// require the requested 64/64 grouping. Check both colour and completion.
+#[test]
+#[ignore = "GPU: native graphics lock, GFX1151 or GFX1201 with ACO bridge"]
+fn indexed_ngg_single_wave_subgroups() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::pm4::{gfx::*, gfx12_state::{prepare_bringup_draw, ColorLayout, ColorTarget}, reemit::{parse_regset, Program}};
+    use backend_amd::program::aco::{self, GraphicsStage};
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).unwrap());
+    let gfx = dev.info.gfx.unwrap();
+    assert!(matches!(gfx, GfxLevel::Gfx11_5 | GfxLevel::Gfx12));
+    let code = GpuBuf::shader_data(&dev, 64 << 10, true).unwrap();
+    let write = |offset, words: &[u32]| {
+        code.write(offset, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    };
+    // Cover prefetch beyond both endpgm instructions with s_code_end.
+    write(0, &[0xbf9f0000; 4096]);
+    let indices: Vec<u8> = (0u16..42).flat_map(|n| [4 * n, 4 * n + 1, 4 * n + 2]).flat_map(u16::to_le_bytes).collect();
+    code.write(0x4000, &indices);
+    let draw = |ib: &mut Ib| ib.draw_indexed(code.va + 0x4000, 126, 126, 2, 1);
+    let ring_bytes = if gfx.is_gfx12() { GFX12_RING_BYTES } else { ATTR_RING_BYTES };
+    let ring = GpuBuf::new(&dev, ring_bytes.next_multiple_of(2 << 20), false, false).unwrap();
+    let table = code.va + 0x8000;
+    write(0x80a0, &attr_ring_descriptor(ring.va, ring_bytes as u32));
+    let bytes = if gfx.is_gfx12() { 1920 * 540 * 8 } else { 64 * 64 * 4 };
+    let rt = GpuBuf::new(&dev, bytes + 65536, false, false).unwrap();
+    rt.write(0, &vec![0; bytes as usize + 8]);
+    let mut packets = ib(&dev);
+    let ps_va = code.va + 0x2000;
+    if gfx.is_gfx12() {
+        let bridge = aco::bridge().unwrap();
+        // Same fullscreen triangle as the GFX11 fixture, preallocated,
+        // vertex ID in v3 and no parameter exports.
+        let es = bridge.lift_graphics(gfx, 64, GraphicsStage::Primitive { guest_user_sgprs: 2 }, "
+s_bfe_u32 vcc_hi, s3, 0x80008
+s_and_b32 s0, s3, 0xff
+s_sub_i32 vcc_lo, 64, vcc_hi
+s_lshr_b64 exec, -1, vcc_lo
+exp prim v0, off, off, off done
+s_sub_i32 vcc_lo, 64, s0
+s_waitcnt expcnt(0)
+s_lshr_b64 exec, -1, vcc_lo
+v_mov_b32_e32 v5, v3
+v_lshlrev_b32_e32 v1, 1, v5
+v_and_b32_e32 v1, 2, v1
+v_and_b32_e32 v2, 2, v5
+v_cvt_f32_i32_e32 v1, v1
+v_cvt_f32_i32_e32 v2, v2
+v_fma_f32 v1, v1, 2.0, -1.0
+v_fma_f32 v2, v2, 2.0, -1.0
+v_mov_b32_e32 v3, 0
+v_mov_b32_e32 v4, 1.0
+exp pos0 v1, v2, v3, v4 done
+s_endpgm
+", 0).unwrap();
+        let ps = bridge.lift_graphics(gfx, 64, GraphicsStage::Pixel, "
+v_mov_b32_e32 v0, 0x3c003c00
+exp mrt0 v0, v0, v0, v0 done compr vm
+s_endpgm
+", 0).unwrap();
+        write(0, &es.code);
+        write(0x2000, &ps.code);
+        let mut guest = parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+        guest.retain(|&(a, _)| !matches!(a, 0x286d8 | 0x28780 | 0x28814));
+        guest.push((0x28814, 0x240));
+        let target = ColorTarget { va: rt.va, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let template = prepare_bringup_draw(&guest, target, 126).unwrap();
+        let es_p = Program { va: code.va, rsrc1: 2, rsrc2: 4, user: vec![0; 2] };
+        let ps_p = Program { va: ps_va, rsrc1: 1, rsrc2: 0, user: vec![] };
+        let mut state = template.bind(target, &es_p, &ps_p, (es.code.len() * 4) as u32, (ps.code.len() * 4) as u32).unwrap();
+        state.set(0xb0c4, &[1 << 10]); // NO_PC_EXPORT
+        assert_eq!(state.regs[&0x3096c] & 0x3ffff, 0x8040);
+        preamble_gfx12(&mut packets, code.va, table, ring.va);
+        state.emit(&mut packets);
+        draw(&mut packets);
+        flush_cb_gfx12(&mut packets);
+    } else {
+        let (es, ps) = passthrough_programs_gfx11();
+        write(0, es);
+        write(0x2000, ps);
+        let a = TriAddrs {
+            es_lo: (code.va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 255,
+            cb_lo: (rt.va >> 8) as u32, cb_hi: (rt.va >> 40) as u32 & 255,
+        };
+        preamble_gfx11(&mut packets, code.va, ring.va);
+        packets.sh_gfx(0xb220, &[table as u32, (table >> 32) as u32]);
+        passthrough_draw(&mut packets, &a, draw);
+    }
+    packets.release(rt.va + bytes, Some(1), false, true);
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).unwrap();
+    let ticket = q.submit(&mut packets, &[], 0).unwrap();
+    assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap(), "indexed NGG timeout");
+    assert!(dev.new_fault().is_none());
+    assert_eq!(rt.read_u64(bytes) as u32, 1);
+    let expected: u64 = if gfx.is_gfx12() { 0x3c00_3c00_3c00_3c00 } else { 0xcc99_6633_cc99_6633 };
+    assert_eq!(rt.read_u64(0), expected);
 }
 
 /// Depth targets for native draws (DESIGN §9.4 'Next' 2): RADV puts no depth image on a DRM
