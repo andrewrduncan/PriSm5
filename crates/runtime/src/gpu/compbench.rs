@@ -61,6 +61,10 @@ fn exact_key_report() {
     // [keys, equal at level 0, 1, 2]; programs [all, whole at 0, 1, 2]; candidates built at 0, 1, 2.
     let (mut keys, mut progs, mut built) = ([0u64; 4], [0u64; 4], [0u64; 3]);
     let mut undecoded = 0;
+    // For keys no level holds: the top-level fields that differ from the guess's nearest
+    // dispatch variant (fewest fields apart), and examples.
+    let mut fields: HashMap<String, u64> = HashMap::new();
+    let mut examples: Vec<String> = Vec::new();
     for (h, (code, exact)) in &by_prog {
         let Ok(insts) = rdna::decode_program(code) else { undecoded += 1; continue };
         super::shaders::note_program(code, &insts, *h);
@@ -90,6 +94,22 @@ fn exact_key_report() {
                 if any { l2.push(f); }
             }
             keys[0] += 1;
+            if !l2.contains(want) {
+                let w = format!("{want:?}");
+                let wf = top_fields(&w);
+                let diff = |g: &rdna::translate::Spec| top_fields(&format!("{g:?}")).iter().zip(&wf).filter(|(a, b)| a != b).map(|(a, _)| a.split(':').next().unwrap_or("?").trim().to_string()).collect::<Vec<_>>();
+                if let Some(d) = l1.iter().map(diff).min_by_key(|d| d.len()) {
+                    for f in &d {
+                        *fields.entry(f.clone()).or_default() += 1;
+                    }
+                    if examples.len() < 6 {
+                        let near = l1.iter().min_by_key(|g| diff(g).len()).map(|g| format!("{g:?}")).unwrap_or_default();
+                        for (a, b) in top_fields(&near).iter().zip(&wf).filter(|(a, b)| a != b).take(3) {
+                            examples.push(format!("{h:#018x}: {} -> {}", a.chars().take(140).collect::<String>(), b.chars().take(140).collect::<String>()));
+                        }
+                    }
+                }
+            }
             for (k, l) in [&l0, &l1, &l2].into_iter().enumerate() {
                 if l.contains(want) { keys[k + 1] += 1; } else { whole[k] = false; }
                 for g in l {
@@ -104,6 +124,12 @@ fn exact_key_report() {
     }
     crate::info!("guess report (exact keys): {} programs ({undecoded} not decoded), {} keys. Keys held: guess's dispatch variants {}, + dimension variants {}, + class flips {}. Programs with every key held: {}, {}, {}. Pipelines a preparation would build: {}, {}, {}",
         progs[0], keys[0], keys[1], keys[2], keys[3], progs[1], progs[2], progs[3], built[0], built[1], built[2]);
+    let mut f: Vec<_> = fields.into_iter().collect();
+    f.sort_by(|a, b| b.1.cmp(&a.1));
+    crate::info!("guess report (exact keys): fields that differ in keys not held (count): {f:?}");
+    for e in examples {
+        crate::info!("guess report (exact keys): example {e}");
+    }
 }
 
 fn guess_report(src: &dsconfig::zar::Source) -> i32 {
