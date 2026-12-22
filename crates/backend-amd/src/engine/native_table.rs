@@ -1261,7 +1261,7 @@ impl NativeBackend {
                 // (A shadow about to be written for the first time needs its guest pages seen.)
                 Some((image, _, checked)) if (!written || image.pages_seen()) && {
                     static SPREAD: OnceLock<bool> = OnceLock::new();
-                    let spread = *SPREAD.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_SPREAD").as_deref() == Ok("1"));
+                    let spread = *SPREAD.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_SPREAD").as_deref() != Ok("0"));
                     let phase = (spread && !written && !image.pages_seen()).then(|| shadow_phase(words[0]));
                     reuse_by_age(*checked, generation, phase)
                 } => return Ok(Some(image.clone())),
@@ -1478,12 +1478,12 @@ impl NativeBackend {
                 super::time("shadow: partial upload", t0.elapsed());
                 return;
             }
-            // DS_NATIVE_GPU_SHADOW_HASH=1: a periodic check of a read-only
+            // Unless DS_NATIVE_GPU_SHADOW_HASH=0: a periodic check of a read-only
             // view can reuse its BO before allocating or dispatching again.
             // Use the same guarded bytes and full hash as the CPU path.
             static CHECK: OnceLock<bool> = OnceLock::new();
             let mut checked_hash = None;
-            if !written && !ahead && *CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() == Ok("1"))
+            if !written && !ahead && *CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() != Ok("0"))
                 && pool.gpu_candidate(plan.as_ref().unwrap(), bytes)
             {
                 let (hash, hit) = detile_check(bytes, known.as_ref());
