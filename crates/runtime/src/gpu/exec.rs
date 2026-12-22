@@ -777,6 +777,9 @@ pub fn enabled() -> bool {
 struct Span {
     start: u64,
     end: u64,
+    /// The distance of the alias views it was imported through from the guest range
+    /// (`sections::alias_of(0, slot)`; 0: imported at the guest addresses).
+    alias: u64,
     buffer: hal::Buffer,
     mem: hal::Memory,
     /// Still backed by the pages it was imported with (cleared when guest
@@ -996,6 +999,33 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     drop(g);
     let Some(gy) = GRAVEYARD.try_lock() else { return true };
     if gy.iter().any(|d| d.span.start < end && base < d.span.end) {
+        return true;
+    }
+    drop(gy);
+    let Some(f) = FREEING.try_lock() else { return true };
+    f.iter().any(|&(s, e)| s < end && base < e)
+}
+
+/// `imports_may_cover` for the imports made through alias slot `slot` alone (a mapping made
+/// again over the range takes another slot, and its import holds that one: Madden 27's
+/// transient heap, mapped again at each scene change, held every slot so).
+pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
+    let end = base.saturating_add(len);
+    let alias = crate::sections::alias_of(0, slot);
+    // (Imports in progress and those being freed: their slot is not kept, any counts.)
+    {
+        let Some(m) = IMPORTING.try_lock() else { return true };
+        if m.iter().any(|x| x.start < end && base < x.end) {
+            return true;
+        }
+    }
+    let Some(g) = SPANS.try_read() else { return true };
+    if g.iter().any(|s| s.alias == alias && s.start < end && base < s.end) {
+        return true;
+    }
+    drop(g);
+    let Some(gy) = GRAVEYARD.try_lock() else { return true };
+    if gy.iter().any(|d| d.span.alias == alias && d.span.start < end && base < d.span.end) {
         return true;
     }
     drop(gy);
@@ -4749,6 +4779,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             g.push(Span {
                 start,
                 end,
+                alias,
                 buffer,
                 mem,
                 valid: true,

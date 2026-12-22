@@ -3125,6 +3125,11 @@ pub mod exec;
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
+
+/// `imports_may_cover` for imports made through alias slot `slot` (`exec`).
+pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
+    exec::imports_may_cover_in(base, len, slot)
+}
 #[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]

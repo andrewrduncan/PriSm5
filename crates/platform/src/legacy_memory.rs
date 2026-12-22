@@ -140,11 +140,11 @@ fn cancel_deferred(start: u64, end: u64) -> Vec<(u64, u64)> {
 /// completion thread, after freeing dropped imports).
 pub fn retry_deferred<H: GuestMemoryHooks>(observer: &impl VmObserver, hooks: &impl LegacyHostHooks, mem: &crate::memlock::Lock<GuestMemory<H>>) {
     if crate::sections::on() {
-        crate::sections::retry_deferred(|a, n| observer.import_in_use(a, n));
+        crate::sections::retry_deferred(|a, n, s| observer.import_in_use_in(a, n, s));
         return;
     }
     if hooks.views_on() {
-        crate::sections::retry_deferred(|a, n| observer.import_in_use(a, n));
+        crate::sections::retry_deferred(|a, n, s| observer.import_in_use_in(a, n, s));
     }
     if DEFERRED_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
