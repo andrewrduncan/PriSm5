@@ -1505,6 +1505,27 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    fn strix_halo_rejects_corrupt_weighted_4k_but_keeps_main_profile() {
+        use crate::video_decode::vaapi::corrupt_reference_path;
+        let (mut sm, mut pm) = sets(OT_SPS, OT_PPS);
+        let s = sm.get_mut(&0).unwrap();
+        let p = pm.get_mut(&0).unwrap();
+        assert!(corrupt_reference_path(true, s, p));
+        assert!(!corrupt_reference_path(false, s, p));
+        s.level_idc = 52; // AvPlayer caps the stream before decode.
+        assert!(corrupt_reference_path(true, s, p));
+        p.weighted_pred = false;
+        assert!(!corrupt_reference_path(true, s, p));
+        p.weighted_pred = true;
+        s.max_num_ref_frames = 4;
+        p.num_ref_idx_l0_default_minus1 = 3;
+        assert!(!corrupt_reference_path(true, s, p));
+        let (sm, pm) = sets(LOGOS_SPS, LOGOS_PPS);
+        assert!(!corrupt_reference_path(true, &sm[&0], &pm[&0]));
+    }
+
     #[test]
     fn high_profile_level_6_sets() {
         let (sm, pm) = sets(OT_SPS, OT_PPS);

@@ -12,10 +12,24 @@ use std::ptr;
 
 const SURFACES: usize = 17;
 
+// On Radeon 8060S the driver reports success even when these pictures
+// are corrupt. FFmpeg VA-API and Vulkan produce the same wrong pixels.
+// AvPlayer caps level_idc for OpenH264, so check the actual reference
+// requirements rather than the level signalled in the SPS.
+pub(super) fn corrupt_reference_path(strix_halo: bool, sps: &Sps, pps: &Pps) -> bool {
+    strix_halo
+        && sps.profile_idc == 100
+        && sps.coded_size() == (3840, 2160)
+        && sps.max_num_ref_frames == 16
+        && pps.weighted_pred
+        && pps.num_ref_idx_l0_default_minus1 == 15
+}
+
 struct Device {
     api: va::Api,
     display: va::Display,
     _render_node: File,
+    strix_halo: bool,
 }
 
 // The display owns its DRM file, and the decoder exclusively uses its
@@ -37,11 +51,19 @@ impl Device {
         if display.is_null() {
             return Err("vaGetDisplayDRM returned no display".into());
         }
+        let strix_halo = path
+            .file_name()
+            .and_then(|node| {
+                let path = Path::new("/sys/class/drm").join(node).join("device/uevent");
+                std::fs::read_to_string(path).ok()
+            })
+            .is_some_and(|info| info.lines().any(|line| line == "PCI_ID=1002:1586"));
         // Own the display before initialization so an error also terminates it.
         let device = Self {
             api,
             display,
             _render_node: file,
+            strix_halo,
         };
         let mut major = 0;
         let mut minor = 0;
@@ -473,6 +495,9 @@ impl Decoder {
         let sh = &slices[0].0;
         let pps = self.pps.get(&sh.pps_id).ok_or("missing H.264 PPS")?;
         let sps = self.sps.get(&pps.sps_id).ok_or("missing H.264 SPS")?;
+        if corrupt_reference_path(self.device.strix_halo, sps, pps) {
+            return Err("unreliable 4K 16-reference weighted AVC on Radeon 8060S".into());
+        }
         let profile = match sps.profile_idc {
             66 if sps.constraints & 2 != 0 => 13, // VAProfileH264ConstrainedBaseline
             66 => 5,                              // VAProfileH264Baseline
