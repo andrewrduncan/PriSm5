@@ -415,7 +415,7 @@ fn gpu_reload_line() -> String {
     let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
     let mut v: Vec<_> = m.iter().collect();
     v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
-    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t, vram))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB, {} from video memory, {} from host memory){}{}", t >> 20, vram >> 20, (t - vram) >> 20, super::images::overwritten_by(*b), super::images::after_reload(*b))).collect();
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t, vram))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB, {} from video memory, {} from host memory){}{}", t >> 20, vram >> 20, (t - vram) >> 20, super::images::overwritten_by(*b), super::images::after_reload_of(*b, *w, *h, *f))).collect();
     format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
 }
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
@@ -21710,7 +21710,8 @@ impl Exec {
             let mut g = GPU_RELOAD_BY.lock();
             let m = g.get_or_insert_with(HashMap::new);
             for r in &list {
-                if let Some(k) = keys.iter().find(|k| k.base == r.base) {
+                {
+                    let k = &r.key;
                     let e = m.entry((k.base, k.width, k.height, k.format)).or_default();
                     e.0 += 1;
                     e.1 += r.size;

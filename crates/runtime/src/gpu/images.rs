@@ -6407,6 +6407,8 @@ fn reloads_line() -> String {
 /// (`Images::gpu_reloads`, `Exec::reload_on_gpu`).
 pub(super) struct GpuReload {
     image: hal::Image,
+    /// The image reloaded (others may share its base).
+    pub key: ImageKey,
     /// Its guest range.
     pub base: u64,
     pub size: u64,
@@ -11480,7 +11482,7 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store });
+            out.push(GpuReload { image, key: *k, base: k.base, size, plan, unless_unwritten, store });
         }
         Some(out)
     }
@@ -11491,7 +11493,7 @@ impl Images {
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
             if super::exec::profiling() {
-                AFTER_RELOAD.lock().get_or_insert_with(Default::default).entry(k.base).or_insert((true, [0; 3])).0 = true;
+                AFTER_RELOAD.lock().get_or_insert_with(Default::default).entry(*k).or_insert((true, [0; 3])).0 = true;
             }
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
@@ -12034,7 +12036,7 @@ impl Images {
             }
             key
         };
-        note_after_reload(k.base, 2);
+        note_after_reload(&k, 2);
         if traced_image(k.base) {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -13390,7 +13392,7 @@ impl Images {
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
         let place = place.or_else(|| if storage { None } else { self.twin_of(&key) });
-        note_after_reload(key.base, if storage { 0 } else { 1 });
+        note_after_reload(&key, if storage { 0 } else { 1 });
         if traced_image(key.base) {
             trace_image_event(&key, format_args!("{} by shader {:#x} (level {}, {} levels, layers {}+{})", if storage { "stored to" } else { "sampled" }, BINDING_SHADER.with(|s| s.get()), t.base_level, levels, base_layer, layer_count));
         }
@@ -13850,22 +13852,28 @@ static OVERWRITE_FROM: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, 
 /// Images reloaded on the GPU (profiling), by base: (waiting for its first use since the last
 /// reload, its first uses after reloads [stored to, sampled, bound as a render target]). Whether
 /// the reload's bytes are read (sampled) or may be written over first (NATIVEC's lazy reload).
-static AFTER_RELOAD: parking_lot::Mutex<Option<std::collections::HashMap<u64, (bool, [u64; 3])>>> = parking_lot::Mutex::new(None);
+static AFTER_RELOAD: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (bool, [u64; 3])>>> = parking_lot::Mutex::new(None);
 
-/// A use of the image at `base` (0 stored to, 1 sampled, 2 render target): counted if it is the
+/// A use of image `key` (0 stored to, 1 sampled, 2 render target): counted if it is the
 /// first since its reload.
-fn note_after_reload(base: u64, kind: usize) {
+fn note_after_reload(key: &ImageKey, kind: usize) {
     let mut g = AFTER_RELOAD.lock();
-    if let Some(e) = g.as_mut().and_then(|m| m.get_mut(&base)).filter(|e| e.0) {
+    if let Some(e) = g.as_mut().and_then(|m| m.get_mut(key)).filter(|e| e.0) {
         e.0 = false;
         e.1[kind] += 1;
     }
 }
 
-/// The first uses after reloads of the image at `base`, as " then stored to N, sampled N, drawn
+/// The first uses after reloads of image `key`, as " then stored to N, sampled N, drawn
 /// into N" (empty when none counted).
-pub(super) fn after_reload(base: u64) -> String {
-    AFTER_RELOAD.lock().as_ref().and_then(|m| m.get(&base)).map_or(String::new(), |(_, c)| format!("; first use after: stored to {}, sampled {}, drawn into {}", c[0], c[1], c[2]))
+pub(super) fn after_reload(key: &ImageKey) -> String {
+    AFTER_RELOAD.lock().as_ref().and_then(|m| m.get(key)).map_or(String::new(), |(_, c)| format!("; first use after: stored to {}, sampled {}, drawn into {}", c[0], c[1], c[2]))
+}
+
+/// `after_reload` of the image of that base, size and format (any levels and layers).
+pub(super) fn after_reload_of(base: u64, w: u32, h: u32, f: hal::Format) -> String {
+    let k = AFTER_RELOAD.lock().as_ref().and_then(|m| m.keys().find(|k| k.base == base && k.width == w && k.height == h && k.format == f).copied());
+    k.map_or(String::new(), |k| after_reload(&k))
 }
 
 /// `OVERWRITE_FROM` for `base`, as "by <shader> at <file:line>" (empty when none).
@@ -13877,3 +13885,24 @@ pub(super) fn overwritten_by(base: u64) -> String {
 /// write generation moved since the copy, its texture gone or GPU-written, the copy recorded on
 /// another thread and not done]. In the status line beside the block copy census.
 pub(super) static PLACE_REFUSED: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32, u32), [u64; 3]>>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+mod after_reload_tests {
+    use super::*;
+    #[test]
+    fn images_sharing_a_base_are_counted_apart() {
+        let k = |w, h, format| ImageKey { base: 0x5000_0000, format, width: w, height: h, layers: 1, levels: 1, ty3d: false, cube: false };
+        let (big, small) = (k(3840, 2160, hal::Format::R16G16_SFLOAT), k(960, 816, hal::Format::R8_UNORM));
+        {
+            let mut g = AFTER_RELOAD.lock();
+            let m = g.get_or_insert_with(Default::default);
+            m.insert(big, (true, [0; 3]));
+        }
+        note_after_reload(&small, 1);
+        note_after_reload(&big, 0);
+        note_after_reload(&big, 1);
+        assert_eq!(after_reload_of(0x5000_0000, 3840, 2160, hal::Format::R16G16_SFLOAT), "; first use after: stored to 1, sampled 0, drawn into 0");
+        assert_eq!(after_reload_of(0x5000_0000, 960, 816, hal::Format::R8_UNORM), "");
+        AFTER_RELOAD.lock().as_mut().unwrap().remove(&big);
+    }
+}
