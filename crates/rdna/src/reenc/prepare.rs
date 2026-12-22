@@ -330,7 +330,8 @@ pub fn prepare_gfx12_single_instance_host_images(program: &GraphicsPlan<'_>, des
     }
     // User data starts at s8 of a merged stage; 28 leaves room for the attribute ring's V#.
     const FIRST: u16 = 8;
-    let named = |r: u16| program.code.iter().any(|i| crate::wavered::reads_sgpr(i, r) || crate::translate::may_write_sgpr(i, r));
+    let read = program.code.iter().fold(0, |mask, i| mask | super::scalar_reads(i));
+    let named = |r: u16| read >> r & 1 != 0 || program.code.iter().any(|i| crate::translate::may_write_sgpr(i, r));
     let free = |s: u16| !named(s) && !named(s + 1);
     let first = program.user.next_multiple_of(2);
     if first > 26 {
@@ -1295,6 +1296,15 @@ mod tests {
         assert_eq!(listing[..copy].trim(), "", "the copy comes first: {listing}");
         assert!(listing.contains("s_load_dwordx8") || listing.contains("s_load_b256"));
         assert!(listing.lines().any(|l| l.contains("s_load") && l.contains("s[42:43]")), "{listing}");
+        // All four words of a scalar buffer descriptor count: s[42:43] is not free here.
+        let descriptor = volume_primitive(|a| {
+            (20..42).for_each(|r| a.sop1("s_mov_b32", r, crate::asm::Src::I(1)));
+            a.raw(&[0xf420_0000 | 20 << 6 | 40 >> 1, 0xfa00_0000]); // s_buffer_load_dword s20, s[40:43], 0
+        });
+        let code = crate::decode_program(&descriptor).unwrap();
+        assert!(code.iter().any(|i| i.base_name() == Some("s_buffer_load_dword") && i.smem_sbase() == 40));
+        let listing = prepare(&descriptor).unwrap_or_else(|e| panic!("{}", e.0)).prepared.listing;
+        assert!(listing.starts_with("  s_mov_b64 s[44:45], s[20:21]"), "{listing}");
         // The guest reads the pair before it writes it, on one path or on all: refused.
         use crate::asm::Src::{I, S};
         let read_first = volume_primitive(|a| {

@@ -167,6 +167,46 @@ fn is_debug_assert_trap(i: &Inst) -> bool {
     i.base_name() == Some("s_trap") && i.simm16() == 1
 }
 
+/// `count` general-purpose SGPRs from `start`, as a mask.
+fn sgpr_range(start: u16, count: u16) -> u128 {
+    if start >= OP_VCC_LO { 0 } else { (((1u128 << count) - 1) << start) & ((1u128 << OP_VCC_LO) - 1) }
+}
+
+fn named_scalar_reads(i: &Inst) -> u128 {
+    (0..OP_VCC_LO).fold(0u128, |mask, r| mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r))
+}
+
+/// What `reads_sgpr` leaves out: scalar buffer descriptors (four words), pair-valued VALU
+/// operands and conditional scalar destinations.
+fn wide_scalar_reads(i: &Inst) -> u128 {
+    let (range, name) = (sgpr_range, i.base_name().unwrap_or(""));
+    let mut read = 0;
+    match i.enc {
+        Enc::Smem => read |= range(i.smem_sbase(), 4),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            for k in 0..3 {
+                read |= range(i.src(k), 2);
+            }
+            if let Ext::Sdwa(d) = i.ext {
+                if bits(d, 23, 1) != 0 {
+                    read |= range(bits(d, 0, 8) as u16, 2);
+                }
+                if i.enc != Enc::Vop1 && bits(d, 31, 1) != 0 {
+                    read |= range(bits(i.w0, 9, 8) as u16, 2);
+                }
+            }
+        }
+        Enc::Sop1 if !matches!(name, "s_mov_b32" | "s_mov_b64") => read |= range(i.sdst(), 2),
+        _ => {}
+    }
+    read
+}
+
+/// Every general-purpose SGPR `i` may read.
+fn scalar_reads(i: &Inst) -> u128 {
+    named_scalar_reads(i) | wide_scalar_reads(i)
+}
+
 /// General-purpose scalar registers available to a rewrite immediately before the indicated PCs.
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
@@ -216,28 +256,9 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // ordinary scalar reads of the original register group.
             range(i.mimg_ssamp(), 4)
         } else {
-            (0..OP_VCC_LO).fold(0u128, |mask, r| {
-                mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
-            })
+            named_scalar_reads(i)
         };
-        match i.enc {
-            Enc::Smem => read |= range(i.smem_sbase(), 4),
-            Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
-                for k in 0..3 {
-                    read |= range(i.src(k), 2);
-                }
-                if let Ext::Sdwa(d) = i.ext {
-                    if bits(d, 23, 1) != 0 {
-                        read |= range(bits(d, 0, 8) as u16, 2);
-                    }
-                    if i.enc != Enc::Vop1 && bits(d, 31, 1) != 0 {
-                        read |= range(bits(i.w0, 9, 8) as u16, 2);
-                    }
-                }
-            }
-            Enc::Sop1 if !matches!(name, "s_mov_b32" | "s_mov_b64") => read |= range(i.sdst(), 2),
-            _ => {}
-        }
+        read |= wide_scalar_reads(i);
         // Only unconditional, whole-register scalar writes kill a previous value. In
         // particular lane reads and conditional moves never count as definite writes here.
         let written = match name {
