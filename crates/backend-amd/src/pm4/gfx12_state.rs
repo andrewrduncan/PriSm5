@@ -728,7 +728,7 @@ fn prepare_fixed(
         state.set(0x28070, &[r(0x28800), 0]);
     }
     if bringup {
-        state.set(0x3096c, &[ge_cntl_one_wave(r(0x3096c))]);
+        bind_passthrough(&mut state, r)?;
         state.set(0x28654, &[r(0x28714) & 15]); // deliver the actual MRT0 export format
         state.set(0x2865c, &[r(0x286cc), r(0x286d0)]);
         state.set(0x28644, &[r(0x286d4) & 0x7fff]);
@@ -747,6 +747,62 @@ fn prepare_fixed(
         state.set(0x30908, &[r(0x30908)]);
     }
     Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
+}
+
+/// The preallocated ES prologue, user data, and pixel launch are wave64.
+/// Keep host-only NO_MSG and primitive batch policy separate from the
+/// guest's subgroup, amplification and input controls.
+fn bind_passthrough(state: &mut State, r: impl Fn(u32) -> u32) -> Result<(), String> {
+    let stages = r(0x28b54);
+    let ps = r(0x286d8);
+    if stages & (1 << 22) != 0 || ps & (1 << 15) != 0 {
+        return Err("GFX12 preallocated draw requires wave64 GS and PS".into());
+    }
+    // Passthrough only, no tessellation, GS, fast launch or wave ID.
+    const PASSTHROUGH: u32 = (1 << 25) | (1 << 13);
+    const UNSUPPORTED: u32 = (1 << 24) | (3 << 19) | (1 << 5) | 7;
+    if stages & (PASSTHROUGH | UNSUPPORTED) != PASSTHROUGH {
+        return Err(format!("GFX12 unsupported preallocated stage enables {stages:#x}"));
+    }
+    let instances = r(0x28b90);
+    let subgroup = r(0x28b4c);
+    if subgroup != 1 || !matches!(instances, 0 | 4 | 5) {
+        return Err(format!("GFX12 unsupported NGG amplification {subgroup:#x}, GS instances {instances:#x}"));
+    }
+    let ge = r(0x3096c);
+    let prims = ge & 511;
+    let verts = (ge >> 9) & 511;
+    let max_output = r(0x287fc);
+    if !(1..=64).contains(&prims) || !(3..=64).contains(&verts)
+        || !(verts..=64).contains(&max_output)
+    {
+        return Err(format!("GFX12 NGG outside one wave: GE_CNTL {ge:#x}, max output {max_output}"));
+    }
+    // GFX12 no longer has VGT_GS_ONCHIP_CNTL. A nonzero GFX10
+    // description must agree with the same single-invocation grouping.
+    let onchip = r(0x28a44);
+    if onchip != 0 && onchip != (verts | prims << 11 | prims << 22) {
+        return Err(format!("GFX12 conflicting NGG group sizes: GE_CNTL {ge:#x}, ONCHIP {onchip:#x}"));
+    }
+    // No separate GS executes here. The output and payload formats must
+    // match the single primitive export admitted by the ES rewriter.
+    let payload = r(0x28a98);
+    if payload & !0x52 != 0 || r(0x28708) != 1 || ps & 63 > 32 || ps & 0x3e80 != 0 {
+        return Err("GFX12 unsupported primitive payload or interpolant count".into());
+    }
+    // GFX12 adds a separate 256-primitive batch size and strip policy.
+    // Guest BREAK_WAVE_AT_EOI applies to one whole single-wave subgroup.
+    state.set(0x3096c, &[ge_cntl_one_wave(ge) | (ge & 0xc0000)]);
+    state.set(0x287fc, &[max_output]);
+    state.set(0x28b4c, &[subgroup]);
+    // MAX_VERT_OUT is a separate guest register, not the subgroup bound.
+    state.set(0x28b38, &[r(0x28b38) & 0x7ff]);
+    state.set(0x28b3c, &[instances.max(4)]);
+    state.set(0x28aa0, &[payload]);
+    state.set(0x28640, &[ps & (1 << 14)]);
+    state.set(0x28648, &[r(0x28708), r(0x2870c), r(0x28710)]);
+    state.set(0x30998, &[r(0x28a6c) & 0x3f]);
+    Ok(())
 }
 
 /// GE_CNTL for a guest passthrough primitive shader, from the guest's (primitives in bits 0..9,
@@ -1259,13 +1315,46 @@ mod tests {
         assert_eq!(draw.state.regs[&0x28654], 9);
         assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
         assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
+        assert_eq!(draw.state.regs[&0x287fc], 64);
+        assert_eq!(draw.state.regs[&0x28aa0], 0);
         assert_eq!(draw.state.regs[&0x3096c], 0xa000_8040); // the guest's one-wave subgroups
+    }
+
+    fn passthrough_guest() -> Vec<(u32, u32)> {
+        vec![(0x28b54, 0x0200_2000), (0x3096c, 0x8040), (0x287fc, 64),
+             (0x28b4c, 1), (0x28708, 1), (0x2870c, 4), (0x28a6c, 2)]
+    }
+
+    #[test]
+    fn bringup_uses_guest_output_bounds_and_refuses_incompatible_waves() {
+        let mut guest = passthrough_guest();
+        guest.extend([(0x3096c, 30 << 9 | 10), (0x287fc, 30), (0x28b38, 3), (0x286d8, 1 << 14)]);
+        let target = ColorTarget { va: 0x4000_0000, width: 64, height: 64, layout: ColorLayout::Linear };
+        let draw = prepare_bringup_draw(&guest, target, 30).unwrap();
+        assert_eq!(draw.state.regs[&0x287fc], 30);
+        assert_eq!(draw.state.regs[&0x28b38], 3);
+        assert_eq!(draw.state.regs[&0x28640], 1 << 14);
+        assert_eq!(draw.state.regs[&0x28aa0], 0);
+        guest.extend([(0x28a98, 0x40), (0x28b90, 4), (0x2870c, 0x44), (0x28a6c, 3)]);
+        let updated = prepare_bringup_draw(&guest, target, 30).unwrap();
+        assert_eq!(updated.state.regs[&0x28aa0], 0x40);
+        assert_eq!(updated.state.regs[&0x28b3c], 4);
+        assert_eq!(updated.state.regs[&0x2864c], 0x44);
+        assert_eq!(updated.state.regs[&0x30998], 3);
+        for bad in [(0x28b54, 0x0240_2000), (0x286d8, 1 << 15), (0x28b4c, 2),
+                    (0x3096c, 0x10080), (0x287fc, 29), (0x28b90, 9), (0x28a98, 8),
+                    (0x28a44, 0x1002_0040), (0x28b54, 0x0200_2020), (0x28708, 2)] {
+            guest.push(bad);
+            assert!(prepare_bringup_draw(&guest, target, 30).is_err(), "{bad:?}");
+            guest.pop();
+        }
     }
 
     #[test]
     fn bringup_keeps_calibrated_premultiplied_blend_per_slot() {
         let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
-        let guest = [(0x28780, 0x6501_0501), (0x28784, 0x6501_0601), (0x28788, 0x6501_0501)];
+        let mut guest = passthrough_guest();
+        guest.extend([(0x28780, 0x6501_0501), (0x28784, 0x6501_0601), (0x28788, 0x6501_0501)]);
         let template = prepare_bringup_draw(&guest, target, 4).unwrap();
         for slot in [0, 2] {
             assert_eq!(template.state.regs[&(0x28780 + 4 * slot)], 0x4000_0501);
@@ -1276,9 +1365,10 @@ mod tests {
 
     #[test]
     fn bringup_masks_quarantined_slot_and_emits_indexed_instances() {
-        let guest = [(0x28714, 0x44), (0x28238, 0xff), (0x2823c, 0xff),
+        let mut guest = passthrough_guest();
+        guest.extend([(0x28714, 0x44), (0x28238, 0xff), (0x2823c, 0xff),
             (0x286d8, 2), (0x28644, 0), (0x28648, 1), (0x28814, 0x0108_0248),
-            (0x286d4, 1), (0x286e0, 0x0100_0000)];
+            (0x286d4, 1), (0x286e0, 0x0100_0000)]);
         let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
         let template = prepare_bringup_draw(&guest, target, 6).unwrap();
         let bindings = BringupBindings {
