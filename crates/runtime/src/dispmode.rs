@@ -200,12 +200,6 @@ pub fn render_size() -> (u32, u32) {
     if r == 0 { sizes(TITLE_MODE.load(Ordering::Relaxed)).0 } else { ((r >> 32) as u32, r as u32) }
 }
 
-/// The title's own render size for its Visual Mode (2560x1440 in Performance), whatever size the
-/// port holds.
-pub fn title_render_size() -> (u32, u32) {
-    sizes(TITLE_MODE.load(Ordering::Relaxed)).0
-}
-
 /// The output size (the title's 3840x2160 unless an aspect or `DS_OUTPUT_SIZE` changed it).
 pub fn output_size() -> (u32, u32) {
     let o = OUTPUT.load(Ordering::Relaxed);

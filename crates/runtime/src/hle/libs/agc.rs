@@ -147,17 +147,6 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 // ---------------------------------------------------------------------------
 // Register defaults
 
-/// ShaderRegister offset convention: dword index within the register's
-/// space (context 0x28000, SH 0xB000, uconfig 0x30000).
-pub fn reg_index(addr: u32) -> u32 {
-    match addr {
-        0x28000..=0x2FFFF => (addr - 0x28000) / 4,
-        0xB000..=0xBFFF => (addr - 0xB000) / 4,
-        0x30000..=0x3FFFF => (addr - 0x30000) / 4,
-        _ => addr / 4,
-    }
-}
-
 /// Builds a RegisterDefaults structure in guest memory mirroring the system
 /// library's shape: {tbl0..tbl3: ShaderRegister**, u32 counts[4],
 /// types: {u32 id, u32 loc, u32 0}*, u32 count}, loc = (pointer index << 2) | table

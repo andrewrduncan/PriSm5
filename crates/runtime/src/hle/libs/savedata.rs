@@ -360,10 +360,6 @@ fn param_bytes(p: &SaveParam, kind: u32) -> Option<Vec<u8>> {
     })
 }
 
-fn memory_file(user: i32) -> PathBuf {
-    memory_slot_file(user, 0)
-}
-
 /// Save data memory slot `slot`'s file (slot 0: the one of the first API, `memory.dat`).
 fn memory_slot_file(user: i32, slot: u32) -> PathBuf {
     let name = if slot == 0 { "memory.dat".to_string() } else { format!("memory{slot}.dat") };
