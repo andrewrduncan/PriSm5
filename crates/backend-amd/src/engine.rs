@@ -41,6 +41,7 @@ mod native_table;
 pub(crate) use native_table::reuse_enabled;
 mod table_recipes;
 mod draw;
+mod depth;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
 struct PreparedWait {
@@ -968,6 +969,10 @@ impl NativeBackend {
             if before_read.is_none() && self.append_cp(lane, list, work, item, out)? {
                 for entry in &out[first..] {
                     let (read, write) = entry.item.cp_access();
+                    if let Some((va, bytes)) = write {
+                        let value = if let Item::DmaFill { value, .. } = &entry.item { Some(*value) } else { None };
+                        self.gfx12_depth_written(va, bytes, value);
+                    }
                     if let Some(reads) = &mut access.reads {
                         reads.extend(read);
                     }
@@ -1042,6 +1047,9 @@ impl NativeBackend {
                             Ok((item, table_access, writes)) => {
                                 access.add(&table_access);
                                 note_shader_writes(writes.as_deref());
+                                for &(va, bytes) in writes.iter().flatten() {
+                                    self.gfx12_depth_written(va, bytes, None);
+                                }
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
@@ -1084,6 +1092,9 @@ impl NativeBackend {
                                         }
                                         access.add(&table_access);
                                         note_shader_writes(writes.as_deref());
+                                        for &(va, bytes) in writes.iter().flatten() {
+                                            self.gfx12_depth_written(va, bytes, None);
+                                        }
                                         out.push(entry(item));
                                         self.dispatches.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
@@ -1135,6 +1146,9 @@ impl NativeBackend {
                             &mut |va| self.settled_word(va, &before))
                     });
                     note_shader_writes(writes.as_deref());
+                    for &(va, bytes) in writes.iter().flatten() {
+                        self.gfx12_depth_written(va, bytes, None);
+                    }
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),

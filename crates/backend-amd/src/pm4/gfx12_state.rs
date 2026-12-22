@@ -922,6 +922,55 @@ impl D32S8Target {
     }
 }
 
+/// A private depth and stencil surface of any size in the 64 KiB 2D mode, without HiZ, and the
+/// guest's tests on it (gfx10.3 register values).
+pub struct DepthTarget {
+    pub z: Option<u64>,
+    pub stencil: Option<u64>,
+    /// 1: D16, 3: D32.
+    pub z_format: u32,
+    pub width: u32,
+    pub height: u32,
+    /// DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK and _BF, DB_DEPTH_BOUNDS.
+    pub control: u32,
+    pub stencil_control: u32,
+    pub stencil_masks: [u32; 2],
+    pub bounds: [u32; 2],
+}
+
+impl DepthTarget {
+    pub fn writes_z(&self) -> bool {
+        self.z.is_some() && self.control & 6 == 6
+    }
+
+    fn bind(&self, state: &mut State) {
+        let base = |va: Option<u64>| {
+            let va = va.unwrap_or(0);
+            [(va >> 8) as u32, (va >> 40) as u32 & 0xff]
+        };
+        // The colour-write bits on top have no counterpart; tests of a plane that is not there
+        // (its base is 0) go.
+        let mut control = self.control & 0x0070_07ff;
+        if self.z.is_none() { control &= !0xe; }
+        if self.stencil.is_none() { control &= !1; }
+        let z_info = if self.z.is_some() { self.z_format | 3 << 4 } else { 0 };
+        let stencil_info = 0x2000_0000 | if self.stencil.is_some() { 1 | 3 << 4 } else { 0 };
+        state.set(0x28004, &[0, 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
+        state.set(0x2800c, &[0x1000, 0x0800_0000]); // DB_RENDER_OVERRIDE, the stock draw's
+        state.set(0x28014, &[pair(self.width - 1, self.height - 1), z_info, stencil_info]);
+        for (address, va) in [(0x28020, self.z), (0x28028, self.z), (0x28030, self.stencil), (0x28038, self.stencil)] {
+            state.set(address, &base(va)); // read and write bases of each plane
+        }
+        state.set(0x28050, &self.bounds);
+        state.set(0x28070, &[control, self.stencil_control & 0x00ff_ffff]);
+        // The guest's front and back words hold (reference, read mask, write mask, op value);
+        // GFX12 has one register for each, front then back.
+        let both = |shift: u32| (self.stencil_masks[0] >> shift & 255) | (self.stencil_masks[1] >> shift & 255) << 8;
+        state.set(0x28088, &[both(0), both(24), both(8), both(16)]);
+        state.set(0x28b94, &[0, 0]); // PA_SC_HIZ_INFO, PA_SC_HIS_INFO
+    }
+}
+
 /// RADV's gfx1201 D32S8 attachment-to-transfer write visibility sequence.
 pub fn flush_d32s8_gfx12(ib: &mut Ib) {
     ib.w.extend_from_slice(&[0xc0064900, 0xc0704514, 0, 0, 0, 0, 0, 0]);
@@ -996,6 +1045,7 @@ pub(crate) struct BringupBindings {
     pub index: Option<(u64, u32, u32)>,
     pub indirect: Option<BringupIndirect>,
     pub param_exports: u32,
+    pub depth: Option<DepthTarget>,
 }
 
 pub(crate) struct BringupIndirect {
@@ -1086,6 +1136,9 @@ impl BringupBindings {
         // depth-only draws and draws whose colour storage is quarantined.
         state.set(0x28654, &[self.exports]);
         state.set(0x28850, &[self.target_mask & writable, self.shader_mask]);
+        if let Some(depth) = &self.depth {
+            depth.bind(state);
+        }
     }
 }
 
@@ -1173,6 +1226,9 @@ fn encode_preallocated_piece_with_depth(
         if depth.is_some() {
             flush_d32s8_gfx12(&mut ib);
         } else {
+            if bringup.is_some_and(|bindings| bindings.depth.is_some()) {
+                flush_d32s8_gfx12(&mut ib);
+            }
             flush_cb_gfx12(&mut ib);
         }
         if index < last_index as usize {
@@ -1284,7 +1340,7 @@ mod tests {
         let bindings = BringupBindings {
             colours: [None, Some(target), None, None, None, None, None, None],
             target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
-            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2,
+            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2, depth: None,
         };
         let ctx = PreallocatedPieceContext {
             code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,
@@ -1335,6 +1391,28 @@ mod tests {
         target.size += 1;
         target.va += 256;
         assert!(target.bind(&mut state).is_err());
+    }
+
+    #[test]
+    fn a_private_depth_surface_takes_the_guest_tests() {
+        let mut state = State::default();
+        let mut depth = DepthTarget {
+            z: Some(0xffff_8001_0020_0000), stencil: Some(0xffff_8001_0110_0000), z_format: 3, width: 2560, height: 1440,
+            control: 0xc010_0777, stencil_control: 0x0012_3456, stencil_masks: [0x01ff_fe02, 0x0403_0405], bounds: [0, 0x3f80_0000],
+        };
+        assert!(depth.writes_z());
+        depth.bind(&mut state);
+        // The planes as the calibrated D32S8 layout binds them.
+        for (a, value) in [(0x28014, 0x059f_09ff), (0x28018, 0x33), (0x2801c, 0x2000_0031), (0x28020, 0x0100_2000),
+            (0x28024, 0x80), (0x28028, 0x0100_2000), (0x28030, 0x0101_1000), (0x28034, 0x80), (0x28b94, 0),
+            (0x28070, 0x0010_0777), (0x28074, 0x0012_3456), (0x28088, 0x0502), (0x2808c, 0x0401),
+            (0x28090, 0x04fe), (0x28094, 0x03ff)]
+        {
+            assert_eq!(state.regs.get(&a), Some(&value), "{a:#x}");
+        }
+        (depth.stencil, depth.z_format) = (None, 1);
+        depth.bind(&mut state);
+        assert_eq!([state.regs[&0x28018], state.regs[&0x2801c], state.regs[&0x28070]], [0x31, 0x2000_0000, 0x0010_0776]);
     }
 
     #[test]

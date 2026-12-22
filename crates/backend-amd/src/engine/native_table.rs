@@ -926,7 +926,9 @@ impl NativeBackend {
                 }
                 // (A dispatch reads what earlier draws left in a private colour target as a draw does:
                 // the guest's own bytes there are older.)
-                if let Some(descriptor) = self.gfx.is_gfx12().then(|| self.gfx12_colour_sample(words, render_targets.unwrap_or(&[]))).flatten() {
+                if let Some(descriptor) = self.gfx.is_gfx12().then(|| self.gfx12_colour_sample(words, render_targets.unwrap_or(&[]))
+                    .or_else(|| self.gfx12_depth_sample(words))).flatten()
+                {
                     table[slot] = descriptor;
                     continue;
                 }

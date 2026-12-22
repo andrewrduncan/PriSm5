@@ -22,6 +22,9 @@ pub(super) struct Gfx {
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
     movie_uv: OnceLock<Result<Stage, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
+    pub(super) gfx12_depths: Mutex<HashMap<super::depth::Key, super::depth::Surface>>,
+    /// The program that fills a depth plane: its address and VGPRs.
+    pub(super) depth_fill: OnceLock<Result<(u64, u32), String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     /// The same, for stages whose views read a written native shadow (prepared through the
     /// host image table instead of in place): kept apart so the plain key's in-place stage
@@ -742,7 +745,22 @@ impl NativeBackend {
             render_targets.push(target.va);
             Some(target)
         });
+        let depth = if crate::watchdog::diag_off("depth") { None } else {
+            self.gfx12_depth(&read, &depth_regs(&read)).unwrap_or_else(|why| {
+                gfx12_state::warn_bringup(why.clone());
+                unbound_colours.push(format!("depth unbound: {why}"));
+                None
+            })
+        };
+        if let Some(((z, _, width, height, format), target, _)) = &depth && target.writes_z() {
+            let bytes = if *format == 1 { 2 } else { 4 };
+            spans.writes.as_mut().unwrap().push((*z, u64::from(*width) * u64::from(*height) * bytes));
+        }
         let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
+            // (A depth-only draw is as large as its depth surface.)
+            if let Some((_, depth, _)) = &depth {
+                return ColorTarget { va: 0, width: depth.width, height: depth.height, layout: ColorLayout::Linear };
+            }
             let dims = read(0x28ec0);
             ColorTarget { va: 0, width: (dims >> 14 & 0x3fff) + 1,
                 height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
@@ -824,7 +842,9 @@ s_endpgm
             // CP reads the records at execution, including records prior GPU work writes.
             spans.reads = None;
         }
+        let (depth_key, depth, clears) = depth.map_or((None, None, Vec::new()), |(key, target, clears)| (Some(key), Some(target), clears));
         let bindings = gfx12_state::BringupBindings {
+            depth,
             colours, target_mask, shader_mask, exports, instances, index, indirect,
             param_exports,
         };
@@ -834,6 +854,12 @@ s_endpgm
             self.skipped.note_unbound_colour(&reason);
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        if !clears.is_empty() {
+            ib.w.splice(0..0, clears);
+        }
+        if let Some(key) = depth_key {
+            self.gfx12_depth_drawn(key);
+        }
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
         for key in rendered_shadows {
@@ -991,8 +1017,8 @@ s_endpgm
                 let colours = self.graphics.gfx12_colours.lock().unwrap();
                 resources.iter().zip(&descriptors).filter(|(res, _)| res.kind == ResKind::Image && !res.written)
                     .filter_map(|(_, words)| words.as_deref()?.try_into().ok())
-                    .filter_map(gfx12_colour_sample_key)
-                    .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
+                    .any(|words| self.gfx12_depth_sample(words).is_some() || gfx12_colour_sample_key(words)
+                        .is_some_and(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered)))
             };
         let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
         // A PS view whose bytes are newest in a written native shadow reads it through the table
