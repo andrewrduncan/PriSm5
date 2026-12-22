@@ -38,6 +38,7 @@ mod submitted_wait;
 mod host_images;
 mod native_table;
 mod draw;
+mod draw_run;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
 struct PreparedWait {
@@ -671,6 +672,7 @@ impl NativeBackend {
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        draw_run::end();
         let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
             if receipts.peek().is_some_and(|(at, _)| *at as usize == index) {
@@ -679,7 +681,18 @@ impl NativeBackend {
                 waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
             }
             let item = items.next_if(|&(at, _)| at as usize == index).map(|(_, seq)| seq);
+            if !matches!(work.node.op, Op::Draw(_) | Op::State(_) | Op::Marker(_) | Op::Nop) {
+                draw_run::end();
+            }
             let mark = out.len();
+            // (A repeated draw goes on in the item before it: a refusal takes its words back too.)
+            let raw_mark = match out.last() {
+                Some(Entry { item: Item::Raw(words), .. }) => words.len(),
+                _ => 0,
+            };
+            if raw_mark == 0 {
+                draw_run::no_open_draw();
+            }
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
             let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
@@ -713,6 +726,8 @@ impl NativeBackend {
                             v.truncate(m);
                         }
                     }
+                    // (The item is dropped below: no draw can go on from it.)
+                    draw_run::end();
                     result = Err(format!("{:#x}: {a:#x}+{n:#x} is outside the live GPU VM (hang guard)", work.node.source.address));
                 }
             }
@@ -723,6 +738,9 @@ impl NativeBackend {
                 Ok(()) => {}
                 Err(e) if standalone => {
                     out.truncate(mark);
+                    if let Some(Entry { item: Item::Raw(words), .. }) = out.last_mut() {
+                        words.truncate(raw_mark);
+                    }
                     self.skipped.note(&e);
                     if let Some(seq) = item {
                         out.push(Entry { item_seq: 0, item: Item::Barrier });
@@ -845,9 +863,17 @@ impl NativeBackend {
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Op::Draw(d) if before_read.is_none() => {
-                    let (item, writes) = self.draw(list, work, d, lane)?;
+                    let (drawn, writes) = self.draw(list, work, d, lane)?;
+                    match drawn {
+                        draw::Drawn::Item(item) => out.push(entry(item)),
+                        // (Nothing came between, so the draw it repeats is the last item: in one
+                        // piece with it, no submission can end between the two.)
+                        draw::Drawn::Repeat(words) => match out.last_mut() {
+                            Some(Entry { item: Item::Raw(before), .. }) if !before.is_empty() => before.extend(words),
+                            _ => return Err(format!("{at:#x}: a repeated draw without the draw before it")),
+                        },
+                    }
                     access.add(&writes);
-                    out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
             }
