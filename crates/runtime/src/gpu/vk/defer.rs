@@ -170,6 +170,9 @@ pub struct List {
     /// `DS_RECORD_CHECK=1`: each rendering pass's attachments as they were made when it was
     /// recorded (`Attachments::made`), by its colour attachments' place in the arena.
     named: std::collections::HashMap<u32, Vec<Made>>,
+    /// `DS_RECORD_CHECK=1`: each push's buffers by number as recorded (`Buffers::number`), by its
+    /// writes' place in the arena.
+    pushed: std::collections::HashMap<u32, Vec<u64>>,
     /// Seamless chunks (`seam_mark`): the ops [begin, end) of the batch
     /// close's write-back (SEAM_WB), its leading full barrier (SEAM_LEAD) and
     /// its host barrier (SEAM_TAIL).
@@ -491,7 +494,16 @@ fn named_line() -> String {
     if !checking() {
         return String::new();
     }
-    format!("    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n", NAMED[0].load(Ordering::Relaxed), NAMED[1].load(Ordering::Relaxed))
+    let p = |k: usize| PUSHED[k].load(Ordering::Relaxed);
+    format!(
+        "    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n    buffers in pushed descriptors checked: {} as recorded, {} of them did not stand; {} as replayed, {} did not\n",
+        NAMED[0].load(Ordering::Relaxed),
+        NAMED[1].load(Ordering::Relaxed),
+        p(0),
+        p(1),
+        p(2),
+        p(3)
+    )
 }
 
 fn now_here() -> String {
@@ -541,6 +553,119 @@ unsafe extern "system" fn checked_destroy_image_view(device: vk::Device, view: v
     unsafe { destroy_image_view(device, view, allocator) }
 }
 
+/// `DS_RECORD_CHECK=1`: buffers by handle, for the descriptors pushed by replayed commands. The
+/// driver takes a pushed buffer's address when the list is replayed, not when it was recorded: one
+/// destroyed, made again or without memory by then gives a descriptor of another address or of
+/// address 0 with its size (2026-12-22: Demon's Souls' fog, a scalar read at 0, the device lost).
+#[derive(Default)]
+struct Buffers {
+    serial: u64,
+    /// Its number, what it was made as, whether it has memory (sparse ones from their creation).
+    live: std::collections::HashMap<u64, (u64, String, bool)>,
+    /// Destroyed since, and not made again under the same handle: what, who and when.
+    dead: std::collections::HashMap<u64, String>,
+}
+
+impl Buffers {
+    fn made(&mut self, buffer: u64, what: String, sparse: bool) {
+        self.serial += 1;
+        self.dead.remove(&buffer);
+        self.live.insert(buffer, (self.serial, what, sparse));
+    }
+
+    fn bound(&mut self, buffer: u64) {
+        if let Some(x) = self.live.get_mut(&buffer) {
+            x.2 = true;
+        }
+    }
+
+    fn destroyed(&mut self, buffer: u64, when: String) {
+        if let Some((_, what, _)) = self.live.remove(&buffer) {
+            self.dead.insert(buffer, format!("{what}, destroyed {when}"));
+        }
+    }
+
+    /// The number of `buffer` now (0: none, or never seen made).
+    fn number(&self, buffer: u64) -> u64 {
+        self.live.get(&buffer).map_or(0, |x| x.0)
+    }
+
+    /// What is wrong with `buffer` in a descriptor now, if anything; `then`: its number when the
+    /// command was recorded. (One this never saw made is taken as good.)
+    fn problem(&self, buffer: u64, then: Option<u64>) -> Option<String> {
+        if let Some(what) = self.dead.get(&buffer) {
+            return Some(format!("buffer {buffer:#x} ({what}) is gone"));
+        }
+        let (number, what, bound) = self.live.get(&buffer)?;
+        if !bound {
+            return Some(format!("buffer {buffer:#x} ({what}) has no memory"));
+        }
+        let then = then.filter(|t| t != number)?;
+        Some(format!("buffer {buffer:#x} ({what}) was made again since the command was recorded (number {then} then, {number} now)"))
+    }
+}
+
+static BUFFERS: Mutex<Option<Buffers>> = Mutex::new(None);
+
+fn buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
+    f(BUFFERS.lock().get_or_insert_with(Default::default))
+}
+
+/// Buffers in pushed descriptors looked at: as recorded, those with a fault then; as replayed,
+/// those with a fault then.
+static PUSHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The buffers `writes` name (their arrays where they are now).
+///
+/// # Safety
+/// Each write of a buffer kind has its count of infos at `p_buffer_info`; the others have none there.
+unsafe fn pushed(writes: &[vk::WriteDescriptorSet<'_>]) -> Vec<u64> {
+    let infos = writes.iter().filter(|w| !w.p_buffer_info.is_null());
+    infos.flat_map(|w| unsafe { std::slice::from_raw_parts(w.p_buffer_info, w.descriptor_count as usize) }).map(|i| i.buffer.as_raw()).filter(|&b| b != 0).collect()
+}
+
+/// Looks at the buffers of a push, as recorded (`then` None) or as replayed; their numbers now.
+#[cold]
+fn check_pushed(named: &[u64], then: Option<&Vec<u64>>, replayed: bool) -> Vec<u64> {
+    let k = 2 * replayed as usize;
+    PUSHED[k].fetch_add(named.len() as u64, Ordering::Relaxed);
+    buffers(|b| {
+        for (i, &buffer) in named.iter().enumerate() {
+            if let Some(why) = b.problem(buffer, then.and_then(|t| t.get(i).copied())) {
+                if PUSHED[k + 1].fetch_add(1, Ordering::Relaxed) < 64 {
+                    let as_ = if replayed { "replayed" } else { "recorded" };
+                    crate::error!("record_defer: a pushed descriptor ({i}) names, as {as_}, a buffer that does not stand: {why}; now {}", now_here());
+                }
+            }
+        }
+        named.iter().map(|&x| b.number(x)).collect()
+    })
+}
+
+unsafe extern "system" fn checked_create_buffer(device: vk::Device, ci: *const vk::BufferCreateInfo<'_>, allocator: *const vk::AllocationCallbacks<'_>, buffer: *mut vk::Buffer) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().create_buffer)(device, ci, allocator, buffer) };
+    if r == vk::Result::SUCCESS {
+        let (ci, buffer) = unsafe { (&*ci, *buffer) };
+        let what = format!("{:#x} bytes made {}", ci.size, now_here());
+        buffers(|b| b.made(buffer.as_raw(), what, ci.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING)));
+    }
+    r
+}
+
+unsafe extern "system" fn checked_bind_buffer_memory(device: vk::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, at: vk::DeviceSize) -> vk::Result {
+    let r = unsafe { (real().fp_v1_0().bind_buffer_memory)(device, buffer, memory, at) };
+    if r == vk::Result::SUCCESS {
+        buffers(|b| b.bound(buffer.as_raw()));
+    }
+    r
+}
+
+// (Noted before the driver destroys it, as for images.)
+unsafe extern "system" fn checked_destroy_buffer(device: vk::Device, buffer: vk::Buffer, allocator: *const vk::AllocationCallbacks<'_>) {
+    buffers(|b| b.destroyed(buffer.as_raw(), now_here()));
+    unsafe { destroy_buffer(device, buffer, allocator) }
+}
+
 /// An attachment's views, in the order `List::named` keeps them.
 fn attached(v: &vk::RenderingAttachmentInfo<'_>) -> impl Iterator<Item = u64> + use<> {
     [v.image_view, v.resolve_image_view].into_iter().filter(|v| *v != vk::ImageView::null()).map(|v| v.as_raw())
@@ -585,6 +710,9 @@ pub fn install(device: ash::Device) -> ash::Device {
         f0.create_image_view = checked_create_image_view;
         f0.destroy_image = checked_destroy_image;
         f0.destroy_image_view = checked_destroy_image_view;
+        f0.create_buffer = checked_create_buffer;
+        f0.bind_buffer_memory = checked_bind_buffer_memory;
+        f0.destroy_buffer = checked_destroy_buffer;
     }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
@@ -670,6 +798,7 @@ fn recycle(mut l: Box<List>) {
     l.arena.clear();
     l.externals.clear();
     l.named.clear();
+    l.pushed.clear();
     l.seams = [(0, 0); 3];
     l.pure_run = 0;
     l.run = 0;
@@ -1341,6 +1470,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                         x.p_buffer_info = rebase(x.p_buffer_info as usize, base);
                         x.p_texel_buffer_view = rebase(x.p_texel_buffer_view as usize, base);
                     }
+                    if checking() {
+                        check_pushed(&pushed(std::slice::from_raw_parts(writes, w.n as usize)), l.pushed.get(&w.at), true);
+                    }
                     (c.push_desc.fp().cmd_push_descriptor_set_khr)(cb, bp, layout, set, w.n, writes);
                 }
                 Op::LabelBegin(s) => {
@@ -1422,8 +1554,15 @@ pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout
         }
         return false;
     }
+    let numbers = checking().then(|| {
+        let buffers: Vec<_> = writes.iter().filter(|w| kind(w.descriptor_type) == 2).copied().collect();
+        check_pushed(&unsafe { pushed(&buffers) }, None, false)
+    });
     record(cb, |l| {
         let w = l.put(writes.as_ptr(), writes.len() as u32);
+        if let Some(n) = numbers {
+            l.pushed.insert(w.at, n);
+        }
         for (i, x) in writes.iter().enumerate() {
             let n = x.descriptor_count;
             let k = kind(x.descriptor_type);
@@ -2014,6 +2153,37 @@ mod tests {
         a.image_made(1, "a third".into(), true);
         assert!(a.made_again(7, then).unwrap().contains("made again under it"));
         assert_eq!(a.made_again(9, a.made(9)), None, "one this never saw made");
+    }
+
+    #[test]
+    fn a_pushed_buffer_stands_while_it_is_the_one_recorded_and_has_memory() {
+        let mut b = Buffers::default();
+        assert_eq!(b.problem(5, Some(0)), None, "one this never saw made");
+        b.made(5, "a ring".into(), false);
+        assert!(b.problem(5, None).unwrap().contains("a ring) has no memory"));
+        b.bound(5);
+        let then = b.number(5);
+        assert_eq!(b.problem(5, Some(then)), None);
+        b.destroyed(5, "then".into());
+        assert!(b.problem(5, Some(then)).unwrap().contains("a ring, destroyed then) is gone"));
+        // Its handle back for another buffer: nothing looks wrong but the number.
+        b.made(5, "another".into(), true);
+        assert_eq!(b.problem(5, None), None);
+        assert!(b.problem(5, Some(then)).unwrap().contains("made again since the command was recorded"));
+        assert_eq!(b.problem(5, Some(b.number(5))), None);
+    }
+
+    #[test]
+    fn the_buffers_of_a_push_are_those_its_buffer_writes_name() {
+        let info = |b: u64| vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(b), offset: 0, range: 4 };
+        let (two, one) = ([info(3), info(0)], [info(9)]);
+        let image = [vk::DescriptorImageInfo::default()];
+        let w = [
+            vk::WriteDescriptorSet::default().descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&two),
+            vk::WriteDescriptorSet::default().descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image),
+            vk::WriteDescriptorSet::default().descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&one),
+        ];
+        assert_eq!(unsafe { pushed(&w) }, [3, 9], "a null buffer is a null descriptor");
     }
 
     #[test]
