@@ -649,7 +649,7 @@ impl NativeBackend {
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
         if self.gfx.is_gfx12() {
             for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
-                if start < base.saturating_add(shadow.buffer.size) && base < end {
+                if colour_overwritten(base, shadow.buffer.size, start, end) {
                     shadow.rendered = false;
                 }
             }
@@ -1127,6 +1127,11 @@ fn cb_format_bytes(format: u32) -> Option<u64> {
     })
 }
 
+/// Whether a write of `[start, end)` reaches a private colour target of `size` bytes at `base`.
+fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
+    start < base.saturating_add(size) && base < end
+}
+
 fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
     let texture = crate::native_images::GuestTexture::decode(words);
     if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
@@ -1451,6 +1456,13 @@ mod target_tests {
         assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
             dcc_base: 0, info: 0x00040730, attrib3: 0, ..colour
         }), None);
+    }
+
+    #[test]
+    fn a_write_into_a_private_colour_target_outdates_it() {
+        let hit = |start, end| colour_overwritten(0x10_0000, 0x1_0000, start, end);
+        assert!(hit(0x10_0000, 0x10_0001) && hit(0x10_ffff, 0x20_0000) && hit(0, u64::MAX));
+        assert!(!hit(0xf_0000, 0x10_0000) && !hit(0x11_0000, 0x12_0000));
     }
 
     #[test]

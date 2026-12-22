@@ -924,7 +924,9 @@ impl NativeBackend {
                     }).ok_or("cannot bind constant gfx1201 sample")?;
                     continue;
                 }
-                if let Some(descriptor) = render_targets.and_then(|targets| self.gfx12_colour_sample(words, targets)) {
+                // (A dispatch reads what earlier draws left in a private colour target as a draw does:
+                // the guest's own bytes there are older.)
+                if let Some(descriptor) = self.gfx.is_gfx12().then(|| self.gfx12_colour_sample(words, render_targets.unwrap_or(&[]))).flatten() {
                     table[slot] = descriptor;
                     continue;
                 }
@@ -976,6 +978,13 @@ impl NativeBackend {
                     keeps.push(Keep::Image(image, written));
                 }
             }
+        }
+        // What this list writes is newer than a private colour target of the same surface.
+        // (After the loop: the list's own reads come before its writes.)
+        for &(_, words, _) in views.iter().filter(|view| view.2) {
+            let texture = GuestTexture::decode(words);
+            let end = texture.gfx11_data_range().map_or(texture.base() + 1, |range| range.end);
+            self.invalidate_gfx12_colours(texture.base(), end);
         }
         let t0 = Instant::now();
         let cached = self.table.lock().unwrap().tables.get(&table).cloned();
