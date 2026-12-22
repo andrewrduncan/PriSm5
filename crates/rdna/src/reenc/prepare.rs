@@ -349,12 +349,13 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12Instance
     Ok(output)
 }
 
-// Facts that hold for every vertex on every path to this instruction.
-// A partial mask can consume known inputs but cannot initialize an entry
-// VGPR for the whole wave. Only an intact saved EXEC can restore the mask.
+// Each bit means every vertex in that set has the VGPR defined on
+// every incoming path. An empty set satisfies all bits. Both sets are
+// relative to the original vertex EXEC, never the whole hardware wave.
 #[derive(Clone, Copy)]
 struct VertexFacts {
-    defined: u16,
+    active: u16,
+    inactive: u16,
     m0_defined: bool,
     full: bool,
     saved: Option<u16>,
@@ -366,7 +367,8 @@ struct VertexFacts {
 impl VertexFacts {
     fn join(self, other: Self) -> Self {
         Self {
-            defined: self.defined & other.defined,
+            active: self.active & other.active,
+            inactive: self.inactive & other.inactive,
             m0_defined: self.m0_defined && other.m0_defined,
             full: self.full && other.full,
             saved: self.saved.filter(|&r| other.saved == Some(r)),
@@ -380,7 +382,8 @@ impl VertexFacts {
 fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> Result<(), Refusal> {
     use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
     let mut fallthrough = Some(VertexFacts {
-        defined: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
+        inactive: u16::MAX,
+        active: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
         m0_defined: false, full: true, saved: None, inner: None,
     });
     let mut joins = std::collections::BTreeMap::<u32, VertexFacts>::new();
@@ -400,7 +403,15 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             {
                 return Err(Refusal(format!("{:#x}: unproved control flow in GFX12 passthrough body: {name}", i.pc)));
             }
-            joins.entry(target).and_modify(|prior| *prior = prior.join(facts)).or_insert(facts);
+            // On the zero edge no active vertex can miss a definition
+            // skipped by this branch. The inactive group is unchanged.
+            let mut taken = facts;
+            if name == "s_cbranch_execz" {
+                taken.active = u16::MAX;
+            } else if name == "s_cbranch_execnz" {
+                facts.active = u16::MAX;
+            }
+            joins.entry(target).and_modify(|prior| *prior = prior.join(taken)).or_insert(taken);
             fallthrough = (name != "s_branch").then_some(facts);
             continue;
         }
@@ -461,9 +472,6 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         if mov && pair && (from_saved || facts.full && i.ssrc0() == OP_EXEC_LO) {
             facts.saved = Some(i.sdst());
         }
-        if restrict || restore {
-            facts.full = restore;
-        }
         // EXP has no M0 operand. The shared conservative scalar-read helper
         // covers explicit M0 sources as well as DS and other implicit users.
         if !facts.m0_defined && i.enc != Enc::Exp && crate::wavered::reads_sgpr(i, OP_M0) {
@@ -498,12 +506,30 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             } else {
                 crate::wavered::vgpr_rw(i, v)
             };
-            if read && facts.defined & (1 << v) == 0 {
+            if read && facts.active & (1 << v) == 0 {
                 return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
             }
-            if facts.full && write && definite_write {
-                facts.defined |= 1 << v;
+            if write && definite_write {
+                facts.active |= 1 << v;
             }
+        }
+        // Read operands under the old mask before applying a compare.
+        if restore {
+            facts.active &= facts.inactive;
+            facts.inactive = u16::MAX;
+        } else if complement {
+            std::mem::swap(&mut facts.active, &mut facts.inactive);
+        } else if inner_restore {
+            // We know only that the snapshot is a subset. Forget which
+            // group each vertex came from, retaining whole-mask facts.
+            facts.active &= facts.inactive;
+            facts.inactive = facts.active;
+        } else if restrict {
+            // Any formerly active vertex may now join the inactive ones.
+            facts.inactive &= facts.active;
+        }
+        if restrict || restore {
+            facts.full = restore;
         }
         fallthrough = Some(facts);
     }
@@ -1174,6 +1200,32 @@ mod tests {
             let code = crate::decode_words(&a.words()).unwrap();
             assert_eq!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_ok(), v < 3);
         }
+    }
+
+    #[test]
+    fn gfx12_vertex_complementary_writes_cover_both_masks_only() {
+        use crate::{OP_EXEC_LO, asm::{Asm, Src::{Code, I, S, V}}};
+        let check = |branch, dst, narrow: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b64", 12, Code(OP_EXEC_LO));
+            a.vopc("v_cmpx_ne_u32", I(4), 5);
+            a.vop1("v_mov_b32", 4, V(5));
+            a.sop2("s_andn2_b64", OP_EXEC_LO, S(12), Code(OP_EXEC_LO));
+            a.sopp(branch, if narrow { 2 } else { 1 });
+            if narrow {
+                a.vopc("v_cmpx_eq_u32", I(1), 5);
+            }
+            a.vop1("v_mov_b32", dst, V(5));
+            a.sop1("s_mov_b64", OP_EXEC_LO, S(12));
+            a.vop1("v_mov_b32", 9, V(4));
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check("s_cbranch_execz", 4, false).unwrap();
+        assert!(check("s_cbranch_execz", 3, false).is_err());
+        assert!(check("s_cbranch_scc0", 4, false).is_err());
+        assert!(check("s_cbranch_execnz", 4, false).is_err());
+        assert!(check("s_cbranch_execz", 4, true).is_err());
     }
 
     #[test]
