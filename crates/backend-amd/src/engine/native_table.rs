@@ -1766,7 +1766,7 @@ impl NativeBackend {
         // A written view goes back in the host's own equation, as the same view written in
         // place would leave it: later in-place views of the surface then read it (not refused
         // as guest-tiled XOR). DS_NATIVE_SHADOW_GUEST_RETILE=1 keeps the guest's (A/B).
-        let mut plan = plan;
+        let mut plan = plan.for_writes(written);
         static GUEST_RETILE: OnceLock<bool> = OnceLock::new();
         if written && !self.gfx.is_gfx12() && reenc::host_implements_swizzle_mode(NativeGfx::Gfx11, sw) && (16..=27).contains(&sw)
             && !*GUEST_RETILE.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_GUEST_RETILE").as_deref() == Ok("1"))

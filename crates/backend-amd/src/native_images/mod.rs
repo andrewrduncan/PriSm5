@@ -330,6 +330,8 @@ pub struct LinearImagePlan {
     bc: Option<Bc>,
     /// The host holds the guest's BC blocks themselves (gfx12, `bc_linear_on`): read-only too.
     blocks: bool,
+    /// For a view the GPU writes (render target, compute output): budgeted ahead of textures.
+    written: bool,
     guest: GuestSurface,
     /// The surface write-back retiles into when not `guest`'s equation (`retile_in_host`).
     write_back_as: Option<GuestSurface>,
@@ -399,11 +401,21 @@ impl LinearImagePlan {
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
         let view_words = [w3 & 0x000f_f000, w4, min_lod];
-        Ok(Self { bc, blocks, guest, write_back_as: None, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
+        Ok(Self { bc, blocks, written: false, guest, write_back_as: None, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
         self.guest.range()
+    }
+
+    /// Marks the shadow as one the GPU writes (`NativeImagePool`'s writer reserve).
+    pub fn for_writes(mut self, written: bool) -> Self {
+        self.written = written;
+        self
+    }
+
+    pub fn written(&self) -> bool {
+        self.written
     }
 
     /// For refusal logs: extent, host format, how BC is held, levels and layers.
