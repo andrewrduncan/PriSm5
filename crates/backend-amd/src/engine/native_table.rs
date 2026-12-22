@@ -512,7 +512,7 @@ mod spans_tests {
     #[test]
     fn identical_image_encodes_on_first_publication_after_four_failed_write_backs() {
         use super::super::{Retries, RetryKey};
-        use rdna::reenc::{ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
+        use rdna::reenc::{ComputeLaunch, ComputePlan, NativeGfx, Opts};
         let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
         let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
         let plan = ComputePlan::new(&words, launch).unwrap();
@@ -524,17 +524,29 @@ mod spans_tests {
         let end = base + 4096;
         images[image] = Some(view);
         samplers[sampler.unwrap()] = Some([0; 4]);
+        // Exercise the actual MIMG rewrite, independently of the system
+        // LLVM disassembler used to print its listing.
+        let code = rdna::decode_words(&words).unwrap();
+        let uses = reenc::plain_sampler_uses(&code, plan.resources(), &samplers, NativeGfx::Gfx11, false).unwrap();
+        let opts = Opts {
+            code_base: Some(0x10000), float_mode: Some(0xc0), guest_vgprs: Some(32),
+            guest_wave: Some(64), ..Opts::default()
+        };
         let mut retries = Retries::default();
         let key = RetryKey(1, view.to_vec());
         reenc::mark_shadowed(base, end);
         for available in [false, false, false, false, true] {
             assert!(retries.worth_a_flush(&key));
             let published = publish_layout(base..end, available, None);
-            let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots {
-                images: &images, samplers: &samplers, ..Default::default()
-            }));
-            retries.note(key.clone(), published, prepared.is_ok(), plan.impossible_image_layout(&images));
-            assert_eq!(prepared.is_ok(), available, "first publication must permit encoding");
+            assert_eq!(reenc::shadowed(base), !available);
+            let encoded = reenc::linear_image_uses(&code, plan.resources(), &images, NativeGfx::Gfx11)
+                .and_then(|views| reenc::common_subset_with_image_uses(&words, &opts, &[], &uses, &views, 0xfff));
+            retries.note(key.clone(), published, encoded.is_ok(), plan.impossible_image_layout(&images));
+            if available {
+                assert!(!encoded.expect("first publication must permit encoding").0.is_empty());
+            } else {
+                assert!(matches!(encoded, Err(e) if e.0.contains("nontrivial host image layout")));
+            }
         }
         assert!(!reenc::shadowed(base));
     }
