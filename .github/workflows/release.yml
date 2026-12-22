@@ -39,7 +39,7 @@ name: Release packages
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/stable-tests-dev-channel]  # TEMPORARY: the branch's own test run
     tags: ['v*']
   schedule:
     # Nightly (03:00 US Eastern): a developer build with the Mac package (the Mac mini is
