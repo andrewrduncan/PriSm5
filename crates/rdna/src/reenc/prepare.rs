@@ -54,7 +54,7 @@ impl<'a> ComputePlan<'a> {
         }
         self.code.iter()
             .find(|i| i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword"))
-                && !super::scalar_buffer_offset_aligned(&self.code, i) && !super::scalar_offset_alignable(i))
+                && !super::gfx12_scalar_offset_supported(&self.code, i))
             .map(|i| i.pc)
     }
 
@@ -199,7 +199,7 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, code: &[Inst], i: &
         }
         // (A register offset not proved aligned: the shim clears its two low bits, as the
         // guest's scalar loads ignore them.)
-        if !super::scalar_buffer_offset_aligned(code, i) && !super::scalar_offset_alignable(i) {
+        if !super::gfx12_scalar_offset_supported(code, i) {
             return Err(refuse("unaligned or register offset"));
         }
         if i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
@@ -1326,6 +1326,20 @@ mod tests {
         let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
         assert_ne!(load.smem_soffset(), 4);
         assert!(decoded.iter().any(|i| i.base_name() == Some("s_and_b32") && i.sdst() == load.smem_soffset() && i.ssrc0() == 4 && i.lit == Some(!3)));
+        // The engine's early veto agrees with preparation on the same program, prepared twice
+        // (CODEX 05:13: an admitted shader ran once and was then vetoed).
+        for _ in 0..2 {
+            assert!(prepare(&dynamic, proof()).is_ok());
+            assert_eq!(dynamic.gfx12_scalar_offset_veto(), None);
+            assert!(prepare(&program, proof()).is_ok());
+            assert_eq!(program.gfx12_scalar_offset_veto(), None);
+            for offset in [1, 2] {
+                let unaligned_offset = [words[0], words[1] | offset, words[2]];
+                let unaligned = ComputePlan::new(&unaligned_offset, launch).unwrap();
+                assert!(prepare(&unaligned, proof()).is_err());
+                assert!(unaligned.gfx12_scalar_offset_veto().is_some());
+            }
+        }
         let gfx11 = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx11, ..launch }).unwrap();
         assert_eq!(prepare(&gfx11, proof()).unwrap().common_words, words);
     }
