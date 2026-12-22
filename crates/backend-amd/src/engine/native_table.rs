@@ -519,6 +519,16 @@ fn demote_writers<'a>(flags: impl Iterator<Item = Option<&'a mut bool>>, from: u
     }
 }
 
+/// DS_NATIVE_TABLE_LOG=1.
+fn table_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1"))
+}
+
+/// Under DS_NATIVE_TABLE_LOG: the last 4096 known raw GPU writes (`table_before_writes`), with
+/// the flip, to name the writer of pages a write-back leaves.
+static RECENT_RAW_WRITES: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
 /// Which lists of `queues` (in submission order) retire now: on each queue, those before its
 /// first one not `done` (asked once each, in order); never a later one past an unfinished one.
 fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut(usize) -> bool) -> Vec<bool> {
@@ -1728,7 +1738,16 @@ impl NativeBackend {
                 }
             };
             if N.fetch_add(1, Ordering::Relaxed) < 64 {
-                eprintln!("native shadow write-back {:#x}..{:#x}: {} pages changed since the shadow took them stay as they are ({who})", range.start, range.end, left.len());
+                // (WRIG 09:02 / R2 09:03, the froxel tail: which known raw GPU writes of this
+                // backend's lists overlap the first page left, most recent first.)
+                let raw = if table_log() {
+                    let page = left[0];
+                    let recent = RECENT_RAW_WRITES.lock().unwrap();
+                    let hits: Vec<String> = recent.iter().rev().filter(|w| w.0 < page + SEEN_PAGE as u64 && page < w.1).take(4)
+                        .map(|w| format!("{:#x}..{:#x} at flip {}", w.0, w.1, w.2)).collect();
+                    format!("; first {page:#x}, raw writes over it: {}", if hits.is_empty() { "none known".into() } else { hits.join(", ") })
+                } else { String::new() };
+                eprintln!("native shadow write-back {:#x}..{:#x}: {} pages changed since the shadow took them stay as they are ({who}){raw}", range.start, range.end, left.len());
             }
         }
         Ok(left.len())
@@ -2262,6 +2281,14 @@ impl NativeBackend {
     /// (`table_submitted` records it; `shadow` waits for it).
     pub(super) fn table_before_writes(&self, writes: &[(u64, u64)]) {
         let writes: Vec<(u64, u64)> = writes.iter().filter(|w| w.1 != 0).map(|&(va, n)| (va, va.saturating_add(n))).collect();
+        if table_log() {
+            let flip = self.skipped.flips.load(Ordering::Relaxed);
+            let mut recent = RECENT_RAW_WRITES.lock().unwrap();
+            for &(a, b) in &writes {
+                if recent.len() >= 4096 { recent.pop_front(); }
+                recent.push_back((a, b, flip));
+            }
+        }
         WRITES.with(|w| *w.borrow_mut() = writes.clone());
         if writes.is_empty() {
             return;
