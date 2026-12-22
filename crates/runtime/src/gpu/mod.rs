@@ -3981,19 +3981,21 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     if trace_submit() {
         let (d, w, o) = buffers.iter().map(|&(a, n)| packet_mix(a, n)).fold((0, 0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));
         crate::info!("submit trace: queue {queue_id:#x} #{index} {:#x}+{} (done {}) dispatches {d} draws {w} other {o}", buffers[0].0, buffers[0].1, q.done.load(Ordering::SeqCst));
-        // Bink decodes (they start with a "BinkGPU" marker): list the
-        // packets of the first one and of ones with other sizes.
-        static LISTED: AtomicU64 = AtomicU64::new(0);
-        if let Some(w) = copies.first() {
-            let bink = w.len() > 3 && w[1] == guest_gpu::opcodes::DS_MAGIC && w[2] == guest_gpu::opcodes::pop::PUSH_MARKER && w.get(4) == Some(&u32::from_le_bytes(*b"Bink"));
-            if bink && (w.len() != 277 || LISTED.load(Ordering::Relaxed) == 0) && LISTED.fetch_add(1, Ordering::Relaxed) < 10 {
-                crate::info!("submit trace: #{index} packets: {}", pm4_summary(w));
-            }
-            // Every Bink decode: its waits and label writes (the frame order it is submitted in).
-            if bink {
-                let sum = pm4_summary(w);
-                let sync: Vec<&str> = sum.split(' ').filter(|p| p.contains("wait") || p.contains("wd[")).collect();
-                crate::info!("bink submit #{index} {} dw: {}", w.len(), sync.join(" "));
+    }
+    static TRACE_MOVIE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if trace_submit() || *TRACE_MOVIE.get_or_init(|| std::env::var("DS_NATIVE_BINK_TRACE").as_deref() == Ok("1")) {
+        let (va, len) = buffers[0];
+        let header = buffer_copy(va, len.min(5));
+        if header.get(1..5).is_some_and(|h| h[0] == guest_gpu::opcodes::DS_MAGIC
+            && h[1] == guest_gpu::opcodes::pop::PUSH_MARKER && h[3] == u32::from_le_bytes(*b"Bink"))
+        {
+            let words = copies.first().cloned().unwrap_or_else(|| buffer_copy(va, len));
+            let sum = pm4_summary(&words);
+            let sync: Vec<&str> = sum.split(' ').filter(|p| p.contains("wait") || p.contains("wd[")).collect();
+            crate::info!("bink submit queue {queue_id:#x} #{index} {va:#x} {len} dw: {}", sync.join(" "));
+            static LISTED: AtomicU64 = AtomicU64::new(0);
+            if (len != 277 || LISTED.load(Ordering::Relaxed) == 0) && LISTED.fetch_add(1, Ordering::Relaxed) < 10 {
+                crate::info!("bink submit #{index} packets: {sum}");
             }
         }
     }

@@ -410,6 +410,23 @@ impl NativeBackend {
         }
         let is_image: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image).collect();
         let written: Vec<bool> = resources.iter().map(|res| res.kind == ResKind::Image && res.written).collect();
+        static TRACE_MOVIE: OnceLock<bool> = OnceLock::new();
+        if *TRACE_MOVIE.get_or_init(|| std::env::var("DS_NATIVE_BINK_TRACE").as_deref() == Ok("1"))
+            && images.iter().zip(&written).any(|(words, &write)| {
+                write && words.is_some_and(|words| {
+                    let tex = GuestTexture::decode(words);
+                    matches!(tex.format(), 5 | 18) && (words[3] >> 20) & 31 == 5 && tex.dimensions().0 >= 1280
+                })
+            })
+        {
+            static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap();
+            let seen = seen.get_or_insert_with(Default::default);
+            let packet = work.node.source.address;
+            if seen.len() < 128 && seen.insert((code_base, packet)) {
+                eprintln!("native movie plane producer: packet {packet:#x} CS {code_base:#x} wave {wave} groups {groups:?} indirect {args:x?} descriptors {descriptors:08x?} image writes {written:?}");
+            }
+        }
         // The program depends on the non-image descriptors (V# and S# conversion).
         // (Not a V#'s base or size, which the shim leaves dynamic: its format, type and stride.)
         let shape: Vec<Vec<u32>> = resources.iter().zip(&descriptors).filter(|(res, _)| res.kind != ResKind::Image)
