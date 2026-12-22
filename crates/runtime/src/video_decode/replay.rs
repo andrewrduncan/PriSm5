@@ -2,8 +2,8 @@ use super::{HardwarePicture, Layout, Picture, Software, h264};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Compressed access units from the current random-access point. Keep the
-/// preceding GOP until pictures from the new GOP start appearing in display
-/// order. The fallback can then reconstruct both the references and frames
+/// preceding GOP until its last delayed picture has been delivered.
+/// The fallback can then reconstruct both the references and frames
 /// still waiting in the hardware decoder without repeating emitted frames.
 #[derive(Default)]
 pub(super) struct Replay {
@@ -16,7 +16,7 @@ struct Gop {
     headers: Vec<u8>,
     units: History,
     emitted: usize,
-    has_picture: bool,
+    pictures: usize,
     bytes: usize,
     packets: usize,
 }
@@ -40,7 +40,8 @@ impl Replay {
         }
         let nals = h264::nal_units(unit);
         let idr = nals.iter().any(|nal| nal[0] & 0x1f == h264::nal::IDR);
-        if self.groups.is_empty() || (idr && self.groups.back().is_some_and(|gop| gop.has_picture))
+        if self.groups.is_empty()
+            || (idr && self.groups.back().is_some_and(|gop| gop.pictures != 0))
         {
             let headers = self
                 .parameter_sets
@@ -52,16 +53,17 @@ impl Replay {
                 headers,
                 units: History::default(),
                 emitted: 0,
-                has_picture: false,
+                pictures: 0,
                 bytes: 0,
                 packets: 0,
             });
         }
         let gop = self.groups.back_mut().unwrap();
+        let mut has_picture = false;
         for nal in nals {
             let kind = nal[0] & 0x1f;
             if matches!(kind, h264::nal::SLICE | h264::nal::IDR) {
-                gop.has_picture = true;
+                has_picture = true;
             } else if matches!(kind, h264::nal::SPS | h264::nal::PPS) && nal.len() <= 4096 {
                 let rbsp = h264::rbsp(&nal[1..]);
                 let mut bits = h264::Bits::new(&rbsp);
@@ -78,13 +80,15 @@ impl Replay {
         gop.units
             .push(unit)
             .map_err(|err| format!("record H.264 replay: {err}"))?;
+        // A picture may have many slices. Parameter-only units contribute none.
+        gop.pictures += usize::from(has_picture);
         gop.bytes += unit.len();
         gop.packets += 1;
         Ok(gop.id)
     }
 
     pub fn output(&mut self, frames: Vec<HardwarePicture>) -> Vec<Picture> {
-        frames
+        let pictures = frames
             .into_iter()
             .map(|frame| {
                 while self.groups.front().is_some_and(|gop| gop.id < frame.gop) {
@@ -95,7 +99,14 @@ impl Replay {
                 }
                 frame.picture
             })
-            .collect()
+            .collect();
+        // An IDR can flush the old pictures before producing its own. The
+        // new GOP already has its parameter sets, so a failure on the next
+        // packet need not replay the entire preceding GOP.
+        while self.groups.len() > 1 && self.groups[0].emitted == self.groups[0].pictures {
+            self.groups.pop_front();
+        }
+        pictures
     }
 
     pub fn restart(
@@ -223,6 +234,31 @@ impl History {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_closed_gop_after_last_delayed_picture() {
+        let mut replay = Replay::default();
+        let picture = || HardwarePicture {
+            gop: 0,
+            picture: Picture {
+                width: 2,
+                height: 2,
+                nv12: vec![0; 6],
+            },
+        };
+        let idr = &[0, 0, 1, 0x65, 0x80, 0, 0, 1, 0x65, 0x40];
+        replay.record(&[0, 0, 1, 0x09, 0x10]).unwrap();
+        replay.record(idr).unwrap();
+        replay.record(&[0, 0, 1, 0x41, 0x80]).unwrap();
+        assert_eq!(replay.groups[0].pictures, 2);
+        replay.record(idr).unwrap();
+        replay.output(vec![picture()]);
+        assert_eq!(replay.groups.len(), 2);
+        replay.output(vec![picture()]);
+        assert_eq!(replay.groups.len(), 1);
+        assert_eq!(replay.groups[0].id, 1);
+        assert_eq!(replay.groups[0].emitted, 0);
+    }
 
     #[test]
     fn replay_limits_reject_before_recording() {
