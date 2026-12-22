@@ -26,6 +26,11 @@ pub(super) struct Gfx {
     pub(super) gfx12_depths: Mutex<HashMap<super::depth::Key, super::depth::Surface>>,
     /// The program that fills a depth plane: its address and VGPRs.
     pub(super) depth_fill: OnceLock<Result<(u64, u32), String>>,
+    /// Colour targets with guest DCC metadata, by guest base (`colour_dcc`), and the program
+    /// passes that check a metadata clear and fill, with their flags.
+    pub(super) colour_dcc: Mutex<HashMap<u64, super::colour_dcc::Dcc>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) colour_dcc_fill: OnceLock<Result<((u64, u32), (u64, u32), GpuBuf), String>>,
     /// Placed stages and refusals, in memory for this process only: every admission switch
     /// (DS_NATIVE_GFX12_*, DS_NATIVE_DIAG_OFF) and the bridge are fixed for the process, so a
     /// result cannot outlive its setting. A switch made changeable at run time must clear this
@@ -1015,6 +1020,8 @@ impl NativeBackend {
         let mut into_shadows = Vec::new();
         let mut render_targets = Vec::new();
         let mut unbound_colours = Vec::new();
+        // (Guest base, backing, bytes) of the targets with a private layout: a metadata clear.
+        let mut dcc_bound: Vec<(u64, u64, u64)> = Vec::new();
         let array = array_cb::ArrayCb::find(&read, target_mask)
             .filter(|a| !self.host.is_display_buffer(a.base()));
         let mut colours = std::array::from_fn(|slot| {
@@ -1035,10 +1042,13 @@ impl NativeBackend {
                     // (Its write is a shader write published after encoding, as an array colour's,
                     // not a raw guest write: that would write the shadow back and leave it
                     // clean before this draw runs. MEM/R2 07:16.)
+                    let data = u64::from(width) * u64::from(height) * bytes;
+                    self.gfx12_colour_dcc_bound(base, guest.info, guest.dcc_base, data);
                     if !crate::watchdog::diag_off("colour-into-shadow")
                         && let Some(image) = self.latest_written_shadow(base)
                         && let Some(va) = image.linear_colour_va(width, height, bytes)
                     {
+                        dcc_bound.push((base, va, data));
                         render_targets.push(base);
                         into_shadows.push(image);
                         return Some(ColorTarget { va, width, height, layout });
@@ -1048,6 +1058,7 @@ impl NativeBackend {
                     }
                     match self.gfx12_colour_shadow(key, layout) {
                         Ok(target) => {
+                            dcc_bound.push((base, target.va, data));
                             rendered_shadows.push(key);
                             render_targets.push(base);
                             spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * bytes));
@@ -1239,9 +1250,18 @@ s_endpgm
             self.skipped.note_unbound_colour(&reason);
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        // (A check that cannot be made leaves the backing as it was, and is tried again.)
+        let (colour_clears, checked) = self.gfx12_colour_dcc_fills(&dcc_bound).unwrap_or_else(|why| {
+            gfx12_state::warn_bringup(format!("colour metadata clear check: {why}"));
+            (Vec::new(), Vec::new())
+        });
         if !clears.is_empty() {
             ib.w.splice(0..0, clears);
         }
+        if !colour_clears.is_empty() {
+            ib.w.splice(0..0, colour_clears);
+        }
+        self.gfx12_colour_dcc_drawn(&checked);
         if let (Some(key), Some(target)) = (depth_key, &bindings.depth) {
             self.gfx12_depth_drawn(key, target.slices);
         }

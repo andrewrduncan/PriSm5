@@ -42,6 +42,7 @@ mod native_table;
 pub(crate) use native_table::reuse_enabled;
 mod table_recipes;
 mod draw;
+mod colour_dcc;
 mod depth;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 

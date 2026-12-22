@@ -260,6 +260,8 @@ impl NativeBackend {
         if !self.gfx.is_gfx12() {
             return;
         }
+        // (And a colour target's: the same writes clear DCC metadata.)
+        self.gfx12_colour_meta_written(va, bytes, value);
         for (key, surface) in self.graphics.gfx12_depths.lock().unwrap().iter_mut() {
             let Some(htile) = surface.htile else { continue };
             let (cleared, stencil) = metadata_clears(htile, surface.layers, surface.z_only, va, va.saturating_add(bytes), value);
