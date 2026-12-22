@@ -1324,8 +1324,21 @@ impl NativeBackend {
         let for_cpu = FOR_CPU.with(|f| f.get());
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 40 {
                 eprintln!("native write-back {:#x}..{:#x}: {why}", image.guest_range().start, image.guest_range().end);
+            }
+            // (MAIN 06:41: which surfaces go back, and for which reader, across a whole run:
+            // the most frequent every 256 write-backs.)
+            static BY: Mutex<Option<HashMap<(u64, u64, &'static str), u64>>> = Mutex::new(None);
+            let mut by = BY.lock().unwrap();
+            let by = by.get_or_insert_with(Default::default);
+            *by.entry((image.guest_range().start, image.guest_range().end, why)).or_default() += 1;
+            if (n + 1) % 256 == 0 {
+                let mut top: Vec<_> = by.iter().map(|(k, v)| (*v, *k)).collect();
+                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let line: Vec<String> = top.iter().take(10).map(|(v, (a, b, w))| format!("{a:#x}..{b:#x} {w} x{v}")).collect();
+                eprintln!("native write-backs after {}: {}", n + 1, line.join("; "));
             }
         }
         let t0 = Instant::now();
