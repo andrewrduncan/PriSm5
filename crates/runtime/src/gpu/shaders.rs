@@ -4463,6 +4463,20 @@ pub(super) struct Kept {
     linked: bool,
 }
 
+/// Whether user words `a` and `b` differ only in words outside `deps` (ORDER.md A1: a kept
+/// preparation keyed by the words it depends on).
+fn differs_only_outside(deps: u32, a: &[u32; 32], b: &[u32; 32]) -> bool {
+    (0..32).all(|j| deps & 1 << j == 0 || a[j] == b[j])
+}
+
+/// `DS_PS_PARTIAL_PARTS`: which of the two the partial path does (bits): 1 a kept preparation taken
+/// with other user words nothing depends on (ORDER.md A1), 2 kept resources with the rest made
+/// again (A2); 3 both (default).
+fn ps_partial_parts() -> u8 {
+    static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("DS_PS_PARTIAL_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3) & 3)
+}
+
 /// `DS_PS_PARTIAL`: 0 off (default), 1 a same-stage miss prepares only what changed, 2 that and a
 /// full preparation compared with it (the full one is used).
 pub(super) fn ps_partial() -> u8 {
@@ -4689,7 +4703,7 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
         Err(2) if ps_partial() > 0 => PS_FULL.with(|c| {
             let c = c.borrow();
             (0..PS_FULL_WAYS)
-                .find(|&i| c.get(base + i).and_then(|e| e.as_ref()).is_some_and(|e| e.key.same_stage(&key) && (0..32).all(|j| e.deps & 1 << j == 0 || e.key.user[j] == key.user[j])))
+                .find(|&i| ps_partial_parts() & 1 != 0 && c.get(base + i).and_then(|e| e.as_ref()).is_some_and(|e| e.key.same_stage(&key) && differs_only_outside(e.deps, &e.key.user, &key.user)))
                 .map(|i| {
                     partial_stat(7, 1);
                     PARTIAL_USED.with(|u| u.set(true));
@@ -4710,7 +4724,7 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
         Ok(_) => return None,
         Err(k) => {
             ps_full_stat(k, 1);
-            if k == 2 && ps_partial() > 0 {
+            if k == 2 && ps_partial() > 0 && ps_partial_parts() & 2 != 0 {
                 // (The same stage's most recently used way, and the user words that differ.)
                 PS_FULL.with(|c| {
                     let c = c.borrow();
@@ -4879,6 +4893,24 @@ mod ps_partial_tests {
         let rec = RecordWord { base: Ptr::User(20), word1: Prov::User(22), records: Prov::Const(4), at: 0, step: 16, from: Prov::User(23), first: Prov::Const(0) };
         plan.resources.push(res(ResKind::Image, vec![Prov::Expr(Shared::new(Expr::Leaf(Prov::Record(Shared::new(rec)))))], None));
         assert_eq!(res_user_deps(&plan), 1 << 20 | 1 << 21 | 1 << 22 | 1 << 23);
+    }
+
+    /// ORDER.md A1: words outside the dependencies may differ; one inside may not; a program
+    /// depending on all of them (indexed SGPRs, linked calls) matches only itself.
+    #[test]
+    fn a_kept_preparation_matches_other_words_only_outside_its_dependencies() {
+        use super::differs_only_outside;
+        let mut a = [0u32; 32];
+        a[0] = 0x1000;
+        a[28] = 7;
+        let mut b = a;
+        b[28] = 9;
+        let deps = 0b11 | 1 << 4;
+        assert!(differs_only_outside(deps, &a, &b), "word 28 nothing depends on");
+        b[1] = 1;
+        assert!(!differs_only_outside(deps, &a, &b), "word 1 a pointer's high half");
+        assert!(!differs_only_outside(u32::MAX, &a, &{ let mut c = a; c[28] = 9; c }), "all words");
+        assert!(differs_only_outside(u32::MAX, &a, &a));
     }
 
     /// A table read at a run-time offset (`Prov::Table`) depends on the load at that pc.
