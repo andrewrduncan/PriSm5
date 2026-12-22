@@ -236,6 +236,64 @@ pub(super) fn code_seen(words: &Arc<[u32]>, launch: ComputeLaunch) {
     }
 }
 
+/// How often the code watch looks for journaled code that is not yet seen.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
+
+/// Starts (once) a thread that looks for journaled code in guest memory before its first
+/// dispatch: code the guest loaded but has not run yet starts its preparations then, not at the
+/// dispatch that needs them (rig 3d8e9fe2-053511: four movie programs whose preparation began
+/// 25 us before their dispatch, 20-50 ms each in one flip). Only exact current code (its words'
+/// hash, as at the dispatch) is prepared; `take` still matches by the dispatch's own words.
+pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.get().is_some() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        if recipes().path.is_none() || std::env::var("DS_NATIVE_TABLE_WATCH").as_deref() == Ok("0") {
+            return;
+        }
+        let host = Arc::downgrade(host);
+        let _ = std::thread::Builder::new().name("native-table-watch".into()).spawn(move || {
+            let mut found = HashSet::new();
+            loop {
+                std::thread::sleep(WATCH_EVERY);
+                let Some(host) = host.upgrade() else { return };
+                let keys: Vec<_> = recipes().known.lock().unwrap().keys().copied().filter(|k| !found.contains(k)).collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let t0 = Instant::now();
+                for (key, words) in loaded(keys, &mut found, |va| host.program(va)) {
+                    let Some(launch) = recipes().known.lock().unwrap().get(&key).and_then(|l| l.first()).map(Recipe::launch) else { continue };
+                    super::time("table ahead: code found by the watch", Duration::ZERO);
+                    code_seen(&words, launch);
+                }
+                super::time("table ahead: watch", t0.elapsed());
+            }
+        });
+    });
+}
+
+type CodeKey = (u64, u64, u32, u32, u8, bool);
+
+/// Of `keys`, those whose exact code (by its words' hash) is now in guest memory, with that
+/// code; each is noted in `found` and not returned again.
+fn loaded(keys: Vec<CodeKey>, found: &mut HashSet<CodeKey>, program: impl Fn(u64) -> Option<Arc<[u32]>>) -> Vec<(CodeKey, Arc<[u32]>)> {
+    let mut out = Vec::new();
+    for key @ (hash, code_base, ..) in keys {
+        if found.contains(&key) {
+            continue;
+        }
+        let Some(words) = program(code_base) else { continue };
+        if words_hash(&words) == hash {
+            found.insert(key);
+            out.push((key, words));
+        }
+    }
+    out
+}
+
 /// The preparation made ahead for this class of `words` at `launch`, waiting for one in progress
 /// (at most `WAIT`); None: none was made, make it here.
 pub(super) fn take(words: &[u32], launch: ComputeLaunch, class: u64) -> Option<Result<PreparedComputeHostImages, String>> {
@@ -296,6 +354,22 @@ mod tests {
                 (true, false, Snapshot::None),
             ],
         }
+    }
+
+    /// The code watch starts a journaled program's preparations once its exact code is in
+    /// guest memory: not while unreadable or different, and only once.
+    #[test]
+    fn the_watch_finds_only_the_exact_journaled_code_once() {
+        let code: Arc<[u32]> = vec![0xbe80_0080u32, 0xbf81_0000].into();
+        let other: Arc<[u32]> = vec![0xbe80_0081u32, 0xbf81_0000].into();
+        let key = (words_hash(&code), 0x1000, 1, 2, 64, true);
+        let mut found = HashSet::new();
+        assert!(loaded(vec![key], &mut found, |_| None).is_empty(), "not loaded yet");
+        assert!(loaded(vec![key], &mut found, |_| Some(other.clone())).is_empty(), "other code at the address");
+        let hit = loaded(vec![key], &mut found, |va| (va == 0x1000).then(|| code.clone()));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(&*hit[0].1, &*code);
+        assert!(loaded(vec![key], &mut found, |_| Some(code.clone())).is_empty(), "found once");
     }
 
     #[test]

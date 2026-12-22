@@ -740,6 +740,7 @@ impl NativeBackend {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = Instant::now();
+        table_recipes::watch(&self.host);
         let info = plan_for(&self.code, self.host.as_ref(), launch);
         time("program: plan", t0.elapsed());
         let info = info?;
