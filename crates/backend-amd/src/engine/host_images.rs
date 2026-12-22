@@ -116,12 +116,26 @@ impl NativeBackend {
         if launch.host != host {
             return Err("compute image-table proof was prepared for a different host generation".into());
         }
-        let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
-        let prepared = reenc::prepare_compute_host_images(&plan, descriptors, proof).map_err(|e| e.0)?;
+        // (Where a table program miss spends its time: the analysis, the re-encoding and listing,
+        // and placement, which a store or shared code usually makes cheap.)
+        let t0 = std::time::Instant::now();
+        let plan = ComputePlan::new(words, launch).map_err(|e| e.0);
+        super::time("table miss: plan", t0.elapsed());
+        let plan = plan?;
+        let t0 = std::time::Instant::now();
+        let prepared = reenc::prepare_compute_host_images(&plan, descriptors, proof).map_err(|e| e.0);
+        super::time("table miss: re-encode", t0.elapsed());
+        let prepared = prepared?;
+        self.finish_host_compute_program(words, launch, plan.resources().resources.iter().map(|r| r.kind), prepared)
+    }
+
+    /// `prepare_host_compute_program` after the re-encoding (`prepared`, of `words` at `launch`,
+    /// whose plan has resources of `kinds`): its image slots and its placed code.
+    pub(super) fn finish_host_compute_program(&self, words: &[u32], launch: ComputeLaunch, kinds: impl Iterator<Item = ResKind>, prepared: reenc::PreparedComputeHostImages) -> Result<HostComputeProgram, String> {
         let table_user_sgpr = prepared.table_user_sgpr;
         let host_rsrc2 = prepared.host_rsrc2;
         let table_slots = prepared.table_slots;
-        let image_slots = table_image_slots(plan.resources().resources.iter().map(|r| r.kind), table_slots)?;
+        let image_slots = table_image_slots(kinds, table_slots)?;
         // The listing carries native_cs_image_table, so ACO relocates the
         // hardware system inputs to their original guest positions before
         // executing the shader. Its lift must still use guest RSRC2.
@@ -131,7 +145,10 @@ impl NativeBackend {
         // `place` keeps the executable GpuBuf blocks on NativeBackend and
         // deduplicates their code bytes. Placed.access describes only linear
         // routing; it is neither part of the allocation nor used by this API.
-        let placed = self.place_compute_program(words, launch, prepared.prepared, Access::default())?;
+        let t0 = std::time::Instant::now();
+        let placed = self.place_compute_program(words, launch, prepared.prepared, Access::default());
+        super::time("table miss: place", t0.elapsed());
+        let placed = placed?;
         Ok(HostComputeProgram { code_va: placed.va, vgprs: placed.vgprs, launch, host_rsrc2, table_user_sgpr, table_slots, image_slots })
     }
 

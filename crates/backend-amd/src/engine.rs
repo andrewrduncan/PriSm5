@@ -39,6 +39,7 @@ mod submitted_wait;
 mod host_images;
 mod native_table;
 pub(crate) use native_table::reuse_enabled;
+mod table_recipes;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
@@ -274,6 +275,10 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, indexed_buffers, scalar_loads, stray_writes });
     code.plans.insert(key, info.clone());
     drop(code);
+    // (Its image-table classes from earlier runs, prepared ahead: B4.)
+    if info.plan.is_ok() {
+        table_recipes::code_seen(&info.words, launch);
+    }
     // Diagnostic join from a Composite admission's process-local plan id to
     // the guest code identity across runs. Never use the hash for admission.
     if audit_programs() {
@@ -994,7 +999,45 @@ impl NativeBackend {
                     out.push(entry(Item::WriteData { va: address, data: body.to_vec() }));
                 }
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
+                    // A direct dispatch of no groups runs nothing: no program, no table, no packet
+                    // (REUSE-MAP S44; the list's own completion stays where it was).
+                    if let GuestDispatch::Direct { groups, .. } = d {
+                        if groups.contains(&0) {
+                            time("dispatch: zero groups", Duration::ZERO);
+                            return Ok(());
+                        }
+                    }
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
+                    // Code every GFX12 preparation refuses (its scalar buffer offsets), known from
+                    // its analysed plan on the current words: refused before any descriptor
+                    // snapshot, shadow or table work (CODEX 04:15 rows 1, 4 and 7).
+                    if let Some(pc) = self.scalar_offset_veto(list, index) {
+                        time("dispatch: scalar offset veto", Duration::ZERO);
+                        let code = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+                        return Err(format!("{:#x}: compute program {code:#x}: {pc:#x}: guest scalar buffer layout is unproved (unaligned or register offset)", work.node.source.address));
+                    }
+                    // (Programs the image table took after an in-place refusal go to it first:
+                    // its table places in-place views itself. Refused there, the usual order.)
+                    let table_key = ((r(sh::PGM_LO) as u64) | (r(sh::PGM_LO + 1) as u64 & 0xff) << 32, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
+                    if before_read.is_none() && TABLE_FIRST.lock().unwrap().as_ref().is_some_and(|set| set.contains(&table_key)) {
+                        let t0 = Instant::now();
+                        let item = self.table_dispatch(list, index, &writes_so_far(out));
+                        time(if item.is_ok() { "dispatch: image table first" } else { "dispatch: image table first refused" }, t0.elapsed());
+                        match item {
+                            Ok((item, table_access, writes)) => {
+                                access.add(&table_access);
+                                note_shader_writes(writes.as_deref());
+                                out.push(entry(item));
+                                self.dispatches.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                if let Some(set) = TABLE_FIRST.lock().unwrap().as_mut() {
+                                    set.remove(&table_key);
+                                }
+                            }
+                        }
+                    }
                     let mut sources = Vec::new();
                     let (p, rsrc1, rsrc2, wave, user, id) = if let Some(classify) = before_read.as_mut() {
                         let mut check = |va, size| {
@@ -1019,6 +1062,11 @@ impl NativeBackend {
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
                                     Ok((item, table_access, writes)) => {
+                                        let mut first = TABLE_FIRST.lock().unwrap();
+                                        let first = first.get_or_insert_with(Default::default);
+                                        if first.len() < 65536 {
+                                            first.insert(table_key);
+                                        }
                                         access.add(&table_access);
                                         note_shader_writes(writes.as_deref());
                                         out.push(entry(item));
@@ -1677,6 +1725,9 @@ pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Opti
     }
     Access { reads, writes }
 }
+
+/// Programs (code, RSRC1, RSRC2) the image table took after an in-place refusal (REUSE-MAP P2).
+static TABLE_FIRST: Mutex<Option<HashSet<(u64, u32, u32)>>> = Mutex::new(None);
 
 /// The guest VA of an indirect dispatch's three group counts.
 fn indirect_args(list: &WorkList, state: guest_gpu::worklist::StateId, arguments: DispatchIndirectAddress) -> u64 {
