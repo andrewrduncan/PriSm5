@@ -200,14 +200,19 @@ fn resolved_text(a: rdna::translate::FixedAddresses, tokens: &[Opaque; 3], devic
 fn parse_resolved(text: &str) -> Option<(String, rdna::translate::FixedAddresses, [Opaque; 3])> {
     let (mut device, mut zero, mut table, mut mirror, mut tokens) = (None, None, None, None, None);
     let hex = |v: &str| u64::from_str_radix(v, 16).ok();
+    // (Five lines, each field once: a second one is no record, not the last one winning.)
+    if text.lines().count() != 5 {
+        return None;
+    }
     for l in text.lines() {
         let (k, v) = l.split_once(' ')?;
         match k {
-            "device" => device = Some(v.to_string()),
-            "zero" => zero = Some(hex(v)?),
-            "table" => table = Some(hex(v)?),
-            "mirror" => mirror = Some(hex(v)?),
+            "device" => { if device.is_some() { return None; } device = Some(v.to_string()) }
+            "zero" => { if zero.is_some() { return None; } zero = Some(hex(v)?) }
+            "table" => { if table.is_some() { return None; } table = Some(hex(v)?) }
+            "mirror" => { if mirror.is_some() { return None; } mirror = Some(hex(v)?) }
             "tokens" => {
+                if tokens.is_some() { return None; }
                 let words: Vec<&str> = v.split(' ').collect();
                 if words.len() != 3 {
                     return None;
@@ -322,6 +327,9 @@ mod tests {
         assert_eq!(parse("12 zz\n\nff"), [(0x12, 0), (0, 0), (0xff, 0)]);
     }
 
+    /// v0 = (s8 << 6) + v0; vcc_lo = s[4:7][0]; v1 = vcc_lo; s[0:3][v0] = v1 (`verify`'s fill
+    /// kernel: a scalar load through a V# and a buffer store, so the addresses are in its code).
+    const CB_FILL_CODE: [u32; 9] = [0xd746_0000, 0x0401_0c08, 0xf420_1a82, 0xfa00_0000, 0xbf8c_c07f, 0x7e02_026a, 0xe010_2000, 0x8000_0100, 0xbf81_0000];
     const DEVICE: &str = "AMD Radeon 8060S Graphics (RADV STRIX_HALO) / driver 6802004 / af8e72e870b804eed3004620025917c1";
     const A: rdna::translate::FixedAddresses = rdna::translate::FixedAddresses { zero: 0xffff_bfff_ffbc_0000, table: 0xffff_bfea_f300_0000, mirror: 0xffff_ffea_ffa0_0000 };
     // (A memory token of 0 is legitimate: the mirror's, on RADV.)
@@ -348,6 +356,9 @@ mod tests {
         assert!(restore_from(Some(&kept), Some(&rec.replace("mirror ffffffeaffa00000", "mirror 0")), DEVICE).is_err());
         assert!(restore_from(Some(&kept), Some(&rec.replace(" 0/ffffffeaffa00000", " /ffffffeaffa00000")), DEVICE).is_err());
         assert!(restore_from(Some(&kept.replace("0 ffffffeaffa00000", "ffffffeaffa00000")), Some(&rec), DEVICE).is_err());
+        // A field twice, even with the same value, or a sixth line.
+        assert!(restore_from(Some(&kept), Some(&format!("{rec}zero ffffbfffffbc0000\n")), DEVICE).is_err());
+        assert!(restore_from(Some(&kept), Some(&rec.replace("table ffffbfeaf3000000", "zero ffffbfffffbc0000")), DEVICE).is_err());
         assert!(restore_from(Some(&kept.lines().take(2).map(|l| format!("{l}\n")).collect::<String>()), Some(&rec), DEVICE).is_err());
     }
 
@@ -369,6 +380,10 @@ mod tests {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             spec().hash(&mut h);
             println!("spec-hash={:016x}", h.finish());
+            // (And a program that reads memory through a V# translated: its SPIR-V's words.)
+            let code = CB_FILL_CODE;
+            let t = super::super::shaders::translate_code_unkept(&code, super::super::shaders::hash_words(&code), spec()).unwrap();
+            println!("spirv-hash={:016x} key={:016x}", super::super::shaders::hash_words(&t.spirv()), t.key);
             return;
         }
         let hash = |path: &str| {
@@ -380,10 +395,12 @@ mod tests {
             let out = cmd.output().unwrap();
             let log = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(out.status.success(), "{path}: {log}");
-            log.lines().find_map(|l| l.split_once("spec-hash=").map(|(_, h)| h.to_owned())).unwrap_or_else(|| panic!("{path}: {log}"))
+            let find = |tag: &str| log.lines().find_map(|l| l.split_once(tag).map(|(_, h)| h.to_owned())).unwrap_or_else(|| panic!("{path}: {log}"));
+            (find("spec-hash="), find("spirv-hash="))
         };
         let (game, preparation, none) = (hash("game"), hash("preparation"), hash("none"));
-        assert_eq!(game, preparation);
-        assert_ne!(game, none);
+        assert_eq!(game, preparation, "the same key and the same SPIR-V words");
+        assert_ne!(game.0, none.0);
+        assert_ne!(game.1, none.1, "the program holds the addresses");
     }
 }
