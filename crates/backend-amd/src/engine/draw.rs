@@ -22,6 +22,10 @@ pub(super) struct Gfx {
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
     movie_uv: OnceLock<Result<Stage, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
+    /// Placed stages and refusals, in memory for this process only: every admission switch
+    /// (DS_NATIVE_GFX12_*, DS_NATIVE_DIAG_OFF) and the bridge are fixed for the process, so a
+    /// result cannot outlive its setting. A switch made changeable at run time must clear this
+    /// (R2 06:08).
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     /// The same, for stages whose views read a written native shadow (prepared through the
     /// host image table instead of in place): kept apart so the plain key's in-place stage
@@ -1024,10 +1028,7 @@ s_endpgm
                 let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
                 ps_class_key(plan.classes.class(&snap).map_err(|e| e.0), plan.classes.host_image_class(&snap).map_err(|e| e.0), sampled_array_input)
             });
-        let key: StageKey = match (class, ps_class) {
-            (Some(class), _) | (None, Some(class)) => (stage as u8 | 0x80, code_base, rsrc1, rsrc2, wave, owned_colour_input, vec![Some(class)], key_regs),
-            (None, None) => (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs),
-        };
+        let key = stage_key((stage as u8, code_base, rsrc1, rsrc2, wave), &words, owned_colour_input, class.or(ps_class), &descriptors, key_regs);
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -1139,6 +1140,19 @@ s_endpgm
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
     }
+}
+
+/// A placed stage's key: its launch and exact code (CODEX 06:05: code rewritten at the same
+/// address must not reuse placed instructions or a cached refusal), then its descriptor class
+/// (tag 0x80) or, without one, its descriptor words.
+fn stage_key(launch: (u8, u64, u32, u32, u8), words: &[u32], owned_colour_input: bool, class: Option<Vec<u32>>, descriptors: &[Option<Vec<u32>>], key_regs: Vec<(u32, u32)>) -> StageKey {
+    let (stage, code_base, rsrc1, rsrc2, wave) = launch;
+    let (tag, mut parts) = match class {
+        Some(class) => (stage | 0x80, vec![Some(class)]),
+        None => (stage, descriptors.to_vec()),
+    };
+    parts.push(Some(words.to_vec()));
+    (tag, code_base, rsrc1, rsrc2, wave, owned_colour_input, parts, key_regs)
 }
 
 /// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only
@@ -1742,6 +1756,23 @@ mod stage_plan_tests {
         build(&mut a);
         a.end();
         StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    /// CODEX 06:05: code rewritten at the same address, with the same launch, descriptors or
+    /// class, and registers, misses the placed stage on both key paths.
+    #[test]
+    fn a_rewritten_program_never_shares_a_placed_stage_key() {
+        let launch = (GraphicsStage::Primitive as u8, 0x30a556600, 1, 2, 64);
+        let regs = vec![(0x28b54, 0)];
+        let descriptors = vec![Some(vec![0x1000, 0, 64, 0x30014204])];
+        let (old, new) = ([0xbe80_0080u32, 0xbf81_0000], [0xbe80_0081u32, 0xbf81_0000]);
+        for class in [Some(vec![7, 8]), None] {
+            let a = stage_key(launch, &old, false, class.clone(), &descriptors, regs.clone());
+            assert!(a == stage_key(launch, &old, false, class.clone(), &descriptors, regs.clone()));
+            assert!(a != stage_key(launch, &new, false, class.clone(), &descriptors, regs.clone()), "class {class:?}");
+        }
+        // (A class key and a word key never meet.)
+        assert!(stage_key(launch, &old, false, Some(vec![]), &[], regs.clone()) != stage_key(launch, &old, false, None, &[], regs));
     }
 
     /// R2 06:06: a GFX12 pixel stage's refusal is cached by class. Two refusals of the same kind
