@@ -1855,6 +1855,21 @@ mod access_tests {
 
 
     #[test]
+    fn skip_census_counts_unbound_slots_separately_from_skipped_nodes() {
+        let skipped = Skipped::default();
+        skipped.flip();
+        skipped.flip();
+        skipped.note("guest fixture omitted");
+        for slot in 0..3 {
+            skipped.note_unbound_colour(&format!("CB slot unbound: tiled target, no private layout, slot {slot}"));
+        }
+        let mut report = String::new();
+        skipped.table(&mut report);
+        assert!(report.starts_with("skipped 1 nodes (0.5 per flip), 3 unbound colour slots (1.5 per flip)"));
+        assert!(report.contains("3 (1.50/flip) CB slot unbound: tiled target, no private layout"));
+    }
+
+    #[test]
     fn a_node_touching_memory_outside_the_live_vm_is_found() {
         let live = |a: u64, n: u64| a >= 0x1000 && a + n <= 0x9000;
         assert_eq!(outside_vm(&[(0x1000, 0x100), (0x8000, 0x1000)], live), None);
