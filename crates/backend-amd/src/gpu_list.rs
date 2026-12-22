@@ -812,6 +812,23 @@ s_endpgm
             }
             ib.cs_partial_flush();
             ib.acquire_inv();
+            // (R2 09:05: the label is written before submit, so no CPU-side bug can leave the GPU
+            // waiting. The CPU path's list is built from the staged words, as the CPU would
+            // from the written list: this proves the CP's refused branch and the call, not the
+            // wait's timing.)
+            if !probe {
+                if !placed {
+                    let readable = |va: u64, n: u64| mem.va <= va && va + n <= mem.va + (1 << 20);
+                    let pairs = |va: u64, count: u32| {
+                        let i = (va.checked_sub(at(blocks_at))? / 4) as usize;
+                        Some((0..count as usize).map(|k| (blocks[i + 2 * k], blocks[i + 2 * k + 1])).collect())
+                    };
+                    let program = |va: u64, r1: u32, r2: u32, w32: bool| (va == guest_pgm && r1 == 0x402c_0041 && r2 == 0x90 && w32).then_some(host);
+                    let cpu = Inputs { return_va: ret, user_in: [None; 16], readable: &readable, pairs: &pairs, programs: &program };
+                    lists.write(0x2_0000, &bytes(&translate_host(&list, &cpu, at(args_at), capacity as usize).unwrap()));
+                }
+                mem.write(label_at, &bytes(&[1]));
+            }
             let start = Instant::now();
             let t = queue.submit(&mut ib, &[], 0).unwrap();
             // The CPU path: it learns of a refusal from the status, translates the list (now
@@ -835,13 +852,7 @@ s_endpgm
             let none = |_: u64, _: u32, _: u32, _: bool| None;
             let gpu_inputs = Inputs { return_va: ret, user_in: [None; 16], readable: &readable, pairs: &pairs, programs: if placed { &program } else { &none } };
             let expected = status(&translate_host(&list, &gpu_inputs, at(args_at), capacity as usize));
-            if !placed {
-                let cpu = Inputs { programs: &program, ..gpu_inputs };
-                lists.write(0x2_0000, &bytes(&translate_host(&list, &cpu, at(args_at), capacity as usize).unwrap_or_default()));
-            }
-            // The label in both arms, before any check (a wrong branch must not leave the GPU
-            // waiting: its results show it).
-            mem.write(label_at, &bytes(&[1]));
+            let _ = &program;
             assert_eq!(got, expected, "status");
             // (A list meant to run must not pass as a refusal both sides agree on.)
             assert_eq!(got[..2], if placed { [0, 0] } else { [7, 14] }, "status {got:?}");
