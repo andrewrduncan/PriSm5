@@ -915,6 +915,11 @@ pub fn stat_path(path: &str, out: *mut Stat) -> i32 {
     }
 }
 
+/// Whether `fd` is an open file, folder or console stream.
+pub fn is_open(fd: i32) -> bool {
+    get_fd(fd).is_some()
+}
+
 pub fn fstat_fd(fd: i32, out: *mut Stat) -> i32 {
     let Some(f) = get_fd(fd) else { return sce(EBADF) };
     let st = match &f.kind {
