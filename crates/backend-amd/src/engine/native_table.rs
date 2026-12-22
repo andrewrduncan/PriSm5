@@ -233,6 +233,27 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
 }
 
 fn lanes_hash(bytes: &[u8]) -> u64 {
+    static ZERO: OnceLock<bool> = OnceLock::new();
+    if bytes.len() == 1 << 20 && *ZERO.get_or_init(|| std::env::var("DS_NATIVE_ZERO_PIECES").as_deref() == Ok("1")) {
+        return cleared_piece_hash(bytes);
+    }
+    hash_words(bytes)
+}
+
+// Repeated clears still need their guest stores, invalidation and complete
+// byte checks. Only the arithmetic on a verified zero piece is reusable.
+// Compare against one hot page so the check needs no second large input.
+fn cleared_piece_hash(bytes: &[u8]) -> u64 {
+    static PAGE: [u8; 4096] = [0; 4096];
+    static ZERO_HASH: OnceLock<u64> = OnceLock::new();
+    if bytes.len() == 1 << 20 && bytes.chunks_exact(PAGE.len()).all(|p| p == PAGE.as_slice()) {
+        *ZERO_HASH.get_or_init(|| hash_words(&vec![0; 1 << 20]))
+    } else {
+        hash_words(bytes)
+    }
+}
+
+fn hash_words(bytes: &[u8]) -> u64 {
     const K: u64 = 0xbf58_476d_1ce4_e5b9;
     let mut h = [0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64, 0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b];
     let mut blocks = bytes.chunks_exact(32);
@@ -260,6 +281,24 @@ fn detile_check<T: Clone>(bytes: &[u8], known: Option<&(T, Option<u64>)>) -> (u6
 #[cfg(test)]
 mod hash_tests {
     use super::fast_hash;
+
+    #[test]
+    fn zero_piece_reuse_checks_all_pages_and_keeps_the_original_hash() {
+        use super::{cleared_piece_hash, hash_words};
+        let mut buf = vec![0; (1 << 20) + 1];
+        let piece = &mut buf[1..];
+        let zero = hash_words(piece);
+        assert_eq!(cleared_piece_hash(piece), zero);
+        assert_eq!(cleared_piece_hash(&piece[..4095]), hash_words(&piece[..4095]));
+        for at in [0, 4095, 4096, 524289, piece.len() - 1] {
+            piece[at] = 1;
+            let got = cleared_piece_hash(piece);
+            assert_eq!(got, hash_words(piece));
+            assert_ne!(got, zero);
+            piece[at] = 0;
+        }
+        assert_eq!(cleared_piece_hash(piece), zero);
+    }
 
     #[test]
     fn periodic_detile_check_uses_only_a_matching_full_hash() {
