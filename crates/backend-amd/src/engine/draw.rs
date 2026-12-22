@@ -374,7 +374,12 @@ impl NativeBackend {
         };
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
         let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, descriptors.clone(), key_regs);
-        if let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
+        // A PS view whose bytes are newest in a written native shadow reads it through the table
+        // (not the cached in-place stage); the result is not cached under the plain key.
+        let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
+            r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
+        });
+        if !shadowed && let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
             return v.clone().map(|s| ((), s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -406,7 +411,11 @@ impl NativeBackend {
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
+        let result = if shadowed {
+            Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
+        } else {
+            graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
+        }
             .and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
                 Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring, table: None })
@@ -431,6 +440,9 @@ impl NativeBackend {
             }
             r => r,
         };
+        if shadowed {
+            return result.map(|s| ((), s));
+        }
         let mut stages = self.graphics.stages.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();

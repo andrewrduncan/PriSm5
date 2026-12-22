@@ -395,6 +395,11 @@ impl NativeBackend {
                         }
                     }
                     table[slot] = view_descriptor(image.descriptor(), &words);
+                    if written {
+                        // (Readers of these bytes now take this shadow, not the guest's bytes.)
+                        let r = image.guest_range();
+                        reenc::mark_shadowed(r.start, r.end);
+                    }
                     keeps.push(Keep::Image(image, written));
                 }
             }
@@ -437,6 +442,7 @@ impl NativeBackend {
                 let image = t.dirty.remove(&base).unwrap();
                 let r = image.guest_range();
                 // (Covered whole: the host's bytes are newer everywhere, the shadow is dropped.)
+                reenc::unmark_shadowed(r.start, r.end);
                 if !(start <= r.start && r.end <= end) {
                     partial.push(image);
                 }
@@ -476,6 +482,7 @@ impl NativeBackend {
         }
         let t0 = Instant::now();
         let range = image.guest_range();
+        reenc::unmark_shadowed(range.start, range.end);
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
                 if let Err(e) = image.write_back_all(bytes) {

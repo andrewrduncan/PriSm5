@@ -77,6 +77,28 @@ pub fn host_implements_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
 
 static HOST_TILED: std::sync::RwLock<Option<crate::HashSet<(u64, u32)>>> = std::sync::RwLock::new(None);
 
+/// Guest surfaces (byte ranges) whose latest contents are in a written native shadow not yet
+/// written back: views based in them are read through that shadow, never in place.
+static SHADOWED: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// A written shadow now holds `[start, end)`'s latest contents.
+pub fn mark_shadowed(start: u64, end: u64) {
+    let mut set = SHADOWED.write().unwrap();
+    if !set.contains(&(start, end)) {
+        set.push((start, end));
+    }
+}
+
+/// `[start, end)`'s shadow went back to (or was dropped for) the guest's bytes.
+pub fn unmark_shadowed(start: u64, end: u64) {
+    SHADOWED.write().unwrap().retain(|&r| r != (start, end));
+}
+
+/// Whether a view based at `base` must read a written shadow (`mark_shadowed`).
+pub fn shadowed(base: u64) -> bool {
+    SHADOWED.read().unwrap().iter().any(|&(start, end)| (start..end).contains(&base))
+}
+
 /// Record that the host wrote the surface at `base` in swizzle `mode` (its own equation).
 pub fn mark_host_tiled(base: u64, mode: u32) {
     if !(16..=27).contains(&mode) || host_tiled(base, mode) {
@@ -104,6 +126,9 @@ pub fn host_tiled(base: u64, mode: u32) -> bool {
 /// (metadata the host lays out differently: the 929dfc95 hang class); the rest go through
 /// native shadows (backend-amd image table).
 pub fn in_place_view(host: NativeGfx, words: &[u32; 8], writes: bool) -> bool {
+    if shadowed(tsharp_base(words)) {
+        return false;
+    }
     let plain = !(words[3] & (31 << 20) != 0 || words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0);
     let compressed = words[6] & 0x0030_0000 != 0;
     let sw = (words[3] >> 20) & 31;
@@ -129,7 +154,7 @@ pub fn gfx11_host_tsharp(words: &[u32; 8]) -> Option<[u32; 8]> {
     Some(d)
 }
 
-fn tsharp_base(words: &[u32; 8]) -> u64 {
+pub fn tsharp_base(words: &[u32; 8]) -> u64 {
     (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8
 }
 
@@ -357,4 +382,21 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
         out.extend(raw);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod shadowed_tests {
+    use super::*;
+
+    #[test]
+    fn a_written_shadow_takes_its_readers_off_the_in_place_path() {
+        // A plain linear 2D view, in place until a written shadow holds its bytes.
+        let words = [0x0123_4500u32, 0xc380_0000, 0x00ff_c0ff, 0x9000_0fac, 0, 0, 0, 0];
+        let base = tsharp_base(&words);
+        assert!(in_place_view(NativeGfx::Gfx11, &words, false));
+        mark_shadowed(base, base + 0x40_0000);
+        assert!(shadowed(base) && !in_place_view(NativeGfx::Gfx11, &words, false));
+        unmark_shadowed(base, base + 0x40_0000);
+        assert!(!shadowed(base) && in_place_view(NativeGfx::Gfx11, &words, false));
+    }
 }

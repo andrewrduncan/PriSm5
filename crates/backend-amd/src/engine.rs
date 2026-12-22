@@ -542,6 +542,11 @@ impl NativeBackend {
                 _ => {}
             }
         }
+        // A view whose bytes are newest in a written native shadow reads that shadow (the image
+        // table path), before any cached in-place program is reused.
+        if let Some(i) = images.iter().position(|w| w.as_ref().is_some_and(|w| reenc::shadowed(reenc::tsharp_base(w)))) {
+            return Err(format!("T# {i} requires a nontrivial host image layout (shadowed by a written native shadow)"));
+        }
         if host == NativeGfx::Gfx11 && reenc::native_owned() {
             // Hang guard D4 (R2 20:04): a passed-through T# touches its whole host-computed extent;
             // it joins the node's reads, which the standalone loop checks against the live VM.
