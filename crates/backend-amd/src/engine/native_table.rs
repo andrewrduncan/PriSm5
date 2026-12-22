@@ -7,7 +7,7 @@
 
 use super::host_images::HostComputeProgram;
 use super::*;
-use crate::native_images::{Gfx11Swizzle, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
+use crate::native_images::{Gfx11Swizzle, GuestTexture, ImageUse, LinearImagePlan, NativeImage, NativeImagePool};
 use std::cell::{Cell, RefCell};
 
 /// DS_NATIVE_SHADOW_RELOAD=1: a written-back shadow is hashed and uploaded again at its next
@@ -1164,7 +1164,7 @@ impl NativeBackend {
             .collect::<Result<_, String>>()?;
         let t0 = std::time::Instant::now();
         let kept = PENDING.with(|p| p.borrow().len());
-        let table = self.table_for(&views, program.table_slots());
+        let table = self.build_texture_table(&views, program.table_slots(), None, ImageUse::ComputeInput);
         super::time(if table.is_ok() { "table_for" } else { "table_for refused" }, t0.elapsed());
         let (va, slots) = table?;
         self.log_dumped_views(work.node.source.address, code_base, &views);
@@ -1272,11 +1272,11 @@ impl NativeBackend {
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
-        self.build_texture_table(views, slots, None)
+        self.build_texture_table(views, slots, None, ImageUse::Texture)
     }
 
     pub(super) fn array_colour_shadow(&self, words: [u32; 8]) -> Result<Arc<NativeImage>, String> {
-        self.shadow(storage_key(words), true)
+        self.shadow(storage_key(words), ImageUse::Output)
     }
 
     pub(super) fn publish_array_colour(&self, image: Arc<NativeImage>) {
@@ -1290,10 +1290,10 @@ impl NativeBackend {
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
-        self.build_texture_table(views, slots, Some(render_targets))
+        self.build_texture_table(views, slots, Some(render_targets), ImageUse::Texture)
     }
 
-    fn build_texture_table(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: Option<&[u64]>) -> Result<(u64, usize), String> {
+    fn build_texture_table(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: Option<&[u64]>, input: ImageUse) -> Result<(u64, usize), String> {
         let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
@@ -1332,7 +1332,7 @@ impl NativeBackend {
                     self.table.lock().unwrap().stats[9] += 1;
                 }
                 None => {
-                    let image = self.shadow(storage_key(words), written)?;
+                    let image = self.shadow(storage_key(words), if written { ImageUse::Output } else { input })?;
                     if written && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
                         static SEEN: Mutex<Option<std::collections::HashSet<[u32; 8]>>> = Mutex::new(None);
                         if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(words) {
@@ -1699,8 +1699,8 @@ impl NativeBackend {
 
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
-    fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
-        match self.shadow_checked(words, written, false)? {
+    fn shadow(&self, words: [u32; 8], usage: ImageUse) -> Result<Arc<NativeImage>, String> {
+        match self.shadow_checked(words, usage, false)? {
             Some(image) => Ok(image),
             // The CPU wrote under a shadow that also holds newer texels. Those go back first,
             // around the CPU's pages; then a new shadow is taken from both.
@@ -1712,14 +1712,15 @@ impl NativeBackend {
                 };
                 self.table_wait_shadow_writers(start, end, None);
                 self.publish_ranges(&[(start, end)], Publication::Refresh);
-                self.shadow_checked(words, written, true)?.ok_or_else(|| "shadow: not settled".into())
+                self.shadow_checked(words, usage, true)?.ok_or_else(|| "shadow: not settled".into())
             }
         }
     }
 
     /// `shadow`; None when the CPU changed the bytes under a shadow whose texels have not gone
     /// back yet (never when `settled`).
-    fn shadow_checked(&self, words: [u32; 8], written: bool, settled: bool) -> Result<Option<Arc<NativeImage>>, String> {
+    fn shadow_checked(&self, words: [u32; 8], usage: ImageUse, settled: bool) -> Result<Option<Arc<NativeImage>>, String> {
+        let written = usage == ImageUse::Output;
         let t_lookup = Instant::now();
         let (generation, known, pool) = {
             let mut t = self.table.lock().unwrap();
@@ -1820,7 +1821,7 @@ impl NativeBackend {
         // A written view goes back in the host's own equation, as the same view written in
         // place would leave it: later in-place views of the surface then read it (not refused
         // as guest-tiled XOR). DS_NATIVE_SHADOW_GUEST_RETILE=1 keeps the guest's (A/B).
-        let mut plan = plan.for_writes(written);
+        let mut plan = plan.for_use(usage);
         static GUEST_RETILE: OnceLock<bool> = OnceLock::new();
         if written && !self.gfx.is_gfx12() && reenc::host_implements_swizzle_mode(NativeGfx::Gfx11, sw) && (16..=27).contains(&sw)
             && !*GUEST_RETILE.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_GUEST_RETILE").as_deref() == Ok("1"))

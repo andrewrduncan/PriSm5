@@ -1,4 +1,4 @@
-use super::{LinearImagePlan, NativeImage};
+use super::{ImageUse, LinearImagePlan, NativeImage};
 use crate::{
     device::Device,
     sync::{Ticket, TicketSet},
@@ -36,22 +36,20 @@ pub(super) struct Allocation {
 }
 
 impl Budget {
-    /// Read-only shadows (texture copies, BC decodes) stop at `read_limit`; the rest of the
-    /// pool is kept for written ones (render targets, compute outputs) and retile staging.
-    fn read_limit(&self) -> u64 {
-        self.limit - self.limit / 4
-    }
-
-    #[cfg(test)]
-    fn fits(&self, bytes: u64, written: bool) -> bool {
-        let cap = if written { self.limit } else { self.read_limit() };
-        self.used.load(Ordering::Acquire).checked_add(bytes).is_some_and(|next| next <= cap)
+    // Leave one eighth for compute inputs above the graphics texture
+    // cap, and the final quarter for outputs and retile staging.
+    fn cap(&self, usage: ImageUse) -> u64 {
+        match usage {
+            ImageUse::Texture => self.limit - self.limit / 4 - self.limit / 8,
+            ImageUse::ComputeInput => self.limit - self.limit / 4,
+            ImageUse::Output => self.limit,
+        }
     }
 
     // Keep fetch_update for the workspace MSRV. try_update requires a newer toolchain.
     #[allow(deprecated)]
-    fn reserve(self: &Arc<Self>, bytes: u64, written: bool) -> Option<Allocation> {
-        let cap = if written { self.limit } else { self.read_limit() };
+    fn reserve(self: &Arc<Self>, bytes: u64, usage: ImageUse) -> Option<Allocation> {
+        let cap = self.cap(usage);
         self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|&next| next <= cap)
         }).ok()?;
@@ -134,7 +132,7 @@ impl NativeImagePool {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
             eprintln!("native image GTT budget: refused {} MiB for {} (pool {} of {} MiB used, {} in flight)",
-                bytes >> 20, format!("{}{}", plan.describe(), if plan.written() { ", written" } else { "" }), self.used() >> 20, self.budget.limit >> 20, self.in_flight.len());
+                bytes >> 20, format!("{}, {:?}", plan.describe(), plan.usage), self.used() >> 20, self.budget.limit >> 20, self.in_flight.len());
         }
         "native image GTT budget".into()
     }
@@ -143,7 +141,7 @@ impl NativeImagePool {
     pub fn upload(&self, plan: LinearImagePlan, guest: &[u8]) -> Result<Arc<NativeImage>, String> {
         // GpuBuf's GTT allocation granularity, including unused end padding.
         let bytes = plan.size().next_multiple_of(1 << 16);
-        let allocation = self.budget.reserve(bytes, plan.written()).ok_or_else(|| self.refused(bytes, &plan))?;
+        let allocation = self.budget.reserve(bytes, plan.usage).ok_or_else(|| self.refused(bytes, &plan))?;
         let mut image = plan.upload(&self.device, guest)?;
         assert_eq!(image.allocation_size(), bytes);
         image.allocation = Some(allocation);
@@ -172,7 +170,7 @@ impl NativeImagePool {
         }) else { return Ok(None) };
         let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
         let bytes = p.size().next_multiple_of(1 << 16);
-        let allocation = self.budget.reserve(bytes, p.written()).ok_or_else(|| self.refused(bytes, p))?;
+        let allocation = self.budget.reserve(bytes, p.usage).ok_or_else(|| self.refused(bytes, p))?;
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
         let (buffer, vram) = shadow_buffer(&self.device, p)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
@@ -213,7 +211,7 @@ impl NativeImagePool {
         }
         if staging.as_ref().is_none_or(|(buf, _)| buf.size < bytes) {
             *staging = None;
-            let allocation = self.budget.reserve(bytes.next_multiple_of(1 << 16), true)?; // (write-back staging)
+            let allocation = self.budget.reserve(bytes.next_multiple_of(1 << 16), ImageUse::Output)?; // (write-back staging)
             let buffer = crate::queue::GpuBuf::new(&self.device, bytes, false, false).ok()?;
             *staging = Some((buffer, allocation));
         }
@@ -256,33 +254,33 @@ mod tests {
     #[test]
     fn budget_charges_alignment_and_refunds_on_drop() {
         let budget = Arc::new(Budget { limit: 3 << 16, used: AtomicU64::new(0) });
-        let first = budget.reserve(2 << 16, true).unwrap();
-        assert!(budget.reserve(2 << 16, true).is_none());
-        let second = budget.reserve(1 << 16, true).unwrap();
+        let first = budget.reserve(2 << 16, ImageUse::Output).unwrap();
+        assert!(budget.reserve(2 << 16, ImageUse::Output).is_none());
+        let second = budget.reserve(1 << 16, ImageUse::Output).unwrap();
         assert_eq!(budget.used.load(Ordering::Acquire), 3 << 16);
         drop(first);
-        assert!(budget.reserve(2 << 16, true).is_some());
+        assert!(budget.reserve(2 << 16, ImageUse::Output).is_some());
         drop(second);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
-    /// Texture copies fill at most three quarters; the last quarter is only for written shadows
-    /// (render targets, compute outputs), whatever order they arrive in (MAIN 07:21Z).
     #[test]
-    fn textures_never_keep_out_a_written_shadow() {
+    fn texture_pressure_leaves_room_for_compute_inputs_then_outputs() {
+        use ImageUse::*;
         let budget = Arc::new(Budget { limit: 16 << 16, used: AtomicU64::new(0) });
-        let textures: Vec<_> = (0..12).map(|_| budget.reserve(1 << 16, false).unwrap()).collect();
-        assert!(!budget.fits(1 << 16, false) && budget.reserve(1 << 16, false).is_none(), "textures stop at 3/4");
-        assert!(budget.fits(4 << 16, true));
-        let target = budget.reserve(4 << 16, true).expect("the writer quarter is free");
-        assert!(budget.reserve(1 << 16, true).is_none(), "full");
-        drop(target);
-        // Writers first may use all of it; textures then get only what is left under 3/4.
-        drop(textures);
-        let writers = budget.reserve(14 << 16, true).unwrap();
-        assert!(budget.reserve(1 << 16, false).is_none(), "used 14/16 is over the texture cap");
-        assert!(budget.reserve(2 << 16, true).is_some());
+        let textures = budget.reserve(10 << 16, Texture).unwrap();
+        assert!(budget.reserve(1 << 16, Texture).is_none());
+        let input = budget.reserve(2 << 16, ComputeInput).unwrap();
+        assert!(budget.reserve(1 << 16, ComputeInput).is_none());
+        let target = budget.reserve(4 << 16, Output).unwrap();
+        assert!(budget.reserve(1 << 16, Output).is_none());
+        drop((textures, input, target));
+        let writers = budget.reserve(14 << 16, Output).unwrap();
+        assert!(budget.reserve(1 << 16, Texture).is_none());
+        assert!(budget.reserve(1 << 16, ComputeInput).is_none());
+        assert!(budget.reserve(2 << 16, Output).is_some());
         drop(writers);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 }
 
