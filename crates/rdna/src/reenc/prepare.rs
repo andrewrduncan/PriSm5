@@ -82,7 +82,7 @@ pub struct GraphicsLaunch {
 /// Keep the graphics entry layout and resource provenance bound to the shader.
 /// The merged primitive stage has eight system SGPRs before its user data.
 pub struct GraphicsPlan<'a> {
-    words: &'a [u32],
+    words: Cow<'a, [u32]>,
     code: Vec<Inst>,
     launch: GraphicsLaunch,
     plan: analysis::Plan,
@@ -91,11 +91,15 @@ pub struct GraphicsPlan<'a> {
 
 impl<'a> GraphicsPlan<'a> {
     pub fn new(words: &'a [u32], launch: GraphicsLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Borrowed(words), launch)
+    }
+
+    fn from_words(words: Cow<'a, [u32]>, launch: GraphicsLaunch) -> Result<Self, Refusal> {
         let user = (((launch.rsrc2 >> 1) & 31) | ((launch.rsrc2 >> 27) & 1) << 5) as u16;
         if !matches!(launch.wave, 32 | 64) || launch.rsrc2 & 1 != 0 || launch.rsrc2 >> 28 != 0 || user > 32 {
             return Err(Refusal("unsupported graphics entry allocation".into()));
         }
-        let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+        let code = crate::decode_words(&words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
         if code.iter().any(crate::pcflow::is_pc_op) {
             return Err(Refusal("native linked graphics preparation requires a linked-set proof".into()));
         }
@@ -108,6 +112,10 @@ impl<'a> GraphicsPlan<'a> {
         &self.plan
     }
 
+    pub fn code(&self) -> &[Inst] {
+        &self.code
+    }
+
     pub fn user_sgprs(&self) -> u16 {
         self.user
     }
@@ -115,6 +123,13 @@ impl<'a> GraphicsPlan<'a> {
     /// Pixel memory side effects must execute even when depth or stencil rejects output.
     pub fn pixel_writes_memory(&self) -> bool {
         matches!(self.launch.stage, GraphicsStage::Pixel) && crate::translate::writes_memory(&self.code)
+    }
+}
+
+impl GraphicsPlan<'static> {
+    /// As `ComputePlan::from_owned`.
+    pub fn from_owned(words: Vec<u32>, launch: GraphicsLaunch) -> Result<Self, Refusal> {
+        Self::from_words(Cow::Owned(words), launch)
     }
 }
 
@@ -403,7 +418,7 @@ fn prepare_graphics_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_
         GraphicsStage::Primitive => 32.max(8 + user.next_multiple_of(4) + 4),
     };
     let reserved = (1u128 << reserved_count) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops, false)
+    prepare_common(&program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops, false)
 }
 
 /// Proof supplied by the image owner for a per-draw table of host T#s. Each
@@ -500,7 +515,7 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
     let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
     let reserved = (1u128 << reserved_count) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
+    let mut prepared = prepare_common(&program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
     annotate_host_image_table(&mut prepared, offsets, format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs))?;
     Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
 }
@@ -656,7 +671,28 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
 /// host-patched, or host-image-table preparation modes.
 pub fn descriptor_class(program: &ComputePlan<'_>, proof: &DescriptorSnapshots<'_>) -> Result<Vec<u32>, Refusal> {
     let host = program.launch.host;
-    let uses = descriptor_uses(&program.code, &program.plan, proof, host, false)?;
+    encode_class(host, proof, descriptor_uses(&program.code, &program.plan, proof, host, false)?)
+}
+
+/// The same for a graphics stage: `prepare_graphics` with `Descriptors::Guest` (no `table`), or
+/// `prepare_graphics_host_images` with that table proof. An equal class for the same code and
+/// launch means equal prepared instructions; the two modes never share one. In table mode the
+/// images themselves are not part of it: the caller installs each draw's own host views.
+pub fn graphics_descriptor_class(program: &GraphicsPlan<'_>, proof: &DescriptorSnapshots<'_>, table: Option<&HostImageTableProof<'_>>) -> Result<Vec<u32>, Refusal> {
+    let host = program.launch.host;
+    let mut class = encode_class(host, proof, descriptor_uses(&program.code, &program.plan, proof, host, table.is_some())?)?;
+    match table {
+        None => class.push(0),
+        Some(HostImageTableProof { resources, writable_resources, ps_system_sgprs }) => {
+            class.extend([1, u32::from(*ps_system_sgprs), resources.len() as u32]);
+            class.extend(resources.iter().map(|&r| u32::from(r)));
+            class.extend(writable_resources.iter().map(|&r| u32::from(r)));
+        }
+    }
+    Ok(class)
+}
+
+fn encode_class(host: NativeGfx, proof: &DescriptorSnapshots<'_>, uses: DescriptorUses) -> Result<Vec<u32>, Refusal> {
     let mut class = Vec::with_capacity(8 + uses.buffers.len() * 3 + uses.samplers.len() * 2 + uses.images.len() * 4);
     let count = |n: usize| u32::try_from(n).map_err(|_| Refusal("descriptor use count exceeds class encoding".into()));
     // Encode option presence and the complete per-use rewrite parameters, with
@@ -791,6 +827,52 @@ mod tests {
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
         changed[input] = None;
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn graphics_class_reuses_moved_views_and_keeps_its_modes_apart() {
+        // image_sample_lz of one T#/S# pair, both in user SGPRs.
+        let words = [0xf09c_0f08, 0x0040_0400, 0xbf81_0000];
+        let launch = GraphicsLaunch { code_base: 0x10000, rsrc1: 0x402c_00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::from_owned(words.to_vec(), launch).unwrap();
+        let n = program.resources().resources.len();
+        let (image, sampler) = program.resources().inst_res[&0];
+        let (mut images, mut samplers) = (vec![None; n], vec![None; n]);
+        images[image] = Some([0, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        samplers[sampler.unwrap()] = Some([0; 4]);
+        let is_image: Vec<bool> = (0..n).map(|i| i == image).collect();
+        let written = vec![false; n];
+        let table = || HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+        fn snap<'a>(images: &'a [Option<[u32; 8]>], samplers: &'a [Option<[u32; 4]>]) -> DescriptorSnapshots<'a> {
+            DescriptorSnapshots { images, samplers, ..Default::default() }
+        }
+        let place = graphics_descriptor_class(&program, &snap(&images, &samplers), None).unwrap();
+        let tabled = graphics_descriptor_class(&program, &snap(&images, &samplers), Some(&table())).unwrap();
+        assert_ne!(place, tabled);
+        let first = prepare_graphics(&program, Descriptors::Guest(snap(&images, &samplers))).unwrap();
+        let first_table = prepare_graphics_host_images(&program, snap(&images, &samplers), table()).unwrap();
+
+        // Another address: the same class, and really the same program.
+        let mut moved = images.clone();
+        moved[image].as_mut().unwrap()[0] = 0x5555_0000;
+        assert_eq!(place, graphics_descriptor_class(&program, &snap(&moved, &samplers), None).unwrap());
+        let second = prepare_graphics(&program, Descriptors::Guest(snap(&moved, &samplers))).unwrap();
+        assert_eq!((first.common_words, first.listing), (second.common_words, second.listing));
+
+        // A tiled view is refused in place, in the words the table path looks for, as by prepare.
+        moved[image].as_mut().unwrap()[3] |= 27 << 20;
+        let refused = graphics_descriptor_class(&program, &snap(&moved, &samplers), None).unwrap_err().0;
+        assert!(refused.contains("nontrivial host image layout"), "{refused}");
+        assert_eq!(Some(refused), prepare_graphics(&program, Descriptors::Guest(snap(&moved, &samplers))).err().map(|e| e.0));
+        // From a table it is the same program as any other view.
+        assert_eq!(tabled, graphics_descriptor_class(&program, &snap(&moved, &samplers), Some(&table())).unwrap());
+        let second = prepare_graphics_host_images(&program, snap(&moved, &samplers), table()).unwrap();
+        assert_eq!((first_table.prepared.common_words, first_table.prepared.listing), (second.prepared.common_words, second.prepared.listing));
+
+        // Admission is not skipped: a sampler layout prepare refuses has no class in either mode.
+        samplers[sampler.unwrap()].as_mut().unwrap()[2] = 1 << 28;
+        assert!(graphics_descriptor_class(&program, &snap(&images, &samplers), None).is_err());
+        assert!(graphics_descriptor_class(&program, &snap(&images, &samplers), Some(&table())).is_err());
     }
 
     #[test]

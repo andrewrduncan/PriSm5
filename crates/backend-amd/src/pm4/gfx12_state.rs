@@ -1082,6 +1082,23 @@ pub(crate) fn encode_bringup_draw(
     encode_preallocated_piece_with_depth(ctx, &[draw], None, rings, Some(bindings))
 }
 
+/// The draw encoded before again, with its state still set: the packet, the colour flush, and its
+/// label with the wait that orders later work behind it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_repeat(ib: &mut Ib, indirect: Option<&BringupIndirect>, index: Option<(u64, u32, u32)>, count: u32,
+    instances: u32, es_user_words: usize, label_va: u64, label: u32) {
+    if let Some(indirect) = indirect {
+        indirect.emit(ib, index, es_user_words);
+    } else if let Some((va, max, size)) = index {
+        ib.draw_indexed(va, max, count, size, instances);
+    } else {
+        ib.draw_auto(count, instances);
+    }
+    flush_cb_gfx12(ib);
+    ib.release(label_va, Some(u64::from(label)), false, false);
+    ib.wait_mem(label_va, label, u32::MAX, Cmp::Equal);
+}
+
 fn encode_preallocated_piece_with_depth(
     ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>], depth: Option<&D32S8Target>,
     rings: Gfx12Rings, bringup: Option<&BringupBindings>,

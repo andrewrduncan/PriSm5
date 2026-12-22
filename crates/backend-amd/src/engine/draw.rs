@@ -32,8 +32,13 @@ pub(super) struct Gfx {
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
     /// largest share of a draw's CPU time).
     states: Mutex<reemit::StateCache>,
-    /// Graphics plan resources by (stage, code base, rsrc1, rsrc2, wave, code hash).
-    plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<Vec<rdna::analysis::Resource>>, String>>>,
+    /// Stage programs by launch; current while their words are the guest's (`stage_program`).
+    programs: Mutex<HashMap<draw_run::Launch, Arc<StageProgram>>>,
+    next_program: AtomicU64,
+    /// gfx11 stages by what their descriptors mean to the code: ones that only moved find them.
+    classes: Mutex<HashMap<ClassKey, Result<Stage, String>>>,
+    /// The pixel program of draws whose pixel stage the hardware leaves out (wave32, wave64).
+    noop_ps: [OnceLock<Result<Stage, String>>; 2],
     /// Draws whose PS reads its images through a host image table.
     pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
@@ -80,10 +85,51 @@ fn monitor(cpu: usize) {
     }).ok();
 }
 
-type StageKey = (u8, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
+type StageKey = (u8, u64, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
+
+/// A guest graphics program as analysed for one launch. `id` names these words at this address:
+/// code replaced there gets another, so nothing made from the old words is found again.
+pub(super) struct StageProgram {
+    id: u64,
+    words: Arc<[u32]>,
+    plan: Result<StagePlan, String>,
+}
+
+struct StagePlan {
+    plan: GraphicsPlan<'static>,
+    scalar_loads: Option<Vec<ScalarLoad>>,
+    /// No instruction that stores to memory, as far as every one of them is known.
+    stores_nothing: bool,
+}
+
+impl StagePlan {
+    fn new(words: &[u32], launch: GraphicsLaunch) -> Result<Self, String> {
+        let plan = GraphicsPlan::from_owned(words.to_vec(), launch).map_err(|e| e.0)?;
+        let code = plan.code();
+        let stores_nothing = !code.is_empty() && !rdna::translate::writes_memory(code)
+            && code.iter().all(|i| i.name().is_some_and(|name| !name.contains("_store") && !name.contains("_atomic")))
+            && plan.resources().resources.iter().all(|resource| !resource.written);
+        Ok(Self { scalar_loads: scalar_read_uses(plan.resources(), code), stores_nothing, plan })
+    }
+}
+
+/// (program id, `graphics_descriptor_class`, the store's key registers).
+type ClassKey = (u64, Vec<u32>, Vec<(u32, u32)>);
+
+/// `DS_NATIVE_STAGE_CLASS=1`: a stage whose descriptors only moved is not prepared again.
+fn stage_class_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_STAGE_CLASS").as_deref() == Ok("1"))
+}
+
+/// A draw as list items: one of its own, or words to go on with the draw's before it.
+pub(super) enum Drawn {
+    Item(Item),
+    Repeat(Vec<u32>),
+}
 
 #[derive(Clone)]
-struct Stage {
+pub(super) struct Stage {
     va: u64,
     vgprs: u32,
     bytes: u32,
@@ -205,12 +251,35 @@ fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
     }
 }
 
+/// A register in the draw's dense copies (context, SH, UCONFIG); 0 for any other.
+fn dense_register(dense: &[[u32; 0x400]; 3], a: u32) -> u32 {
+    let (k, base, words) = match a {
+        0x28000..0x29000 => (0, 0x28000, 0x400),
+        0xB000..0xB800 => (1, 0xB000, 0x200),
+        0x30000..0x31000 => (2, 0x30000, 0x400),
+        _ => return 0,
+    };
+    let i = ((a - base) / 4) as usize;
+    if i < words { dense[k][i] } else { 0 }
+}
+
+/// The draw packet of a gfx11 draw whose state is set. For an indirect one the CP reads the counts
+/// from the guest's arguments (ES user data sits at the same host registers as the guest's, so the
+/// base-vertex/instance locations carry over).
+fn emit_draw_gfx11(ib: &mut crate::pm4::Ib, indirect: Option<&gfx12_state::BringupIndirect>, index: Option<(u64, u32, u32)>, count: u32, instances: u32, es_user: usize) {
+    match (indirect, index) {
+        (Some(indirect), _) => indirect.emit(ib, index, es_user),
+        (None, Some((va, max, size))) => ib.draw_indexed(va, max, count, size, instances),
+        (None, None) => ib.draw_auto(count, instances),
+    }
+}
+
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 
 impl NativeBackend {
-    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw, lane: sync::QueueId) -> Result<(Item, super::Access), String> {
+    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw, lane: sync::QueueId) -> Result<(Drawn, super::Access), String> {
         let at = work.node.source.address;
         let state = work.state;
         let control = *list.control(state);
@@ -290,23 +359,67 @@ impl NativeBackend {
                 }
             }
         }
-        let read = |a: u32| {
-            let (k, base, words) = match a {
-                0x28000..0x29000 => (0, 0x28000, 0x400),
-                0xB000..0xB800 => (1, 0xB000, 0x200),
-                0x30000..0x31000 => (2, 0x30000, 0x400),
-                _ => return 0,
-            };
-            let i = ((a - base) / 4) as usize;
-            if i < words { dense[k][i] } else { 0 }
-        };
         super::time("draw: registers", t_start.elapsed());
+        let instances = control.num_instances.max(1);
+        let kind = draw_run::Kind {
+            locations: indirect.as_ref().map(|i| (i.locations, i.multi.as_ref().and_then(|m| m.draw_index))),
+            instances,
+            checked_count: if self.gfx.is_gfx12() && indirect.is_none() { count } else { 0 },
+        };
+        // The draw before again, but for its packet: the state stands on the ring as that one left it.
+        match draw_run::repeats(&kind, &dense) {
+            Some(draw_run::Outcome::Drawn { es_user, mut access }) => {
+                let mut ib = crate::pm4::Ib::new(self.gfx.is_gfx12());
+                if self.gfx.is_gfx12() {
+                    let backing = self.graphics.gfx12.get().and_then(|b| b.as_ref().ok()).ok_or("GFX12 repeat without its backing")?;
+                    let label = u32::try_from(self.graphics.draws.load(Ordering::Relaxed) + 1).map_err(|_| "GFX12 draw sequence exhausted")?;
+                    gfx12_state::encode_repeat(&mut ib, indirect.as_ref(), native_index, count, instances, es_user, backing.label.va, label);
+                    self.graphics.draws.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    emit_draw_gfx11(&mut ib, indirect.as_ref(), native_index, count, instances, es_user);
+                    self.end_draw_gfx11(&mut ib);
+                    access.reads = Some(indirect.as_ref().map_or_else(Vec::new, indirect_reads));
+                }
+                super::time("draw: repeated", t_start.elapsed());
+                return Ok((Drawn::Repeat(ib.w), access));
+            }
+            Some(draw_run::Outcome::NoEffect(access)) => {
+                self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
+                return Ok((Drawn::Item(Item::Raw(Vec::new())), access));
+            }
+            Some(draw_run::Outcome::Refused(first, why)) => {
+                super::time("draw: refusal repeated", t_start.elapsed());
+                return Err(draw_run::refusal_at(first, &why, at));
+            }
+            None => {}
+        }
+        let drawn = self.draw_new(list, work, control, &dense, &regs, (count, index, native_index, indirect), lane);
+        draw_run::note(kind, &dense, match &drawn {
+            Ok((_, _, None)) => None,
+            Ok((_, access, Some(outcome))) => Some(match outcome {
+                Some(es_user) => draw_run::Outcome::Drawn { es_user: *es_user, access: access.clone() },
+                None => draw_run::Outcome::NoEffect(access.clone()),
+            }),
+            Err(why) => Some(draw_run::Outcome::Refused(at, why.clone())),
+        });
+        drawn.map(|(item, access, _)| (Drawn::Item(item), access))
+    }
+
+    /// A draw prepared by itself. The last value: what a repeat of it needs (None: not to be
+    /// repeated; Some(None): it has no effect; Some(Some(n)): its ES user SGPRs).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn draw_new(&self, list: &WorkList, work: &guest_gpu::worklist::Work, control: guest_gpu::registers::ControlState, dense: &[[u32; 0x400]; 3], regs: &[(u32, u32)],
+        (count, index, native_index, indirect): (u32, Option<(u64, u32)>, Option<(u64, u32, u32)>, Option<gfx12_state::BringupIndirect>),
+        lane: sync::QueueId) -> Result<(Item, super::Access, Option<Option<usize>>), String> {
+        let at = work.node.source.address;
+        let state = work.state;
+        let read = |a: u32| dense_register(dense, a);
         let sh = |i: usize| list.register(state, Bank::Shader, i);
         if fixed_draw_has_no_effect(&read) {
             let stage_writes = self.no_attachment_draw_writes(&sh, &read);
             if empty_storage_writes(stage_writes.as_deref()) {
                 self.graphics.no_ops.fetch_add(1, Ordering::Relaxed);
-                return Ok((Item::Raw(Vec::new()), Access { reads: Some(Vec::new()), writes: stage_writes }));
+                return Ok((Item::Raw(Vec::new()), Access { reads: Some(Vec::new()), writes: stage_writes }, Some(None)));
             }
         }
         if !self.gfx.is_gfx12() {
@@ -324,7 +437,7 @@ impl NativeBackend {
             if control.num_instances > 1 {
                 gfx12_state::warn_bringup("instanced draw uses bring-up shader ABI".into());
             }
-            let result = self.draw_gfx12(&regs, &sh, count, control.num_instances.max(1), native_index, indirect);
+            let result = self.draw_gfx12(regs, &read, &sh, count, control.num_instances.max(1), native_index, indirect);
             let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
             static LOG_DISPLAY: OnceLock<bool> = OnceLock::new();
             if *LOG_DISPLAY.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
@@ -352,7 +465,11 @@ impl NativeBackend {
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         super::time("draw: ES stage", t0.elapsed());
         let t0 = Instant::now();
-        let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: PS: {e}"))?;
+        let noop_ps = self.noop_ps(ps_wave, &sh, &read);
+        let ps = match &noop_ps {
+            Some(stage) => (Some(Vec::new()), stage.clone()),
+            None => self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read, None).map_err(|e| format!("{at:#x}: PS: {e}"))?,
+        };
         super::time("draw: PS stage", t0.elapsed());
         let t_state = Instant::now();
         let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
@@ -373,9 +490,13 @@ impl NativeBackend {
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
         }
         let (mut ps_user, ps_rsrc1, mut ps_rsrc2) = stage_user(PS);
+        if noop_ps.is_some() {
+            ps_user.clear();
+            ps_rsrc2 = user_sgprs(ps_rsrc2, 0);
+        }
         if let Some(t) = &ps.1.table {
             let t0 = Instant::now();
-            let (va, _) = self.table_for(&t.views, t.slots).map_err(|e| format!("{at:#x}: PS image table: {e}"))?;
+            let va = draw_run::table(&t.views, t.slots, None, || self.table_for(&t.views, t.slots).map(|t| t.0)).map_err(|e| format!("{at:#x}: PS image table: {e}"))?;
             super::time("draw: PS image table", t0.elapsed());
             ps_user.resize(t.user_sgpr as usize, 0);
             ps_user.extend_from_slice(&[va as u32, (va >> 32) as u32]);
@@ -389,14 +510,14 @@ impl NativeBackend {
         match depth_pass(read(0x28000)) {
             DepthPass::Draw => {}
             // HTILE is off for native depth: rebuilding it has nothing to do.
-            DepthPass::Resummarize => return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) })),
+            DepthPass::Resummarize => return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) }, None)),
             DepthPass::NeedsHtile(bits) => return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {bits:#x}; no native depth yet)")),
         }
         // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
         // path proved, and its overlay: colour targets at their guest addresses with the guest
         // swizzle but no DCC/CMASK/FMASK. Conversion and admission are memoized (StateCache).
         let t0 = Instant::now();
-        let mut s = self.graphics.states.lock().unwrap().convert(&regs).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        let mut s = self.graphics.states.lock().unwrap().convert(regs).map_err(|e| format!("{at:#x}: state: {e}"))?;
         super::time("draw: state convert", t0.elapsed());
         let t0 = Instant::now();
         // Only the targets the PS really writes (R2 21:30: an export-free PS with CB_TARGET_MASK
@@ -431,9 +552,18 @@ impl NativeBackend {
         super::time("draw: state targets", t0.elapsed());
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let es_user_words = es_p.user.len();
-        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
+        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | match noop_ps {
+            // (The hardware still loads the inputs the guest's registers name.)
+            Some(_) => (ps_rsrc1 & 0x3f).max(granule(ps.1.vgprs, ps_wave)),
+            None => granule(ps.1.vgprs, ps_wave),
+        }, rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
         s.set(0x28238, &[effective]);
+        if noop_ps.is_some() {
+            // It exports nothing, so no export formats: SPI_SHADER_Z_FORMAT, _COL_FORMAT, CB_SHADER_MASK.
+            s.set(0x28710, &[0, 0]);
+            s.set(0x2823c, &[0]);
+        }
         if let Some(t) = depth_target(&read) {
             s.depth(&t);
         }
@@ -497,31 +627,8 @@ impl NativeBackend {
         reemit::clear_state(&mut ib);
         preamble_gfx11(&mut ib, es.1.va, ring.va);
         s.emit(&mut ib);
-        let instances = control.num_instances.max(1);
-        match (&indirect, index) {
-            // The CP reads the counts from the guest's arguments (ES user data sits at the same
-            // host registers as the guest's, so the base-vertex/instance locations carry over).
-            (Some(indirect), _) => indirect.emit(&mut ib, native_index, es_user_words),
-            (None, Some((va, max))) => {
-                let size = index_size(list.register(state, Bank::Uconfig, guest_gpu::opcodes::REG_VGT_INDEX_TYPE as usize))?;
-                ib.draw_indexed(va, max, count, size, instances)
-            }
-            (None, None) => ib.draw_auto(count, instances),
-        }
-        ib.flush_cb();
-        let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
-        // Each draw ends with an end-of-pipe write of its number (with GL2 write-back): without
-        // it the next draw's CLEAR_STATE and preamble meet this one in flight and the GFX ring
-        // hangs (title, flip 3). DS_NATIVE_DRAW_PROBE=1 also watches the number from the CPU.
-        if let Some(p) = self.graphics.probe.get_or_init(|| {
-            let b = GpuBuf::new(&self.dev, 4096, false, false).ok()?;
-            if probe_on() {
-                monitor(b.cpu as usize);
-            }
-            Some(b)
-        }) {
-            ib.release(p.va, Some(n), false, true);
-        }
+        emit_draw_gfx11(&mut ib, indirect.as_ref(), native_index, count, control.num_instances.max(1), es_user_words);
+        let n = self.end_draw_gfx11(&mut ib);
         if probe_on() {
             {
                 ISSUED.store(n, Ordering::Relaxed);
@@ -541,7 +648,52 @@ impl NativeBackend {
             w.extend(ps.0.as_ref()?);
             Some(w)
         });
-        Ok((Item::Raw(ib.w), super::Access { reads: Some(indirect.as_ref().map_or_else(Vec::new, indirect_reads)), writes }))
+        Ok((Item::Raw(ib.w), super::Access { reads: Some(indirect.as_ref().map_or_else(Vec::new, indirect_reads)), writes }, Some(Some(es_user_words))))
+    }
+
+    /// Each draw ends with an end-of-pipe write of its number (with GL2 write-back): without it the
+    /// next draw's CLEAR_STATE and preamble meet this one in flight and the GFX ring hangs (title,
+    /// flip 3). DS_NATIVE_DRAW_PROBE=1 also watches the number from the CPU.
+    fn end_draw_gfx11(&self, ib: &mut crate::pm4::Ib) -> u64 {
+        ib.flush_cb();
+        let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(p) = self.graphics.probe.get_or_init(|| {
+            let b = GpuBuf::new(&self.dev, 4096, false, false).ok()?;
+            if probe_on() {
+                monitor(b.cpu as usize);
+            }
+            Some(b)
+        }) {
+            ib.release(p.va, Some(n), false, true);
+        }
+        n
+    }
+
+    /// The program that does nothing, for a draw whose pixel stage the hardware leaves out and
+    /// whose program registers name none, or one that stores nothing.
+    fn noop_ps(&self, wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Option<Stage> {
+        if !draw_run::noop_ps_on() || draw_run::ps_runs(read(0x28238), read(0x2823c), read(0x2880c), read(0x28b70)) {
+            return None;
+        }
+        let code_base = u64::from(sh(PS.0)) << 8 | u64::from(sh(PS.0 + 1) & 255) << 40;
+        if code_base != 0 {
+            let program = self.stage_program(GraphicsStage::Pixel, code_base, sh(PS.1), sh(PS.1 + 1), wave).ok()?;
+            if !program.plan.as_ref().is_ok_and(|p| p.stores_nothing) {
+                return None;
+            }
+        }
+        let stage = self.graphics.noop_ps[usize::from(wave == 64)].get_or_init(|| {
+            let made = self.bridge.lift_graphics(self.gfx, wave, aco::GraphicsStage::Pixel, "s_endpgm\n", 0).and_then(|program| {
+                let placed = self.place(&program, Access::default())?;
+                Ok(Stage { va: placed.va, vgprs: program.vgprs, bytes: (program.code.len() * 4) as u32, ring: None, table: None })
+            });
+            if let Err(e) = &made {
+                eprintln!("native draws: no empty pixel program (wave{wave}): {e}; such draws keep their own");
+            }
+            made
+        }).clone().ok()?;
+        super::time("draw: no pixel stage", Duration::ZERO);
+        Some(stage)
     }
 
     fn gfx12_colour_shadow(&self, key: Gfx12ColourKey, layout: ColorLayout) -> Result<ColorTarget, String> {
@@ -595,7 +747,6 @@ impl NativeBackend {
     /// A positive empty write set can be established before any descriptor
     /// reads if neither stage contains a storage-writing instruction.
     fn no_attachment_draw_writes(&self, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Option<Vec<(u64, u64)>> {
-        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         for (stage, (lo, rsrc, _), wave) in [
             (GraphicsStage::Primitive, ES, if read(0x28b54) & (1 << 22) != 0 { 32 } else { 64 }),
             (GraphicsStage::Pixel, PS, if read(0x286d8) & (1 << 15) != 0 { 32 } else { 64 }),
@@ -604,14 +755,7 @@ impl NativeBackend {
             if code_base == 0 && matches!(stage, GraphicsStage::Pixel) {
                 continue;
             }
-            let words = self.host.program(code_base)?;
-            let launch = GraphicsLaunch { code_base, rsrc1: sh(rsrc), rsrc2: sh(rsrc + 1), wave, host, stage };
-            let plan = GraphicsPlan::new(&words, launch).ok()?;
-            let instructions = rdna::decode_words(&words).ok()?;
-            if instructions.is_empty() || rdna::translate::writes_memory(&instructions)
-                || instructions.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
-                || plan.resources().resources.iter().any(|resource| resource.written)
-            {
+            if !self.stage_program(stage, code_base, sh(rsrc), sh(rsrc + 1), wave).ok()?.plan.as_ref().is_ok_and(|p| p.stores_nothing) {
                 return None;
             }
         }
@@ -619,10 +763,9 @@ impl NativeBackend {
     }
 
     /// Submit a best-effort draw with only the attachment backing we can bind.
-    fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
+    fn draw_gfx12(&self, regs: &[(u32, u32)], read: &dyn Fn(u32) -> u32, sh: &dyn Fn(usize) -> u32, count: u32,
         instances: u32, index: Option<(u64, u32, u32)>,
-        indirect: Option<gfx12_state::BringupIndirect>) -> Result<(Item, Access), String> {
-        let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+        indirect: Option<gfx12_state::BringupIndirect>) -> Result<(Item, Access, Option<Option<usize>>), String> {
         let exports = read(0x28714);
         let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
         let target_mask = read(0x28238) & shader_mask;
@@ -634,7 +777,7 @@ impl NativeBackend {
             if target_mask >> (slot * 4) & 15 == 0 {
                 return None;
             }
-            let guest = color_regs(&read, slot as u32);
+            let guest = color_regs(read, slot as u32);
             if !self.host.is_display_buffer(guest.base) {
                 if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
                     match self.gfx12_colour_shadow(key, layout) {
@@ -652,7 +795,7 @@ impl NativeBackend {
                     }
                 }
             }
-            let target = match gfx12_linear_target(&read, slot as u32, |va| self.host.is_display_buffer(va)) {
+            let target = match gfx12_linear_target(read, slot as u32, |va| self.host.is_display_buffer(va)) {
                 Ok(target) => target,
                 Err(error) => {
                     gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
@@ -677,8 +820,8 @@ impl NativeBackend {
                 height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear }
         });
         let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
-        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
-        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, read, Some((&mut spans, false)))?;
+        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, read, Some((&mut spans, true)))?;
         if let (Some(reads), Some(writes)) = (&spans.reads, &spans.writes) {
             if writes.iter().any(|&(va, bytes)| reads.iter().any(|&(start, len)| {
                 start < va.saturating_add(bytes) && va < start.saturating_add(len)
@@ -693,7 +836,9 @@ impl NativeBackend {
         }
         let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
         if let Some(table) = &ps.table {
-            let (ptr, _) = self.table_for_gfx12_draw(&table.views, table.slots, &render_targets)
+            let ptr = draw_run::table(&table.views, table.slots, Some(&render_targets), || {
+                self.table_for_gfx12_draw(&table.views, table.slots, &render_targets).map(|t| t.0)
+            })
                 .map_err(|e| format!("GFX12 display PS table: {e}"))?;
             ps_user.resize(table.user_sgpr as usize, 0);
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
@@ -722,71 +867,112 @@ impl NativeBackend {
             param_exports: es.ring.map_or(0, |ring| ring.param_exports),
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        // (A draw with an unbound slot is counted each time.)
+        let repeat = unbound_colours.is_empty().then_some(Some(es_count as usize));
         for reason in unbound_colours {
             self.skipped.note_unbound_colour(&reason);
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let mut moved = false;
         for key in rendered_shadows {
-            shadows.get_mut(&key).unwrap().rendered = true;
+            moved |= !std::mem::replace(&mut shadows.get_mut(&key).unwrap().rendered, true);
         }
         drop(shadows);
+        if moved {
+            // (Samples of it now take the backing drawn into.)
+            draw_run::images_moved();
+        }
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
-        Ok((Item::Raw(ib.w), spans))
+        Ok((Item::Raw(ib.w), spans, repeat))
     }
 
-    /// The prepared, placed program of one stage.
-    /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
-    /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
-    fn plan_resources(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<Vec<rdna::analysis::Resource>>, String> {
-        let words = self.host.program(code_base).ok_or("program code not readable")?;
-        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
-        let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
-        let code_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut h);
-            h.finish()
+    /// The program at `code_base`, analysed for this launch (the analysis was most of a cached
+    /// stage's CPU time). Its words are compared with the guest's once a run: code rewritten in
+    /// place is analysed again, under another id.
+    fn stage_program(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<StageProgram>, String> {
+        let key = (stage as u8, code_base, rsrc1, rsrc2, wave);
+        if let Some(p) = draw_run::program(&key) {
+            return Ok(p);
+        }
+        let t0 = Instant::now();
+        let cached = self.graphics.programs.lock().unwrap().get(&key).cloned();
+        let p = match cached.filter(|p| self.host.program_matches(code_base, &p.words)) {
+            Some(p) => p,
+            None => {
+                let words = self.host.program(code_base).ok_or("program code not readable")?;
+                let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+                let plan = StagePlan::new(&words, GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage });
+                let p = Arc::new(StageProgram { id: self.graphics.next_program.fetch_add(1, Ordering::Relaxed), words, plan });
+                let mut programs = self.graphics.programs.lock().unwrap();
+                if programs.len() > 16384 {
+                    programs.clear();
+                }
+                programs.insert(key, p.clone());
+                p
+            }
         };
-        let plan_key = (stage as u8, code_base, rsrc1, rsrc2, wave, code_hash);
-        if let Some(r) = self.graphics.plans.lock().unwrap().get(&plan_key).cloned() {
-            return r;
-        }
-        let r = GraphicsPlan::new(&words, launch).map(|p| Arc::new(p.resources().resources.clone())).map_err(|e| e.0);
-        let mut plans = self.graphics.plans.lock().unwrap();
-        if plans.len() > 16384 {
-            plans.clear();
-        }
-        plans.insert(plan_key, r.clone());
-        r
+        draw_run::note_program(key, &p);
+        super::time("draw stage: program", t0.elapsed());
+        Ok(p)
     }
 
-    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
+    /// The prepared, placed program of one stage, as an earlier draw of the run found it if every
+    /// register it depends on is the same.
+    #[allow(clippy::type_complexity)]
+    fn gfx_stage(&self, stage: GraphicsStage, at: (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
+        let (lo, rsrc, user_at) = at;
+        let store_stage = match stage {
+            GraphicsStage::Pixel => store::Stage::Pixel,
+            GraphicsStage::Primitive => store::Stage::Geometry,
+        };
+        let key = draw_run::StageInputs {
+            launch: (stage as u8, u64::from(sh(lo)) << 8 | u64::from(sh(lo + 1) & 0xff) << 40, sh(rsrc), sh(rsrc + 1), wave),
+            user: std::array::from_fn(|i| sh(user_at + i)),
+            regs: store::graphics_key_regs(store_stage).iter().chain(&[0x286cc, 0x286d0]).map(|&a| read(a)).collect(),
+        };
+        let (found, result) = match draw_run::stage(&key) {
+            Some(hit) => {
+                super::time("draw: stage reused", Duration::ZERO);
+                hit
+            }
+            None => {
+                let mut found = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+                let display = gfx12_access.as_ref().map(|a| a.1);
+                let result = self.gfx_stage_new(stage, at, wave, sh, read, display.map(|display| (&mut found, display)));
+                draw_run::note_stage(key, &found, &result);
+                (found, result)
+            }
+        };
+        if let Some((access, _)) = gfx12_access {
+            access.add(&found);
+        }
+        result
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn gfx_stage_new(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
         }
         let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
-        let words = self.host.program(code_base).ok_or("program code not readable")?;
+        let program = self.stage_program(stage, code_base, rsrc1, rsrc2, wave)?;
+        let plan = program.plan.as_ref().map_err(Clone::clone)?;
+        let words = &program.words;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
-        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
-        let resources = &resources[..];
-        let checked_plan = if gfx12_access.is_some() {
-            Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
-        } else {
-            None
-        };
-        let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
-        let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
-            .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
-        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        let resources = &plan.plan.resources().resources[..];
+        let code = gfx12_access.is_some().then_some(plan.plan.code());
+        let scalar_loads = code.and(plan.scalar_loads.as_deref());
+        let t0 = Instant::now();
+        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
+        super::time("draw stage: snapshot", t0.elapsed());
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                let plan = checked_plan.as_ref().unwrap();
-                if plan.pixel_writes_memory() || (!display && !plan.resources().loads.is_empty()) {
+                if plan.plan.pixel_writes_memory() || (!display && !plan.plan.resources().loads.is_empty()) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
@@ -824,7 +1010,7 @@ impl NativeBackend {
                     }
                     reads.push((base, len));
                 }
-                for inst in code.as_ref().unwrap() {
+                for inst in plan.plan.code() {
                     if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
                         return Err("GFX12 draw V# uses an unproved scalar offset".into());
                     }
@@ -843,8 +1029,8 @@ impl NativeBackend {
             // Hang guard D4 (R2 20:04): every passed-through T# extent is live in the VM, checked
             // per draw (the stage cache below keys on descriptors, not on the VM). Both hosts: on
             // gfx12 the checks above only warn, and a sample of a VA the guest has just unmapped
-            // never returns where the GPU retries faults (the DeS main menu hang, d033c1a3-051342:
-            // the game unmaps its intro textures at flip 1259, the next menu draw's EOP never fires).
+            // never returns where the GPU retries faults.
+            let t0 = Instant::now();
             let images: Vec<Option<[u32; 8]>> = resources.iter().zip(&descriptors)
                 .map(|(r, d)| if r.kind == ResKind::Image { d.as_ref().and_then(|d| d.as_slice().try_into().ok()) } else { None })
                 .collect();
@@ -858,6 +1044,7 @@ impl NativeBackend {
                 let dead = dead_span(a, n, |va, len| vm.gpu_live(va, len));
                 return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard; {dead}):{words}"));
             }
+            super::time("draw stage: extents", t0.elapsed());
         }
         let store_stage = match stage {
             GraphicsStage::Pixel => store::Stage::Pixel,
@@ -878,7 +1065,7 @@ impl NativeBackend {
                     .filter_map(gfx12_colour_sample_key)
                     .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
             };
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
+        let key: StageKey = (stage as u8, program.id, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs.clone());
         // A PS view whose bytes are newest in a written native shadow reads it through the table
         // (not the cached in-place stage); the result is not cached under the plain key.
         let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
@@ -888,6 +1075,7 @@ impl NativeBackend {
         if let Some(v) = cache.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
+        let t_prepare = Instant::now();
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -929,54 +1117,85 @@ impl NativeBackend {
             && resources.iter().all(|resource| !resource.written)
             && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
                 .all(|i| i.base_name() == Some("image_sample") && i.mimg_dim() == 5));
-        let prepared = if shadowed {
-            Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
-        } else if owned_colour_input {
-            Err("GFX12 draw needs its owned colour input".into())
-        } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
-            graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, &words, launch,
-                Descriptors::Guest(snap), 1, 0, None, &user, read)
-        } else {
-            graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
+        let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+        let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
+        // (Taken by a class hit too: a table names each draw's own views.)
+        let views = || -> Vec<(usize, [u32; 8], bool)> {
+            images.iter().enumerate().filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect()
         };
-        let result = prepared.and_then(|p| {
+        let prepare = || {
+            let snap = || DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+            let prepared = if shadowed {
+                Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
+            } else if owned_colour_input {
+                Err("GFX12 draw needs its owned colour input".into())
+            } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
+                graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, words, launch,
+                    Descriptors::Guest(snap()), 1, 0, None, &user, read)
+            } else {
+                graphics::prepare_cached(&self.store, self.bridge, self.gfx, words, launch, Descriptors::Guest(snap()), read)
+            };
+            let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
                 Ok(Stage {
                     va: placed.va, vgprs: p.program.vgprs, bytes: (p.program.code.len() * 4) as u32,
                     ring: p.program.attribute_ring, table: None,
                 })
             });
-        // A PS whose views cannot be used in place reads them through a host image table:
-        // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
-        let result = match result {
-            Err(e) if matches!(stage, GraphicsStage::Pixel)
-                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
-                && (owned_colour_input || e.contains("nontrivial host image layout")
-                    || atlas_input && e.contains("is not converted for Gfx12")) => {
-                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
-                let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
-                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
-                    .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
-                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
-                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snap, proof, read)
-                    .map_err(|t| format!("{e}; image table: {t}"))
-                    .and_then(|p| {
-                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
-                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
-                        Ok(Stage {
-                            va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
-                            ring: p.graphics.program.attribute_ring, table: Some(table),
+            // A PS whose views cannot be used in place reads them through a host image table:
+            // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
+            match result {
+                Err(e) if matches!(stage, GraphicsStage::Pixel)
+                    && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
+                    && (owned_colour_input || e.contains("nontrivial host image layout")
+                        || atlas_input && e.contains("is not converted for Gfx12")) => {
+                    let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                    graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, words, launch, snap(), proof, read)
+                        .map_err(|t| format!("{e}; image table: {t}"))
+                        .and_then(|p| {
+                            let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                            let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views: views() };
+                            Ok(Stage {
+                                va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
+                                ring: p.graphics.program.attribute_ring, table: Some(table),
+                            })
                         })
-                    })
+                }
+                r => r,
             }
-            r => r,
+        };
+        let class = (host == NativeGfx::Gfx11 && stage_class_on())
+            .then(|| stage_class(plan, stage, shadowed, &snap, &is_image, &written)).flatten()
+            .map(|(tabled, class)| (tabled, (program.id, class, key_regs)));
+        let known = class.as_ref().and_then(|(_, key)| self.graphics.classes.lock().unwrap().get(key).cloned());
+        let result = match known {
+            Some(mut stage) => {
+                if let Ok(Stage { table: Some(table), .. }) = &mut stage {
+                    table.views = views();
+                }
+                super::time("draw stage: class hit", t_prepare.elapsed());
+                stage
+            }
+            None => {
+                let result = prepare();
+                // (Only what was made as its class says: a view can become shadowed in between.)
+                if let (Some((tabled, key)), Ok(made)) = (class, &result) && made.table.is_some() == tabled {
+                    let mut classes = self.graphics.classes.lock().unwrap();
+                    if classes.len() >= 8192 {
+                        classes.clear();
+                    }
+                    classes.insert(key, result.clone());
+                }
+                super::time("draw stage: prepare", t_prepare.elapsed());
+                result
+            }
         };
         let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
         }
         stages.insert(key, result.clone());
+        drop(stages);
         result.map(|s| (stage_writes, s))
     }
 }
@@ -998,6 +1217,20 @@ fn dead_span(a: u64, n: u64, live: impl Fn(u64, u64) -> bool) -> String {
         (Some(f), Some(l)) => format!("dead {} of {pages} pages, first at +{:#x}, last at +{:#x}", dead.len(), f * PAGE, l * PAGE),
         _ => format!("every one of {pages} pages live alone"),
     }
+}
+
+/// The class of a gfx11 stage's descriptors and whether its images come from a table, as the
+/// preparation would decide it. None: neither way admits them (the preparation says why).
+fn stage_class(plan: &StagePlan, stage: GraphicsStage, shadowed: bool, snap: &DescriptorSnapshots<'_>, is_image: &[bool], written: &[bool]) -> Option<(bool, Vec<u32>)> {
+    if !shadowed {
+        match rdna::reenc::graphics_descriptor_class(&plan.plan, snap, None) {
+            Ok(class) => return Some((false, class)),
+            Err(e) if !matches!(stage, GraphicsStage::Pixel) || !e.0.contains("nontrivial host image layout") => return None,
+            Err(_) => {}
+        }
+    }
+    let proof = rdna::reenc::HostImageTableProof { resources: is_image, writable_resources: written, ps_system_sgprs: 1 };
+    rdna::reenc::graphics_descriptor_class(&plan.plan, snap, Some(&proof)).ok().map(|class| (true, class))
 }
 
 fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
