@@ -412,6 +412,23 @@ unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64
     0
 }
 
+/// Writes all of `bytes` at `offset` through `write` (a positioned write that may take fewer
+/// bytes than it is given), going on from where each write stopped; a write that takes nothing
+/// is an error, naming how much was written (a short write taken as a full one lost the rest of
+/// a save without a word: review of 2026-12-22).
+fn write_fully(bytes: &[u8], offset: u64, mut write: impl FnMut(&[u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < bytes.len() {
+        match write(&bytes[done..], offset + done as u64) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, format!("{done:#x} of {:#x} bytes written, then none", bytes.len()))),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{done:#x} of {:#x} bytes written: {e}", bytes.len()))),
+        }
+    }
+    Ok(done)
+}
+
 /// Writes `size` bytes of guest `buf` at `offset` of save data memory slot `slot`.
 unsafe fn memory_write(user: i32, slot: u32, buf: *const u8, size: u64, offset: i64) -> i32 {
     use crate::platform::files::FileExt;
@@ -425,8 +442,9 @@ unsafe fn memory_write(user: i32, slot: u32, buf: *const u8, size: u64, offset: 
         }
     };
     let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
-    if let Err(e) = crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(unsafe { std::slice::from_raw_parts(buf, size as usize) }, offset as u64)) {
-        crate::warn!("save data memory write (user {user} slot {slot}, {size:#x} at {offset:#x}) to {} failed: {e:?}", path.display());
+    let bytes = unsafe { std::slice::from_raw_parts(buf, size as usize) };
+    if let Err(e) = crate::mem::kernel_io(&what, buf as u64, size, false, || write_fully(bytes, offset as u64, |b, at| f.seek_write(b, at))) {
+        crate::warn!("save data memory write (user {user} slot {slot}, {size:#x} at {offset:#x}) to {} failed: {e}", path.display());
         return ERR_INTERNAL;
     }
     note_memory_write(user, slot, size, offset);
@@ -1427,6 +1445,31 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    /// A write that takes part of what it is given is continued where it stopped; one that
+    /// takes nothing fails with the count written.
+    #[test]
+    fn save_data_memory_short_writes_continue() {
+        let mut file = vec![0u8; 16];
+        let data: Vec<u8> = (1..=10).collect();
+        // (At most 3 bytes a write.)
+        let n = write_fully(&data, 4, |b, at| {
+            let k = b.len().min(3);
+            file[at as usize..at as usize + k].copy_from_slice(&b[..k]);
+            Ok(k)
+        })
+        .unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(&file[4..14], &data[..]);
+        let mut calls = 0;
+        let e = write_fully(&data, 0, |b, _| {
+            calls += 1;
+            Ok(if calls == 1 { b.len().min(4) } else { 0 })
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WriteZero);
+        assert!(e.to_string().contains("0x4 of 0xa"), "{e}");
     }
 
     /// Set2's descriptors: a descriptor with a count of 0 is one (Astro Bot), a count without
