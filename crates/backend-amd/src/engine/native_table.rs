@@ -143,6 +143,11 @@ impl Spans {
     }
 }
 
+/// The keys of `ranges` that overlap `[start, end)`.
+pub(crate) fn overlapping(ranges: impl Iterator<Item = (u64, std::ops::Range<u64>)>, start: u64, end: u64) -> Vec<u64> {
+    ranges.filter(|(_, r)| r.start < end && start < r.end).map(|(k, _)| k).collect()
+}
+
 /// `write` over `guest`, with the bytes `keep` as they were before it.
 pub(crate) fn write_back_around(guest: &mut [u8], keep: std::ops::Range<usize>, write: impl FnOnce(&mut [u8])) {
     let saved = guest[keep.clone()].to_vec();
@@ -176,6 +181,15 @@ mod spans_tests {
             assert!(s.overlaps(a, b) && s.overlaps(b - 1, b) && s.overlaps(a, a + 1));
         }
         assert!(s.0.windows(2).all(|w| w[0].1 < w[1].0));
+    }
+
+    #[test]
+    fn a_read_takes_every_dirty_shadow_it_touches() {
+        let dirty = [(0x1000u64, 0x1000..0x3000), (0x8000, 0x8000..0x9000), (0x3000, 0x3000..0x4000)];
+        // A subrange inside one shadow, a range across two, a range touching none.
+        assert_eq!(super::overlapping(dirty.iter().cloned(), 0x2000, 0x2004), vec![0x1000]);
+        assert_eq!(super::overlapping(dirty.iter().cloned(), 0x2ffc, 0x3004), vec![0x1000, 0x3000]);
+        assert!(super::overlapping(dirty.iter().cloned(), 0x4000, 0x8000).is_empty());
     }
 
     #[test]
@@ -472,6 +486,27 @@ impl NativeBackend {
         }
     }
 
+    /// The front end (or the host) reads `[start, end)` next: dirty shadows over it go back to
+    /// the guest's bytes first (ARCH 00:05, R2 00:06 (b)). Lists still running are
+    /// `pending_writer`'s; completed ones are retired here first.
+    pub(super) fn table_make_current(&self, start: u64, end: u64) {
+        {
+            let t = self.table.lock().unwrap();
+            if t.dirty.is_empty() && t.retiring.is_empty() {
+                return;
+            }
+        }
+        self.table_retire();
+        let hit: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            let bases = overlapping(t.dirty.iter().map(|(b, d)| (*b, d.guest_range())), start, end);
+            bases.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
+        };
+        for image in hit {
+            self.write_back(&image, "read by the front end or host");
+        }
+    }
+
     /// Retile a written shadow into the guest's bytes.
     fn write_back(&self, image: &NativeImage, why: &str) {
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
@@ -643,8 +678,13 @@ impl NativeBackend {
             // (A failed submission's work may still run: never free what it may use.)
             None => std::mem::forget(keeps),
         }
-        let retiring = std::mem::take(&mut t.retiring);
         drop(t);
+        self.table_retire();
+    }
+
+    /// Lists that completed: their written shadows become dirty (written back lazily).
+    fn table_retire(&self) {
+        let retiring = std::mem::take(&mut self.table.lock().unwrap().retiring);
         let mut left = Vec::with_capacity(retiring.len());
         for (ticket, keeps) in retiring {
             if !self.queues.done(ticket) {

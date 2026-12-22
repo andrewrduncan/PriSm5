@@ -1376,7 +1376,9 @@ impl Backend for NativeBackend {
         (!set.tickets().is_empty()).then_some(set)
     }
 
-    fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {}
+    fn make_current(&self, _q: QueueId, range: GuestRange, _commands: bool) {
+        self.table_make_current(range.start, range.start.saturating_add(range.size));
+    }
 
     fn done(&self, t: Ticket) -> bool {
         t.seq == 0 || self.ticket(t).map_or(true, |t| self.queues.done(t))

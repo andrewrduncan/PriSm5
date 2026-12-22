@@ -857,6 +857,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          return (unsigned)regs.used_s.size();
       };
       unsigned limit = regs.used_s.size();
+      int lane_pointer = -1;
       bool has_interp = std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_",0)==0; });
       unsigned descriptor = unused(8, 4);
       unsigned pointer = descriptor == limit ? limit : unused(2, 2);
@@ -868,7 +869,11 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          regs = graphics_registers(code, compute_image_table ? host_user + (unsigned)system_count : std::max(32u, host_user + (unsigned)system_count));
          descriptor = limit;
          pointer = unused_top(2, 2);
-         if (pointer == limit) die("host image table requires unused scalar pointer registers");
+         // No pair is free anywhere (compute): the pointer waits in lanes 0 and 1 of an unused
+         // VGPR, and each MIMG reads it into its own dead descriptor octet first.
+         if (pointer == limit && compute_image_table && !has_interp && regs.highest_v <= 255)
+            lane_pointer = regs.highest_v;
+         else if (pointer == limit) die("host image table requires unused scalar pointer registers");
          if (has_interp) {
             interp_save = unused_top(2, 2);
             if (interp_save == limit) die("host image table requires unused interpolation save registers");
@@ -876,9 +881,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       }
       auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
       auto range = [](unsigned s, unsigned count) { return "s[" + std::to_string(s) + ":" + std::to_string(s+count-1) + "]"; };
-      std::string table = range(pointer, 2);
+      std::string table = lane_pointer >= 0 ? std::string() : range(pointer, 2);
+      std::string lane_v = "v" + std::to_string(lane_pointer);
       std::vector<Line> lowered;
-      lowered.push_back(Line{{}, "s_mov_b64", {table, range(slot,2)}, {}});
+      if (lane_pointer >= 0) {
+         lowered.push_back(Line{{}, "v_writelane_b32", {lane_v, sgpr(slot), "0"}, {}});
+         lowered.push_back(Line{{}, "v_writelane_b32", {lane_v, sgpr(slot + 1), "1"}, {}});
+      } else {
+         lowered.push_back(Line{{}, "s_mov_b64", {table, range(slot,2)}, {}});
+      }
       for (unsigned i = 0; i < (unsigned)system_count; ++i)
          lowered.push_back(Line{{}, "s_mov_b32", {sgpr((unsigned)guest_user+i), sgpr(host_user+i)}, {}});
       unsigned loads = 0;
@@ -910,8 +921,16 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                if (local == limit) die("host image table has no dead scalar descriptor octet");
             }
             std::string resource = range(local, 8);
-            lowered.push_back(Line{std::move(line.labels), "s_load_dwordx8", {resource, table, std::to_string(offset)}, {}});
-            line.labels.clear();
+            if (lane_pointer >= 0) {
+               // (The octet's first pair takes the pointer; the load then overwrites it.)
+               lowered.push_back(Line{std::move(line.labels), "v_readlane_b32", {sgpr(local), lane_v, "0"}, {}});
+               line.labels.clear();
+               lowered.push_back(Line{{}, "v_readlane_b32", {sgpr(local + 1), lane_v, "1"}, {}});
+               lowered.push_back(Line{{}, "s_load_dwordx8", {resource, range(local, 2), std::to_string(offset)}, {}});
+            } else {
+               lowered.push_back(Line{std::move(line.labels), "s_load_dwordx8", {resource, table, std::to_string(offset)}, {}});
+               line.labels.clear();
+            }
             line.ops[2] = resource;
             ++loads;
          }
