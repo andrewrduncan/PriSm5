@@ -480,14 +480,24 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             // The guest VOP2 add writes the complete dword; the host
             // spelling is v_add_nc_u32. Extensions were refused above.
             || i.enc == Enc::Vop2 && name == "v_add_u32"
-            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
+            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_mul_lo_u32"
                 | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
-        let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
+        // Ordinary dword loads define their destination tuple. Keep
+        // partial-width and fault-status returns out of this proof.
+        let global = i.enc == Enc::Global && crate::bits(i.w1, 23, 1) == 0
+            && matches!(name, "global_load_dword" | "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4");
+        let definite_write = full_valu_write || global || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
             && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
                 | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
             && crate::bits(i.w1, 23, 1) == 0;
         for v in 0..9 {
-            let (read, write) = crate::wavered::vgpr_rw(i, v);
+            // Disabled export components often encode v0 as padding.
+            // Compressed exports keep the conservative packed-source check.
+            let (read, write) = if i.enc == Enc::Exp && !i.exp_compr() {
+                ((0..4).any(|k| i.exp_en() & (1 << k) != 0 && i.exp_src(k) == v), false)
+            } else {
+                crate::wavered::vgpr_rw(i, v)
+            };
             if read && facts.defined & (1 << v) == 0 {
                 return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
             }
@@ -1135,6 +1145,34 @@ mod tests {
             a.end();
             let body = crate::decode_words(&a.words()).unwrap();
             assert_eq!(prove_gfx12_passthrough_body(&body, Gfx12InstanceInput::Unused).is_ok(), !clobber);
+        }
+    }
+
+    #[test]
+    fn gfx12_vertex_export_reads_only_enabled_uncompressed_sources() {
+        use crate::asm::{Asm, Src::{I, V}};
+        let check = |mask: u32, source| {
+            let mut a = Asm::new();
+            a.vop3("v_mul_lo_u32", 3, &[I(3), V(5)], Default::default());
+            a.raw(&[0xf800_0200 | mask, source]); // exp param0
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(1, 3).unwrap();
+        assert!(check(3, 3).unwrap_err().0.contains("entry v0"));
+        assert!(check(1, 4).unwrap_err().0.contains("entry v4"));
+    }
+
+    #[test]
+    fn gfx12_vertex_global_load_defines_only_its_tuple() {
+        use crate::asm::{Asm, Src::V};
+        for v in [0, 1, 2, 3] {
+            let mut a = Asm::new();
+            a.raw(&[0xdc3c_8000, 0x0022_0005]); // global_load_dwordx3 v[0:2], v5, s[34:35]
+            a.vop1("v_mov_b32", 9, V(v));
+            a.end();
+            let code = crate::decode_words(&a.words()).unwrap();
+            assert_eq!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_ok(), v < 3);
         }
     }
 
