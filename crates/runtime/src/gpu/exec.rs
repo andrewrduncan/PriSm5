@@ -1139,6 +1139,47 @@ pub(crate) struct QuietTicket {
     seq: Option<u64>,
 }
 
+thread_local! {
+    /// The `open_gen` of the executor recording on this thread (`copy_pushed`).
+    static OPEN_GEN_HERE: std::cell::RefCell<Option<std::sync::Arc<AtomicU64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The executor recording on this thread, for `copy_pushed` later (None: none has recorded here).
+pub(crate) fn recording_here() -> Option<std::sync::Arc<AtomicU64>> {
+    OPEN_GEN_HERE.with(|c| c.borrow().clone())
+}
+
+/// Whether work recorded on another executor (`rec`, from `recording_here` there) when `t` was
+/// taken is ordered before what this thread records from now on, without waiting for it to
+/// finish: that executor's batch holding it was queued (its `open_gen` moved past `t`: queued
+/// batches take their sequence, and are submitted, in order), every batch goes to the one
+/// queue (no compute queue), and each batch begins with a barrier after all earlier work
+/// (`tune skip_barriers` 64 clear). This thread's open batch is queued later, so it follows.
+pub(crate) fn copy_pushed(t: &QuietTicket, rec: Option<&std::sync::Arc<AtomicU64>>) -> bool {
+    pushed_past(t.generation, rec.map(|g| g.load(Ordering::SeqCst)), hal::timelines().compute.is_some(), super::tune::skip_barriers() & 64 != 0)
+}
+
+fn pushed_past(ticket: u64, open: Option<u64>, compute_queue: bool, no_lead_barrier: bool) -> bool {
+    !compute_queue && !no_lead_barrier && open.is_some_and(|g| g >= ticket)
+}
+
+#[cfg(test)]
+mod copy_pushed_tests {
+    use super::pushed_past;
+    #[test]
+    fn queued_on_one_queue_only() {
+        // Still recording the batch that holds the copy (opened before the ticket).
+        assert!(!pushed_past(10, Some(7), false, false));
+        // Queued and not recording (MAX), or recording a later batch.
+        assert!(pushed_past(10, Some(u64::MAX), false, false));
+        assert!(pushed_past(10, Some(12), false, false));
+        // Another queue, no leading barrier, or no executor known: wait for it as before.
+        assert!(!pushed_past(10, Some(u64::MAX), true, false));
+        assert!(!pushed_past(10, Some(u64::MAX), false, true));
+        assert!(!pushed_past(10, None, false, false));
+    }
+}
+
 pub(crate) fn quiet_ticket() -> QuietTicket {
     QuietTicket { generation: SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1, seq: None }
 }
@@ -17820,6 +17861,12 @@ impl Exec {
         if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
             self.open_gen.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
         }
+        OPEN_GEN_HERE.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, &self.open_gen)) {
+                *c = Some(self.open_gen.clone());
+            }
+        });
         if self.past && !self.past_grow && self.slots.get(self.cur).is_some_and(|s| s.seq == PENDING) {
             // Recording past a run: a slot holding one of its held batches
             // came round again.
