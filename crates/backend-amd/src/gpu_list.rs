@@ -195,6 +195,46 @@ pub fn translate(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<(GuestDispatc
     }).collect()
 }
 
+/// Dwords of one host record (`host_list`): every record the same length, so that a GPU pass
+/// can write record `n` at `n * HOST_RECORD` while it parses.
+pub const HOST_RECORD: usize = 66;
+
+/// The host (gfx12 graphics ring) list for translated dispatches: per dispatch the full compute
+/// state and an indirect dispatch at `args_base` (the guest's dispatch-indirect base) plus its
+/// offset, as `pm4::Ib::dispatch_indirect` emits it; all sixteen user-data registers, so that
+/// records are equal in length. The GPU pass writes exactly these words.
+pub fn host_list(dispatches: &[(GuestDispatch, HostProgram)], args_base: u64) -> Vec<u32> {
+    let mut ib = crate::pm4::Ib::new(true);
+    for (d, host) in dispatches {
+        let start = ib.w.len();
+        let dispatch = crate::pm4::Dispatch {
+            code_va: host.va, rsrc1: host.rsrc1, rsrc2: host.rsrc2, rsrc3: 0, threads: d.threads,
+            groups: [0; 3], tmpring: 0, user: d.user.to_vec(), initiator: d.initiator,
+        };
+        ib.dispatch_indirect(&dispatch, args_base.wrapping_add(u64::from(d.args_offset)), false);
+        debug_assert_eq!(ib.w.len() - start, HOST_RECORD);
+    }
+    ib.w
+}
+
+/// The host list padded to `capacity` dwords (the IB size fixed at submit) with one NOP over the
+/// rest; None when the records do not fit (the list then refuses).
+pub fn host_list_padded(dispatches: &[(GuestDispatch, HostProgram)], args_base: u64, capacity: usize) -> Option<Vec<u32>> {
+    let mut words = host_list(dispatches, args_base);
+    let rest = capacity.checked_sub(words.len())?;
+    match rest {
+        0 => {}
+        // (A NOP's body is at most 0x3fff + 1 dwords; one-dword NOPs for a single dword.)
+        1 => words.push(0xffff_1000),
+        n if n - 2 < 0x4000 => {
+            words.push(3 << 30 | ((n as u32 - 2) << 16) | 0x10 << 8);
+            words.resize(capacity, 0);
+        }
+        _ => return None,
+    }
+    Some(words)
+}
+
 /// The words of the dumped list at `DS_GPU_LIST_DUMP` (a file of little-endian dwords), when set.
 #[cfg(test)]
 fn dumped() -> Option<Vec<u32>> {
@@ -303,6 +343,31 @@ mod tests {
         known[4] = Some(0x77);
         let out = with(known).unwrap();
         assert_eq!(out[1].0.user[4], 0x77);
+    }
+
+    /// The host list: one fixed-length record per dispatch, holding the placed program, the
+    /// guest's user data and thread counts, the args address and the initiator.
+    #[test]
+    fn each_dispatch_becomes_a_host_record_of_fixed_length() {
+        let out = translate_with(&list(5), &|_, _| true, &placed).unwrap();
+        let words = host_list(&out, 0x20_0000_0000);
+        assert_eq!(words.len(), 5 * HOST_RECORD);
+        let r3 = &words[3 * HOST_RECORD..4 * HOST_RECORD];
+        // The program, as SET_SH_REG COMPUTE_PGM_LO/HI.
+        assert!(r3.windows(2).any(|w| w == [0x8000_0000u32 >> 8, 0]));
+        // The args address (record 3: offset 48) and the initiator at the end.
+        let args = 0x20_0000_0000u64 + 48;
+        assert!(r3.windows(2).any(|w| w == [args as u32, (args >> 32) as u32]));
+        assert_eq!(r3[HOST_RECORD - 1], 0x8041 | 4);
+        // Records differ only where the guest's do.
+        let r2 = &words[2 * HOST_RECORD..3 * HOST_RECORD];
+        assert!(r2.iter().zip(r3).filter(|(a, b)| a != b).count() <= 4);
+        // Padded to the IB's size with one NOP, or refused when the records do not fit.
+        let padded = host_list_padded(&out, 0x20_0000_0000, 8 * HOST_RECORD).unwrap();
+        assert_eq!(padded.len(), 8 * HOST_RECORD);
+        assert_eq!(padded[5 * HOST_RECORD] >> 16 & 0x3fff, (3 * HOST_RECORD - 2) as u32);
+        assert_eq!(host_list_padded(&out, 0, 5 * HOST_RECORD + 1).unwrap()[5 * HOST_RECORD], 0xffff_1000);
+        assert_eq!(host_list_padded(&out, 0, 4 * HOST_RECORD), None);
     }
 
     #[test]
