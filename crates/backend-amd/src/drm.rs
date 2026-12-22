@@ -200,6 +200,7 @@ syms!("libdrm_amdgpu.so.1", Amdgpu {
     amdgpu_create_bo_from_user_mem: fn(Dev, *mut c_void, u64, *mut Bo) -> c_int;
     amdgpu_query_info: fn(Dev, u32, u32, *mut c_void) -> c_int;
     amdgpu_query_hw_ip_info: fn(Dev, u32, u32, *mut HwIpInfo) -> c_int;
+    amdgpu_read_mm_registers: fn(Dev, u32, u32, u32, u32, *mut u32) -> c_int;
     amdgpu_cs_ctx_create2: fn(Dev, u32, *mut Ctx) -> c_int;
     amdgpu_cs_ctx_free: fn(Ctx) -> c_int;
     amdgpu_cs_query_reset_state2: fn(Ctx, *mut u64) -> c_int;

@@ -5,9 +5,11 @@ mod gfx11;
 pub mod metadata;
 mod residency;
 pub use residency::NativeImagePool;
+pub use surface::{Equation, Gfx11Swizzle};
 pub mod sampler;
 mod surface;
 mod surface_patterns;
+mod surface_patterns_gfx11;
 
 use crate::device::{Device, GfxLevel};
 use crate::program::graphics::{HostImage2d, HostImageFormat, host_image_2d_descriptor};
@@ -57,17 +59,30 @@ pub struct GuestSurface {
     layout: GuestLayout,
     range: Range<u64>,
     element_bytes: usize,
+    /// The XOR swizzle mode whose host equation the bytes follow (`plan_with`'s `host`), if any.
+    host_mode: Option<u32>,
 }
 
 impl GuestSurface {
     /// XOR modes require an explicit guest pipe count and an aligned base.
     pub fn plan(texture: GuestTexture, guest_pipes_log2: Option<u32>) -> Result<Self, &'static str> {
+        Self::plan_with(texture, guest_pipes_log2, None)
+    }
+
+    /// `plan`, or with `host`: the bytes follow the host's own GFX11 equation (a 2D, single-mip,
+    /// XOR-mode surface a native view wrote: `rdna::reenc::host_tiled`).
+    pub fn plan_with(texture: GuestTexture, guest_pipes_log2: Option<u32>, host: Option<surface::Gfx11Swizzle>) -> Result<Self, &'static str> {
         let [_, _, _, w3, w4, w5, w6, w7] = texture.words;
         let sw = (w3 >> 20) & 31;
         let pipes = match (surface::is_xor(sw), guest_pipes_log2) {
             (true, Some(value @ 0..=6)) => value,
+            (true, _) if host.is_some() => 0,
             (true, _) => return Err("image guest pipe topology"),
             (false, _) => 0,
+        };
+        let equation = match host {
+            Some(host) if surface::is_xor(sw) => surface::Equation::Gfx11(host),
+            _ => surface::Equation::Guest(pipes),
         };
         if texture.is_compressed() || w5 & 0xff00_000f != 0 || w6 & 0xff30_7fff != 0 || w7 != 0 {
             return Err("image sparse or auxiliary data");
@@ -85,6 +100,7 @@ impl GuestSurface {
         let ((width, height), depth, first_layer) = (texture.dimensions(), (w4 & 8191) + 1, (w4 >> 16) & 8191);
         let kind = w3 >> 28;
         let (layout, bytes, align) = match kind {
+            10 if matches!(equation, surface::Equation::Gfx11(_)) => return Err("image host-tiled volume"),
             10 if first_layer == 0 && (!format.block || levels == 1) => {
                 let volume = surface::layout_3d_of(sw, elem, width, height, depth, levels, format.block, pipes)
                     .ok_or("image volume layout")?;
@@ -97,7 +113,7 @@ impl GuestSurface {
                 if first_layer >= layers || (kind == 11 && layers % 6 != 0) {
                     return Err("image layer range");
                 }
-                let planes = surface::layout(sw, elem, width, height, levels, format.block, pipes)
+                let planes = surface::layout_in(sw, elem, width, height, levels, format.block, equation)
                     .ok_or("image plane layout")?;
                 let (bytes, align) = (planes.size(layers), 1 << planes.block_log2);
                 (GuestLayout::Planes(planes, layers), bytes, align)
@@ -109,7 +125,13 @@ impl GuestSurface {
         if base == 0 || base % align != 0 || bytes == 0 {
             return Err("image guest base or tile XOR");
         }
-        Ok(Self { layout, range: base..end, element_bytes })
+        let host_mode = matches!(equation, surface::Equation::Gfx11(_)).then_some(sw);
+        Ok(Self { layout, range: base..end, element_bytes, host_mode })
+    }
+
+    /// The swizzle mode when the bytes are in the host's own equation (`plan_with`).
+    pub fn host_mode(&self) -> Option<u32> {
+        self.host_mode
     }
 
     pub fn range(&self) -> Range<u64> {
@@ -268,6 +290,12 @@ pub struct LinearImagePlan {
 
 impl LinearImagePlan {
     pub fn new(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>) -> Result<Self, &'static str> {
+        Self::new_with(gfx, texture, guest_pipes_log2, None)
+    }
+
+    /// `new` over guest bytes in the host's own GFX11 equation when `host` is given
+    /// (`GuestSurface::plan_with`): upload detiles and write-back retiles with it.
+    pub fn new_with(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>, host: Option<surface::Gfx11Swizzle>) -> Result<Self, &'static str> {
         let [_, w1, _, w3, w4, w5, ..] = texture.words;
         let kind = w3 >> 28;
         let levels = ((w5 >> 4) & 15) + 1;
@@ -285,7 +313,7 @@ impl LinearImagePlan {
             Some(bc) => bc.host_format(texture.format()),
             None => host_format(texture.format()).ok_or("native linear format")?,
         };
-        let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
+        let guest = GuestSurface::plan_with(texture, guest_pipes_log2, host)?;
         let (width, height) = texture.dimensions();
         let host_element = bc.map_or(guest.element_bytes, Bc::texel_bytes);
         let element_log2 = host_element.trailing_zeros();
@@ -306,6 +334,11 @@ impl LinearImagePlan {
 
     pub fn guest_range(&self) -> Range<u64> {
         self.guest.range()
+    }
+
+    /// See [`GuestSurface::host_mode`].
+    pub fn host_mode(&self) -> Option<u32> {
+        self.guest.host_mode()
     }
 
     pub fn size(&self) -> u64 {
@@ -587,6 +620,11 @@ impl NativeImage {
         self.plan.guest_range()
     }
 
+    /// See [`GuestSurface::host_mode`].
+    pub fn host_mode(&self) -> Option<u32> {
+        self.plan.host_mode()
+    }
+
     pub fn allocation_size(&self) -> u64 {
         self.buffer.size
     }
@@ -709,6 +747,42 @@ mod tests {
         let offset = (plan.layout.slice_size + mip.offset) as usize;
         assert_eq!(&host[offset..offset + 96], &[42; 96]);
         assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
+    }
+
+    /// The evo's (gfx1151, GB_ADDR_CONFIG 0x343) own 64KB_R_X layout of a 512x256 RGBA8 image,
+    /// as RADV wrote it with the gfx11 64KB_R_X modifier (tests/gpu.rs host_64kb_r_x_equation's
+    /// raw dump: an XOR-linear map; these are its byte offsets per coordinate bit). The host
+    /// plan reproduces every texel; no guest (gfx10) pipe count reproduces it.
+    #[test]
+    fn host_gfx11_plan_matches_the_evo_64kb_r_x_layout() {
+        let xs = [0x4, 0x10, 0x40, 0x800, 0x200, 0x8000, 0x2400, 0x14100, 0x20000u64];
+        let ys = [0x8, 0x20, 0x80, 0x1000, 0x300, 0x400, 0xc000, 0x42100u64];
+        let expect = |x: u32, y: u32| (0..9).filter(|k| x >> k & 1 != 0).fold(0, |a, k| a ^ xs[k])
+            ^ (0..8).filter(|k| y >> k & 1 != 0).fold(0, |a, k| a ^ ys[k]);
+        let (w, h) = (512u32, 256u32);
+        let words = [0x0400_0000, (60 << 20) | ((w - 1) << 30), ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (27 << 20) | 0xfac, 0, 0, 0, 0];
+        let host = Gfx11Swizzle::from_gb_addr_config(0x343).unwrap();
+        assert_eq!(host, Gfx11Swizzle { pipes_log2: 3, pkrs_log2: 3 });
+        let linear: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8])).collect();
+        let tiled_by = |host: Option<Gfx11Swizzle>, pipes: Option<u32>| {
+            let surface = GuestSurface::plan_with(GuestTexture::decode(words), pipes, host).unwrap();
+            let mut tiled = vec![0u8; (surface.range.end - surface.range.start) as usize];
+            surface.retile_plane(&linear, (w * 4) as usize, 0, 0, &mut tiled).unwrap();
+            tiled
+        };
+        let exact = |tiled: &[u8]| (0..h).all(|y| (0..w).all(|x| {
+            let at = expect(x, y) as usize;
+            tiled[at..at + 4] == [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8]
+        }));
+        assert!(exact(&tiled_by(Some(host), None)));
+        assert!(exact(&tiled_by(Some(host), Some(4))), "the host equation wins over a guest pipe count");
+        assert!((0..=5).all(|pipes| !exact(&tiled_by(None, Some(pipes)))));
+        // Unknown topologies and modes refuse.
+        assert!(Gfx11Swizzle::from_gb_addr_config(0x003).is_none(), "8 pipes, 1 packer: no addrlib row");
+        assert!(Gfx11Swizzle::from_gb_addr_config(0x007).is_none());
+        let mut multi = words;
+        multi[5] = 1 << 4;
+        assert!(GuestSurface::plan_with(GuestTexture::decode(multi), None, Some(host)).is_err());
     }
 
     #[test]

@@ -2237,3 +2237,136 @@ impl Drop for Optimal8917Colour<'_> {
         }
     }
 }
+
+/// The host's own 64KB_R_X equation (gfx1151 shadows of host-rendered targets): RADV fills a
+/// 512x256 RGBA8 image with an explicit gfx11 64KB_R_X modifier from a linear pattern (each texel
+/// its own x, y); its raw memory, mapped, is detiled with the guest's (gfx10) tables at every pipe
+/// count (none matches: reported) and with the host's own GFX11 equation from the device's
+/// GB_ADDR_CONFIG, which must give every texel back: how a shadow of a host-rendered surface is
+/// read (native_table `shadow`, `reenc::host_tiled`).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn host_64kb_r_x_equation() {
+    use ash::{ext, khr};
+    use backend_amd::native_images::{GuestSurface, GuestTexture};
+    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::image_drm_format_modifier::NAME]);
+    let (vkd, inst) = (&radv.device, &radv.instance);
+    let fmt = vk::Format::R8G8B8A8_UINT;
+    let (w, h) = (512u32, 256u32);
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+    unsafe { inst.get_physical_device_format_properties2(radv.pd, fmt, &mut vk::FormatProperties2::default().push_next(&mut list)) };
+    let mut props = vec![vk::DrmFormatModifierPropertiesEXT::default(); list.drm_format_modifier_count as usize];
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut props);
+    unsafe { inst.get_physical_device_format_properties2(radv.pd, fmt, &mut vk::FormatProperties2::default().push_next(&mut list)) };
+    let m = props.iter().map(|p| p.drm_format_modifier)
+        .find(|&m| m >> 56 == 2 && m & 0xff == 4 && (m >> 8) & 0x1f == 27 && (m >> 13) & 1 == 0)
+        .expect("no 64KB_R_X non-DCC gfx11 modifier");
+    // (GFX10+ modifiers: PIPE_XOR_BITS at bits 21..23, PACKERS at 27..29.)
+    eprintln!("modifier {m:#x}: pipe xor bits {}, packers {}", (m >> 21) & 7, (m >> 27) & 7);
+    let mods1 = [m];
+    let mut mod_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods1);
+    let image = unsafe {
+        vkd.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(fmt)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 }).mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST).push_next(&mut mod_list), None)
+    }.expect("modifier image");
+    let req = unsafe { vkd.get_image_memory_requirements(image) };
+    let mp = unsafe { inst.get_physical_device_memory_properties(radv.pd) };
+    let host_visible = |i: u32| mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    let mem_type = (0..mp.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && host_visible(i)).expect("host-visible memory for the image");
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type).push_next(&mut dedicated), None) }.unwrap();
+    unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
+    let layout = unsafe { vkd.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT, mip_level: 0, array_layer: 0 }) };
+    // The linear pattern: texel (x, y) = x lo, x hi, y lo, y hi.
+    let linear: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8])).collect();
+    let size = linear.len() as u64;
+    let buffer = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC), None) }.unwrap();
+    let breq = unsafe { vkd.get_buffer_memory_requirements(buffer) };
+    let btype = (0..mp.memory_type_count).find(|&i| breq.memory_type_bits & (1 << i) != 0 && host_visible(i)).unwrap();
+    let bmem = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(breq.size).memory_type_index(btype), None) }.unwrap();
+    unsafe {
+        vkd.bind_buffer_memory(buffer, bmem, 0).unwrap();
+        let p = vkd.map_memory(bmem, 0, size, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+        std::ptr::copy_nonoverlapping(linear.as_ptr(), p, linear.len());
+        vkd.unmap_memory(bmem);
+    }
+    let pool = unsafe { vkd.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(0), None) }.unwrap();
+    let vq = unsafe { vkd.get_device_queue(0, 0) };
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    unsafe {
+        let cb = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        vkd.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+        let to_dst = vk::ImageMemoryBarrier::default().image(image).subresource_range(range)
+            .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        vkd.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+        let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        vkd.cmd_copy_buffer_to_image(cb, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        // (GENERAL: the copy's writes reach memory for the host read below.)
+        let to_general = vk::ImageMemoryBarrier::default().image(image).subresource_range(range)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::GENERAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        vkd.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[], &[to_general]);
+        vkd.end_command_buffer(cb).unwrap();
+        let cbs = [cb];
+        vkd.queue_submit(vq, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).unwrap();
+        vkd.queue_wait_idle(vq).unwrap();
+    }
+    let raw: Vec<u8> = unsafe {
+        let p = vkd.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()).unwrap() as *const u8;
+        let v = std::slice::from_raw_parts(p.add(layout.offset as usize), (req.size - layout.offset) as usize).to_vec();
+        vkd.unmap_memory(memory);
+        v
+    };
+    if let Ok(path) = std::env::var("DS_TEST_RAW_OUT") {
+        std::fs::write(path, &raw).unwrap();
+    }
+    // Guest-encoded T#: RGBA8_UINT (60), 2D, SW 27.
+    let words = [0x0400_0000, (60 << 20) | ((w - 1) << 30), ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (27 << 20) | 0xfac, 0, 0, 0, 0];
+    let mut results = Vec::new();
+    for pipes_log2 in 0..=5 {
+        let surface = match GuestSurface::plan(GuestTexture::decode(words), Some(pipes_log2)) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("pipes 2^{pipes_log2}: plan: {e}"); continue }
+        };
+        let span = (surface.range().end - surface.range().start) as usize;
+        if raw.len() < span {
+            eprintln!("pipes 2^{pipes_log2}: span {span} > raw {}", raw.len());
+            continue;
+        }
+        let mut out = vec![0u8; linear.len()];
+        if let Err(e) = surface.detile_plane(&raw[..span], 0, 0, &mut out, (w * 4) as usize) {
+            eprintln!("pipes 2^{pipes_log2}: detile: {e}");
+            continue;
+        }
+        let wrong = out.chunks(4).zip(linear.chunks(4)).filter(|(a, b)| a != b).count();
+        eprintln!("pipes 2^{pipes_log2}: {wrong} of {} texels differ", w * h);
+        results.push((pipes_log2, wrong));
+    }
+    unsafe {
+        vkd.destroy_buffer(buffer, None);
+        vkd.free_memory(bmem, None);
+        vkd.destroy_image(image, None);
+        vkd.free_memory(memory, None);
+        vkd.destroy_command_pool(pool, None);
+    }
+    // The guest (gfx10) tables match at no pipe count; the host's own GFX11 equation, from the
+    // device's GB_ADDR_CONFIG, matches every texel.
+    let exact: Vec<u32> = results.iter().filter(|r| r.1 == 0).map(|r| r.0).collect();
+    eprintln!("guest tables exact at pipes_log2 {exact:?}");
+    let dev = Device::open(radv.minor).expect("shared device");
+    let gb = dev.info.gb_addr_config.expect("GB_ADDR_CONFIG readable");
+    let host = backend_amd::native_images::Gfx11Swizzle::from_gb_addr_config(gb).expect("tabulated host topology");
+    eprintln!("GB_ADDR_CONFIG {gb:#x}: {host:?}");
+    let surface = GuestSurface::plan_with(GuestTexture::decode(words), None, Some(host)).unwrap();
+    let span = (surface.range().end - surface.range().start) as usize;
+    let mut out = vec![0u8; linear.len()];
+    surface.detile_plane(&raw[..span], 0, 0, &mut out, (w * 4) as usize).unwrap();
+    let wrong = out.chunks(4).zip(linear.chunks(4)).filter(|(a, b)| a != b).count();
+    assert_eq!(wrong, 0, "host equation: {wrong} of {} texels differ", w * h);
+}

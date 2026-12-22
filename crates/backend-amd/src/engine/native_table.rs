@@ -7,7 +7,7 @@
 
 use super::host_images::HostComputeProgram;
 use super::*;
-use crate::native_images::{GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
+use crate::native_images::{Gfx11Swizzle, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
 use std::cell::RefCell;
 
 /// What a submitted list must keep alive until it retires.
@@ -566,6 +566,11 @@ impl NativeBackend {
         }
     }
 
+    /// The host's own GFX11 swizzle topology (GB_ADDR_CONFIG), when known.
+    pub(super) fn host_swizzle(&self) -> Option<Gfx11Swizzle> {
+        self.dev.info.gb_addr_config.and_then(Gfx11Swizzle::from_gb_addr_config)
+    }
+
     /// Retile a written shadow into the guest's bytes.
     fn write_back(&self, image: &NativeImage, why: &str) {
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
@@ -584,6 +589,11 @@ impl NativeBackend {
                 }
             }
         });
+        // The bytes now follow the equation the shadow retiled with.
+        reenc::unmark_host_tiled(range.start, range.end - range.start);
+        if let Some(sw) = image.host_mode() {
+            reenc::mark_host_tiled(range.start, sw);
+        }
         let mut t = self.table.lock().unwrap();
         t.stats[6] += 1;
         t.stats[7] += t0.elapsed().as_micros() as u64;
@@ -629,8 +639,18 @@ impl NativeBackend {
             plain[6] &= !0xfff0_0000;
             plain[7] = 0;
         }
+        // Bytes a native view wrote in an XOR mode follow the host's own equation, not the
+        // guest's (NATIVE 02:21, the evo 64KB_R_X fixture): detile and retile them with it. An
+        // unknown host topology refuses (R2 02:22). (GFX12 hosts: unchanged, own CB backing.)
+        let sw = (plain[3] >> 20) & 31;
+        let host_mode = (!self.gfx.is_gfx12() && (16..=27).contains(&sw) && reenc::host_tiled(texture.base(), sw)).then_some(sw);
+        let host_swizzle = match host_mode {
+            Some(_) => Some(self.host_swizzle().ok_or("shadow: host-tiled surface and an unknown host GB_ADDR_CONFIG")?),
+            None => None,
+        };
+        let known = known.filter(|(image, _)| image.host_mode() == host_mode);
         let t_plan = Instant::now();
-        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2));
+        let plan = LinearImagePlan::new_with(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2), host_swizzle);
         super::time("shadow: plan", t_plan.elapsed());
         let plan = plan.map_err(|e| {
             // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
