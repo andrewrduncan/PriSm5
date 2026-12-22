@@ -450,6 +450,22 @@ impl Spans {
 }
 
 /// The keys of `ranges` that overlap `[start, end)`.
+/// Which lists of `queues` (in submission order) retire now: on each queue, those before its
+/// first one not `done` (asked once each, in order); never a later one past an unfinished one.
+fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut(usize) -> bool) -> Vec<bool> {
+    let mut blocked: Vec<Q> = Vec::new();
+    queues.iter().enumerate().map(|(i, q)| {
+        if blocked.contains(q) {
+            return false;
+        }
+        let finished = done(i);
+        if !finished {
+            blocked.push(*q);
+        }
+        finished
+    }).collect()
+}
+
 /// The newest tier with a writer decides: this list's (`pending`), then running lists (last
 /// is newest), then the dirty shadow. A tier with two different writers is ambiguous: None.
 /// Running lists are ordered only on one queue (MEM 07:20): different writers in lists of
@@ -606,6 +622,25 @@ mod spans_tests {
 
     /// MEM/R2 07:16: the shadow a colour target renders into is the surface's latest writer,
     /// never any image at its base; two writers in the newest tier refuse.
+    /// CODEX 07:23: tickets 10 and 11 of one queue; 10 is not done when asked, then both
+    /// finish before 11 is asked. 11 must not retire ahead of 10 (its writer would turn dirty
+    /// while the older one is still a running list); another queue is not held back.
+    #[test]
+    fn a_queue_retires_its_lists_in_order() {
+        let mut asked = Vec::new();
+        let mut finished = [false, false, true];
+        let retire = super::retire_in_queue_order(&[0u8, 0, 1], |i| {
+            asked.push(i);
+            let r = finished[i];
+            finished = [true; 3]; // 10 and 11 finish right after the first ask
+            r
+        });
+        assert_eq!(retire, vec![false, false, true]);
+        assert_eq!(asked, vec![0, 2], "11 is not asked past an unfinished 10");
+        assert_eq!(super::retire_in_queue_order(&[0u8, 0, 0], |_| true), vec![true; 3]);
+        assert_eq!(super::retire_in_queue_order(&[0u8, 1, 0], |i| i != 1), vec![true, false, true]);
+    }
+
     #[test]
     fn a_colour_target_takes_the_latest_writer_or_none() {
         use std::sync::Arc;
@@ -2171,8 +2206,13 @@ impl NativeBackend {
             }
             let retiring = std::mem::take(&mut t.retiring);
             let mut displaced = Vec::new();
-            for (ticket, keeps) in retiring {
-                if !self.queues.done(ticket) {
+            // (CODEX 07:23: completion is asked per ticket while it advances; a later list
+            // of a queue that finished between two asks must not turn dirty before an earlier
+            // one still waiting, or the older writer looks newest. Each queue retires in order.)
+            let queues: Vec<sync::QueueId> = retiring.iter().map(|(ticket, _)| ticket.queue).collect();
+            let retire = retire_in_queue_order(&queues, |i| self.queues.done(retiring[i].0));
+            for ((ticket, keeps), retire) in retiring.into_iter().zip(retire) {
+                if !retire {
                     t.retiring.push((ticket, keeps));
                     continue;
                 }
