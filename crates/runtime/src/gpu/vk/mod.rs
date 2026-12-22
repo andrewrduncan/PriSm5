@@ -117,7 +117,7 @@ pub struct Ctx {
     pub subgroup32: vk::ShaderStageFlags,
     /// Pixel programs that ask for subgroups holding their whole wave (wave64 lane reads,
     /// `rdna::translate::asks_wave_subgroups`) get subgroups of 64 lanes: the device lets a
-    /// fragment stage be given that size (AMD RDNA3 and 4). `DS_WAVE_SUBGROUPS=0`: 32 as others.
+    /// fragment stage be given that size (AMD RDNA3 and 4).
     pub wave64_fragment: bool,
     /// Compute modules that ask for subgroups holding their whole wave (a single wave64 left
     /// out of lockstep, `rdna::translate::Spec::wave_sg64`) get subgroups of 64 lanes: the
@@ -1027,7 +1027,7 @@ fn init_inner() -> Result<(), String> {
             let allowed = if gpu_compat().is_some() { p13.required_subgroup_size_stages & vk::ShaderStageFlags::COMPUTE } else { p13.required_subgroup_size_stages };
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
             // (Fragment stages already given a size, so the feature is on.)
-            let wave64 = stages.contains(vk::ShaderStageFlags::FRAGMENT) && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() != Some("0");
+            let wave64 = stages.contains(vk::ShaderStageFlags::FRAGMENT) && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64;
             // (Compute in subgroups of 64: the lanes a block runs together must be the wave's
             // EXEC, so only with maximal reconvergence; the reductions need arithmetic.)
             let arith = p11.subgroup_supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE)
