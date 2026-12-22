@@ -403,7 +403,9 @@ fn block_copy_line() -> String {
     let mut v: Vec<_> = m.iter().collect();
     v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
     let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
-    format!("    block copies that copied, by texture (most texels first): {}\n", parts.join(", "))
+    let refused = super::images::PLACE_REFUSED.lock();
+    let r: Vec<String> = refused.iter().flatten().map(|((b, w, h), c)| format!("{b:#x} {w}x{h} [moved {}, texture {}, other thread {}]", c[0], c[1], c[2])).collect();
+    format!("    block copies that copied, by texture (most texels first): {}; views not placed at a store: {}\n", parts.join(", "), r.join(", "))
 }
 
 /// The status line's part for `GPU_RELOAD_BY`: the eight images reloaded most, by bytes.
@@ -412,7 +414,7 @@ fn gpu_reload_line() -> String {
     let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
     let mut v: Vec<_> = m.iter().collect();
     v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
-    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB)", t >> 20)).collect();
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB){}", t >> 20, super::images::overwritten_by(*b))).collect();
     format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
 }
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).

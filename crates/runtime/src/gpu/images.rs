@@ -9527,11 +9527,16 @@ impl Images {
         }
         let c = self.copied.get_mut(k)?;
         let (now, there) = (self.map.get(k).map(|i| i.write_gen), self.map.get(&c.into).is_some_and(|d| d.image == c.image && !d.gpu_written));
+        let refuse = |why: usize| {
+            PLACE_REFUSED.lock().get_or_insert_with(Default::default).entry((k.base, k.width, k.height)).or_default()[why] += 1;
+        };
         if now != Some(c.seq) || !there {
+            refuse(if now != Some(c.seq) { 0 } else { 1 });
             return None;
         }
         // The copy must be behind this store: recorded earlier by this thread, or done.
         if c.thread != std::thread::current().id() && !super::exec::quiet_done(&mut c.ticket) {
+            refuse(2);
             return None;
         }
         let p = (c.into, c.image);
@@ -10596,6 +10601,7 @@ impl Images {
         v.iter().take(8).map(|((b, w, h, f), c)| format!("{b:#x} {w}x{h} {f} {}x (last by write {:#x}+{:#x})", c[0], c[1], c[2])).collect::<Vec<_>>().join(", ")
     }
 
+    #[track_caller]
     pub fn note_overwrites(&mut self, writes: &[(u64, u64)]) {
         self.note_overwrites_marked(writes, &[]);
     }
@@ -10604,7 +10610,9 @@ impl Images {
     /// end 2's mirror by shaders that mark their stores (`Bound::marked_writes`). An image those
     /// alone cover keeps a watch of the write-back's record of its pages taken now, before the
     /// work recorded after this note runs (`fe2::written_watch`): its reload looks there first.
+    #[track_caller]
     pub fn note_overwrites_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)]) {
+        let site = std::panic::Location::caller();
         if writes.is_empty() || self.owned.is_empty() {
             return;
         }
@@ -10647,6 +10655,7 @@ impl Images {
                     self.marked_only.remove(&k);
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
+                OVERWRITE_FROM.lock().insert(k.base, (BINDING_SHADER.with(|s| s.get()), site));
             }
         }
     }
@@ -13775,3 +13784,16 @@ fn mip0_only() -> bool {
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// The last write that marked each image overwritten, by base: the program bound then (stale for
+/// a command processor write) and the site that noted it (NATIVEC's GR reload census).
+static OVERWRITE_FROM: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, &'static std::panic::Location<'static>)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// `OVERWRITE_FROM` for `base`, as "by <shader> at <file:line>" (empty when none).
+pub(super) fn overwritten_by(base: u64) -> String {
+    OVERWRITE_FROM.lock().get(&base).map_or(String::new(), |(sh, l)| format!(" last by {sh:#x} at {}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()))
+}
+
+/// Why `place_of` left a block view unplaced at a store, by view (base, width, height): [its
+/// write generation moved since the copy, its texture gone or GPU-written, the copy recorded on
+/// another thread and not done]. In the status line beside the block copy census.
+pub(super) static PLACE_REFUSED: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32, u32), [u64; 3]>>> = parking_lot::Mutex::new(None);
