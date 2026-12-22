@@ -159,7 +159,7 @@ fn worker() {
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(f.flip, Relaxed);
             if !repeat && f.shot { vk::present::shot_next(); }
             // FIFO retains the last image when no new source is ready.
-            let ok = !repeat && vk::present::present(vk::present::Source::Image { image: image.image(), format: COLOR,
+            let ok = !repeat && vk::present::present(vk::present::Source::Image { image: image.image(), format: COLOR, shown_as: None,
                 layout: v::ImageLayout::GENERAL, width: image.desc.width, height: image.desc.height, hdr: false, buffer: 0 });
             // Linux present() waits its blit fence before returning. This CPU Arc is
             // therefore sufficient to keep the source alive, including resize/minimize.
