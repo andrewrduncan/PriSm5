@@ -733,7 +733,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>, usize), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -882,6 +882,11 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
+        // launch_writes appends these only for a written image. They order
+        // command reads but are private until image write-back.
+        let shadow_count = if resources.iter().any(|r| r.kind == ResKind::Image && (r.written || r.atomic)) {
+            shadows.as_ref().map_or(0, Vec::len)
+        } else { 0 };
         let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
             &mut |va| self.settled_word(va, before));
         if let Some(args) = args {
@@ -890,7 +895,7 @@ impl NativeBackend {
         Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        }, access, writes))
+        }, access, writes, shadow_count))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
