@@ -20,7 +20,7 @@ use rdna::reenc::{GraphicsLaunch, GraphicsPlan, GraphicsStage};
 pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
-    gfx12_colours: Mutex<HashMap<(u64, u32, u32), Gfx12ColourShadow>>,
+    gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
     /// Draws completed as no-ops (no effect: R2 23:23).
@@ -74,7 +74,7 @@ fn monitor(cpu: usize) {
     }).ok();
 }
 
-type StageKey = (u8, u64, u32, u32, u8, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
+type StageKey = (u8, u64, u32, u32, u8, bool, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
 
 #[derive(Clone)]
 struct Stage {
@@ -127,16 +127,26 @@ struct Gfx12ColourShadow {
     logged_sample: bool,
 }
 
-fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Option<(u64, u32, u32)> {
+type Gfx12ColourKey = (u64, u32, u32, u64);
+
+fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Option<(Gfx12ColourKey, ColorLayout)> {
     let width = (colour.attrib2 >> 14 & 0x3fff) + 1;
     let height = (colour.attrib2 & 0x3fff) + 1;
-    // Single-layer RGBA16F with a 256-byte aligned linear pitch. The raster and sampler
-    // can share these rows. Compressed guest data and metadata are never bound.
-    (colour.base != 0 && colour.view == 0 && colour.info & !(1 << 28) == 0x0004_0730
-        && colour.attrib & (31 << 12) == 0 && colour.attrib2 >> 28 == 0
-        && colour.attrib3 & 0x1fff == 0 && width % 32 == 0 && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0
-            || colour.attrib3 >> 14 & 31 != 0))
-        .then_some((colour.base, width, height))
+    let info = colour.info & !(1 << 28);
+    let (bytes, layout) = match (info, info >> 2 & 31, info >> 8 & 7) {
+        (0x0004_0730, _, _) => (8, ColorLayout::Linear),
+        (_, 10, 0 | 6) if info & 3 == 0 => (4, ColorLayout::LinearColour {
+            info: 10 | (info & 0x0007_9f00), bytes: 4,
+        }),
+        _ => return None,
+    };
+    // The raster and sampler can share these aligned, single-plane rows.
+    // Guest tiled data and compression metadata never become the host CB.
+    (colour.base != 0 && colour.view == 0 && colour.attrib & (31 << 12) == 0
+        && colour.attrib2 >> 28 == 0 && colour.attrib3 & 0x1fff == 0
+        && (u64::from(width) * bytes) % 256 == 0
+        && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0 || colour.attrib3 >> 14 & 31 != 0))
+        .then_some(((colour.base, width, height, bytes), layout))
 }
 
 fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn(u64) -> bool) -> Result<ColorTarget, String> {
@@ -150,7 +160,11 @@ fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn
     if va == 0 {
         return Err("GFX12 colour target has no backing".into());
     }
-    let layout = if is_display(va) && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
+    let display = is_display(va);
+    if !display && colour.attrib3 >> 14 & 31 != 0 {
+        return Err("tiled target, no private layout".into());
+    }
+    let layout = if display && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
         ColorLayout::LinearRgb10
     } else if guest_info == 0x0004_0730 {
         ColorLayout::Linear
@@ -483,50 +497,47 @@ impl NativeBackend {
         Ok((Item::Raw(ib.w), super::Access { reads: Some(Vec::new()), writes }))
     }
 
-    fn gfx12_colour_shadow(&self, key: (u64, u32, u32)) -> Result<ColorTarget, String> {
-        let (_, width, height) = key;
+    fn gfx12_colour_shadow(&self, key: Gfx12ColourKey, layout: ColorLayout) -> Result<ColorTarget, String> {
+        let (_, width, height, bytes_per_pixel) = key;
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
         let shadow = match shadows.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let bytes = u64::from(width) * u64::from(height) * 8;
+                let bytes = u64::from(width) * u64::from(height) * bytes_per_pixel;
                 let buffer = GpuBuf::shader_data(&self.dev, bytes, false)?;
                 // The first draw may blend. Clear the newly allocated backing before binding it.
                 // SAFETY: the CPU mapping has no other users and has not been submitted.
                 unsafe { buffer.cpu.write_bytes(0, buffer.size as usize) };
-                gfx12_state::warn_bringup(format!("binding owned linear RGBA16F for colour target {:#x}", key.0));
+                gfx12_state::warn_bringup(format!("binding owned linear {bytes_per_pixel}-byte colour target {:#x}", key.0));
                 entry.insert(Gfx12ColourShadow { buffer, rendered: false, logged_sample: false })
             }
         };
-        Ok(ColorTarget { va: shadow.buffer.va, width, height, layout: ColorLayout::Linear })
+        Ok(ColorTarget { va: shadow.buffer.va, width, height, layout })
     }
 
     pub(super) fn gfx12_colour_sample(&self, words: [u32; 8], render_targets: &[u64]) -> Option<[u32; 8]> {
-        let texture = crate::native_images::GuestTexture::decode(words);
-        if texture.format() != 71 || words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
-            || words[4] != 0 || words[5] & 0xf0 != 0 || render_targets.contains(&texture.base())
-        {
+        let (key @ (base, width, height, bytes), format) = gfx12_colour_sample_key(words)?;
+        if render_targets.contains(&base) {
             return None;
         }
-        let (width, height) = texture.dimensions();
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
-        let shadow = shadows.get_mut(&(texture.base(), width, height)).filter(|shadow| shadow.rendered)?;
+        let shadow = shadows.get_mut(&key).filter(|shadow| shadow.rendered)?;
         let descriptor = graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
             va: shadow.buffer.va, size: shadow.buffer.size, width, height,
-            row_pitch: u64::from(width) * 8, modifier: 0,
-            format: graphics::HostImageFormat::Rgba16Float, dst_sel: (words[3] & 4095) as u16,
+            row_pitch: u64::from(width) * bytes, modifier: 0,
+            format, dst_sel: (words[3] & 4095) as u16,
         })?;
         static TRACE: OnceLock<bool> = OnceLock::new();
         if !shadow.logged_sample && *TRACE.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display")) {
             shadow.logged_sample = true;
-            eprintln!("gfx1201 sampled colour {:#x} from owned linear backing ({width}x{height})", texture.base());
+            eprintln!("gfx1201 sampled colour {base:#x} from owned linear backing ({width}x{height})");
         }
         Some(descriptor)
     }
 
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
         if self.gfx.is_gfx12() {
-            for (&(base, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
+            for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
                 if start < base.saturating_add(shadow.buffer.size) && base < end {
                     shadow.rendered = false;
                 }
@@ -571,22 +582,24 @@ impl NativeBackend {
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let mut rendered_shadows = Vec::new();
         let mut render_targets = Vec::new();
+        let mut unbound_colours = Vec::new();
         let colours = std::array::from_fn(|slot| {
             if target_mask >> (slot * 4) & 15 == 0 {
                 return None;
             }
             let guest = color_regs(&read, slot as u32);
             if !self.host.is_display_buffer(guest.base) {
-                if let Some(key @ (base, width, height)) = gfx12_colour_key(guest) {
-                    match self.gfx12_colour_shadow(key) {
+                if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
+                    match self.gfx12_colour_shadow(key, layout) {
                         Ok(target) => {
                             rendered_shadows.push(key);
                             render_targets.push(base);
-                            spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * 8));
+                            spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * bytes));
                             return Some(target);
                         }
                         Err(error) => {
                             gfx12_state::warn_bringup(format!("colour slot {slot} shadow: {error}"));
+                            unbound_colours.push(format!("CB slot unbound: shadow allocation: {error}, slot {slot}"));
                             return None;
                         }
                     }
@@ -596,12 +609,15 @@ impl NativeBackend {
                 Ok(target) => target,
                 Err(error) => {
                     gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
+                    unbound_colours.push(format!("CB slot unbound: {error}, slot {slot}"));
                     return None;
                 }
             };
-            let bytes = u64::from(target.width) * u64::from(target.height) * target.bytes_per_pixel();
+            let row_bytes = (u64::from(target.width) * target.bytes_per_pixel()).next_multiple_of(128);
+            let bytes = row_bytes * u64::from(target.height);
             if !self.queues.vm().gpu_live(target.va, bytes) {
                 gfx12_state::warn_bringup(format!("colour slot {slot}: linear range outside live VM"));
+                unbound_colours.push(format!("CB slot unbound: linear range outside live VM, slot {slot}"));
                 return None;
             }
             spans.writes.as_mut().unwrap().push((target.va, bytes));
@@ -656,8 +672,12 @@ impl NativeBackend {
         }
         let bindings = gfx12_state::BringupBindings {
             colours, target_mask, shader_mask, exports, instances, index, indirect,
+            param_exports: es.ring.map_or(0, |ring| ring.param_exports),
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
+        for reason in unbound_colours {
+            self.skipped.note_unbound_colour(&reason);
+        }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
@@ -794,7 +814,18 @@ impl NativeBackend {
         // a written resource's extent is unknown.
         let stage_writes = super::access(resources, &descriptors, &[]).writes;
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, descriptors.clone(), key_regs);
+        // A guest linear view can still name a target whose current writes
+        // went to private native CB backing. It must bind that allocation too.
+        let owned_colour_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && [read(0x286cc), read(0x286d0)] == [2; 2]
+            && {
+                let colours = self.graphics.gfx12_colours.lock().unwrap();
+                resources.iter().zip(&descriptors).filter(|(res, _)| res.kind == ResKind::Image && !res.written)
+                    .filter_map(|(_, words)| words.as_deref()?.try_into().ok())
+                    .filter_map(gfx12_colour_sample_key)
+                    .any(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered))
+            };
+        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
         if let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
             return v.clone().map(|s| (stage_writes, s));
         }
@@ -827,7 +858,15 @@ impl NativeBackend {
                 LAST_PS.with(|l| *l.borrow_mut() = line);
             }
         }
-        let prepared = if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
+        let atlas_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && images.iter().flatten().count() == 1
+            && images.iter().flatten().any(|words| gfx12_atlas_view(*words))
+            && resources.iter().all(|resource| !resource.written)
+            && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
+                .all(|i| i.base_name() == Some("image_sample") && i.mimg_dim() == 5));
+        let prepared = if owned_colour_input {
+            Err("GFX12 draw needs its owned colour input".into())
+        } else if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
             graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, &words, launch,
                 Descriptors::Guest(snap), 1, 0, None, &user, read)
         } else {
@@ -845,7 +884,8 @@ impl NativeBackend {
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
                 && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
-                && e.contains("nontrivial host image layout") => {
+                && (owned_colour_input || e.contains("nontrivial host image layout")
+                    || atlas_input && e.contains("is not converted for Gfx12")) => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
@@ -872,6 +912,33 @@ impl NativeBackend {
         stages.insert(key, result.clone());
         result.map(|s| (stage_writes, s))
     }
+}
+
+fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
+    let texture = crate::native_images::GuestTexture::decode(words);
+    if words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
+        || words[4] != 0 || words[5] & 0xf0 != 0
+    {
+        return None;
+    }
+    let (bytes, format) = match texture.format() {
+        56 => (4, graphics::HostImageFormat::Rgba8Unorm),
+        71 => (8, graphics::HostImageFormat::Rgba16Float),
+        130 => (4, graphics::HostImageFormat::Rgba8Srgb),
+        _ => return None,
+    };
+    let (width, height) = texture.dimensions();
+    Some(((texture.base(), width, height, bytes), format))
+}
+
+/// The captured atlas is one physical sRGB layer with a complete 2D mip
+/// chain. The broad dimension-conversion fallback stays disabled.
+fn gfx12_atlas_view(words: [u32; 8]) -> bool {
+    let texture = crate::native_images::GuestTexture::decode(words);
+    texture.format() == 130 && texture.dimensions() == (2048, 2048)
+        && words[3] >> 28 == 13 && (words[3] >> 20) & 31 == 9
+        && (words[3] >> 12) & 255 == 0xb0
+        && words[4] == 0 && words[5] == 0xb0 && words[6] == 0 && words[7] == 0
 }
 
 fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
@@ -1123,7 +1190,12 @@ mod target_tests {
             view: 0,
             dcc_control: 0x180028,
         };
-        assert_eq!(gfx12_colour_key(colour), Some((colour.base, 3840, 2160)));
+        assert_eq!(gfx12_colour_key(colour), Some(((colour.base, 3840, 2160, 8), ColorLayout::Linear)));
+        let srgb = crate::native_images::attachments::ColorRegs { info: 0x0000_8628, dcc_base: 0, ..colour };
+        assert_eq!(gfx12_colour_key(srgb), Some(((colour.base, 3840, 2160, 4),
+            ColorLayout::LinearColour { info: 0x0000_860a, bytes: 4 })));
+        let untiled = crate::native_images::attachments::ColorRegs { attrib3: 0, ..srgb };
+        assert_eq!(gfx12_colour_key(untiled), None);
         assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
             view: 1, ..colour
         }), None);
@@ -1221,12 +1293,44 @@ mod gfx12_draw_tests {
     }
 
     #[test]
+    fn gfx12_atlas_fallback_requires_the_captured_single_layer_view() {
+        let words = [0x0445_0000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0xb0, 0, 0];
+        assert!(gfx12_atlas_view(words));
+        for (index, bit) in [(3, 1 << 12), (3, 1 << 20), (4, 1), (5, 1 << 4), (6, 1 << 21)] {
+            let mut variant = words;
+            variant[index] ^= bit;
+            assert!(!gfx12_atlas_view(variant));
+        }
+        let tiled = [0x0382_e500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0003_ac3f];
+        let mut linear = tiled;
+        linear[3] &= !(31 << 20);
+        linear[6] = 0;
+        linear[7] = 0;
+        assert_eq!(gfx12_colour_sample_key(tiled),
+            Some(((0x3_82e5_0000, 3840, 2160, 8), graphics::HostImageFormat::Rgba16Float)));
+        assert_eq!(gfx12_colour_sample_key(tiled), gfx12_colour_sample_key(linear));
+        let mut srgb = tiled;
+        srgb[1] = (srgb[1] & !(511 << 20)) | (130 << 20);
+        assert_eq!(gfx12_colour_sample_key(srgb),
+            Some(((0x3_82e5_0000, 3840, 2160, 4), graphics::HostImageFormat::Rgba8Srgb)));
+    }
+
+    #[test]
     fn gfx12_zero_parameter_exports_keep_the_es_user_data() {
         use crate::program::AttributeRing;
         assert_eq!(gfx12_es_user_data(None, 6, |i| 90 + i as u32, [1; 4]).unwrap(), [90, 91, 92]);
         let ring = AttributeRing { user_sgpr: 4, host_user_sgprs: 8, param_exports: 1 };
         assert_eq!(gfx12_es_user_data(Some(ring), 6, |i| 90 + i as u32, [1; 4]).unwrap(),
             [90, 91, 92, 93, 1, 0x0010_0001, 1, 1]);
+    }
+
+    #[test]
+    fn gfx12_does_not_bind_unsupported_tiled_colour_at_its_guest_base() {
+        let regs = HashMap::from([(0x28c60, 0x0300_0000), (0x28c70, 0x8024),
+            (0x28ec0, (3839 << 14) | 2159), (0x28ee0, 27 << 14)]);
+        let read = |addr| regs.get(&addr).copied().unwrap_or(0);
+        assert!(gfx12_linear_target(&read, 0, |_| false).unwrap_err().contains("owned backing"));
+        assert_eq!(gfx12_linear_target(&read, 0, |_| true).unwrap().layout, ColorLayout::LinearRgb10);
     }
 
     #[test]

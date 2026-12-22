@@ -287,11 +287,21 @@ pub struct Skipped {
     rows: Mutex<HashMap<String, (u64, String)>>,
     flips: AtomicU64,
     total: AtomicU64,
+    unbound_colours: AtomicU64,
 }
 
 impl Skipped {
     fn note(&self, reason: &str) {
         self.total.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_unbound_colour(&self, reason: &str) {
+        self.unbound_colours.fetch_add(1, Ordering::Relaxed);
+        self.note_row(reason);
+    }
+
+    fn note_row(&self, reason: &str) {
         let class = skip_class(reason);
         let mut rows = self.rows.lock().unwrap();
         let first = rows.len() < 256 && !rows.contains_key(&class);
@@ -323,7 +333,10 @@ impl Skipped {
         let rows = self.rows.lock().unwrap();
         let mut v: Vec<_> = rows.iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-        let _ = write!(out, "skipped {} nodes ({:.1} per flip) in {} kinds:", self.total.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed) as f64 / flips as f64, v.len());
+        let total = self.total.load(Ordering::Relaxed);
+        let colours = self.unbound_colours.load(Ordering::Relaxed);
+        let _ = write!(out, "skipped {total} nodes ({:.1} per flip), {colours} unbound colour slots ({:.1} per flip), in {} kinds:",
+            total as f64 / flips as f64, colours as f64 / flips as f64, v.len());
         for (class, (n, first)) in v.iter().take(32) {
             let _ = write!(out, "\n    {n:>9} ({:.2}/flip) {class}  [first: {first}]", *n as f64 / flips as f64);
         }
