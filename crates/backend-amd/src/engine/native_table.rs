@@ -638,6 +638,7 @@ impl NativeBackend {
             initiator,
         };
         program.bind_table(&mut d, va, slots)?;
+        super::note_host_code(d.code_va, code_base, "table");
         self.table.lock().unwrap().stats[0] += 1;
         let mut access = super::access(resources, &descriptors, &info.bounded_buffers);
         // For later command reads. A written shadow counts as its guest range: those bytes change

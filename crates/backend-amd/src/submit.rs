@@ -203,11 +203,14 @@ pub(crate) struct PacketCounts {
     pub partial: u32,
     pub waits: u32,
     pub dispatches: u32,
+    /// The code address and group counts (or arguments' offset) of the first dispatches.
+    pub first: [(u64, [u32; 3]); 2],
 }
 
 fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
     use crate::pm4::*;
     let mut counts = PacketCounts::default();
+    let mut code = 0;
     while let Some(&header) = words.first() {
         if header == NOP_PAD || header == 0x8000_0000 {
             words = &words[1..];
@@ -223,7 +226,15 @@ fn packet_counts(mut words: &[u32]) -> Option<PacketCounts> {
             }
             EVENT_WRITE if matches!(packet[1] & 0x3f, 7 | 16) => counts.partial += 1,
             WAIT_REG_MEM => counts.waits += 1,
-            DISPATCH_DIRECT | DISPATCH_INDIRECT => counts.dispatches += 1,
+            SET_SH_REG if packet[1] & 0xffff == (reg::COMPUTE_PGM_LO - 0xb000) / 4 && length >= 4 => {
+                code = u64::from(packet[2]) << 8 | u64::from(packet[3]) << 40;
+            }
+            op @ (DISPATCH_DIRECT | DISPATCH_INDIRECT) => {
+                if let Some(first) = counts.first.get_mut(counts.dispatches as usize) {
+                    *first = (code, if op == DISPATCH_DIRECT { [packet[1], packet[2], packet[3]] } else { [packet[1], 0, 0] });
+                }
+                counts.dispatches += 1;
+            }
             _ => {}
         }
         words = &words[length..];
@@ -244,7 +255,14 @@ fn trace_counts_raw_packets_and_skips_payload_words() {
     ib.wait_mem(0x1000, 0, u32::MAX, Cmp::Equal);
     ib.pad(256);
     assert_eq!(packet_counts(&ib.w), Some(PacketCounts {
-        acquires: 3, gl2: 2, partial: 2, waits: 1, dispatches: 0,
+        acquires: 3, gl2: 2, partial: 2, waits: 1, ..Default::default()
+    }));
+    let mut ib = Ib::new(true);
+    for (code_va, groups) in [(0x12_3456_7800, [3, 4, 5]), (0x9900, [6, 7, 8]), (0xaa00, [1; 3])] {
+        ib.dispatch(&Dispatch { code_va, rsrc1: 0, rsrc2: 0, rsrc3: 0, threads: [8, 8, 1], groups, tmpring: 0, user: vec![1, 2], initiator: 1 });
+    }
+    assert_eq!(packet_counts(&ib.w), Some(PacketCounts {
+        dispatches: 3, first: [(0x12_3456_7800, [3, 4, 5]), (0x9900, [6, 7, 8])], ..Default::default()
     }));
     assert_eq!(packet_counts(&ib.w[..7]), None);
     assert_eq!(packet_counts(&[crate::pm4::pkt3(crate::pm4::ACQUIRE_MEM, 0), 0]), None);

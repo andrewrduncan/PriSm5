@@ -343,6 +343,21 @@ fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
     });
 }
 
+/// Guest programs by the address of their host code, for the timeline's names (only with
+/// `DS_NATIVE_IB_TIMES=1`).
+static HOST_CODE: Mutex<std::collections::BTreeMap<u64, (u64, &'static str)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn note_host_code(host: u64, guest: u64, path: &'static str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_NATIVE_IB_TIMES").as_deref() == Ok("1")) {
+        HOST_CODE.lock().unwrap().insert(host, (guest, path));
+    }
+}
+
+fn guest_program(host: u64) -> String {
+    HOST_CODE.lock().unwrap().get(&host).map_or_else(|| format!("host {host:#x}"), |(guest, path)| format!("{path} {guest:#x}"))
+}
+
 pub(crate) fn time(kind: &'static str, d: Duration) {
     let mut t = TIMES.lock().unwrap();
     let e = t.entry(kind).or_insert((0, Duration::ZERO));
@@ -984,6 +999,9 @@ impl NativeBackend {
                         user,
                         initiator,
                     };
+                    if let Some(key) = Self::dispatch_key(list, index) {
+                        note_host_code(d.code_va, key.0, "in-place");
+                    }
                     out.push(entry(match args {
                         None => Item::Dispatch(d),
                         Some(args) => Item::DispatchIndirect { d, args },
@@ -1832,7 +1850,8 @@ impl Backend for NativeBackend {
         records.into_iter().filter_map(|(t, begin, end, kind, counts)| {
             let queue = *lanes.get(t.queue.0 as usize)?;
             let detail = counts.map_or_else(|| "packets unknown".to_owned(), |c|
-                format!("acq {} gl2 {} partial {} waits {} dispatches {}", c.acquires, c.gl2, c.partial, c.waits, c.dispatches));
+                format!("acq {} gl2 {} partial {} waits {} dispatches {}{}", c.acquires, c.gl2, c.partial, c.waits, c.dispatches,
+                    c.first[..c.first.len().min(c.dispatches as usize)].iter().map(|&(code, [x, y, z])| format!(" {}[{x},{y},{z}]", guest_program(code))).collect::<String>()));
             Some(IbSpan { ticket: Ticket { queue, seq: t.seq }, begin, end, kind, detail })
         }).collect()
     }
