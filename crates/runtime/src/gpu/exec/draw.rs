@@ -4132,6 +4132,13 @@ impl Exec {
                 (f, t_pipe)
             }
         };
+        // (Small colour targets drawn into, for the census of GPU results the CPU may read:
+        // `images::note_small_written`; a few compares a draw.)
+        for c in fixed.colors.iter().flatten() {
+            if c.width as u64 * c.height as u64 <= images::SMALL_WRITTEN_TEXELS {
+                images::note_small_written(c.key.base, c.width, c.height, Some(c.format), 1);
+            }
+        }
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {

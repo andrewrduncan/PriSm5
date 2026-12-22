@@ -18961,7 +18961,7 @@ impl Exec {
             if !keep {
                 // (Counted, and named once: GPU results the CPU might only read, `linear_line`.)
                 if note_linear_held(ls) {
-                    crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}) stored by GPU work and not written back: no CPU write to its memory seen (DS_LINEAR_WRITE_BACK_ALL=1 writes it back)", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
+                    crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}) stored by GPU work and not written back: no CPU write to its memory seen (DS_LINEAR_WRITE_BACK_ALL=1 writes it back); {}", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, crate::mem::memory_note(ls.base));
                 }
                 return all;
             }
@@ -26190,6 +26190,9 @@ impl Exec {
                             if let Some(ls) = super::images::linear_store(t, image) {
                                 bound.linear_stores.push(ls);
                             }
+                            if t.sw_mode != 0 && t.width as u64 * t.height as u64 <= super::images::SMALL_WRITTEN_TEXELS {
+                                super::images::note_small_written(t.base, t.width, t.height, super::images::vk_format(t.format), 0);
+                            }
                         } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                             bound.stencil_views.push(image);
                         }
@@ -28855,6 +28858,7 @@ pub fn status() -> String {
     ) + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
         + &slot_mem_line()
         + &linear_line()
+        + &super::images::small_written_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
         + &super::images::pressure_line()

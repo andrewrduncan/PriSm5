@@ -225,6 +225,15 @@ pub fn mtype_at(a: u64) -> Option<i32> {
     g.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size).map(|(_, b)| b.mtype)
 }
 
+/// What the title said of the memory at `a`, for census lines: its access class and bits, and
+/// the memory type of direct memory (whether the title meant the CPU to read it: MAIN 21:12Z).
+pub fn memory_note(a: u64) -> String {
+    match prot_at(a) {
+        None => "memory unmapped".into(),
+        Some(p) => format!("memory {} (prot {p:#x}), type {}", prot_class(p), mtype_at(a).map_or("- (not direct)".into(), |t| t.to_string())),
+    }
+}
+
 /// Guest mappings by kind, access class and memory type (MiB, mappings;
 /// status report). The memory type is the one the title asked for (direct
 /// memory: `sceKernelAllocateDirectMemory`'s), which says how it means to
