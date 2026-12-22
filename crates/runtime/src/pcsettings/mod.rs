@@ -344,7 +344,7 @@ pub fn game_items() -> Vec<Item> {
         Item {
             id: s("UiSize"),
             label: s("Menu & HUD Size"),
-            tooltip: s("The size of menus and the HUD."),
+            tooltip: s("The size of menus and the HUD. The native AMD backend always uses 100%."),
             kind: ItemKind::Choice(UI_SIZES.iter().map(|p| format!("{p}%")).collect(), 0),
         },
         Item {
@@ -597,7 +597,23 @@ pub fn hdr_allowed() -> bool {
 
 /// The menu and HUD size factor (the PC tab's Menu & HUD Size; 1.0: the original's).
 pub fn ui_size() -> f32 {
-    UI_SIZE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+    // Settings load before Linux chooses the backend. Resolve at use time so
+    // auto falling back to Vulkan still honours the saved preference.
+    effective_ui_size(UI_SIZE.load(std::sync::atomic::Ordering::Relaxed), crate::gpu::backend::native())
+}
+
+fn effective_ui_size(percent: u32, native: bool) -> f32 {
+    // Native runs the guest composite with its original UI layer. There is
+    // no replacement layer to blit, and scaling scanout would shrink the scene too.
+    if native { 1.0 } else { percent as f32 / 100.0 }
+}
+
+#[test]
+fn native_keeps_the_original_ui_layer_for_every_saved_size() {
+    for (percent, scale) in UI_SIZES.into_iter().zip([1.0, 0.9, 0.8, 0.7]) {
+        assert_eq!(effective_ui_size(percent, true), 1.0);
+        assert_eq!(effective_ui_size(percent, false), scale);
+    }
 }
 
 /// Menu & HUD Size's percentages (option 0 the original's).
