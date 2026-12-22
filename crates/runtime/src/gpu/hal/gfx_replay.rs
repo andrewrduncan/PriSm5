@@ -294,6 +294,29 @@ pub(crate) struct ReplaySet {
     _exclusive: Option<File>,
 }
 
+impl ReplaySet {
+    /// Resume just after the last examined record. The filename remains a
+    /// stable position if records are added or removed between passes.
+    pub(crate) fn repair_start(&self) -> usize {
+        let Some(dir) = self.records.first().and_then(|path| path.parent()) else { return 0 };
+        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("repair-cursor")) else { return 0 };
+        let mut last = Vec::new();
+        if file.take(256).read_to_end(&mut last).is_err() || last.len() == 256 {
+            return 0;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        self.records.partition_point(|path| path.file_name().unwrap_or_default().as_bytes() <= last.as_slice())
+            % self.records.len()
+    }
+
+    pub(crate) fn checkpoint_repair(&self, path: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = path.file_name().ok_or("graphics record has no filename")?;
+        crate::platform::prepare::atomic_write(&path.with_file_name("repair-cursor"), name.as_bytes())
+    }
+}
+
 pub(crate) fn work(shaders: &Path) -> Result<ReplaySet, String> {
     let dir = directory(shaders)?;
     if !dir.exists() {
@@ -330,7 +353,33 @@ fn read(path: &Path) -> Result<Record, String> {
     decode(&compressed)
 }
 
-pub(crate) fn replay(path: &Path) -> Result<bool, String> {
+#[cfg(test)]
+#[test]
+fn incremental_cursor_resumes_past_the_last_name_and_wraps() {
+    let dir = std::env::temp_dir().join(format!("prism5-gfx-cursor-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut captures = ReplaySet {
+        records: ["g1.gfr", "g2.gfr", "g3.gfr"].map(|name| dir.join(name)).to_vec(),
+        _exclusive: Some(lock_directory(&dir).unwrap()),
+    };
+    assert_eq!(captures.repair_start(), 0);
+    captures.checkpoint_repair(&captures.records[1]).unwrap();
+    assert_eq!(captures.repair_start(), 2);
+    captures.records.remove(1);
+    assert_eq!(captures.repair_start(), 1, "the saved record can disappear between runs");
+    captures.checkpoint_repair(&captures.records[1]).unwrap();
+    assert_eq!(captures.repair_start(), 0, "the next pass wraps to earlier records");
+    drop(captures);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+pub(crate) enum Replay {
+    Stored,
+    Replayed,
+    Quarantined,
+}
+
+pub(crate) fn replay(path: &Path, missing_only: bool, before_create: impl FnOnce() -> Result<(), String>) -> Result<Replay, String> {
     use crate::gpu::pcache;
     let record = read(path)?;
     let label = format!("g{:016x}.{:016x}.gfr", record.cache_key, record.contract.fingerprint);
@@ -353,10 +402,17 @@ pub(crate) fn replay(path: &Path) -> Result<bool, String> {
     }
     let _lock = pcache::lock_prebuild_key(record.cache_key);
     if pcache::crashed_skip('g', record.cache_key) {
-        return Ok(false);
+        return Ok(Replay::Quarantined);
     }
+    if missing_only && pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
+        return Ok(Replay::Stored);
+    }
+    before_create()?;
     record.with_build(|b| super::vulkan_gpu::replay_graphics(b, &record.contract))?;
-    Ok(true)
+    if missing_only && !pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
+        return Err("graphics pipeline created without a persisted binary".into());
+    }
+    Ok(Replay::Replayed)
 }
 
 #[cfg(test)]
