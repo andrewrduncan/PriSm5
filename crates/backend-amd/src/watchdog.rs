@@ -123,6 +123,21 @@ pub fn addresses_in(words: &[u32], known: &dyn Fn(u64) -> bool) -> Vec<u64> {
             continue;
         }
         let (op, n) = ((h >> 8) & 0xff, (((h >> 16) & 0x3fff) + 1) as usize);
+        if op == 0xba {
+            let body = &words[(i + 1).min(words.len())..(i + 1 + n).min(words.len())];
+            high = body.chunks_exact(2).find(|p| p[0] == 9).map(|p| p[1] & 0xff).or(high);
+        }
+        if op == 0x76 && let Some(&first) = words.get(i + 1) {
+            for lo in [8u32, 0x89] {
+                let value = lo.checked_sub(first).filter(|k| (*k as usize) + 1 < n).and_then(|k| words.get(i + 2 + k as usize));
+                if let (Some(&value), Some(high)) = (value, high) {
+                    let va = (u64::from(value) | u64::from(high) << 32) << 8;
+                    if let Some(w) = known(va) && !found.iter().any(|(a, _)| *a == va) {
+                        found.push((va, w));
+                    }
+                }
+            }
+        }
         if op == 0x76 {
             let body = &words[(i + 2).min(words.len())..(i + 1 + n).min(words.len())];
             for p in body.windows(2) {
@@ -139,8 +154,11 @@ pub fn addresses_in(words: &[u32], known: &dyn Fn(u64) -> bool) -> Vec<u64> {
 
 /// The programs an IB's SET_SH_REG writes point at (pure, given `known`): each consecutive
 /// register pair read as a PGM_LO/PGM_HI address ((lo | (hi & 0xff) << 32) << 8).
+/// GFX12 graphics writes the low word of an address alone (SH registers 8, PS, and 89h, ES), its
+/// high word being set once for the IB in register pairs.
 pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<(u64, String)> {
-    let mut found = Vec::new();
+    let mut found: Vec<(u64, String)> = Vec::new();
+    let mut high = None;
     let mut i = 0;
     while i < words.len() {
         let h = words[i];
@@ -726,6 +744,14 @@ mod tests {
         assert!(text.contains("2 descriptors"), "{text}");
         assert!(text.contains("  1: 00000008 00000009 0000000a 0000000b 0000000c 0000000d 0000000e 0000000f"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dump_names_the_programs_of_a_gfx12_draw() {
+        // Menu hang 1cd7308d-052022, IB 184421: SET_SH_REG_PAIRS (code high word), then PS and ES.
+        let ib = [0xc003ba04, 0x30, 7, 9, 0x80, 0xc0027600, 7, 0x207ff, 0x0106a8b4, 0xc0047600, 0x88, 0x5ff0bff, 0x0106a88f, 0xc0002, 4];
+        let found = programs_in(&ib, &|va| Some(format!("{va:x}")).filter(|_| va == 0x8001_06a8_b400 || va == 0x8001_06a8_8f00));
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0x8001_06a8_b400, 0x8001_06a8_8f00]);
     }
 
     #[test]
