@@ -265,8 +265,9 @@ impl NativeBackend {
         }
     }
 
-    /// Dispatch `index` through the host image table, or why it cannot.
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<Item, String> {
+    /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
+    /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access), String> {
         let work = &list.work()[index];
         let (groups, initiator, args) = match work.node.op {
             Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => (groups, initiator, None),
@@ -351,10 +352,14 @@ impl NativeBackend {
         };
         program.bind_table(&mut d, va, slots)?;
         self.table.lock().unwrap().stats[0] += 1;
-        Ok(match args {
+        let mut access = super::access(resources, &descriptors, &info.bounded_buffers);
+        if let Some(args) = args {
+            access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
+        }
+        Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        })
+        }, access))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,

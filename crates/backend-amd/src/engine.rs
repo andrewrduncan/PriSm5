@@ -760,7 +760,8 @@ impl NativeBackend {
                                 let t0 = Instant::now();
                                 let item = self.table_dispatch(list, index);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
-                                let item = item.map_err(|t| format!("{e}; image table: {t}"))?;
+                                let (item, table_access) = item.map_err(|t| format!("{e}; image table: {t}"))?;
+                                access.add(&table_access);
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
