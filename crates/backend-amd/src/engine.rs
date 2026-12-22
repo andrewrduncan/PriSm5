@@ -951,7 +951,7 @@ impl NativeBackend {
                         let info = self.code.lock().unwrap().same_plan(&key, id)?;
                         let plan = info.plan.as_ref().ok()?;
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
-                            &|sources| self.settled(sources, &before), &mut |va| self.host.read_u32(va))
+                            &mut |va| self.settled_word(va, &before))
                     });
                     note_shader_writes(writes.as_deref());
                     let granule = if wave == 32 { 8 } else { 4 };
@@ -998,17 +998,13 @@ impl NativeBackend {
         Ok(())
     }
 
-    /// Whether the guest bytes `sources` are what the GPU will read there for the node being
-    /// translated: no list still running may write them, nor this list before the node, and no
-    /// written shadow holds newer ones.
-    fn settled(&self, sources: &[(u64, u64)], before: &Option<Vec<(u64, u64)>>) -> bool {
-        let Some(before) = before else { return false };
-        sources.iter().all(|&(start, bytes)| {
-            let end = start.saturating_add(bytes);
-            !before.iter().any(|&(a, n)| a < end && start < a.saturating_add(n))
-                && !rdna::reenc::shadowed_overlap(start, end)
-                && self.pending_command_writer(GuestRange { start, size: bytes }).is_none()
-        })
+    /// The guest dword at `va`, if the GPU will read the same for the node being translated: no
+    /// list still running may write it, nor this list before the node (`before`), no written
+    /// shadow holds a newer one, and no other address reaches it. All of that is tested before the
+    /// read: a writer that finished in between would leave the old word with nothing pending.
+    fn settled_word(&self, va: u64, before: &Option<Vec<(u64, u64)>>) -> Option<u32> {
+        settled(va, before, self.queues.vm().unaliased(va, 4) && !rdna::reenc::shadowed_overlap(va, va.checked_add(4)?),
+            &|| self.pending_command_writer(GuestRange { start: va, size: 4 }).is_some(), &|| self.host.read_u32(va))
     }
 
     /// The placed program of dispatch `index` of `list` and its launch registers.
@@ -1411,6 +1407,12 @@ fn record_extent(d: &[u32]) -> Option<(u64, u64)> {
     (base != 0 && base.checked_add(bytes).is_some()).then_some((base, bytes))
 }
 
+/// `settled_word`'s tests, then the read.
+fn settled(va: u64, before: &Option<Vec<(u64, u64)>>, own: bool, pending: &dyn Fn() -> bool, read: &dyn Fn() -> Option<u32>) -> Option<u32> {
+    let disjoint = before.as_ref()?.iter().all(|&(a, n)| a >= va.saturating_add(4) || va >= a.saturating_add(n));
+    (own && disjoint && !pending()).then(read).flatten()
+}
+
 /// Whether `i` may write memory that no written resource of `plan` stands for: a store or atomic the
 /// analysis did not resolve, a scalar store, GDS (append, ordered count), or an unknown instruction.
 fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
@@ -1424,10 +1426,11 @@ fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
 }
 
 /// The guest ranges a dispatch writes through buffers, for a later command read to be cleared
-/// against. The GPU reads a V# in guest memory again, so one counts only when `settled` says that
-/// nothing submitted before the dispatch may still write those bytes. Its written images are the caller's (`images`: their ranges,
+/// against. The GPU reads a V# in guest memory again, so
+/// `read` gives a word only when nothing before the dispatch may still write it (`settled_word`),
+/// and the dispatch itself must not write one either. Its written images are the caller's (`images`: their ranges,
 /// None when a view's is not known). None: something it writes has no known extent.
-fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], indexed: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, settled: &dyn Fn(&[(u64, u64)]) -> bool, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
+fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], indexed: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>, read: &mut dyn FnMut(u64) -> Option<u32>) -> Option<Vec<(u64, u64)>> {
     let unknown = |why: &'static str| {
         time(why, Duration::ZERO);
         None
@@ -1457,7 +1460,7 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
             }
             read(va)
         }, p, user, base)).collect();
-        let Some(words) = words else { return unknown("writes unknown: V# not readable") };
+        let Some(words) = words else { return unknown("writes unknown: V# not readable, or a pending list may write it") };
         let raw = resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false));
         let records = || (res.kind == ResKind::Buffer && indexed.get(i) == Some(&true)).then(|| record_extent(&words)).flatten();
         match raw.or_else(|why| records().ok_or(why)) {
@@ -1479,10 +1482,8 @@ fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &
             None => return unknown("writes unknown: image bound in place"),
         }
     }
-    sources.sort_unstable();
-    sources.dedup();
-    if !sources.is_empty() && !settled(&sources) {
-        return unknown("writes unknown: V# in guest memory a pending list may write");
+    if sources.iter().any(|&(s, n)| all.iter().any(|&(a, bytes)| a < s + n && s < a.saturating_add(bytes))) {
+        return unknown("writes unknown: it may write its own V#");
     }
     Some(all)
 }
@@ -2381,7 +2382,7 @@ mod access_tests {
         let user = [0x1000, 0, 64, 0x30014204];
         let launch: Vec<Prov> = (0..4).map(Prov::User).collect();
         let buffer = |dwords: Vec<Prov>, written, atomic| rdna::analysis::Resource { dwords, atomic, ..res(ResKind::Buffer, true, written) };
-        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &[false], &user, 0x10000, images, &|_| false, &mut |_| Some(64));
+        let writes = |r: &rdna::analysis::Resource, stray, images| launch_writes(std::slice::from_ref(r), stray, &[true], &[false], &user, 0x10000, images, &mut |_| None);
         let known = Some(vec![(0x1000, 67)]);
         assert_eq!(writes(&buffer(launch.clone(), true, false), false, None), known);
         assert_eq!(writes(&buffer(launch.clone(), false, true), false, None), known, "an atomic writes");
@@ -2392,8 +2393,15 @@ mod access_tests {
         loaded[2] = Prov::Mem(rdna::analysis::Ptr::User(0), 8);
         let loaded = buffer(loaded, true, false);
         assert_eq!(writes(&loaded, false, None), None);
-        let settled = |sources: &[(u64, u64)]| { assert_eq!(sources, [(0x1008, 4)]); true };
-        assert_eq!(launch_writes(std::slice::from_ref(&loaded), false, &[true], &[false], &user, 0x10000, None, &settled, &mut |_| Some(64)), known);
+        let from = |base: u64| {
+            let user = [base as u32, 0, 64, 0x30014204];
+            let mut words = loaded.clone();
+            words.dwords[0] = Prov::Const(0x1000);
+            launch_writes(std::slice::from_ref(&words), false, &[true], &[false], &user, 0x10000, None,
+                &mut |va| { assert_eq!(va, base + 8); Some(64) })
+        };
+        assert_eq!(from(0x2000), known);
+        assert_eq!(from(0x1000), None, "it writes its own V#");
         let picked = rdna::analysis::Resource { picked: true, ..buffer(launch.clone(), true, false) };
         assert_eq!(writes(&picked, false, None), None);
         assert_eq!(writes(&res(ResKind::Global, false, true), false, None), None);
@@ -2401,6 +2409,24 @@ mod access_tests {
         assert_eq!(writes(&image, false, None), None, "bound in place");
         assert_eq!(writes(&image, false, Some(vec![(0x8000, 64)])), Some(vec![(0x8000, 64)]));
         assert_eq!(writes(&res(ResKind::ImageTable, false, true), false, Some(vec![])), None);
+    }
+
+    /// CODEX's review of 6783c1c1: a V#'s writer that finishes between the read and the test left the
+    /// old base with nothing pending.
+    #[test]
+    fn a_descriptor_word_is_read_only_after_its_writers_are_ruled_out() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let word = |before: Option<Vec<(u64, u64)>>, own, writer| {
+            order.borrow_mut().clear();
+            settled(0x1000, &before, own, &|| { order.borrow_mut().push("test"); writer }, &|| { order.borrow_mut().push("read"); Some(7) })
+        };
+        assert_eq!(word(Some(vec![(0xffc, 4), (0x1004, 4)]), true, false), Some(7));
+        assert_eq!(*order.borrow(), ["test", "read"]);
+        assert_eq!(word(Some(vec![]), true, true), None, "a pending writer");
+        assert_eq!(*order.borrow(), ["test"]);
+        assert_eq!(word(Some(vec![(0x1003, 1)]), true, false), None, "an earlier node of the list");
+        assert_eq!(word(None, true, false), None, "an earlier node with unknown writes");
+        assert_eq!(word(Some(vec![]), false, false), None, "another address reaches it, no ticket pending");
     }
 
     /// The movie's writers (rig, 6783c1c1): typed stores that index a buffer of records.
