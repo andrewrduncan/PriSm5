@@ -39,6 +39,28 @@ pub enum Refusal {
     Unset { at: usize },
     Tail { at: usize },
     NoTail,
+    /// The host records do not fit the host list's fixed size.
+    Capacity,
+}
+
+impl Refusal {
+    /// The status words the GPU pass writes for it: (code, dword); the ok status is (0, 0).
+    pub fn code(&self) -> (u32, u32) {
+        let (code, at) = match *self {
+            Refusal::Opcode { at, .. } => (1, at),
+            Refusal::Truncated { at } => (2, at),
+            Refusal::Form { at } => (3, at),
+            Refusal::Register { at, .. } => (4, at),
+            Refusal::Source { at, .. } => (5, at),
+            Refusal::Initiator { at, .. } => (6, at),
+            Refusal::Program { at, .. } => (7, at),
+            Refusal::Unset { at } => (8, at),
+            Refusal::Tail { at } => (9, at),
+            Refusal::NoTail => (10, 0),
+            Refusal::Capacity => (11, 0),
+        };
+        (code, at as u32)
+    }
 }
 
 /// One dispatch of the list as the guest wrote it, with its state at the dispatch.
@@ -235,6 +257,80 @@ pub fn host_list_padded(dispatches: &[(GuestDispatch, HostProgram)], args_base: 
     Some(words)
 }
 
+/// The whole translation as the GPU pass does it, in its order: the list parses (its first
+/// refusal), then every program is placed (the first not placed), then the records fit
+/// `capacity`. The words: the records and the padding NOP's header (its body is not written).
+pub fn translate_host(words: &[u32], inputs: &Inputs<'_>, args_base: u64, capacity: usize) -> Result<Vec<u32>, Refusal> {
+    let dispatches = translate(words, inputs)?;
+    let mut host = host_list_padded(&dispatches, args_base, capacity).ok_or(Refusal::Capacity)?;
+    host.truncate((dispatches.len() * HOST_RECORD + 1).min(capacity));
+    Ok(host)
+}
+
+/// The GPU pass's state lanes: 0-15 user data, 16/17 program, 18-20 RSRC1-3, 21-23 thread
+/// counts, 24 RESOURCE_LIMITS (kept nowhere); for the host record also 25/26 the args address and
+/// 27 the initiator as emitted.
+const LANE_PGM: u32 = 16;
+const LANE_RSRC: u32 = 18;
+const LANE_THREADS: u32 = 21;
+const LANE_SINK: u32 = 24;
+const LANE_ARGS: u32 = 25;
+const LANE_INITIATOR: u32 = 27;
+
+/// Each SH register from 0x200 to 0x24f: its lane, or 0xff when a list may not set it.
+pub fn reg_slots() -> [u32; 0x50] {
+    std::array::from_fn(|i| match 0x200 + i as u32 {
+        r if USER_DATA.contains(&r) => r - 0x240,
+        PGM_LO => LANE_PGM,
+        PGM_HI => LANE_PGM + 1,
+        RSRC1 => LANE_RSRC,
+        RSRC2 => LANE_RSRC + 1,
+        RSRC3 => LANE_RSRC + 2,
+        r if NUM_THREAD.contains(&r) => LANE_THREADS + (r - 0x207),
+        RESOURCE_LIMITS => LANE_SINK,
+        _ => 0xff,
+    })
+}
+
+/// The host record as a template and, for each of its words, the lane it takes (`u32::MAX`:
+/// the template's word): found by encoding a record whose every variable word is a marker.
+pub fn host_template() -> (Vec<u32>, Vec<u32>) {
+    let marker = |lane: u32| 0x5a5a_0004 | lane << 8;
+    let short = |lane: u32| 0x5a_0004 | lane << 8;
+    let d = GuestDispatch {
+        at: 0, program: 0, rsrc: [0; 3], threads: [21, 22, 23].map(marker), user: std::array::from_fn(|i| marker(i as u32)),
+        args_offset: 0, initiator: marker(LANE_INITIATOR),
+    };
+    let host = HostProgram { va: u64::from(short(LANE_PGM + 1)) << 40 | u64::from(marker(LANE_PGM)) << 8,
+        rsrc1: marker(LANE_RSRC), rsrc2: marker(LANE_RSRC + 1) };
+    let args = u64::from(marker(LANE_ARGS + 1)) << 32 | u64::from(marker(LANE_ARGS));
+    let template = host_list(&[(d, host)], args);
+    let map = template.iter().map(|&w| match w {
+        w if w & 0xffff_00ff == 0x5a5a_0004 => w >> 8 & 0xff,
+        w if w == short(LANE_PGM + 1) => LANE_PGM + 1,
+        _ => u32::MAX,
+    }).collect();
+    (template, map)
+}
+
+/// The user SGPRs of the GPU pass (s0:1, its parameter block) and the block, in dwords:
+/// 0-1 the list, 2-3 its return address, 4-5 the register slots, 6-7 the program table (twelve
+/// dwords an entry: guest PGM_LO, PGM_HI, RSRC1, RSRC2, wave32; host PGM_LO, PGM_HI, RSRC1,
+/// RSRC2), 8-9 the live ranges (start, end: four dwords), 10-11 the host list, 12-13 the record
+/// template, 14-15 its lane map, 16-17 the status (code, dword, records), 18-19 the args base,
+/// 20 the list's dwords, 21 the known user data (a bit each), 22 programs, 23 ranges, 24 the
+/// host list's capacity in dwords, 25-40 the caller's user data.
+pub const PASS_RSRC2: u32 = 2 << 1;
+pub const PASS: &str = include_str!("gpu_list_pass.s");
+
+/// The status words of a translation.
+pub fn status(result: &Result<Vec<u32>, Refusal>) -> [u32; 3] {
+    match result {
+        Ok(words) => [0, 0, (words.len() / HOST_RECORD) as u32],
+        Err(r) => { let (code, at) = r.code(); [code, at, 0] }
+    }
+}
+
 /// The words of the dumped list at `DS_GPU_LIST_DUMP` (a file of little-endian dwords), when set.
 #[cfg(test)]
 fn dumped() -> Option<Vec<u32>> {
@@ -368,6 +464,183 @@ mod tests {
         assert_eq!(padded[5 * HOST_RECORD] >> 16 & 0x3fff, (3 * HOST_RECORD - 2) as u32);
         assert_eq!(host_list_padded(&out, 0, 5 * HOST_RECORD + 1).unwrap()[5 * HOST_RECORD], 0xffff_1000);
         assert_eq!(host_list_padded(&out, 0, 4 * HOST_RECORD), None);
+    }
+
+    /// The template and its lanes give exactly the encoder's words for real dispatches.
+    #[test]
+    fn the_record_template_and_its_lanes_give_the_encoders_words() {
+        let out = translate_with(&list(4), &|_, _| true, &placed).unwrap();
+        let (template, map) = host_template();
+        assert_eq!(template.len(), HOST_RECORD);
+        assert_eq!(map.iter().filter(|&&m| m != u32::MAX).count(), 16 + 2 + 2 + 3 + 2 + 1);
+        let args_base = 0x12_3456_7000;
+        let mut words = Vec::new();
+        for (d, host) in &out {
+            let mut lanes = [0u32; 32];
+            lanes[..16].copy_from_slice(&d.user);
+            lanes[16] = (host.va >> 8) as u32;
+            lanes[17] = (host.va >> 40) as u32;
+            (lanes[18], lanes[19]) = (host.rsrc1, host.rsrc2);
+            lanes[21..24].copy_from_slice(&d.threads);
+            let args = args_base + u64::from(d.args_offset);
+            (lanes[25], lanes[26], lanes[27]) = (args as u32, (args >> 32) as u32, d.initiator | 4);
+            words.extend(template.iter().zip(&map).map(|(&t, &m)| if m == u32::MAX { t } else { lanes[m as usize] }));
+        }
+        assert_eq!(words, host_list(&out, args_base));
+        let slots = reg_slots();
+        assert_eq!((slots[0x40], slots[0x4f], slots[0x0c], slots[0x13], slots[0x09], slots[0x15], slots[0x0a]), (0, 15, 16, 19, 23, 24, 0xff));
+    }
+
+    /// The pass's order: a parse refusal before a program not placed, that before capacity.
+    #[test]
+    fn the_host_translation_refuses_in_the_passs_order() {
+        let inputs = |programs: &'static dyn Fn(u64, u32, u32, bool) -> Option<HostProgram>| Inputs {
+            return_va: RETURN, user_in: [None; 16], readable: &|_, _| true, pairs: &pairs, programs };
+        let ok = translate_host(&list(3), &inputs(&placed), 0, 4 * HOST_RECORD).unwrap();
+        assert_eq!((ok.len(), status(&Ok(ok.clone()))), (3 * HOST_RECORD + 1, [0, 0, 3]));
+        assert_eq!(translate_host(&list(3), &inputs(&|_, _, _, _| None), 0, 4 * HOST_RECORD), Err(Refusal::Program { at: 14, va: 0x8_071b_e000 }));
+        let mut w = list(3);
+        w[42] = 0xc000_4600; // record 2's SET_SH_REG: after the first program, before the tail
+        assert_eq!(translate_host(&w, &inputs(&|_, _, _, _| None), 0, 4 * HOST_RECORD).unwrap_err().code(), (1, 42));
+        assert_eq!(translate_host(&list(3), &inputs(&placed), 0, 2 * HOST_RECORD), Err(Refusal::Capacity));
+        assert_eq!(translate_host(&list(3), &inputs(&placed), 0, 3 * HOST_RECORD).unwrap().len(), 3 * HOST_RECORD);
+    }
+
+    #[test]
+    fn the_pass_lifts_when_a_bridge_is_present() {
+        let Ok(path) = std::env::var("DS_NATIVE_ACO") else { return };
+        let bridge = crate::program::aco::Bridge::load(&path).unwrap();
+        let lifted = bridge.lift_wave(crate::device::GfxLevel::Gfx12, 64, PASS, Some(PASS_RSRC2), 0).unwrap();
+        assert!(!lifted.code.is_empty());
+    }
+
+/// The pass on the GPU against `translate_host`, word for word and status for status: a list of
+    /// records whose pair blocks, register slots, program table, live ranges, record template and
+    /// parameters sit in one buffer; then the same list broken each way the pass refuses.
+    #[test]
+    #[ignore = "native AMD GPU under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_the_pass_writes_what_the_model_gives() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let dev = Arc::new(crate::device::Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let program = crate::program::aco::bridge().unwrap().lift(gfx, PASS, Some(PASS_RSRC2), 0).unwrap();
+        let code = crate::queue::GpuBuf::shader_data(&dev, 64 << 10, true).unwrap();
+        code.write(0, &program.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let mem = crate::queue::GpuBuf::shader_data(&dev, 1 << 20, false).unwrap();
+        let mut queue = crate::queue::Queue::new(&dev, crate::sync::QueueId(0), crate::queue::Engine::Gfx).unwrap();
+        // Offsets in `mem`.
+        let (list_at, blocks_at, slots_at, programs_at, ranges_at, template_at, map_at, params_at, status_at, out_at) =
+            (0u64, 0x2_0000u64, 0x3_0000u64, 0x3_1000u64, 0x3_2000u64, 0x3_3000u64, 0x3_4000u64, 0x3_5000u64, 0x3_6000u64, 0x4_0000u64);
+        let shared = mem.va + blocks_at;
+        let own = |n: u32| mem.va + blocks_at + 0x100 + u64::from(n) * 0x60;
+        let ret = mem.va + 0x1_0000;
+        let args_base = 0x7_0000_0000u64;
+        let guest_pgm = 0x8_071b_e000u64;
+        let host = HostProgram { va: 0x9_1234_5600, rsrc1: 0x1111, rsrc2: 0x0090 };
+        let mut blocks = vec![0u32; 0x4000];
+        let mut put_pairs = |va: u64, pairs: &[(u32, u32)]| {
+            let i = ((va - mem.va - blocks_at) / 4) as usize;
+            for (k, &(r, v)) in pairs.iter().enumerate() { blocks[i + 2 * k] = r; blocks[i + 2 * k + 1] = v; }
+        };
+        put_pairs(shared, &[(PGM_LO, (guest_pgm >> 8) as u32), (PGM_HI, 0), (RSRC1, 0x402c_0041), (RSRC2, 0x90),
+            (0x207, 64), (0x208, 1), (0x209, 1), (RSRC3, 0), (RESOURCE_LIMITS, 0), (0x244, 7)]);
+        for n in 0..8 {
+            put_pairs(own(n), &(0..10).map(|i| (0x245 + i, n * 100 + i)).collect::<Vec<_>>());
+        }
+        let record = |n: u32| {
+            let mut w = Vec::new();
+            w.extend(load(shared, 10));
+            w.extend(load(own(n), 10));
+            w.extend([0xc004_7600, 0x240, n, 0, 0, 0x1_0000]);
+            w.extend([0xc001_1602, n * 16, 0x8041]);
+            w
+        };
+        let good = |records: u32| {
+            let mut w: Vec<u32> = (0..records).flat_map(record).collect();
+            w.extend(tail(ret));
+            w.resize(w.len() + 9, 0xffff_1000);
+            w
+        };
+        let (template, map) = host_template();
+        let words_of = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut run = |words: &[u32], placed_too: bool, live: bool, capacity: u32| {
+            let ranges: Vec<(u64, u64)> = if live { vec![(mem.va, mem.va + (1 << 20))] } else { vec![] };
+            let table: Vec<u32> = if placed_too {
+                vec![(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
+                    (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 0, 0, 0]
+            } else { vec![] };
+            mem.write(list_at, &words_of(words));
+            mem.write(blocks_at, &words_of(&blocks));
+            mem.write(slots_at, &words_of(&reg_slots()));
+            mem.write(programs_at, &words_of(&table));
+            mem.write(ranges_at, &words_of(&ranges.iter().flat_map(|&(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]).collect::<Vec<_>>()));
+            mem.write(template_at, &words_of(&template));
+            mem.write(map_at, &words_of(&map));
+            mem.write(status_at, &words_of(&[0xdead; 3]));
+            mem.write(out_at, &vec![0xee; capacity as usize * 4 + 64]);
+            let va = |off: u64| [(mem.va + off) as u32, ((mem.va + off) >> 32) as u32];
+            let mut params = Vec::new();
+            for off in [list_at] { params.extend(va(off)); }
+            params.extend([ret as u32, (ret >> 32) as u32]);
+            for off in [slots_at, programs_at, ranges_at, out_at, template_at, map_at, status_at] { params.extend(va(off)); }
+            params.extend([args_base as u32, (args_base >> 32) as u32]);
+            params.extend([words.len() as u32, 0, table.len() as u32 / 12, ranges.len() as u32, capacity]);
+            params.extend([0u32; 16]);
+            mem.write(params_at, &words_of(&params));
+            let mut ib = crate::pm4::Ib::for_ring(gfx.is_gfx12(), false);
+            ib.acquire_inv();
+            ib.dispatch(&crate::pm4::Dispatch {
+                code_va: code.va, rsrc1: ((program.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
+                rsrc2: PASS_RSRC2, rsrc3: 0, tmpring: 0, initiator: 1, threads: [64, 1, 1], groups: [1, 1, 1],
+                user: va(params_at).to_vec(),
+            });
+            ib.cs_partial_flush();
+            ib.acquire_inv();
+            let t = queue.submit(&mut ib, &[], 0).unwrap();
+            assert!(queue.wait(t.seq, Duration::from_secs(5)).unwrap(), "the pass did not finish");
+            assert!(dev.new_fault().is_none());
+            let read = |off: u64, n: usize| (0..n).map(|i| {
+                let d = mem.read_u64(off + 4 * i as u64 & !7);
+                if (off + 4 * i as u64) % 8 == 0 { d as u32 } else { (d >> 32) as u32 }
+            }).collect::<Vec<u32>>();
+            let got = read(status_at, 3);
+            // The model with the same tables.
+            let readable = |va: u64, bytes: u64| ranges.iter().any(|&(a, b)| a <= va && va + bytes <= b);
+            let pairs = |va: u64, count: u32| {
+                let i = ((va.checked_sub(mem.va + blocks_at)?) / 4) as usize;
+                Some((0..count as usize).map(|k| (blocks[i + 2 * k], blocks[i + 2 * k + 1])).collect())
+            };
+            let programs = |va: u64, r1: u32, r2: u32, w32: bool| (placed_too && va == guest_pgm && r1 == 0x402c_0041 && r2 == 0x90 && w32).then_some(host);
+            let inputs = Inputs { return_va: ret, user_in: [Some(0); 16], readable: &readable, pairs: &pairs, programs: &programs };
+            let model = translate_host(words, &inputs, args_base, capacity as usize);
+            assert_eq!(got, status(&model), "status");
+            if let Ok(expected) = model {
+                assert_eq!(read(out_at, expected.len()), expected, "host words");
+            }
+        };
+        let cap = 16 * HOST_RECORD as u32;
+        run(&good(5), true, true, cap);
+        run(&good(1), true, true, HOST_RECORD as u32 + 1);
+        run(&good(3), true, true, 3 * HOST_RECORD as u32);
+        run(&good(3), true, true, 2 * HOST_RECORD as u32); // capacity
+        run(&good(3), false, true, cap); // program not placed
+        run(&good(3), true, false, cap); // source not live
+        let mut w = good(3);
+        w[42] = 0xc000_4600; // an opcode outside the set
+        run(&w, true, true, cap);
+        let mut w = good(2);
+        w[16] |= 1 << 3; // an initiator bit outside the set
+        run(&w, true, true, cap);
+        let mut w = good(2);
+        w[9] = 0x300; // a register outside the set
+        run(&w, true, true, cap);
+        let mut w = good(2);
+        let at = w.len() - 9 - 14 + 9;
+        w[at] ^= 4; // the tail returns elsewhere
+        run(&w, true, true, cap);
+        let w: Vec<u32> = (0..2).flat_map(record).collect();
+        run(&w, true, true, cap); // no tail
     }
 
     #[test]
