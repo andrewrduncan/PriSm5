@@ -741,6 +741,7 @@ impl NativeBackend {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = Instant::now();
+        table_recipes::watch(&self.host);
         let info = plan_for(&self.code, self.host.as_ref(), launch);
         time("program: plan", t0.elapsed());
         let info = info?;
@@ -1534,17 +1535,10 @@ fn bounded_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<
     for instruction in code {
         let Some(&(index, _)) = plan.inst_res.get(&instruction.pc) else { continue; };
         if plan.resources.get(index).is_none_or(|r| r.kind != ResKind::Buffer) { continue; }
-        let plain = instruction.enc == rdna::Enc::Mubuf && !instruction.buf_idxen()
-            && matches!(instruction.base_name(), Some(
-                "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4"
-                | "buffer_store_dword" | "buffer_store_dwordx2" | "buffer_store_dwordx3" | "buffer_store_dwordx4"
-                | "buffer_load_sbyte" | "buffer_load_ubyte" | "buffer_load_sshort" | "buffer_load_ushort"
-                | "buffer_load_sbyte_d16" | "buffer_load_sbyte_d16_hi"
-                | "buffer_load_ubyte_d16" | "buffer_load_ubyte_d16_hi"
-                | "buffer_load_short_d16" | "buffer_load_short_d16_hi"
-                | "buffer_store_byte" | "buffer_store_byte_d16_hi"
-                | "buffer_store_short" | "buffer_store_short_d16_hi"
-            ));
+        // Any vector buffer access without an index: raw mode 3 drops one whose offset, SOFFSET
+        // and payload pass NUM_RECORDS, typed, atomic or plain alike (rdna::emu
+        // `plain_vector_oob`, probed on gfx1011 and gfx1036).
+        let plain = matches!(instruction.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf) && !instruction.buf_idxen();
         bounded[index] = Some(bounded[index].unwrap_or(true) && plain);
     }
     bounded.into_iter().map(|proof| proof.unwrap_or(false)).collect()
@@ -1621,9 +1615,10 @@ fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)])
         .then_some("submit: barriers only")
 }
 
-/// Per resource, whether every use of the buffer is a vector access that indexes its records
-/// (IDXEN) with a constant SOFFSET, which is added outside the bounds check: a record's bytes are
-/// then all it reaches (`record_extent`).
+/// Per resource, whether every use of the buffer is a vector access with a constant SOFFSET,
+/// which is added outside the bounds check: in a buffer of records (`record_extent`: OOB_SELECT 0)
+/// the index (0 without IDXEN) and the payload's end within STRIDE are checked, so the records'
+/// bytes are then all it reaches.
 fn indexed_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<bool> {
     let mut indexed = vec![None; plan.resources.len()];
     for i in code {
@@ -1631,7 +1626,9 @@ fn indexed_buffer_uses(plan: &rdna::analysis::Plan, code: &[rdna::Inst]) -> Vec<
         let Some(all) = indexed.get_mut(r) else { continue };
         // (Inline constants 0..=64, and the null register, which reads as 0.)
         let offset = i.buf_soffset();
-        let ok = matches!(i.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf) && i.buf_idxen()
+        // (Without IDXEN the index is 0: OOB_SELECT 0 still drops a payload past STRIDE, rdna::emu
+        // `plain_vector_oob`, probed on gfx1011 and gfx1036.)
+        let ok = matches!(i.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf)
             && ((128..=192).contains(&offset) || offset == rdna::OP_NULL);
         *all = Some(all.unwrap_or(true) && ok);
     }
@@ -2721,7 +2718,15 @@ mod access_tests {
         let words = a.words();
         let code = rdna::decode_words(&words).unwrap();
         let plan = ComputePlan::new(&words, launch).unwrap();
-        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [false]);
+        // (Typed and atomic accesses are range-checked as plain ones are, in raw mode 3.)
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [true]);
+        let mut a = Asm::new();
+        a.mubuf("buffer_atomic_add", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let words = a.words();
+        let code = rdna::decode_words(&words).unwrap();
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(bounded_buffer_uses(plan.resources(), &code), [true]);
     }
 
     /// What clears a later command read: each kind of write that has no proved range keeps it waiting.
@@ -2798,7 +2803,9 @@ mod access_tests {
         };
         assert_eq!(uses(I(0), false, true), [true]);
         assert_eq!(uses(I(0), true, true), [true], "the check covers a VGPR offset");
-        assert_eq!(uses(I(0), true, false), [false], "no index");
+        // (No index: index 0, and the payload's end is still checked against STRIDE.)
+        assert_eq!(uses(I(0), true, false), [true], "no index");
+        assert_eq!(uses(I(0), false, false), [true], "no index or offset");
         assert_eq!(uses(S(5), false, true), [false], "a run-time SOFFSET is outside the check");
     }
 

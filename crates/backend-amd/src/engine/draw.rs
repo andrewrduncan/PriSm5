@@ -245,6 +245,24 @@ fn dead_input(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<
     })
 }
 
+// The table relocates PRIM_MASK in scalar registers. On the direct GFX12
+// path the guest SPI_PS_INPUT masks are emitted unchanged, so interpolants
+// and position retain their VGPRs. Leave room for the aligned table pointer.
+fn gfx12_ps_table_entry([ena, addr]: [u32; 2], wave: u8, rsrc2: u32) -> bool {
+    wave == 64 && rsrc2 & 1 == 0 && gfx12_state::ps_user_sgprs(rsrc2) <= 30
+        && ena != 0 && ena & !addr == 0 && addr <= 0xffff
+}
+
+// A 2D reader can also sample a volume. The existing GFX12 shadow can
+// represent one mip of a volume, and still validates format and extent.
+fn gfx12_static_view(words: Option<&[u32]>) -> bool {
+    words.is_some_and(|w| w.len() == 8 && match w[3] >> 28 {
+        9 => w[4] == 0,
+        10 => w[4] >> 13 == 0 && w[5] & 0xf0 == 0 && w[3] & 0xff000 == 0,
+        _ => false,
+    })
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
@@ -1009,10 +1027,20 @@ s_endpgm
         // a written resource's extent is unknown.
         let stage_writes = super::access(resources, &descriptors, &[]).writes;
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
+        static PS_2D: OnceLock<bool> = OnceLock::new();
+        let inputs = [read(0x286cc), read(0x286d0)];
+        let table_entry = host == NativeGfx::Gfx11 || inputs == [2; 2]
+            || (matches!(stage, GraphicsStage::Pixel) && gfx12_access_checked
+                && *PS_2D.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_2D").as_deref() == Ok("1"))
+                && gfx12_ps_table_entry(inputs, wave, rsrc2) && !plan.pixel_writes_memory
+                && resources.iter().zip(&descriptors).any(|(r, d)| r.kind == ResKind::Image
+                    && d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9))
+                && resources.iter().zip(&descriptors).all(|(r, d)| !r.written && r.kind != ResKind::ImageTable
+                    && (r.kind != ResKind::Image || (!r.runtime && !r.open && !r.picked && gfx12_static_view(d.as_deref())))));
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
         let owned_colour_input = !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
-            && [read(0x286cc), read(0x286d0)] == [2; 2]
+            && table_entry
             && {
                 let colours = self.graphics.gfx12_colours.lock().unwrap();
                 resources.iter().zip(&descriptors).filter(|(res, _)| res.kind == ResKind::Image && !res.written)
@@ -1028,9 +1056,13 @@ s_endpgm
         });
         let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
         lap("stage key");
+        let es = matches!(stage, GraphicsStage::Primitive);
         if let Some(v) = cache.lock().unwrap().get(&key) {
+            super::time(if es { "draw: ES placed hit" } else { "draw: PS placed hit" }, Duration::ZERO);
             return v.clone().map(|s| (stage_writes, s));
         }
+        let t_miss = Instant::now();
+        note_stage_miss(&key, resources);
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -1080,6 +1112,7 @@ s_endpgm
         } else {
             graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
         };
+        super::time(if es { "draw: ES miss prepare" } else { "draw: PS miss prepare" }, t_miss.elapsed());
         let result = prepared.and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
                 crate::watchdog::note_program(placed.va, || format!("{stage:?} guest {:#x}", launch.code_base));
@@ -1093,7 +1126,7 @@ s_endpgm
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
                 && !crate::watchdog::diag_off("ps-table")
-                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
+                && table_entry
                 && (owned_colour_input || e.contains("nontrivial host image layout")
                     || sampled_array_input && e.contains("is not converted for Gfx12")) => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
@@ -1116,6 +1149,20 @@ s_endpgm
             }
             r => r,
         };
+        // The aggregate skip report strips register values and stage identity.
+        static LOG_LAYOUT: OnceLock<bool> = OnceLock::new();
+        if host == NativeGfx::Gfx12 && *LOG_LAYOUT.get_or_init(|| std::env::var("DS_NATIVE_LAYOUT_LOG").as_deref() == Ok("1")) {
+            if let Err(e) = &result {
+                if e.contains("nontrivial host image layout") || e.contains("image table:") {
+                    static SEEN: Mutex<Option<std::collections::HashSet<(u8, u64, [u32; 2], bool)>>> = Mutex::new(None);
+                    let mut seen = SEEN.lock().unwrap();
+                    let seen = seen.get_or_insert_with(Default::default);
+                    if seen.len() < 128 && seen.insert((stage as u8, code_base, inputs, table_entry)) {
+                        eprintln!("native layout {stage:?} {code_base:#x} inputs={inputs:x?} rsrc2={rsrc2:#x} table_entry={table_entry} images={images:08x?}: {e}");
+                    }
+                }
+            }
+        }
         if shadowed && result.is_err() {
             if plain_call {
                 // The table cannot take it: the written shadows go back to the guest's bytes
@@ -1132,6 +1179,7 @@ s_endpgm
             // (Not cached: the next call tries the write-back fallback again.)
             return result.map(|s| (stage_writes, s));
         }
+        super::time(if es { "draw: ES placed miss" } else { "draw: PS placed miss" }, t_miss.elapsed());
         let mut stages = cache.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
@@ -1156,6 +1204,95 @@ fn cb_format_bytes(format: u32) -> Option<u64> {
 /// Whether a write of `[start, end)` reaches a private colour target of `size` bytes at `base`.
 fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
     start < base.saturating_add(size) && base < end
+}
+
+/// Counts what changed in a placed-stage key that missed, against the last key of the same
+/// stage and code (CODEX 05:21: ES time outside every timed step). Counters only; the first
+/// 24 misses that are not a program's first use are also printed with their changed parts.
+fn note_stage_miss(key: &StageKey, resources: &[rdna::analysis::Resource]) {
+    static LAST: Mutex<Option<HashMap<(u8, u64), StageKey>>> = Mutex::new(None);
+    static PRINTED: AtomicU64 = AtomicU64::new(0);
+    let es = key.0 == GraphicsStage::Primitive as u8;
+    let mut last = LAST.lock().unwrap();
+    let last = last.get_or_insert_with(Default::default);
+    if last.len() > 65536 {
+        last.clear();
+    }
+    let Some(before) = last.insert((key.0, key.1), key.clone()) else {
+        super::time(if es { "ES miss: first use of code" } else { "PS miss: first use of code" }, Duration::ZERO);
+        return;
+    };
+    let mut why = Vec::new();
+    if (before.2, before.3, before.4) != (key.2, key.3, key.4) {
+        why.push("rsrc/wave".to_string());
+    }
+    if before.5 != key.5 {
+        why.push("owned colour".to_string());
+    }
+    if before.6.len() != key.6.len() {
+        why.push("descriptor count".to_string());
+    } else {
+        for (i, (a, b)) in before.6.iter().zip(&key.6).enumerate() {
+            if a == b {
+                continue;
+            }
+            let kind = resources.get(i).map(|r| r.kind);
+            let part = match (kind, a.as_deref(), b.as_deref()) {
+                // A V#'s base is w0 and w1's low 16 bits; a T#'s is w0 and w1's low 8.
+                (Some(ResKind::Buffer), Some(a), Some(b)) if a.len() == 4 && b.len() == 4
+                    && a[1] >> 16 == b[1] >> 16 && a[2..] == b[2..] => "V# base",
+                (Some(ResKind::Buffer), Some(a), Some(b)) if a.len() == 4 && b.len() == 4
+                    && a[..2] == b[..2] && a[3] == b[3] => "V# records",
+                (Some(ResKind::Buffer), ..) => "V# other",
+                (Some(ResKind::Image), Some(a), Some(b)) if a.len() == b.len() && a.len() >= 2
+                    && a[1] >> 8 == b[1] >> 8 && a[2..] == b[2..] => "T# base",
+                (Some(ResKind::Image), ..) => "T# other",
+                (Some(ResKind::Sampler), ..) => "S#",
+                _ => "other descriptor",
+            };
+            why.push(format!("{part} {i}"));
+        }
+    }
+    for ((reg, a), (_, b)) in before.7.iter().zip(&key.7) {
+        if a != b {
+            why.push(format!("reg {reg:#x}"));
+        }
+    }
+    let counter = |part: &str| -> &'static str {
+        match (es, part.split(' ').next().unwrap_or("")) {
+            (true, "rsrc/wave") => "ES miss: rsrc/wave",
+            (true, "owned") => "ES miss: owned colour",
+            (true, "descriptor") => "ES miss: descriptor count",
+            (true, "V#") if part.starts_with("V# base") => "ES miss: V# base",
+            (true, "V#") if part.starts_with("V# records") => "ES miss: V# records",
+            (true, "V#") => "ES miss: V# other",
+            (true, "T#") if part.starts_with("T# base") => "ES miss: T# base",
+            (true, "T#") => "ES miss: T# other",
+            (true, "S#") => "ES miss: S#",
+            (true, "reg") => "ES miss: NGG register",
+            (true, _) => "ES miss: other",
+            (false, "reg") => "PS miss: register",
+            (false, "T#") if part.starts_with("T# base") => "PS miss: T# base",
+            (false, "T#") => "PS miss: T# other",
+            (false, "V#") => "PS miss: V#",
+            (false, "S#") => "PS miss: S#",
+            (false, _) => "PS miss: other",
+        }
+    };
+    if why.is_empty() {
+        // The same key as the last miss of this code: it was evicted or never cached.
+        super::time(if es { "ES miss: same key (evicted or uncached)" } else { "PS miss: same key (evicted or uncached)" }, Duration::ZERO);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for part in &why {
+        let c = counter(part);
+        if seen.insert(c) {
+            super::time(c, Duration::ZERO);
+        }
+    }
+    if PRINTED.fetch_add(1, Ordering::Relaxed) < 24 {
+        eprintln!("native placed-stage miss: {} code {:#x}: {}", if es { "ES" } else { "PS" }, key.1, if why.is_empty() { "same key".into() } else { why.join(", ") });
+    }
 }
 
 fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics::HostImageFormat)> {
@@ -1571,6 +1708,37 @@ mod target_tests {
 #[cfg(test)]
 mod gfx12_draw_tests {
     use super::*;
+
+    #[test]
+    fn direct_ps_table_preserves_guest_inputs_and_needs_two_free_user_sgprs() {
+        for inputs in [[0x302, 0x302], [2, 0x8002], [0x20, 0x20]] {
+            assert!(gfx12_ps_table_entry(inputs, 64, 30 << 1));
+        }
+        for inputs in [[0, 0], [0x302, 2], [2, 0x10002]] {
+            assert!(!gfx12_ps_table_entry(inputs, 64, 0));
+        }
+        for rsrc2 in [1, 31 << 1, 1 << 27] {
+            assert!(!gfx12_ps_table_entry([0x302; 2], 64, rsrc2));
+        }
+        assert!(!gfx12_ps_table_entry([0x302; 2], 32, 0));
+        let mut w = [0; 8];
+        w[3] = 9 << 28;
+        assert!(gfx12_static_view(Some(&w)));
+        assert!(!gfx12_static_view(None));
+        assert!(!gfx12_static_view(Some(&w[..4])));
+        w[4] = 1;
+        assert!(!gfx12_static_view(Some(&w)));
+        w[4] = 0;
+        w[3] = 13 << 28;
+        assert!(!gfx12_static_view(Some(&w)));
+        let mut volume = [0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x47, 0x700000, 0, 0];
+        assert!(gfx12_static_view(Some(&volume)));
+        volume[5] |= 1 << 4;
+        assert!(!gfx12_static_view(Some(&volume)));
+        volume[5] = 0;
+        volume[4] |= 1 << 16;
+        assert!(!gfx12_static_view(Some(&volume)));
+    }
 
     #[test]
     fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
