@@ -31,9 +31,9 @@ pub fn active() -> bool {
 pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64, swap_rb: bool) {
     #[cfg(gpu_vulkan)]
     {
-        // (Not applied by the Vulkan presenter yet: `swapped_order` is only asked on Metal.)
-        let _ = swap_rb;
-        super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
+        // (Asked for only where `swapped_order` has the other order for this format.)
+        let shown_as = if swap_rb { swapped_order(format, Some(true)).or_else(|| swapped_order(format, Some(false))).map(hal::vulkan::format) } else { None };
+        super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), shown_as, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
     }
     #[cfg(gpu_metal)]
     super::present_metal::image(image, format, width, height, hdr, buffer, swap_rb);
@@ -97,9 +97,8 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
                 let all = super::images::with(|im| im.at_base_report(buffer));
                 crate::info!("present: buffer {buffer:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}");
             }
-            // (The display's channel order: on Metal for now; the Vulkan presenter keeps the
-            // image's.)
-            let swap = cfg!(gpu_metal) && swapped_order(format, red_high()).is_some();
+            // (The display's channel order.)
+            let swap = swapped_order(format, red_high()).is_some();
             self::image(image, format, width, height, hdr(), buffer, swap);
             return;
         }
@@ -142,7 +141,7 @@ pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> O
         let raw = im.read_back(image, format, width, height)?;
         // (Converted as the display shows it: the image's bits in the display's channel order,
         // as presented, `guest_buffer`.)
-        let format = if cfg!(gpu_metal) { swapped_order(format, red_high).unwrap_or(format) } else { format };
+        let format = swapped_order(format, red_high).unwrap_or(format);
         Ok(DisplayReadback { raw, format, width, height })
     })
 }
