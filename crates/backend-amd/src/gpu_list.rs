@@ -317,17 +317,18 @@ pub fn host_template() -> (Vec<u32>, Vec<u32>) {
 /// 0-1 the list, 2-3 its return address, 4-5 the register slots, 6-7 the program table (twelve
 /// dwords an entry: guest PGM_LO, PGM_HI, RSRC1, RSRC2, wave32; host PGM_LO, PGM_HI, RSRC1,
 /// RSRC2), 8-9 the live ranges (start, end: four dwords), 10-11 the host list, 12-13 the record
-/// template, 14-15 its lane map, 16-17 the status (code, dword, records), 18-19 the args base,
+/// template, 14-15 its lane map, 16-17 the status (`status`), 18-19 the args base,
 /// 20 the list's dwords, 21 the known user data (a bit each), 22 programs, 23 ranges, 24 the
 /// host list's capacity in dwords, 25-40 the caller's user data.
 pub const PASS_RSRC2: u32 = 2 << 1;
 pub const PASS: &str = include_str!("gpu_list_pass.s");
 
-/// The status words of a translation.
-pub fn status(result: &Result<Vec<u32>, Refusal>) -> [u32; 3] {
+/// The status words of a translation: code, dword, records, then one nonzero word for each
+/// branch the CP takes on it (COND_EXEC): ok, refused.
+pub fn status(result: &Result<Vec<u32>, Refusal>) -> [u32; 5] {
     match result {
-        Ok(words) => [0, 0, (words.len() / HOST_RECORD) as u32],
-        Err(r) => { let (code, at) = r.code(); [code, at, 0] }
+        Ok(words) => [0, 0, (words.len() / HOST_RECORD) as u32, 1, 0],
+        Err(r) => { let (code, at) = r.code(); [code, at, 0, 0, 1] }
     }
 }
 
@@ -497,7 +498,7 @@ mod tests {
         let inputs = |programs: &'static dyn Fn(u64, u32, u32, bool) -> Option<HostProgram>| Inputs {
             return_va: RETURN, user_in: [None; 16], readable: &|_, _| true, pairs: &pairs, programs };
         let ok = translate_host(&list(3), &inputs(&placed), 0, 4 * HOST_RECORD).unwrap();
-        assert_eq!((ok.len(), status(&Ok(ok.clone()))), (3 * HOST_RECORD + 1, [0, 0, 3]));
+        assert_eq!((ok.len(), status(&Ok(ok.clone()))), (3 * HOST_RECORD + 1, [0, 0, 3, 1, 0]));
         assert_eq!(translate_host(&list(3), &inputs(&|_, _, _, _| None), 0, 4 * HOST_RECORD), Err(Refusal::Program { at: 14, va: 0x8_071b_e000 }));
         let mut w = list(3);
         w[42] = 0xc000_4600; // record 2's SET_SH_REG: after the first program, before the tail
@@ -577,7 +578,7 @@ mod tests {
             mem.write(ranges_at, &words_of(&ranges.iter().flat_map(|&(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]).collect::<Vec<_>>()));
             mem.write(template_at, &words_of(&template));
             mem.write(map_at, &words_of(&map));
-            mem.write(status_at, &words_of(&[0xdead; 3]));
+            mem.write(status_at, &words_of(&[0xdead; 5]));
             mem.write(out_at, &vec![0xee; capacity as usize * 4 + 64]);
             let va = |off: u64| [(mem.va + off) as u32, ((mem.va + off) >> 32) as u32];
             let mut params = Vec::new();
@@ -604,7 +605,7 @@ mod tests {
                 let d = mem.read_u64(off + 4 * i as u64 & !7);
                 if (off + 4 * i as u64) % 8 == 0 { d as u32 } else { (d >> 32) as u32 }
             }).collect::<Vec<u32>>();
-            let got = read(status_at, 3);
+            let got = read(status_at, 5);
             // The model with the same tables.
             let readable = |va: u64, bytes: u64| ranges.iter().any(|&(a, b)| a <= va && va + bytes <= b);
             let pairs = |va: u64, count: u32| {
@@ -641,6 +642,170 @@ mod tests {
         run(&w, true, true, cap);
         let w: Vec<u32> = (0..2).flat_map(record).collect();
         run(&w, true, true, cap); // no tail
+    }
+
+/// GPU-SIDE-CP (a) + (b) end to end, R2 08:46: a list the GPU writes in the same submission
+    /// (a CP copy from staging: at submit the list's memory is junk), GR's size (41,970 dwords,
+    /// so the pass is long), the pass, then the CP's choice on its status behind a CS partial
+    /// flush, an acquire and PFP_SYNC_ME: the host list as a called IB when ok; when refused, a
+    /// wait on a label the CPU writes once it has read the status and built the list itself (here
+    /// with the program placed at 'retire'), then that IB. Every record's dispatch must store its
+    /// own user data, in both arms.
+    #[test]
+    #[ignore = "native AMD GPU under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_a_list_the_gpu_writes_runs_on_the_host_list_or_the_cpu_path() {
+        use crate::queue::GpuBuf;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        // The host program of every record: user 0:1 the results, 2 the record, 5 its value.
+        const WRITER: &str = "\
+s_lshl_b32 s8, s2, 2
+v_mov_b32_e32 v0, s8
+v_mov_b32_e32 v1, s5
+global_store_dword v0, v1, s[0:1]
+s_endpgm
+";
+        let dev = Arc::new(crate::device::Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let bridge = crate::program::aco::bridge().unwrap();
+        let pass = bridge.lift(gfx, PASS, Some(PASS_RSRC2), 0).unwrap();
+        let writer = bridge.lift_wave(gfx, 32, WRITER, Some(8 << 1), 0).unwrap();
+        let code = GpuBuf::shader_data(&dev, 64 << 10, true).unwrap();
+        let bytes = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        code.write(0, &bytes(&pass.code));
+        code.write(0x8000, &bytes(&writer.code));
+        let mem = GpuBuf::shader_data(&dev, 1 << 20, false).unwrap();
+        let staging = GpuBuf::shader_data(&dev, 256 << 10, false).unwrap();
+        // The host list and the CPU path's list are fetched by the CP as IBs: executable
+        // mappings only (a CPF permission fault and a GPU reset otherwise, 08:49Z).
+        let lists = GpuBuf::shader_data(&dev, 0x4_0000, true).unwrap();
+        let (out_va, fallback_va) = (lists.va, lists.va + 0x2_0000);
+        let (list_at, blocks_at, slots_at, programs_at, ranges_at, template_at, map_at, params_at, status_at, label_at, results_at, args_at) =
+            (0u64, 0x3_0000u64, 0x3_8000u64, 0x3_8400u64, 0x3_8800u64, 0x3_8c00u64, 0x3_9000u64, 0x3_9400u64, 0x3_9800u64, 0x3_9900u64, 0x3_a000u64, 0x3_b000u64);
+        let at = |off: u64| mem.va + off;
+        let records = 100u32;
+        let capacity = 128 * HOST_RECORD as u32;
+        let (shared, own) = (at(blocks_at), |n: u32| at(blocks_at) + 0x100 + u64::from(n) * 0x60);
+        let ret = at(0x2f000);
+        let guest_pgm = 0x8_071b_e000u64;
+        let host = HostProgram { va: code.va + 0x8000, rsrc1: ((writer.vgprs.max(1) - 1) / 8) | (0xc0 << 12) | (1 << 25), rsrc2: 8 << 1 };
+        let mut blocks = vec![0u32; 0x2000];
+        let mut put = |va: u64, pairs: &[(u32, u32)]| {
+            let i = ((va - at(blocks_at)) / 4) as usize;
+            for (k, &(r, v)) in pairs.iter().enumerate() { (blocks[i + 2 * k], blocks[i + 2 * k + 1]) = (r, v); }
+        };
+        put(shared, &[(PGM_LO, (guest_pgm >> 8) as u32), (PGM_HI, 0), (RSRC1, 0x402c_0041), (RSRC2, 0x90),
+            (0x207, 32), (0x208, 1), (0x209, 1), (RSRC3, 0), (RESOURCE_LIMITS, 0), (0x244, 7)]);
+        for n in 0..records {
+            put(own(n), &(0..10).map(|i| (0x245 + i, n * 100 + i)).collect::<Vec<_>>());
+        }
+        let res = at(results_at);
+        let mut list: Vec<u32> = (0..records).flat_map(|n| {
+            let mut w = Vec::new();
+            w.extend(load(shared, 10));
+            w.extend(load(own(n), 10));
+            w.extend([0xc004_7600, 0x240, res as u32, (res >> 32) as u32, n, 0x1_0000]);
+            w.extend([0xc001_1602, n * 16, 0x8041]);
+            w
+        }).collect();
+        list.extend(tail(ret));
+        list.resize(41_970, 0xffff_1000);
+        let (template, map) = host_template();
+        let entry = [(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
+            (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 0, 0, 0];
+        let live = [mem.va as u32, (mem.va >> 32) as u32, (mem.va + (1 << 20)) as u32, ((mem.va + (1 << 20)) >> 32) as u32];
+        let args: Vec<u32> = (0..records).flat_map(|_| [1, 1, 1, 0]).collect();
+        let mut queue = crate::queue::Queue::new(&dev, crate::sync::QueueId(0), crate::queue::Engine::Gfx).unwrap();
+        let read = |off: u64, n: usize| (0..n).map(|i| {
+            let a = off + 4 * i as u64;
+            let d = mem.read_u64(a & !7);
+            if a % 8 == 0 { d as u32 } else { (d >> 32) as u32 }
+        }).collect::<Vec<u32>>();
+        for placed in [true, false] {
+            staging.write(0, &bytes(&list));
+            mem.write(list_at, &vec![0xee; list.len() * 4]);
+            mem.write(blocks_at, &bytes(&blocks));
+            mem.write(slots_at, &bytes(&reg_slots()));
+            mem.write(programs_at, &bytes(if placed { &entry } else { &[] }));
+            mem.write(ranges_at, &bytes(&live));
+            mem.write(template_at, &bytes(&template));
+            mem.write(map_at, &bytes(&map));
+            mem.write(status_at, &bytes(&[0xdead; 5]));
+            mem.write(label_at, &bytes(&[0, 0]));
+            mem.write(results_at, &vec![0xff; 4 * records as usize]);
+            mem.write(args_at, &bytes(&args));
+            lists.write(0x2_0000, &bytes(&vec![0xffff_1000; capacity as usize]));
+            let two = |off: u64| [at(off) as u32, (at(off) >> 32) as u32];
+            let mut params = Vec::new();
+            params.extend(two(list_at));
+            params.extend([ret as u32, (ret >> 32) as u32]);
+            for off in [slots_at, programs_at, ranges_at] { params.extend(two(off)); }
+            params.extend([out_va as u32, (out_va >> 32) as u32]);
+            for off in [template_at, map_at, status_at, args_at] { params.extend(two(off)); }
+            params.extend([list.len() as u32, 0, u32::from(placed), 1, capacity]);
+            params.extend([0u32; 16]);
+            mem.write(params_at, &bytes(&params));
+            let mut ib = crate::pm4::Ib::for_ring(gfx.is_gfx12(), false);
+            ib.acquire_inv();
+            // The guest's writer: the list exists only once this runs.
+            ib.dma_copy(staging.va, at(list_at), list.len() as u64 * 4);
+            ib.cs_partial_flush();
+            ib.acquire_inv();
+            ib.dispatch(&crate::pm4::Dispatch {
+                code_va: code.va, rsrc1: ((pass.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
+                rsrc2: PASS_RSRC2, rsrc3: 0, tmpring: 0, initiator: 1, threads: [64, 1, 1], groups: [1, 1, 1],
+                user: two(params_at).to_vec(),
+            });
+            ib.cs_partial_flush();
+            ib.acquire_inv();
+            ib.pfp_sync_me();
+            ib.cond_exec(at(status_at + 12), 4);
+            ib.call(out_va, capacity);
+            ib.cond_exec(at(status_at + 16), 7 + 4);
+            ib.wait_mem(at(label_at), 1, !0, crate::pm4::Cmp::Equal);
+            ib.call(fallback_va, capacity);
+            ib.cs_partial_flush();
+            ib.acquire_inv();
+            let start = Instant::now();
+            let t = queue.submit(&mut ib, &[], 0).unwrap();
+            // The CPU path: it learns of a refusal from the status, translates the list (now
+            // written) with the program placed, and lets the GPU go on.
+            let got = loop {
+                let s = read(status_at, 5);
+                if s[0] != 0xdead { break s; }
+                if start.elapsed() > Duration::from_secs(5) {
+                    mem.write(label_at, &bytes(&[1])); // (never leave the GPU waiting)
+                    panic!("no status");
+                }
+                std::thread::yield_now();
+            };
+            let pass_ms = start.elapsed().as_secs_f64() * 1e3;
+            let readable = |va: u64, n: u64| mem.va <= va && va + n <= mem.va + (1 << 20);
+            let pairs = |va: u64, count: u32| {
+                let i = (va.checked_sub(at(blocks_at))? / 4) as usize;
+                Some((0..count as usize).map(|k| (blocks[i + 2 * k], blocks[i + 2 * k + 1])).collect())
+            };
+            let program = |va: u64, r1: u32, r2: u32, w32: bool| (va == guest_pgm && r1 == 0x402c_0041 && r2 == 0x90 && w32).then_some(host);
+            let none = |_: u64, _: u32, _: u32, _: bool| None;
+            let gpu_inputs = Inputs { return_va: ret, user_in: [None; 16], readable: &readable, pairs: &pairs, programs: if placed { &program } else { &none } };
+            let expected = status(&translate_host(&list, &gpu_inputs, at(args_at), capacity as usize));
+            if !placed {
+                let cpu = Inputs { programs: &program, ..gpu_inputs };
+                lists.write(0x2_0000, &bytes(&translate_host(&list, &cpu, at(args_at), capacity as usize).unwrap_or_default()));
+            }
+            // The label in both arms, before any check (a wrong branch must not leave the GPU
+            // waiting: its results show it).
+            mem.write(label_at, &bytes(&[1]));
+            assert_eq!(got, expected, "status");
+            if !placed {
+                assert_eq!(got[..2], [7, 14]);
+            }
+            assert!(queue.wait(t.seq, Duration::from_secs(5)).unwrap(), "the submission did not finish");
+            assert!(dev.new_fault().is_none());
+            let results = read(results_at, records as usize);
+            assert_eq!(results, (0..records).map(|n| n * 100).collect::<Vec<_>>(), "placed {placed}");
+            eprintln!("placed {placed}: status {got:?} after {pass_ms:.2} ms");
+        }
     }
 
     #[test]

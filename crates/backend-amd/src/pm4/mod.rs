@@ -186,6 +186,20 @@ impl Ib {
         ]);
     }
 
+    /// Skips the next `dwords` dwords unless the dword at `va` is nonzero (COND_EXEC, read by
+    /// the CP when it reaches the packet: order the dword's writer before it, `pfp_sync_me`).
+    pub fn cond_exec(&mut self, va: u64, dwords: u32) {
+        self.w.extend_from_slice(&[pkt3(0x22, 3), va as u32, (va >> 32) as u32, 0, dwords]);
+    }
+
+    /// Runs the `dwords` at `va` as a called IB (INDIRECT_BUFFER without CHAIN: the CP returns
+    /// after it), VALID set. **`va` must be in an executable mapping** (`GpuBuf::shader_data(..,
+    /// true)`): the CP fetcher otherwise takes a permission fault and the GPU resets.
+    pub fn call(&mut self, va: u64, dwords: u32) {
+        debug_assert!(va % 4 == 0 && dwords < 1 << 20);
+        self.w.extend_from_slice(&[pkt3(0x3f, 2), va as u32, (va >> 32) as u32, dwords | 1 << 23]);
+    }
+
     /// WRITE_DATA of dwords to memory, confirmed before later packets (WR_CONFIRM).
     pub fn write_data(&mut self, va: u64, data: &[u32]) {
         // DST_SEL 5 = memory, WR_CONFIRM, ENGINE_SEL ME

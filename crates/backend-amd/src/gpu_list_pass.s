@@ -349,9 +349,15 @@ LFAIL:
 s_mov_b32 s61, s46
 s_mov_b32 s47, 0
 LSTATUS:
+s_cmp_eq_u32 s60, 0
+s_cselect_b32 s62, 1, 0
+s_cselect_b32 s63, 0, 1
 v_mov_b32_e32 v3, 0
 v_mov_b32_e32 v4, s60
 v_mov_b32_e32 v5, s61
 v_mov_b32_e32 v6, s47
-global_store_dwordx3 v3, v[4:6], s[20:21]
+v_mov_b32_e32 v7, s62
+global_store_dwordx4 v3, v[4:7], s[20:21]
+v_mov_b32_e32 v8, s63
+global_store_dword v3, v8, s[20:21] offset:16
 s_endpgm
