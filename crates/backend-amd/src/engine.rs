@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod cp;
+mod stream;
 mod movie;
 mod submitted_wait;
 mod host_images;
@@ -698,6 +699,8 @@ impl NativeBackend {
         });
         let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        let mut previous_acquire = None;
+        let fold = standalone && stream::enabled();
         let mut receipts = list.submitted_waits().iter().peekable();
         for (index, work) in list.work().iter().enumerate() {
             if trace_movie && let Op::Marker(marker) = work.node.op {
@@ -709,6 +712,12 @@ impl NativeBackend {
                 waits.push(PreparedWait { entry: out.len(), condition, writer: Ticket { queue: QueueId(queue), seq } });
             }
             let item = items.next_if(|&(at, _)| at as usize == index).map(|(_, seq)| seq);
+            // Register state is already folded by Builder. Only identical acquisitions
+            // adjacent in the work stream may share the first barrier. Even a skipped
+            // node, an event or a CPU-resolved wait terminates the pair.
+            let acquire = if fold && item.is_none() { stream::acquire(list, index) } else { None };
+            if acquire.is_some() && previous_acquire == acquire { continue; }
+            previous_acquire = None;
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
@@ -761,7 +770,7 @@ impl NativeBackend {
                 }
             }
             match result {
-                Ok(()) => {}
+                Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
                     out.truncate(mark);
                     self.skipped.note(&e);
@@ -1608,6 +1617,10 @@ impl Fnv {
 }
 
 impl Backend for NativeBackend {
+    fn submit_stream(&'static self, queue: QueueId) -> Option<Box<dyn SubmitStream>> {
+        stream::open(self, queue)
+    }
+
     fn caps(&self) -> &Caps {
         &self.caps
     }
@@ -1772,7 +1785,9 @@ impl Backend for NativeBackend {
         // The walk still checks open CP writes and all submitted work separately.
         // Do not move register reads across interrupts or guest label publication.
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() != Ok("0"))
+        // The PS Studios workload had no disjoint launch-only descriptors.
+        // Keep this proof available for captures with inline resources.
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LOADS").as_deref() == Ok("1"))
             || !list.items().is_empty() || list.work().len() > 64 || list.work().iter().any(|w|
             matches!(w.node.op, Op::Draw(_) | Op::Release(_) | Op::Memory(_)))
         {
@@ -1797,6 +1812,33 @@ impl Backend for NativeBackend {
         }) || !self.queues.vm().unique_load_source(range.start, range.size);
         time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
         hazard
+    }
+
+    fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_CP_RANGES").as_deref() != Ok("0")) {
+            return self.pending_writer(range);
+        }
+        // Don't block behind the submitting queue's ioctl. A busy or incomplete
+        // history retains the broad wait, as do shaders and aliased sources.
+        let Ok(labels) = self.submitted_labels.try_lock() else { return self.pending_writer(range) };
+        let pending = self.pending_writer(range)?;
+        let completed = self.queues.completed();
+        let mut narrowed = TicketSet::default();
+        let mut changed = false;
+        for &t in pending.tickets() {
+            let Some(gpu) = self.ticket(t) else { return Some(pending) };
+            let seq = labels.last_conflict(gpu.queue, completed.seq(gpu.queue), gpu.seq, range.start, range.size);
+            changed |= seq != t.seq;
+            if seq != 0 { narrowed.insert(Ticket { queue: t.queue, seq }); }
+        }
+        if !changed || !self.queues.vm().unique_load_source(range.start, range.size) {
+            return Some(pending);
+        }
+        drop(labels);
+        let clear = narrowed.tickets().is_empty();
+        time(if clear { "CP: disjoint pending batches" } else { "CP: shortened wait" }, Duration::ZERO);
+        (!clear).then_some(narrowed)
     }
 
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {

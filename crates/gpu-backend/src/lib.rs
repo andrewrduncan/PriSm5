@@ -179,9 +179,19 @@ pub trait CompletionSink: Send + Sync {
 /// Decodes whole GDeflate tiles into private host storage.
 pub type GDeflateDecode = fn(&[&[u8]], &mut [u8]) -> std::io::Result<()>;
 
+/// Optional per-queue recorder. Only lists without guest accesses or completion
+/// effects may be accepted. Drain before inline submission, blocking or returning
+/// the title's submission. A returned ticket has already been published.
+pub trait SubmitStream: Send {
+    fn defer(&mut self, list: &WorkList) -> bool;
+    fn drain(&mut self) -> Option<Ticket>;
+    fn feed(&self, age: std::time::Duration) -> bool;
+}
+
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
+    fn submit_stream(&'static self, _queue: QueueId) -> Option<Box<dyn SubmitStream>> { None }
     /// Optional archive accelerator. When absent, APR decodes on the CPU.
     fn gdeflate_decoder(&self) -> Option<GDeflateDecode> { None }
     fn describe(&self, out: &mut String);
@@ -255,6 +265,10 @@ pub trait Backend: Send + Sync {
     /// Can an unsubmitted shader change the CP's register-load source?
     /// A false answer requires complete write bounds and no physical alias.
     fn open_load_may_write(&self, _list: &WorkList, _range: GuestRange) -> bool { true }
+    /// Command processor reads may use finer bounds than a mapping transition.
+    fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        self.pending_writer(range)
+    }
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend
     /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are
