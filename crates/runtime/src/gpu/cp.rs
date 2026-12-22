@@ -1299,6 +1299,21 @@ fn counter_dump(n: u64, w0: u32) -> bool {
     matches!(w0 & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3
 }
 
+/// Whether the counters dumped at `a` (16 of 8 bytes, 16 apart: taken as one range) meet one of
+/// `ranges` (start, bytes).
+fn dump_meets(a: u64, ranges: impl IntoIterator<Item = (u64, u64)>) -> bool {
+    ranges.into_iter().any(|(start, n)| start < a.saturating_add(16 * 16) && a < start.saturating_add(n))
+}
+
+#[test]
+fn a_counter_dump_over_a_draws_arguments_ends_the_run() {
+    let (a, count) = (0x1000u64, 4);
+    assert!(dump_meets(a, [(a, count)]) && dump_meets(a, [(a + 16, count)]), "a count in the counters");
+    assert!(dump_meets(a, [(0x800, 0x801)]), "records that reach into them");
+    assert!(!dump_meets(a, [(a - count, count), (a + 256, count)]), "one beside them stays in the run");
+    assert!(!dump_meets(a, []));
+}
+
 /// The counter dumps a run's planner wrote ahead, by their packets: the main command processor
 /// does not write one again that it meets while the run lasts. The title may have read the pair
 /// by then, and a begin written anew would be greater than its end.
@@ -4503,6 +4518,16 @@ impl Cp {
             } else if par_event(opc, self.compute) {
                 sync = true;
             } else if gfx_hs && gfx_run_event(opc, n, p(0)) {
+                // (Written when planned: not where the run reads or writes a label or a draw's
+                // arguments before it, which would meet the counter, or hide it.)
+                if let Op::Sync(IrSync::Event { counters: Some(a), .. }) = node.op {
+                    let waits = passed.iter().map(|x| x.1).chain(own_waits.iter().map(|&pk| addr64(f.rd(pk + 8), f.rd(pk + 12))));
+                    let words = waits.chain(labels.iter().copied()).chain(label_values.iter().map(|l| l.0));
+                    if dump_meets(a, args.iter().copied().chain(words.map(|w| (w & !7, 8)))) {
+                        why = 0x200 + (p(0) & 0x3F) as usize;
+                        break c;
+                    }
+                }
                 sync = true;
                 hs_events += 1;
                 if let Op::Sync(IrSync::Event { counters: Some(a), .. }) = node.op {
@@ -4512,6 +4537,10 @@ impl Cp {
                 // (A wait for the value the run wrote there last: its chunk passes it on
                 // its batch's own write, `chunk_pass`.)
                 own_waits.push(at);
+            } else if matches!(node.op, Op::Release(r) if dumps.iter().any(|d| dump_meets(d.1, [(r.address & !7, 8)]))) {
+                // (A label or timestamp over a counter the run dumps before it: after the run.)
+                why = opc as usize;
+                break c;
             } else if let Some(k) = self.run_pass(&node.op) {
                 match node.op {
                     Op::Release(r) if k == RUN_PASS_TS => stamps.push(r.address),
