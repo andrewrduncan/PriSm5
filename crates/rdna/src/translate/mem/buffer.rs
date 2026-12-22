@@ -196,7 +196,8 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         tr.rt_word3 = Some(tr.sreg(ins.buf_srsrc() as u32 + 3)?);
     }
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
-    let rt = tr.rt_vsharp.is_some();
+    // (A run's lookup reports what it misses itself.)
+    let rt = tr.rt_vsharp.is_some() && !tr.page_runs.contains_key(&ins.pc);
     tr.rt_vsharp = None;
     tr.rt_span = None;
     tr.rt_word3 = None;

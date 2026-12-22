@@ -10937,8 +10937,15 @@ pub(crate) mod tests {
         assert!(out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
         spirv_val(&out.spirv).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        u64_lookups(&m)
+    }
+
+    /// The u64 loads of a module but those of function variables (`T::rt_missed`): the page
+    /// table's entries and the like.
+    fn u64_lookups(m: &rspirv::dr::Module) -> usize {
         let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        let locals: std::collections::HashSet<Word> = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Function))).filter_map(|i| i.result_id).collect();
+        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t && !matches!(i.operands.first(), Some(Operand::IdRef(p)) if locals.contains(p))).count()
     }
 
     /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look
@@ -10977,8 +10984,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         let (off, on) = (loads(0), loads(2));
         assert!(on < off, "{on} with, {off} without");
@@ -11254,8 +11260,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         // s_load_dword / x2 / x8 / x16 s8, s[4:5], 0
         let one = lookups([0xf4000202, 0xfa000000], "s_load_dword");
@@ -11414,8 +11419,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         // global_load_dwordx4 v4, v[0:1], off; global_load_dword v8, v[0:1], off offset:0x7c;
         // global_load_dwordx2 v10, v[0:1], off offset:0x28
