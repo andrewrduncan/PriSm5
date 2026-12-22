@@ -1097,6 +1097,9 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
         return;
     }
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if super::vk::defer::checking() {
+        super::vk::defer::note_let_go(v.iter().map(|e| hal::AsRaw::as_raw(e.image)), generation);
+    }
     let mut g = IMAGE_GRAVE.lock();
     g.extend(v.into_iter().map(|img| DeadImage { img, generation, seq: None }));
     IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
