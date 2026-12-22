@@ -318,7 +318,14 @@ impl LinearImagePlan {
             Some(bc) => bc.host_format(texture.format()),
             None => host_format(texture.format()).ok_or("native linear format")?,
         };
-        let guest = GuestSurface::plan_with(texture, guest_pipes_log2, host)?;
+        // GFX10 COUNTER_BANK_ID has no effect with LOD_HDW_CNT_EN
+        // disabled. Ignore just that inactive field on sampled BC views.
+        // Keep the original view and all auxiliary/sparse validation.
+        let mut source = texture;
+        if bc.is_some() && w5 & (1 << 25) == 0 {
+            source.words[6] &= !0xff;
+        }
+        let guest = GuestSurface::plan_with(source, guest_pipes_log2, host)?;
         let (width, height) = texture.dimensions();
         let host_element = bc.map_or(guest.element_bytes, Bc::texel_bytes);
         let element_log2 = host_element.trailing_zeros();
@@ -529,6 +536,7 @@ enum Bc {
     Bc3,
     Bc4,
     Bc5,
+    Bc7,
 }
 
 impl Bc {
@@ -538,14 +546,15 @@ impl Bc {
             173 | 174 => Self::Bc3,
             175 => Self::Bc4,
             177 => Self::Bc5,
+            181 | 182 => Self::Bc7,
             _ => return None,
         })
     }
 
     fn host_format(self, guest: u16) -> HostImageFormat {
         match self {
-            Self::Bc1 | Self::Bc3 if guest & 1 == 0 => HostImageFormat::Rgba8Srgb,
-            Self::Bc1 | Self::Bc3 => HostImageFormat::Rgba8Unorm,
+            Self::Bc1 | Self::Bc3 | Self::Bc7 if guest & 1 == 0 => HostImageFormat::Rgba8Srgb,
+            Self::Bc1 | Self::Bc3 | Self::Bc7 => HostImageFormat::Rgba8Unorm,
             Self::Bc4 => HostImageFormat::R8Unorm,
             Self::Bc5 => HostImageFormat::Rg8Unorm,
         }
@@ -553,7 +562,7 @@ impl Bc {
 
     fn texel_bytes(self) -> usize {
         match self {
-            Self::Bc1 | Self::Bc3 => 4,
+            Self::Bc1 | Self::Bc3 | Self::Bc7 => 4,
             Self::Bc4 => 1,
             Self::Bc5 => 2,
         }
@@ -563,6 +572,7 @@ impl Bc {
     fn decode(self, block: &[u8]) -> [u8; 64] {
         let mut out = [0u8; 64];
         match self {
+            Self::Bc7 => bcdec_rs::bc7(block, &mut out, 16),
             Self::Bc1 => bc1(&block[..8], false, &mut out),
             Self::Bc3 => {
                 bc1(&block[8..16], true, &mut out);
@@ -1105,6 +1115,47 @@ mod tests {
 #[cfg(test)]
 mod bc_tests {
     use super::*;
+
+    #[test]
+    fn bc7_tiled_shadow_preserves_texels_and_sampling_transfer() {
+        // Mode 6, identical endpoints, both endpoint P-bits zero.
+        let rgba = [128u8, 64, 32, 254];
+        let mut bits = 1u128 << 6;
+        for (c, v) in rgba.into_iter().enumerate() {
+            bits |= u128::from(v >> 1) * 129 << (7 + c * 14);
+        }
+        let block = bits.to_le_bytes();
+        for (format, host) in [(181, HostImageFormat::Rgba8Unorm), (182, HostImageFormat::Rgba8Srgb)] {
+            // 7x5, touching partial blocks on two edges.
+            let words = [0x0400_0000, format << 20 | 2 << 30, 1 | 4 << 14, 0x9090_0fac, 0, 0, 0x21, 0];
+            let p = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), Some(4)).unwrap();
+            assert_eq!(p.host.format, host);
+            assert_eq!(p.guest.extent(0, 0), Some((2, 2)));
+            let mut guest = vec![0; (p.guest_range().end - p.guest_range().start) as usize];
+            p.guest.retile_plane(&block.repeat(4), 32, 0, 0, &mut guest).unwrap();
+            let mut out = vec![0; p.size() as usize];
+            p.copy_into(&guest, &mut out).unwrap();
+            for row in out.chunks_exact(p.host.row_pitch as usize).take(5) {
+                assert_eq!(row[..28], rgba.repeat(7));
+                assert!(row[28..].iter().all(|&b| b == 0));
+            }
+            assert!(p.copy_back(&out, &mut guest).is_err());
+        }
+    }
+
+    #[test]
+    fn bc7_counter_bank_is_ignored_only_when_inactive() {
+        let mut words = [0x0400_0000, 0xcb60_0000, 0x803f_c7ff, 0x9090_0fac, 0, 0xd0, 0x21, 0];
+        let plan = |w| LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(w), Some(4));
+        let p = plan(words).unwrap();
+        assert_eq!(p.guest.extent(0, 0), Some((2048, 64)));
+        assert!(p.descriptor(GfxLevel::Gfx12, 0x1000_0000, p.size()).is_some());
+        words[5] |= 1 << 25;
+        assert!(plan(words).is_err());
+        words[5] &= !(1 << 25);
+        words[6] |= 1 << 8;
+        assert!(plan(words).is_err());
+    }
 
     #[test]
     fn bc4_and_bc1_blocks_decode() {
