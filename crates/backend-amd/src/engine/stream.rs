@@ -6,7 +6,11 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_BATCH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| selected(std::env::var("DS_NATIVE_SUBMIT_BATCH").ok().as_deref()))
+}
+
+fn selected(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 fn hungry(depth: u64, age: Duration) -> bool {
@@ -125,6 +129,14 @@ fn worker(rx: Receiver<Message>, depth: impl Fn() -> u64, mut submit: impl FnMut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_worker_requires_explicit_opt_in() {
+        assert!(!selected(None));
+        assert!(!selected(Some("0")));
+        assert!(!selected(Some("true")));
+        assert!(selected(Some("1")));
+    }
 
     #[test]
     fn acquire_scope_excludes_events_and_predicates() {
