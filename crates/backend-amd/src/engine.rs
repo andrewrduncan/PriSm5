@@ -1010,6 +1010,7 @@ impl NativeBackend {
         native_table::PENDING.with(|p| p.borrow_mut().clear());
         draw::refuse_node_rendered();
         depth::refuse_node_depth();
+        native_table::start_list_private();
         SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
         let mut previous_acquire = None;
         let fold = standalone && stream::enabled();
@@ -1531,7 +1532,8 @@ impl NativeBackend {
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
         let mut known_writes = access.writes.clone().unwrap_or_default();
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
-        self.table_before_writes(&known_writes);
+        // (A private colour target's span is ordered, not written into the guest's bytes.)
+        self.table_before_writes(&Self::list_raw_writes(&known_writes));
         if let Some(d) = &mut detail { d.lap("gfx: before writes"); }
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()

@@ -29,6 +29,9 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
+    /// The current node's private colour spans, and the accepted ones of the list.
+    static NODE_PRIVATE: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static LIST_PRIVATE: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 
     /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
     static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -462,7 +465,45 @@ fn node_written_ranges(from: usize) -> Vec<std::ops::Range<u64>> {
 /// A node was refused after it added keeps from `from`: their images stay alive until the list
 /// retires, but none of them is a writer (CODEX 07:33: a refused node never becomes the
 /// latest writer of a surface).
+/// A draw renders a private colour target standing for the guest range `span` (its Access
+/// write, for ordering). The guest's bytes there are not written: the span is no raw write
+/// (MAIN 07:51: the movie's 2D views wrote back a shadow every flip for it, 6.4 ms).
+pub(super) fn private_colour_span(span: (u64, u64)) {
+    NODE_PRIVATE.with(|n| n.borrow_mut().push(span));
+}
+
+/// `writes` without the accepted private colour spans of this list (`private`), one for one.
+fn raw_writes(writes: &[(u64, u64)], private: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut private = private.to_vec();
+    writes.iter().copied().filter(|w| match private.iter().position(|p| p == w) {
+        Some(i) => { private.swap_remove(i); false }
+        None => true,
+    }).collect()
+}
+
+impl NativeBackend {
+    /// The known writes of a list with its accepted private colour spans taken out.
+    pub(super) fn list_raw_writes(writes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        if crate::watchdog::diag_off("private-colour-not-raw") {
+            return writes.to_vec();
+        }
+        LIST_PRIVATE.with(|l| raw_writes(writes, &l.borrow()))
+    }
+}
+
+/// A list starts: no private colour spans yet.
+pub(super) fn start_list_private() {
+    NODE_PRIVATE.with(|n| n.borrow_mut().clear());
+    LIST_PRIVATE.with(|l| l.borrow_mut().clear());
+}
+
+fn commit_node_private() {
+    let spans = NODE_PRIVATE.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    LIST_PRIVATE.with(|l| l.borrow_mut().extend(spans));
+}
+
 pub(super) fn refuse_node_writes(from: usize) {
+    NODE_PRIVATE.with(|n| n.borrow_mut().clear());
     super::draw::refuse_node_rendered();
     super::depth::refuse_node_depth();
     PENDING.with(|p| demote_writers(p.borrow_mut().iter_mut().map(|k| match k {
@@ -674,6 +715,24 @@ mod spans_tests {
         assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![writers], vec![], None).unwrap(), &a));
         // An accepted B beside A in one list: ambiguous, so no shadow is taken.
         assert!(super::latest_writer::<_, u8>(vec![vec![a.clone(), b.clone()]], vec![], None).is_none());
+    }
+
+    /// MAIN 07:51: a private colour target's span is ordered (Access) but no raw write of the
+    /// guest's bytes, one for one: a real write of the same span still counts, and a refused
+    /// draw's span never takes a real write out.
+    #[test]
+    fn a_private_colour_span_is_no_raw_write() {
+        let (cb, other) = ((0x3815_0000_0u64, 0x10_0000u64), (0x3b36_0000_0u64, 0x1000u64));
+        assert_eq!(super::raw_writes(&[cb, other], &[cb]), vec![other]);
+        assert_eq!(super::raw_writes(&[cb, other, cb], &[cb]), vec![other, cb], "a real write of the same span stays");
+        super::start_list_private();
+        super::private_colour_span(cb);
+        super::refuse_node_writes(usize::MAX);
+        super::private_colour_span(other);
+        super::commit_node_private();
+        assert_eq!(super::LIST_PRIVATE.with(|l| l.borrow().clone()), vec![other], "only the accepted node's span");
+        super::start_list_private();
+        assert!(super::LIST_PRIVATE.with(|l| l.borrow().is_empty()));
     }
 
     #[test]
@@ -1373,6 +1432,7 @@ impl NativeBackend {
         // (Private colour targets the node rendered: newer than the guest's bytes from here.)
         self.commit_node_rendered();
         self.commit_node_depth();
+        commit_node_private();
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {

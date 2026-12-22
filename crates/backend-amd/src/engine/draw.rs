@@ -1050,7 +1050,11 @@ impl NativeBackend {
                         Ok(target) => {
                             rendered_shadows.push(key);
                             render_targets.push(base);
-                            spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * bytes));
+                            let span = (base, u64::from(width) * u64::from(height) * bytes);
+                            spans.writes.as_mut().unwrap().push(span);
+                            // (Ordered as a write, but not a raw write of the guest's bytes there:
+                            // `private_colour_span`.)
+                            super::native_table::private_colour_span(span);
                             return Some(target);
                         }
                         Err(error) => {
