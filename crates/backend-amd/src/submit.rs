@@ -357,6 +357,10 @@ pub struct Queues {
     retire: Option<std::thread::JoinHandle<()>>,
 }
 
+fn reusable_point(accepted: u64, published: u64, failed: bool, stopped: bool) -> bool {
+    accepted != 0 && accepted == published && !failed && !stopped
+}
+
 impl Queues {
     /// One lane per engine in `engines` (QueueId = index).
     pub fn new(dev: &Arc<Device>, vm: Arc<VmManager>, engines: &[Engine]) -> Result<Queues, String> {
@@ -476,7 +480,7 @@ impl Queues {
         let lane = self.s.lanes.get(q.0 as usize)?;
         let queue = lane.q.lock().unwrap();
         let seq = queue.submitted();
-        (seq != 0 && seq == lane.submitted.load(Ordering::Acquire) && !queue.failed(seq))
+        reusable_point(seq, lane.submitted.load(Ordering::Acquire), queue.failed(seq), crate::watchdog::stopped())
             .then_some(Ticket { queue: q, seq })
     }
 
@@ -940,6 +944,15 @@ impl Drop for Queues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_requires_a_live_accepted_point() {
+        assert!(reusable_point(7, 7, false, false));
+        assert!(!reusable_point(0, 0, false, false));
+        assert!(!reusable_point(7, 8, false, false));
+        assert!(!reusable_point(7, 7, true, false));
+        assert!(!reusable_point(7, 7, false, true));
+    }
 
     #[test]
     fn a_barrier_keeps_gl2_only_between_shaders() {
