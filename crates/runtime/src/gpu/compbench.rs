@@ -44,6 +44,68 @@ fn top_fields(d: &str) -> Vec<String> {
     out
 }
 
+/// The guess against every exact key the sessions made (`precompile::exact_work`, the store's
+/// `K` records: the full key a dispatch asked for), per program: what a preparation from the
+/// game's files would build for a program (RSRC2 and thread-group size from its file, here from
+/// the key) and whether that holds each key exactly (ARCH 09:45, R2 09:37: equal on the full key,
+/// never a near match). Levels: the guess's dispatch variants (`precompile` 3); also each one's
+/// image-dimension variants; also each of those with every image's class flipped
+/// (Float <-> Uint, which the T# decides).
+fn exact_key_report() {
+    use rdna::translate::{NumClass, ResSpec};
+    use std::collections::HashMap;
+    let mut by_prog: HashMap<u64, (std::sync::Arc<Vec<u32>>, Vec<rdna::translate::Spec>)> = HashMap::new();
+    for (h, code, spec) in super::precompile::exact_work() {
+        by_prog.entry(h).or_insert_with(|| (code, Vec::new())).1.push(spec);
+    }
+    // [keys, equal at level 0, 1, 2]; programs [all, whole at 0, 1, 2]; candidates built at 0, 1, 2.
+    let (mut keys, mut progs, mut built) = ([0u64; 4], [0u64; 4], [0u64; 3]);
+    let mut undecoded = 0;
+    for (h, (code, exact)) in &by_prog {
+        let Ok(insts) = rdna::decode_program(code) else { undecoded += 1; continue };
+        super::shaders::note_program(code, &insts, *h);
+        progs[0] += 1;
+        let mut whole = [true; 3];
+        let mut levels: [Vec<rdna::translate::Spec>; 3] = Default::default();
+        for want in exact {
+            let plan = rdna::analysis::analyze_opts(&insts, want.user_sgprs, want.user_base, false, false);
+            let mut guess = super::shaders::guess_compute_spec(0, &insts, &plan, *h, want.cs_rsrc2, want.cs_local_size);
+            guess.code_base = want.code_base;
+            let l0 = super::shaders::dispatch_variants(guess);
+            let keyed2d = if super::shaders::dim_by_instructions() { let (a, b) = super::shaders::d2_resources(&insts, &plan); a | b } else { 0 };
+            let mut l1 = l0.clone();
+            for g in &l0 {
+                l1.extend(super::shaders::guess_dim_variants(g, keyed2d));
+            }
+            let mut l2 = l1.clone();
+            for g in &l1 {
+                let mut f = g.clone();
+                let mut any = false;
+                for r in f.resources.iter_mut() {
+                    if let ResSpec::Image { class, .. } = r {
+                        *class = match *class { NumClass::Float => NumClass::Uint, NumClass::Uint => NumClass::Float, c => c };
+                        any = true;
+                    }
+                }
+                if any { l2.push(f); }
+            }
+            keys[0] += 1;
+            for (k, l) in [&l0, &l1, &l2].into_iter().enumerate() {
+                if l.contains(want) { keys[k + 1] += 1; } else { whole[k] = false; }
+                for g in l {
+                    if !levels[k].contains(g) { levels[k].push(g.clone()); }
+                }
+            }
+        }
+        for k in 0..3 {
+            progs[k + 1] += whole[k] as u64;
+            built[k] += levels[k].len() as u64;
+        }
+    }
+    crate::info!("guess report (exact keys): {} programs ({undecoded} not decoded), {} keys. Keys held: guess's dispatch variants {}, + dimension variants {}, + class flips {}. Programs with every key held: {}, {}, {}. Pipelines a preparation would build: {}, {}, {}",
+        progs[0], keys[0], keys[1], keys[2], keys[3], progs[1], progs[2], progs[3], built[0], built[1], built[2]);
+}
+
 fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     use rdna::translate::ResSpec;
     use std::collections::HashMap;
@@ -274,6 +336,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     for (k, what) in [(0, "all learned"), (1, "engine"), (2, "particle bundles")] {
         crate::info!("guess report ({what}): {} specs: guess equal {}, equal but for typed buffers' formats {}, different {}", n[k][0], n[k][1], n[k][2], n[k][3]);
     }
+    exact_key_report();
     crate::info!("guess report: {engine_learned} of the learned programs are the engine's; other differences: {other_why:?}");
     {
         let progs = bundle_compute(src);
