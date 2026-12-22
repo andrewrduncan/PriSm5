@@ -298,7 +298,8 @@ fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descr
     // same instructions so the body starts after the matched vertex mask.
     common.retain(|i| !matches!(i.base_name(), Some("s_inst_prefetch" | "s_code_end")));
     let body = common.get(GFX12_PASSTHROUGH_PROLOGUE.len()..).ok_or_else(|| Refusal("missing GFX12 passthrough body".into()))?;
-    prove_gfx12_passthrough_body(body, instance)?;
+    prove_gfx12_passthrough_body(body, instance)
+        .map_err(|e| Refusal(format!("{} (primitive shader {:#x})", e.0, program.launch.code_base)))?;
     Ok(prepared)
 }
 
@@ -363,7 +364,15 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
             || i.ext != Ext::None || crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1)
         {
-            return Err(refuse("unproved control flow or lane operation in GFX12 passthrough body"));
+            let modifier = match i.ext {
+                Ext::None => "",
+                Ext::Dpp16(_) => " DPP16",
+                Ext::Dpp8(..) => " DPP8",
+                Ext::Sdwa(_) => " SDWA",
+            };
+            return Err(Refusal(format!(
+                "{:#x}: unproved control flow or lane operation in GFX12 passthrough body: {name}{modifier}", i.pc
+            )));
         }
         // EXP has no M0 operand. The shared conservative scalar-read helper
         // covers explicit M0 sources as well as DS and other implicit users.
@@ -979,7 +988,9 @@ mod tests {
         let mut branch = Asm::new();
         branch.sopp("s_branch", 0);
         branch.end();
-        assert!(check(branch).is_err());
+        let error = check(branch).unwrap_err().0;
+        assert!(error.contains("0x0: unproved control flow"), "{error}");
+        assert!(error.ends_with("s_branch"), "{error}");
     }
 
     #[test]
