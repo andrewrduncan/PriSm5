@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod compute_progress;
 mod cp;
 mod submitted_wait;
 mod host_images;
@@ -281,6 +282,7 @@ pub struct NativeBackend {
     /// Standalone (overhaul): work nodes the engine cannot run yet, skipped and counted by
     /// reason class instead of ending the run.
     skipped: Skipped,
+    compute_progress: Option<compute_progress::Progress>,
     /// Host image-table compute over native shadows (`native_table`).
     table: Mutex<native_table::TableState>,
     /// Native draws (standalone).
@@ -453,7 +455,11 @@ impl NativeBackend {
             available: true,
             work_lists: true,
         };
+        let compute_progress = if standalone && std::env::var("DS_NATIVE_COMPUTE_PROGRESS").as_deref() == Ok("1") {
+            Some(compute_progress::Progress::open(&dev)?)
+        } else { None };
         Ok(NativeBackend {
+            compute_progress,
             caps,
             dev,
             gfx,
@@ -719,7 +725,13 @@ impl NativeBackend {
                 writer_log(work.node.source.address, &result, access.writes.as_ref().map(|w| &w[spans_mark.1.unwrap_or(w.len()).min(w.len())..]));
             }
             match result {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(progress) = &self.compute_progress {
+                        if let Some((guest, ..)) = Self::dispatch_key(list, index) {
+                            progress.mark(&mut out, mark, lane.0 as usize, work.node.source.address, guest, self.gfx == GfxLevel::Gfx12);
+                        }
+                    }
+                }
                 Err(e) if standalone => {
                     out.truncate(mark);
                     self.skipped.note(&e);

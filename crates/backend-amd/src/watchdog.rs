@@ -153,11 +153,14 @@ pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + 
                     // The kernel's job timeout (about 2 s on gfx11) resets a hung context before
                     // our limit, so a hang usually shows first as a lost context. Nothing on it
                     // completes again: trip at once (the evo's first runs hung silently there).
-                    let lost = h.lost().is_some();
+                    let reset = h.lost();
                     let submitted = q.submitted.load(Acquire);
                     let completed = h.point();
                     let i = seen.iter().position(|s| s.0 == q.id);
-                    let (s, stall) = verdict(i.map(|i| seen[i].1), submitted, completed, lost, now, limit);
+                    if let Some(reason) = &reset {
+                        eprintln!("native watchdog: {:?} {reason:?}, prior poll completed {:?}, current timeline {completed}/{submitted} may include failed tickets", q.id, i.map(|i| seen[i].1.completed));
+                    }
+                    let (s, stall) = verdict(i.map(|i| seen[i].1), submitted, completed, reset.is_some(), now, limit);
                     match i {
                         Some(i) => seen[i].1 = s,
                         None => seen.push((q.id, s)),
@@ -212,10 +215,15 @@ pub fn dump_text(st: &Stall) -> String {
 pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let d = dir.join("native-hang");
     let _ = std::fs::create_dir_all(&d);
-    t.stalled.iter().filter_map(|st| {
+    let mut paths: Vec<_> = t.stalled.iter().filter_map(|st| {
         let p = d.join(format!("queue-{}.txt", st.queue.0));
         std::fs::write(&p, dump_text(st)).ok().map(|()| p)
-    }).collect()
+    }).collect();
+    if let Some(text) = crate::engine::compute_progress::snapshot() {
+        let p = d.join("dispatches.txt");
+        if std::fs::write(&p, text).is_ok() { paths.push(p); }
+    }
+    paths
 }
 
 #[cfg(test)]
