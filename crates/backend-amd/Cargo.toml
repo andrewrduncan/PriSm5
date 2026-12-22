@@ -16,6 +16,7 @@ publish = false
 gpu-backend = { path = "../gpu-backend" }
 guest-gpu = { path = "../guest-gpu" }
 libc = "0.2"
+rayon = "1.12"
 rdna = { path = "../rdna" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
