@@ -46,8 +46,8 @@ if [ "$top_build" = "$BUILD" ]; then
   {
     echo "Developer build **$VERSION** from \`${SHA:0:8}\` ($(date -u '+%Y-%m-%d %H:%M UTC'))."
     echo
-    echo "PriSm5 OS installs these itself (Settings > Updates, channel Developer). Packages may lag"
-    echo "per platform: the macOS package is built nightly. Changes since the previous build:"
+    echo "PriSm5 OS installs these itself (Settings > Updates, channel Developer). Changes since the"
+    echo "previous build:"
     echo
     cat notes.txt
   } > body.md

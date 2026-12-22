@@ -27,8 +27,8 @@ Workflows in `.github/workflows`:
 
 - **`ci.yml`** on every push to a branch other than `main` and on pull requests, on GitHub's runners only (Windows, Ubuntu 22.04, macOS): builds and tests the app (`crates/os`), `setup-core`, `dsconfig` and `ps5pkg`, and runs the app without a window (`--version`, `--list`, `--check` on an empty folder).
 - **`runtime.yml`** on every push to a branch other than `main`: the game compiles for Linux and Windows, and the tests of the crates that run without a GPU pass (see "Tests in CI").
-- **`release.yml`** on a push to `main`, nightly, on a push of a `v*` tag, and by hand. It runs `ci.yml` and `runtime.yml` on the commit it builds (so `main`'s commits are tested there, once), builds the three packages (the macOS one on the self-hosted Mac mini) and publishes them only when every test passed:
-  - **Developer channel** (push to `main`, nightly, or by hand on `main`): version `<Cargo.toml version>-dev.<run number>`, published to the prerelease [`dev`](https://github.com/andrewrduncan/PriSm5/releases/tag/dev) with `dev.json`, the manifest PriSm5 OS updates from (`scripts/ci-publish-dev.sh`, `scripts/ci-manifest.py`). The Mac package is built nightly (03:00 US Eastern), or on every push with `MAC_BUILD_ON_MAIN`; meanwhile `dev.json` keeps the last Mac build. The release keeps the last three builds' packages.
+- **`release.yml`** on a push to `main`, on a push of a `v*` tag, and by hand. It runs `ci.yml` and `runtime.yml` on the commit it builds (so `main`'s commits are tested there, once), builds the three packages (the macOS one on the self-hosted Mac mini) and publishes them only when every test passed:
+  - **Developer channel** (push to `main`, or by hand on `main`): version `<Cargo.toml version>-dev.<run number>`, published to the prerelease [`dev`](https://github.com/andrewrduncan/PriSm5/releases/tag/dev) with `dev.json`, the manifest PriSm5 OS updates from (`scripts/ci-publish-dev.sh`, `scripts/ci-manifest.py`). All three systems build on every run (the Mac on the Mac mini's runner, alongside GitHub's); if only the Mac's package fails, the others publish and `dev.json` keeps the last Mac build. The release keeps the last three builds' packages.
   - **Stable channel** (a `v*` tag, or by hand with a tag): the player profile (`dist`) with complete notices, and a **draft** release with the three packages, `SHA256SUMS.txt` and `stable.json`; a person checks it and publishes it, and PriSm5 OS's stable channel then finds it as the latest release. By hand: Actions > Release packages > Run workflow, with **tag** `v<version>` (it must match the workspace version in `Cargo.toml`) and **ref** (default `main`).
   - Runs on `main` do not stop each other: one builds while the newest push waits, and the pushes in between are skipped. (`main` takes a push every few minutes and a build takes about 15; if each push stopped the running build, the channel would rarely get one.) Branch runs of `ci.yml` and `runtime.yml` do stop: a newer push to the branch replaces the older run.
 
@@ -56,11 +56,10 @@ machine. So:
   `andrewrduncan/PriSm5` (a fork's copy of the workflow cannot reach the runner either:
   a runner belongs to this repository only).
 - `ci.yml`, which does run pull requests, uses only GitHub's runners.
-- On `main` the Mac builds nightly, and on every push only when the repository variable
-  `MAC_BUILD_ON_MAIN` is `true` (the Mac mini is also a development machine); tags and runs by
-  hand always build it. Developer builds are signed and notarized like releases when the Mac
-  mini has its signing keychain. The
-  job uses at most 6 parallel compiles and removes its build output afterwards.
+- The Mac builds on every run of `release.yml` (pushes to `main`, tags, by hand); one at a
+  time, as runs on `main` queue. Developer builds are signed and notarized like releases when
+  the Mac mini has its signing keychain. The job uses at most 6 parallel compiles and removes
+  its build output afterwards.
 - Checkouts do not keep the token (`persist-credentials: false`); jobs have read-only
   permissions except the draft release's `contents: write`. No secrets are used.
 - In the repository's Settings > Actions > General, keep **Fork pull request workflows from

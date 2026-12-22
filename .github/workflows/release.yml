@@ -8,18 +8,15 @@
 # - The repository is public, so this workflow has NO pull_request trigger: a pull request
 #   from a fork can never run code on the self-hosted Mac. It runs on a push of a v* tag, on a
 #   push to main and by hand (workflow_dispatch); each self-hosted job checks that again.
-# - The Mac builds on a push to main only when the repository variable MAC_BUILD_ON_MAIN is
-#   "true" (Settings > Secrets and variables > Actions > Variables): the Mac mini is also a
-#   development machine. Tags and runs by hand always build it.
+# - The Mac builds on every run, on the Mac mini's runner, beside GitHub's runners.
 # - A release by hand: Actions > Release packages > Run workflow, with a tag (v<the workspace
 #   version in Cargo.toml>) and the commit, branch or tag to build (default main). The tag is
 #   made on that commit only after all three packages built, then the same draft release.
 # - Channels (PriSm5 OS updates itself from them, docs/prism5-os.md "Updates"):
-#   - Developer: every push to main (and the nightly run) that passes the tests publishes its
-#     packages to the prerelease "dev" (tag dev, moved to the commit) with dev.json, the
-#     manifest PriSm5 OS reads. Versions are <Cargo.toml version>-dev.<run number>. The Mac
-#     package follows on the nightly run (or every push with MAC_BUILD_ON_MAIN); until then
-#     dev.json keeps the last Mac build.
+#   - Developer: every push to main that passes the tests publishes its packages (all three
+#     systems) to the prerelease "dev" (tag dev, moved to the commit) with dev.json, the
+#     manifest PriSm5 OS reads. Versions are <Cargo.toml version>-dev.<run number>. When only
+#     the Mac's package fails, the others publish and dev.json keeps the last Mac build.
 #   - Stable: a v* release (below) carries stable.json; once a person publishes the draft it is
 #     the latest release, where PriSm5 OS looks.
 # - Tests gate everything: CI (ci.yml) and the runtime check (runtime.yml) run inside this
@@ -41,10 +38,6 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-  schedule:
-    # Nightly (03:00 US Eastern): a developer build with the Mac package (the Mac mini is
-    # otherwise used for development in the day).
-    - cron: '0 8 * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -61,8 +54,7 @@ permissions:
 
 concurrency:
   # (One run at a time per ref; a newer push replaces the one waiting, never the one running.)
-  # (The nightly run has its own group, so a push never replaces its Mac build.)
-  group: release-${{ github.ref }}-${{ inputs.tag || (github.event_name == 'schedule' && 'nightly') || 'dev' }}
+  group: release-${{ github.ref }}-${{ inputs.tag || 'dev' }}
   cancel-in-progress: false
 
 env:
@@ -194,11 +186,10 @@ jobs:
 
   macos:
     # Self-hosted: never for pull requests (no such trigger above; checked again here), only in
-    # this repository, and on main only nightly or when MAC_BUILD_ON_MAIN is "true".
+    # this repository.
     if: >-
       github.repository == 'andrewrduncan/PriSm5' &&
-      github.event_name != 'pull_request' && github.event_name != 'pull_request_target' &&
-      (needs.prepare.outputs.tag != '' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || vars.MAC_BUILD_ON_MAIN == 'true')
+      github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     needs: prepare
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 120
@@ -291,7 +282,7 @@ jobs:
             --notes "Draft made by the release workflow. Before publishing: check the three packages, write the notes."
 
   publish-dev:
-    # The developer channel: the packages of a push to main (or the nightly run) whose tests
+    # The developer channel: the packages of a push to main whose tests
     # passed, on the prerelease "dev", then dev.json, last, so PriSm5 OS never sees a manifest
     # naming packages not yet uploaded. One publish at a time, never cancelled half-way; an
     # older build never replaces a newer one (ci-manifest.py). Keeps the packages of the last
@@ -299,8 +290,7 @@ jobs:
     if: >-
       always() && needs.prepare.outputs.publish-dev == 'true' &&
       needs.ci.result == 'success' && needs.runtime.result == 'success' &&
-      needs.windows.result == 'success' && needs.linux.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      needs.windows.result == 'success' && needs.linux.result == 'success'
     needs: [prepare, ci, runtime, windows, linux, macos]
     runs-on: ubuntu-latest
     concurrency:
