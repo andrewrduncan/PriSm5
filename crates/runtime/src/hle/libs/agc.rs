@@ -66,9 +66,81 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         }
         let p = rd64(buf + cb::CURSOR_UP);
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
+        cycle_census(buf, p);
         nearly_full(buf);
         p
     }
+}
+
+/// One cycle of a large command buffer on this thread: from the title starting it over (its
+/// upward cursor back at the bottom) to the next time. A title fills such a buffer each frame
+/// and starts it over once the GPU is done with it, so one cycle is normally one frame.
+#[derive(Default, Clone, Copy)]
+struct Cycle {
+    buf: u64,
+    start: Option<std::time::Instant>,
+    last_up: u64,
+    cycles: u64,
+    /// Most dwords taken from the top, and written up, in any one finished cycle.
+    peak_top: u64,
+    peak_up: u64,
+    /// The longest finished cycle.
+    peak_ms: u64,
+    /// Most dwords taken from the top so far in this cycle.
+    cur_top: u64,
+}
+
+thread_local! {
+    static CYCLE: std::cell::Cell<Cycle> = const { std::cell::Cell::new(Cycle { buf: 0, start: None, last_up: 0, cycles: 0, peak_top: 0, peak_up: 0, peak_ms: 0, cur_top: 0 }) };
+}
+
+/// Buffers this large get the cycle census (Astro's Draw Shadow buffer is 4 MiB).
+const CYCLE_MIN_BYTES: u64 = 1 << 20;
+
+/// Follows the largest command buffer this thread writes through us, one cycle at a time,
+/// so that a buffer near full says whether one frame asked for that much or frames piled up
+/// without it being started over. Astro (eboot+0x4a0c3e) asserted "too many objects/batches"
+/// in Draw Shadow with 831k of 1M dwords taken from the top by 24 KiB blocks.
+fn cycle_census(buf: u64, up_before: u64) {
+    let (bottom, top) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP)) };
+    let size = top.wrapping_sub(bottom);
+    if !(CYCLE_MIN_BYTES..=1 << 32).contains(&size) {
+        return;
+    }
+    let mut c = CYCLE.get();
+    if c.buf != buf {
+        c = Cycle { buf, ..Default::default() };
+    }
+    let now = std::time::Instant::now();
+    // Started over: the cursor went back (normally to the bottom) since our last allocation.
+    if c.start.is_none() || up_before < c.last_up {
+        if let Some(st) = c.start {
+            c.cycles += 1;
+            c.peak_ms = c.peak_ms.max(now.duration_since(st).as_millis() as u64);
+            c.peak_up = c.peak_up.max(c.last_up.wrapping_sub(bottom) / 4);
+            c.peak_top = c.peak_top.max(c.cur_top);
+        }
+        c.cur_top = 0;
+        c.start = Some(now);
+    }
+    c.last_up = up_before;
+    // Dwords taken from the top so far in this cycle (the title only lowers the downward cursor).
+    let taken = top.wrapping_sub(unsafe { rd64(buf + cb::CURSOR_DOWN) }) / 4;
+    c.cur_top = c.cur_top.max(taken);
+    CYCLE.set(c);
+}
+
+/// What the cycle census knows of `buf` on this thread, for the near-full line.
+fn cycle_note(buf: u64) -> String {
+    let c = CYCLE.get();
+    if c.buf != buf {
+        return String::new();
+    }
+    let age = c.start.map(|s| s.elapsed().as_millis()).unwrap_or(0);
+    format!(
+        "; this cycle {age} ms old, {} cycles before it (longest {} ms, most written up {} dw, most taken from the top {} dw)",
+        c.cycles, c.peak_ms, c.peak_up, c.peak_top
+    )
 }
 
 /// A command buffer past 80% of its space for the first time (the first 8 buffers): the
@@ -135,11 +207,12 @@ fn out_of_space_census(buf: u64, n: u32, why: &str) {
     v.sort_by(|x, y| y.1.1.cmp(&x.1.1));
     let list: Vec<String> = v.iter().take(24).map(|(k, (c, d))| format!("{k}: {c} packets {d} dw")).collect();
     crate::error!(
-        "agc: command buffer {buf:#x} {why}: {} dw total, {} dw written up, {} dw taken from the top, {} unparsed words; by packet: {}; by {}",
+        "agc: command buffer {buf:#x} {why}: {} dw total, {} dw written up, {} dw taken from the top, {} unparsed words{}; by packet: {}; by {}",
         (top.wrapping_sub(bottom)) / 4,
         (up.wrapping_sub(bottom)) / 4,
         (top.wrapping_sub(down)) / 4,
         bad,
+        cycle_note(buf),
         list.join(", "),
         crate::platform::loader_hooks::current_guest_frames(8).join(" <- ")
     );
