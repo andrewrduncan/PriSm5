@@ -1107,7 +1107,7 @@ s_endpgm
         // the kernel's packets ahead of a later IB, at the title's next burst of memory maps
         // (R1; cause not known). DS_NATIVE_GFX12_PS_ARRAYS=1 admits them, to find it.
         static PS_ARRAYS: OnceLock<bool> = OnceLock::new();
-        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() == Ok("1"));
+        let ps_arrays = *PS_ARRAYS.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_ARRAYS").as_deref() != Ok("0"));
         let sampled_array_input = ps_arrays && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
             && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
