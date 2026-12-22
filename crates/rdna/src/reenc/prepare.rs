@@ -349,20 +349,69 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12Instance
     Ok(output)
 }
 
-// The known vertex mask remains fixed across the checked straight-line body.
-// Initially the remapped v5 and, in the proved instance modes, v8 are
-// defined. Other entry VGPRs are unknown, including v0 (primitive export only).
+// Facts that hold for every vertex on every path to this instruction.
+// A partial mask can consume known inputs but cannot initialize an entry
+// VGPR for the whole wave. Only an intact saved EXEC can restore the mask.
+#[derive(Clone, Copy)]
+struct VertexFacts {
+    defined: u16,
+    m0_defined: bool,
+    full: bool,
+    saved: Option<u16>,
+}
+
+impl VertexFacts {
+    fn join(self, other: Self) -> Self {
+        Self {
+            defined: self.defined & other.defined,
+            m0_defined: self.m0_defined && other.m0_defined,
+            full: self.full && other.full,
+            saved: self.saved.filter(|&r| other.saved == Some(r)),
+        }
+    }
+}
+
+// Only forward branches inside the body, all reconverging before exports.
+// A single address-order pass therefore sees every predecessor at each join.
 fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> Result<(), Refusal> {
     use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
-    let mut defined = (1u16 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8);
-    let mut m0_defined = false;
-    for i in body {
+    let mut fallthrough = Some(VertexFacts {
+        defined: (1 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8),
+        m0_defined: false, full: true, saved: None,
+    });
+    let mut joins = std::collections::BTreeMap::<u32, VertexFacts>::new();
+    let mut exporting = false;
+    for (index, i) in body.iter().enumerate() {
+        let mut facts = match (fallthrough, joins.remove(&i.pc)) {
+            (Some(a), Some(b)) => a.join(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            _ => return Err(Refusal(format!("{:#x}: unreachable GFX12 vertex instruction", i.pc))),
+        };
         let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown passthrough instruction", i.pc)))?;
         let refuse = |reason| Refusal(format!("{:#x}: {reason}", i.pc));
-        if i.branch_target().is_some() || crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
-            || name.starts_with("v_cmpx") || name.contains("setreg") || name.contains("movrel")
+        let branch = i.branch_target();
+        if let Some(target) = branch {
+            if exporting || target <= i.pc.saturating_add(4) || body[index + 1..].binary_search_by_key(&target, |op| op.pc).is_err()
+                || !matches!(name, "s_branch" | "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_scc0" | "s_cbranch_scc1")
+            {
+                return Err(Refusal(format!("{:#x}: unproved control flow in GFX12 passthrough body: {name}", i.pc)));
+            }
+            joins.entry(target).and_modify(|prior| *prior = prior.join(facts)).or_insert(facts);
+            fallthrough = (name != "s_branch").then_some(facts);
+            continue;
+        }
+        let mov = i.enc == Enc::Sop1 && name == "s_mov_b64";
+        let from_saved = facts.saved == Some(i.ssrc0());
+        let restore = mov && i.sdst() == OP_EXEC_LO && from_saved;
+        let complement = i.enc == Enc::Sop2 && name == "s_andn2_b64" && i.sdst() == OP_EXEC_LO
+            && from_saved && i.ssrc1() == OP_EXEC_LO;
+        let narrow = name.starts_with("v_cmpx") && matches!(i.enc, Enc::Vopc | Enc::Vop3);
+        let writes_exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1);
+        if crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
+            || name.contains("setreg") || name.contains("movrel")
             || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
-            || i.ext != Ext::None || crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1)
+            || i.ext != Ext::None || (writes_exec && !restore && !complement && !narrow)
+            || (exporting && (writes_exec || narrow)) || (narrow && facts.saved.is_none())
         {
             let modifier = match i.ext {
                 Ext::None => "",
@@ -374,13 +423,28 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
                 "{:#x}: unproved control flow or lane operation in GFX12 passthrough body: {name}{modifier}", i.pc
             )));
         }
+        if i.enc == Enc::Exp || name == "s_endpgm" {
+            if !facts.full || !joins.is_empty() || name == "s_endpgm" && index + 1 != body.len() {
+                return Err(refuse("GFX12 vertex paths must reconverge with full EXEC before export or exit"));
+            }
+            exporting = true;
+        }
+        if facts.saved.is_some_and(|r| crate::translate::may_write_sgpr(i, r)) {
+            facts.saved = None;
+        }
+        if facts.full && mov && i.ssrc0() == OP_EXEC_LO && i.sdst() < 106 && i.sdst() % 2 == 0 {
+            facts.saved = Some(i.sdst());
+        }
+        if narrow || complement || restore {
+            facts.full = restore;
+        }
         // EXP has no M0 operand. The shared conservative scalar-read helper
         // covers explicit M0 sources as well as DS and other implicit users.
-        if !m0_defined && i.enc != Enc::Exp && crate::wavered::reads_sgpr(i, OP_M0) {
+        if !facts.m0_defined && i.enc != Enc::Exp && crate::wavered::reads_sgpr(i, OP_M0) {
             return Err(refuse("GFX12 passthrough reads allocation M0"));
         }
         if i.sdst() == OP_M0 && (matches!(name, "s_mov_b32" | "s_movk_i32") || i.enc == Enc::Sop2 && !name.ends_with("64")) {
-            m0_defined = true;
+            facts.m0_defined = true;
         }
         // Only count proved full-dword writes. More complex VALU and
         // partial memory results can use already-defined registers, but do
@@ -398,13 +462,17 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
             && crate::bits(i.w1, 23, 1) == 0;
         for v in 0..9 {
             let (read, write) = crate::wavered::vgpr_rw(i, v);
-            if read && defined & (1 << v) == 0 {
+            if read && facts.defined & (1 << v) == 0 {
                 return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
             }
-            if write && definite_write {
-                defined |= 1 << v;
+            if facts.full && write && definite_write {
+                facts.defined |= 1 << v;
             }
         }
+        fallthrough = Some(facts);
+    }
+    if !joins.is_empty() || !fallthrough.is_some_and(|f| f.full) {
+        return Err(Refusal("GFX12 vertex body does not restore EXEC".into()));
     }
     Ok(())
 }
@@ -991,6 +1059,57 @@ mod tests {
         let error = check(branch).unwrap_err().0;
         assert!(error.contains("0x0: unproved control flow"), "{error}");
         assert!(error.ends_with("s_branch"), "{error}");
+    }
+
+    #[test]
+    fn gfx12_passthrough_only_reconverges_from_an_intact_vertex_mask() {
+        use crate::{OP_EXEC_LO, asm::{Asm, Src::{Code, I, S, V}}};
+        let check = |clobber: bool, restore: bool, read_partial: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b64", 48, Code(OP_EXEC_LO));
+            a.vopc("v_cmpx_eq_u32", I(0), 5);
+            a.sopp("s_cbranch_execz", 1);
+            a.vop1("v_mov_b32", 1, V(5));
+            a.sop2("s_andn2_b64", OP_EXEC_LO, S(48), Code(OP_EXEC_LO));
+            a.sopp("s_cbranch_execz", 1);
+            a.vop1("v_mov_b32", 2, V(5));
+            if clobber {
+                a.sop1("s_mov_b32", 49, I(0));
+            }
+            if restore {
+                a.sop1("s_mov_b64", OP_EXEC_LO, S(48));
+            }
+            if read_partial {
+                a.vop1("v_mov_b32", 9, V(1));
+            }
+            a.end();
+            prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused)
+        };
+        check(false, true, false).unwrap();
+        assert!(check(true, true, false).is_err());
+        assert!(check(false, false, false).is_err());
+        assert!(check(false, true, true).unwrap_err().0.contains("entry v1"));
+    }
+
+    #[test]
+    fn gfx12_passthrough_checks_both_predecessors_and_forbids_loops() {
+        use crate::asm::{Asm, Src::V};
+        let prove = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
+        for other in [1, 2] {
+            let mut a = Asm::new();
+            a.sopp("s_cbranch_scc0", 2);
+            a.vop1("v_mov_b32", 1, V(5));
+            a.sopp("s_branch", 1);
+            a.vop1("v_mov_b32", other, V(5));
+            a.vop1("v_mov_b32", 9, V(1));
+            a.end();
+            assert_eq!(prove(a).is_ok(), other == 1);
+        }
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 1, V(5));
+        a.sopp("s_branch", (-2i16) as u16);
+        a.end();
+        assert!(prove(a).is_err());
     }
 
     #[test]
