@@ -928,15 +928,21 @@ impl NativeBackend {
     /// and depth surface at those flips, as DIR/FLIP-colour-BASE-WxHxBYTES.raw (rows without
     /// padding) and DIR/FLIP-depth-BASE-WxHxFORMATxLAYERS.raw (64 KiB 2D). Draws still running
     /// may be half in them. `heavy=N` for the flips: the 2nd, 8th and 16th flip of more than N
-    /// draws (a level's first frames, whose flip numbers differ from run to run).
+    /// draws (a level's first frames, whose flip numbers differ from run to run). `cs=ADDR` first
+    /// in a list of flips (hex): also the first flip whose image-table dispatches run that
+    /// program, and the 2nd and 10th after it (what a history holds at its very first use).
     pub(super) fn dump_private_targets(&self, flip: u64) {
         static AT: OnceLock<Option<(DumpFlips, std::path::PathBuf)>> = OnceLock::new();
         let Some((flips, dir)) = AT.get_or_init(|| {
             let value = std::env::var("DS_NATIVE_DUMP_TARGETS").ok()?;
             let (flips, dir) = value.split_once(':')?;
-            Some((DumpFlips::parse(flips), dir.into()))
+            let flips = DumpFlips::parse(flips);
+            if let DumpFlips::Program(program, ..) = &flips {
+                DUMP_PROGRAM.store(*program, Ordering::Relaxed);
+            }
+            Some((flips, dir.into()))
         }) else { return };
-        if !flips.due(flip, self.graphics.draws.load(Ordering::Relaxed)) {
+        if !flips.due(flip, self.graphics.draws.load(Ordering::Relaxed), DUMP_PROGRAM_RAN.load(Ordering::Relaxed)) {
             return;
         }
         let write = |name: String, buffer: &GpuBuf, bytes: u64| {
@@ -1649,19 +1655,45 @@ enum DumpFlips {
     At(Vec<u64>),
     /// More draws than this in the flip; (draws at the last flip, such flips so far).
     Heavy(u64, Mutex<(u64, u32)>),
+    /// The flips listed, and 0, 2 and 10 after the first one that ran this program (that flip).
+    Program(u64, Vec<u64>, OnceLock<u64>),
+}
+
+/// The program `DumpFlips::Program` waits for (0: none), and whether a dispatch bound it.
+static DUMP_PROGRAM: AtomicU64 = AtomicU64::new(0);
+static DUMP_PROGRAM_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An image-table dispatch of the guest program at `code` was bound.
+pub(super) fn note_dump_program(code: u64) {
+    let wanted = DUMP_PROGRAM.load(Ordering::Relaxed);
+    if wanted != 0 && wanted == code {
+        DUMP_PROGRAM_RAN.store(true, Ordering::Relaxed);
+    }
 }
 
 impl DumpFlips {
     fn parse(text: &str) -> Self {
-        match text.strip_prefix("heavy=").and_then(|n| n.parse().ok()) {
-            Some(n) => Self::Heavy(n, Mutex::new((0, 0))),
-            None => Self::At(text.split(',').filter_map(|f| f.parse().ok()).collect()),
+        if let Some(n) = text.strip_prefix("heavy=").and_then(|n| n.parse().ok()) {
+            return Self::Heavy(n, Mutex::new((0, 0)));
+        }
+        let flips = text.split(',').filter_map(|f| f.parse().ok()).collect();
+        let program = text.strip_prefix("cs=").and_then(|t| t.split(',').next())
+            .and_then(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok());
+        match program {
+            Some(program) => Self::Program(program, flips, OnceLock::new()),
+            None => Self::At(flips),
         }
     }
 
-    /// Asked once a flip, with the draws so far.
-    fn due(&self, flip: u64, draws: u64) -> bool {
+    /// Asked once a flip, with the draws so far and whether the awaited program has run.
+    fn due(&self, flip: u64, draws: u64, ran: bool) -> bool {
         match self {
+            Self::Program(_, flips, first) => {
+                if ran {
+                    first.get_or_init(|| flip);
+                }
+                flips.contains(&flip) || first.get().is_some_and(|first| matches!(flip.checked_sub(*first), Some(0 | 2 | 10)))
+            }
             Self::At(flips) => flips.contains(&flip),
             Self::Heavy(more, seen) => {
                 let mut seen = seen.lock().unwrap();
@@ -2642,12 +2674,17 @@ mod stage_plan_tests {
     #[test]
     fn target_dumps_come_at_named_flips_or_at_a_levels_first_heavy_ones() {
         let at = DumpFlips::parse("5,9");
-        assert_eq!((1..12).filter(|&f| at.due(f, 0)).collect::<Vec<_>>(), [5, 9]);
+        assert_eq!((1..12).filter(|&f| at.due(f, 0, true)).collect::<Vec<_>>(), [5, 9]);
         let heavy = DumpFlips::parse("heavy=1000");
         // Flips 1..10 of 100 draws, then 3,000 each.
         let mut draws = 0;
-        let due: Vec<u64> = (1..40).filter(|&f| { draws += if f <= 10 { 100 } else { 3000 }; heavy.due(f, draws) }).collect();
+        let due: Vec<u64> = (1..40).filter(|&f| { draws += if f <= 10 { 100 } else { 3000 }; heavy.due(f, draws, true) }).collect();
         assert_eq!(due, [12, 18, 26]);
+        // The program first runs in flip 7; it may be missing from later flips.
+        let program = DumpFlips::parse("cs=0x30892b200,3,30");
+        assert!(matches!(&program, DumpFlips::Program(0x3_0892_b200, ..)));
+        assert_eq!((1..40).filter(|&f| program.due(f, 0, f >= 7)).collect::<Vec<_>>(), [3, 7, 9, 17, 30]);
+        assert_eq!((1..40).filter(|&f| DumpFlips::parse("cs=30892b200,3").due(f, 0, false)).collect::<Vec<_>>(), [3]);
     }
 
     #[test]

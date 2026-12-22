@@ -1458,6 +1458,7 @@ impl NativeBackend {
 
     /// One line for each view over a dumped address, in the flip after a dump.
     fn log_dumped_views(&self, packet: u64, code: u64, views: &[(usize, [u32; 8], bool)]) {
+        super::draw::note_dump_program(code);
         if !self.logging_dumped() {
             return;
         }
