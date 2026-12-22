@@ -418,8 +418,14 @@ fn a_program_refused_after_every_write_back_stops_asking_for_one() {
     assert!(!r.worth_a_flush(program));
     assert!(r.worth_a_flush(other));
     // Asked again after a while, and refused at once if that fails too.
-    assert_eq!((0..Retries::AGAIN_AFTER).filter(|_| r.worth_a_flush(program)).count(), 1);
-    r.note(program, false);
+    let mut asked = 0;
+    for _ in 0..Retries::AGAIN_AFTER {
+        if r.worth_a_flush(program) {
+            asked += 1;
+            r.note(program, false);
+        }
+    }
+    assert_eq!(asked, 1);
     // A success clears it.
     r.note(program, true);
     assert!(r.worth_a_flush(program));
