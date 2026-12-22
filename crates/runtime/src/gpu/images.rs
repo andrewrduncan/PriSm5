@@ -9897,8 +9897,29 @@ fn record_upload(cmd: hal::CmdBuffer, image: hal::Image, first: bool, buf: hal::
     }
 }
 
+/// Images made for a view that leaves out layers worth `UNSEEN_NOTE` bytes or more, and their MiB.
+static UNSEEN_LAYERS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const UNSEEN_NOTE: u64 = 16 << 20;
+
+/// The layers of the array image `key` that the T# it is made for does not name: those before
+/// its BASE_ARRAY (its DEPTH is the last layer it names). None: no array, or all named.
+fn unseen_layers(key: &ImageKey, t: &Tsharp) -> Option<u32> {
+    (!key.ty3d && key.layers > 1 && t.base_array > 0).then(|| t.base_array.min(key.layers - 1))
+}
+
+/// Images made for a texture of whose memory not one page's worth of a level is mapped.
+static WHOLLY_UNMAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wholly_unmapped(key: &ImageKey, skipped: usize) -> bool {
+    skipped as u64 >= key.layers as u64 * key.levels as u64
+}
+
 fn partial_residency_note(key: ImageKey, skipped: usize, first: bool) -> String {
     PARTIAL_NOTES[usize::from(!first)].fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+    if first && wholly_unmapped(&key, skipped) {
+        let n = WHOLLY_UNMAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        return format!("texture with nothing mapped ({n} so far), read as zeros; image {:#x} {}x{} layers {} levels {} {:?}", key.base, key.width, key.height, key.layers, key.levels, key.format);
+    }
     format!("partially resident texture: {skipped} (mip, layer) not mapped, {}; image {:#x} {}x{} layers {} levels {} {:?}",
         if first { "zero-filled" } else { "left as they were" }, key.base, key.width, key.height, key.layers, key.levels, key.format)
 }
@@ -13911,6 +13932,17 @@ impl Images {
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
+        if let Some(unseen) = unseen_layers(&key, t).filter(|n| bytes / key.layers as u64 * *n as u64 >= UNSEEN_NOTE) {
+            let mib = bytes / key.layers as u64 * unseen as u64 >> 20;
+            let n = UNSEEN_LAYERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let all = UNSEEN_LAYERS[1].fetch_add(mib, std::sync::atomic::Ordering::Relaxed) + mib;
+            if n < 40 {
+                crate::info!(
+                    "images: array {:#x} {}x{} layers {} levels {} {:?} (type {}, swizzle {}) made whole for a view from layer {}: {mib} MiB under layers it does not name ({all} MiB in {} such images)",
+                    key.base, key.width, key.height, key.layers, key.levels, key.format, t.ty, t.sw_mode, t.base_array, n + 1
+                );
+            }
+        }
         if storage && self.only_gpu_zeros(&key, t) {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
