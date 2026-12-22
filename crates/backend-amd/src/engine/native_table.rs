@@ -53,7 +53,7 @@ static REFRESH: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
 pub(crate) fn reuse_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() == Ok("1"))
 }
 
 #[derive(Default)]
