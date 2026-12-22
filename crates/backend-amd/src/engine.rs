@@ -42,6 +42,9 @@ mod native_table;
 pub(crate) use native_table::reuse_enabled;
 mod table_recipes;
 mod draw;
+// (Not wired yet: ARCH joins draws in the submit path by it.)
+#[cfg_attr(not(test), allow(dead_code))]
+mod draw_run;
 mod colour_dcc;
 mod depth;
 mod page_owner;
