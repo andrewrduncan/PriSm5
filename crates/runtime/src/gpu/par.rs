@@ -827,7 +827,16 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
-    let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
+    let stale = if granted && !failed {
+        let writes = run.writes.lock();
+        if super::tune::par_trim() {
+            // (Its part's number in the run's claims, as when it recorded: `fe2_set_run`.)
+            cp.worker_trim(&writes, (run.id, i as u32 + 1));
+        }
+        cp.worker_stale(&writes)
+    } else {
+        None
+    };
     if let (Some(why), true) = (stale, super::parstale::on()) {
         cp.worker_note_stale(why, &run.stale_writes.lock());
     }
@@ -943,6 +952,7 @@ pub fn reset_stats() {
     }
     STOP_WHY.lock().clear();
     super::parstale::reset();
+    super::exec::trim_reset();
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
     }
@@ -1070,7 +1080,8 @@ pub fn status() -> String {
         lens_c.join(", "),
         ends_c.join(", "),
         super::cp::run_passed_line()
-    ) + &super::parstale::line()
+    ) + &super::exec::trim_line()
+        + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()
         + &{

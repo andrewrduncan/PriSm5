@@ -4134,6 +4134,14 @@ impl Cp {
         self.exec.as_ref().map(|e| e.closed_writes()).unwrap_or_default()
     }
 
+    /// Leaves out of its closed batches the uploads an earlier part of the run already made of
+    /// pages `writes` writes (`Exec::trim_uploads`).
+    pub fn worker_trim(&mut self, writes: &super::ranges::Ranges, part: (u64, u32)) {
+        if let Some(e) = self.exec.as_mut().filter(|_| !writes.is_empty()) {
+            e.trim_uploads(writes, part);
+        }
+    }
+
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
     /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {

@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 237] = [
+    static ALL: [Tunable; 238] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -286,6 +286,7 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_trim", env: "DS_PAR_TRIM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -493,6 +494,14 @@ pub mod tune {
     #[inline]
     pub fn par_cut() -> bool {
         get(PAR_CUT) != 0
+    }
+
+    /// A parallel chunk whose uploads into the mirror cover pages an earlier part of its run both
+    /// copies there and writes leaves those pages out at its turn (`Exec::trim_uploads`) instead
+    /// of being dropped and recorded again (`par::commit`).
+    #[inline]
+    pub fn par_trim() -> bool {
+        get(PAR_TRIM) != 0
     }
 
     /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
@@ -788,6 +797,7 @@ pub mod tune {
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
+    const PAR_TRIM: usize = 237;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1116,6 +1126,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[PAR_TRIM].name, "par_trim");
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");

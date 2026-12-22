@@ -72,6 +72,9 @@ mod metal {
 
     impl Lists {
         pub fn replay(self) {}
+        pub fn trim_pre_copies(&mut self, _srcs: &[hal::Buffer], _dst: hal::Buffer, _out: &[(u64, u64)]) -> bool {
+            false
+        }
         pub fn replay_cut(self, _cuts: &[Cut]) {}
         pub fn has_main(&self) -> bool {
             false
