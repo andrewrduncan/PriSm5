@@ -33,8 +33,8 @@ pub(super) struct Gfx {
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
     /// largest share of a draw's CPU time).
     states: Mutex<reemit::StateCache>,
-    /// Graphics plan resources by (stage, code base, rsrc1, rsrc2, wave, code hash).
-    plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<Vec<rdna::analysis::Resource>>, String>>>,
+    /// What a program does, by (stage, code base, rsrc1, rsrc2, wave, code hash).
+    plans: Mutex<HashMap<(u8, u64, u32, u32, u8, u64), Result<Arc<StagePlan>, String>>>,
     /// Draws whose PS reads its images through a host image table.
     pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
@@ -207,6 +207,37 @@ fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
+
+/// What a draw needs to know of a stage's program besides its words: decoding and analysing it
+/// takes far longer than the rest of a draw, and a title's programs are few.
+struct StagePlan {
+    resources: Vec<rdna::analysis::Resource>,
+    /// Its scalar loads, when every one has a known address (`scalar_read_uses`).
+    scalar_loads: Option<Vec<super::ScalarLoad>>,
+    pixel_writes_memory: bool,
+    /// Reads memory through addresses that are not in a descriptor.
+    loads_memory: bool,
+    /// A buffer access adds a scalar register to its address.
+    register_offset: bool,
+    /// Every image instruction samples a 2D array.
+    samples_only_arrays: bool,
+}
+
+impl StagePlan {
+    fn new(words: &[u32], launch: GraphicsLaunch) -> Result<Self, String> {
+        let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+        let code = rdna::decode_words(words).map_err(|e| e.0)?;
+        Ok(Self {
+            scalar_loads: scalar_read_uses(plan.resources(), &code),
+            pixel_writes_memory: plan.pixel_writes_memory(),
+            loads_memory: !plan.resources().loads.is_empty(),
+            register_offset: code.iter().any(|i| i.enc == rdna::Enc::Mubuf && i.buf_soffset() != rdna::OP_NULL && i.buf_soffset() != 128),
+            samples_only_arrays: code.iter().filter(|i| i.enc == rdna::Enc::Mimg)
+                .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5),
+            resources: plan.resources().resources.clone(),
+        })
+    }
+}
 
 impl NativeBackend {
     pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw, lane: sync::QueueId) -> Result<(Item, super::Access), String> {
@@ -782,26 +813,24 @@ s_endpgm
     /// The prepared, placed program of one stage.
     /// The graphics plan's resources, memoized by launch and code (the analysis was most of a
     /// cached stage's CPU time). The key hashes the code words: code rewritten in place misses.
-    fn plan_resources(&self, stage: GraphicsStage, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<Arc<Vec<rdna::analysis::Resource>>, String> {
-        let words = self.host.program(code_base).ok_or("program code not readable")?;
-        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
-        let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
+    /// The facts of the program `words`, worked out once for each program and launch.
+    fn stage_plan(&self, words: &[u32], launch: GraphicsLaunch) -> Result<Arc<StagePlan>, String> {
         let code_hash = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             words.hash(&mut h);
             h.finish()
         };
-        let plan_key = (stage as u8, code_base, rsrc1, rsrc2, wave, code_hash);
-        if let Some(r) = self.graphics.plans.lock().unwrap().get(&plan_key).cloned() {
+        let key = (launch.stage as u8, launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave, code_hash);
+        if let Some(r) = self.graphics.plans.lock().unwrap().get(&key).cloned() {
             return r;
         }
-        let r = GraphicsPlan::new(&words, launch).map(|p| Arc::new(p.resources().resources.clone())).map_err(|e| e.0);
+        let r = StagePlan::new(words, launch).map(Arc::new);
         let mut plans = self.graphics.plans.lock().unwrap();
         if plans.len() > 16384 {
             plans.clear();
         }
-        plans.insert(plan_key, r.clone());
+        plans.insert(key, r.clone());
         r
     }
 
@@ -827,25 +856,16 @@ s_endpgm
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host, stage };
         lap("snapshot");
-        let resources = self.plan_resources(stage, code_base, rsrc1, rsrc2, wave)?;
-        let resources = &resources[..];
-        lap("resource plan");
-        let checked_plan = if gfx12_access.is_some() {
-            Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
-        } else {
-            None
-        };
-        lap("checked plan");
-        let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
-        let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
-            .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
-        lap("decode and scalar uses");
-        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        let plan = self.stage_plan(&words, launch)?;
+        let resources = &plan.resources[..];
+        let scalar_loads = if gfx12_access.is_some() { plan.scalar_loads.as_deref() } else { None };
+        lap("plan");
+        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
         lap("descriptors");
+        let gfx12_access_checked = gfx12_access.is_some();
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                let plan = checked_plan.as_ref().unwrap();
-                if plan.pixel_writes_memory() || (!display && !plan.resources().loads.is_empty()) {
+                if plan.pixel_writes_memory || (!display && plan.loads_memory) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
@@ -886,10 +906,8 @@ s_endpgm
                     }
                     reads.push((base, len));
                 }
-                for inst in code.as_ref().unwrap() {
-                    if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
-                        return Err("GFX12 draw V# uses an unproved scalar offset".into());
-                    }
+                if plan.register_offset {
+                    return Err("GFX12 draw V# uses an unproved scalar offset".into());
                 }
                 if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
                     return Err("GFX12 draw shader input lies outside the live VM".into());
@@ -984,8 +1002,7 @@ s_endpgm
             && images.iter().flatten().count() == 1
             && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
             && resources.iter().all(|resource| !resource.written)
-            && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
-                .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5));
+            && gfx12_access_checked && plan.samples_only_arrays;
         let prepared = if shadowed {
             Err("PS T# requires a nontrivial host image layout (shadowed by a written native shadow)".to_string())
         } else if owned_colour_input {
@@ -1530,5 +1547,32 @@ mod gfx12_draw_tests {
         regs.insert(0x28c70, 0x0004_0730);
         regs.insert(0x28714, 0);
         assert!(gfx12_linear_target(&|addr| regs.get(&addr).copied().unwrap_or(0), 0, |_| false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod stage_plan_tests {
+    use super::*;
+
+    fn launch() -> GraphicsLaunch {
+        GraphicsLaunch { code_base: 0x30_0000, rsrc1: 0, rsrc2: 8 << 1, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Pixel }
+    }
+
+    fn plan(build: impl FnOnce(&mut rdna::asm::Asm)) -> StagePlan {
+        let mut a = rdna::asm::Asm::new();
+        build(&mut a);
+        a.end();
+        StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    #[test]
+    fn a_stage_plan_holds_what_each_draw_checks() {
+        use rdna::asm::Src::{I, S};
+        let plain = plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false));
+        assert_eq!(plain.resources.len(), 1);
+        assert!(!plain.pixel_writes_memory && !plain.register_offset && !plain.loads_memory);
+        assert_eq!(plain.scalar_loads.as_ref().map(Vec::len), Some(0));
+        assert!(plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, S(6), 0, true, false)).register_offset);
+        assert!(plan(|a| a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false)).pixel_writes_memory);
     }
 }
