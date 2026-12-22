@@ -3482,7 +3482,10 @@ static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub fn written_to_promote() -> Option<Vec<ImageKey>> {
     use std::sync::atomic::Ordering::Relaxed;
     const PROMOTE_EVERY_MS: u64 = 250;
-    if hal::memory_stats().system_bytes == 0 {
+    let out = hal::memory_stats().system_bytes;
+    let went = PROMOTE_WENT.each_ref().map(|c| c.load(Relaxed)).iter().sum();
+    static SAID_WENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !promote_to_say(out, went, SAID_WENT.load(Relaxed)) {
         return None;
     }
     let ms = pressure_clock_ms();
@@ -3490,11 +3493,12 @@ pub fn written_to_promote() -> Option<Vec<ImageKey>> {
     static SAY_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= SAY_NEXT_MS.load(Relaxed) {
         SAY_NEXT_MS.store(ms + 10_000, Relaxed);
+        SAID_WENT.store(went, Relaxed);
         let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
         let (used, budget) = hal::device_budget().unwrap_or_default();
         crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory, {} of textures", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed), PROMOTE_WENT[4].load(Relaxed));
     }
-    if under_pressure() {
+    if out == 0 || under_pressure() {
         return None;
     }
     if ms < PROMOTE_NEXT_MS.load(Relaxed) {
@@ -3532,6 +3536,13 @@ static PROMOTE_FLUSHED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 pub fn promote_put_off() {
     PROMOTE_WENT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PROMOTE_NEXT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the status line has something to say: `out` bytes of images in system memory, or moves
+/// (`went`) since those it last told (`said`). Without the second its last line was from before the
+/// moves that emptied system memory: "0 made" after 78 (Ratchet & Clank, 2026-12-22).
+fn promote_to_say(out: u64, went: u64, said: u64) -> bool {
+    out > 0 || went != said
 }
 
 /// Milliseconds until a move is tried again after `n` in a row were put off with a flush made for
@@ -13822,6 +13833,13 @@ mod promote_tests {
         assert!(im.shown.contains(&k));
         assert!(im.written_to_promote(0, u64::MAX).is_empty());
         assert_eq!(im.promote_image(k), Ok(false));
+    }
+
+    #[test]
+    fn moves_are_told_after_the_last_image_has_left_system_memory() {
+        assert!(promote_to_say(1, 0, 0));
+        assert!(promote_to_say(0, 78, 0), "the last ones moved since the last line");
+        assert!(!promote_to_say(0, 78, 78), "told");
     }
 
     /// A texture drawn every flip is named for the move, the largest first; one no work
