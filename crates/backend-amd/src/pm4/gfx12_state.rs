@@ -728,6 +728,7 @@ fn prepare_fixed(
         state.set(0x28070, &[r(0x28800), 0]);
     }
     if bringup {
+        state.set(0x3096c, &[ge_cntl_one_wave(r(0x3096c))]);
         state.set(0x28654, &[r(0x28714) & 15]); // deliver the actual MRT0 export format
         state.set(0x2865c, &[r(0x286cc), r(0x286d0)]);
         state.set(0x28644, &[r(0x286d4) & 0x7fff]);
@@ -746,6 +747,19 @@ fn prepare_fixed(
         state.set(0x30908, &[r(0x30908)]);
     }
     Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
+}
+
+/// GE_CNTL for a guest passthrough primitive shader, from the guest's (primitives in bits 0..9,
+/// vertices in 9..18, both generations). The shader makes its lane masks as -1 >> (64 - count),
+/// which holds for 1 to 64 of each: with larger subgroups a second wave may have no primitives
+/// or no vertices, the shift of 64 then enables every lane, and the exports beyond the
+/// subgroup's allocation stop the geometry engine for good.
+fn ge_cntl_one_wave(guest: u32) -> u32 {
+    let size = |shift: u32, least: u32| match (guest >> shift) & 0x1ff {
+        n if (least..=64).contains(&n) => n,
+        _ => 64,
+    };
+    0xa000_0000 | size(0, 1) | size(9, 3) << 9
 }
 
 const ES_USER_BASE: u32 = 0xb230;
@@ -1180,6 +1194,16 @@ mod tests {
     use crate::pm4::gfx::preamble_gfx12;
 
     #[test]
+    fn a_guest_subgroup_fits_the_one_wave_its_shader_masks() {
+        // The guest's 64 and 64 (menu hang 3f3b4831-053411: 7296 indices drawn with 128 and 128).
+        assert_eq!(ge_cntl_one_wave(0x8040), 0xa000_8040);
+        assert_eq!(ge_cntl_one_wave(30 << 9 | 10), 0xa000_0000 | 30 << 9 | 10);
+        for guest in [0, 0x1_0080, u32::MAX] {
+            assert_eq!(ge_cntl_one_wave(guest), 0xa000_8040, "{guest:#x}");
+        }
+    }
+
+    #[test]
     fn gfx12_ring_bases_follow_the_device_shader_engines() {
         assert_eq!(Gfx12Rings::new(4), Some(Gfx12Rings::NAVI48));
         assert!(Gfx12Rings::new(0).is_none());
@@ -1235,6 +1259,7 @@ mod tests {
         assert_eq!(draw.state.regs[&0x28654], 9);
         assert_eq!(draw.state.regs[&0x28c70] & (3 << 26), 0);
         assert_eq!(draw.state.regs[&0x28ec0], 0x8009);
+        assert_eq!(draw.state.regs[&0x3096c], 0xa000_8040); // the guest's one-wave subgroups
     }
 
     #[test]
