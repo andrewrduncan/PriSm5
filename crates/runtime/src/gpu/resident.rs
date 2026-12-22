@@ -174,6 +174,8 @@ struct Backing {
     spare: Option<PageMem>,
     /// The blocks of `mems` in system memory (`alloc_system_block`).
     system: Vec<usize>,
+    /// Words unbound in the last `AGAIN_WITHIN`: their bits, when (`AGAIN`).
+    unbound: std::collections::HashMap<usize, (u64, std::time::Instant)>,
 }
 
 impl Backing {
@@ -209,6 +211,44 @@ fn free_page(free: &mut Vec<(usize, u64)>, system: &[usize], b: usize, off: u64)
     } else {
         free.push((b, off));
     }
+}
+
+/// Orders the free list, whose end is taken first (`take_page`), so that the fullest block's pages
+/// go next and the emptiest blocks run dry and are freed (`unback_cold`): taken in the order they
+/// were freed, they kept half-empty blocks alive, 1.4 to 1.8 GiB of nothing in Wolverine, Ratchet
+/// & Clank and Galactic Racer with one to three blocks freed in each (2026-12-22). Blocks in system
+/// memory stay at the start (`free_page`).
+fn pack_free(free: &mut [(usize, u64)], used: &[u32], system: &[usize]) {
+    free.sort_unstable_by_key(|&(b, off)| (!system.contains(&b), used[b], b, std::cmp::Reverse(off)));
+}
+
+/// At most `max` of the cold words `cands` (each with the pages its block has bound), those in the
+/// emptiest blocks first.
+fn pick_cold(mut cands: Vec<(u32, usize)>, max: usize) -> Vec<usize> {
+    if cands.len() > max {
+        cands.sort_unstable();
+        cands.truncate(max);
+    }
+    cands.into_iter().map(|c| c.1).collect()
+}
+
+/// Mirror pages bound again within `AGAIN_WITHIN` of being unbound: what giving them back cost.
+static AGAIN: AtomicU64 = AtomicU64::new(0);
+const AGAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Status: the room in the mirror's blocks that no page has, and the pages bound again soon.
+pub fn blocks_line() -> String {
+    let Some(m) = MIRROR.get() else { return String::new() };
+    let again = (AGAIN.load(Ordering::Relaxed) * m.page) >> 20;
+    let Some(g) = m.blocks.try_lock() else { return format!("empty room in its blocks ? (busy); bound again within 10 s {again} MiB") };
+    let (mut n, mut empty) = (0u64, 0u64);
+    for (b, mem) in g.mems.iter().enumerate() {
+        if *mem != PageMem::default() {
+            n += 1;
+            empty += (BLOCK / m.page).saturating_sub(g.block_used[b] as u64);
+        }
+    }
+    format!("empty room in its {n} blocks {} MiB; bound again within 10 s {again} MiB", (empty * m.page) >> 20)
 }
 
 /// The mirror's blocks in system memory: [now, made in all] (`alloc_system_block`).
@@ -636,7 +676,7 @@ fn make_mirror() -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new(), unbound: std::collections::HashMap::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, size, None);
     Ok(Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
@@ -652,7 +692,7 @@ fn make_mirror() -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new(), unbound: std::collections::HashMap::new() });
     Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
@@ -857,6 +897,9 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(off));
             g.page_mem.insert(p, (blk, off));
             g.claimed[w] |= bit;
+            if g.unbound.get(&w).is_some_and(|u| u.0 & bit != 0 && u.1.elapsed() < AGAIN_WITHIN) {
+                AGAIN.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
     };
@@ -1219,12 +1262,9 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             words.push((w, bits));
         }
     }
-    // New cold words drain.
-    let mut started = 0;
+    // New cold words drain, those in the emptiest blocks first when there are more than a sweep takes.
+    let mut cold = Vec::new();
     for w in 0..m.backed.len() {
-        if started >= max_words {
-            break;
-        }
         let bits = m.backed[w].load(Ordering::Acquire);
         if bits == 0 || g.claimed[w] != bits || g.draining.contains_key(&w) {
             continue;
@@ -1233,9 +1273,17 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
         if now.wrapping_sub(u) <= flips || held(w) {
             continue;
         }
+        let used = g.page_mem.get(&(w as u64 * 64 + bits.trailing_zeros() as u64)).map_or(u32::MAX, |x| g.block_used[x.0]);
+        cold.push((used, w));
+    }
+    for w in pick_cold(cold, max_words) {
+        let (bits, u) = (m.backed[w].load(Ordering::Acquire), m.used[w].load(Ordering::Acquire));
+        // (Placed since it was looked at: kept.)
+        if now.wrapping_sub(u) <= flips {
+            continue;
+        }
         m.backed[w].fetch_and(!bits, Ordering::AcqRel);
         g.draining.insert(w, (bits, u, now));
-        started += 1;
     }
     if words.is_empty() {
         return Ok(());
@@ -1268,7 +1316,9 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
                     pages += 1;
                 }
                 super::fe2::invalidate(MIRROR_BASE + w as u64 * 64 * m.page, 64 * m.page);
+                g.unbound.insert(w, (bits, std::time::Instant::now()));
             }
+            g.unbound.retain(|_, u| u.1.elapsed() < AGAIN_WITHIN);
             // Blocks left with no page bound (not the one being filled;
             // the maps' blocks stay bound).
             for b in 0..g.mems.len() {
@@ -1285,6 +1335,8 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
                     freed += 1;
                 }
             }
+            let g = &mut *g;
+            pack_free(&mut g.free, &g.block_used, &g.system);
         }
         Err(_) => {
             // Still bound: the bits back.
@@ -3256,6 +3308,22 @@ mod tests {
 
     /// Pages of the mirror's blocks in system memory are taken after every free page in video
     /// memory, whatever the order they were freed in.
+    #[test]
+    fn the_fullest_block_gives_its_free_pages_first() {
+        // Blocks 0 to 3 hold 5, 900, 60 and 1 pages; block 3 is system memory.
+        let used = [5, 900, 60, 1];
+        let mut free = vec![(1, 0), (0, 64), (3, 0), (2, 0), (1, 128), (0, 0), (2, 64)];
+        pack_free(&mut free, &used, &[3]);
+        let order: Vec<(usize, u64)> = free.iter().rev().copied().collect();
+        assert_eq!(order, [(1, 0), (1, 128), (2, 0), (2, 64), (0, 0), (0, 64), (3, 0)]);
+    }
+
+    #[test]
+    fn cold_words_of_the_emptiest_blocks_go_first() {
+        assert_eq!(pick_cold(vec![(900, 1), (5, 2), (60, 3), (5, 4)], 3), [2, 4, 3]);
+        assert_eq!(pick_cold(vec![(900, 1), (5, 2)], 3), [1, 2], "all of them fit");
+    }
+
     #[test]
     fn system_memory_pages_are_taken_last() {
         let mut free = Vec::new();
