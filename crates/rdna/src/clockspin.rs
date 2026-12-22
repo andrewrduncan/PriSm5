@@ -159,6 +159,21 @@ mod tests {
     }
 
     #[test]
+    fn counted_timestamp_output_is_work() {
+        // while s14 < s15: store the current timestamp at index s14, increment s14.
+        let words = [
+            0xbf0a0f0e, 0xbf840009, 0xf4940200, 0xfa000000, 0xbf8cc07f,
+            0x7e04020e, 0x7e080208, 0xe0702000, 0x80000402, 0x810e810e,
+            0xbf82fff5, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].name(), Some("s_cmp_lt_u32"));
+        assert_eq!(code[1].branch_target(), Some(code.last().unwrap().pc));
+        assert_eq!(code[code.len() - 2].branch_target(), Some(0));
+        assert!(elide(&code).is_none());
+    }
+
+    #[test]
     fn terminal_wait_only() {
         // Entry clock, unsigned clock < deadline, exit on VCCZ, refresh, wait, back.
         let words = [0xf4940200, 0xfa000000, 0x7dc20008, 0xbf860004, 0xf4940200, 0xfa000000, 0xbf8cc07f, 0xbf82fffa, 0xbf810000];
@@ -174,6 +189,9 @@ mod tests {
             other[index] = word;
             assert!(elide(&decode(&other)).is_none(), "{index}");
         }
+        let mut after = words.to_vec();
+        after.insert(8, 0x7e080208); // use the final timestamp after the exit
+        assert!(elide(&decode(&after)).is_none());
         let mut load = words.to_vec();
         load.splice(6..7, [0xe0302000, 0x80000300]);
         load[3] += 1;
