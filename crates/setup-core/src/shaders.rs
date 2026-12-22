@@ -41,6 +41,7 @@ fn exit_meaning(code: i32) -> Option<&'static str> {
         14 => "a shader compile did not return (the graphics driver); Prepare shaders goes on from there",
         15 => "the drive of the shaders folder is full",
         16 => "the shaders folder refuses writes",
+        18 => "the game has not run on this graphics card and driver yet, so its shaders cannot be prepared for it; play it once first",
         _ => return None,
     })
 }
@@ -120,13 +121,14 @@ pub struct Options {
     /// Prepare automatically after an update (off by default).
     pub after_update: bool,
     /// Prepare before a game starts from PriSm5 OS when its store has what no preparation made
-    /// yet (`play_wants_preparing`; on by default).
+    /// yet (`play_wants_preparing`). Off by default until a preparation is shown to make what the
+    /// game then looks up (VULKAN 2026-12-22).
     pub before_play: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { threads: None, tour: false, after_update: false, before_play: true }
+        Options { threads: None, tour: false, after_update: false, before_play: false }
     }
 }
 
@@ -137,7 +139,7 @@ impl Options {
             threads: get(&kv, "prepare_threads").and_then(|v| v.parse().ok()).filter(|&n: &usize| (1..=64).contains(&n)),
             tour: get(&kv, "prepare_tour") == Some("1"),
             after_update: get(&kv, "prepare_after_update") == Some("1"),
-            before_play: get(&kv, "prepare_before_play") != Some("0"),
+            before_play: get(&kv, "prepare_before_play") == Some("1"),
         }
     }
 
@@ -549,7 +551,8 @@ pub fn note_prepared_build(game_paths: &Paths, program: &Path) -> std::io::Resul
 /// Before a game starts (PriSm5 OS, ARCH and VULKAN 2026-12-22): whether its shaders want
 /// preparing first. Only file dates are read, so a start with nothing to prepare costs nothing.
 /// Yes when the game's sessions learned shaders since its last completed preparation (the store,
-/// `shader-specs.txt` and its code, is newer than `prepared.txt`), or there was none, or that
+/// `shader-specs.txt` and its code, is newer than `prepared.txt`), or a start recorded other fixed
+/// addresses since (`fixed-addresses-*`: they are in every key), or there was none, or that
 /// preparation was for another build of the game program (another translator makes other keys).
 /// No without a store: a first start has nothing to build.
 pub fn play_wants_preparing(game_paths: &Paths, program: &Path) -> bool {
@@ -558,6 +561,8 @@ pub fn play_wants_preparing(game_paths: &Paths, program: &Path) -> bool {
     let Some(learned) = [dir.join("shader-specs.txt"), dir.join("shader-specs.code")].into_iter().filter_map(modified).max() else {
         return false;
     };
+    let addresses = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("fixed-addresses-")).filter_map(|e| modified(e.path())).max();
+    let learned = learned.max(addresses.unwrap_or(learned));
     let Some(prepared) = modified(prepared_file(game_paths)) else { return true };
     if learned > prepared {
         return true;
@@ -896,6 +901,13 @@ mod tests {
         // A session learned more since.
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(sh.join("shader-specs.code"), b"code").unwrap();
+        assert!(play_wants_preparing(&paths, &program));
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();
+        assert!(!play_wants_preparing(&paths, &program));
+        // A start recorded other fixed addresses.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sh.join("fixed-addresses-0011.resolved"), b"zero 1\n").unwrap();
         assert!(play_wants_preparing(&paths, &program));
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(prepared_file(&paths), b"programs = 1\n").unwrap();

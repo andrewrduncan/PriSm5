@@ -398,6 +398,11 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
                 return Ok(PAUSED);
             }
             if code == crate::prepplay::EXIT_CONTINUE { continue; }
+            if code == crate::prepplay::EXIT_NO_ADDRESSES {
+                // (Nothing prepared, nothing to resume: its keys would name nothing the game looks up.)
+                atomic_write(&root.join("summary.txt"), b"Not prepared: the game has not run on this graphics card and driver yet (its fixed addresses are unknown). Play it once, then prepare.\n")?;
+                return Ok(code);
+            }
             if stage == "check-probe" && [20, 21, 22].contains(&code) {
                 state.invalidate_pipelines();
                 for i in 1..=3 { let _ = std::fs::remove_file(root.join(format!("tour-{i}.resume"))); }

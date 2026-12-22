@@ -579,7 +579,13 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         crate::error!("precompile all: Vulkan: {e}");
         return 2;
     }
-    super::fixedva::init();
+    // (The address mode the game's next start will have, before anything is translated: the
+    // addresses are in every key. Without it, nothing: keys of another mode name nothing the
+    // game looks up; ARCH-IR, VULKAN and STEWARD 2026-12-22.)
+    if let Err(e) = super::fixedva::init_for_preparation() {
+        crate::error!("precompile all: not prepared: {e}");
+        return crate::prepplay::EXIT_NO_ADDRESSES;
+    }
     let t_all = Instant::now();
     let (progs, recipes, total_words) = work_list(src, threads);
     let all = progs.len() + recipes.len();
