@@ -308,7 +308,7 @@ impl NativeBackend {
         let work = &list.work()[index];
         let (groups, initiator, args) = match work.node.op {
             Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => (groups, initiator, None),
-            Op::Dispatch(GuestDispatch::Indirect { arguments, initiator }) => ([0; 3], initiator, Some(indirect_args(list, work.state, arguments))),
+            Op::Dispatch(GuestDispatch::Indirect { arguments, initiator }) => ([0; 3], initiator, Some(self.checked_indirect_args(list, work.state, arguments)?)),
             _ => return Err("not a dispatch".into()),
         };
         let r = |i: usize| list.register(work.state, Bank::Shader, i);
@@ -619,6 +619,9 @@ impl NativeBackend {
             if let Some(bytes) = bytes {
                 let done = if for_cpu { image.write_back_all_for_cpu(bytes) } else { image.write_back_all(bytes) };
                 match done {
+                    // (Only a full write-back: one that leaves guest bytes the shadow does not
+                    // hold, such as pages the CPU changed and the write-back skipped, must not
+                    // give the shadow the bytes' hash: its next use would match and miss them.)
                     Ok(()) => written_hash = Some(fast_hash(bytes)),
                     Err(e) => eprintln!("native shadow write-back {:#x}: {e}", range.start),
                 }

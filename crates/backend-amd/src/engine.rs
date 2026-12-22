@@ -818,12 +818,34 @@ impl NativeBackend {
                                     // Only a written shadow kept it off the in-place path, and the
                                     // table cannot take it: that shadow's writers finish and it goes
                                     // back to the guest's bytes; then the in-place program reads them.
+                                    // (Unless the in-place program was refused after such a write-back
+                                    // for a reason of its own, with these same refusals: then the
+                                    // write-back is not repeated each time, CODEX perf #3, 2 ms/flip.)
                                     Err(t) if e.contains("shadowed by a written native shadow") => {
+                                        let key = {
+                                            use std::hash::{Hash, Hasher};
+                                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                                            (&e, &t).hash(&mut h);
+                                            h.finish()
+                                        };
+                                        if let Some(again) = FUTILE_WRITE_BACKS.lock().unwrap().get_or_insert_with(Default::default).get(&key).cloned() {
+                                            SHADOWED_BASES.with(|s| s.borrow_mut().clear());
+                                            time("dispatch: in place after write-back refused (known)", Duration::ZERO);
+                                            return Err(format!("{e}; image table: {t}; after write-back: {again}"));
+                                        }
                                         let t0 = Instant::now();
                                         let bases = SHADOWED_BASES.with(|s| std::mem::take(&mut *s.borrow_mut()));
                                         self.table_flush_shadowed(&bases);
                                         let again = self.dispatch_program(list, index, &mut None);
                                         time(if again.is_ok() { "dispatch: in place after write-back" } else { "dispatch: in place after write-back refused" }, t0.elapsed());
+                                        if let Err(again) = &again {
+                                            // (A refusal of its own, not another shadow in the way.)
+                                            let mut futile = FUTILE_WRITE_BACKS.lock().unwrap();
+                                            let futile = futile.get_or_insert_with(Default::default);
+                                            if !again.contains("shadowed") && futile.len() < 4096 {
+                                                futile.insert(key, again.clone());
+                                            }
+                                        }
                                         again.map_err(|again| format!("{e}; image table: {t}; after write-back: {again}"))?
                                     }
                                     Err(t) => return Err(format!("{e}; image table: {t}")),
@@ -840,7 +862,7 @@ impl NativeBackend {
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
                         GuestDispatch::Indirect { arguments, initiator } => {
-                            let args = indirect_args(list, work.state, arguments);
+                            let args = self.checked_indirect_args(list, work.state, arguments)?;
                             access.add(&Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
                             ([0; 3], initiator, Some(args))
                         }
@@ -1230,6 +1252,22 @@ pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Opti
     }
     Access { reads, writes }
 }
+
+impl NativeBackend {
+    /// `indirect_args`, refused (skip and count) unless the three counts are dword-aligned in
+    /// live GPU VM: the CP reads them, and a fault there takes the whole queue (as draws, A9).
+    pub(super) fn checked_indirect_args(&self, list: &WorkList, state: guest_gpu::worklist::StateId, arguments: DispatchIndirectAddress) -> Result<u64, String> {
+        let args = indirect_args(list, state, arguments);
+        if args & 3 != 0 || !self.queues.vm().gpu_live(args, 12) {
+            return Err(format!("indirect dispatch arguments {args:#x} are outside live VM or unaligned (hang guard)"));
+        }
+        Ok(args)
+    }
+}
+
+/// Dispatches (by their refusal texts) whose in-place retry after a shadow write-back was
+/// refused for a reason of its own: the write-back is not repeated for them.
+static FUTILE_WRITE_BACKS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
 /// The guest VA of an indirect dispatch's three group counts.
 fn indirect_args(list: &WorkList, state: guest_gpu::worklist::StateId, arguments: DispatchIndirectAddress) -> u64 {
