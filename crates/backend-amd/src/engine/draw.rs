@@ -239,6 +239,18 @@ fn dead_input(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<
     })
 }
 
+// The table relocates PRIM_MASK in scalar registers. On the direct GFX12
+// path the guest SPI_PS_INPUT masks are emitted unchanged, so interpolants
+// and position retain their VGPRs. Leave room for the aligned table pointer.
+fn gfx12_ps_table_entry([ena, addr]: [u32; 2], wave: u8, rsrc2: u32) -> bool {
+    wave == 64 && rsrc2 & 1 == 0 && gfx12_state::ps_user_sgprs(rsrc2) <= 30
+        && ena != 0 && ena & !addr == 0 && addr <= 0xffff
+}
+
+fn gfx12_static_2d(words: Option<&[u32]>) -> bool {
+    words.is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9 && w[4] == 0)
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
@@ -980,10 +992,19 @@ s_endpgm
         // a written resource's extent is unknown.
         let stage_writes = super::access(resources, &descriptors, &[]).writes;
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
+        static PS_2D: OnceLock<bool> = OnceLock::new();
+        let inputs = [read(0x286cc), read(0x286d0)];
+        let table_entry = host == NativeGfx::Gfx11 || inputs == [2; 2]
+            || (matches!(stage, GraphicsStage::Pixel) && gfx12_access_checked
+                && *PS_2D.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_2D").as_deref() == Ok("1"))
+                && gfx12_ps_table_entry(inputs, wave, rsrc2) && !plan.pixel_writes_memory
+                && resources.iter().any(|r| r.kind == ResKind::Image)
+                && resources.iter().zip(&descriptors).all(|(r, d)| !r.written
+                    && (r.kind != ResKind::Image || (!r.runtime && !r.picked && gfx12_static_2d(d.as_deref())))));
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
         let owned_colour_input = !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
-            && [read(0x286cc), read(0x286d0)] == [2; 2]
+            && table_entry
             && {
                 let colours = self.graphics.gfx12_colours.lock().unwrap();
                 resources.iter().zip(&descriptors).filter(|(res, _)| res.kind == ResKind::Image && !res.written)
@@ -1064,7 +1085,7 @@ s_endpgm
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
                 && !crate::watchdog::diag_off("ps-table")
-                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
+                && table_entry
                 && (owned_colour_input || e.contains("nontrivial host image layout")
                     || sampled_array_input && e.contains("is not converted for Gfx12")) => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
@@ -1087,6 +1108,20 @@ s_endpgm
             }
             r => r,
         };
+        // The aggregate skip report strips register values and stage identity.
+        static LOG_LAYOUT: OnceLock<bool> = OnceLock::new();
+        if host == NativeGfx::Gfx12 && *LOG_LAYOUT.get_or_init(|| std::env::var("DS_NATIVE_LAYOUT_LOG").as_deref() == Ok("1")) {
+            if let Err(e) = &result {
+                if e.contains("nontrivial host image layout") || e.contains("image table:") {
+                    static SEEN: Mutex<Option<std::collections::HashSet<(u8, u64, [u32; 2], bool)>>> = Mutex::new(None);
+                    let mut seen = SEEN.lock().unwrap();
+                    let seen = seen.get_or_insert_with(Default::default);
+                    if seen.len() < 128 && seen.insert((stage as u8, code_base, inputs, table_entry)) {
+                        eprintln!("native layout {stage:?} {code_base:#x} inputs={inputs:x?} rsrc2={rsrc2:#x} table_entry={table_entry} images={images:08x?}: {e}");
+                    }
+                }
+            }
+        }
         if shadowed && result.is_err() {
             if plain_call {
                 // The table cannot take it: the written shadows go back to the guest's bytes
@@ -1496,6 +1531,30 @@ mod target_tests {
 #[cfg(test)]
 mod gfx12_draw_tests {
     use super::*;
+
+    #[test]
+    fn direct_ps_table_preserves_guest_inputs_and_needs_two_free_user_sgprs() {
+        for inputs in [[0x302, 0x302], [2, 0x8002], [0x20, 0x20]] {
+            assert!(gfx12_ps_table_entry(inputs, 64, 30 << 1));
+        }
+        for inputs in [[0, 0], [0x302, 2], [2, 0x10002]] {
+            assert!(!gfx12_ps_table_entry(inputs, 64, 0));
+        }
+        for rsrc2 in [1, 31 << 1, 1 << 27] {
+            assert!(!gfx12_ps_table_entry([0x302; 2], 64, rsrc2));
+        }
+        assert!(!gfx12_ps_table_entry([0x302; 2], 32, 0));
+        let mut w = [0; 8];
+        w[3] = 9 << 28;
+        assert!(gfx12_static_2d(Some(&w)));
+        assert!(!gfx12_static_2d(None));
+        assert!(!gfx12_static_2d(Some(&w[..4])));
+        w[4] = 1;
+        assert!(!gfx12_static_2d(Some(&w)));
+        w[4] = 0;
+        w[3] = 13 << 28;
+        assert!(!gfx12_static_2d(Some(&w)));
+    }
 
     #[test]
     fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
