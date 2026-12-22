@@ -327,13 +327,19 @@ fn live_jobs() -> Vec<(u32, Job)> {
 /// The key specs of a learned graphics recipe's stages (the programs at `vs_addr` / `ps_addr`,
 /// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
-    // (A mesh recipe only where mesh stages are made as its draw made them; never as a vertex stage.)
-    let mesh = match r.mesh {
-        Some(_) if !super::shaders::mesh_recipes_here() => return None,
-        Some(_) => Some(crate::gpu::hal::translation().wave64_compute),
-        None => None,
-    };
+    let mesh = mesh_selection(r, || super::shaders::mesh_recipes_here().then(|| crate::gpu::hal::translation().wave64_compute))?;
     gfx_specs_on(r, vs_addr, ps_addr, mesh)
+}
+
+/// A recipe's mesh stage as made here: Some(None) a vertex stage's recipe; Some(Some(wave64)) a
+/// mesh recipe where mesh stages are made as its draw made them (`here`: the device's
+/// `wave64_compute`, or None where they are not); None: a mesh recipe not made here at all,
+/// never as a vertex stage.
+fn mesh_selection(r: &GfxRecipe, here: impl FnOnce() -> Option<bool>) -> Option<Option<bool>> {
+    match r.mesh {
+        None => Some(None),
+        Some(_) => here().map(Some),
+    }
 }
 
 /// A mesh recipe's vertex spec made its mesh stage again (`shaders::mesh_stage`, as at its draw).
@@ -2087,10 +2093,23 @@ fn parse_mesh(rest: &str) -> Option<GfxRecipe> {
         return None;
     }
     let rsrc2 = u32::from_str_radix(w.next()?, 16).ok()?;
-    let mut r = parse_gfx(w.next()?)?;
+    // (Only the bits `mesh::ngg_rsrc2` gives: 15..22.)
+    if rsrc2 & !MESH_RSRC2_BITS != 0 {
+        return None;
+    }
+    let g = w.next()?;
+    let mut r = parse_gfx(g)?;
+    // (The G body exactly as this build writes it, and a pixel hash with its stage: G's reader
+    // takes older and looser lines, an M line has none.)
+    if format_g(&r).trim_end().strip_prefix("G ") != Some(g) || (r.ps == 0) != r.ps_seen.is_none() {
+        return None;
+    }
     r.mesh = Some(rsrc2);
     Some(r)
 }
+
+/// The bits of a mesh stage's effective `cs_rsrc2` (`mesh::ngg_rsrc2`: GS bits 19..26 at 15..22).
+const MESH_RSRC2_BITS: u32 = 0x007f_8000;
 
 fn format_g(r: &GfxRecipe) -> String {
     let st = &r.state;
@@ -2454,7 +2473,7 @@ mod tests {
         // (G lines stay byte for byte what they were.)
         assert_eq!(format_gfx(&g), format_g(&g));
         assert!(format_gfx(&g).starts_with("G "));
-        for rsrc2 in [0, 0x7f_8000] {
+        for rsrc2 in [0, 0x8000, 0x7f_8000] {
             let m = mesh_recipe(Some(rsrc2));
             let line = format_gfx(&m);
             assert!(line.starts_with(&format!("M 1 {rsrc2:x} ")), "{line}");
@@ -2476,9 +2495,34 @@ mod tests {
             assert!(parse_mesh(&format!("{body} {}", &sum[1..])).is_none());
         }
         // Lines around a damaged M are read as before.
-        let text = format!("{}M 1 0 junk 0000000000000000\n{}", format_gfx(&g), format_gfx(&mesh_recipe(Some(5))));
+        let text = format!("{}M 1 0 junk 0000000000000000\n{}", format_gfx(&g), format_gfx(&mesh_recipe(Some(0x8000))));
         let read: Vec<GfxRecipe> = text.lines().filter_map(|l| l.strip_prefix("G ").and_then(parse_gfx).or_else(|| l.strip_prefix("M ").and_then(parse_mesh))).collect();
-        assert!(read.len() == 2 && read[0] == g && read[1].mesh == Some(5));
+        assert!(read.len() == 2 && read[0] == g && read[1].mesh == Some(0x8000));
+        // Whole lines (their checksum made again) that are still no M line: bits outside the
+        // mesh value's, a G body this build would not write, a pixel hash without its stage.
+        let signed = |body: String| format!("{body} {:016x}", fnv64(body.as_bytes()));
+        let body = |m: &GfxRecipe| format_gfx(m).trim_end().strip_prefix("M ").unwrap().rsplit_once(' ').unwrap().0.to_string();
+        let m = mesh_recipe(Some(0x8000));
+        assert!(parse_mesh(&signed(body(&m))).is_some());
+        assert!(parse_mesh(&signed(body(&m).replacen("1 8000 ", "1 8005 ", 1))).is_none());
+        assert!(parse_mesh(&signed(format!("{} extra", body(&m)))).is_none());
+        // (G's reader takes a body without its fill mode; an M line's must be the canonical one.)
+        let short = body(&m).rsplit_once(' ').unwrap().0.to_string();
+        assert!(parse_gfx(short.splitn(3, ' ').nth(2).unwrap()).is_some());
+        assert!(parse_mesh(&signed(short)).is_none());
+        let mut no_ps = m.clone();
+        no_ps.ps = 0x4444;
+        assert!(parse_mesh(&signed(body(&no_ps))).is_none());
+    }
+
+    /// A mesh recipe where mesh stages are not made as its draw made them is not made at all
+    /// (not as its vertex stage); vertex stages' recipes are made as before.
+    #[test]
+    fn mesh_recipes_are_skipped_where_mesh_stages_are_not_made() {
+        let (g, m) = (mesh_recipe(None), mesh_recipe(Some(0x8000)));
+        assert_eq!(mesh_selection(&g, || panic!("a vertex recipe asks nothing")), Some(None));
+        assert_eq!(mesh_selection(&m, || None), None);
+        assert_eq!(mesh_selection(&m, || Some(true)), Some(Some(true)));
     }
 
     /// A mesh recipe made again gives the key its draw had: the draw's spec (`ngg_spec`'s mesh
