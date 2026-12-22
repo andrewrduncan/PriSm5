@@ -2388,6 +2388,42 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
     eprintln!("compute host image table: all {} bytes exact, 4096 unique pixels", expected.len());
 }
 
+/// CPU only: a guest compute program from a file lifts through the host image table.
+/// `DS_LIFT_FILE` is the code, `DS_LIFT_RSRC` its RSRC1 and RSRC2 (hex), `DS_LIFT_DESCRIPTORS`
+/// one resource a line: index, kind (t, s, b) and its words (hex).
+#[test]
+#[ignore = "a diagnosis: needs a program's code in DS_LIFT_FILE"]
+fn a_program_from_a_file_lifts_with_a_host_image_table() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::aco;
+    use rdna::reenc::{self, ComputeHostImageTableProof, ComputeLaunch, ComputePlan, DescriptorSnapshots, NativeGfx};
+    let read = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let hex = |w: &str| u32::from_str_radix(w.trim_start_matches("0x"), 16).unwrap();
+    let words: Vec<u32> = std::fs::read(read("DS_LIFT_FILE")).unwrap().chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let rsrc: Vec<u32> = read("DS_LIFT_RSRC").split_whitespace().map(hex).collect();
+    let launch = ComputeLaunch { code_base: 0x10_0000_0000, rsrc1: rsrc[0], rsrc2: rsrc[1], wave: 64, host: NativeGfx::Gfx12 };
+    let plan = ComputePlan::new(&words, launch).unwrap();
+    let resources = &plan.resources().resources;
+    let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
+    for line in std::fs::read_to_string(read("DS_LIFT_DESCRIPTORS")).unwrap().lines() {
+        let mut fields = line.split_whitespace();
+        let (index, kind) = (fields.next().unwrap().parse::<usize>().unwrap(), fields.next().unwrap());
+        let w: Vec<u32> = fields.map(hex).collect();
+        match kind {
+            "t" => images[index] = Some(<[u32; 8]>::try_from(w).unwrap()),
+            "s" => samplers[index] = Some(<[u32; 4]>::try_from(w).unwrap()),
+            _ => buffers[index] = Some(<[u32; 4]>::try_from(w).unwrap()),
+        }
+    }
+    let is_image: Vec<bool> = resources.iter().map(|r| r.kind == rdna::analysis::ResKind::Image).collect();
+    let written: Vec<bool> = resources.iter().map(|r| r.written).collect();
+    let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, same_border_palette: true, dynamic_vsharp_formats: true, ..Default::default() };
+    let prepared = reenc::prepare_compute_host_images(&plan, snapshots, ComputeHostImageTableProof { resources: &is_image, writable_resources: &written }).unwrap_or_else(|e| panic!("{}", e.0));
+    eprintln!("prepared: {:?}", prepared.prepared.stats);
+    let lifted = aco::bridge().unwrap().lift_wave(GfxLevel::Gfx12, 64, &prepared.prepared.listing, Some(launch.rsrc2), 0).unwrap();
+    eprintln!("lifted {} words, {} vgprs", lifted.code.len(), lifted.vgprs);
+}
+
 /// R2 06:11Z: gfx12 samples BC blocks kept linear in a native shadow (`DS_NATIVE_BC_LINEAR`)
 /// exactly as it samples the same blocks decoded to RGBA8 on the CPU (the shadow's existing
 /// path). BC7 and BC1 at 64x64 (texel centres) and 40x40 (padded rows), point sampled by a

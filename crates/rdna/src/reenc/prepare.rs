@@ -155,7 +155,7 @@ impl<'a> GraphicsPlan<'a> {
 /// class (including after GPU writes). Dynamic formats require the stronger
 /// proof described by the corresponding Opts; each selected layout is still
 /// checked by the existing admission functions.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct DescriptorSnapshots<'a> {
     pub buffers: &'a [Option<[u32; 4]>],
     pub samplers: &'a [Option<[u32; 4]>],
@@ -749,8 +749,11 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
     let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
     let reserved = (1u128 << reserved_count) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
-    annotate_host_image_table(&mut prepared, offsets, format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs))?;
+    let prepared = with_host_table_octets(reserved, 32, reserved_count, |reserved| {
+        let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
+        let octets = annotate_host_image_table(&mut prepared, &offsets, format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs))?;
+        Ok((prepared, octets))
+    })?;
     Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
 }
 
@@ -794,8 +797,12 @@ pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: Descr
     // The host entry's user SGPRs (with the table pointer) and system SGPRs; the shims may use
     // any other dead register (ACO picks the table's T# octets after them, from liveness).
     let reserved = (1u128 << (u32::from(host_user) + system_count)) - 1;
-    let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
-    annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
+    let entry = u32::from(host_user) + system_count;
+    let prepared = with_host_table_octets(reserved, entry.next_multiple_of(2), entry, |reserved| {
+        let mut prepared = prepare_common(program.words(), &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+        let octets = annotate_host_image_table(&mut prepared, &offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
+        Ok((prepared, octets))
+    })?;
     let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
     Ok(PreparedComputeHostImages { prepared, table_user_sgpr: slot, host_rsrc2, table_slots })
 }
@@ -827,7 +834,66 @@ fn host_image_table_offsets(code: &[Inst], plan: &analysis::Plan, resources: &[b
     Ok((offsets, table_slots))
 }
 
-fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, header: String) -> Result<(), Refusal> {
+/// `rewrite` (given the reserved SGPRs) until the octets it leaves dead at each MIMG do not all
+/// overlap a pair the lift keeps for the whole program. The lift puts its table pointer in the
+/// highest pair no instruction names, which can lie in the only octet dead at some MIMG: that
+/// pair is then reserved, so the next rewrite borrows a block there instead.
+fn with_host_table_octets(mut reserved: u128, pointer_from: u32, entry: u32, rewrite: impl Fn(u128) -> Result<(Prepared, Vec<u32>), Refusal>) -> Result<Prepared, Refusal> {
+    loop {
+        let (prepared, octets) = rewrite(reserved)?;
+        let kept = lift_table_pairs(&prepared.listing, pointer_from, entry);
+        let blocked = octets.iter().any(|mask| {
+            let mut dead = (32..=98u32).step_by(4).filter(|s| mask >> (s / 4) & 1 != 0).peekable();
+            dead.peek().is_some() && dead.all(|s| kept & (255 << s) != 0)
+        });
+        // (Nothing to add: the lift says what is missing.)
+        if !blocked || kept & !reserved == 0 {
+            return Ok(prepared);
+        }
+        reserved |= kept;
+    }
+}
+
+/// The SGPR pairs the lift (`aco_lift`'s host image table) keeps for the whole of `listing`: the
+/// table pointer and, with interpolation, the EXEC save. None when an octet no instruction names
+/// serves every MIMG, or when no pair is free (the pointer then waits in VGPR lanes).
+fn lift_table_pairs(listing: &str, pointer_from: u32, entry: u32) -> u128 {
+    const REGISTERS: u32 = 106;
+    let named = named_sgprs(listing);
+    let interpolates = listing.lines().any(|line| line.trim_start().starts_with("v_interp_"));
+    let pairs = 1 + u32::from(interpolates);
+    let free = |used: u128, s: u32, count: u32| s + count <= REGISTERS && used >> s & ((1 << count) - 1) == 0;
+    let mut used = named | ((1 << entry.max(32)) - 1);
+    if let Some(octet) = (32..REGISTERS).step_by(4).find(|&s| free(used, s, 8)) {
+        used |= 255 << octet;
+        if (32..REGISTERS).step_by(2).filter(|&s| free(used, s, 2)).count() as u32 >= pairs {
+            return 0;
+        }
+    }
+    let used = named | ((1 << entry) - 1);
+    (pointer_from..REGISTERS).step_by(2).rev().filter(|&s| free(used, s, 2)).take(pairs as usize).fold(0, |kept, s| kept | 3 << s)
+}
+
+/// Every SGPR an operand of `listing` names (`s7`, `s[8:11]`).
+fn named_sgprs(listing: &str) -> u128 {
+    let mut named = 0u128;
+    for operands in listing.lines().filter_map(|line| line.trim_start().split_once(char::is_whitespace)).map(|(_, operands)| operands) {
+        for word in operands.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '-' | '(' | ')')) {
+            let Some(register) = word.strip_prefix('s') else { continue };
+            let range = match register.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                Some(range) => range.split_once(':').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))),
+                None => register.parse::<u32>().ok().map(|r| (r, r)),
+            };
+            if let Some((first, last)) = range {
+                (first..=last.min(127)).for_each(|r| named |= 1 << r);
+            }
+        }
+    }
+    named
+}
+
+/// Returns the octets dead at each MIMG (bit `s / 4` for `s[s:s+7]`).
+fn annotate_host_image_table(prepared: &mut Prepared, offsets: &[usize], header: String) -> Result<Vec<u32>, Refusal> {
     // Common rewriting preserves MIMG order. Attach the resource offset to
     // each resulting MIMG listing; ACO turns it into a scalar T# table load.
     use std::fmt::Write;
@@ -837,14 +903,15 @@ fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, heade
     let common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let image_pcs: Vec<_> = common.iter().filter(|i| i.enc == crate::Enc::Mimg).map(|i| i.pc).collect();
     let scratch = super::scratch_sgprs_before_with_relative(&common, &image_pcs, &crate::HashSet::default(), true, false).ok();
-    let mut candidates = image_pcs.into_iter().map(|pc| {
+    let octets: Vec<u32> = image_pcs.into_iter().map(|pc| {
         let free = scratch.as_ref().and_then(|m| m.get(&pc)).copied().unwrap_or(0);
         (32..=98).step_by(4).fold(0u32, |mask, s| {
             mask | (u32::from((free >> s) & 255 == 255) << (s / 4))
         })
-    });
+    }).collect();
+    let mut candidates = octets.iter();
     let mut listing = header;
-    let mut offsets = offsets.into_iter();
+    let mut offsets = offsets.iter();
     for line in prepared.listing.lines() {
         if line.trim_start().starts_with("image_") {
             let offset = offsets.next().ok_or_else(|| Refusal("host image listing gained a MIMG instruction".into()))?;
@@ -858,7 +925,7 @@ fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, heade
         return Err(Refusal("host image listing lost a MIMG instruction".into()));
     }
     prepared.listing = listing;
-    Ok(())
+    Ok(octets)
 }
 
 /// Descriptor-dependent proof results consumed by the common rewrite. Keep
@@ -1744,6 +1811,36 @@ mod tests {
         assert_eq!(masks.len(), 2);
         assert_eq!(masks[0] & (1 << 10), 0);
         assert_ne!(masks[1] & (1 << 10), 0);
+    }
+
+    /// DeS CS 0x30892b200: "host image table has no dead scalar descriptor octet".
+    #[test]
+    fn host_image_table_borrows_when_the_lifts_pointer_takes_the_only_dead_octet() {
+        use crate::asm::{Asm, Src::{I, S}};
+        // image_load v[4:7], v[0:1], s[0:7]. At it s32..s97 and s100..s105 hold values, but for
+        // the pair s[40:41] no instruction names and s[42:47], dead there: one octet, s[40:47],
+        // and the lift's pointer goes to s[40:41].
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let named = |r: &u16| !matches!(r, 40 | 41);
+        let mut a = Asm::new();
+        (8..106u16).filter(named).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
+        a.raw(&[(0x3c << 26) | (opcode << 18) | (0xf << 8) | (1 << 3), 4 << 8]);
+        (8..106u16).filter(|r| !(40..48).contains(r)).for_each(|r| a.vop1("v_mov_b32", 9, S(r)));
+        a.end();
+        let words = a.words();
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 8 << 1, wave: 64, host: NativeGfx::Gfx12 };
+        let program = ComputePlan::new(&words, launch).unwrap();
+        let prepared = prepare_compute_host_images(&program, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: &[false] }).unwrap().prepared;
+        let kept = lift_table_pairs(&prepared.listing, 10, 10);
+        assert_eq!(kept, 3 << 40, "the pair stays the lift's");
+        let mask = prepared.listing.split_whitespace().find_map(|word| word.strip_prefix("host_image_scratch:0x")).map(|word| u32::from_str_radix(word, 16).unwrap()).unwrap();
+        assert!((32..=98u32).step_by(4).any(|s| mask >> (s / 4) & 1 != 0 && kept & (255 << s) == 0), "a dead octet clear of the pointer, not {mask:#x}");
+        assert!(prepared.listing.contains("v_writelane_b32") && prepared.listing.contains("v_readlane_b32"));
+    }
+
+    #[test]
+    fn the_registers_a_listing_names() {
+        assert_eq!(named_sgprs("L0:\n  s_mov_b64 s[4:5], s[8:9]\n  v_mul_f32_e64 v1, -|s12|, v13\n  s_add_u32 s0, s1, 0x20\n"), 0b1_0011_0011_0011);
     }
 
     #[test]
