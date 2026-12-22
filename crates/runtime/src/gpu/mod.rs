@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 237] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -286,6 +286,9 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_veto", env: "DS_CLEAR_VETO", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_one_pass", env: "DS_CLEAR_ONE_PASS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clears_at_use", env: "DS_CLEARS_AT_USE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -788,6 +791,32 @@ pub mod tune {
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
+    const CLEAR_VETO: usize = 237;
+    const CLEAR_ONE_PASS: usize = 238;
+    const CLEARS_AT_USE: usize = 239;
+
+    /// 0: an image is given its guest bytes before a clear the GPU decides whatever it decides
+    /// (`Exec::clear_on_gpu`). Live; default 1.
+    #[inline]
+    pub fn clear_veto() -> bool {
+        get(CLEAR_VETO) != 0
+    }
+
+    /// 0: a pass for each value a clear the GPU decides can have, inside its condition
+    /// (`record_gated_clear`). Live; default 1.
+    #[inline]
+    pub fn clear_one_pass() -> bool {
+        get(CLEAR_ONE_PASS) != 0
+    }
+
+    /// Which pending clears a parallel run's start leaves to their images' first use. 0: none, as
+    /// before 2026-12-22; 1: those the GPU must decide of images buffer writes covered too; 2: all
+    /// those the GPU must decide, but of images that stopped a recorder lately
+    /// (`images::ClearStops`). Live; default 1.
+    #[inline]
+    pub fn clears_at_use() -> u64 {
+        get(CLEARS_AT_USE)
+    }
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1132,6 +1161,9 @@ pub mod tune {
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
         assert_eq!(ALL[FEED_BY].name, "feed_by");
+        assert_eq!(ALL[CLEAR_VETO].name, "clear_veto");
+        assert_eq!(ALL[CLEAR_ONE_PASS].name, "clear_one_pass");
+        assert_eq!(ALL[CLEARS_AT_USE].name, "clears_at_use");
     }
 
     #[cfg(test)]

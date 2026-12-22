@@ -8742,20 +8742,6 @@ static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it blocks.)
 const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// `DS_CLEAR_VETO=0`: an image is given its guest bytes before a clear the GPU decides whatever it
-/// decides, as before 2026-12-22.
-fn clear_vetoes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLEAR_VETO").ok().as_deref() != Some("0"))
-}
-
-/// `DS_CLEAR_ONE_PASS=0`: a pass for each value a clear the GPU decides can have, inside its
-/// condition, as before 2026-12-22.
-fn clear_one_pass() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLEAR_ONE_PASS").ok().as_deref() != Some("0"))
-}
-
 /// Records the clears of one image the GPU decides: each of `views` (one level and layer, its width
 /// and height) cleared as `conds[j]` says where the dword `j` after `at` of `buf` is not 0. A
 /// condition leaves out the clear, not its pass, and opening and ending one costs the same where
@@ -21359,7 +21345,7 @@ impl Exec {
         // A clear comes over what buffer writes left in the image's memory. Where it will be made
         // and clears all of the image, those bytes are not given to it first: they would be read,
         // detiled and stored for nothing, a full-screen target's worth of memory each.
-        if clear_vetoes() {
+        if super::tune::clear_veto() {
             self.reload_vetoes.extend(list.iter().enumerate().filter(|(_, g)| g.whole()).map(|(i, g)| (g.key, buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64)));
         }
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
@@ -21383,7 +21369,7 @@ impl Exec {
         let cmd = self.cmd();
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let conds: Vec<ClearAttachment> = cs.iter().take(CLEAR_SLOTS as usize).map(|c| c.2).collect();
-            record_gated_clear(cmd, (buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64), &g.views, g.key.format, &conds, clear_one_pass());
+            record_gated_clear(cmd, (buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64), &g.views, g.key.format, &conds, super::tune::clear_one_pass());
             self.ops[OP_GPU_CLEARS] += 1;
             // (The profile times each image's.)
             if seg_stamps() {
