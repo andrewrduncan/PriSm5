@@ -6361,6 +6361,16 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             out.masked_skips
         );
     }
+    // `DS_TRACE_EARLY=1`: where each pixel program's depth and stencil tests run, once per program
+    // and answer (Wolverine's draws: whether hidden pixels run the program; MAIN 14:30Z).
+    if spec.stage == translate::Stage::Fragment && trace_early() {
+        let mem = translate::writes_memory(&insts);
+        let answer = early_answer(out.writes_depth, spec.early_tests, spec.early_ok, mem);
+        static SEEN: Mutex<Option<std::collections::HashSet<(u64, &'static str)>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert((addr, answer)) {
+            crate::info!("depth tests: pixel shader {addr:#x}: {answer}");
+        }
+    }
     // Large translations compile for seconds on first use (play stalled
     // 0.5-3.4 s per effect shader, FINDINGS.md 2026-10-14): each logged
     // once, its program saved.
@@ -8311,4 +8321,34 @@ fn a_vertex_snapshot_holds_what_its_preparation_reads() {
         assert_eq!(r.ctx(a), a);
     }
     assert!(!r.missed.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+fn trace_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TRACE_EARLY").is_ok_and(|v| v == "1"))
+}
+
+/// Where a pixel program's depth and stencil tests run, as `translate` declares it: early (before
+/// the program, hidden pixels skip it) or late, with the reason.
+fn early_answer(exports_depth: bool, early_tests: bool, early_ok: bool, writes_memory: bool) -> &'static str {
+    match (exports_depth, early_tests, early_ok, writes_memory) {
+        (true, _, _, _) => "late: exports depth",
+        (false, true, _, _) => "early: the title asks for it",
+        (false, false, true, false) => "early: the title's state allows it",
+        (false, false, true, true) => "late: writes memory",
+        (false, false, false, _) => "late by declaration: may kill while depth or stencil is written (the driver may still test early)",
+    }
+}
+
+#[cfg(test)]
+mod early_answer_tests {
+    use super::early_answer;
+    #[test]
+    fn each_reason() {
+        assert_eq!(early_answer(true, true, true, false), "late: exports depth");
+        assert_eq!(early_answer(false, true, false, true), "early: the title asks for it");
+        assert_eq!(early_answer(false, false, true, false), "early: the title's state allows it");
+        assert_eq!(early_answer(false, false, true, true), "late: writes memory");
+        assert!(early_answer(false, false, false, false).starts_with("late by declaration"));
+    }
 }
