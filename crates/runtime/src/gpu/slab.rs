@@ -294,22 +294,29 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
 /// The largest image that takes a slab's free room when video memory has no other for it, bytes
 /// (one of up to `largest` always goes to a slab).
 fn largest_in_hole(slab: u64) -> u64 {
-    slab / 2
+    slab / 4 * 3
 }
 
 /// Images too large for a slab of their own accord that took a slab's free room (`hole`), bytes.
 static HOLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A slab's free room for an image too large to go to one otherwise, video memory having no other:
-/// it costs no new memory. A 3840x2160 target of four bytes a texel asks for 32 MiB, and an eighth
-/// of a 16 GB card's 254 MiB slabs is 31.75: with 234 MiB free in one piece it went to system
-/// memory, 2.6 ms of GPU time a frame more in Galactic Racer (2026-12-22).
+/// it costs no new memory. The slab kept ahead (`State::spare`) counts: no other is asked for in its
+/// place until a slab is next made (`want_spare`). A 3840x2160 target of four bytes a texel asks
+/// for 32 MiB, and an eighth of a 16 GB card's 254 MiB slabs is 31.75: with 234 MiB free in one
+/// piece it went to system memory, 2.6 ms of GPU time a frame more in Galactic Racer (2026-12-22).
 fn hole(req: &vk::MemoryRequirements, requires_own: bool) -> Option<Mem> {
     if !on() || requires_own || req.size > largest_in_hole(slab_size()) {
         return None;
     }
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-    let (i, memory, at) = carve_in(&mut STATE.lock().slabs, ty, req.size, req.alignment.max(1))?;
+    let (i, memory, at) = {
+        let mut g = STATE.lock();
+        match carve_in(&mut g.slabs, ty, req.size, req.alignment.max(1)) {
+            Some(f) => f,
+            None => from_spare(&mut g, ty, slab_size(), req.size)?,
+        }
+    };
     HOLES[0].fetch_add(1, Relaxed);
     HOLES[1].fetch_add(req.size, Relaxed);
     Some(placed(i, memory, at, req.size))
@@ -498,8 +505,17 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
         }
     };
     STATS[4].fetch_add(1, Relaxed);
+    let (i, at) = add_slab(&mut g, memory, ty, size, req.size);
+    want_spare(&mut g, ty);
+    drop(g);
+    Ok(placed(i, memory, at, req.size))
+}
+
+/// A slab of `size` bytes put to use for an image of `first` bytes, no more than it holds: (its
+/// number, where the image is).
+fn add_slab(g: &mut State, memory: ash::vk::DeviceMemory, ty: u32, size: u64, first: u64) -> (usize, u64) {
     let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)] };
-    let at = s.carve(req.size, align).expect("an image an eighth of a slab fits an empty one");
+    let at = s.carve(first, 1).expect("the image fits an empty slab");
     let i = match g.slabs.iter().position(Option::is_none) {
         Some(i) => {
             g.slabs[i] = Some(s);
@@ -510,9 +526,17 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
             g.slabs.len() - 1
         }
     };
-    want_spare(&mut g, ty);
-    drop(g);
-    Ok(placed(i, memory, at, req.size))
+    (i, at)
+}
+
+/// Room for `first` bytes in the slab kept ahead of memory type `ty`, put to use (`carve_in`'s
+/// answer).
+fn from_spare(g: &mut State, ty: u32, size: u64, first: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
+    let k = g.spare.iter().position(|s| s.0 == ty)?;
+    let memory = g.spare.swap_remove(k).1;
+    STATS[4].fetch_add(1, Relaxed);
+    let (i, at) = add_slab(g, memory, ty, size, first);
+    Some((i, memory, at))
 }
 
 /// Room for `size` bytes in the first of `slabs` of memory type `ty` that has it: (its number, its
@@ -528,7 +552,10 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Optio
 /// (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
 /// ago.
 pub fn has_room(size: u64) -> bool {
-    let slab = on() && size <= largest_in_hole(slab_size()) && STATE.lock().slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size));
+    let slab = on() && size <= largest_in_hole(slab_size()) && {
+        let g = STATE.lock();
+        !g.spare.is_empty() || g.slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size))
+    };
     slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
 }
 
@@ -706,6 +733,20 @@ mod tests {
         assert_eq!(slabs[0].as_ref().unwrap().used, 20 << 20);
         slabs[0].as_mut().unwrap().carve(210 << 20, 1).unwrap();
         assert!(carve_in(&mut slabs, 0, target, 1 << 16).is_none(), "no hole that large");
+    }
+
+    /// The slab kept ahead is room too: four layers of a 3840x2160 image of four bytes a texel
+    /// (over half a 254 MiB slab) went to system memory beside it.
+    #[test]
+    fn the_spare_slab_is_a_hole() {
+        let (size, layers) = (254u64 << 20, 128u64 << 20);
+        assert!(layers <= largest_in_hole(size));
+        let mut g = State { slabs: vec![None], spare: vec![(3, ash::vk::DeviceMemory::default())], wanted: Vec::new(), helper: false, failed: 0 };
+        assert!(from_spare(&mut g, 0, size, layers).is_none(), "another memory type");
+        assert_eq!(from_spare(&mut g, 3, size, layers).map(|f| (f.0, f.2)), Some((0, 0)));
+        assert!(g.spare.is_empty() && g.wanted.is_empty(), "no other asked for: the card is full");
+        assert_eq!(carve_in(&mut g.slabs, 3, 32 << 20, 1 << 16).map(|f| (f.0, f.2)), Some((0, layers)));
+        assert!(from_spare(&mut g, 3, size, layers).is_none());
     }
 
     fn slab(size: u64) -> Slab {
