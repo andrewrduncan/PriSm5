@@ -470,9 +470,14 @@ fn a_program_refused_after_every_write_back_stops_asking_for_one() {
 /// What the list being translated on this thread writes before its next node (`out`: its entries so
 /// far). None: not all known.
 fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
-    let mut all = SHADER_WRITES.with(|w| w.borrow().clone())?;
-    all.extend(out.iter().filter_map(|e| e.item.cp_access().1));
-    Some(all)
+    // (Cloned and rescanned per dispatch: quadratic in a long list. Timed to see whether it matters.)
+    let t0 = Instant::now();
+    let all = SHADER_WRITES.with(|w| w.borrow().clone()).map(|mut all| {
+        all.extend(out.iter().filter_map(|e| e.item.cp_access().1));
+        all
+    });
+    time("dispatch: writes so far", t0.elapsed());
+    all
 }
 
 fn note_shader_writes(writes: Option<&[(u64, u64)]>) {

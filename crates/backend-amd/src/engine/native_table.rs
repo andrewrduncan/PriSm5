@@ -961,6 +961,7 @@ impl NativeBackend {
             user,
             initiator,
         };
+        let t_tail = std::time::Instant::now();
         program.bind_table(&mut d, va, slots)?;
         super::note_host_code(d.code_va, code_base, "table");
         self.table.lock().unwrap().stats[0] += 1;
@@ -977,6 +978,8 @@ impl NativeBackend {
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
         }
+        // (MAIN 06:31: ~80 us of each image-table dispatch had no timer: binding, access, writes.)
+        super::time("table: bind, access and writes", t_tail.elapsed());
         Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },

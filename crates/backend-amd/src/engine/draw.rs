@@ -26,6 +26,10 @@ pub(super) struct Gfx {
     pub(super) gfx12_depths: Mutex<HashMap<super::depth::Key, super::depth::Surface>>,
     /// The program that fills a depth plane: its address and VGPRs.
     pub(super) depth_fill: OnceLock<Result<(u64, u32), String>>,
+    /// Placed stages and refusals, in memory for this process only: every admission switch
+    /// (DS_NATIVE_GFX12_*, DS_NATIVE_DIAG_OFF) and the bridge are fixed for the process, so a
+    /// result cannot outlive its setting. A switch made changeable at run time must clear this
+    /// (R2 06:08).
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     /// The same, for stages whose views read a written native shadow (prepared through the
     /// host image table instead of in place): kept apart so the plain key's in-place stage
@@ -389,6 +393,8 @@ struct StagePlan {
     /// The image resource and dimension of every image instruction, when all only read
     /// through one known view each (`image_reads`).
     image_reads: Option<Vec<(usize, u32)>>,
+    /// For descriptor classes (GFX12 primitive stages: placed stages keyed by class).
+    classes: rdna::reenc::GraphicsClassPlan,
 }
 
 impl StagePlan {
@@ -403,6 +409,7 @@ impl StagePlan {
             register_offset: code.iter().any(|i| i.enc == rdna::Enc::Mubuf && i.buf_soffset() != rdna::OP_NULL && i.buf_soffset() != 128),
             image_reads: image_reads(&code, plan.resources()),
             resources: plan.resources().resources.clone(),
+            classes: plan.class_plan(),
         })
     }
 }
@@ -1258,21 +1265,6 @@ s_endpgm
                     .any(|words| self.gfx12_depth_sample(words).is_some() || gfx12_colour_sample_key(words)
                         .is_some_and(|(key, _)| colours.get(&key).is_some_and(|image| image.rendered)))
             };
-        let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, owned_colour_input, descriptors.clone(), key_regs);
-        // A PS view whose bytes are newest in a written native shadow reads it through the table
-        // (not the cached in-place stage); the result is not cached under the plain key.
-        let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
-            r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
-        });
-        let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
-        lap("stage key");
-        let es = matches!(stage, GraphicsStage::Primitive);
-        if let Some(v) = cache.lock().unwrap().get(&key) {
-            super::time(if es { "draw: ES placed hit" } else { "draw: PS placed hit" }, Duration::ZERO);
-            return v.clone().map(|s| (stage_writes, s));
-        }
-        let t_miss = Instant::now();
-        note_stage_miss(&key, resources);
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -1283,6 +1275,59 @@ s_endpgm
                 _ => {}
             }
         }
+        // A GFX12 primitive stage is prepared from its descriptors' class only (the GFX12
+        // passthrough below: prepare_graphics's descriptor uses; no image table), so its
+        // placed stage is keyed by that class, not by addresses that move every draw
+        // (MEM 06:02: ES 19 ms a flip of re-preparation on successful draws). Stage tag | 0x80.
+        // A refused class refuses the preparation too (the same descriptor_uses call), so it is
+        // keyed by its reason (address stripped): WRIG 06:33, 1,752 ES a flip sampling 3D images
+        // were refused again at every moved V#.
+        // With a refusal, the image-table arm below may admit it (28343d6f): the key then holds
+        // what that arm branches on (es_table_entry) and its host-image class, and a hit
+        // rebuilds the table's views from this draw's descriptors.
+        let es_table_entry = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && gfx12_access_checked
+            && !crate::watchdog::diag_off("es-table")
+            && resources.iter().all(|resource| !resource.written)
+            && plan.image_reads.as_ref().is_some_and(|reads| gfx12_table_views(reads, &descriptors));
+        let class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) && !crate::watchdog::diag_off("es-class"))
+            .then(|| {
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                es_class_key(plan.classes.class(&snap).map_err(|e| e.0), es_table_entry,
+                    || plan.classes.host_image_class(&snap).map_err(|e| e.0))
+            });
+        // A GFX12 pixel stage likewise (R2 06:06: refusals by class too, MEM 06:05: PS
+        // 309730800 and 30cf03f00 re-prepared ~9 ms per draw, then skipped): its in-place
+        // preparation reads descriptors only through the plain class, its image-table one
+        // through the host-image class, and the table's views are rebuilt from this draw's
+        // descriptors on a hit. A refused class keeps what the fallback below branches on.
+        // (PS storage keeps the word key: its storage range is this draw's descriptor.)
+        let ps_class = (host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel) && storage.is_none() && !crate::watchdog::diag_off("ps-class"))
+            .then(|| {
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                ps_class_key(plan.classes.class(&snap).map_err(|e| e.0), plan.classes.host_image_class(&snap).map_err(|e| e.0), sampled_array_input, table_entry)
+            });
+        let key = stage_key((stage as u8, code_base, rsrc1, rsrc2, wave), &words, owned_colour_input, class.or(ps_class), &descriptors, key_regs);
+        // A PS view whose bytes are newest in a written native shadow reads it through the table
+        // (not the cached in-place stage); the result is not cached under the plain key.
+        let shadowed = matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && resources.iter().zip(&descriptors).any(|(r, d)| {
+            r.kind == ResKind::Image && d.as_deref().and_then(|d| <[u32; 8]>::try_from(d).ok()).is_some_and(|w| rdna::reenc::shadowed(rdna::reenc::tsharp_base(&w)))
+        });
+        let cache = if shadowed { &self.graphics.shadowed_stages } else { &self.graphics.stages };
+        lap("stage key");
+        let es = matches!(stage, GraphicsStage::Primitive);
+        if let Some(v) = cache.lock().unwrap().get(&key) {
+            super::time(if es { "draw: ES placed hit" } else { "draw: PS placed hit" }, Duration::ZERO);
+            return v.clone().map(|mut s| {
+                // (Keyed by class: the table's views are this draw's.)
+                if key.0 & 0x80 != 0 && let Some(table) = &mut s.table {
+                    table.views = images.iter().enumerate()
+                        .filter_map(|(i, w)| w.map(|w| (i, w, resources[i].kind == ResKind::Image && resources[i].written))).collect();
+                }
+                (stage_writes, s)
+            });
+        }
+        let t_miss = Instant::now();
+        note_stage_miss(&key, resources);
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let log_mode = std::env::var("DS_NATIVE_DRAW_LOG").ok();
         if matches!(log_mode.as_deref(), Some("1" | "display")) {
@@ -1427,13 +1472,82 @@ fn colour_overwritten(base: u64, size: u64, start: u64, end: u64) -> bool {
     start < base.saturating_add(size) && base < end
 }
 
+/// A placed stage's key: its launch and exact code (CODEX 06:05: code rewritten at the same
+/// address must not reuse placed instructions or a cached refusal), then its descriptor class
+/// (tag 0x80) or, without one, its descriptor words.
+fn stage_key(launch: (u8, u64, u32, u32, u8), words: &[u32], owned_colour_input: bool, class: Option<Vec<u32>>, descriptors: &[Option<Vec<u32>>], key_regs: Vec<(u32, u32)>) -> StageKey {
+    let (stage, code_base, rsrc1, rsrc2, wave) = launch;
+    let (tag, mut parts) = match class {
+        Some(class) => (stage | 0x80, vec![Some(class)]),
+        None => (stage, descriptors.to_vec()),
+    };
+    parts.push(Some(words.to_vec()));
+    (tag, code_base, rsrc1, rsrc2, wave, owned_colour_input, parts, key_regs)
+}
+
+/// The placed-stage key part of a GFX12 primitive stage: its class, or for a refused class the
+/// refusal's reason without its instruction address (each reason keeps its own skip text).
+/// A refusal also keeps whether the image-table arm can be entered and, when it can, that
+/// arm's host-image class (or that it is refused).
+fn es_class_key(class: Result<Vec<u32>, String>, table_entry: bool, table: impl FnOnce() -> Result<Vec<u32>, String>) -> Vec<u32> {
+    match class {
+        Ok(class) => {
+            let mut key = vec![0, class.len() as u32];
+            key.extend(class);
+            key
+        }
+        Err(why) => {
+            use std::hash::{Hash, Hasher};
+            let reason = why.split_once(": ").filter(|(pc, _)| pc.starts_with("0x")).map_or(why.as_str(), |(_, rest)| rest);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            reason.hash(&mut h);
+            let h = h.finish();
+            let mut key = vec![1, h as u32, (h >> 32) as u32, u32::from(table_entry)];
+            if table_entry {
+                match table() {
+                    Ok(class) => {
+                        key.extend([0, class.len() as u32]);
+                        key.extend(class);
+                    }
+                    Err(_) => key.push(1),
+                }
+            }
+            key
+        }
+    }
+}
+
+/// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only
+/// what the image-table fallback branches on (its text's kind), then its host-image class or
+/// that it is refused, and whether a sampled array admits the fallback and the table can be
+/// entered (`table_entry`: from the T# words and the PS input registers).
+fn ps_class_key(in_place: Result<Vec<u32>, String>, table: Result<Vec<u32>, String>, sampled_array_input: bool, table_entry: bool) -> Vec<u32> {
+    let mut key = vec![u32::from(sampled_array_input), u32::from(table_entry)];
+    match in_place {
+        Ok(class) => {
+            key.extend([0, class.len() as u32]);
+            key.extend(class);
+        }
+        Err(why) => key.extend([1, if why.contains("nontrivial host image layout") { 1 }
+            else if why.contains("is not converted for Gfx12") { 2 } else { 3 }]),
+    }
+    match table {
+        Ok(class) => {
+            key.extend([0, class.len() as u32]);
+            key.extend(class);
+        }
+        Err(_) => key.push(1),
+    }
+    key
+}
+
 /// Counts what changed in a placed-stage key that missed, against the last key of the same
 /// stage and code (CODEX 05:21: ES time outside every timed step). Counters only; the first
 /// 24 misses that are not a program's first use are also printed with their changed parts.
 fn note_stage_miss(key: &StageKey, resources: &[rdna::analysis::Resource]) {
     static LAST: Mutex<Option<HashMap<(u8, u64), StageKey>>> = Mutex::new(None);
     static PRINTED: AtomicU64 = AtomicU64::new(0);
-    let es = key.0 == GraphicsStage::Primitive as u8;
+    let es = key.0 & 0x7f == GraphicsStage::Primitive as u8;
     let mut last = LAST.lock().unwrap();
     let last = last.get_or_insert_with(Default::default);
     if last.len() > 65536 {
@@ -2081,6 +2195,67 @@ mod stage_plan_tests {
         build(&mut a);
         a.end();
         StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    /// CODEX 06:05: code rewritten at the same address, with the same launch, descriptors or
+    /// class, and registers, misses the placed stage on both key paths.
+    #[test]
+    fn a_rewritten_program_never_shares_a_placed_stage_key() {
+        let launch = (GraphicsStage::Primitive as u8, 0x30a556600, 1, 2, 64);
+        let regs = vec![(0x28b54, 0)];
+        let descriptors = vec![Some(vec![0x1000, 0, 64, 0x30014204])];
+        let (old, new) = ([0xbe80_0080u32, 0xbf81_0000], [0xbe80_0081u32, 0xbf81_0000]);
+        for class in [Some(vec![7, 8]), None] {
+            let a = stage_key(launch, &old, false, class.clone(), &descriptors, regs.clone());
+            assert!(a == stage_key(launch, &old, false, class.clone(), &descriptors, regs.clone()));
+            assert!(a != stage_key(launch, &new, false, class.clone(), &descriptors, regs.clone()), "class {class:?}");
+        }
+        // (A class key and a word key never meet.)
+        assert!(stage_key(launch, &old, false, Some(vec![]), &[], regs.clone()) != stage_key(launch, &old, false, None, &[], regs));
+    }
+
+    /// WRIG 06:33: a refused primitive class is cached by its reason: the same reason at another
+    /// instruction or descriptor address shares a key, another reason or a class does not.
+    #[test]
+    fn a_refused_primitive_class_is_keyed_by_its_reason() {
+        let no_table = || -> Result<Vec<u32>, String> { unreachable!("no table entry") };
+        let refused = |pc: u32, why: &str| es_class_key(Err(format!("{pc:#x}: {why}")), false, no_table);
+        let volume = "T# type 10 with dimension 3 is not converted for Gfx12";
+        assert_eq!(refused(0x30, volume), refused(0x7c, volume));
+        assert_ne!(refused(0x30, volume), refused(0x30, "T# requires a nontrivial host image layout (type 9 sw 24 read)"));
+        assert_ne!(es_class_key(Ok(vec![1]), false, no_table), refused(0x30, volume));
+        assert_ne!(es_class_key(Ok(vec![1]), false, no_table), es_class_key(Ok(vec![2]), false, no_table));
+        // With the image-table arm open, its entry and host-image class are in the key.
+        let tabled = |table: Result<Vec<u32>, String>| es_class_key(Err(format!("0x30: {volume}")), true, move || table);
+        assert_ne!(refused(0x30, volume), tabled(Ok(vec![7])));
+        assert_eq!(tabled(Ok(vec![7])), tabled(Ok(vec![7])));
+        assert_ne!(tabled(Ok(vec![7])), tabled(Ok(vec![8])));
+        assert_ne!(tabled(Ok(vec![7])), tabled(Err("refused".into())));
+        // R2 06:35: the same reason in different code never shares a placed-stage key.
+        let key = |words: &[u32]| stage_key((GraphicsStage::Primitive as u8, 0x1000, 0, 0x10, 64), words, false,
+            Some(refused(0x30, volume)), &[], Vec::new());
+        assert_eq!(key(&[1, 2, 0xbfb00000]), key(&[1, 2, 0xbfb00000]));
+        assert_ne!(key(&[1, 2, 0xbfb00000]), key(&[1, 3, 0xbfb00000]));
+    }
+
+    /// R2 06:06: a GFX12 pixel stage's refusal is cached by class. Two refusals of the same kind
+    /// (texts naming other addresses) share a key; a kind the fallback branches on differently,
+    /// another class, or the sampled-array switch does not.
+    #[test]
+    fn a_pixel_class_key_keeps_only_what_the_fallback_branches_on() {
+        let layout = |va: u32| Err::<Vec<u32>, _>(format!("0x{va:x}: T# requires a nontrivial host image layout (type 9 sw 24 read)"));
+        let table = || Ok::<_, String>(vec![1, 2, 3]);
+        assert_eq!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x78), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false),
+            ps_class_key(Err("T# type 13 with dimension 5 is not converted for Gfx12".into()), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(Err("other".into()), table(), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), Err("refused".into()), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), Ok(vec![1, 2, 4]), false, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), table(), true, false));
+        assert_ne!(ps_class_key(layout(0x30), table(), false, false), ps_class_key(layout(0x30), table(), false, true), "table entry");
+        assert_ne!(ps_class_key(Ok(vec![5]), table(), false, false), ps_class_key(Ok(vec![6]), table(), false, false));
+        // (A class and a refusal never share a key: [0, len, ..] against [1, kind].)
+        assert_ne!(ps_class_key(Ok(vec![1]), table(), false, false), ps_class_key(Err("x".into()), table(), false, false));
     }
 
     #[test]
