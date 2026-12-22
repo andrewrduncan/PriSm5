@@ -209,6 +209,25 @@ pub(super) const GUEST_PIPES_LOG2: u32 = 4;
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
 
+/// The budget in use: `DS_NATIVE_SHADOW_POOL_MIB`, else `POOL_BYTES`. (The default is from when
+/// every shadow was in system memory; on a card most are now in its own.)
+fn pool_bytes() -> u64 {
+    pool_setting(std::env::var("DS_NATIVE_SHADOW_POOL_MIB").ok().as_deref())
+}
+
+fn pool_setting(mib: Option<&str>) -> u64 {
+    mib.and_then(|m| m.parse::<u64>().ok()).filter(|m| (256..=16384).contains(m)).map_or(POOL_BYTES, |m| m << 20)
+}
+
+#[test]
+fn the_shadow_budget_takes_a_sane_setting_only() {
+    assert_eq!(pool_setting(None), 3 << 30);
+    assert_eq!(pool_setting(Some("6144")), 6 << 30);
+    for bad in ["", "0", "99999999", "6g", "18446744073709551615"] {
+        assert_eq!(pool_setting(Some(bad)), POOL_BYTES);
+    }
+}
+
 /// A fast content hash for change detection: four independent lanes of 8 bytes, and surfaces
 /// over 4 MiB hashed in 1 MiB pieces on several threads (the pieces' hashes combined in order).
 pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
@@ -1510,7 +1529,7 @@ impl NativeBackend {
                 None => None,
             };
             let dev = self.dev.clone();
-            let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
+            let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, pool_bytes()))).clone();
             (generation, known, pool)
         };
         // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
