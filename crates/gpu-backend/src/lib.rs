@@ -248,6 +248,8 @@ pub trait Backend: Send + Sync {
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);
+    /// Guest CPU progress at a passed wait or a valid REWIND.
+    fn cpu_visibility_boundary(&self) {}
     /// May block at M5. A single call consumes the entire list in queue order.
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
     /// Submit a list carrying writer receipts. Backends issuing receipts must revalidate them
