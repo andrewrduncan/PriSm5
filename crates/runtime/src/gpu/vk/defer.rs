@@ -496,13 +496,14 @@ fn named_line() -> String {
     }
     let p = |k: usize| PUSHED[k].load(Ordering::Relaxed);
     format!(
-        "    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n    buffers in pushed descriptors checked: {} as recorded, {} of them did not stand; {} as replayed, {} did not\n",
+        "    attachments checked as recorded (`DS_RECORD_CHECK`): {} passes, {} images nothing held\n    buffers in pushed descriptors checked: {} as recorded, {} of them did not stand; {} as replayed, {} did not; {} never seen made\n",
         NAMED[0].load(Ordering::Relaxed),
         NAMED[1].load(Ordering::Relaxed),
         p(0),
         p(1),
         p(2),
-        p(3)
+        p(3),
+        p(4)
     )
 }
 
@@ -590,6 +591,11 @@ impl Buffers {
         self.live.get(&buffer).map_or(0, |x| x.0)
     }
 
+    /// Whether this saw `buffer` made (else `problem` finds nothing, whatever it is).
+    fn seen(&self, buffer: u64) -> bool {
+        self.live.contains_key(&buffer) || self.dead.contains_key(&buffer)
+    }
+
     /// What is wrong with `buffer` in a descriptor now, if anything; `then`: its number when the
     /// command was recorded. (One this never saw made is taken as good.)
     fn problem(&self, buffer: u64, then: Option<u64>) -> Option<String> {
@@ -612,8 +618,8 @@ fn buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
 }
 
 /// Buffers in pushed descriptors looked at: as recorded, those with a fault then; as replayed,
-/// those with a fault then.
-static PUSHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// those with a fault then; those of either look this never saw made, which say nothing.
+static PUSHED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The buffers `writes` name (their arrays where they are now).
 ///
@@ -630,6 +636,7 @@ fn check_pushed(named: &[u64], then: Option<&Vec<u64>>, replayed: bool) -> Vec<u
     let k = 2 * replayed as usize;
     PUSHED[k].fetch_add(named.len() as u64, Ordering::Relaxed);
     buffers(|b| {
+        PUSHED[4].fetch_add(named.iter().filter(|&&x| !b.seen(x)).count() as u64, Ordering::Relaxed);
         for (i, &buffer) in named.iter().enumerate() {
             if let Some(why) = b.problem(buffer, then.and_then(|t| t.get(i).copied())) {
                 if PUSHED[k + 1].fetch_add(1, Ordering::Relaxed) < 64 {
@@ -2159,12 +2166,14 @@ mod tests {
     fn a_pushed_buffer_stands_while_it_is_the_one_recorded_and_has_memory() {
         let mut b = Buffers::default();
         assert_eq!(b.problem(5, Some(0)), None, "one this never saw made");
+        assert!(!b.seen(5), "and counted so");
         b.made(5, "a ring".into(), false);
         assert!(b.problem(5, None).unwrap().contains("a ring) has no memory"));
         b.bound(5);
         let then = b.number(5);
         assert_eq!(b.problem(5, Some(then)), None);
         b.destroyed(5, "then".into());
+        assert!(b.seen(5));
         assert!(b.problem(5, Some(then)).unwrap().contains("a ring, destroyed then) is gone"));
         // Its handle back for another buffer: nothing looks wrong but the number.
         b.made(5, "another".into(), true);
