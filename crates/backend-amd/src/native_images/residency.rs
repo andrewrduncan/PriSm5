@@ -55,11 +55,22 @@ impl Drop for Allocation {
 /// The largest surface `try_retile` takes.
 const RETILE_MAX: u64 = 32 * 1024 * 1024;
 
-/// The smallest surface written back on the GPU (0: none).
-pub(crate) fn retile_min() -> u64 {
+/// The smallest surface the GPU converts, in bytes (0: none), from `setting` in KiB. By default all of
+/// them where shadows live in the card's own memory; elsewhere the CPU converts them faster.
+fn conversion_min(setting: Option<&str>, dedicated: bool) -> u64 {
+    setting.and_then(|s| s.parse::<u64>().ok()).unwrap_or(u64::from(dedicated)).saturating_mul(1024)
+}
+
+/// The smallest surface written back on the GPU (0: none). `DS_NATIVE_GPU_RETILE_KIB`.
+pub(crate) fn retile_min(device: &Device) -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok()
-        .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024))
+    *MIN.get_or_init(|| conversion_min(std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok().as_deref(), device.info.has_dedicated_vram))
+}
+
+/// The smallest surface uploaded by the GPU (0: none). `DS_NATIVE_GPU_DETILE_KIB`.
+fn detile_min(device: &Device) -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| conversion_min(std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok().as_deref(), device.info.has_dedicated_vram))
 }
 
 /// Whether the CPU never has to read this shadow: it is never written back (decoded blocks), or the
@@ -73,12 +84,12 @@ fn cpu_never_reads(plan: &LinearImagePlan, retile_min: u64) -> bool {
 }
 
 /// A shadow's memory, and whether it is the card's own: a GPU with its own memory reads system
-/// memory over PCIe, texel by texel. `DS_NATIVE_SHADOW_VRAM=1` places what the CPU never reads there.
+/// memory over PCIe, texel by texel, so what the CPU never reads goes there (`DS_NATIVE_SHADOW_VRAM=0`: nothing).
 pub(super) fn shadow_buffer(device: &Arc<Device>, plan: &LinearImagePlan) -> Result<(crate::queue::GpuBuf, bool), String> {
     use crate::queue::GpuBuf;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_VRAM").as_deref() == Ok("1"));
-    if on && device.info.has_dedicated_vram && cpu_never_reads(plan, retile_min()) {
+    let on = *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_VRAM").as_deref() != Ok("0"));
+    if on && device.info.has_dedicated_vram && cpu_never_reads(plan, retile_min(device)) {
         match GpuBuf::vram_cpu_visible(device, plan.size(), false) {
             Ok(buffer) => {
                 crate::engine::time("shadow: placed in video memory", std::time::Duration::ZERO);
@@ -115,10 +126,8 @@ impl NativeImagePool {
         Ok(Arc::new(image))
     }
 
-    pub(crate) fn gpu_candidate(p: &LinearImagePlan, guest: &[u8]) -> bool {
-        static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let min = *MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_DETILE_KIB").ok()
-            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+    pub(crate) fn gpu_candidate(&self, p: &LinearImagePlan, guest: &[u8]) -> bool {
+        let min = detile_min(&self.device);
         let range = p.guest_range();
         min > 0 && p.size() >= min && guest.as_ptr() as u64 == range.start
             && guest.len() as u64 == range.end - range.start
@@ -131,7 +140,7 @@ impl NativeImagePool {
     ) -> Result<Option<Arc<NativeImage>>, String> {
         use super::detile::{Axes, Converter};
         let Some(p) = plan.as_ref() else { return Ok(None) };
-        if !Self::gpu_candidate(p, guest) { return Ok(None); }
+        if !self.gpu_candidate(p, guest) { return Ok(None); }
         let Some(axes) = Axes::new(p) else { return Ok(None) };
         let Some(converter) = self.converter.get_or_init(|| {
             Converter::new(&self.device).map_err(|e| eprintln!("native GPU detile unavailable: {e}"))
@@ -143,7 +152,7 @@ impl NativeImagePool {
         let (buffer, vram) = shadow_buffer(&self.device, p)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
         before_read();
-        if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
+        if !converter.run(gfx, &axes, p.guest_range().start, &buffer, Some((vm, guest.len() as u64)))? {
             return Ok(None);
         }
         Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into(), vram })))
@@ -242,6 +251,16 @@ mod placement_tests {
         let words = [0x0400_0000, format << 20 | 3 << 30, 63 | 255 << 14,
             9 << 28 | 9 << 20 | (levels - 1) << 16 | 0xfac, 0, (levels - 1) << 4, 0, 0];
         LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), Some(4)).unwrap()
+    }
+
+    #[test]
+    fn the_gpu_converts_by_default_only_where_shadows_are_in_its_own_memory() {
+        assert_eq!(conversion_min(None, true), 1024);
+        assert_eq!(conversion_min(None, false), 0);
+        for dedicated in [false, true] {
+            assert_eq!(conversion_min(Some("0"), dedicated), 0);
+            assert_eq!(conversion_min(Some("64"), dedicated), 64 << 10);
+        }
     }
 
     #[test]

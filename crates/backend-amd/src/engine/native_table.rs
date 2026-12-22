@@ -1086,7 +1086,7 @@ impl NativeBackend {
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
-        let min = crate::native_images::retile_min();
+        let min = crate::native_images::retile_min(&self.dev);
         let publish = |guest: &mut [u8], new: &[u8]| {
             self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
         };
@@ -1484,7 +1484,7 @@ impl NativeBackend {
             static CHECK: OnceLock<bool> = OnceLock::new();
             let mut checked_hash = None;
             if !written && !ahead && *CHECK.get_or_init(|| std::env::var("DS_NATIVE_GPU_SHADOW_HASH").as_deref() == Ok("1"))
-                && NativeImagePool::gpu_candidate(plan.as_ref().unwrap(), bytes)
+                && pool.gpu_candidate(plan.as_ref().unwrap(), bytes)
             {
                 let (hash, hit) = detile_check(bytes, known.as_ref());
                 timing[0] = t0.elapsed().as_micros() as u64;
