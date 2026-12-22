@@ -3496,7 +3496,7 @@ pub fn written_to_promote() -> Option<Vec<ImageKey>> {
         SAID_WENT.store(went, Relaxed);
         let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
         let (used, budget) = hal::device_budget().unwrap_or_default();
-        crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory, {} of textures", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed), PROMOTE_WENT[4].load(Relaxed));
+        crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory, {} of textures, {} into free slab room under pressure ({} of them out again within 10 s)", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed), PROMOTE_WENT[4].load(Relaxed), PROMOTE_WENT[5].load(Relaxed), PROMOTE_WENT[6].load(Relaxed));
     }
     if out == 0 {
         return None;
@@ -3527,7 +3527,20 @@ fn promote_room(used: u64, idle: u64, budget: u64, high_pct: u64) -> u64 {
 /// How the moves `written_to_promote` named went: put off before anything was done as another
 /// recorder's batch was open, put off after this one's flush as one was opened or not done, moved,
 /// left where it was as no video memory was had, textures moved.
-static PROMOTE_WENT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static PROMOTE_WENT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Images moved back under memory pressure, and when (`pressure_clock_ms`): one made in system
+/// memory again within `PRESSED_BACK_MS` moved for nothing (`PROMOTE_WENT[6]`).
+static PRESSED_BACK: Mutex<Vec<(ImageKey, u64)>> = Mutex::new(Vec::new());
+const PRESSED_BACK_MS: u64 = 10_000;
+
+/// Whether `key` moved back less than `PRESSED_BACK_MS` before `now`; it and all older ones leave the list.
+fn pressed_back_lately(list: &mut Vec<(ImageKey, u64)>, key: &ImageKey, now: u64) -> bool {
+    list.retain(|x| now.saturating_sub(x.1) < PRESSED_BACK_MS);
+    let n = list.len();
+    list.retain(|x| x.0 != *key);
+    list.len() < n
+}
 /// Moves put off after a flush since the last one made (`promote_retry_ms`).
 static PROMOTE_FLUSHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -7539,7 +7552,13 @@ impl Images {
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first);
-        if let Err(e) = &r {
+        self.note_created(key, system_first, &r);
+        r
+    }
+
+    /// What is known of an image's making, or its failure.
+    fn note_created(&mut self, key: ImageKey, system_first: bool, r: &Result<(hal::Image, hal::ImageMemory, u64), String>) {
+        if let Err(e) = r {
             if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::warn!("images: creating an image failed: {e}");
             }
@@ -7547,12 +7566,15 @@ impl Images {
             note_refused(key);
         } else {
             #[cfg(gpu_vulkan)]
-            if let Ok((image, _, _)) = &r {
+            if let Ok((image, _, _)) = r {
                 super::vk::defer::digest::register_guest_image(*image, key);
             }
             note_made(&key);
             #[cfg(gpu_vulkan)]
-            if let Ok((_, m, bytes)) = &r {
+            if let Ok((_, m, bytes)) = r {
+                if <hal::B as hal::Backend>::in_system(m) && pressed_back_lately(&mut PRESSED_BACK.lock(), &key, pressure_clock_ms()) {
+                    PROMOTE_WENT[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if <hal::B as hal::Backend>::in_system(m) && *bytes >= 4 << 20 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
                     let (free, piece, spare) = super::slab::free_room();
@@ -7560,7 +7582,14 @@ impl Images {
                 }
             }
         }
-        r
+    }
+
+    /// `create_inner` with memory only from room there is already (`slab::with_room_only`).
+    fn create_in_room(&mut self, key: ImageKey) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+        #[cfg(gpu_vulkan)]
+        return super::slab::with_room_only(|| self.create_inner(key, false));
+        #[cfg(not(gpu_vulkan))]
+        return Err(format!("no slabs ({key:?})"));
     }
 
     fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
@@ -9187,7 +9216,13 @@ impl Images {
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
+        let made = self.create_in(new_key, big_on_small_card(&new_key))?;
+        self.grow_into(old, new_key, made)
+    }
+
+    /// `grow_layers` into the image `made` for it.
+    fn grow_into(&mut self, old: ImageKey, new_key: ImageKey, (image, mem, bytes): (hal::Image, hal::ImageMemory, u64)) -> Result<ImageKey, String> {
+        let layers = new_key.layers;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         self.one_shot(|cmd| {
@@ -11021,14 +11056,30 @@ impl Images {
         PROMOTE_FLUSHED.store(0, std::sync::atomic::Ordering::Relaxed);
         let Some(i) = self.map.get(&key) else { return Ok(false) };
         // (The piece may have gone to another since it was named, the flush's own moves too.)
-        if under_pressure() && !(i.gpu_written && slab_has_room(i.bytes)) {
+        let pressed = under_pressure();
+        if pressed && !(i.gpu_written && slab_has_room(i.bytes)) {
             return Ok(false);
         }
         if !i.gpu_written {
             return self.move_texture(key);
         }
         let (bytes, span, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
-        self.grow_layers(key, key.layers)?;
+        if pressed {
+            // (No new memory: `slab_has_room` only asked, and the piece may be gone, or not of the
+            // image's type or alignment. Then it stays where it is: no failure to remember.)
+            let made = self.create_in_room(key);
+            if made.is_err() {
+                PROMOTE_WENT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PROMOTE_NEXT_MS.store(pressure_clock_ms() + 1000, std::sync::atomic::Ordering::Relaxed);
+                return Ok(false);
+            }
+            self.note_created(key, false, &made);
+            self.grow_into(key, key, made?)?;
+            PROMOTE_WENT[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PRESSED_BACK.lock().push((key, pressure_clock_ms()));
+        } else {
+            self.grow_layers(key, key.layers)?;
+        }
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, layout, mip_gens, block_gen, overwritten, writer);
         let moved = !<hal::B as hal::Backend>::in_system(&i.mem);
@@ -13815,6 +13866,49 @@ mod promote_tests {
         assert!(room >= mib(127) && room < mib(1_314), "{}", room >> 20);
         assert_eq!(promote_room(mib(14_000), mib(100), mib(14_326), 85), 0);
         assert_eq!(promote_room(mib(100), mib(200), 0, 85), 0);
+    }
+
+    #[test]
+    fn an_image_out_again_soon_after_a_move_under_pressure_is_counted_once() {
+        let (a, b) = (key(0x7000_0000, 1, 1, false), key(0x7100_0000, 1, 1, false));
+        let mut l = vec![(a, 1_000), (b, 5_000)];
+        assert!(!pressed_back_lately(&mut l, &b, 15_000), "10 s are over");
+        assert!(l.is_empty());
+        l = vec![(a, 1_000), (b, 5_000)];
+        assert!(pressed_back_lately(&mut l, &a, 10_999));
+        assert!(!pressed_back_lately(&mut l, &a, 10_999), "once");
+        assert_eq!(l, [(b, 5_000)]);
+    }
+
+    /// A move under pressure asks the driver for nothing: without a free piece no image is made,
+    /// with one it goes there.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_move_under_pressure_takes_only_free_slab_room() {
+        use super::super::slab;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let k = |base, layers| ImageKey { width: 1024, height: 1024, ..key(base, layers, 1, false) };
+        with(|im| {
+            // (Of 16 MiB each: the first makes a slab, and leaves room in it once freed.)
+            assert!(!slab::has_room(16 << 20), "a fresh process has no slab");
+            let held = slab::held_bytes();
+            assert!(im.create_in_room(k(0x7000_0000, 4)).is_err());
+            assert_eq!(slab::held_bytes(), held, "nothing was asked of the driver");
+            let (first, first_mem, bytes) = im.create_in(k(0x7100_0000, 4), false).unwrap();
+            let (second, second_mem, _) = im.create_in(k(0x7200_0000, 4), false).unwrap();
+            <hal::B as hal::Backend>::destroy_image(first, first_mem);
+            assert!(slab::has_room(bytes));
+            let held = slab::held_bytes();
+            let (image, mem, _) = im.create_in_room(k(0x7300_0000, 4)).unwrap();
+            assert!(mem.slab().is_some() && !<hal::B as hal::Backend>::in_system(&mem));
+            assert_eq!(slab::held_bytes(), held);
+            // Larger than any piece there: not made.
+            assert!(im.create_in_room(k(0x7400_0000, 100)).is_err());
+            <hal::B as hal::Backend>::destroy_image(image, mem);
+            <hal::B as hal::Backend>::destroy_image(second, second_mem);
+        });
     }
 
     #[test]

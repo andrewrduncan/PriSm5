@@ -320,6 +320,37 @@ fn hole(req: &vk::MemoryRequirements, requires_own: bool) -> Option<Mem> {
     Some(placed(i, memory, at, req.size))
 }
 
+thread_local! {
+    /// This thread's images take only room there is already (`with_room_only`).
+    static ROOM_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose images get memory only from room there is: a free piece of a slab, or what was
+/// kept of a freed image. None of it is new to the driver; without such room they are not made.
+pub fn with_room_only<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROOM_ONLY.with(|r| r.set(self.0));
+        }
+    }
+    let _back = Back(ROOM_ONLY.with(|r| r.replace(true)));
+    f()
+}
+
+/// Memory of `alloc` under `with_room_only`: never a driver's allocation, nor system memory.
+fn room(req: &vk::MemoryRequirements, requires_own: bool) -> Option<Mem> {
+    if let Some(m) = take_kept(req) {
+        return Some(m);
+    }
+    if !on() || requires_own || req.size > largest_in_hole(slab_size()) {
+        return None;
+    }
+    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+    let (i, memory, at) = carve_in(&mut STATE.lock().slabs, ty, req.size, req.alignment.max(1))?;
+    Some(placed(i, memory, at, req.size))
+}
+
 /// Memory of its own, as images had before slabs; when video memory fails a slab's free room
 /// (`hole`; none for an image the driver requires one of its own for), then system memory (`system`).
 fn own(req: vk::MemoryRequirements, requires_own: bool) -> Result<Mem, String> {
@@ -436,6 +467,9 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     }
     if prefers_own {
         DEDICATED[1].fetch_add(1, Relaxed);
+    }
+    if ROOM_ONLY.with(|r| r.get()) {
+        return room(&req, requires_own).ok_or_else(|| "no free room in the slabs".into());
     }
     // (With slabs, a slab's free room costs no new memory: taken before system memory, below.)
     let slabbed = on() && !requires_own && req.size <= slab_size() / 8;
@@ -706,6 +740,20 @@ mod tests {
 
     /// A 3840x2160 target of four bytes a texel (32 MiB) is past an eighth of a 16 GB card's slab
     /// (254 MiB), and still fits the free room of one when video memory has no other.
+    #[test]
+    fn room_only_ends_with_its_call() {
+        let on = || super::ROOM_ONLY.with(|r| r.get());
+        assert!(!on());
+        super::with_room_only(|| {
+            assert!(on());
+            super::with_room_only(|| assert!(on()));
+            assert!(on(), "the outer call's still");
+        });
+        assert!(!on());
+        let _ = std::panic::catch_unwind(|| super::with_room_only(|| panic!("in the call")));
+        assert!(!on(), "after a panic too");
+    }
+
     #[test]
     fn a_4k_target_fits_a_hole() {
         let (size, target) = (254u64 << 20, 32u64 << 20);
