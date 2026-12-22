@@ -1251,7 +1251,22 @@ impl NativeBackend {
             self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
         } else {
             let t0 = Instant::now();
-            let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, shader_writes, cache, after, cpu_wait);
+            // A genuinely empty translation needs only prior lane completion.
+            // Keep the common list accounting and table retirement below. Do
+            // not record a duplicate sequence in the label writer history.
+            let prior = if empty_translation(&entries, &waits, after, list.items(), &access, shader_writes.as_deref())
+                && native_table::PENDING.with(|p| p.borrow().is_empty())
+            {
+                self.queues.previous_submission(lane)
+            } else {
+                None
+            };
+            let result = if let Some(ticket) = prior {
+                time("submit: reused empty", t0.elapsed());
+                Ok(ticket)
+            } else {
+                self.submit_with_label_dependencies(q, lane, &entries, &waits, shader_writes, cache, after, cpu_wait)
+            };
             let elapsed = t0.elapsed();
             time("queue submit", elapsed);
             if let Some(kind) = light_submit(&entries, &waits, after) {
@@ -1459,6 +1474,18 @@ fn writer_log(at: u64, result: &Result<(), String>, writes: Option<&[(u64, u64)]
 
 /// Count candidates separately from work that carries ordering dependencies.
 /// The elapsed times are subsets of "queue submit". Barriers still execute.
+// The next IB still begins with its own conservative acquire. Never
+// discard an explicit barrier, a dependency or an unknown access set.
+fn empty_translation(
+    entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)], items: &[(u32, u64)],
+    access: &Access, shaders: Option<&[(u64, u64)]>,
+) -> bool {
+    entries.is_empty() && waits.is_empty() && after.is_empty() && items.is_empty()
+        && matches!(access.reads.as_deref(), Some([]))
+        && matches!(access.writes.as_deref(), Some([]))
+        && matches!(shaders, Some([]))
+}
+
 fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)]) -> Option<&'static str> {
     if !waits.is_empty() || !after.is_empty() { return None; }
     if entries.is_empty() { return Some("submit: empty"); }
@@ -2438,6 +2465,38 @@ mod access_tests {
             open: false,
             picked: false,
         }
+    }
+
+    #[test]
+    fn only_empty_translations_can_reuse_lane_completion() {
+        use guest_gpu::pm4::{WaitAddress, WaitComparison};
+        let mut access = Access { reads: Some(vec![]), writes: Some(vec![]) };
+        let empty = |a: &Access| empty_translation(&[], &[], &[], &[], a, Some(&[]));
+        assert!(empty(&access));
+        let wait = PreparedWait {
+            entry: 0, writer: Ticket { queue: QueueId(2), seq: 4 },
+            condition: WaitCond {
+                at: WaitAddress { control: 0x13, address: 4096, wide: false },
+                test: WaitComparison { function: 3, reference: 1, mask: 1 },
+            },
+        };
+        assert!(!empty_translation(&[], &[wait], &[], &[], &access, Some(&[])));
+        assert!(!empty_translation(&[], &[], &[(2, 4)], &[], &access, Some(&[])));
+        assert!(!empty_translation(&[], &[], &[], &[(0, 1)], &access, Some(&[])));
+        assert!(!empty_translation(&[], &[], &[], &[], &access, None));
+        assert!(!empty_translation(&[], &[], &[], &[], &access, Some(&[(4096, 4)])));
+        for item in [Item::Barrier, Item::CpBarrier { instruction: false }, Item::PfpSyncMe, Item::Notify] {
+            assert!(!empty_translation(&[Entry { item, item_seq: 0 }], &[], &[], &[], &access, Some(&[])));
+        }
+        access.reads = None;
+        assert!(!empty(&access));
+        access.reads = Some(vec![(4096, 4)]);
+        assert!(!empty(&access));
+        access.reads = Some(vec![]);
+        access.writes = Some(vec![(4096, 4)]);
+        assert!(!empty(&access));
+        access.writes = None;
+        assert!(!empty(&access));
     }
 
     #[test]
