@@ -9726,6 +9726,7 @@ fn releaser_thread(q: usize) {
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ok && lose_device() {
                 report_release_fault(&r.name, || {
+                    crate::gpu::vk::defer::log_last_sets();
                     let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
                     crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
                     // (The batch's programs as the title wrote them: a program that never ends, a loop
