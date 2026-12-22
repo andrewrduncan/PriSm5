@@ -2011,6 +2011,21 @@ impl Fnv {
     }
 }
 
+// A concurrent ioctl can make the nonblocking label-history lookup
+// return every lane. Let that ioctl finish and recheck once. A persistent
+// dependency gets the ordinary long wait on every subsequent poll.
+fn command_recheck(polls: u32, enabled: bool) -> Option<Duration> {
+    (enabled && polls == 0).then_some(Duration::from_micros(64))
+}
+
+#[test]
+fn transient_command_hazards_get_only_one_short_wait() {
+    assert_eq!(command_recheck(0, true), Some(Duration::from_micros(64)));
+    assert_eq!(command_recheck(1, true), None);
+    assert_eq!(command_recheck(200, true), None);
+    assert_eq!(command_recheck(0, false), None);
+}
+
 impl Backend for NativeBackend {
     fn ib_clock(&self) -> Option<u64> { self.queues.ib_clock() }
 
@@ -2228,6 +2243,11 @@ impl Backend for NativeBackend {
         }) || !self.queues.vm().unique_load_source(range.start, range.size);
         time(if hazard { "load: uncertain or overlapping" } else { "load: disjoint" }, start.elapsed());
         hazard
+    }
+
+    fn command_wait_slice(&self, polls: u32) -> Option<Duration> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        command_recheck(polls, *ENABLED.get_or_init(|| std::env::var("DS_NATIVE_CP_RECHECK").as_deref() == Ok("1")))
     }
 
     fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {

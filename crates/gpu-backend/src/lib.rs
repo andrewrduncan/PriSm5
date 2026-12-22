@@ -282,6 +282,9 @@ pub trait Backend: Send + Sync {
     fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
         self.pending_writer(range)
     }
+    /// Short first wait for a possibly conservative command-writer set.
+    /// A timeout retries the walk and its full pending-writer check.
+    fn command_wait_slice(&self, _polls: u32) -> Option<Duration> { None }
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend
     /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are

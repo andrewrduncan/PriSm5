@@ -561,10 +561,16 @@ impl Front {
             return;
         }
         if let Stop::Memory(r) = stop {
+            let slice = self.guest.backend.command_wait_slice(polls);
             for t in self.guest.pending_commands(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
                 let start = timeline::mark();
-                self.guest.backend.wait(*t, Duration::from_millis(100));
+                let result = self.guest.backend.wait(*t, slice.unwrap_or(Duration::from_millis(100)));
                 timeline::end(&self.guest.name, start, || format!("memory fence {t:?}"));
+                if slice.is_some() && result == WaitResult::Timeout {
+                    // A fallback ticket may cover unrelated later work. Only
+                    // the next walk's pending check can authorize the read.
+                    break;
+                }
             }
         } else if polls < 200 {
             std::hint::spin_loop();

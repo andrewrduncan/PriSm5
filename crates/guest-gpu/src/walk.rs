@@ -988,6 +988,11 @@ mod tests {
             start(&mut w, &mut h, &[before, load.clone(), draw()]);
             assert_eq!(w.run(&mut h), Walked::Stopped(Stop::Memory(pairs)));
             assert_eq!(h.seals(), [(1, Seal::Load)]);
+            // A short fence wait expired. The same pending producer must
+            // stop the retry without resubmitting the prefix or reading ahead.
+            h.put(DATA, &[0x8c, 99]);
+            assert_eq!(w.run(&mut h), Walked::Stopped(Stop::Memory(pairs)));
+            assert_eq!(h.seals(), [(1, Seal::Load)]);
             h.put(DATA, &[0x8c, 2]);
             h.pending.clear();
             assert_eq!(w.run(&mut h), Walked::Done);
