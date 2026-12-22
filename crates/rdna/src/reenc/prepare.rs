@@ -1327,6 +1327,12 @@ mod tests {
             a.vop1("v_mov_b32", 9, S(20));
             (20..42).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
         });
+        // (The last guest word, s19, as a 32-bit operand says nothing about s20.)
+        let last_word = volume_primitive(|a| {
+            a.vop1("v_mov_b32", 9, S(19));
+            (20..42).for_each(|r| a.sop1("s_mov_b32", r, I(1)));
+        });
+        assert_eq!(prepare(&last_word).unwrap_or_else(|e| panic!("{}", e.0)).table_user_sgpr, 12);
         // (The next pair, which it writes first, serves instead.)
         for words in [&read_first, &one_path] {
             assert_eq!(prepare(words).unwrap_or_else(|e| panic!("{}", e.0)).table_user_sgpr, 14);

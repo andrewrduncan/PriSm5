@@ -176,6 +176,16 @@ fn named_scalar_reads(i: &Inst) -> u128 {
     (0..OP_VCC_LO).fold(0u128, |mask, r| mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r))
 }
 
+/// The SGPRs source `k` of a vector instruction spans: a pair for a 64-bit operation and for a
+/// lane mask (the select or carry-in of the VOP3 form), four for the sums of absolute
+/// differences, two for an instruction without a known name, else one.
+fn valu_source_sgprs(i: &Inst, k: usize) -> u16 {
+    let name = i.base_name().unwrap_or("");
+    let mask = k == 2 && i.enc == Enc::Vop3
+        && (name.starts_with("v_cndmask") || ["_co_ci", "addc", "subb"].iter().any(|n| name.contains(n)));
+    if name.contains("qsad") { 4 } else if name.is_empty() || name.contains("64") || mask { 2 } else { 1 }
+}
+
 /// What `reads_sgpr` leaves out: scalar buffer descriptors (four words), pair-valued VALU
 /// operands and conditional scalar destinations.
 fn wide_scalar_reads(i: &Inst) -> u128 {
@@ -185,15 +195,12 @@ fn wide_scalar_reads(i: &Inst) -> u128 {
         Enc::Smem => read |= range(i.smem_sbase(), 4),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
             for k in 0..3 {
-                read |= range(i.src(k), 2);
+                read |= range(i.src(k), valu_source_sgprs(i, k));
             }
-            if let Ext::Sdwa(d) = i.ext {
-                if bits(d, 23, 1) != 0 {
-                    read |= range(bits(d, 0, 8) as u16, 2);
-                }
-                if i.enc != Enc::Vop1 && bits(d, 31, 1) != 0 {
-                    read |= range(bits(i.w0, 9, 8) as u16, 2);
-                }
+            // (An SDWA scalar source is one register: `reads_sgpr` has it. An unknown
+            // instruction's could be more.)
+            if let (Ext::Sdwa(d), true) = (i.ext, name.is_empty()) {
+                read |= range(bits(d, 0, 8) as u16, 2) | range(bits(i.w0, 9, 8) as u16, 2);
             }
         }
         Enc::Sop1 if !matches!(name, "s_mov_b32" | "s_mov_b64") => read |= range(i.sdst(), 2),
@@ -2613,6 +2620,25 @@ mod tests {
         assert!(!free(0, 31));
         assert!(!free(3, 20));
         assert!(free(5, 12));
+    }
+
+    #[test]
+    fn a_vector_source_counts_the_scalar_registers_it_spans() {
+        use crate::asm::Src::{S, V};
+        let reads = |build: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            build(&mut a);
+            a.end();
+            scalar_reads(&crate::decode_program(&a.words()).unwrap()[0])
+        };
+        // One register: the pair above it is not read.
+        assert_eq!(reads(&|a| a.vop1("v_mov_b32", 1, S(19))), 1 << 19);
+        assert_eq!(reads(&|a| a.vop2("v_add_f32", 1, S(19), 2)), 1 << 19);
+        assert_eq!(reads(&|a| a.vop3("v_fma_f32", 1, &[V(0), S(19), V(2)], Default::default())), 1 << 19);
+        // A lane mask and a 64-bit operation: pairs.
+        assert_eq!(reads(&|a| a.vop3("v_cndmask_b32", 1, &[V(0), V(2), S(30)], Default::default())), 3 << 30);
+        assert_eq!(reads(&|a| a.vop3("v_cndmask_b32", 1, &[S(19), V(2), S(30)], Default::default())), 3 << 30 | 1 << 19);
+        assert_eq!(reads(&|a| a.vop3("v_add_f64", 2, &[S(18), V(4)], Default::default())), 3 << 18);
     }
 
     #[test]
