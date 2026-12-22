@@ -7928,6 +7928,21 @@ impl CallTable {
     }
 }
 
+/// Adds to `seen` the addresses of `found` it lacks, in their order, while it holds fewer than
+/// `cap`; whether it grew.
+fn merge_seen(seen: &mut Vec<u64>, found: &[u64], cap: usize) -> bool {
+    let n = seen.len();
+    for &t in found {
+        if seen.len() >= cap {
+            break;
+        }
+        if !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    seen.len() > n
+}
+
 /// The code addresses in a table of call targets: records `step` bytes apart (0: one record;
 /// at least 4) from byte `at` of the buffer V# `vsharp` describes, the address in words `lo`
 /// and `hi` of each; each once, in table order, zeros left out, at most 64 of them from at most
@@ -7980,6 +7995,17 @@ mod call_table_tests {
         assert_eq!(table_targets([base as u32, (base >> 32) as u32, 32, 0], 0, 16, (0, 1), read), vec![0x8_0000_1000]);
     }
 
+    /// The callees met grow as one list in the order first met; a set already met changes nothing.
+    #[test]
+    fn callees_met_only_grow() {
+        let mut seen = Vec::new();
+        assert!(merge_seen(&mut seen, &[3, 1], 4));
+        assert!(!merge_seen(&mut seen, &[1], 4));
+        assert!(!merge_seen(&mut seen, &[1, 3], 4));
+        assert!(merge_seen(&mut seen, &[2, 3, 5, 6], 4));
+        assert_eq!(seen, vec![3, 1, 2, 5]);
+    }
+
     /// Spider-Man 2's shape: a V# loaded from user data, a record read at a run-time offset (the
     /// material << 4), its first two words the called address. The call's address is the table's
     /// words 0 and 1, read 16 bytes apart.
@@ -8011,6 +8037,12 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    // Every callee a table call has met, by program, code and call: linked as one set that only
+    // grows (`merge_seen`), so a program is linked again only for a callee new to it. (Linked from
+    // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
+    // callees nearly every frame, each set a new 6,000 to 13,000-instruction program to translate
+    // and compile: 8 s frames, the game 100 s behind; rig run 145550, 2026-12-22.)
+    static SEEN: Mutex<Option<HashMap<(u64, u64, u32), Vec<u64>>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
         c.borrow_mut()
@@ -8043,10 +8075,15 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             (Some(l), Some(h), _) => vec![l as u64 | (h as u64) << 32],
             (_, _, Some(t)) => {
                 let v: Option<Vec<u32>> = t.vsharp.iter().map(|p| rd.eval(p, user)).collect();
-                match v {
+                let found = match v {
                     Some(v) if v.len() == 4 => table_targets([v[0], v[1], v[2], v[3]], t.at, t.step, t.words, |a| rd.u32(a)),
                     _ => Vec::new(),
-                }
+                };
+                let found: Vec<u64> = found.into_iter().filter(|&t| code_slice(t).is_some()).collect();
+                let mut g = SEEN.lock();
+                let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
+                merge_seen(seen, &found, 64);
+                seen.clone()
             }
             _ => continue,
         };
