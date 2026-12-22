@@ -1018,8 +1018,10 @@ mod tests {
         let g = DescriptorSnapshots { buffers: &good, ..Default::default() };
         let m = DescriptorSnapshots { buffers: &moved, ..Default::default() };
         assert_eq!(classes.class(&g).unwrap(), classes.class(&m).unwrap());
-        let first = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(g), 1, 0, None, &[]);
-        let second = prepare_gfx12_preallocated_single_instance(&plan, Descriptors::Guest(m), 1, 0, None, &[]);
+        // (The GFX12 passthrough only rewrites prepare_graphics's output, reading no descriptor:
+        // what a class must fix is prepare_graphics's.)
+        let first = prepare_graphics(&plan, Descriptors::Guest(g));
+        let second = prepare_graphics(&plan, Descriptors::Guest(m));
         // (R2 06:04: sharing is sound only because the placed stage reads its V#s at run time:
         // the same words for both, and no base- or extent-derived literal in them.)
         let (a, b) = (first.expect("prepared"), second.expect("prepared"));
@@ -1033,6 +1035,7 @@ mod tests {
             d[3] ^= 1 << 12;
         }
         let f = DescriptorSnapshots { buffers: &reformatted, ..Default::default() };
+        let g = DescriptorSnapshots { buffers: &good, ..Default::default() };
         assert!(classes.class(&f).map_or(true, |c| c != classes.class(&g).unwrap()));
     }
 
