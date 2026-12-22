@@ -225,7 +225,9 @@ sysv! {
     fn sceKernelAddTimerEvent(h: u64, id: i32, usec: u32, udata: u64) -> i32 {
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         if usec == 0 { return sce(EINVAL); }
-        let p = Duration::from_micros(usec as u64);
+        // (A floor: a period of a few microseconds would keep the timer thread busy, and a wait
+        // takes all expirations as one event anyway.)
+        let p = Duration::from_micros(usec.max(100) as u64);
         let (lock, cv) = &*HR_TIMERS;
         let mut t = lock.lock();
         q.add(id as u64, EVFILT_TIMER, EV_CLEAR, udata);
@@ -252,7 +254,12 @@ sysv! {
         crate::debug!("equeue '{}' created {:#x}", q.name, *out);
         0
     }
-    fn sceKernelDeleteEqueue(h: u64) -> i32 { if from_handle(h).is_some() { 0 } else { sce(EBADF) } }
+    fn sceKernelDeleteEqueue(h: u64) -> i32 {
+        if from_handle(h).is_none() { return sce(EBADF); }
+        // (Its timers end with it: a repeating one would fire for the rest of the run.)
+        HR_TIMERS.0.lock().current.retain(|k, _| k.0 != h);
+        0
+    }
     fn sceKernelWaitEqueue(h: u64, ev: *mut Kevent, num: i32, out: *mut i32, timeout: *const u32) -> i32 {
         crate::gpu::labelhold::cpu_sync("equeue", Some(h));
         let Some(q) = from_handle(h) else { return sce(EBADF) };
@@ -411,6 +418,10 @@ mod hr_timer_tests {
             assert_eq!(sceKernelDeleteTimerEvent(h, 7), 0);
             assert_eq!(sceKernelDeleteTimerEvent(h, 7), sce(ENOENT));
             assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(20))), 0);
+            // A deleted queue's timers end.
+            assert_eq!(sceKernelAddTimerEvent(h, 9, 1, 0), 0);
+            assert_eq!(sceKernelDeleteEqueue(h), 0);
+            assert!(HR_TIMERS.0.lock().current.keys().all(|k| k.0 != h));
         }
     }
 }
