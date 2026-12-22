@@ -1342,6 +1342,13 @@ fn classify(addr: u64) {
     }
 }
 
+/// Only a non-indexed point list can select a mesh stage in draw_inner.
+/// Legacy recipes lack the index flag and GS registers, so keep the guard
+/// for points and unknown classes. Lines and triangles always use a VS.
+fn ambiguous_mesh_recipe(class: u8, makes_primitives: impl FnOnce() -> bool) -> bool {
+    !matches!(class, 1 | 2) && makes_primitives()
+}
+
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
@@ -1361,18 +1368,14 @@ fn run_gfx(i: usize, keep_ok: bool) {
     };
     let t = std::time::Instant::now();
     let live = LIVE_ONLY.load(Ordering::Relaxed);
-    // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
-    // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
-    // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
-    // vertex program of GTA VI is such a shader (449 of 449 learned ones, 2026-12-20): the
-    // recipe is left out only where its pipeline would be compiled without knowing that one
-    // was used, not where the record of uses names the pipeline (`pipelines_ahead`) nor where
-    // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
-    // pipeline, before `learn_gfx` left them out, give a key no draw used.)
+    // Live replay already has evidence that this exact pipeline key was
+    // used. Translation-only jobs never create a pipeline.
     let mesh = !live
         && !TR_ONLY.load(Ordering::Relaxed)
         && crate::gpu::hal::caps().mesh_shader
-        && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
+        && ambiguous_mesh_recipe(r.state.topology_class, || {
+            code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)))
+        });
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
             return Ok(None);
@@ -2295,6 +2298,16 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_recipe_mesh_guard_follows_draw_topology() {
+        for class in [1, 2] {
+            assert!(!ambiguous_mesh_recipe(class, || panic!("non-point draws always select the vertex path")));
+        }
+        assert!(ambiguous_mesh_recipe(0, || true));
+        assert!(!ambiguous_mesh_recipe(0, || false));
+        assert!(ambiguous_mesh_recipe(u8::MAX, || true));
+    }
 
     /// A code record as `keep_code` appends it.
     fn code_record(words: &[u32]) -> Vec<u8> {
