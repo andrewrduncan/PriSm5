@@ -229,6 +229,13 @@ pub trait Backend: Send + Sync {
     /// A kernel write into `range` failed on pages this backend protects: they are made
     /// writable before it is tried again.
     fn unprotect_for_host(&self, _range: GuestRange) {}
+    /// The CPU faulted writing at `address`: whether that was this backend's own protection of the
+    /// page, lifted now, so that the write may be tried again. Called while a thread is stopped at
+    /// its fault.
+    fn write_fault(&self, _address: u64) -> bool { false }
+    /// What this backend lately wrote into guest memory around `address`, for a crash report.
+    /// Must not block.
+    fn written_near(&self, _address: u64) -> Option<String> { None }
     /// Pages the write watch found written by the CPU.
     fn host_wrote_pages(&self, _pages: &[u64]) {}
 

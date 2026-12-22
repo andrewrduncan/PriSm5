@@ -101,6 +101,12 @@ macro_rules! on_memory {
 }
 pub(crate) use on_memory;
 
+/// `Backend::write_fault` of the process's backend, for the fault handlers.
+pub(crate) fn write_fault(address: u64) -> bool { on_memory!(b => b.write_fault(address)) }
+
+/// `Backend::written_near` of the process's backend, for the crash reports.
+pub(crate) fn written_near(address: u64) -> Option<String> { on_memory!(b => b.written_near(address)) }
+
 /// Whether the native backend runs this process.
 pub fn native() -> bool {
     ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
@@ -195,6 +201,10 @@ impl Backend for VulkanBackend {
     fn drop_held(&self, range: GuestRange) { super::fe2::c4_drop_sync(range.start, range.size); }
 
     fn unprotect_for_host(&self, range: GuestRange) { super::resident::disarm_for_host(range.start, range.size); }
+
+    fn write_fault(&self, address: u64) -> bool { super::track::on_write_fault(address) }
+
+    fn written_near(&self, address: u64) -> Option<String> { super::resident::writeback_history(address) }
 
     fn host_wrote_pages(&self, pages: &[u64]) { super::zk::cpu_written(pages); }
 

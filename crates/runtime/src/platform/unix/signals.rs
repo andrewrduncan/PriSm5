@@ -940,7 +940,7 @@ fn answer(pointer: usize) {
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
     let resident = crate::pagetrack::on_fault(r.address, r.write);
-    let tracked = r.write && crate::gpu::track::on_write_fault(r.address);
+    let tracked = r.write && crate::gpu::backend::write_fault(r.address);
     // (An armed page whose fault the handler could not answer during a remap.)
     let armed = !(split || resident || tracked) && crate::hosted::service_fault(r.address, r.write, r.rip);
     let tracked = tracked || armed;

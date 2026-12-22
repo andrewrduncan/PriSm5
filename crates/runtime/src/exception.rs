@@ -1225,7 +1225,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
         // A CPU write to a write-tracked guest page (texture cache).
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && crate::gpu::track::on_write_fault(rec.ExceptionInformation[1] as u64) {
+        if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && crate::gpu::backend::write_fault(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
@@ -1470,7 +1470,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         let _ = writeln!(r, "  [{name}] unmapped earlier: {l}");
                     }
                     // Mirror mode: GPU-written dwords stored to its page.
-                    if let Some(h) = crate::gpu::resident::writeback_history(v) {
+                    if let Some(h) = crate::gpu::backend::written_near(v) {
                         let _ = writeln!(r, "  [{name}] mirror write-backs into its page: {h}");
                     }
                 }
