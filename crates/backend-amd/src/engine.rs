@@ -2225,6 +2225,28 @@ mod tests {
         assert_eq!(fresh.buffers[1], Some([0x4000, 0, 32, 9]));
     }
 
+    /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes
+    /// must not stand for the placed one's (CODEX's review of the Load fix).
+    #[test]
+    fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
+        use rdna::asm::{Asm, Src::I};
+        let launch = launch();
+        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
+        a.end();
+        let host = PlanHost(Mutex::new(a.words().into()));
+        let cache = Mutex::new(Code::default());
+        let writer = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
+        let mut a = Asm::new();
+        a.end();
+        *host.0.lock().unwrap() = a.words().into();
+        let reader = plan_for(&cache, &host, launch).unwrap();
+        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_none());
+        assert!(cache.lock().unwrap().same_plan(&key, reader.id).is_some());
+    }
+
     #[test]
     fn cached_compute_plan_compares_current_words_and_launch() {
         let original = buffer_code();
@@ -2486,28 +2508,6 @@ mod access_tests {
         assert_eq!(uses(I(0), true, true), [true], "the check covers a VGPR offset");
         assert_eq!(uses(I(0), true, false), [false], "no index");
         assert_eq!(uses(S(5), false, true), [false], "a run-time SOFFSET is outside the check");
-    }
-
-    /// Code rewritten between placing a dispatch and recording its writes: the new plan's writes
-    /// must not stand for the placed one's (CODEX's review of the Load fix).
-    #[test]
-    fn a_replaced_plan_does_not_vouch_for_the_placed_program() {
-        use rdna::asm::{Asm, Src::I};
-        let launch = launch();
-        let key = (launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
-        let mut a = Asm::new();
-        a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false);
-        a.end();
-        let host = PlanHost(Mutex::new(a.words().into()));
-        let cache = Mutex::new(Code::default());
-        let writer = plan_for(&cache, &host, launch).unwrap();
-        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_some());
-        let mut a = Asm::new();
-        a.end();
-        *host.0.lock().unwrap() = a.words().into();
-        let reader = plan_for(&cache, &host, launch).unwrap();
-        assert!(cache.lock().unwrap().same_plan(&key, writer.id).is_none());
-        assert!(cache.lock().unwrap().same_plan(&key, reader.id).is_some());
     }
 
     #[test]
