@@ -4368,7 +4368,7 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 s.resources.clear();
                 let full = prepare_stage(addr, insts.clone(), code_hash, &user, &mut s, id, tkey);
                 PREP_KEPT.with(|k| k.borrow_mut().take());
-                partial_note_check(addr, "taken with other user words", &partial_check(&Ok(p), &full, lean::differences));
+                partial_note_check(addr, "taken with other user words", &partial_check(&Ok(p), &full, |a, b| lean::differences(a, b).into_iter().map(String::from).collect()));
                 spec_vecs_back(spec);
                 spec_vecs_back(s);
                 prep_lap_end();
@@ -4393,7 +4393,7 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         let mut s = spec.clone();
         s.resources.clear();
         let full = prepare_stage(addr, insts, code_hash, &user, &mut s, id, tkey);
-        partial_note_check(addr, "resources kept", &partial_check(&r, &full, lean::differences));
+        partial_note_check(addr, "resources kept", &partial_check(&r, &full, |a, b| lean::differences(a, b).into_iter().map(String::from).collect()));
         // (The full one is used, failed or not; what it kept goes with it.)
         if full.is_err() {
             drop(kept);
