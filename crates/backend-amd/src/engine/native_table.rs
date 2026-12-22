@@ -20,7 +20,13 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
+    /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
+    static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
+
+/// `checked` of a shadow whose guest bytes a known GPU write changes: checked again at its
+/// next use, after that write completes.
+const STALE: u64 = u64::MAX;
 
 #[derive(Default)]
 pub(super) struct TableState {
@@ -35,6 +41,11 @@ pub(super) struct TableState {
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
     dirty: HashMap<u64, Arc<NativeImage>>,
+    /// Write-backs under way (outside the lock): readers of their bytes wait for them.
+    writing: Vec<(u64, u64, u64)>,
+    writing_next: u64,
+    /// Guest ranges submitted work writes, until it completes: an upload from them waits.
+    writers: Vec<(u64, u64, sync::Ticket)>,
     /// What the host CPU or a kernel wrote, for the DCC strip guard.
     host_written: Spans,
     /// Counts and microseconds: (dispatches, hashes, hash µs, uploads, upload µs, upload bytes,
@@ -501,7 +512,7 @@ impl NativeBackend {
             for (image, _, checked) in t.images.values_mut() {
                 let r = image.guest_range();
                 if r.start < end && start < r.end {
-                    *checked = 0;
+                    *checked = STALE;
                 }
             }
             partial
@@ -527,20 +538,31 @@ impl NativeBackend {
     /// the guest's bytes first (ARCH 00:05, R2 00:06 (b)). Lists still running are
     /// `pending_writer`'s; completed ones are retired here first.
     pub(super) fn table_make_current(&self, start: u64, end: u64) {
+        self.table_make_current_all(&[(start, end)]);
+    }
+
+    /// `table_make_current` for several ranges `[start, end)` at once (a list's reads).
+    pub(super) fn table_make_current_all(&self, ranges: &[(u64, u64)]) {
         {
             let t = self.table.lock().unwrap();
-            if t.dirty.is_empty() && t.retiring.is_empty() {
+            if t.dirty.is_empty() && t.retiring.is_empty() && t.writing.is_empty() {
                 return;
             }
         }
         self.table_retire();
-        let hit: Vec<Arc<NativeImage>> = {
+        let hit = {
             let mut t = self.table.lock().unwrap();
-            let bases = overlapping(t.dirty.iter().map(|(b, d)| (*b, d.guest_range())), start, end);
-            bases.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
+            let mut bases: Vec<u64> = ranges.iter()
+                .flat_map(|&(a, b)| overlapping(t.dirty.iter().map(|(k, d)| (*k, d.guest_range())), a, b))
+                .collect();
+            bases.sort_unstable();
+            bases.dedup();
+            let images = bases.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
+            Self::start_writing(&mut t, images)
         };
-        for image in hit {
-            self.write_back(&image, "read by the front end or host");
+        self.finish_writing(hit, "read by the front end, host or GPU");
+        for &(a, b) in ranges {
+            self.wait_writing(a, b);
         }
     }
 
@@ -577,7 +599,7 @@ impl NativeBackend {
             let generation = t.generation;
             let known = match t.images.get(&words) {
                 // (Rechecked every 4 flips: a later change shows up to 4 flips late.)
-                Some((image, _, checked)) if generation < checked + 4 => return Ok(image.clone()),
+                Some((image, _, checked)) if *checked != STALE && generation < checked + 4 => return Ok(image.clone()),
                 Some((image, hash, _)) => Some((image.clone(), *hash)),
                 None => None,
             };
@@ -622,20 +644,22 @@ impl NativeBackend {
             format!("shadow: {e}")
         })?;
         let range = plan.guest_range();
+        // (Submitted work that writes these bytes finishes first: the upload reads its result.)
+        self.table_wait_writers(range.start, range.end);
         // Another view's written shadow over these bytes goes back first.
         let mine = known.as_ref().map(|(image, _)| image.clone());
-        let others: Vec<Arc<NativeImage>> = {
+        let others = {
             let mut t = self.table.lock().unwrap();
             let hit: Vec<u64> = t.dirty.iter().filter(|(_, d)| {
                 let r = d.guest_range();
                 r.start < range.end && range.start < r.end && !mine.as_ref().is_some_and(|m| Arc::ptr_eq(m, d))
             }).map(|(b, _)| *b).collect();
-            hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
+            let images = hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
+            Self::start_writing(&mut t, images)
         };
         let t_wb = Instant::now();
-        for image in others {
-            self.write_back(&image, "overlapping view");
-        }
+        self.finish_writing(others, "overlapping view");
+        self.wait_writing(range.start, range.end);
         super::time("shadow: overlap write-back", t_wb.elapsed());
         let t_read = Instant::now();
         let mut plan = Some(plan);
@@ -706,9 +730,64 @@ impl NativeBackend {
     }
 
     /// After a submission: its keeps wait for `ticket`; retired lists write their shadows back.
+    /// Before a list whose known GPU writes are `writes` is submitted (CODEXDEV 01:43, the
+    /// fence/dirty-shadow ordering): shadows newer than those bytes go back to them first, so
+    /// the GPU writes land on top: dirty ones now, ones earlier lists are still writing once
+    /// those lists finish. Clean shadows of them are checked again after the list completes
+    /// (`table_submitted` records it; `shadow` waits for it).
+    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)]) {
+        let writes: Vec<(u64, u64)> = writes.iter().filter(|w| w.1 != 0).map(|&(va, n)| (va, va.saturating_add(n))).collect();
+        WRITES.with(|w| *w.borrow_mut() = writes.clone());
+        if writes.is_empty() {
+            return;
+        }
+        let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
+        let earlier: Vec<sync::Ticket> = {
+            let mut t = self.table.lock().unwrap();
+            if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() {
+                return;
+            }
+            for entry in t.images.values_mut() {
+                if hits(entry.0.guest_range()) {
+                    entry.2 = STALE;
+                }
+            }
+            t.retiring.iter().filter(|(_, keeps)| keeps.iter().any(|k| matches!(k, Keep::Image(image, true) if hits(image.guest_range()))))
+                .map(|(ticket, _)| *ticket).collect()
+        };
+        for ticket in earlier {
+            if !matches!(self.queues.wait(ticket, std::time::Duration::from_secs(5)), Ok(true)) {
+                eprintln!("native shadow: an earlier shadow writer did not finish in 5 s; its write-back may land over a later GPU write");
+            }
+        }
+        self.table_make_current_all(&writes);
+    }
+
+    /// Waits for submitted work that writes `[start, end)` (and forgets completed writers).
+    fn table_wait_writers(&self, start: u64, end: u64) {
+        let pending: Vec<sync::Ticket> = {
+            let mut t = self.table.lock().unwrap();
+            if t.writers.is_empty() {
+                return;
+            }
+            let queues = &self.queues;
+            t.writers.retain(|w| !queues.done(w.2));
+            t.writers.iter().filter(|w| w.0 < end && start < w.1).map(|w| w.2).collect()
+        };
+        let t0 = Instant::now();
+        for ticket in pending {
+            let _ = self.queues.wait(ticket, std::time::Duration::from_secs(5));
+        }
+        super::time("shadow: wait for GPU writers", t0.elapsed());
+    }
+
     pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>) {
         let keeps = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let writes = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let mut t = self.table.lock().unwrap();
+        if let Some(ticket) = ticket {
+            t.writers.extend(writes.into_iter().map(|(a, b)| (a, b, ticket)));
+        }
         match ticket {
             Some(ticket) if !keeps.is_empty() => t.retiring.push((ticket, keeps)),
             Some(_) => {}
@@ -721,16 +800,19 @@ impl NativeBackend {
 
     /// Lists that completed: their written shadows become dirty (written back lazily).
     fn table_retire(&self) {
-        let retiring = std::mem::take(&mut self.table.lock().unwrap().retiring);
-        let mut left = Vec::with_capacity(retiring.len());
-        for (ticket, keeps) in retiring {
-            if !self.queues.done(ticket) {
-                left.push((ticket, keeps));
-                continue;
+        // (Completed lists turn dirty in one lock: a reader never sees a shadow in neither list.)
+        let displaced = {
+            let mut t = self.table.lock().unwrap();
+            if t.retiring.is_empty() {
+                return;
             }
+            let retiring = std::mem::take(&mut t.retiring);
             let mut displaced = Vec::new();
-            {
-                let mut t = self.table.lock().unwrap();
+            for (ticket, keeps) in retiring {
+                if !self.queues.done(ticket) {
+                    t.retiring.push((ticket, keeps));
+                    continue;
+                }
                 for keep in keeps {
                     if let Keep::Image(image, true) = keep {
                         // (Another view's written shadow at the same base goes back first.)
@@ -742,10 +824,34 @@ impl NativeBackend {
                     }
                 }
             }
-            for old in displaced {
-                self.write_back(&old, "displaced at its base");
-            }
+            Self::start_writing(&mut t, displaced)
+        };
+        self.finish_writing(displaced, "displaced at its base");
+    }
+
+    /// Registers `images` as being written back (the caller took them out of `dirty` in the
+    /// same lock).
+    fn start_writing(t: &mut TableState, images: Vec<Arc<NativeImage>>) -> Vec<(u64, Arc<NativeImage>)> {
+        images.into_iter().map(|image| {
+            let id = t.writing_next;
+            t.writing_next += 1;
+            let r = image.guest_range();
+            t.writing.push((r.start, r.end, id));
+            (id, image)
+        }).collect()
+    }
+
+    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) {
+        for (id, image) in images {
+            self.write_back(&image, why);
+            self.table.lock().unwrap().writing.retain(|w| w.2 != id);
         }
-        self.table.lock().unwrap().retiring.extend(left);
+    }
+
+    /// Waits for write-backs other threads have under way over `[start, end)`.
+    fn wait_writing(&self, start: u64, end: u64) {
+        while self.table.lock().unwrap().writing.iter().any(|w| w.0 < end && start < w.1) {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
 }
