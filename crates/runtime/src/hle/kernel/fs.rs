@@ -1077,6 +1077,9 @@ sysv! {
     fn sceKernelFtruncate(fd: i32, len: i64) -> i32 { ftruncate(fd, len as u64) }
     fn sceKernelTruncate(path: *const u8, len: i64) -> i32 { truncate(cstr(path), len as u64) }
     fn sceKernelFsync(fd: i32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
+    fn sceKernelFdatasync(fd: i32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
+    /// Files here have no guest mode bits to change.
+    fn sceKernelFchmod(fd: i32, mode: u32) -> i32 { if get_fd(fd).is_some() { 0 } else { sce(EBADF) } }
     fn sceKernelCheckReachability(path: *const u8) -> i32 {
         if exists(cstr(path)) { 0 } else { sce(ENOENT) }
     }
@@ -1123,7 +1126,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelOpen, sceKernelClose, sceKernelRead, sceKernelWrite, sceKernelPread, sceKernelPwrite, sceKernelLseek,
         sceKernelStat, sceKernelFstat, sceKernelMkdir, sceKernelRmdir, sceKernelUnlink, sceKernelRename,
-        sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync,
+        sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync, sceKernelFdatasync, sceKernelFchmod,
         sceKernelCheckReachability, _open, _close, _read, _write,
     ]);
     reg!(r, "libScePosix", [open, close, read, write, pread, pwrite, lseek, stat, fstat, flock, mkdir, rmdir, unlink, rename, getdents, fsync]);

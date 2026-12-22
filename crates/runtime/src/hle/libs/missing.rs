@@ -89,6 +89,28 @@ sysv! {
         g.push((eq, udata));
         0
     }
+    /// Share Play's connection: none (status and mode 0; the names after them are not written).
+    fn sceSharePlayGetCurrentConnectionInfoA(info: *mut u32) -> i32 {
+        if !info.is_null() { *info = 0; *info.add(1) = 0; }
+        0
+    }
+    /// A share feature's state: not running (one flag).
+    fn sceShareGetCurrentStatus(_feature: u32, status: *mut u8) -> i32 {
+        if !status.is_null() { *status = 0; }
+        0
+    }
+    /// The PSN servers' reachability for a user: unavailable.
+    fn sceNpGetNpReachabilityState(_user: i32, state: *mut i32) -> i32 {
+        if state.is_null() { return 0x8055_0003u32 as i32; } // SCE_NP_ERROR_INVALID_ARGUMENT
+        *state = 0;
+        0
+    }
+    /// Why the network was lost: not connected.
+    fn sceNetCtlGetResult(_event: i32, error: *mut i32) -> i32 {
+        if error.is_null() { return 0x8041_2107u32 as i32; } // SCE_NET_CTL_ERROR_INVALID_ADDR
+        *error = 0x8041_2108u32 as i32;
+        0
+    }
     /// A 16-byte ID for this console: fixed.
     fn sceKernelGetOpenPsId(id: *mut u8) -> i32 {
         if id.is_null() { return 0x8002_0016u32 as i32; }
@@ -149,7 +171,11 @@ fixed! {
     sceHttpUriEscape => 0x8043_1003u32,
     sceHttp2SendRequest => 0x8043_1001u32,
     sceHttp2ReadData => 0x8043_1001u32,
+    sceHttp2SslEnableOption => 0,
+    // (The title's certificates for an Ssl context; no connection is made.)
+    sceSslLoadCert => 0,
     sceSslGetSerialNumber => 0x8095_F001u32,
+    sceSslUnloadCert => 0,
     // AudioIn: no microphone.
     sceAudioInHqOpen => 0x8026_0007u32,
     sceAudioInGetSilentState => 0,
@@ -157,6 +183,8 @@ fixed! {
     // Share.
     sceShareUnregisterContentEventCallback => 0,
     sceShareTerminate => 0,
+    sceShareFeatureProhibit => 0,
+    sceShareFeaturePermit => 0,
     sceShareCaptureScreenshotExtended => 0,
     sceShareCaptureScreenshot => 0,
     // ContentExport (exports are cancelled, see sceContentExportFromData).
@@ -178,10 +206,25 @@ fixed! {
     sceNpGameIntentGetPropertyValueString => 0x8055_3001u32,
     sceNpGameIntentTerminate => 0,
     // PlayerInvitationDialog: never opened.
+    scePlayerInvitationDialogInitialize => 0,
+    scePlayerInvitationDialogOpen => 0x80B8_0005u32, // SCE_COMMON_DIALOG_ERROR_INVALID_STATE
     scePlayerInvitationDialogUpdateStatus => 0,
     scePlayerInvitationDialogClose => 0,
     scePlayerInvitationDialogTerminate => 0,
     scePlayerInvitationDialogGetResult => 0,
+    // ErrorDialog: closed by the user as soon as it opens (3: finished).
+    sceErrorDialogInitialize => 0,
+    sceErrorDialogOpen => 0,
+    sceErrorDialogUpdateStatus => 3,
+    sceErrorDialogTerminate => 0,
+    // WebBrowserDialog: never opened (offline).
+    sceWebBrowserDialogInitialize => 0,
+    sceWebBrowserDialogOpen => 0x80B8_0005u32,
+    sceWebBrowserDialogUpdateStatus => 0,
+    sceWebBrowserDialogGetResult => 0x80B8_0006u32, // SCE_COMMON_DIALOG_ERROR_RESULT_NONE
+    sceWebBrowserDialogTerminate => 0,
+    // The user's use of a paid online feature, told to the system.
+    sceNpNotifyPremiumFeature => 0,
     // LibcInternalExt diagnostics hooks.
     sceLibcInternalBacktraceForGame => 0,
     sceLibcInternalHeapErrorReportForGame => 0,
@@ -189,8 +232,12 @@ fixed! {
     sceConvertKeycodeGetImeKeyboardType => 0,
     sceConvertKeycodeGetVirtualKeycode => 0,
     // Shutdown hooks.
+    sceRemoteplayInitialize => 0,
     sceRemoteplayTerminate => 0,
+    sceSharePlayInitialize => 0,
     sceSharePlayTerminate => 0,
+    // (Unnamed: one flag, 0 or 1; as sceSharePlaySetProhibition.)
+    ds_share_play_set_flag => 0,
     // NpWebApi2 push events and responses (offline).
     sceNpWebApi2PushEventUnregisterCallback => 0,
     sceNpWebApi2PushEventStartPushContextCallback => 0,
@@ -203,8 +250,10 @@ fixed! {
     // NpUniversalDataSystem (events are dropped).
     sceNpUniversalDataSystemEventPropertyObjectSetInt64 => 0,
     sceNpUniversalDataSystemEventPropertyObjectSetBool => 0,
+    sceNpUniversalDataSystemEventPropertyObjectSetFloat32 => 0,
     sceNpUniversalDataSystemDestroyContext => 0,
     sceNpUniversalDataSystemTerminate => 0,
+    sceNpUniversalDataSystemAbortHandle => 0,
     // VoiceChat: initialises, every request succeeds and nothing happens.
     sceVoiceChatRequestCreateGameSessionVoiceChatChannel => 0,
     sceVoiceChatRequestRegisterSession => 0,
@@ -241,6 +290,8 @@ fixed! {
     scePsmlMfsrRequestCapture => 0,
     scePsmlMfsrIsCaptureInProgress => 0,
     scePsmlMfsrSelectConfig => 0,
+    scePsmlMfsr2Init => 0x80B0_0001u32,
+    scePsmlMfsr2CreateContext => 0x80B0_0001u32,
     // Rudp (offline: contexts are made, nothing is sent or received).
     sceRudpCreateContext => 1,
     sceRudpWrite => 0x8077_0013u32,
@@ -269,20 +320,29 @@ pub fn register(r: &mut Registry) {
         _sceKernelRtldThreadAtexitDecrement, sceKernelUtimes, sceKernelChmod,
     ]);
     reg!(r, "libSceHttp", [sceHttpSetChunkedTransferEnabled, sceHttpAbortRequest, sceHttpUriEscape]);
-    reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData]);
-    reg!(r, "libSceSsl", [sceSslGetSerialNumber]);
+    reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData, sceHttp2SslEnableOption]);
+    reg!(r, "libSceSsl", [sceSslGetSerialNumber, sceSslLoadCert, sceSslUnloadCert]);
     reg!(r, "libSceAudioIn", [sceAudioInHqOpen, sceAudioInGetSilentState, sceAudioInIsPadEmbeddedMic]);
-    reg!(r, "libSceShare", [sceShareUnregisterContentEventCallback, sceShareTerminate, sceShareCaptureScreenshotExtended, sceShareCaptureScreenshot]);
+    reg!(r, "libSceShare", [sceShareUnregisterContentEventCallback, sceShareTerminate, sceShareFeatureProhibit, sceShareFeaturePermit, sceShareCaptureScreenshotExtended, sceShareCaptureScreenshot, sceShareGetCurrentStatus]);
     reg!(r, "libSceContentExport", [sceContentExportFromData, sceContentExportFinish, sceContentExportStart, sceContentExportTerm]);
     reg!(r, "libScePngDec", [scePngDecParseHeader, scePngDecDelete, scePngDecQueryMemorySize, scePngDecCreate, scePngDecDecode]);
     reg!(r, "libScePngEnc", [scePngEncDelete, scePngEncEncode, scePngEncCreate, scePngEncQueryMemorySize]);
     reg!(r, "libSceMsgDialog", [sceMsgDialogGetResult]);
     reg!(r, "libSceNpGameIntent", [sceNpGameIntentReceiveIntent, sceNpGameIntentGetPropertyValueString, sceNpGameIntentTerminate]);
-    reg!(r, "libScePlayerInvitationDialog", [scePlayerInvitationDialogUpdateStatus, scePlayerInvitationDialogClose, scePlayerInvitationDialogTerminate, scePlayerInvitationDialogGetResult]);
+    reg!(r, "libScePlayerInvitationDialog", [scePlayerInvitationDialogInitialize, scePlayerInvitationDialogOpen, scePlayerInvitationDialogUpdateStatus, scePlayerInvitationDialogClose, scePlayerInvitationDialogTerminate, scePlayerInvitationDialogGetResult]);
     reg!(r, "libSceLibcInternalExt", [sceLibcInternalBacktraceForGame, sceLibcInternalHeapErrorReportForGame]);
     reg!(r, "libSceConvertKeycode", [sceConvertKeycodeGetImeKeyboardType, sceConvertKeycodeGetVirtualKeycode]);
-    reg!(r, "libSceRemoteplay", [sceRemoteplayTerminate]);
-    reg!(r, "libSceSharePlay", [sceSharePlayTerminate]);
+    reg!(r, "libSceRemoteplay", [sceRemoteplayInitialize, sceRemoteplayTerminate]);
+    reg!(r, "libSceSharePlay", [sceSharePlayInitialize, sceSharePlayTerminate, sceSharePlayGetCurrentConnectionInfoA]);
+    r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ds_share_play_set_flag as *const () as u64);
+    reg!(r, "libSceErrorDialog", [sceErrorDialogInitialize, sceErrorDialogOpen, sceErrorDialogUpdateStatus, sceErrorDialogTerminate]);
+    reg!(r, "libSceWebBrowserDialog", [
+        sceWebBrowserDialogInitialize, sceWebBrowserDialogOpen, sceWebBrowserDialogUpdateStatus, sceWebBrowserDialogGetResult,
+        sceWebBrowserDialogTerminate,
+    ]);
+    reg!(r, "libSceNpManager", [sceNpGetNpReachabilityState, sceNpNotifyPremiumFeature]);
+    reg!(r, "libSceNetCtl", [sceNetCtlGetResult]);
+    reg!(r, "libScePsml_mfsr2", [scePsmlMfsr2Init, scePsmlMfsr2CreateContext]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,
         sceNpWebApi2PushEventDeleteFilter, sceNpWebApi2PushEventCreatePushContext, sceNpWebApi2GetHttpResponseHeaderValueLength,
@@ -290,7 +350,8 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceNpUniversalDataSystem", [
         sceNpUniversalDataSystemEventPropertyObjectSetInt64, sceNpUniversalDataSystemEventPropertyObjectSetBool,
-        sceNpUniversalDataSystemDestroyContext, sceNpUniversalDataSystemTerminate,
+        sceNpUniversalDataSystemEventPropertyObjectSetFloat32,
+        sceNpUniversalDataSystemDestroyContext, sceNpUniversalDataSystemTerminate, sceNpUniversalDataSystemAbortHandle,
     ]);
     reg!(r, "libSceVoiceChat", [
         sceVoiceChatRequestCreateGameSessionVoiceChatChannel, sceVoiceChatRequestRegisterSession, sceVoiceChatRequestDeleteGameSessionVoiceChatChannel,
@@ -324,9 +385,15 @@ mod tests {
         super::register(&mut r);
         // (_umtx_op, 04AjkP0jO9U, is the kernel's futex now: `kernel::sync`.)
         crate::hle::kernel::sync::register(&mut r);
+        crate::hle::kernel::addrsync::register(&mut r);
         for (lib, nid) in [
             ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
+            ("libSceSsl", "Ab7+DH+gYyM"), ("libSceSsl", "UQ+3Qu7v3cA"), ("libSceSharePlay", "+MCXJlWdi+s"), ("libSceSharePlay", "FzQS6DREDfk"),
+            ("libSceShare", "QNop2YAtIDE"), ("libSceErrorDialog", "M2ZF-ClLhgY"), ("libScePlayerInvitationDialog", "rKPTlHwGa4k"),
+            ("libSceNpManager", "e-ZuhGEoeC4"), ("libSceNpManager", "P6piso307SE"), ("libSceNpUniversalDataSystem", "lbPlT4+QVcE"),
+            ("libSceNetCtl", "0cBgduPRR+M"), ("libSceWebBrowserDialog", "FraP7debcdg"), ("libScePsml_mfsr2", "o+NM86gEwFE"),
+            ("libkernel", "Hc4CaR6JBL0"), ("libkernel", "B2n8aDorSH4"), ("libkernel", "PZQhiiLXRFs"), ("libkernel", "q2y-wDIVWZA"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
         }

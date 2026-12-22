@@ -169,6 +169,14 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
         }
     }
     unsafe { report_context(&mut line, g) };
+    // (The locals too: a checked read, so a trap in a frame at the stack's very top is safe.)
+    line.text(b"\n stack:");
+    let mut words = [0u64; 32];
+    let n = unsafe { crate::platform::sys::read_memory(g[crate::platform::sys::REG_RSP] as u64, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
+    for word in words.iter().take(n.max(0) as usize / 8) {
+        line.text(b" ");
+        line.hex(*word);
+    }
     line.text(b"\n");
     unsafe {
         line.write(libc::STDERR_FILENO);

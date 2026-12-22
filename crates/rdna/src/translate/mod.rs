@@ -728,10 +728,12 @@ pub const PT_REGIONS: u64 = 64;
 pub const PT_DIR: u64 = PT_FEEDBACK + 256;
 /// Guest memory a directory entry covers (log2).
 pub const PT_DIR_SHIFT: u32 = 21;
-/// The end of the guest addresses the directory covers (its size: 32 MiB). GTA VI maps its
+/// The end of the guest addresses the directory covers (its size: 34 MiB): that of all guest
+/// memory, which the runtime's table checks as it is compiled. GTA VI maps its
 /// streamed memory from 0x400_0000_0000 up: with an end of 1 << 40 no program could read it, each
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
-pub const PT_SPACE: u64 = 1 << 43;
+/// NBA 2K27 keeps its heaps in the fixed area of the Memory Manager, 8 to 8.5 TiB.
+pub const PT_SPACE: u64 = 0x880_0000_0000;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
@@ -12777,7 +12779,9 @@ pub(crate) mod tests {
 /// Unsupported instructions across a directory of raw programs (`CENSUS_DIR`, e.g. a shader
 /// store's `<codehash>.bin` files): `CENSUS_DIR=... cargo test --release -p rdna
 /// unsupported_census -- --ignored --nocapture`. The stage is guessed from the program
-/// (v_interp: pixel, exp: vertex, else compute) and every resource is a 2D float image.
+/// (v_interp: pixel, exp: vertex, else compute); a resource is of the kind its instructions use
+/// (images 2D float, buffers untyped). Programs that do not decode are counted by reason, and
+/// each reason names one of its files.
 #[cfg(test)]
 mod census {
     use super::*;
@@ -12785,12 +12789,25 @@ mod census {
     #[ignore]
     fn unsupported_census() {
         let dir = std::env::var("CENSUS_DIR").unwrap();
-        let mut counts: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        let mut counts: std::collections::BTreeMap<String, (u32, u32, String)> = Default::default();
+        let (mut programs, mut clean) = (0u32, 0u32);
         for ent in std::fs::read_dir(dir).unwrap() {
             let p = ent.unwrap().path();
             let bytes = std::fs::read(&p).unwrap();
             let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let Ok(code) = crate::decode_program(&words) else { continue };
+            let file = p.file_name().unwrap().to_string_lossy().into_owned();
+            // (One line per reason: the numbers in a message, mostly addresses, are left out.)
+            let reason = |e: &str| e.split_whitespace().filter(|w| !w.starts_with("0x")).collect::<Vec<_>>().join(" ").chars().take(90).collect::<String>();
+            programs += 1;
+            let code = match crate::decode_program(&words) {
+                Ok(c) => c,
+                Err(e) => {
+                    let c = counts.entry(format!("DECODE {}", reason(&e.0))).or_default();
+                    c.1 += 1;
+                    c.2 = file;
+                    continue;
+                }
+            };
             let has_exp = code.iter().any(|i| i.enc == Enc::Exp);
             let has_interp = code.iter().any(|i| i.enc == Enc::Vintrp);
             let mut spec = tests_spec();
@@ -12799,31 +12816,48 @@ mod census {
                 spec.ps_input_addr = 0x7f;
                 spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None, custom: false }).collect();
             }
-            let plan = crate::analysis::analyze(&code, 0, 0);
+            let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                    ResKind::Global => ResSpec::Global,
+                    ResKind::Sampler => ResSpec::Sampler,
+                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                })
+                .collect();
             let mut seen = BTreeSet::new();
             let r = std::panic::catch_unwind(|| translate(&code, &plan, &spec));
+            let mut note = |k: String, failed: bool| {
+                let c = counts.entry(k).or_default();
+                if failed { c.1 += 1 } else { c.0 += 1 }
+                c.2 = file.clone();
+            };
             match r {
                 Ok(Ok(out)) => {
+                    clean += !out.warnings.iter().any(|w| w.contains("unsupported ")) as u32;
                     for w in &out.warnings {
                         if let Some(i) = w.find("unsupported ") {
                             let n = w[i + 12..].split_whitespace().next().unwrap_or("").to_string();
                             if seen.insert(n.clone()) {
-                                counts.entry(n).or_default().0 += 1;
+                                note(n, false);
                             }
                         }
                     }
                 }
-                Ok(Err(e)) => counts.entry(format!("ERR {}", e.to_string().chars().take(60).collect::<String>())).or_default().1 += 1,
-                Err(_) => counts.entry("PANIC".into()).or_default().1 += 1,
+                Ok(Err(e)) => note(format!("ERR {}", reason(&e.to_string())), true),
+                Err(_) => note("PANIC".into(), true),
             }
         }
+        println!("CENSUS programs={programs} without unsupported instructions={clean}");
         for (k, v) in counts {
-            println!("CENSUS {k} programs={} failed={}", v.0, v.1);
+            println!("CENSUS {k} programs={} failed={} e.g. {}", v.0, v.1, v.2);
         }
     }
     fn tests_spec() -> Spec {
         let mut s = super::tests::cs_spec([64, 1, 1]);
-        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }; 64];
+        s.user_sgprs = 16;
         s
     }
 }
