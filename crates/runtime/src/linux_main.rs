@@ -347,7 +347,17 @@ fn run() -> Result<(), String> {
     platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
     game::set(game.source.clone());
     info!("game: {} {} {}", game.id, game.version, game.name.as_deref().unwrap_or("(no name in param.json)"));
+    // The title pack's settings (`env.defaults`), where the environment doesn't give them: before
+    // anything reads them (guest memory's placement reads `DS_SHARED_TAIL` at its first map).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for (k, v) in recomp::patches::env_defaults(&game.id) {
+        if std::env::var_os(&k).is_none() {
+            info!("{}: {k}={v} (title pack)", game.id);
+            unsafe { std::env::set_var(&k, &v) };
+        }
+    }
     game::set_profile(game.profile);
+    crate::startprogress::start();
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
     // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
     // archive five times as fast. `DS_ZAR_THREADS=1`: as before. A `.pkg` game's Kraken blocks

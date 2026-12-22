@@ -33,12 +33,21 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
         let batch = {
             let mut g = q.pending.lock();
             let mut idle = None;
+            #[cfg(gpu_metal)]
+            let mut idle_profile = None;
             let mut since: Option<std::time::Instant> = None;
             let b = loop {
                 if let Some(b) = g.pop_front() {
                     break b;
                 }
                 idle = idle.or_else(timeline::mark);
+                #[cfg(gpu_metal)]
+                if idle_profile.is_none() && crate::gpu::cpu_profile::active() {
+                    idle_profile = Some((
+                        crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Wait),
+                        std::time::Instant::now(),
+                    ));
+                }
                 if cp.holds_across() {
                     // (Recording past a run or a label wait with no title
                     // submission to go on with: what it holds waits too.)
@@ -51,6 +60,14 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
                     q.cv.wait(&mut g);
                 }
             };
+            #[cfg(gpu_metal)]
+            if let Some((profile, started)) = idle_profile {
+                let ns = started.elapsed().as_nanos() as u64;
+                drop(profile);
+                if crate::gpu::cpu_profile::active() {
+                    crate::gpu::cpu_profile::note_wait("idle: no title submission", ns);
+                }
+            }
             timeline::end(name, idle, || "idle: no title submission".into());
             b
         };

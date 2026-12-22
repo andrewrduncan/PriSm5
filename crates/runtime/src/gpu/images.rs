@@ -4650,6 +4650,16 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
+/// `Images::cmask_written_over` on: macOS by default, `DS_CMASK_REARM=1|0` chooses.
+fn cmask_rearm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_CMASK_REARM").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg!(target_os = "macos"),
+    })
+}
+
 /// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
 /// cannot recover from the faults mprotect-based tracking raises in AVX stores).
 pub(super) fn no_write_tracking() -> bool {
@@ -9949,6 +9959,9 @@ impl Images {
     /// `note_meta_writes`, `marked` those of `writes` whose shaders mark their stores (as for
     /// `note_overwrites_marked`): metadata only those reach keeps a watch of its page.
     fn note_meta_writes_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)]) {
+        for &(b, n) in writes {
+            self.cmask_written_over(b, n);
+        }
         if !self.loose_fills.is_empty() {
             // (A write's range is what its descriptor spans, often a whole transient heap: the
             // fill stands unless its memory says otherwise when used, as `merge_clear`'s kept.)
@@ -10171,6 +10184,7 @@ impl Images {
 
     /// `note_meta_fill`, leaving out the images in `skip`.
     fn note_meta_fill_but(&mut self, base: u64, len: u64, v: u32, skip: Option<&std::collections::HashSet<ImageKey>>) {
+        self.cmask_written_over(base, len);
         if plain_clear_code(v) {
             mark_filled(base);
         }
@@ -10262,6 +10276,30 @@ impl Images {
     /// clear codes again.
     pub fn cmask_cleared(&mut self, meta: u64) {
         self.cmask_expanded.remove(&meta);
+    }
+
+    /// GPU work wrote over [base, base+len) (a fill or a shader's stores): a CMASK there holds
+    /// what the title put there again, not our "every quad drawn", so the next draw to its target
+    /// marks it again (`cmask_to_expand`). Madden 27 zeroes its interface layer's CMASK with a
+    /// compute fill each frame, then reads it to find the tiles its draws touched: with the
+    /// marking done once, every later frame's layer read as empty and was never composited (the
+    /// EA intro movie, drawn there, never shown). (macOS by default; `DS_CMASK_REARM=1` elsewhere,
+    /// `=0` off.)
+    fn cmask_written_over(&mut self, base: u64, len: u64) {
+        if self.cmask_expanded.is_empty() || !cmask_rearm() {
+            return;
+        }
+        let end = base.saturating_add(len);
+        let before = self.cmask_expanded.len();
+        self.cmask_expanded.retain(|&m| !(m >= base && m < end));
+        if self.cmask_expanded.len() != before {
+            static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap();
+            if seen.len() < 32 && !seen.contains(&base) {
+                seen.push(base);
+                crate::info!("images: CMASK in {base:#x}+{len:#x} written over: marked drawn again at its next draw");
+            }
+        }
     }
 
     /// The colour target at `base` was fast-cleared to `words` by code 0 of its metadata `meta`;

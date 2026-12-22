@@ -452,7 +452,7 @@ impl Presenter {
 
     /// Shows `src` (already rendered on the queue): one frame, or none when no slot or drawable
     /// comes in time.
-    fn present(&mut self, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>) -> Result<bool, String> {
+    fn present(&mut self, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>, swap_rb: bool) -> Result<bool, String> {
         self.set_hdr(hdr);
         let (dw, dh) = self.track_size();
         let n = self.frame + 1;
@@ -486,7 +486,7 @@ impl Presenter {
                     }
                     let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(src.pixelFormat(), src.width(), src.height(), false) };
                     td.setStorageMode(MTLStorageMode::Private);
-                    td.setUsage(MTLTextureUsage::ShaderRead);
+                    td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
                     let c = d.dev.newTextureWithDescriptor(&td).ok_or("present: the frame's copy")?;
                     resident_add(c.as_ref());
                     super::backend::commit_residency();
@@ -509,6 +509,19 @@ impl Presenter {
             }
             None => src,
         };
+        // Red and blue from each other's channel (the display buffer's channel order): a
+        // swizzled view of what is drawn, after the copy above (a copy keeps no view's swizzle).
+        let swapped = if swap_rb {
+            let v = swapped_view(src);
+            if v.is_none() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("present: no swizzled view of the frame ({:?}): red and blue shown swapped", src.pixelFormat()));
+            }
+            v
+        } else {
+            None
+        };
+        let src: &ProtocolObject<dyn MTLTexture> = swapped.as_deref().unwrap_or(src);
         s.alloc.reset();
         s.cb.beginCommandBufferWithAllocator(&s.alloc);
         let rect = fit(src.width() as u32, src.height() as u32, dw.min(target.width() as u32), dh.min(target.height() as u32));
@@ -576,7 +589,7 @@ impl Presenter {
 }
 
 /// Presents `src` in `layer` (made the presenter's on first use).
-fn show(layer: *mut c_void, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>) {
+fn show(layer: *mut c_void, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>, swap_rb: bool) {
     autoreleasepool(|_| {
         let mut g = PRESENTER.lock().unwrap();
         if g.as_ref().is_some_and(|p| p.layer != layer as usize) {
@@ -592,7 +605,7 @@ fn show(layer: *mut c_void, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hd
                 }
             }
         }
-        match g.as_mut().unwrap().present(src, srgb, hdr, upload) {
+        match g.as_mut().unwrap().present(src, srgb, hdr, upload, swap_rb) {
             Ok(true) => STATS[PRESENTED].fetch_add(1, Ordering::Relaxed),
             Ok(false) => STATS[DROPPED].fetch_add(1, Ordering::Relaxed),
             Err(e) => {
@@ -631,22 +644,50 @@ fn reencode(format: Format) -> bool {
     is_srgb(format) && pixel_format(format).is_some()
 }
 
-/// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020.
-pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool) {
+/// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020; `swap_rb`:
+/// red and blue shown from each other's channel (the display buffer's channel order,
+/// `gpu::present::swapped_order`).
+pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool, swap_rb: bool) {
     let Some(layer) = target() else { return };
     // SAFETY: the core keeps the display buffer's image alive while it is shown.
     let Some(tex) = (unsafe { image_object(image) }) else {
         STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
         return;
     };
+
     let srgb = reencode(format);
     // Frame generation (`gpu::framegen`): the frame interpolated from the last one and this one
     // first, then this one half a real interval later.
     #[cfg(gpu_metal)]
     if !hdr && crate::gpu::framegen::enabled() {
-        crate::gpu::framegen::present(image, |t| show(layer, t, srgb, false, None));
+        crate::gpu::framegen::present(image, |t| show(layer, t, srgb, false, None, swap_rb));
     }
-    show(layer, tex, srgb, hdr, None);
+    show(layer, tex, srgb, hdr, None, swap_rb);
+}
+
+/// A view of `tex` with red and blue traded (kept per texture: one per display buffer).
+fn swapped_view(tex: &ProtocolObject<dyn MTLTexture>) -> Option<Mtl<dyn MTLTexture>> {
+    use objc2_foundation::NSRange;
+    use objc2_metal::{MTLTextureSwizzle as S, MTLTextureSwizzleChannels};
+    struct View(Mtl<dyn MTLTexture>);
+    // SAFETY: Metal textures may be used from any thread.
+    unsafe impl Send for View {}
+    static VIEWS: parking_lot::Mutex<Vec<(usize, View)>> = parking_lot::Mutex::new(Vec::new());
+    let key = tex as *const _ as *const () as usize;
+    let mut views = VIEWS.lock();
+    if let Some((_, v)) = views.iter().find(|(k, _)| *k == key) {
+        return Some(v.0.clone());
+    }
+    let sw = MTLTextureSwizzleChannels { red: S::Blue, green: S::Green, blue: S::Red, alpha: S::Alpha };
+    let v = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(tex.pixelFormat(), tex.textureType(), NSRange::new(0, 1), NSRange::new(0, 1), sw) }?;
+    resident_add(v.as_ref());
+    // (Display buffers are few; a texture gone and its address reused would find a stale view,
+    // so the list is bounded and the oldest dropped.)
+    if views.len() >= 16 {
+        views.remove(0);
+    }
+    views.push((key, View(v.clone())));
+    Some(v)
 }
 
 /// Shows RGBA8 `data` (`width`x`height`).
@@ -656,7 +697,7 @@ pub fn pixels(data: &[u8], width: u32, height: u32) {
         STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
         return;
     };
-    show(layer, &tex.clone(), false, false, Some(tex));
+    show(layer, &tex.clone(), false, false, Some(tex), false);
 }
 
 /// RGBA8 pixels as a shared texture.

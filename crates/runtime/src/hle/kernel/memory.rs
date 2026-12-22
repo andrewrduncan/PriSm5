@@ -21,6 +21,9 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
         if hint % PAGE != 0 || hint < mem::GUEST_BASE || hint + size > mem::TITLE_END {
             return Err(EINVAL);
         }
+        if let Some(a) = host_held_fixed(st, hint, size, align) {
+            return Ok(a);
+        }
         if flags & MAP_NO_OVERWRITE != 0 {
             let mut a = hint;
             while a < hint + size {
@@ -52,6 +55,28 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
     st.find_free(mem::SYSTEM_MAP_BASE, size, align, mem::SYSTEM_MAP_END)
         .or_else(|| st.find_free(mem::MMAP_BASE, size, align, mem::TITLE_END))
         .ok_or(ENOMEM)
+}
+
+/// `DS_FIXED_MOVE=1` (macOS, experiment): a fixed mapping over memory the host held at the
+/// start goes where there is room instead, and the title is given that address. A native
+/// Apple silicon process has the system's shared library cache at ~11.8-13.4 GiB and a kernel
+/// guard at 63-448 GiB; the PS5 C library maps its heap at a fixed 12 GiB (Astro Bot). Only
+/// right when the title takes the address it is given back.
+fn host_held_fixed(st: &MemState, hint: u64, size: u64, align: u64) -> Option<u64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !cfg!(target_os = "macos") || !*ON.get_or_init(|| std::env::var("DS_FIXED_MOVE").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.kind == VmaKind::Reserved && v.name == ::platform::guestmem::HOST_HOLE_NAME);
+    if !held {
+        return None;
+    }
+    let a = st.find_free(hint, size, align.max(2 << 20), mem::TITLE_END)?;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+        crate::info!("map: fixed {hint:#x}+{size:#x} lies in memory the host holds; placed at {a:#x} (`DS_FIXED_MOVE`)");
+    }
+    Some(a)
 }
 
 /// Whether [a, e) lies wholly in ranges the title reserved (and has not mapped since).

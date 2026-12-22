@@ -14,6 +14,20 @@ pub fn log_file(paths: &Paths, e: &Entry) -> PathBuf {
     paths.cache.join("os-logs").join(format!("{}.log", e.stem()))
 }
 
+/// Where the game tells how far its start has got (`PRISM5_PROGRESS`, the runtime's
+/// `startprogress`): `<fraction>\t<text>` (fraction -1: not known) or `ready`.
+pub fn progress_file(paths: &Paths, e: &Entry) -> PathBuf {
+    log_file(paths, e).with_extension("progress")
+}
+
+/// The game's start as its progress file has it: `None` once it is ready (or says nothing).
+pub fn read_progress(file: &std::path::Path) -> Option<(Option<f32>, String)> {
+    let s = std::fs::read_to_string(file).ok()?;
+    let (f, text) = s.trim_end().split_once('\t')?;
+    let f: f32 = f.parse().ok()?;
+    Some(((0.0..=1.0).contains(&f).then_some(f), text.to_string()))
+}
+
 /// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
 /// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
 /// Steam entry), where quitting ends it. `safe_mode`: one start in the game's safe mode (a window,
@@ -48,6 +62,9 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         // handed it over.)
         setup_core::cachemove::hand_over(&mut cmd, paths);
     }
+    let progress = progress_file(paths, e);
+    let _ = std::fs::remove_file(&progress);
+    cmd.env("PRISM5_PROGRESS", &progress);
     if cfg!(target_os = "macos") {
         cmd.env("ROSETTA_ADVERTISE_AVX", "1");
     }

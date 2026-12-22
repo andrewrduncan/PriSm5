@@ -149,6 +149,10 @@ pub(crate) struct Running {
     exit: Arc<Mutex<Option<i32>>>,
     title: String,
     log: PathBuf,
+    /// The game's start progress file (`launch::progress_file`).
+    progress: PathBuf,
+    /// When it was started (for the time shown while it starts).
+    began: std::time::Instant,
 }
 
 /// A game being converted into a `.zar` (`dsconfig::convert`) on a thread of its own, or one
@@ -454,7 +458,7 @@ impl App {
                 });
                 self.pad.pause(true);
                 let file = g.e.file.clone();
-                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e) });
+                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now() });
                 self.screen = Screen::Playing;
                 self.cfg.played(&file);
                 self.save_cfg();
@@ -871,7 +875,29 @@ impl App {
             let title = self.running.as_ref().map(|x| x.title.clone()).unwrap_or_default();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
             p.text(r.center() - vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, format!("Playing {title}"), FontId::proportional(52.0 * s), WHITE);
-            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
+            let start = self.running.as_ref().and_then(|x| crate::launch::read_progress(&x.progress).map(|p| (p, x.began.elapsed().as_secs())));
+            if let Some(((frac, text), secs)) = start {
+                // The game is starting: a bar (moving back and forth while the step's length
+                // isn't known), what it is doing and how long it has taken.
+                let w = 720.0 * s;
+                let bar = Rect::from_center_size(r.center() + vec2(0.0, 50.0 * s), vec2(w, 10.0 * s));
+                p.rect_filled(bar, 5.0 * s, Color32::from_white_alpha(40));
+                let fill = match frac {
+                    Some(f) => Rect::from_min_size(bar.min, vec2(w * f, bar.height())),
+                    None => {
+                        let t = ctx.input(|i| i.time) as f32;
+                        let x = (t * 0.8).fract();
+                        let x = if (t * 0.8) as i64 % 2 == 0 { x } else { 1.0 - x };
+                        Rect::from_min_size(bar.min + vec2((w - w * 0.25) * x, 0.0), vec2(w * 0.25, bar.height()))
+                    }
+                };
+                p.rect_filled(fill, 5.0 * s, WHITE);
+                let pct = frac.map_or(String::new(), |f| format!("  {:.0}%", f * 100.0));
+                p.text(bar.center_bottom() + vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, format!("{text}{pct}  ·  {secs} s"), FontId::proportional(24.0 * s), DIM);
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
+            }
             return;
         }
         if self.games.is_empty() {

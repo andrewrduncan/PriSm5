@@ -177,6 +177,21 @@ impl Asm {
         self.emit(w);
     }
 
+    /// The bound labels some `b`/`bl` cannot reach (±128 MiB).
+    pub fn out_of_reach(&self) -> Vec<Label> {
+        self.fixups
+            .iter()
+            .filter(|&&(at, l, f)| {
+                matches!(f, Fix::B26)
+                    && self.labels[l.0 as usize].is_some_and(|to| {
+                        let d = to as i64 - at as i64;
+                        d < -(1 << 25) || d >= 1 << 25
+                    })
+            })
+            .map(|x| x.1)
+            .collect()
+    }
+
     /// Resolves the branches to labels; every label used must be bound.
     pub fn finish(&mut self) -> Result<(), String> {
         for &(at, l, f) in &self.fixups {
@@ -861,6 +876,16 @@ impl Asm {
     pub fn uqsub_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
         self.v3(0x2e20_2c00, q, size, d, n, m);
     }
+    /// `crc32c{b,h,w,x}` (`size` 0-3): d = CRC-32C of n (the running value) and m's low
+    /// 8 << size bits; x86's `crc32` polynomial.
+    pub fn crc32c(&mut self, size: u32, d: u32, n: u32, m: u32) {
+        let sf = if size == 3 { 1u32 << 31 } else { 0 };
+        self.emit(sf | 0x1ac0_5000 | size << 10 | m << 16 | n << 5 | d);
+    }
+    /// `urhadd`: (n + m + 1) >> 1 per unsigned element, without overflow (x86 `pavgb`/`pavgw`).
+    pub fn urhadd_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x2e20_1400, q, size, d, n, m);
+    }
     /// `sshl`/`ushl`: shift each element by the signed count in m's element (negative: right).
     pub fn sshl_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
         self.v3(0x0e20_4400, q, size, d, n, m);
@@ -890,6 +915,11 @@ impl Asm {
     /// `uaddlp`: adjacent pairs added, widened (`size` the source's).
     pub fn uaddlp(&mut self, q: bool, size: u32, d: u32, n: u32) {
         self.v2(0x2e20_2800, q, size, d, n);
+    }
+    /// `fcvtn` to halves (to the low half, the rest zeroed; `q`: `fcvtn2`, the high half):
+    /// singles to half precision, rounded as FPCR says.
+    pub fn fcvtn_h(&mut self, q: bool, d: u32, n: u32) {
+        self.v2(0x0e21_6800, q, 0, d, n);
     }
     /// `fcvtl` from halves (`q`: `fcvtl2`): half precision to single.
     pub fn fcvtl_h(&mut self, q: bool, d: u32, n: u32) {
@@ -1739,6 +1769,20 @@ mod tests {
         a.nop();
         a.finish().unwrap();
         check(&a, "1:\nb.ne 2f\ncbz x3, 2f\ntbnz x4, #40, 2f\ntbz w5, #2, 1b\nb 1b\nbl 2f\nadr x6, 2f\n2:\nnop");
+    }
+
+    #[test]
+    fn out_of_reach() {
+        // A `b` reaches 2^25 - 1 words forward; the label one word further is out of reach.
+        for (gap, far) in [((1usize << 25) - 1, false), (1 << 25, true)] {
+            let mut a = Asm::new();
+            let to = a.label();
+            a.b(to);
+            a.code.resize(gap, 0);
+            a.bind(to);
+            assert_eq!(a.out_of_reach().len(), far as usize, "gap {gap}");
+            assert_eq!(a.finish().is_err(), far);
+        }
     }
 
     #[test]

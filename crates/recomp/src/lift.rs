@@ -548,7 +548,7 @@ impl<'a> Lifter<'a> {
             return r;
         }
         match i.mnemonic() {
-            M::Nop => Ok(()),
+            M::Nop | M::Endbr64 => Ok(()),
             // (Privileged: in user code, a fault.)
             M::Hlt => {
                 self.a.brk(crate::translate::BRK_GP);
@@ -564,7 +564,8 @@ impl<'a> Lifter<'a> {
                 }
                 Ok(())
             }
-            M::Mov => self.mov(i),
+            // (movnti: a store without caching hints, a plain store here.)
+            M::Mov | M::Movnti => self.mov(i),
             M::Movzx => self.movx(i, false),
             M::Movsx | M::Movsxd => self.movx(i, true),
             M::Lea => self.lea(i),
@@ -600,6 +601,7 @@ impl<'a> Lifter<'a> {
             M::Bswap => self.bswap(i),
             M::Andn => self.andn(i),
             M::Popcnt => self.popcnt(i),
+            M::Crc32 => self.crc32(i),
             M::Mulx => self.mulx(i),
             M::Bextr => self.bextr(i),
             M::Bzhi => self.bzhi(i),
@@ -1074,6 +1076,13 @@ impl<'a> Lifter<'a> {
             let saved = self.save_nzcv(flag::ARITH);
             self.a.cmp_imm(false, T1, 0);
             let c = if i.condition_code() == ConditionCode::p { Cond::Ne } else { Cond::Eq };
+            if d.bits == 16 {
+                // (Bits 16-63 kept, as the other conditions' 16-bit form does.)
+                self.a.csel(false, T1, s, d.host, c);
+                self.restore_nzcv(saved, flag::ARITH);
+                self.write_reg(d, T1);
+                return Ok(());
+            }
             self.a.csel(d.bits == 64, d.host, s, d.host, c);
             self.restore_nzcv(saved, flag::ARITH);
             return Ok(());
@@ -1676,7 +1685,9 @@ impl<'a> Lifter<'a> {
             self.a.csel(false, T2, T2, d.host, Cond::Ne);
             self.write_reg(d, T2);
         } else {
-            self.a.csel(x64, d.host, T2, d.host, Cond::Ne);
+            // (64-bit select for the 32-bit form too: a zero source leaves all 64 bits, as the
+            // console's processor does; a result is zero-extended, T2's upper half being 0.)
+            self.a.csel(true, d.host, T2, d.host, Cond::Ne);
         }
         self.restore_nzcv(saved, flag::CF | flag::SF | flag::OF);
         Ok(())
@@ -1755,6 +1766,18 @@ impl<'a> Lifter<'a> {
         self.a.fmov_from_v(false, T0, v);
         self.write_reg(d, T0);
         self.flags_zero_test(false, T0);
+        Ok(())
+    }
+
+    /// crc32: op0's low 32 bits folded with op1 (8-64 bits) by CRC-32C, zero-extended; no flags.
+    fn crc32(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("crc32".into()))?;
+        let size = match Self::op_bits(i, 1) { 8 => 0, 16 => 1, 32 => 2, _ => 3 };
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        let acc = self.read(i, 0, None, T2)?;
+        self.a.crc32c(size, T1, acc, s);
+        self.write_reg(d, T1);
         Ok(())
     }
 
@@ -2109,8 +2132,36 @@ impl<'a> Lifter<'a> {
             }
             M::Cmpxchg16b => unsupported(i, "cmpxchg16b"),
             M::Bts | M::Btr | M::Btc => {
+                let op = match i.mnemonic() {
+                    M::Bts => AtomicOp::Set,
+                    M::Btr => AtomicOp::Clr,
+                    _ => AtomicOp::Eor,
+                };
                 if i.op_kind(1) != OpKind::Immediate8 {
-                    return unsupported(i, "locked bt with a register index");
+                    // A register index: signed, it selects the operand-sized unit at
+                    // addr + (index >> log2 bits) * bytes, and the bit index & (bits - 1) there.
+                    let x = self.read(i, 1, None, T3)?;
+                    if bits == 32 {
+                        self.a.sxtw(T3, x);
+                    } else if bits == 16 {
+                        self.a.sbfx(true, T3, x, 0, 16);
+                    } else if x != T3 {
+                        self.a.mov(true, T3, x);
+                    }
+                    let lg = bits.trailing_zeros();
+                    self.a.asr_imm(true, T4, T3, lg);
+                    self.a.lsl_imm(true, T4, T4, lg - 3);
+                    self.a.add(true, T4, addr, T4);
+                    self.a.and_imm(true, T3, T3, (bits - 1) as u64);
+                    self.a.mov_imm(true, T1, 1);
+                    self.a.lslv(true, T1, T1, T3);
+                    self.a.ldopal(op, size, T1, T2, T4);
+                    if self.live(flag::CF) {
+                        self.a.lsrv(true, T2, T2, T3);
+                        self.a.and_imm(true, T2, T2, 1);
+                        self.set_cf_from(T2);
+                    }
+                    return Ok(());
                 }
                 let n = i.immediate(1) as u32 & (bits - 1);
                 self.a.mov_imm(true, T1, 1u64 << n);

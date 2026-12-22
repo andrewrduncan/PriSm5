@@ -191,6 +191,294 @@ struct BoundImages {
     stencil_views: Vec<hal::Image>,
 }
 
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StageCacheKey {
+    registers: (u64, u64),
+    generations: [u64; 3],
+    base_instance: Option<u16>,
+    mesh: bool,
+}
+
+#[cfg(gpu_metal)]
+#[derive(Default)]
+pub(super) struct DrawStageCache {
+    last_key: Option<StageCacheKey>,
+    prepared: Option<(StageCacheKey, Prepared, Option<shaders::DrawPayload>)>,
+    pub(super) images: DrawImageCache,
+}
+
+#[cfg(gpu_metal)]
+static CACHE_PREP: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+#[cfg(gpu_metal)]
+static CACHE_IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(gpu_metal)]
+static VSHARP_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(gpu_metal)]
+pub(in crate::gpu) fn reset_draw_cache_stats() {
+    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES).chain(&VSHARP_BINDINGS).chain(CENSUS.iter().flatten()) {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(in crate::gpu) fn draw_cache_line() -> String {
+    let [[vs, vs_hits], [ps, ps_hits]] = CACHE_PREP.each_ref().map(|a| a.each_ref().map(|v| v.load(Ordering::Relaxed)));
+    let [images, image_hits] = CACHE_IMAGES.each_ref().map(|v| v.load(Ordering::Relaxed));
+    let mut line = String::new();
+    if vs + ps != 0 {
+        line = format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}, sampled bindings {image_hits}/{images}\n");
+    }
+    let [vsharp, gpu] = VSHARP_BINDINGS.each_ref().map(|v| v.load(Ordering::Relaxed));
+    if vsharp != 0 {
+        use std::fmt::Write;
+        let _ = writeln!(line, "    Metal V# bindings (gpu-gfx profile window): GPU {gpu}/{vsharp}");
+    }
+    if census_on() {
+        use std::fmt::Write;
+        let _ = write!(line, "    Metal per-draw census (changed/compared)");
+        for (name, counters) in ["user dwords", "data-only scalar dwords", "other scalar dwords", "V# descriptors", "T# descriptors", "samplers", "stages with different reads or words"].into_iter().zip(&CENSUS) {
+            let [n, changed] = counters.each_ref().map(|v| v.load(Ordering::Relaxed));
+            let _ = write!(line, ", {name} {changed}/{n}");
+        }
+        line.push('\n');
+    }
+    line
+}
+
+#[cfg(gpu_metal)]
+static CENSUS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+
+#[cfg(gpu_metal)]
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_PERDRAW_CENSUS").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+fn census_stage(p: &Prepared, previous: &mut Option<Prepared>) {
+    let old = previous.replace(p.clone());
+    let Some(old) = old.filter(|old| old.addr == p.addr && std::sync::Arc::ptr_eq(&old.tr, &p.tr)) else { return };
+    let note = |kind: usize, changed: bool| {
+        CENSUS[kind][0].fetch_add(1, Ordering::Relaxed);
+        if changed {
+            CENSUS[kind][1].fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    for (a, b) in p.user.iter().zip(old.user.iter()).take(p.tr.spec.user_sgprs as usize) {
+        note(0, a != b);
+    }
+    // Compare scalar results by their upload slots so moving a ring allocation
+    // does not itself count as a change in the data read from it.
+    let mut slot = rdna::translate::SGPR_DATA_USER as usize;
+    for (load, &data) in p.tr.plan.loads.iter().zip(&p.tr.plan.load_data) {
+        let end = slot + load.dwords as usize;
+        for (a, b) in p.sgpr_data[slot..end].iter().zip(&old.sgpr_data[slot..end]) {
+            note(if data { 1 } else { 2 }, a != b);
+        }
+        slot = end;
+    }
+    for (a, b) in p.resources.iter().zip(&old.resources) {
+        match (a, b) {
+            (Resolved::Buffer(a), Resolved::Buffer(b)) => note(3, a != b),
+            (Resolved::Image(a), Resolved::Image(b)) => note(4, a != b),
+            (Resolved::Sampler(a), Resolved::Sampler(b)) => note(5, a != b),
+            _ => {}
+        }
+    }
+    note(6, p.words != old.words || p.reads != old.reads);
+}
+
+#[cfg(gpu_metal)]
+impl Exec {
+    /// Specialize only buffers for which the ordinary Metal binding would
+    /// already read the complete guest range in place.
+    fn resolve_draw_vsharp(&self, p: &mut Prepared) {
+        let spec = &p.tr.spec;
+        if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || spec.write_marks
+            || p.tr.out.guest_reads || !p.unread.is_empty() || !self.resident.is_empty()
+            || super::super::fe2::on() || super::super::resident::enabled()
+            || super::super::tune::homes() || super::super::homes::any()
+            || super::super::tune::race_checks() || !hal::caps().device_addresses
+            || p.tr.vsharp_candidates == 0 || super::snap_prog(p.code_hash)
+        {
+            return;
+        }
+        let mut mask = 0;
+        for (i, resolved) in p.resources.iter().take(64).enumerate() {
+            if p.tr.vsharp_candidates & (1 << i) == 0 {
+                continue;
+            }
+            let Resolved::Buffer(v) = resolved else { continue };
+            if v.add_tid || v.base & 15 != 0 || v.raw[2] != v.num_records || shaders::count_in_doubt(v)
+            {
+                continue;
+            }
+            let Some(size) = v.byte_size() else { continue };
+            if size <= super::CPU_SNAP_BYTES.max(super::super::tune::pre_max())
+                || size & 15 != 0 || size > u32::MAX as u64
+                || v.base < rdna::translate::PT_BASE || v.base + size > rdna::translate::PT_END
+            {
+                continue;
+            }
+            // Whole import: vector loads crossing a guest page boundary
+            // must still land in the same contiguous Metal buffer.
+            if super::span(v.base, size).is_some() {
+                mask |= 1 << i;
+            }
+        }
+        if mask != 0 && super::super::pagetable::address() != 0 {
+            shaders::use_vsharp_translation(p, mask);
+        }
+    }
+}
+
+#[cfg(gpu_metal)]
+impl DrawStageCache {
+    fn prepare(
+        &mut self, key: StageCacheKey, cp: &Cp, kind: shaders::StageKind,
+        ahead: Option<std::sync::Arc<crate::gpu::ahead::Slot>>,
+        prepare: impl FnOnce(&shaders::DrawStageRegs<'_>) -> Result<Prepared, String>,
+        fallback: impl FnOnce(&Cp) -> Result<Prepared, String>,
+    ) -> Result<Prepared, String> {
+        let profile = crate::gpu::cpu_profile::active();
+        if profile {
+            CACHE_PREP[kind as usize][0].fetch_add(1, Ordering::Relaxed);
+        }
+        let repeated = self.last_key.replace(key) == Some(key);
+        let perdraw = shaders::gpu_perdraw();
+        let user = || {
+            let base = shaders::draw_user_base(kind);
+            let words: [u32; 32] = std::array::from_fn(|i| cp.reg(Space::Sh, base + i as u32));
+            shaders::UserData::new(&words)
+        };
+        if let Some(p) = self.prepared.as_ref().and_then(|(old, p, payload)| {
+            if *old != key || p.map_gen != crate::mem::MAP_GEN.load(Ordering::Acquire) || !shaders::depth_views_hold(p) {
+                return None;
+            }
+            if let Some(payload) = payload {
+                return payload.refresh(p, user());
+            }
+            ((!perdraw || p.user == user()) && shaders::draw_words_unchanged(p)).then(|| p.clone())
+        }) {
+            if profile {
+                CACHE_PREP[kind as usize][1].fetch_add(1, Ordering::Relaxed);
+            }
+            for r in &p.resources {
+                if let Resolved::Image(t) = r {
+                    crate::gpu::lodstats::note(&t.raw);
+                }
+            }
+            return Ok(p);
+        }
+        self.prepared = None;
+        self.images.clear();
+        // Most changing states only occur once. Let the second occurrence prove
+        // that its full register dependency is covered before keeping it.
+        let regs = shaders::DrawStageRegs::new(cp, kind);
+
+        let p = match ahead.and_then(|s| crate::gpu::ahead::take(&s, cp, true))
+            .filter(|p| kind != shaders::StageKind::Vertex || key.mesh || !p.tr.spec.ngg_mesh)
+        {
+            Some(p) => p,
+            None if repeated => prepare(&regs)?,
+            None => return fallback(cp),
+        };
+        if !regs.missed.get() && p.unread.is_empty() && p.tr.spec.probe.is_none() && !shaders::lod_rotated(&p)
+            && !p.resources.iter().any(|r| matches!(r, Resolved::ImageTable(_)))
+            && shaders::cacheable_draw_program(&p)
+            && shaders::draw_cache_gens(if kind == shaders::StageKind::Vertex { p.addr } else { shaders::ngg_addr(cp) }) == Some(key.generations)
+        {
+            let payload = perdraw.then(|| shaders::DrawPayload::new(&p)).flatten();
+            self.prepared = Some((key, p.clone(), payload));
+        }
+        Ok(p)
+    }
+
+    fn matches(&self, p: &Prepared) -> bool {
+        if shaders::gpu_perdraw() && !p.tr.out.bindings.iter().any(|b| matches!(b.kind,
+            BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+        )) {
+            return false;
+        }
+        self.prepared.as_ref().is_some_and(|(_, cached, _)| same_draw_resources(&cached.found, p))
+    }
+
+    fn clear(&mut self) {
+        self.last_key = None;
+        self.prepared = None;
+        self.images.clear();
+    }
+}
+
+/// Refreshing scalar snapshots can replace the read record while keeping
+/// the same translation and resource descriptors.
+#[cfg(gpu_metal)]
+fn same_draw_resources(cached: &std::sync::Arc<shaders::Found>, p: &Prepared) -> bool {
+    std::sync::Arc::ptr_eq(cached, &p.found) ||
+        shaders::gpu_perdraw() && std::sync::Arc::ptr_eq(&cached.tr, &p.tr) && cached.resources == p.resources
+}
+
+/// Only sampled bindings from the existing view memo qualify. Its frame and
+/// generations also bound the lifetime of the handles copied here.
+#[cfg(gpu_metal)]
+#[derive(Default)]
+pub(super) struct DrawImageCache {
+    key: Option<([u64; 6], std::sync::Arc<shaders::Found>)>,
+    bound: BoundImages,
+}
+
+#[cfg(gpu_metal)]
+impl DrawImageCache {
+    fn clear(&mut self) {
+        self.key = None;
+    }
+
+    pub(super) fn generations(gens: [u64; 3]) -> [u64; 6] {
+        [
+            gens[0], gens[1], gens[2],
+            images::GPU_IMAGES_GEN.load(Ordering::Acquire),
+            crate::gpu::track::RESET_GEN.load(Ordering::Acquire),
+            crate::mem::MAP_GEN.load(Ordering::Acquire),
+        ]
+    }
+
+    pub(super) fn reuse(&self, gens: [u64; 6], p: &Prepared, bound: &mut Bound) -> bool {
+        let hit = self.key.as_ref().is_some_and(|(old, found)| *old == gens && same_draw_resources(found, p));
+        if crate::gpu::cpu_profile::active() {
+            CACHE_IMAGES[0].fetch_add(1, Ordering::Relaxed);
+            if hit {
+                CACHE_IMAGES[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if hit {
+            self.bound.bind_into(bound);
+        }
+        hit
+    }
+
+    pub(super) fn remember(&mut self, gens: [u64; 6], p: &Prepared, bound: &Bound) {
+        // No per-draw image arrays, storage or special views from the slow path.
+        self.key = Some((gens, p.found.clone()));
+        self.bound.imgs.clear();
+        self.bound.imgs.extend_from_slice(&bound.imgs);
+        self.bound.images.clear();
+        self.bound.images.extend_from_slice(&bound.images);
+        self.bound.stencil_views.clear();
+        self.bound.stencil_views.extend_from_slice(&bound.stencil_views);
+    }
+}
+
+impl BoundImages {
+    fn bind_into(&self, bound: &mut Bound) {
+        bound.imgs.extend_from_slice(&self.imgs);
+        bound.img_arrays.extend_from_slice(&self.img_arrays);
+        bound.images.extend_from_slice(&self.images);
+        bound.stencil_views.extend_from_slice(&self.stencil_views);
+    }
+}
+
 /// Candidates between additions of an executor's counts to the shared ones.
 const DELTA_FLUSH: u64 = 1024;
 
@@ -219,11 +507,7 @@ impl DrawDelta {
 
     /// Stage `k`'s images and samplers into `b` (`bind_stage`).
     pub(super) fn bind_into(&self, k: usize, b: &mut Bound) {
-        let s = &self.bind[k];
-        b.imgs.extend_from_slice(&s.imgs);
-        b.img_arrays.extend_from_slice(&s.img_arrays);
-        b.images.extend_from_slice(&s.images);
-        b.stencil_views.extend_from_slice(&s.stencil_views);
+        self.bind[k].bind_into(b);
     }
 
     /// Whether `b` binds stage `k`'s images and samplers (`tune buffer_delta 2`).
@@ -633,7 +917,11 @@ fn draw_log_ps() -> Option<u64> {
 /// of the title draws a billion vertices, and such a draw, its count read from stale data, held
 /// the GPU until the device was lost (2026-11-23, a failing 16 GB first session: 1,056,800,768 x
 /// 1,029 at a level load).
-const ABSURD_DRAW: u64 = 1 << 30;
+///
+/// macOS: 2^28. Metal's GPU watchdog ends a command buffer after seconds, and the device with it:
+/// Madden 27's first quick-play frame draws 4 x 236,903,763 tile quads, its tile counter seeded
+/// once from a word an earlier pass had written (the title zeroes it after each use).
+const ABSURD_DRAW: u64 = if cfg!(target_os = "macos") { 1 << 28 } else { 1 << 30 };
 pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `draw` outcome when the vertex stage needs the start instance on the CPU
@@ -709,6 +997,19 @@ fn compare_op(f: u32) -> hal::CompareOp {
         6 => hal::CompareOp::GreaterOrEqual,
         _ => hal::CompareOp::Always,
     }
+}
+
+fn cb_draws_watch() -> Option<u64> {
+    static W: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_CB_DRAWS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+}
+
+/// Draws skipped for a stencil test that never passes and nothing else they store.
+pub static NEVER_STENCIL_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+fn never_stencil_kept() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("DS_NEVER_STENCIL").is_ok_and(|v| v == "keep"))
 }
 
 /// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
@@ -3379,11 +3680,35 @@ impl Exec {
         let memo = super::super::tune::prep_memo();
         let memo = memo != 0 && super::super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
         let memo_extra = base_slot.map_or(0, |s| s as u64 + 1) | (batched as u64) << 32;
-        let mut vs = match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
-            Some(p) => p,
-            None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
-            None => prep_vs(cp)?,
+        #[cfg(gpu_metal)]
+        let stage_keys = cp.draw_stage_keys().filter(|_| {
+            !batched && !memo && !fg_composite && !super::super::fe2::on()
+                && (!shaders::gpu_perdraw() || base_slot.is_none())
+                && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
+        }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {
+            [
+                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw },
+                StageCacheKey { registers: keys[1], generations, base_instance: None, mesh: false },
+            ]
+        });
+        let prepare_vs = |pre_vs: Option<std::sync::Arc<crate::gpu::ahead::Slot>>| match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
+            Some(p) => Ok(p),
+            None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp)),
+            None => prep_vs(cp),
         };
+        #[cfg(gpu_metal)]
+        let mut vs = match stage_keys {
+            Some(keys) => self.draw_stage_cache[0].prepare(keys[0], cp, shaders::StageKind::Vertex, pre_vs, |regs| {
+                let prepare = || match base_slot {
+                    Some(slot) => shaders::with_base_instance(slot, || shaders::prepare_ngg(regs)),
+                    None => shaders::prepare_ngg(regs),
+                };
+                if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
+            }, prep_vs)?,
+            None => prepare_vs(pre_vs)?,
+        };
+        #[cfg(not(gpu_metal))]
+        let mut vs = prepare_vs(pre_vs)?;
         // (One prepared ahead does not know the draw.)
         if vs.tr.spec.ngg_mesh && !mesh_draw {
             vs = prep_vs(cp)?;
@@ -3400,6 +3725,8 @@ impl Exec {
         // pixel program registers (`Cp::ps_epoch`) and tunables is this draw's too. (`tune
         // buffer_delta` 2: prepared anyway and compared.)
         let tune_gen = super::super::tune::generation();
+        #[cfg(gpu_metal)]
+        let cache_ps = stage_keys.map(|keys| keys[1]);
         let taken = if ps_addr != 0 && !batched && !memo {
             self.empty_ps.as_ref().filter(|(e, g, p)| *e == self.ps_epoch && *g == tune_gen && p.addr == ps_addr).map(|(_, _, p)| p.clone())
         } else {
@@ -3409,6 +3736,10 @@ impl Exec {
         let ps_taken = taken.is_some();
         let mut ps = if ps_addr != 0 {
             match taken {
+                #[cfg(gpu_metal)]
+                None if cache_ps.is_some() => Some(self.draw_stage_cache[1].prepare(
+                    cache_ps.unwrap(), cp, shaders::StageKind::Pixel, pre_ps, |regs| shaders::prepare_ps(regs), |cp| shaders::prepare_ps(cp),
+                )?),
                 Some(p) => {
                     if super::laps() {
                         EMPTY_PS[0].fetch_add(1, Ordering::Relaxed);
@@ -3559,6 +3890,10 @@ impl Exec {
             } else if !super::read_early(read_from, &vs) && !ps.as_ref().is_some_and(|p| super::read_early(read_from, p)) {
                 break;
             }
+            #[cfg(gpu_metal)]
+            if stage_keys.is_some() {
+                self.draw_stage_cache.iter_mut().for_each(DrawStageCache::clear);
+            }
             read_from = super::done_seq();
             vs = prep_vs(cp)?;
             ps = match ps_addr {
@@ -3582,6 +3917,18 @@ impl Exec {
             };
         }
         lap.mark(2);
+        #[cfg(gpu_metal)]
+        if census_on() && crate::gpu::cpu_profile::active() {
+            thread_local! {
+                static LAST: std::cell::RefCell<[Option<Prepared>; 2]> = const { std::cell::RefCell::new([None, None]) };
+            }
+            LAST.with_borrow_mut(|last| {
+                census_stage(&vs, &mut last[0]);
+                if let Some(p) = &ps {
+                    census_stage(p, &mut last[1]);
+                }
+            });
+        }
         // (`DS_ITEM_CENSUS=1`: the draw's content for the lookup in the frame before.)
         if super::super::itemcensus::on() {
             super::super::itemcensus::note(pass_key(cp), &vs, ps.as_ref(), a.index.map(|i| i.0), a.count);
@@ -3654,6 +4001,13 @@ impl Exec {
         }
         if let Some((lo, hi)) = view_census_range() {
             note_view_census(cp, lo, hi, &vs, ps.as_ref());
+        }
+        #[cfg(gpu_metal)]
+        if shaders::gpu_vsharp() && !batched {
+            self.resolve_draw_vsharp(&mut vs);
+            if let Some(p) = &mut ps {
+                self.resolve_draw_vsharp(p);
+            }
         }
         let t_prep = since(t0);
         // Buffer-delta draws (`tune buffer_delta`, RENDERER.md): a draw right
@@ -3815,6 +4169,17 @@ impl Exec {
                             self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
                             continue;
                         }
+                        // Diagnosis (`DS_CB_DRAWS=<hex base>`): each program pair drawing to
+                        // that colour target, once, with its draw's size.
+                        if let Some(w) = cb_draws_watch().filter(|&w| w == s.base) {
+                            static SEEN: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+                            let key = (vs.addr, ps.as_ref().map_or(0, |p| p.addr));
+                            let mut g = SEEN.lock();
+                            if g.len() < 400 && !g.contains(&key) {
+                                g.push(key);
+                                crate::info!("cb draws {w:#x}: vs {:#x} ps {:#x} count {} instances {} depth_ctl {:#x}", key.0, key.1, a.count, a.instances, reg(0x28800));
+                            }
+                        }
                         colors[i as usize] = Some(t);
                         color_metas[i as usize] = (s.meta, s.clear);
                         if s.cmask {
@@ -3890,6 +4255,24 @@ impl Exec {
                 }
                 lap.mark(6);
                 let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.as_ref().is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
+                // A stencil test that never passes, on both faces, with nothing it stores: the
+                // draw has no effect (`DS_NEVER_STENCIL=keep`: drawn as before, for A/B).
+                // Madden 27's interface draws its masks' shapes so (stencil_ctl 0x3003, write
+                // mask 0) between the ones that write them.
+                // (Metal only for now: Vulkan keeps drawing them, unchanged.)
+                let never = cfg!(gpu_metal)
+                    && s_test
+                    && dctl & (7 << 8) == 0
+                    && (dctl & (1 << 7) == 0 || dctl & (7 << 20) == 0)
+                    && !s_write
+                    && !clear_z
+                    && !clear_s
+                    && !mem_writes
+                    && !never_stencil_kept();
+                if never {
+                    NEVER_STENCIL_SKIPS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
                 if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
                     #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: no writable attachments", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
@@ -4201,6 +4584,24 @@ impl Exec {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
+            #[cfg(gpu_metal)]
+            if crate::gpu::cpu_profile::active() {
+                let count = p.resources.iter().filter(|r| matches!(r, Resolved::Buffer(_))).count();
+                VSHARP_BINDINGS[0].fetch_add(count as u64, Ordering::Relaxed);
+                if shaders::gpu_vsharp() && !p.tr.spec.addresses {
+                    VSHARP_BINDINGS[1].fetch_add(p.tr.spec.gpu_res.count_ones() as u64, Ordering::Relaxed);
+                }
+            }
+            #[cfg(gpu_metal)]
+            let mut b = if stage_keys.is_some() && self.draw_stage_cache[k].matches(p) {
+                let mut cache = std::mem::take(&mut self.draw_stage_cache[k].images);
+                let result = self.bind_stage_cached(p, false, Some(&mut cache));
+                self.draw_stage_cache[k].images = cache;
+                result?
+            } else {
+                self.bind_stage(p, false)?
+            };
+            #[cfg(not(gpu_metal))]
             let mut b = self.bind_stage(p, false)?;
             notes[k] = self.bind_note.take();
             if draw_traces() {

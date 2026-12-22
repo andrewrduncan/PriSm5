@@ -27,11 +27,36 @@ pub fn active() -> bool {
 
 /// Shows `image` (`format`, `width`x`height`, in the layout shaders use), the display buffer at
 /// guest `buffer`; `hdr`: PQ-encoded BT.2020.
-pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64) {
+/// `swap_rb`: the display buffer holds red where the image's format has blue ([`swapped_order`]).
+pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64, swap_rb: bool) {
     #[cfg(gpu_vulkan)]
-    super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
+    {
+        // (Not applied by the Vulkan presenter yet: `swapped_order` is only asked on Metal.)
+        let _ = swap_rb;
+        super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
+    }
     #[cfg(gpu_metal)]
-    super::present_metal::image(image, format, width, height, hdr, buffer);
+    super::present_metal::image(image, format, width, height, hdr, buffer, swap_rb);
+}
+
+/// The format holding the image's bits in the display buffer's channel order, where that differs
+/// from the image's own: the display shows red from the high bits (`red_high`, the registered
+/// pixel format's ARGB) while the image's format has it in the low ones, or the other way round.
+/// Madden 27 registers ARGB 10-bit buffers and writes them through BGRA-ordered T#s of
+/// A2B10G10R10 (memory's blue in the low bits): shown as the image's own format, red and blue
+/// traded places on the whole frame.
+pub fn swapped_order(format: hal::Format, red_high: Option<bool>) -> Option<hal::Format> {
+    use hal::Format as F;
+    let (image_red_high, other) = match format {
+        F::R8G8B8A8_UNORM => (false, F::B8G8R8A8_UNORM),
+        F::R8G8B8A8_SRGB => (false, F::B8G8R8A8_SRGB),
+        F::A2B10G10R10_UNORM_PACK32 => (false, F::A2R10G10B10_UNORM_PACK32),
+        F::B8G8R8A8_UNORM => (true, F::R8G8B8A8_UNORM),
+        F::B8G8R8A8_SRGB => (true, F::R8G8B8A8_SRGB),
+        F::A2R10G10B10_UNORM_PACK32 => (true, F::A2B10G10R10_UNORM_PACK32),
+        _ => return None,
+    };
+    (red_high? != image_red_high).then_some(other)
 }
 
 /// Shows 8-bit `data` (`width`x`height`; BGRA).
@@ -45,7 +70,7 @@ pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
 /// Resolves a guest display buffer in the backend, retaining the existing image-selection
 /// diagnostics and black fallback. Query the guest registration at the same points as before:
 /// the buffer's size before image lookup (or before the fallback), HDR only for a rendered image.
-pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool) {
+pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool, red_high: impl FnOnce() -> Option<bool>) {
     if !ready() {
         return;
     }
@@ -72,7 +97,10 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
                 let all = super::images::with(|im| im.at_base_report(buffer));
                 crate::info!("present: buffer {buffer:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}");
             }
-            self::image(image, format, width, height, hdr(), buffer);
+            // (The display's channel order: on Metal for now; the Vulkan presenter keeps the
+            // image's.)
+            let swap = cfg!(gpu_metal) && swapped_order(format, red_high()).is_some();
+            self::image(image, format, width, height, hdr(), buffer, swap);
             return;
         }
     }
@@ -105,13 +133,16 @@ impl DisplayReadback {
     }
 }
 
-pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
+pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>, red_high: Option<bool>) -> Result<DisplayReadback, String> {
     if !ready() || !super::exec::enabled() {
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
     }
     super::images::with(|im| {
         let (image, format, width, height) = im.rendered_at(buffer, registered_size()).ok_or("nothing was rendered to the buffer")?;
         let raw = im.read_back(image, format, width, height)?;
+        // (Converted as the display shows it: the image's bits in the display's channel order,
+        // as presented, `guest_buffer`.)
+        let format = if cfg!(gpu_metal) { swapped_order(format, red_high).unwrap_or(format) } else { format };
         Ok(DisplayReadback { raw, format, width, height })
     })
 }
