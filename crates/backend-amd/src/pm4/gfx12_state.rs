@@ -730,6 +730,19 @@ fn prepare_fixed(
     if bringup {
         state.set(0x28654, &[r(0x28714) & 15]); // deliver the actual MRT0 export format
         state.set(0x2865c, &[r(0x286cc), r(0x286d0)]);
+        state.set(0x28644, &[r(0x286d4) & 0x7fff]);
+        state.set(0x28658, &[r(0x286e0) & 0x0113_1111]);
+        // Cull, winding and interpolation controls retain their bit positions.
+        // Offset coefficients and the guest KEEP_TOGETHER hint stay excluded.
+        state.set(0x2881c, &[r(0x28814) & 0x00f9_07ff]);
+        let num_interp = (r(0x286d8) & 63).min(32);
+        state.set(0xb0c4, &[num_interp << 11]);
+        for input in 0..num_interp {
+            // OFFSET, default, flat and FP16 fields agree across the chips.
+            // GFX10 CYL_WRAP must not become a reserved or GFX12-only bit.
+            let control = r(0x28644 + input * 4) & 0x03fe_073f;
+            state.set(0x28664 + input * 4, &[control]);
+        }
         state.set(0x30908, &[r(0x30908)]);
     }
     Ok(PreallocatedDraw { state, target, count, depth_only, bringup })
@@ -968,6 +981,7 @@ pub(crate) struct BringupBindings {
     pub instances: u32,
     pub index: Option<(u64, u32, u32)>,
     pub indirect: Option<BringupIndirect>,
+    pub param_exports: u32,
 }
 
 pub(crate) struct BringupIndirect {
@@ -1025,7 +1039,13 @@ impl BringupIndirect {
 }
 
 impl BringupBindings {
-    fn bind_colours(&self, state: &mut State) {
+    fn bind(&self, state: &mut State) {
+        // GFX12 combines the pixel NUM_INTERP and the primitive shader's
+        // VS_EXPORT_COUNT here. A one-interpolant fixture is not a draw ABI.
+        let interpolants = state.regs[&0xb0c4];
+        let exports = self.param_exports.min(32);
+        let no_export = u32::from(exports == 0) << 10;
+        state.set(0xb0c4, &[interpolants | no_export | exports.saturating_sub(1)]);
         let mut writable = 0;
         for (slot, target) in self.colours.iter().enumerate() {
             let slot = slot as u32;
@@ -1120,7 +1140,7 @@ fn encode_preallocated_piece_with_depth(
             depth.bind(&mut state)?;
         }
         if let Some(bindings) = bringup {
-            bindings.bind_colours(&mut state);
+            bindings.bind(&mut state);
         }
         preamble_gfx12_with_rings(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va, rings);
         ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
@@ -1231,13 +1251,15 @@ mod tests {
 
     #[test]
     fn bringup_masks_quarantined_slot_and_emits_indexed_instances() {
-        let guest = [(0x28714, 0x44), (0x28238, 0xff), (0x2823c, 0xff)];
+        let guest = [(0x28714, 0x44), (0x28238, 0xff), (0x2823c, 0xff),
+            (0x286d8, 2), (0x28644, 0), (0x28648, 1), (0x28814, 0x0108_0248),
+            (0x286d4, 1), (0x286e0, 0x0100_0000)];
         let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
         let template = prepare_bringup_draw(&guest, target, 6).unwrap();
         let bindings = BringupBindings {
             colours: [None, Some(target), None, None, None, None, None, None],
             target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
-            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None,
+            instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None, param_exports: 2,
         };
         let ctx = PreallocatedPieceContext {
             code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,
@@ -1246,9 +1268,15 @@ mod tests {
         let es = Program { va: ctx.code_va, rsrc1: 0, rsrc2: 24, user: vec![0; 12] };
         let ps = Program { va: ctx.code_va + 256, rsrc1: 0, rsrc2: 8, user: vec![0; 4] };
         let mut state = template.bind(target, &es, &ps, 64, 64).unwrap();
-        bindings.bind_colours(&mut state);
+        bindings.bind(&mut state);
         assert_eq!(state.regs[&0x28850], 0xf0);
         assert_eq!(state.regs[&0x28854], 0xff);
+        assert_eq!(state.regs[&0xb0c4], 0x1001);
+        assert_eq!(state.regs[&0x28664], 0);
+        assert_eq!(state.regs[&0x28668], 1);
+        assert_eq!(state.regs[&0x2881c], 0x0008_0248);
+        assert_eq!(state.regs[&0x28644], 1);
+        assert_eq!(state.regs[&0x28658], 0x0100_0000);
         assert_eq!(state.regs[&0x28c60], 0);
         assert_eq!(state.regs[&0x28c84], (target.va >> 8) as u32);
         assert_eq!(state.regs[&0x28c94] & (3 << 26), 0);
