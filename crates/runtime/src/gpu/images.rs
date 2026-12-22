@@ -2454,38 +2454,81 @@ pub fn hdr10_to_srgb8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
         F::A2R10G10B10_UNORM_PACK32 => true,
         _ => return None,
     };
+    Some(raw.chunks_exact(4).flat_map(|p| {
+        let [r, g, b] = hdr10_linear::<false>(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), bgr);
+        [display_srgb(r), display_srgb(g), display_srgb(b), 255]
+    }).collect())
+}
+
+fn display_srgb(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (e * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn hdr10_linear<const FAST: bool>(v: u32, bgr: bool) -> [f32; 3] {
     // 10-bit code -> linear relative to reference white (ST 2084 EOTF).
-    let lut: Vec<f32> = (0..1024)
-        .map(|c| {
+    static PQ: std::sync::LazyLock<[f32; 1024]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|c| {
             let (m1, m2, c1, c2, c3) = (0.159_301_76f64, 78.843_75, 0.835_937_5, 18.851_562_5, 18.687_5);
             let e = (c as f64 / 1023.0).powf(1.0 / m2);
             let nits = 10000.0 * ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1);
             (nits / 203.0) as f32
         })
-        .collect();
-    let srgb = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
-        let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-        (e * 255.0 + 0.5) as u8
+    });
+    let lut = &*PQ;
+    let (lo, g, hi) = (lut[(v & 0x3FF) as usize], lut[((v >> 10) & 0x3FF) as usize], lut[((v >> 20) & 0x3FF) as usize]);
+    let (r, b) = if bgr { (hi, lo) } else { (lo, hi) };
+    // BT.2020 -> BT.709 (linear).
+    let r7 = 1.660_5 * r - 0.587_6 * g - 0.072_8 * b;
+    let g7 = -0.124_6 * r + 1.132_9 * g - 0.008_3 * b;
+    let b7 = -0.018_2 * r - 0.100_6 * g + 1.118_7 * b;
+    // (As is to KNEE, then towards 1.0.)
+    const KNEE: f32 = 0.7;
+    let m = r7.max(g7).max(b7);
+    let scale = |m: f32| (KNEE + (1.0 - KNEE) * (1.0 - (-(m - KNEE) / (2.0 * (1.0 - KNEE))).exp())) / m;
+    let k = if m <= KNEE {
+        1.0
+    } else if !FAST {
+        scale(m)
+    } else {
+        // Beyond 8 units above the knee, the curve differs from white by < 5e-7.
+        static SCALE: std::sync::OnceLock<[f32; 8193]> = std::sync::OnceLock::new();
+        let table = SCALE.get_or_init(|| std::array::from_fn(|i| scale(KNEE + i as f32 / 1024.0)));
+        let index = ((m - KNEE) * 1024.0 + 0.5) as usize;
+        if index < table.len() { table[index] } else { m.recip() }
     };
-    Some(
-        raw.chunks_exact(4)
-            .flat_map(|p| {
-                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                let (lo, g, hi) = (lut[(v & 0x3FF) as usize], lut[((v >> 10) & 0x3FF) as usize], lut[((v >> 20) & 0x3FF) as usize]);
-                let (r, b) = if bgr { (hi, lo) } else { (lo, hi) };
-                // BT.2020 -> BT.709 (linear).
-                let r7 = 1.660_5 * r - 0.587_6 * g - 0.072_8 * b;
-                let g7 = -0.124_6 * r + 1.132_9 * g - 0.008_3 * b;
-                let b7 = -0.018_2 * r - 0.100_6 * g + 1.118_7 * b;
-                // (As is to KNEE, then towards 1.0.)
-                const KNEE: f32 = 0.7;
-                let m = r7.max(g7).max(b7);
-                let k = if m > KNEE { (KNEE + (1.0 - KNEE) * (1.0 - (-(m - KNEE) / (2.0 * (1.0 - KNEE))).exp())) / m } else { 1.0 };
-                [srgb(r7 * k), srgb(g7 * k), srgb(b7 * k), 255]
-            })
-            .collect(),
-    )
+    [r7 * k, g7 * k, b7 * k]
+}
+
+/// Convert native R10G10B10A2 scanout in place. A nearest table entry costs
+/// at most 0.21 of an 8-bit step at sRGB's steepest slope (12.92).
+#[cfg(target_os = "linux")]
+pub(crate) fn hdr10_scanout_bgra(bytes: &mut [u8]) {
+    static SRGB: std::sync::LazyLock<[u8; 8193]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| display_srgb(i as f32 / 8192.0))
+    });
+    let lut = &*SRGB;
+    let encode = |x: f32| lut[(x.clamp(0.0, 1.0) * 8192.0 + 0.5) as usize];
+    let convert = |chunk: &mut [u8]| {
+        for p in chunk.chunks_exact_mut(4) {
+            let [r, g, b] = hdr10_linear::<true>(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), false);
+            p.copy_from_slice(&[encode(b), encode(g), encode(r), 255]);
+        }
+    };
+    if bytes.len() < 1024 * 1024 {
+        return convert(bytes);
+    }
+    // Split at pixel boundaries. The presenting thread handles the first quarter.
+    std::thread::scope(|scope| {
+        let quarter = bytes.len().div_ceil(16) * 4;
+        let (first, rest) = bytes.split_at_mut(quarter);
+        for chunk in rest.chunks_mut(quarter) {
+            scope.spawn(move || convert(chunk));
+        }
+        convert(first);
+    });
 }
 
 /// Converts tightly packed texels to RGBA8 (screenshots, dumps).

@@ -21,13 +21,14 @@ struct Host;
 
 fn display_upload_bgra(mut rgba: Vec<u8>, packed: bool, hdr: bool) -> Vec<u8> {
     if hdr {
-        rgba = crate::gpu::images::hdr10_to_srgb8(crate::gpu::hal::Format::A2B10G10R10_UNORM_PACK32, &rgba)
-            .expect("R10G10B10A2 supports HDR readback");
+        crate::gpu::images::hdr10_scanout_bgra(&mut rgba);
+        return rgba;
     } else if packed {
         for p in rgba.chunks_exact_mut(4) {
             let word = u32::from_le_bytes(p.try_into().unwrap());
-            p.copy_from_slice(&[(word >> 2) as u8, (word >> 12) as u8, (word >> 22) as u8, 255]);
+            p.copy_from_slice(&[(word >> 22) as u8, (word >> 12) as u8, (word >> 2) as u8, 255]);
         }
+        return rgba;
     }
     for p in rgba.chunks_exact_mut(4) {
         p.swap(0, 2);
@@ -369,7 +370,13 @@ impl NativeHost for Host {
         });
         match pixels {
             Some(p) if crate::gpu::present::ready() => {
-                crate::gpu::present::pixels(display_upload_bgra(p, packed, hdr), ow, oh);
+                let start = std::time::Instant::now();
+                let pixels = display_upload_bgra(p, packed, hdr);
+                static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 30 == 0 {
+                    crate::info!("native scanout {ow}x{oh} HDR={hdr} conversion {} us", start.elapsed().as_micros());
+                }
+                crate::gpu::present::pixels(pixels, ow, oh);
             }
             Some(_) => {}
             None => {
@@ -516,4 +523,16 @@ fn backend_amd_mapped(b: &NativeBackend, start: u64, size: u64, sec: crate::sect
         crate::sections::Sec::Anon => gpu_backend::Backing::Anonymous,
     };
     b.map_existing(start, size, backing, off);
+}
+
+#[test]
+fn native_scanout_bgra_matches_hdr_screenshot() {
+    let raw: Vec<_> = (0..262147u32).flat_map(|i| i.wrapping_mul(0x9e37_79b9).to_le_bytes()).collect();
+    let rgba = crate::gpu::images::hdr10_to_srgb8(crate::gpu::hal::Format::A2B10G10R10_UNORM_PACK32, &raw).unwrap();
+    let bgra = display_upload_bgra(raw, true, true);
+    assert_eq!(bgra.len(), rgba.len());
+    for (a, b) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        assert!(a[0].abs_diff(b[2]) <= 1 && a[1].abs_diff(b[1]) <= 1 && a[2].abs_diff(b[0]) <= 1);
+        assert_eq!(a[3], 255);
+    }
 }
