@@ -28,14 +28,20 @@ pub mod cb {
     pub const RESERVED_DW: u64 = 0x30;
 }
 
+/// Eight bytes at a dword boundary: one access where the host allows it, valid for a buffer that
+/// is not aligned to 8.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Qword(u64);
+
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const u64) }
+    unsafe { std::ptr::read_volatile(a as *const Qword).0 }
 }
 unsafe fn rd32(a: u64) -> u32 {
     unsafe { std::ptr::read_volatile(a as *const u32) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(a as *mut Qword, Qword(v)) }
 }
 
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
@@ -47,13 +53,11 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
-    if buf % 8 != 0 {
-        // (Atomic accesses need it on every host; a CommandBuffer holds pointers.)
-        crate::error!("agc: command buffer {buf:#x} is not aligned to 8 bytes");
-        return 0;
-    }
     unsafe {
-        let cursor = std::sync::atomic::AtomicU64::from_ptr((buf + cb::CURSOR_UP) as *mut u64);
+        // (An atomic access needs 8-byte alignment on every host. A CommandBuffer holds pointers and
+        // has it; one that does not is moved in two steps, as one thread at a time needs no more.)
+        let at = buf + cb::CURSOR_UP;
+        let cursor = (at % 8 == 0).then(|| std::sync::atomic::AtomicU64::from_ptr(at as *mut u64));
         let avail = |b: u64| -> u64 {
             let up = rd64(b + cb::CURSOR_UP) as i64;
             let down = rd64(b + cb::CURSOR_DOWN) as i64;
@@ -64,9 +68,17 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         let mut asked = 0;
         loop {
             // (Read before the room is: a cursor moved since fails the exchange.)
-            let p = cursor.load(Ordering::Acquire);
+            let p = cursor.map_or_else(|| rd64(at), |c| c.load(Ordering::Acquire));
             if (n as u64) <= avail(buf) {
-                if cursor.compare_exchange(p, p + n as u64 * 4, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                let next = p + n as u64 * 4;
+                let moved = match cursor {
+                    Some(c) => c.compare_exchange(p, next, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
+                    None => {
+                        wr64(at, next);
+                        true
+                    }
+                };
+                if moved {
                     nearly_full(buf);
                     return p;
                 }
@@ -840,6 +852,21 @@ mod create_tests {
     }
 
     /// Threads that append to one command buffer get places of their own, one after another.
+    #[test]
+    fn a_misaligned_command_buffer_still_takes_packets() {
+        let mut room = [0u32; 16];
+        let base = room.as_mut_ptr() as u64;
+        let mut bytes = [0u64; 9];
+        let b = bytes.as_mut_ptr() as u64 + 4;
+        let put = |at: u64, v: u64| unsafe { ((b + at) as *mut u64).write_unaligned(v) };
+        put(cb::BOTTOM, base);
+        put(cb::TOP, base + 64);
+        put(cb::CURSOR_UP, base);
+        put(cb::CURSOR_DOWN, base + 64);
+        assert_eq!((alloc_dw(b, 3), alloc_dw(b, 5)), (base, base + 12));
+        assert_eq!(alloc_dw(b, 9), 0);
+    }
+
     #[test]
     fn threads_appending_to_one_buffer_share_no_place() {
         const THREADS: u64 = 8;
