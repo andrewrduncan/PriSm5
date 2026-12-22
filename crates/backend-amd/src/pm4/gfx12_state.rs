@@ -1225,6 +1225,24 @@ mod tests {
     }
 
     #[test]
+    fn minimum_primitive_and_pixel_allocations_reach_both_register_maps() {
+        let target = ColorTarget { va: 0x4000_0000, width: 64, height: 64, layout: ColorLayout::Linear };
+        let template = prepare_bringup_draw(&[], target, 3).unwrap();
+        for n in [0, 1] {
+            let rsrc1 = crate::pm4::vgpr_blocks(n, 64);
+            let es = Program { va: 0x10000, rsrc1, rsrc2: 0, user: vec![] };
+            let ps = Program { va: 0x10100, rsrc1, rsrc2: 0, user: vec![] };
+            let mut gfx11 = State::default();
+            gfx11.overlay(&es, &ps, &[None; 8]);
+            let gfx12 = template.bind(target, &es, &ps, 32, 16).unwrap();
+            for state in [gfx11, gfx12] {
+                assert_eq!(state.regs[&0xb228] & 63, 0);
+                assert_eq!(state.regs[&0xb028] & 63, 0);
+            }
+        }
+    }
+
+    #[test]
     fn bringup_translates_out_of_class_state_without_enabling_fdcc() {
         let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
         guest.retain(|&(addr, _)| addr != 0x28714);

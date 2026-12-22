@@ -7,6 +7,12 @@ pub mod gfx12_state;
 pub mod reemit;
 pub mod regmap;
 
+/// RSRC1.VGPRS is the block count minus one on both GFX11 and GFX12.
+/// A null export can use no VGPRs. It still needs the minimum allocation.
+pub(crate) fn vgpr_blocks(vgprs: u32, wave: u8) -> u32 {
+    vgprs.saturating_sub(1) / if wave == 32 { 8 } else { 4 }
+}
+
 pub const fn pkt3(op: u32, count: u32) -> u32 {
     (3 << 30) | ((count & 0x3fff) << 16) | (op << 8)
 }
@@ -391,7 +397,7 @@ s_endpgm
             for n in 0..20 {
                 let base = data.va + n * 2048;
                 ib.dispatch(&Dispatch {
-                    code_va: code.va, rsrc1: ((program.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
+                    code_va: code.va, rsrc1: vgpr_blocks(program.vgprs, 64) | (0xc0 << 12) | (1 << 25),
                     rsrc2, rsrc3: 0, tmpring: 0, initiator: 1, groups: [8, 1, 1], threads: [64, 1, 1],
                     user: vec![base as u32, (base >> 32) as u32],
                 });
