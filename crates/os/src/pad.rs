@@ -95,8 +95,9 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                         None
                     }
                     Event::GamepadButtonDown { button, .. } => match button {
-                        Button::DPadLeft => Some(Action::Left),
-                        Button::DPadRight => Some(Action::Right),
+                        // (L1 and R1 step through the games as Left and Right do.)
+                        Button::DPadLeft | Button::LeftShoulder => Some(Action::Left),
+                        Button::DPadRight | Button::RightShoulder => Some(Action::Right),
                         Button::DPadUp => Some(Action::Up),
                         Button::DPadDown => Some(Action::Down),
                         Button::South => Some(Action::Accept),
@@ -105,7 +106,10 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                         Button::Start => Some(Action::Menu),
                         _ => None,
                     },
-                    Event::GamepadButtonUp { button: Button::DPadLeft | Button::DPadRight | Button::DPadUp | Button::DPadDown, .. } => {
+                    Event::GamepadButtonUp {
+                        button: Button::DPadLeft | Button::DPadRight | Button::DPadUp | Button::DPadDown | Button::LeftShoulder | Button::RightShoulder,
+                        ..
+                    } => {
                         held = None;
                         None
                     }

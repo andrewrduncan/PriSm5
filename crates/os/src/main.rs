@@ -122,10 +122,14 @@ fn main() -> std::process::ExitCode {
         }
     }
     let mut vp = eframe::egui::ViewportBuilder::default().with_title(TITLE).with_app_id("prism5-os").with_min_inner_size([640.0, 360.0]);
-    // (The window's own icon; macOS takes the app bundle's.)
-    if cfg!(not(target_os = "macos"))
-        && let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/prism5-icon.png"))
-    {
+    // The icon. In PriSm5.app (macOS) the bundle's: an empty icon tells eframe to leave it, where
+    // without one eframe puts its own logo in the Dock and the app switcher. Elsewhere, and a
+    // build run outside a bundle, PriSm5's.
+    let in_bundle = cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if in_bundle {
+        vp = vp.with_icon(std::sync::Arc::new(eframe::egui::IconData::default()));
+    } else if let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/prism5-icon.png")) {
         vp = vp.with_icon(i);
     }
     vp = match (windowed || shot.is_some(), size) {
