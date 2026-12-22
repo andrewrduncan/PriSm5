@@ -12,7 +12,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", dir.display());
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let p = f.path();
-            if p.extension().is_some_and(|x| x == "patches") {
+            if p.extension().is_some_and(|x| x == "patches" || x == "defaults") {
                 files.push(p);
             }
         }
