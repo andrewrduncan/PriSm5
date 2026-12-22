@@ -210,6 +210,28 @@ fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 
+/// The first resolved input of a stage that is not wholly live in the VM: a wave reading unmapped
+/// memory may never end, and the queue then waits for it for good. Null descriptors read nothing;
+/// of an image only the first page is checked (its views may be read through a host copy).
+fn dead_input(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], scalar: &[(u64, u64)],
+    live: impl Fn(u64, u64) -> bool) -> Option<(&'static str, u64, u64)> {
+    if let Some((va, len)) = super::outside_vm(scalar, &live) {
+        return Some(("scalar load", va, len));
+    }
+    resources.iter().zip(descriptors).find_map(|(resource, words)| {
+        let words = words.as_deref()?;
+        let (what, va, len) = match (resource.kind, words) {
+            (ResKind::Buffer, &[lo, hi, records, _]) => {
+                let stride = u64::from((hi >> 16) & 0x3fff).max(1);
+                ("V#", u64::from(lo) | u64::from(hi & 0xffff) << 32, stride * u64::from(records))
+            }
+            (ResKind::Image, words) if words.len() == 8 => ("T#", rdna::reenc::tsharp_base(words.try_into().unwrap()), 4096),
+            _ => return None,
+        };
+        (va != 0 && len != 0 && !live(va, len)).then_some((what, va, len))
+    })
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
@@ -864,6 +886,13 @@ s_endpgm
         lap("plan");
         let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads, &user, code_base, &mut None)?;
         lap("descriptors");
+        if host == NativeGfx::Gfx12 {
+            // (Before the access checks: those stop at the first input they cannot describe.)
+            let live = |va, len| self.queues.vm().gpu_live(va, len);
+            if let Some((what, va, len)) = dead_input(resources, &descriptors, scalar_reads.as_deref().unwrap_or(&[]), live) {
+                return Err(format!("GFX12 draw input is outside the live GPU VM (hang guard): {stage:?} {what} {va:#x}+{len:#x}, code {code_base:#x}"));
+            }
+        }
         let gfx12_access_checked = gfx12_access.is_some();
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
@@ -1576,5 +1605,21 @@ mod stage_plan_tests {
         assert_eq!(plain.scalar_loads.as_ref().map(Vec::len), Some(0));
         assert!(plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, S(6), 0, true, false)).register_offset);
         assert!(plan(|a| a.mubuf("buffer_store_dword", 1, 0, 0, I(0), 0, true, false)).pixel_writes_memory);
+    }
+
+    #[test]
+    fn a_draw_reading_unmapped_memory_is_refused() {
+        use rdna::asm::Src::I;
+        let plan = plan(|a| a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false));
+        let live = |va: u64, len: u64| va >= 0x10_0000 && va + len <= 0x20_0000;
+        let check = |words: [u32; 4], scalar: &[(u64, u64)]| dead_input(&plan.resources, &[Some(words.to_vec())], scalar, live);
+        assert_eq!(check([0x10_0000, 16 << 16, 0x1000, 0], &[]), None);
+        // Unmapped, and mapped only in part.
+        assert_eq!(check([0x30_0000, 16 << 16, 4, 0], &[]), Some(("V#", 0x30_0000, 64)));
+        assert_eq!(check([0x1f_fff0, 16 << 16, 2, 0], &[]), Some(("V#", 0x1f_fff0, 32)));
+        // Null descriptors read nothing.
+        assert_eq!(check([0; 4], &[]), None);
+        assert_eq!(check([0x30_0000, 16 << 16, 0, 0], &[]), None);
+        assert_eq!(check([0; 4], &[(0x30_0000, 16)]), Some(("scalar load", 0x30_0000, 16)));
     }
 }
