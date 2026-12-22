@@ -3,6 +3,7 @@
 pub mod attachments;
 mod gfx11;
 pub mod metadata;
+mod readback;
 mod residency;
 mod detile;
 pub use residency::NativeImagePool;

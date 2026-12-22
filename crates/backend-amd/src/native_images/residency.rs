@@ -11,6 +11,8 @@ use std::{
 /// Allocates standalone image shadows against a GTT budget and retains their
 /// BOs until all submitted users complete. The engine owns one pool per VM.
 pub struct NativeImagePool {
+    // Hold back one window even if a large surface exhausts the pool.
+    readback: Option<(std::sync::Mutex<Option<super::readback::Readback>>, Allocation)>,
     device: Arc<Device>,
     converter: std::sync::OnceLock<Option<std::sync::Mutex<super::detile::Converter>>>,
     retile: std::sync::Mutex<Retile>,
@@ -103,10 +105,18 @@ pub(super) fn shadow_buffer(device: &Arc<Device>, plan: &LinearImagePlan) -> Res
 
 impl NativeImagePool {
     pub fn new(device: Arc<Device>, limit: u64) -> Self {
+        let budget = Arc::new(Budget { limit, used: AtomicU64::new(0) });
+        let readback = if device.info.has_dedicated_vram
+            && std::env::var("DS_NATIVE_SHADOW_VRAM").as_deref() != Ok("0")
+            && limit >= 2 * super::readback::WINDOW
+        {
+            budget.reserve(super::readback::WINDOW).map(|charge| (Default::default(), charge))
+        } else { None };
         Self {
+            readback,
             converter: Default::default(),
             retile: Default::default(),
-            device, budget: Arc::new(Budget { limit, used: AtomicU64::new(0) }),
+            device, budget,
             in_flight: HashMap::new(),
         }
     }
@@ -211,6 +221,23 @@ impl NativeImagePool {
         Some(Ok(publish(guest, tiled)))
     }
 
+    /// GPU retile declined a VRAM shadow. Copy the linear source without
+    /// exposing guest memory to DMA. On refusal the CPU can still use the
+    /// original image: nothing has touched the guest or its private copy.
+    pub(crate) fn readback_retile(&self, image: &NativeImage, guest: &mut [u8], for_cpu: bool) -> Option<Result<(), String>> {
+        if !image.vram { return None; }
+        let (slot, _) = self.readback.as_ref()?;
+        let mut slot = slot.lock().ok()?;
+        if slot.is_none() {
+            *slot = Some(super::readback::Readback::new(&self.device).ok()?);
+        }
+        let start = std::time::Instant::now();
+        let linear = slot.as_mut()?.copy(&image.buffer, image.plan.size()).ok()?;
+        crate::engine::time("shadow: GPU readback to GTT", start.elapsed());
+        if !for_cpu { image.trace_movie_plane(linear); }
+        Some(image.plan.copy_back_in(linear, guest, !for_cpu).map_err(str::to_owned))
+    }
+
     /// Record a successful submission while the caller still owns its image.
     pub fn mark_submitted(&mut self, image: &Arc<NativeImage>, ticket: Ticket) {
         let entry = self.in_flight.entry(image.buffer.va).or_insert_with(|| (image.clone(), TicketSet::EMPTY));
@@ -261,6 +288,30 @@ mod placement_tests {
             assert_eq!(conversion_min(Some("0"), dedicated), 0);
             assert_eq!(conversion_min(Some("64"), dedicated), 64 << 10);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an AMD render node"]
+    fn gpu_readback_retiles_with_no_room_for_full_staging() {
+        use super::super::readback::WINDOW;
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let mut pool = NativeImagePool::new(dev.clone(), WINDOW);
+        pool.readback = Some((Default::default(), pool.budget.reserve(WINDOW).unwrap()));
+        let words = [0x0400_0000, 56 << 20 | 3 << 30, 511 | 1023 << 14, 9 << 28 | 9 << 20 | 0xfac, 0, 0, 0, 0];
+        let p = LinearImagePlan::new(dev.info.gfx.unwrap(), GuestTexture::decode(words), Some(4)).unwrap();
+        let bytes = (p.guest_range().end - p.guest_range().start) as usize;
+        let guest: Vec<_> = (0..bytes).map(|i| (i ^ (i >> 13)) as u8).collect();
+        let mut image = p.upload(&dev, &guest).unwrap();
+        // Exercise the VRAM routing decision on integrated devices too.
+        image.vram = true;
+        let mut out = vec![0xaf; bytes];
+        assert!(pool.try_retile(&image, &mut out, false, |_, _| ()).is_none());
+        for for_cpu in [true, false] {
+            out.fill(0xaf);
+            pool.readback_retile(&image, &mut out, for_cpu).unwrap().unwrap();
+            assert!(out == guest);
+        }
+        assert_eq!(pool.used(), WINDOW);
     }
 
     #[test]

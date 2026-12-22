@@ -146,7 +146,7 @@ impl Converter {
         }
         Ok(Self {
             reverse,
-            queue: Queue::new(dev, QueueId(if reverse { 13 } else { 15 }), Engine::Compute { ring: 0 })?,
+            queue: Queue::new(dev, QueueId(if reverse { 12 } else { 15 }), Engine::Compute { ring: 0 })?,
             tables: GpuBuf::new(dev, TABLE_BYTES + 8, false, false)?,
             code, vgprs,
         })
