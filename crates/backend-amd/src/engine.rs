@@ -1009,6 +1009,7 @@ impl NativeBackend {
         let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
         draw::refuse_node_rendered();
+        depth::refuse_node_depth();
         SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
         let mut previous_acquire = None;
         let fold = standalone && stream::enabled();

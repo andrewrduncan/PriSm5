@@ -29,6 +29,7 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
+
     /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
     static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
@@ -463,6 +464,7 @@ fn node_written_ranges(from: usize) -> Vec<std::ops::Range<u64>> {
 /// latest writer of a surface).
 pub(super) fn refuse_node_writes(from: usize) {
     super::draw::refuse_node_rendered();
+    super::depth::refuse_node_depth();
     PENDING.with(|p| demote_writers(p.borrow_mut().iter_mut().map(|k| match k {
         Keep::Image(_, written) => Some(written),
         Keep::Table(_) => None,
@@ -496,11 +498,16 @@ fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut
 /// is newest), then the dirty shadow. Within a list, its last writer (program order).
 /// Running lists are ordered only on one queue (MEM 07:20): different writers in lists of
 /// different queues are ambiguous too.
-fn latest_writer<T, Q: PartialEq>(pending: Vec<Arc<T>>, retiring: Vec<(Q, Vec<Arc<T>>)>, dirty: Option<Arc<T>>) -> Option<Arc<T>> {
-    // (A list's keeps are in its program order, nodes accepted one by one: its last writer
-    // is its latest, CODEX 07:33.)
-    let one = |images: Vec<Arc<T>>| -> Option<Option<Arc<T>>> { images.last().cloned().map(Some) };
-    if let Some(found) = one(pending) {
+fn latest_writer<T, Q: PartialEq>(pending: Vec<Vec<Arc<T>>>, retiring: Vec<(Q, Vec<Arc<T>>)>, dirty: Option<Arc<T>>) -> Option<Arc<T>> {
+    // (Different writers within one list have no proved order between them (descriptor
+    // order is not program order, MEM 07:44; barriers between nodes not proved kept, R2
+    // 07:45): ambiguous.)
+    let one = |images: Vec<Arc<T>>| -> Option<Option<Arc<T>>> {
+        let mut images = images.into_iter();
+        let first = images.next()?;
+        Some(images.all(|i| Arc::ptr_eq(&i, &first)).then_some(first))
+    };
+    if let Some(found) = pending.into_iter().rev().find_map(one) {
         return found;
     }
     let lists: Vec<(Q, Vec<Arc<T>>)> = retiring.into_iter().filter(|(_, images)| !images.is_empty()).collect();
@@ -661,11 +668,9 @@ mod spans_tests {
         super::demote_writers(pending.iter_mut().map(|(_, w)| Some(w)), node_b);
         assert_eq!(pending.len(), 2, "B is still kept alive");
         let writers: Vec<_> = pending.iter().filter(|(_, w)| *w).map(|(i, _)| i.clone()).collect();
-        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(writers, vec![], None).unwrap(), &a));
-        // An accepted B is the latest writer (program order within the list).
-        let accepted = vec![a.clone(), b.clone()];
-        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(accepted, vec![], None).unwrap(), &b));
-        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![b.clone()], vec![(0, vec![a])], None).unwrap(), &b));
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![writers], vec![], None).unwrap(), &a));
+        // An accepted B beside A in one list: ambiguous, so no shadow is taken.
+        assert!(super::latest_writer::<_, u8>(vec![vec![a.clone(), b.clone()]], vec![], None).is_none());
     }
 
     #[test]
@@ -691,13 +696,13 @@ mod spans_tests {
         assert!(super::latest_writer::<i32, u8>(vec![], vec![], None).is_none(), "no fallback");
         assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![], vec![], Some(c.clone())).unwrap(), &c));
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (0, vec![b.clone()])], Some(c.clone())).unwrap(), &b));
-        assert!(Arc::ptr_eq(&super::latest_writer(vec![a.clone(), a.clone()], vec![(0u8, vec![b.clone()])], Some(c.clone())).unwrap(), &a));
-        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![a.clone(), b.clone()], vec![], Some(c.clone())).unwrap(), &b), "program order");
-        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (0, vec![a.clone(), c.clone()])], Some(c.clone())).unwrap(), &c), "newest list, last writer");
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![vec![a.clone(), a.clone()]], vec![(0u8, vec![b.clone()])], Some(c.clone())).unwrap(), &a));
+        // Two writers in this list: ambiguous (MEM 07:44, R2 07:45).
+        assert!(super::latest_writer::<_, u8>(vec![vec![a.clone(), b.clone()]], vec![], Some(c.clone())).is_none(), "one list, two writers");
+        assert!(super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (0, vec![a.clone(), c.clone()])], Some(c.clone())).is_none(), "a running list has no node order");
         // MEM 07:20: lists on different queues are not ordered by their order here.
         assert!(super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (1, vec![b.clone()])], None).is_none(), "two queues");
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (1, vec![b.clone()])], None).unwrap(), &b), "one writer");
-        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(1u8, vec![a.clone()]), (0, vec![]), (1, vec![b.clone()])], Some(c)).unwrap(), &b));
     }
 
     #[test]
@@ -1352,6 +1357,7 @@ impl NativeBackend {
         }
         // (Private colour targets the node rendered: newer than the guest's bytes from here.)
         self.commit_node_rendered();
+        self.commit_node_depth();
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
@@ -1515,7 +1521,9 @@ impl NativeBackend {
             Keep::Image(image, true) if at(image) => Some(image.clone()),
             _ => None,
         }).collect::<Vec<_>>();
-        let pending = PENDING.with(|p| written(&p.borrow()));
+        // (This list's writers as one group: R2 07:45, program order between its nodes holds
+        // only with every guest barrier between them kept, not proved yet.)
+        let pending: Vec<Vec<Arc<NativeImage>>> = vec![PENDING.with(|p| written(&p.borrow()))];
         let t = self.table.lock().unwrap();
         let retiring: Vec<(sync::QueueId, Vec<Arc<NativeImage>>)> = t.retiring.iter().map(|(ticket, keeps)| (ticket.queue, written(keeps))).collect();
         latest_writer(pending, retiring, t.dirty.get(&base).cloned())
