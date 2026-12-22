@@ -2382,13 +2382,13 @@ enum BatchAction {
     MarkNow,
 }
 
-fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored: impl FnOnce() -> bool) -> BatchAction {
+fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored: impl FnOnce(usize) -> bool) -> BatchAction {
     use std::sync::atomic::Ordering;
-    for slot in slots {
+    for (index, slot) in slots.iter().enumerate() {
         match slot.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
             // Only the winner inspects the store. A failed worker keeps
             // its slot so another streak cannot override its refusal.
-            Ok(_) => return if prefer_stored() { BatchAction::MarkNow } else { BatchAction::Queue },
+            Ok(_) => return if prefer_stored(index + 1) { BatchAction::MarkNow } else { BatchAction::Queue },
             Err(existing) if existing == addr => return BatchAction::AlreadyPending,
             Err(_) => {}
         }
@@ -2400,10 +2400,10 @@ fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored:
 #[test]
 fn pending_or_refused_batch_does_not_probe_the_store_again() {
     let slots = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-    assert_eq!(claim_batch(&slots, 1, || false), BatchAction::Queue);
-    assert_eq!(claim_batch(&slots, 1, || panic!("duplicate probe")), BatchAction::AlreadyPending);
-    assert_eq!(claim_batch(&slots, 2, || true), BatchAction::MarkNow);
-    assert_eq!(claim_batch(&slots, 3, || panic!("full table")), BatchAction::MarkNow);
+    assert_eq!(claim_batch(&slots, 1, |used| { assert_eq!(used, 1); false }), BatchAction::Queue);
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("duplicate probe")), BatchAction::AlreadyPending);
+    assert_eq!(claim_batch(&slots, 2, |used| { assert_eq!(used, slots.len()); true }), BatchAction::MarkNow);
+    assert_eq!(claim_batch(&slots, 3, |_| panic!("full table")), BatchAction::MarkNow);
 }
 
 pub fn mark_batchable(addr: u64) -> bool {
@@ -2431,7 +2431,17 @@ pub fn mark_batchable(addr: u64) -> bool {
     // culling ~0.2 s in a first 1-1 walk); unbatched until its batched pipeline is made, a
     // dispatch takes the stored form.)
     if super::compile::enabled() {
-        match claim_batch(&PENDING_BATCHED, addr, || hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h))) {
+        match claim_batch(&PENDING_BATCHED, addr, |used| {
+            // Slots never clear. Only the final successful claim reports saturation.
+            if used == PENDING_BATCHED.len() {
+                crate::info!("gpu: pending batch table full ({used} slots), later programs batch immediately");
+            }
+            let stored = hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h));
+            if stored {
+                crate::info!("gpu: stored batch preferred at slot {used} for cs {addr:#x} (hash {:#x})", hash.unwrap_or(0));
+            }
+            stored
+        }) {
             BatchAction::AlreadyPending => return false,
             BatchAction::MarkNow => {}
             BatchAction::Queue => {
