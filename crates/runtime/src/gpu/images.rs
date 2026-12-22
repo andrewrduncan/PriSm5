@@ -13861,8 +13861,24 @@ fn note_after_reload(key: &ImageKey, kind: usize) {
     if let Some(e) = g.as_mut().and_then(|m| m.get_mut(key)).filter(|e| e.0) {
         e.0 = false;
         e.1[kind] += 1;
+        if kind == 0 {
+            // (Which program stores first, its code saved once for reading: `rdnadis`.)
+            let sh = BINDING_SHADER.with(|s| s.get());
+            let mut f = FIRST_STORERS.lock();
+            let n = f.get_or_insert_with(Default::default).entry((*key, sh)).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                drop(f);
+                drop(g);
+                let saved = super::capture::save_program(sh).map(|p| p.display().to_string()).unwrap_or_default();
+                crate::info!("images: {:#x} {}x{} {:?}: first stored to after a reload by {sh:#x} {saved}", key.base, key.width, key.height, key.format);
+            }
+        }
     }
 }
+
+/// Programs that stored first to images after their reloads, by (image, program): count.
+static FIRST_STORERS: parking_lot::Mutex<Option<std::collections::HashMap<(ImageKey, u64), u64>>> = parking_lot::Mutex::new(None);
 
 /// The first uses after reloads of image `key`, as " then stored to N, sampled N, drawn
 /// into N" (empty when none counted).
@@ -13873,7 +13889,10 @@ pub(super) fn after_reload(key: &ImageKey) -> String {
 /// `after_reload` of the image of that base, size and format (any levels and layers).
 pub(super) fn after_reload_of(base: u64, w: u32, h: u32, f: hal::Format) -> String {
     let k = AFTER_RELOAD.lock().as_ref().and_then(|m| m.keys().find(|k| k.base == base && k.width == w && k.height == h && k.format == f).copied());
-    k.map_or(String::new(), |k| after_reload(&k))
+    k.map_or(String::new(), |k| {
+        let by: Vec<String> = FIRST_STORERS.lock().iter().flatten().filter(|((kk, _), _)| *kk == k).map(|((_, sh), n)| format!("{sh:#x} x{n}")).collect();
+        after_reload(&k) + &if by.is_empty() { String::new() } else { format!(" (stored by {})", by.join(", ")) }
+    })
 }
 
 /// `OVERWRITE_FROM` for `base`, as "by <shader> at <file:line>" (empty when none).
