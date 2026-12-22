@@ -510,7 +510,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -622,6 +622,7 @@ impl NativeBackend {
             .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
             .collect::<Result<_, String>>()?;
         let t0 = std::time::Instant::now();
+        let kept = PENDING.with(|p| p.borrow().len());
         let table = self.table_for(&views, program.table_slots());
         super::time(if table.is_ok() { "table_for" } else { "table_for refused" }, t0.elapsed());
         let (va, slots) = table?;
@@ -639,13 +640,21 @@ impl NativeBackend {
         program.bind_table(&mut d, va, slots)?;
         self.table.lock().unwrap().stats[0] += 1;
         let mut access = super::access(resources, &descriptors, &info.bounded_buffers);
+        // For later command reads. A written shadow counts as its guest range: those bytes change
+        // once it goes back. (Off GFX12 a written view may be bound in place instead: unknown.)
+        let shadows = (self.gfx.is_gfx12() && !resources.iter().zip(&written).any(|(res, &w)| res.kind == ResKind::Image && res.atomic && !w))
+            .then(|| PENDING.with(|p| p.borrow()[kept..].iter().filter_map(|k| match k {
+                Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
+                _ => None,
+            }).collect()));
+        let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &d.user, code_base, shadows);
         if let Some(args) = args {
             access.add(&super::Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
         }
         Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        }, access))
+        }, access, writes))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,

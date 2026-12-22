@@ -48,7 +48,7 @@ pub(super) fn open(engine: &'static NativeBackend, queue: QueueId) -> Option<Box
     std::thread::Builder::new().name(format!("amd-submit-{}", lane.0)).spawn(move || {
         worker(rx, || depth(engine, lane), |entries| {
             let start = Instant::now();
-            let t = engine.submit_with_label_dependencies(queue, lane, entries, &[],
+            let t = engine.submit_with_label_dependencies(queue, lane, entries, &[], None,
                 crate::pm4::CacheInvalidate::CONSERVATIVE, &[], None)
                 .unwrap_or_else(|e| engine.refuse(&format!("native cache submit failed: {e:?}")));
             let elapsed = start.elapsed();

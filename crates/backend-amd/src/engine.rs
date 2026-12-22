@@ -160,6 +160,8 @@ struct PlanInfo {
     words: Arc<[u32]>,
     plan: Result<ComputePlan<'static>, String>,
     bounded_buffers: Vec<bool>,
+    /// It may write memory through something the analysis ties to no resource (`stray_write`).
+    stray_writes: bool,
     scalar_loads: Option<Vec<ScalarLoad>>,
 }
 
@@ -206,12 +208,12 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     let words = host.program(launch.code_base)
         .ok_or_else(|| format!("compute program at {:#x} is not readable", launch.code_base))?;
     let plan = ComputePlan::from_owned(words.to_vec(), launch).map_err(|e| e.0);
-    let (bounded_buffers, scalar_loads) = plan.as_ref().ok().and_then(|plan| {
+    let (bounded_buffers, scalar_loads, stray_writes) = plan.as_ref().ok().and_then(|plan| {
         rdna::decode_words(&words).ok().map(|code| {
             let analysis = plan.resources();
-            (bounded_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code))
+            (bounded_buffer_uses(analysis, &code), scalar_read_uses(analysis, &code), code.iter().any(|i| stray_write(analysis, i)))
         })
-    }).unwrap_or_default();
+    }).unwrap_or((Vec::new(), None, true));
     let mut code = cache.lock().unwrap();
     // Another queue may have analyzed this exact launch while we read it.
     if let Some(info) = code.plans.get(&key).filter(|info| info.words == words) {
@@ -219,7 +221,7 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     }
     let id = code.next_plan;
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
-    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, scalar_loads });
+    let info = Arc::new(PlanInfo { id, words, plan, bounded_buffers, scalar_loads, stray_writes });
     code.plans.insert(key, info.clone());
     drop(code);
     // Diagnostic join from a Composite admission's process-local plan id to
@@ -304,6 +306,23 @@ static TIMES: Mutex<Timings> = Mutex::new(std::collections::BTreeMap::new());
 thread_local! {
     /// The T# bases a dispatch's last "shadowed" refusal named (its table fallback's retry).
     static SHADOWED_BASES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The guest ranges the shaders of the list being translated on this thread write, for later
+    /// command reads: written shadows by their guest range, which `Access` leaves unknown (its
+    /// ranges are also bound and ordered as GPU memory). None: not all known.
+    static SHADER_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
+    SHADER_WRITES.with(|w| {
+        let mut w = w.borrow_mut();
+        match (w.as_mut(), writes) {
+            (Some(all), Some(new)) => new.iter().for_each(|r| if !all.contains(r) { all.push(*r) }),
+            _ => *w = None,
+        }
+    });
 }
 
 pub(crate) fn time(kind: &'static str, d: Duration) {
@@ -705,6 +724,7 @@ impl NativeBackend {
         });
         let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
         let mut previous_acquire = None;
         let fold = standalone && stream::enabled();
         let mut receipts = list.submitted_waits().iter().peekable();
@@ -872,8 +892,9 @@ impl NativeBackend {
                                 let item = self.table_dispatch(list, index);
                                 time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
                                 match item {
-                                    Ok((item, table_access)) => {
+                                    Ok((item, table_access, writes)) => {
                                         access.add(&table_access);
+                                        note_shader_writes(writes.as_deref());
                                         out.push(entry(item));
                                         self.dispatches.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
@@ -907,6 +928,12 @@ impl NativeBackend {
                         descriptor_source_disjoint(va, size, p.access.writes.as_deref(), &[])?;
                     }
                     access.add(&p.access);
+                    let writes = Self::dispatch_key(list, index).and_then(|key| {
+                        let info = self.code.lock().unwrap().plans.get(&key).cloned()?;
+                        let plan = info.plan.as_ref().ok()?;
+                        launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &user, key.0, None)
+                    });
+                    note_shader_writes(writes.as_deref());
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
@@ -936,6 +963,9 @@ impl NativeBackend {
                 Op::Draw(d) if before_read.is_none() => {
                     let (item, writes) = self.draw(list, work, d, lane)?;
                     access.add(&writes);
+                    // (Depth, stencil and metadata writes are not in its ranges.)
+                    time("writes unknown: draw", Duration::ZERO);
+                    note_shader_writes(None);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -1071,6 +1101,11 @@ impl NativeBackend {
             .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
             .map(|(va, n)| (va, va.saturating_add(n))).collect();
         self.table_make_current_all(&reads);
+        // (For later command reads: what this list's shaders may write.)
+        let shader_writes = SHADER_WRITES.with(|w| w.borrow_mut().take());
+        if entries.iter().any(|e| matches!(e.item, Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. })) {
+            time(if shader_writes.is_some() { "list: shader writes known" } else { "list: shader writes unknown" }, Duration::ZERO);
+        }
         let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
         let result = if before_read.is_some() {
             if !waits.is_empty() {
@@ -1091,7 +1126,7 @@ impl NativeBackend {
             self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
         } else {
             let t0 = Instant::now();
-            let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, cache, after, cpu_wait);
+            let result = self.submit_with_label_dependencies(q, lane, &entries, &waits, shader_writes, cache, after, cpu_wait);
             let elapsed = t0.elapsed();
             time("queue submit", elapsed);
             if let Some(kind) = light_submit(&entries, &waits, after) {
@@ -1105,7 +1140,7 @@ impl NativeBackend {
     }
 
     fn submit_with_label_dependencies(
-        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], waits: &[PreparedWait],
+        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], waits: &[PreparedWait], shader_writes: Option<Vec<(u64, u64)>>,
         cache: crate::pm4::CacheInvalidate, after: &[(u32, u64)], mut cpu_wait: Option<&mut CpuWait<'_>>,
     ) -> Result<sync::Ticket, QueueError> {
         let mut start = 0;
@@ -1126,7 +1161,7 @@ impl NativeBackend {
                 continue;
             }
             if start < wait.entry || !dependencies.is_empty() {
-                last = self.submit_label_batch(q, lane, &entries[start..wait.entry], cache, &dependencies, &mut labels)?;
+                last = self.submit_label_batch(q, lane, &entries[start..wait.entry], shader_writes.clone(), cache, &dependencies, &mut labels)?;
                 dependencies.clear();
             }
             // This is the original CPU seal boundary. Release the proof lock so another
@@ -1139,17 +1174,17 @@ impl NativeBackend {
             start = wait.entry;
             labels = self.submitted_labels.lock().unwrap();
         }
-        self.submit_label_batch(q, lane, &entries[start..], cache, &dependencies, &mut labels)
+        self.submit_label_batch(q, lane, &entries[start..], shader_writes, cache, &dependencies, &mut labels)
     }
 
     fn submit_label_batch(
-        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], cache: crate::pm4::CacheInvalidate,
+        &self, q: QueueId, lane: sync::QueueId, entries: &[Entry], shader_writes: Option<Vec<(u64, u64)>>, cache: crate::pm4::CacheInvalidate,
         dependencies: &[(u32, u64)], labels: &mut submitted_wait::SubmittedLabels,
     ) -> Result<sync::Ticket, QueueError> {
         let completed = self.queues.completed();
         let result = self.queues.submit_after(lane, entries, cache, dependencies);
         match result {
-            Ok(ticket) => labels.record(q, ticket, completed, submitted_wait::writes(entries)),
+            Ok(ticket) => labels.record(q, ticket, completed, submitted_wait::writes(entries), shader_writes),
             Err(_) => labels.submit_failed(),
         }
         result
@@ -1304,6 +1339,60 @@ fn light_submit(entries: &[Entry], waits: &[PreparedWait], after: &[(u32, u64)])
     if entries.is_empty() { return Some("submit: empty"); }
     entries.iter().all(|e| matches!(e.item, Item::Barrier | Item::CpBarrier { .. } | Item::PfpSyncMe))
         .then_some("submit: barriers only")
+}
+
+/// Whether `i` may write memory that no written resource of `plan` stands for: a store or atomic the
+/// analysis did not resolve, a scalar store, GDS (append, ordered count), or an unknown instruction.
+fn stray_write(plan: &rdna::analysis::Plan, i: &rdna::Inst) -> bool {
+    let Some(name) = i.base_name() else { return true };
+    if i.enc == rdna::Enc::Ds {
+        // (LDS is not guest memory.)
+        return rdna::bits(i.w0, 17, 1) != 0 || ["append", "consume", "ordered", "gws"].iter().any(|n| name.contains(n));
+    }
+    (name.contains("store") || name.contains("atomic"))
+        && !plan.inst_res.get(&i.pc).and_then(|&(r, _)| plan.resources.get(r)).is_some_and(|r| r.written || r.atomic)
+}
+
+/// The guest ranges a dispatch writes through buffers, for a later command read to be cleared
+/// against: only from V#s in the launch's own registers (one in guest memory is read again by the
+/// GPU, and may have changed since). Its written images are the caller's (`images`: their ranges,
+/// None when a view's is not known). None: something it writes has no known extent.
+fn launch_writes(resources: &[rdna::analysis::Resource], stray: bool, bounded: &[bool], user: &[u32], base: u64, images: Option<Vec<(u64, u64)>>) -> Option<Vec<(u64, u64)>> {
+    let unknown = |why: &'static str| {
+        time(why, Duration::ZERO);
+        None
+    };
+    if stray {
+        return unknown("writes unknown: store without a resource");
+    }
+    let mut all = Vec::new();
+    let mut has_image = false;
+    for (i, res) in resources.iter().enumerate().filter(|(_, res)| res.written || res.atomic) {
+        match res.kind {
+            ResKind::Image => {
+                has_image = true;
+                continue;
+            }
+            ResKind::ImageTable => return unknown("writes unknown: image picked from a table"),
+            _ => {}
+        }
+        if res.runtime || res.open || res.picked {
+            return unknown("writes unknown: buffer picked at run time");
+        }
+        let words: Option<Vec<u32>> = res.dwords.iter().map(|p| word(&mut |_| None, p, user, base)).collect();
+        let Some(words) = words else { return unknown("writes unknown: V# in guest memory") };
+        match resource_extent(res, Some(&words), bounded.get(i).copied().unwrap_or(false)) {
+            Ok(range) => all.push(range),
+            Err(_) => return unknown("writes unknown: buffer extent"),
+        }
+    }
+    if has_image {
+        match images {
+            Some(images) => all.extend(images),
+            None => return unknown("writes unknown: image bound in place"),
+        }
+    }
+    Some(all)
 }
 
 /// Only immutable launch words may establish non-overlap. A guest-memory
