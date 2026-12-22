@@ -301,6 +301,7 @@ impl NativeHost for Host {
         let (ow, oh) = (w / step, h / step);
         let hdr = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
         let bytes = pitch as u64 * h as u64 * 4;
+        let copy = crate::gpu::timeline::mark();
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {
                 return None;
@@ -333,8 +334,13 @@ impl NativeHost for Host {
             }
             Some(out)
         });
+        crate::gpu::timeline::end("vblank", copy, || "scanout guarded read".into());
         match pixels {
-            Some(p) if crate::gpu::present::ready() => crate::gpu::present::pixels(p, ow, oh),
+            Some(p) if crate::gpu::present::ready() => {
+                let upload = crate::gpu::timeline::mark();
+                crate::gpu::present::pixels(p, ow, oh);
+                crate::gpu::timeline::end("vblank", upload, || "present pixels".into());
+            }
             Some(_) => {}
             None => {
                 static SAID: std::sync::Once = std::sync::Once::new();

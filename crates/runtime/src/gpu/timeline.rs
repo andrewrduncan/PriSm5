@@ -243,11 +243,12 @@ pub(super) fn interval_min(t0: i64, t1: i64, min_us: i64, name: impl FnOnce() ->
 
 /// Starts recording for the next `flips` flips.
 pub fn start(flips: u32) -> Result<(), String> {
-    if !super::hal::ready() {
+    // Native host spans also work without a Vulkan presentation device.
+    if !super::backend::native() && !super::hal::ready() {
         return Err("no GPU device".into());
     }
-    let cal = super::exec::batch_stamps().then(super::hal::calibrate).flatten();
-    if super::exec::batch_stamps() && cal.is_none() {
+    let cal = (!super::backend::native() && super::exec::batch_stamps()).then(super::hal::calibrate).flatten();
+    if !super::backend::native() && super::exec::batch_stamps() && cal.is_none() {
         crate::warn!("timeline: no calibrated timestamps (VK_EXT_calibrated_timestamps): GPU spans are left out");
     }
     let started = now();
@@ -319,7 +320,7 @@ pub fn flipped(n: u64) {
         return;
     }
     let t = now();
-    let cal = super::exec::batch_stamps().then(|| super::hal::calibrate()).flatten();
+    let cal = (!super::backend::native() && super::exec::batch_stamps()).then(|| super::hal::calibrate()).flatten();
     if let Some(s) = STATE.lock().as_mut() {
         s.spans.push(Span { track: "flips".to_string(), name: format!("flip {n}"), t0: t, t1: t });
         if cal.is_some() {

@@ -3752,15 +3752,25 @@ fn walk_worker(q: &'static Queue, name: &str) {
     let mut front = front::Front::new(name, &q.cp_waiting);
     loop {
         prio::apply();
+        let mut idle = None;
         let batch = {
             let mut g = q.pending.lock();
             loop {
                 match g.pop_front() {
                     Some(b) => break b,
-                    None => q.cv.wait(&mut g),
+                    None => {
+                        if idle.is_none() {
+                            idle = timeline::mark();
+                        }
+                        q.cv.wait(&mut g);
+                    }
                 }
             }
         };
+        timeline::end(name, idle, || "empty queue".into());
+        if timeline::on() {
+            timeline::span_back(&format!("{name} backlog"), batch.at.elapsed(), || format!("queued {}", batch.index));
+        }
         match batch.ctl {
             Some(Ctl::Finish) => front.finish(),
             Some(c) => crate::error!("gpu[{name}]: {c:?}: frame replay needs the immediate path (DS_WORK_LISTS=0)"),
@@ -3768,8 +3778,10 @@ fn walk_worker(q: &'static Queue, name: &str) {
                 if q.id == GFX {
                     pace::started(batch.at.elapsed());
                 }
+                let walk = timeline::mark();
                 front.begin_submission(batch.index, batch.at);
                 let finished = batch.bufs.iter().enumerate().all(|(i, &(address, words))| front.run(address, words, i + 1 < batch.bufs.len()));
+                timeline::end(name, walk, || format!("walk {}", batch.index));
                 #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 labelhold::sub_done(&name, batch.index);
                 if !finished {
@@ -3957,6 +3969,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     let copies = if check_submit() || trace_submit() { buffers.iter().map(|&(a, n)| buffer_copy(a, n)).collect() } else { Vec::new() };
     let mut g = q.pending.lock();
     if throttle() {
+        let _trace = timeline::section("guest submit throttle");
         let t0 = std::time::Instant::now();
         let mut waited = false;
         while q.done.load(Ordering::SeqCst) < q.submitted.load(Ordering::SeqCst) && !q.cp_waiting.load(Ordering::SeqCst) {
@@ -4010,6 +4023,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     // overlap for those submissions; about halves the frame rate). Bounded,
     // and not while the CP polls a label that may come from the submitter.
     if waits_for_completion(&g.back().map(|b| b.bufs.clone()).unwrap_or_default()) {
+        let _trace = timeline::section("guest submit completion");
         let t0 = std::time::Instant::now();
         while q.done.load(Ordering::SeqCst) < index && !q.cp_waiting.load(Ordering::SeqCst) && t0.elapsed() < THROTTLE_MAX {
             q.done_cv.wait_for(&mut g, std::time::Duration::from_millis(5));
