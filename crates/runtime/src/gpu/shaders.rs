@@ -4470,7 +4470,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ctx(SPI_PS_INPUT_ADDR),
+        ps_input_addr: with_layer(ctx(SPI_PS_INPUT_ADDR)),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -4750,12 +4750,18 @@ fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 /// front half (`link_fused`): GS_EN set, and `DS_GS_MESH=1` (off by default, 2026-12-22, until
 /// the titles that have such draws are compared).
 pub fn geometry_stage(stages: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    stages & 1 << 5 != 0 && *ON.get_or_init(gs_mesh_on)
+    stages & 1 << 5 != 0 && gs_mesh_on()
 }
 
 pub fn gs_mesh_on() -> bool {
-    std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader)
+}
+
+/// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
+/// (`translate::PS_LAYER`), where geometry stages choose one ([`gs_mesh_on`]).
+fn with_layer(ps_input_addr: u32) -> u32 {
+    if ps_input_addr & 1 << 13 != 0 && gs_mesh_on() { ps_input_addr | translate::PS_LAYER } else { ps_input_addr }
 }
 
 /// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
