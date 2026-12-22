@@ -2378,18 +2378,23 @@ fn build_rows_to_image() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// Dispatches one `changed_gate` opens at most.
 pub const GATE_ARGS: u32 = 16;
 /// Where its buffer holds (dwords): the sum, the dispatches' arguments, the same arguments as
-/// opened (0 before), the counters.
+/// opened (0 before), the vetoes (`GATE_VETOES` words), the counters.
 pub const GATE_SUM_AT: u32 = 0;
 pub const GATE_WANTED_AT: u32 = 4;
 pub const GATE_OPEN_AT: u32 = 64;
+pub const GATE_VETO_AT: u32 = 112;
 pub const GATE_COUNTERS_AT: u32 = 128;
+/// Its veto words, as many as `clear_gate` gives answers: what it would open is not wanted when any
+/// is set (a reload that a clear of the whole image follows).
+pub const GATE_VETOES: u32 = CLEAR_SLOTS;
 /// Its push constants (dwords): 0 to sum or 1 to open, the counters or argument words, the sum
 /// they had.
 pub const GATE_PC_WORDS: usize = 3;
 
 /// Opens indirect dispatches when any of some counters changed, counters that only ever grow: run
 /// once over the counters it adds them up (one per invocation); run again it copies the
-/// dispatches' arguments to where they are read from, unless the sum is still the one given.
+/// dispatches' arguments to where they are read from, unless the sum is still the one given or a
+/// veto word is set.
 /// Everything lies in binding 0 (`GATE_SUM_AT` and on).
 pub fn changed_gate() -> Vec<u32> {
     build_gate().expect("changed gate kernel")
@@ -2456,7 +2461,14 @@ fn build_gate() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.branch(l_tested)?;
     b.begin_block(Some(l_test))?;
     let sum = b.load(u32t, None, p_sum, None, [])?;
-    let changed = b.i_not_equal(bool_, None, sum, pcw[2])?;
+    let mut changed = b.i_not_equal(bool_, None, sum, pcw[2])?;
+    for k in 0..GATE_VETOES {
+        let at = b.constant_bit32(u32t, GATE_VETO_AT + k);
+        let p = b.access_chain(p_u, None, buf, [z, at])?;
+        let v = b.load(u32t, None, p, None, [])?;
+        let clear = b.i_equal(bool_, None, v, z)?;
+        changed = b.logical_and(bool_, None, changed, clear)?;
+    }
     let l_shut = b.id();
     b.selection_merge(l_shut, SelectionControl::NONE)?;
     b.branch_conditional(changed, l_open, l_shut, [])?;
@@ -2520,7 +2532,8 @@ mod gate_tests {
         crate::translate::tests::spirv_val(&w).unwrap();
         // The areas do not overlap.
         assert!(super::GATE_WANTED_AT + 3 * super::GATE_ARGS <= super::GATE_OPEN_AT);
-        assert!(super::GATE_OPEN_AT + 3 * super::GATE_ARGS <= super::GATE_COUNTERS_AT);
+        assert!(super::GATE_OPEN_AT + 3 * super::GATE_ARGS <= super::GATE_VETO_AT);
+        assert!(super::GATE_VETO_AT + super::GATE_VETOES <= super::GATE_COUNTERS_AT);
     }
 }
 

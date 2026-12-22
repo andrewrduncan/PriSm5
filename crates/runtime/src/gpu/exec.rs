@@ -8702,6 +8702,13 @@ static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it blocks.)
 const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// `DS_CLEAR_VETO=0`: an image is given its guest bytes before a clear the GPU decides whatever it
+/// decides, as before 2026-12-22.
+fn clear_vetoes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLEAR_VETO").ok().as_deref() != Some("0"))
+}
+
 /// `DS_FIXES_OPEN=0`: a batch ends at each reload and fast clear, as before 2026-12-17.
 fn fixes_open() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -15577,6 +15584,9 @@ pub struct Exec {
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
     clear_bufs: Vec<(hal::Buffer, u64)>,
+    /// While `clear_on_gpu` has reloads recorded: the images a clear of all they hold may follow,
+    /// and where the GPU's answers to that are (`GpuReload::unless_cleared`).
+    reload_vetoes: Vec<(super::images::ImageKey, hal::Buffer, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
     reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
     /// The images its commands used.
@@ -17440,6 +17450,7 @@ impl Exec {
                 held_fills: Vec::new(),
                 held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
+                reload_vetoes: Vec::new(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -21057,15 +21068,6 @@ impl Exec {
             return false;
         }
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
-        // A clear comes over what buffer writes left in the image's memory.
-        let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
-        if profiling() {
-            RESOLVE_FOR.with(|s| *s.borrow_mut() = format!("a clear the GPU decides, by {}", self.name));
-        }
-        self.resolve_overwrites(&over);
-        if self.stopped {
-            return false;
-        }
         self.begin();
         if !self.recording {
             return false;
@@ -21138,6 +21140,27 @@ impl Exec {
         self.dyncache.cs_pipeline = pipe.pipeline;
         self.dyncache.pushed[1] = PushedSet::default();
         self.barrier();
+        // A clear comes over what buffer writes left in the image's memory. Where it will be made
+        // and clears all of the image, those bytes are not given to it first: they would be read,
+        // detiled and stored for nothing, a full-screen target's worth of memory each.
+        if clear_vetoes() {
+            self.reload_vetoes.extend(list.iter().enumerate().filter(|(_, g)| g.whole()).map(|(i, g)| (g.key, buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64)));
+        }
+        let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
+        if profiling() {
+            RESOLVE_FOR.with(|s| *s.borrow_mut() = format!("a clear the GPU decides, by {}", self.name));
+        }
+        self.resolve_overwrites(&over);
+        self.reload_vetoes.clear();
+        if self.stopped {
+            return false;
+        }
+        // (Its reload may have ended the batch.)
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        let cmd = hal::Cmd::raw(self.cmd());
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
             for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
@@ -21170,7 +21193,7 @@ impl Exec {
             return Some(b);
         }
         let n = need.next_power_of_two().max(64 << 10);
-        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
+        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
         self.clear_bufs.push((b, n));
         Some(b)
     }
@@ -21491,7 +21514,10 @@ impl Exec {
         if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
             return false;
         }
-        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        let Some(mut list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        for r in &mut list {
+            r.unless_cleared = self.reload_vetoes.iter().find(|v| v.0 == r.key).map(|v| (v.1, v.2));
+        }
         self.begin();
         if !self.recording {
             return false;

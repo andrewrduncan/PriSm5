@@ -2703,6 +2703,18 @@ pub struct GatedClear {
     pub before: u32,
 }
 
+impl GatedClear {
+    /// Whether the clear, if the GPU makes it, leaves nothing of what the image held.
+    pub fn whole(&self) -> bool {
+        whole_image(&self.key, self.views.len())
+    }
+}
+
+/// Whether `views` attachment views of one level and layer each, all different, are all of `k`.
+fn whole_image(k: &ImageKey, views: usize) -> bool {
+    !k.ty3d && !is_depth(k.format) && views == (k.levels * k.layers) as usize
+}
+
 /// Blocks of a block-compressed texture that GPU work stored through an
 /// uncompressed view of its memory (one texel per block), to be copied in.
 pub struct BlockCopy {
@@ -5725,6 +5737,9 @@ fn gated_clears_reach_every_level_and_layer() {
     assert_eq!(gated_parts(&key, 0), Some(vec![(0, 0, 6)]));
     assert_eq!(gated_parts(&ImageKey { ty3d: true, ..key }, 0), None, "a volume: the CPU's");
     assert_eq!(gated_parts(&ImageKey { layers: 128, ..key }, 0), None, "too many clears");
+    // Only a clear of everything makes a reload before it needless.
+    assert!(whole_image(&key, 24) && !whole_image(&key, 4) && !whole_image(&ImageKey { ty3d: true, ..key }, 24));
+    assert!(!whole_image(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, 24), "depth and stencil are cleared apart");
     assert_eq!(layer_runs(0b1011_0110, 8), [(1, 2), (4, 2), (7, 1)]);
     assert_eq!(layer_runs(0b1011_0110, 5), [(1, 2), (4, 1)], "layers it has not are left out");
     assert_eq!(layer_runs(u128::MAX, 200), [(0, 128)]);
@@ -6381,6 +6396,7 @@ fn reloads_line() -> String {
 /// An image whose guest bytes the GPU overwrote, to be given them in the command stream
 /// (`Images::gpu_reloads`, `Exec::reload_on_gpu`).
 pub(super) struct GpuReload {
+    pub key: ImageKey,
     image: hal::Image,
     /// Its guest range.
     pub base: u64,
@@ -6391,14 +6407,17 @@ pub(super) struct GpuReload {
     unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
     /// With that: how its rows are stored into it by a shader (`rdna::kernels::rows_to_image`).
     store: Option<RowsStore>,
+    /// With `unless_unwritten`: a clear of the whole image follows when any of these words is set
+    /// (`rdna::kernels::clear_gate`'s answers: buffer, byte offset). It stands then too.
+    pub unless_cleared: Option<(hal::Buffer, u64)>,
     /// For the profile (`gate_probe`); empty without it.
     what: String,
 }
 
 /// Reloads behind a gate the profile follows at once (`gate_probe`).
 const GATE_PROBES: usize = 4096;
-/// A followed gate: the sum it compared with, what is reloaded and for whom.
-type GateProbe = Option<(u32, String)>;
+/// A followed gate: what is reloaded and for whom.
+type GateProbe = Option<String>;
 struct GateProbes {
     buf: hal::Buffer,
     words: *const std::sync::atomic::AtomicU32,
@@ -6413,26 +6432,23 @@ impl GateProbes {
     /// Takes slot `i`'s answer, if the GPU has given one.
     fn take(&mut self, i: usize) {
         let now = unsafe { &*self.words.add(i) }.load(std::sync::atomic::Ordering::Acquire);
-        if let Some((sum, _)) = &self.open[i] {
-            if now != gate_unanswered(*sum) {
-                let (sum, what) = self.open[i].take().unwrap();
-                self.seen.entry(what).or_default()[usize::from(now != sum)] += 1;
+        if now != GATE_UNANSWERED {
+            if let Some(what) = self.open[i].take() {
+                self.seen.entry(what).or_default()[usize::from(now != 0)] += 1;
             }
         }
     }
 }
 
-/// What a followed gate's word holds before the GPU writes the counters' sum there. (Not the sum
-/// itself, and far from what a sum grows to while it is followed.)
-fn gate_unanswered(sum: u32) -> u32 {
-    !sum
-}
+/// What a followed gate's word holds before the GPU writes the first dispatch's groups there, as
+/// opened: 0 when nothing is reloaded.
+const GATE_UNANSWERED: u32 = u32::MAX;
 
 static GATE_PROBE: parking_lot::Mutex<Option<GateProbes>> = parking_lot::Mutex::new(None);
 
-/// `DS_PROFILE_GPU=1`: the sum gate `gb` compared is copied out, for `gates_line` to say how many
+/// `DS_PROFILE_GPU=1`: what gate `gb` opened is copied out, for `gates_line` to say how many
 /// reloads really stored something.
-fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, sum: u32, what: &str) {
+fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, what: &str) {
     if what.is_empty() {
         return;
     }
@@ -6445,12 +6461,12 @@ fn gate_probe(cmd: hal::CmdBuffer, gb: hal::Buffer, sum: u32, what: &str) {
     let i = p.at % GATE_PROBES;
     p.take(i);
     p.at += 1;
-    unsafe { &*p.words.add(i) }.store(gate_unanswered(sum), std::sync::atomic::Ordering::Release);
-    p.open[i] = Some((sum, what.to_string()));
+    unsafe { &*p.words.add(i) }.store(GATE_UNANSWERED, std::sync::atomic::Ordering::Release);
+    p.open[i] = Some(what.to_string());
     let c = hal::Cmd::raw(cmd);
     let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     c.barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[m], &[]);
-    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: 4 * rdna::kernels::GATE_SUM_AT as u64, dst_offset: 4 * i as u64, size: 4 }]);
+    c.copy_buffer(gb, p.buf, &[hal::BufferCopy { src_offset: 4 * rdna::kernels::GATE_OPEN_AT as u64, dst_offset: 4 * i as u64, size: 4 }]);
 }
 
 /// The gated reloads by image and user, those that stored something first.
@@ -6464,7 +6480,7 @@ fn gates_line() -> String {
     v.sort_by_key(|(_, c)| std::cmp::Reverse((c[1], c[0])));
     let total = v.iter().fold([0; 2], |a, (_, c)| [a[0] + c[0], a[1] + c[1]]);
     let list: String = v.iter().take(40).map(|(k, c)| format!("      {} stored, {} left out: {k}\n", c[1], c[0])).collect();
-    format!("    reloads asked of the GPU: {} stored, {} left out (no page written)\n{list}", total[1], total[0])
+    format!("    reloads asked of the GPU: {} stored, {} left out (no page written, or a clear follows)\n{list}", total[1], total[0])
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -6534,7 +6550,7 @@ impl GpuReload {
     /// changed, else none, and the rows begin as the image's own. With `store` the storing of the
     /// rows is one more of those dispatches, and nothing is copied. Returns where the groups are.
     fn record_gate(&self, cmd: hal::CmdBuffer, store: Option<RowsStore>, (counters, at, n, sum): (hal::Buffer, u64, u32, u32), gb: hal::Buffer, lb: hal::Buffer) -> Result<(hal::Buffer, u64), String> {
-        use rdna::kernels::{GATE_COUNTERS_AT, GATE_LOCAL_SIZE, GATE_OPEN_AT, GATE_WANTED_AT};
+        use rdna::kernels::{GATE_COUNTERS_AT, GATE_LOCAL_SIZE, GATE_OPEN_AT, GATE_VETO_AT, GATE_WANTED_AT};
         let pipe = gate_pipe()?;
         let store = store.map(|s| s.groups()).map(|[x, y]| [x, y, 1]);
         let wanted: Vec<u8> = self.plan.dispatches.iter().map(|d| [d.1, d.2, 1]).chain(store).flatten().flat_map(|w| w.to_le_bytes()).collect();
@@ -6545,6 +6561,11 @@ impl GpuReload {
         c.fill_buffer(gb, 0, 4 * GATE_WANTED_AT as u64, 0);
         c.update_buffer(gb, 4 * GATE_WANTED_AT as u64, &wanted);
         c.fill_buffer(gb, 4 * GATE_OPEN_AT as u64, wanted.len() as u64, 0);
+        let vetoes = 4 * rdna::kernels::GATE_VETOES as u64;
+        match self.unless_cleared {
+            Some((b, o)) => c.copy_buffer(b, gb, &[hal::BufferCopy { src_offset: o, dst_offset: 4 * GATE_VETO_AT as u64, size: vetoes }]),
+            None => c.fill_buffer(gb, 4 * GATE_VETO_AT as u64, vetoes, 0),
+        }
         c.copy_buffer(counters, gb, &[hal::BufferCopy { src_offset: at, dst_offset: 4 * GATE_COUNTERS_AT as u64, size: 4 * n as u64 }]);
         let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
         c.barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
@@ -6557,7 +6578,7 @@ impl GpuReload {
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE | hal::Access::MEMORY_READ);
             c.barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[m], &[]);
         }
-        gate_probe(cmd, gb, sum, &self.what);
+        gate_probe(cmd, gb, &self.what);
         Ok((gb, 4 * GATE_OPEN_AT as u64))
     }
 
@@ -11506,7 +11527,7 @@ impl Images {
             } else {
                 String::new()
             };
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, what });
+            out.push(GpuReload { key: *k, image, base: k.base, size, plan, unless_unwritten, store, unless_cleared: None, what });
         }
         Some(out)
     }
