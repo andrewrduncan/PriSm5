@@ -1,4 +1,4 @@
-//! Full, contiguous shadow uploads. Layout::offset already accounts for the
+//! Full, contiguous texture uploads and write-backs. Layout::offset already accounts for the
 //! guest or host pipe equation. Factor it into small axis lookup tables rather
 //! than reading one guest element per output texel on the CPU.
 use super::{GuestLayout, LinearImagePlan};
@@ -18,7 +18,9 @@ use std::{sync::Arc, time::Duration};
 const RSRC2: u32 = (12 << 1) | (7 << 7);
 const TABLE_BYTES: u64 = (2 * 16384 + 8192) * 4;
 
-fn shader(shift: u32) -> String {
+fn shader(shift: u32, reverse: bool) -> String {
+    // v0 holds the host linear offset, v1 the selected tiled offset.
+    let (read, write) = if reverse { ("v0", "v1") } else { ("v1", "v0") };
     let (load, store, v) = match shift {
         0 => ("ubyte", "byte", "v4"),
         1 => ("ushort", "short", "v4"),
@@ -57,9 +59,9 @@ v_and_b32 v3, s15, v3
 v_add_nc_u32 v1, v1, v2
 v_add_nc_u32 v1, v1, v4
 v_or_b32 v1, v1, v3
-global_load_{load} {v}, v1, s[0:1]
+global_load_{load} {v}, {read}, s[0:1]
 s_waitcnt vmcnt(0)
-global_store_{store} v0, {v}, s[2:3]
+global_store_{store} {write}, {v}, s[2:3]
 s_endpgm
 ")
 }
@@ -77,13 +79,24 @@ pub(super) struct Axes {
 
 impl Axes {
     pub(super) fn new(plan: &LinearImagePlan) -> Option<Self> {
-        let GuestLayout::Planes(layout, layers) = &plan.guest.layout else { return None };
+        Self::for_surface(plan, &plan.guest)
+    }
+
+    pub(super) fn write_back(plan: &LinearImagePlan, for_cpu: bool) -> Option<Self> {
+        let target = plan.write_back_as.as_ref().filter(|_| !for_cpu).unwrap_or(&plan.guest);
+        Self::for_surface(plan, target)
+    }
+
+    fn for_surface(plan: &LinearImagePlan, target: &super::GuestSurface) -> Option<Self> {
+        let GuestLayout::Planes(layout, layers) = &target.layout else { return None };
         let [m] = layout.mips.as_slice() else { return None };
         let (width, height, layers) = (m.width, m.height, *layers);
         let stride = u32::try_from(plan.layout.slice_size).ok()?;
         let pitch = u32::try_from(plan.host.row_pitch).ok()?;
         let shift = plan.guest.element_bytes.trailing_zeros();
-        if plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || layers != plan.layers
+        if (width, height) != (plan.host.width, plan.host.height)
+            || target.element_bytes != plan.guest.element_bytes || target.range() != plan.guest_range()
+            || plan.bc.is_some() || m.tail.is_some() || m.offset != 0 || layers != plan.layers
             || !(1..=8192).contains(&layers)
             || width == 0 || height == 0 || width > 16384 || height > 16384
             || plan.size() > u32::MAX.into() || layout.size(layers) > u32::MAX.into()
@@ -106,6 +119,7 @@ impl Axes {
 
 pub(super) struct Converter {
     queue: Queue,
+    reverse: bool,
     tables: GpuBuf,
     code: GpuBuf,
     vgprs: [u32; 5],
@@ -113,12 +127,16 @@ pub(super) struct Converter {
 
 impl Converter {
     pub(super) fn new(dev: &Arc<Device>) -> Result<Self, String> {
+        Self::create(dev, false)
+    }
+
+    pub(super) fn create(dev: &Arc<Device>, reverse: bool) -> Result<Self, String> {
         let gfx = dev.info.gfx.ok_or("unknown detile GPU")?;
         let bridge = aco::bridge()?;
         let code = GpuBuf::shader_data(dev, 5 * 4096, true)?;
         let mut vgprs = [0; 5];
         for (i, n) in vgprs.iter_mut().enumerate() {
-            let program = bridge.lift(gfx, &shader(i as u32), Some(RSRC2), 0)?;
+            let program = bridge.lift(gfx, &shader(i as u32, reverse), Some(RSRC2), 0)?;
             let bytes: Vec<_> = program.code.iter().flat_map(|w| w.to_le_bytes()).collect();
             if bytes.is_empty() || bytes.len() > 4096 {
                 return Err("invalid native detile program length".into());
@@ -127,7 +145,8 @@ impl Converter {
             *n = (program.vgprs.max(1) - 1) / 4;
         }
         Ok(Self {
-            queue: Queue::new(dev, QueueId(15), Engine::Compute { ring: 0 })?,
+            reverse,
+            queue: Queue::new(dev, QueueId(if reverse { 13 } else { 15 }), Engine::Compute { ring: 0 })?,
             tables: GpuBuf::new(dev, TABLE_BYTES + 8, false, false)?,
             code, vgprs,
         })
@@ -138,24 +157,26 @@ impl Converter {
     pub(super) fn run(&mut self, gfx: GfxLevel, axes: &Axes, src: u64, buffer: &GpuBuf, vm: Option<(&VmManager, u64)>) -> Result<bool, String> {
         let a = axes;
         let dst = buffer.va;
-        // The shader only touches logical texels. Keep the CPU path's zero
-        // padding, including GFX12's final slice alignment.
-        let used = (a.width << a.shift) as usize;
-        let pitch = a.pitch as usize;
-        let height = a.height as usize;
-        // SAFETY: fresh output allocation, before submission, sized by the plan.
-        let out = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, buffer.size as usize) };
-        let stride = a.stride as usize;
-        let slices = stride * a.layers as usize;
-        for slice in out[..slices].chunks_exact_mut(stride) {
-            if used < pitch {
-                for row in slice[..pitch * height].chunks_exact_mut(pitch) {
-                    row[used..].fill(0);
+        if !self.reverse {
+            // The shader only touches logical texels. Keep the CPU path's zero
+            // padding, including GFX12's final slice alignment.
+            let used = (a.width << a.shift) as usize;
+            let pitch = a.pitch as usize;
+            let height = a.height as usize;
+            // SAFETY: fresh output allocation, before submission, sized by the plan.
+            let out = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, buffer.size as usize) };
+            let stride = a.stride as usize;
+            let slices = stride * a.layers as usize;
+            for slice in out[..slices].chunks_exact_mut(stride) {
+                if used < pitch {
+                    for row in slice[..pitch * height].chunks_exact_mut(pitch) {
+                        row[used..].fill(0);
+                    }
                 }
+                slice[pitch * height..].fill(0);
             }
-            slice[pitch * height..].fill(0);
+            out[slices..].fill(0);
         }
-        out[slices..].fill(0);
         let offsets: Vec<_> = a.offsets.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.tables.write(0, &offsets);
         let table = self.tables.va;
@@ -177,7 +198,7 @@ impl Converter {
                 Ok(result) => result,
                 Err(_) => return Ok(false),
             },
-            // Fixture buffers are VM_ALWAYS_VALID, no guest spans.
+            // Fixtures and write-backs use only VM_ALWAYS_VALID buffers.
             None => submit(0),
         };
         let ticket = result.map_err(|e| format!("detile submit: {e:?}"))?;
@@ -227,6 +248,47 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn retile_selects_the_writer_or_cpu_equation() {
+        let mut p = plan(GfxLevel::Gfx11_5, 56, 27, false, 3);
+        let texture = GuestTexture::decode([0x0400_0000, 56 << 20, 128 | (276 << 14),
+            (13 << 28) | (27 << 20) | 0xfac, 2, 0, 0, 0]);
+        assert!(p.retile_in_host(texture, Gfx11Swizzle::from_gb_addr_config(0x343).unwrap()));
+        let cpu = Axes::write_back(&p, true).unwrap();
+        let gpu = Axes::write_back(&p, false).unwrap();
+        assert_eq!(cpu.offsets, Axes::new(&p).unwrap().offsets);
+        assert_eq!(gpu.offsets, Axes::new(&plan(GfxLevel::Gfx11_5, 56, 27, true, 3)).unwrap().offsets);
+        assert_ne!(cpu.offsets, gpu.offsets);
+    }
+
+    #[test]
+    #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_retile_preserves_padding_and_matches_cpu() {
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        let mut converter = Converter::create(&dev, true).unwrap();
+        for format in [1, 14, 56, 71, 77] {
+            for (sw, host, layers) in cases() {
+                let p = plan(gfx, format, sw, host, layers);
+                let a = Axes::write_back(&p, false).unwrap();
+                let n = p.guest_range().end - p.guest_range().start;
+                let src = GpuBuf::new(&dev, p.size(), false, false).unwrap();
+                let dst = GpuBuf::new(&dev, n, false, false).unwrap();
+                let input: Vec<_> = (0..p.size()).map(|i| (i ^ (i >> 9) ^ (i >> 16)) as u8).collect();
+                src.write(0, &input);
+                let mut expected = vec![0xad; n as usize];
+                dst.write(0, &expected);
+                p.copy_back(&input, &mut expected).unwrap();
+                assert!(converter.run(gfx, &a, src.va, &dst, None).unwrap());
+                let mut got = vec![0; n as usize];
+                dst.read(0, &mut got);
+                let bad = got.iter().zip(&expected).position(|(x, y)| x != y);
+                assert_eq!(bad, None, "format {format} sw {sw} host {host} layers {layers}");
+                assert!(dev.new_fault().is_none());
             }
         }
     }

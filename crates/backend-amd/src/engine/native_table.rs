@@ -953,13 +953,29 @@ impl NativeBackend {
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
-        let left = COPY.with(|copy| {
-            let mut new = copy.borrow_mut();
-            new.clear();
-            new.extend_from_slice(bytes);
-            if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
-            Ok::<_, String>(self.seen_pages.lock().unwrap().write_back(range.start, bytes, &new, keep))
-        })?;
+        static RETILE_MIN: OnceLock<u64> = OnceLock::new();
+        let min = *RETILE_MIN.get_or_init(|| std::env::var("DS_NATIVE_GPU_RETILE_KIB").ok()
+            .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1024));
+        let publish = |guest: &mut [u8], new: &[u8]| {
+            self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
+        };
+        let gpu = if min > 0 && bytes.len() as u64 >= min {
+            let t0 = Instant::now();
+            let pool = self.table.try_lock().ok().and_then(|t| t.pool.clone());
+            let result = pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)).transpose()?;
+            if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
+            result
+        } else { None };
+        let left = match gpu {
+            Some(left) => left,
+            None => COPY.with(|copy| {
+                let mut new = copy.borrow_mut();
+                new.clear();
+                new.extend_from_slice(bytes);
+                if for_cpu { image.write_back_all_for_cpu(&mut new)? } else { image.write_back_all(&mut new)? }
+                Ok::<_, String>(publish(bytes, &new))
+            })?,
+        };
         if !left.is_empty() {
             static N: AtomicU64 = AtomicU64::new(0);
             let who = match cpu {

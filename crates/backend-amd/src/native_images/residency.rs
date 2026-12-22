@@ -13,8 +13,16 @@ use std::{
 pub struct NativeImagePool {
     device: Arc<Device>,
     converter: std::sync::OnceLock<Option<std::sync::Mutex<super::detile::Converter>>>,
+    retile: std::sync::Mutex<Retile>,
     budget: Arc<Budget>,
     in_flight: HashMap<u64, (Arc<NativeImage>, TicketSet)>,
+}
+
+#[derive(Default)]
+struct Retile {
+    converter: Option<super::detile::Converter>,
+    staging: Option<(crate::queue::GpuBuf, Allocation)>,
+    disabled: bool,
 }
 
 struct Budget {
@@ -48,6 +56,7 @@ impl NativeImagePool {
     pub fn new(device: Arc<Device>, limit: u64) -> Self {
         Self {
             converter: Default::default(),
+            retile: Default::default(),
             device, budget: Arc::new(Budget { limit, used: AtomicU64::new(0) }),
             in_flight: HashMap::new(),
         }
@@ -99,6 +108,57 @@ impl NativeImagePool {
             return Ok(None);
         }
         Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into() })))
+    }
+
+    /// Convert only an already retired shadow, into private memory. The caller
+    /// still owns the guest guard and decides which pages to publish after the
+    /// fence. Never expose a guest destination to the compute queue.
+    pub(crate) fn try_retile<R>(
+        &self, image: &NativeImage, guest: &mut [u8], for_cpu: bool,
+        publish: impl FnOnce(&mut [u8], &[u8]) -> R,
+    ) -> Option<Result<R, String>> {
+        let bytes = guest.len() as u64;
+        let range = image.guest_range();
+        if bytes != range.end - range.start || bytes > 32 * 1024 * 1024 {
+            return None;
+        }
+        let axes = super::detile::Axes::write_back(&image.plan, for_cpu)?;
+        let gfx = self.device.info.gfx?;
+        let mut state = self.retile.try_lock().ok()?;
+        let Retile { converter, staging, disabled } = &mut *state;
+        if *disabled { return None; }
+        if converter.is_none() {
+            match super::detile::Converter::create(&self.device, true) {
+                Ok(c) => *converter = Some(c),
+                Err(e) => {
+                    *disabled = true;
+                    eprintln!("native GPU retile unavailable: {e}");
+                    return None;
+                }
+            }
+        }
+        if staging.as_ref().is_none_or(|(buf, _)| buf.size < bytes) {
+            *staging = None;
+            let allocation = self.budget.reserve(bytes.next_multiple_of(1 << 16))?;
+            let buffer = crate::queue::GpuBuf::new(&self.device, bytes, false, false).ok()?;
+            *staging = Some((buffer, allocation));
+        }
+        let (dst, _) = staging.as_ref()?;
+        // Preserve all padding. The shader only scatters logical texels.
+        dst.write(0, guest);
+        match converter.as_mut()?.run(gfx, &axes, image.buffer.va, dst, None) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                // Never publish, fall back or reuse staging after an uncertain fence.
+                *disabled = true;
+                return Some(Err(e));
+            }
+        }
+        // SAFETY: the private queue is drained, and the staging lock prevents
+        // another conversion from touching the buffer during publication.
+        let tiled = unsafe { std::slice::from_raw_parts(dst.cpu, guest.len()) };
+        Some(Ok(publish(guest, tiled)))
     }
 
     /// Record a successful submission while the caller still owns its image.
