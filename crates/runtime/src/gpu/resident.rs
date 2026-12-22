@@ -734,13 +734,8 @@ const ROOMY_COLD: u32 = 5;
 /// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
 /// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
 /// binds its pages waited 13-21 ms a bind on the recording thread, other threads waiting for
-/// that bind (0.65-1.2 s of the benchmark's slow placements, 2026-12-01). `DS_BACK_READS=0`:
-/// off.
+/// that bind (0.65-1.2 s of the benchmark's slow placements, 2026-12-01).
 pub fn back_ahead_for(base: u64, len: u64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_BACK_READS").ok().as_deref() != Some("0")) {
-        return;
-    }
     back_ahead_for_any(base, len);
 }
 
