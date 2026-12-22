@@ -1526,14 +1526,21 @@ pub fn common_subset_with_image_uses(
         branches.push((At::Inst(k), At::Inst(to)));
     }
     let dead_end = |k: usize| code[k].is_endpgm() || matches!(code[k].base_name(), Some("s_branch" | "s_setpc_b64"));
-    // Relays: the instruction each stands after.
+    // Where no dead end is in reach (long straight code), a relay goes after a plain ALU
+    // instruction behind an `s_branch` over it: `skip`. (Not after SOPP, whose clauses, waits
+    // and branches it would split, nor after a PC read or write.)
+    let plain_alu = |k: usize| k + 1 < code.len() && matches!(code[k].enc, crate::Enc::Sop1 | crate::Enc::Sop2 | crate::Enc::Sopk | crate::Enc::Sopc
+        | crate::Enc::Vop1 | crate::Enc::Vop2 | crate::Enc::Vopc | crate::Enc::Vop3 | crate::Enc::Vop3p)
+        && !matches!(code[k].base_name(), Some("s_getpc_b64" | "s_setpc_b64" | "s_swappc_b64" | "s_cbranch_join" | "s_rfe_b64"));
+    // Relays: the instruction each stands after, and whether a skip word precedes it.
     let mut relays: Vec<usize> = Vec::new();
+    let mut skip: Vec<bool> = Vec::new();
     let reach = i16::MAX as i64 - 8;
     let offsets = loop {
         // Where everything is, in words.
         let mut after = vec![0u32; code.len() + 1];
-        for &k in &relays {
-            after[k] += 1;
+        for (r, &k) in relays.iter().enumerate() {
+            after[k] += 1 + skip[r] as u32;
         }
         let mut pos = Vec::with_capacity(code.len() + 1);
         let mut at = 0i64;
@@ -1543,7 +1550,9 @@ pub fn common_subset_with_image_uses(
         }
         pos.push(at);
         // (Relays after one instruction stand in the order they were made.)
-        let relay_pos = |r: usize| pos[relays[r]] + chunks[relays[r]].len() as i64 + relays[..r].iter().filter(|&&k| k == relays[r]).count() as i64;
+        // (A skipped relay is the word after its skip.)
+        let relay_pos = |r: usize| pos[relays[r]] + chunks[relays[r]].len() as i64
+            + (0..r).filter(|&q| relays[q] == relays[r]).map(|q| 1 + skip[q] as i64).sum::<i64>() + skip[r] as i64;
         let place = |a: At| match a {
             At::Inst(k) => pos[k],
             At::Relay(r) => relay_pos(r),
@@ -1559,11 +1568,16 @@ pub fn common_subset_with_image_uses(
             let p = pos[k] + chunks[k].len() as i64 + after[k] as i64;
             (p - p0 - 1).abs() <= reach - 64 && (p > p0.min(p1) && p < p0.max(p1))
         };
-        let site = if p1 > p0 { (0..code.len()).rev().find(|&k| dead_end(k) && fits(k)) } else { (0..code.len()).find(|&k| dead_end(k) && fits(k)) };
+        let find = |ok: &dyn Fn(usize) -> bool| if p1 > p0 { (0..code.len()).rev().find(|&k| ok(k) && fits(k)) } else { (0..code.len()).find(|&k| ok(k) && fits(k)) };
+        let (site, skipped) = match find(&dead_end) {
+            Some(k) => (Some(k), false),
+            None => (find(&plain_alu), true),
+        };
         let Some(k) = site else {
             return Err(Refusal("a branch longer than the instruction holds, and no place for a relay".into()));
         };
         relays.push(k);
+        skip.push(skipped);
         let r = relays.len() - 1;
         branches[b].1 = At::Relay(r);
         branches.push((At::Relay(r), to));
@@ -1585,10 +1599,17 @@ pub fn common_subset_with_image_uses(
         };
         *w = *w & 0xFFFF_0000 | (off as i16 as u16) as u32;
     }
+    // (`s_branch 1`: over the one relay word after it.)
+    let over = jump & 0xFFFF_0000 | 1;
     let mut out = Vec::new();
     for (k, c) in chunks.iter().enumerate() {
         out.extend_from_slice(c);
-        out.extend(relays.iter().enumerate().filter(|&(_, &at)| at == k).map(|(r, _)| relay_words[r]));
+        for (r, _) in relays.iter().enumerate().filter(|&(_, &at)| at == k) {
+            if skip[r] {
+                out.push(over);
+            }
+            out.push(relay_words[r]);
+        }
     }
     Ok((out, st))
 }
@@ -2941,6 +2962,38 @@ mod tests {
         assert_eq!(st.mul_adds, 12_000);
         assert!(st.relays >= 1, "{st:?}");
         assert!(out.len() > 48_000);
+        let (s0, v0) = run(&w, 4);
+        let (s1, v1) = run(&out, 4);
+        assert_eq!(s0, s1);
+        assert_eq!(v0, v1);
+        assert!(f32::from_bits(v0[3][3]) > 100.0, "the loop ran twice over its body");
+    }
+
+    /// The same loop with no dead end in its body (straight code: the evo's 0x8026f4100
+    /// refusal): relays stand after plain ALU instructions behind a branch over them, and the
+    /// program runs the same.
+    #[test]
+    fn relays_without_dead_ends_stand_behind_a_skip() {
+        let mut w: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+        a.vop1("v_mov_b32", 3, L(1.0f32.to_bits()));
+        a.sop1("s_mov_b32", 4, crate::asm::Src::I(2));
+        w.extend(a.words());
+        let top = w.len();
+        w.extend(std::iter::repeat_n(vop2_raw("v_mac_f32", 3, 256 + 1, 2), 12_000));
+        let mut a = Asm::new();
+        a.sop2("s_sub_u32", 4, crate::asm::Src::S(4), crate::asm::Src::I(1));
+        a.sopc("s_cmp_lg_u32", crate::asm::Src::S(4), crate::asm::Src::I(0));
+        w.extend(a.words());
+        let back = top as i64 - (w.len() as i64 + 1);
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.end();
+        w.extend(a.words());
+        let (out, st) = common_ftz(&w, None).unwrap();
+        assert!(st.relays >= 1, "{st:?}");
         let (s0, v0) = run(&w, 4);
         let (s1, v1) = run(&out, 4);
         assert_eq!(s0, s1);
