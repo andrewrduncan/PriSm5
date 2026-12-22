@@ -2504,6 +2504,50 @@ pub(super) fn import_missed(a: u64) -> Missed {
     if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
 }
 
+/// Pages in guest memory in [start, end) that shaders read through the guest page table without a
+/// mapping (`pagetable::page_in_regions`): what the title has mapped and usable there is imported;
+/// a valid import window there is mapped into the table again (its entries may have been
+/// cleared). Returns the bytes imported, the windows mapped again, and whether nothing was found.
+pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
+    let (mut bytes, mut remapped, mut found) = (0u64, 0u64, false);
+    let mut a = start;
+    while a < end {
+        if let Some((s, e, _, buf, _)) = window_buffer_of(a) {
+            super::pagetable::map(s, e - s, hal::buffer_address(buf));
+            remapped += 1;
+            found = true;
+            a = e.max(a + 0x1000);
+            continue;
+        }
+        let Some((vs, ve, unusable)) = crate::mem::mapping_read().find(a).map(|v| (v.start, v.end(), missed_unusable(v.kind, v.prot))) else {
+            a = (a + 0x1000) & !0xFFF;
+            continue;
+        };
+        let seg_end = ve.min(end);
+        if unusable.is_none() {
+            // (Up to the next window: one is met there.)
+            let mut e = seg_end;
+            let mut p = a + 0x1000;
+            while p < seg_end {
+                if window_buffer_of(p).is_some() {
+                    e = p;
+                    break;
+                }
+                p += 0x1_0000;
+            }
+            let s = a.max(vs) & !0xFFF;
+            if e > s && import_span(s, e - s).is_some() {
+                bytes += e - s;
+                found = true;
+            }
+            a = e;
+        } else {
+            a = seg_end;
+        }
+    }
+    (bytes, remapped, !found)
+}
+
 /// Maps every import window into the guest page table (when it is made).
 pub(super) fn map_imports_into_table() {
     for s in spans_read().iter().filter(|s| s.valid) {

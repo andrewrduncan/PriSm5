@@ -302,5 +302,6 @@ impl Backend for VulkanBackend {
 
     fn status(&self, out: &mut String) {
         out.push_str(&exec::status());
+        out.push_str(&super::pagetable::page_in_line());
     }
 }

@@ -720,6 +720,10 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// region read once is checked before each such command from then on.)
 pub const PT_REGION_SHIFT: u32 = 18;
 pub const PT_REGIONS: u64 = 64;
+/// The regions reads through unmapped pages are reported by (`mem::paging::report_miss`): a u32
+/// per region, as [`PT_REGIONS`]'s, from this many bytes into the feedback words, set to 1. The
+/// runtime pages in every region so reported, not only the last address.
+pub const PT_MISS_REGIONS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -2349,6 +2353,11 @@ pub(crate) struct T<'a> {
     /// (`mem::pt_translate_on`), then its answer.
     pub next_page: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
+    /// A function variable (u64): the guest address of a GPU-resolved buffer access's byte
+    /// through a page the table does not map (0: none), reported once the instruction is done
+    /// (`mem::buffer_access`). Only the V#'s first page was checked: a view whose first page was
+    /// mapped read zeros above it, unreported, and nothing paged it in.
+    pub rt_missed: Option<Word>,
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
@@ -5178,6 +5187,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         one_piece: None,
         next_page: None,
         rt_vsharp: None,
+        rt_missed: None,
         rt_span: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
@@ -5501,6 +5511,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+    }
+    if !tr.spec.pt_linear {
+        let p64 = tr.b.type_pointer(None, StorageClass::Function, tr.t.u64);
+        let z = tr.u64c(0);
+        tr.rt_missed = Some(tr.b.variable(p64, None, StorageClass::Function, Some(z)));
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().chain(tr.plan.inst_tables.values()).copied().collect();
     table_pcs.sort();
@@ -9559,6 +9574,37 @@ pub(crate) mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// A GPU-resolved buffer's load (`Spec::gpu_res`) reports reads through pages the table does
+    /// not map twice: its V#'s first page (`check_rt_base`), and after the access any byte past
+    /// it (`T::rt_missed`): an 8 MiB ray tree whose first page was mapped read zeros above it,
+    /// unreported (Ratchet & Clank, 2026-12-22). `Spec::pt_linear` reports none.
+    #[test]
+    fn gpu_resolved_loads_report_misses_past_their_first_page() {
+        // buffer_load_dword v1, v0, s[0:3] idxen; buffer_store_dword v1, v0, s[4:7] idxen.
+        let words = [0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.addresses = true;
+        let r = plan.resources.iter().position(|r| r.read && !r.written).expect("the loaded buffer");
+        spec.gpu_res = 1 << r;
+        let atomics = |w: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < w.len() {
+                n += (w[i] & 0xFFFF == 234) as usize; // OpAtomicIAdd
+                i += (w[i] >> 16).max(1) as usize;
+            }
+            n
+        };
+        let a = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&a.spirv).unwrap();
+        spec.pt_linear = true;
+        let b = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(atomics(&a.spirv), atomics(&b.spirv) + 2, "with the table / linear");
     }
 
     /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].

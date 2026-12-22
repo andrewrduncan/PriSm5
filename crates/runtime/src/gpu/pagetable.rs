@@ -22,7 +22,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_MISS_REGIONS, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -41,7 +41,8 @@ const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+const FEEDBACK_BYTES: u64 = PT_MISS_REGIONS + 4 * REGIONS as u64;
+const _: () = assert!(PT_MISS_REGIONS == PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -908,7 +909,11 @@ fn words_are_peeked_without_a_fault() {
 /// that gave 0.
 pub fn page_in_misses() {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_N: AtomicU64 = AtomicU64::new(0);
     let (n, last) = misses();
+    if n as u64 != LAST_N.swap(n as u64, Ordering::Relaxed) || PAGE_IN_LEFT.load(Ordering::Relaxed) {
+        page_in_regions();
+    }
     if n == 0 || LAST.swap(last, Ordering::Relaxed) == last {
         return;
     }
@@ -918,6 +923,91 @@ pub fn page_in_misses() {
         let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
         crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}; {}{}; batch {} completed", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(last), lost_tree_line(last), super::exec::completed_seq());
     }
+}
+
+/// Bytes of missed regions paged in a flip at most (`page_in_regions`); the rest waits for the next.
+const PAGE_IN_BUDGET: u64 = 64 << 20;
+/// Regions were left for the next flip.
+static PAGE_IN_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Paged in so far: [regions, bytes imported, windows mapped again, regions with nothing to import].
+static PAGED_IN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Every region shaders reported reading through an unmapped page (`PT_MISS_REGIONS`), in runs of
+/// adjacent regions, paged in (`exec::page_in_range`) up to `PAGE_IN_BUDGET` bytes a flip. One
+/// address a flip (`page_in_misses`'s last) left a ray tree's pages unread for minutes: its leaf
+/// lists read as zeros and their walks never ended (Ratchet & Clank, 1M such reads, 2026-12-22).
+fn page_in_regions() {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    let words = PT_MISS_REGIONS as usize / 4;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for r in 0..REGIONS {
+        // SAFETY: host-visible words the shaders store 1 into.
+        if unsafe { std::ptr::read_volatile(t.feedback.add(words + r)) } == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(l) if l.1 == r => l.1 = r + 1,
+            _ => runs.push((r, r + 1)),
+        }
+    }
+    let mut spent = 0u64;
+    let mut left = false;
+    for (a, b) in regions_within(&runs, PAGE_IN_BUDGET >> PT_REGION_SHIFT, &mut left) {
+        for r in a..b {
+            unsafe { std::ptr::write_volatile(t.feedback.add(words + r), 0) };
+        }
+        let start = PT_BASE + ((a as u64) << PT_REGION_SHIFT);
+        let end = PT_BASE + ((b as u64) << PT_REGION_SHIFT);
+        let (bytes, remapped, none) = super::exec::page_in_range(start, end);
+        spent += bytes;
+        PAGED_IN[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+        PAGED_IN[1].fetch_add(bytes, Ordering::Relaxed);
+        PAGED_IN[2].fetch_add(remapped, Ordering::Relaxed);
+        PAGED_IN[3].fetch_add(none as u64, Ordering::Relaxed);
+    }
+    PAGE_IN_LEFT.store(left, Ordering::Relaxed);
+    let _ = spent;
+}
+
+/// The first of `runs` (region ranges) that together hold at most `budget` regions; a run longer
+/// than the budget is cut. `left`: some were not taken.
+fn regions_within(runs: &[(usize, usize)], budget: u64, left: &mut bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut n = 0u64;
+    for &(a, b) in runs {
+        if n >= budget {
+            *left = true;
+            break;
+        }
+        let take = ((b - a) as u64).min(budget - n) as usize;
+        out.push((a, a + take));
+        n += take as u64;
+        if take < b - a {
+            *left = true;
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn missed_regions_are_paged_in_within_a_budget() {
+    let mut left = false;
+    assert_eq!(regions_within(&[(0, 2), (5, 6)], 8, &mut left), vec![(0, 2), (5, 6)]);
+    assert!(!left);
+    assert_eq!(regions_within(&[(0, 2), (5, 9)], 4, &mut left), vec![(0, 2), (5, 7)]);
+    assert!(left);
+    left = false;
+    assert_eq!(regions_within(&[(0, 4), (5, 9)], 4, &mut left), vec![(0, 4)]);
+    assert!(left);
+}
+
+/// Status line: what `page_in_regions` did.
+pub fn page_in_line() -> String {
+    let v: Vec<u64> = PAGED_IN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let (n, last) = misses();
+    format!("    guest page table misses: {n} reads (last {last:#x}); missed regions paged in: {} (256 KiB each), {} MiB imported, {} windows mapped again, {} regions with nothing to import (unmapped, reserved or no access)\n", v[0], v[1] >> 20, v[2], v[3])
 }
 
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
