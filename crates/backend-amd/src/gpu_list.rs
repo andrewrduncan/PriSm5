@@ -61,11 +61,13 @@ pub struct HostProgram {
     pub rsrc2: u32,
 }
 
-/// The translator's inputs besides the list: where the list returns to, which guest ranges are
-/// live and not shadowed (LOAD sources), the register pairs at a source (the GPU reads them), and
-/// the program table, keyed (guest code VA, RSRC1, RSRC2, wave32).
+/// The translator's inputs besides the list: where the list returns to, the user data the caller
+/// had set before its branch (the CPU's register file: known values, by register), which guest
+/// ranges are live and not shadowed (LOAD sources), the register pairs at a source (the GPU reads
+/// them), and the program table, keyed (guest code VA, RSRC1, RSRC2, wave32).
 pub struct Inputs<'a> {
     pub return_va: u64,
+    pub user_in: [Option<u32>; 16],
     pub readable: &'a dyn Fn(u64, u64) -> bool,
     pub pairs: &'a dyn Fn(u64, u32) -> Option<Vec<(u32, u32)>>,
     pub programs: &'a dyn Fn(u64, u32, u32, bool) -> Option<HostProgram>,
@@ -76,7 +78,7 @@ struct Sh {
     pgm: [Option<u32>; 2],
     rsrc: [Option<u32>; 3],
     threads: [Option<u32>; 3],
-    user: [u32; 16],
+    user: [Option<u32>; 16],
 }
 
 impl Sh {
@@ -89,7 +91,7 @@ impl Sh {
             RSRC3 => self.rsrc[2] = Some(value),
             RESOURCE_LIMITS => {}
             r if NUM_THREAD.contains(&r) => self.threads[(r - 0x207) as usize] = Some(value),
-            r if USER_DATA.contains(&r) => self.user[(r - 0x240) as usize] = value,
+            r if USER_DATA.contains(&r) => self.user[(r - 0x240) as usize] = Some(value),
             _ => return false,
         }
         true
@@ -99,7 +101,8 @@ impl Sh {
 /// The guest dispatches of `words` (state carried in from before the list: `sh_in`, none known
 /// here), or why not.
 fn parse(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<GuestDispatch>, Refusal> {
-    let mut sh = Sh::default();
+    // (CODEX 08:01: the caller's user data, or a refusal for a dispatch that reads one unknown.)
+    let mut sh = Sh { user: inputs.user_in, ..Sh::default() };
     let mut out = Vec::new();
     let mut at = 0;
     while at < words.len() {
@@ -155,9 +158,14 @@ fn parse(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<GuestDispatch>, Refus
                     return Err(Refusal::Unset { at });
                 };
                 let [Some(x), Some(y), Some(z)] = sh.threads else { return Err(Refusal::Unset { at }) };
+                // The program reads RSRC2.USER_SGPR of them: each must be known.
+                let reads = (r2 >> 1 & 31).min(16) as usize;
+                if sh.user[..reads].iter().any(Option::is_none) {
+                    return Err(Refusal::Unset { at });
+                }
                 out.push(GuestDispatch {
                     at, program: u64::from(lo) << 8 | u64::from(hi & 0xff) << 40,
-                    rsrc: [r1, r2, sh.rsrc[2].unwrap_or(0)], threads: [x, y, z], user: sh.user,
+                    rsrc: [r1, r2, sh.rsrc[2].unwrap_or(0)], threads: [x, y, z], user: sh.user.map(|u| u.unwrap_or(0)),
                     args_offset: body[0], initiator,
                 });
             }
@@ -229,8 +237,18 @@ mod tests {
         }
     }
 
+    /// The pair blocks with the shared one not setting user data 4 (the caller's must).
+    fn pairs_without_4(va: u64, count: u32) -> Option<Vec<(u32, u32)>> {
+        let mut p = pairs(va, count)?;
+        if va == BLOCK {
+            p.retain(|&(reg, _)| reg != 0x244);
+            p.push((RESOURCE_LIMITS, 0));
+        }
+        Some(p)
+    }
+
     fn translate_with(words: &[u32], readable: &dyn Fn(u64, u64) -> bool, programs: &dyn Fn(u64, u32, u32, bool) -> Option<HostProgram>) -> Result<Vec<(GuestDispatch, HostProgram)>, Refusal> {
-        translate(words, &Inputs { return_va: RETURN, readable, pairs: &pairs, programs })
+        translate(words, &Inputs { return_va: RETURN, user_in: [None; 16], readable, pairs: &pairs, programs })
     }
 
     fn placed(va: u64, _: u32, _: u32, wave32: bool) -> Option<HostProgram> {
@@ -274,6 +292,19 @@ mod tests {
         assert!(matches!(translate_with(&w, &|_, _| true, &placed), Err(Refusal::Initiator { at: 14, .. })));
     }
 
+    /// CODEX 08:01: user data the list does not set comes from the caller, or the dispatch
+    /// refuses (RSRC2 0x90: eight user SGPRs read).
+    #[test]
+    fn user_data_not_set_in_the_list_comes_from_the_caller_or_refuses() {
+        let w = list(2);
+        let with = |user_in| translate(&w, &Inputs { return_va: RETURN, user_in, readable: &|_, _| true, pairs: &pairs_without_4, programs: &placed });
+        assert_eq!(with([None; 16]), Err(Refusal::Unset { at: 14 }));
+        let mut known = [None; 16];
+        known[4] = Some(0x77);
+        let out = with(known).unwrap();
+        assert_eq!(out[1].0.user[4], 0x77);
+    }
+
     #[test]
     fn the_list_must_end_by_returning_to_its_caller() {
         let mut w: Vec<u32> = record(0);
@@ -293,7 +324,8 @@ mod tests {
         let Some(words) = dumped() else { return };
         let Some(ret) = std::env::var("DS_GPU_LIST_RETURN").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) else { return };
         let any_block = |_: u64, count: u32| pairs(BLOCK, count);
-        let out = parse(&words, &Inputs { return_va: ret, readable: &|_, _| true, pairs: &any_block, programs: &|_, _, _, _| None }).unwrap();
+        // (The pair blocks were not dumped: the caller's user data stands for what they set.)
+        let out = parse(&words, &Inputs { return_va: ret, user_in: [Some(0); 16], readable: &|_, _| true, pairs: &any_block, programs: &|_, _, _, _| None }).unwrap();
         let expected = std::env::var("DS_GPU_LIST_RECORDS").ok().and_then(|v| v.parse().ok());
         assert!(expected.is_none_or(|n: usize| n == out.len()), "{} records", out.len());
         assert!(out.iter().all(|d| d.initiator == 0x8041), "initiators");
