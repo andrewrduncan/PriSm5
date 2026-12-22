@@ -8857,8 +8857,15 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// Labels written GPU-side in batches not yet submitted (address & !7 ->
 /// the owning queue's submit request): a command processor about to block on
 /// one asks the owner to submit, which registers its promise.
-/// Plain labels [held back, written again before that, left to the CPU] (`Exec::late_label`).
-pub static LATE_LABELS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Plain labels [held back, written again before that, left to the CPU, reads of the command
+/// processor that found one held back] (`Exec::late_label`, `Cp::sync_reads`).
+pub static LATE_LABELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Whether one of the labels held back (address, value, bytes) lies in one of `reads`
+/// (address, bytes).
+fn labels_in_reads(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
+    labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
+}
+
 /// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
 /// each written in its place, ending the run).
 pub fn late_labels_on() -> bool {
@@ -8872,7 +8879,7 @@ fn late_labels_part() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU", v[0] + v[1], v[1], v[2])
+    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads of the command processor waited for one", v[0] + v[1], v[1], v[2], v[3])
 }
 
 static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
@@ -10969,6 +10976,23 @@ fn own_narrow_wait(open: bool, unsent: bool, latest: Option<u64>) -> Result<u64,
         (false, true, _) => Err(3),
         (false, false, Some(s)) => Ok(s),
         (false, false, None) => Err(3),
+    }
+}
+
+#[cfg(test)]
+mod late_label_tests {
+    use super::labels_in_reads;
+
+    /// A read meets a held label by any byte of either, and not by touching it.
+    #[test]
+    fn a_read_meets_the_labels_it_covers() {
+        let held = [(0x1000, 0, 4), (0x2000, 7, 8)];
+        assert!(labels_in_reads(&held, &[(0x1000, 4)]));
+        assert!(labels_in_reads(&held, &[(0x3000, 4), (0x0ff0, 0x14)]));
+        assert!(labels_in_reads(&held, &[(0x2004, 4)]));
+        assert!(!labels_in_reads(&held, &[(0x1004, 4), (0x0ffc, 4), (0x2008, 0x100)]));
+        assert!(!labels_in_reads(&[], &[(0x1000, 4)]));
+        assert!(!labels_in_reads(&held, &[]));
     }
 }
 
@@ -23090,7 +23114,7 @@ impl Exec {
         if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
             return None;
         }
-        let late = self.late_labels.iter().any(|l| reads.iter().any(|&(a, n)| l.0 < a + n && a < l.0 + l.2 as u64));
+        let late = self.late_labels_overlap(reads);
         match own_narrow_wait(self.pending.overlaps_any(reads), late || self.closed_overlap(reads), self.inflight.latest(reads, done_seq())) {
             Ok(s) => Some(s),
             Err(k) => {
@@ -23241,6 +23265,11 @@ impl Exec {
             }));
             self.pending_promises.push((a, v, bytes));
         }
+    }
+
+    /// Whether a label held back (`late_label`) lies in one of `reads`.
+    pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
+        labels_in_reads(&self.late_labels, reads)
     }
 
     /// Whether a label at `a` is held back (`late_label`).
