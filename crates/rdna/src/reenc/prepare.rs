@@ -1282,7 +1282,7 @@ mod tests {
         // Room in user data: the pointer stays where the draw puts it.
         let p = prepare(&clobber(22)).unwrap_or_else(|e| panic!("{}", e.0));
         assert_eq!((p.table_user_sgpr, p.host_user_sgprs), (14, 16));
-        assert!(p.prepared.listing.contains("s[22:23]") && !p.prepared.listing.contains("s_mov_b64 s[22:23]") && !p.prepared.listing.contains(", s[20:21]"), "{}", p.prepared.listing);
+        assert!(p.prepared.listing.contains("s[22:23]") && !p.prepared.listing.contains("s_mov_b64"), "{}", p.prepared.listing);
         // None: s[20:21] holds it at entry, copied before the program's own first write there.
         let p = prepare(&clobber(42)).unwrap_or_else(|e| panic!("{}", e.0));
         assert_eq!((p.table_user_sgpr, p.host_user_sgprs), (12, 14));
