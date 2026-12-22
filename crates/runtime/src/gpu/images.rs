@@ -13920,8 +13920,10 @@ mod after_reload_tests {
         note_after_reload(&small, 1);
         note_after_reload(&big, 0);
         note_after_reload(&big, 1);
-        assert_eq!(after_reload_of(0x5000_0000, 3840, 2160, hal::Format::R16G16_SFLOAT), "; first use after: stored to 1, sampled 0, drawn into 0");
+        let line = after_reload_of(0x5000_0000, 3840, 2160, hal::Format::R16G16_SFLOAT);
+        assert!(line.starts_with("; first use after: stored to 1, sampled 0, drawn into 0 (stored by 0x"), "{line}");
         assert_eq!(after_reload_of(0x5000_0000, 960, 816, hal::Format::R8_UNORM), "");
         AFTER_RELOAD.lock().as_mut().unwrap().remove(&big);
+        FIRST_STORERS.lock().as_mut().unwrap().retain(|(k, _), _| *k != big);
     }
 }
