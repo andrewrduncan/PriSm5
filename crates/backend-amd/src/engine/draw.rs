@@ -2134,6 +2134,11 @@ mod stage_plan_tests {
         assert_ne!(refused(0x30, volume), refused(0x30, "T# requires a nontrivial host image layout (type 9 sw 24 read)"));
         assert_ne!(es_class_key(Ok(vec![1])), refused(0x30, volume));
         assert_ne!(es_class_key(Ok(vec![1])), es_class_key(Ok(vec![2])));
+        // R2 06:35: the same reason in different code never shares a placed-stage key.
+        let key = |words: &[u32]| stage_key((GraphicsStage::Primitive as u8, 0x1000, 0, 0x10, 64), words, false,
+            Some(refused(0x30, volume)), &[], Vec::new());
+        assert_eq!(key(&[1, 2, 0xbfb00000]), key(&[1, 2, 0xbfb00000]));
+        assert_ne!(key(&[1, 2, 0xbfb00000]), key(&[1, 3, 0xbfb00000]));
     }
 
     /// R2 06:06: a GFX12 pixel stage's refusal is cached by class. Two refusals of the same kind
