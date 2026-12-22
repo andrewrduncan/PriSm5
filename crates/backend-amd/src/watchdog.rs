@@ -168,6 +168,7 @@ pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<
 /// One queue as the watchdog sees it (the queue holds the `Arc`).
 pub(crate) struct Watched {
     id: QueueId,
+    fatal: AtomicBool,
     submitted: AtomicU64,
     /// The queue's timeline; `None` once the queue is being dropped (taken under this lock
     /// before its context and syncobj go).
@@ -177,7 +178,7 @@ pub(crate) struct Watched {
 
 impl Watched {
     pub(crate) fn register(id: QueueId, handle: QueueHandle) -> Arc<Watched> {
-        let w = Arc::new(Watched { id, submitted: AtomicU64::new(0), handle: Mutex::new(Some(handle)), recent: Mutex::new(VecDeque::new()) });
+        let w = Arc::new(Watched { id, fatal: AtomicBool::new(false), submitted: AtomicU64::new(0), handle: Mutex::new(Some(handle)), recent: Mutex::new(VecDeque::new()) });
         let mut g = QUEUES.lock().unwrap();
         g.retain(|q| q.strong_count() > 0);
         g.push(Arc::downgrade(&w));
@@ -196,10 +197,48 @@ impl Watched {
         }
     }
 
+    /// An accepted private IB did not retire within its deadline or the
+    /// completion query failed. Leave its mapping guard and allocations on
+    /// the waiting stack until process teardown. Never unwind into a retry.
+    pub(crate) fn fatal_wait(&self) -> ! {
+        STOPPED.store(true, Release);
+        self.fatal.store(true, Release);
+        if running() {
+            // The watchdog polls every 250 ms. Give its normal dump and
+            // shutdown path (10 s backstop) time to finish, even if this
+            // ticket happens to signal between the timeout and the poll.
+            std::thread::sleep(Duration::from_secs(12));
+        }
+        // No watchdog (fixtures), or its dump/shutdown itself blocked.
+        // SAFETY: _exit runs no destructors on GPU-owned memory.
+        unsafe { libc::_exit(19) } // runtime EXIT_NATIVE_HANG
+    }
+
     /// The queue is going: the watchdog stops querying it.
     pub(crate) fn retire(&self) {
         self.handle.lock().unwrap().take();
     }
+}
+
+#[test]
+fn private_timeout_exits_without_releasing_the_borrow() {
+    const CHILD: &str = "PRISM_TEST_PRIVATE_WATCHDOG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        struct Borrow;
+        impl Drop for Borrow {
+            fn drop(&mut self) { std::process::exit(99); }
+        }
+        let _borrow = Borrow;
+        let watch = Watched {
+            id: QueueId(15), fatal: AtomicBool::new(false), submitted: AtomicU64::new(1),
+            handle: Mutex::new(None), recent: Mutex::new(VecDeque::new()),
+        };
+        watch.fatal_wait();
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, "1").args(["--exact", "watchdog::private_timeout_exits_without_releasing_the_borrow"])
+        .status().unwrap();
+    assert_eq!(result.code(), Some(19));
 }
 
 /// Whether the watchdog stopped submissions.
@@ -345,7 +384,7 @@ pub fn start(limit: Duration, period: Duration, on_trip: Box<dyn FnOnce(Trip) + 
                         Some(i) => seen[i].1 = s,
                         None => seen.push((q.id, s)),
                     }
-                    if stall {
+                    if stall || q.fatal.load(Acquire) {
                         stalled.push((q.clone(), submitted, completed, now.duration_since(s.since)));
                     } else {
                         others.push((q.id, submitted, completed));
