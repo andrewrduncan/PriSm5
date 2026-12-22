@@ -1176,6 +1176,12 @@ s_endpgm
         }
         // This queue orders the raster writes before any later draw's sampling.
         let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        if super::native_table::audit_retiles() && spans.writes.is_some() {
+            super::native_table::PRIVATE_COLOURS.with(|v| {
+                v.borrow_mut().extend(rendered_shadows.iter().map(|&(base, w, h, bpp)|
+                    (base, base.saturating_add(u64::from(w) * u64::from(h) * bpp))));
+            });
+        }
         for key in rendered_shadows {
             shadows.get_mut(&key).unwrap().rendered = true;
         }

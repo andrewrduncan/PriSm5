@@ -33,6 +33,34 @@ thread_local! {
     static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+// Audit only. A private CB contributes a logical guest span to Access
+// even though the actual render goes to gfx12_colour_shadow's own BO.
+thread_local! {
+    pub(super) static PRIVATE_COLOURS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn audit_retiles() -> bool {
+    static AUDIT: OnceLock<bool> = OnceLock::new();
+    *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1"))
+}
+
+// Each accepted private CB adds one element to both vectors. Count
+// occurrences: an identical CP or buffer write is an additional overlap.
+fn retile_hits(range: &std::ops::Range<u64>, writes: &[(u64, u64)], private: &[(u64, u64)]) -> (usize, usize) {
+    let count = |v: &[(u64, u64)]| v.iter().filter(|&&(a, b)| a < range.end && range.start < b).count();
+    (count(writes), count(private))
+}
+
+#[test]
+fn raw_retile_audit_keeps_duplicate_and_partial_writers() {
+    let range = 100..200;
+    let cb = (110, 190);
+    assert_eq!(retile_hits(&range, &[cb, (0, 100), (200, 300)], &[cb]), (1, 1));
+    assert_eq!(retile_hits(&range, &[cb, cb], &[cb]), (2, 1));
+    assert_eq!(retile_hits(&range, &[cb, (199, 205)], &[cb]), (2, 1));
+    assert_eq!(retile_hits(&range, &[(90, 101)], &[]), (1, 0));
+}
+
 /// `checked` of a shadow whose guest bytes a known GPU write changes: checked again at its
 /// next use, after that write completes.
 const STALE: u64 = u64::MAX;
@@ -1250,6 +1278,15 @@ impl NativeBackend {
                 let elapsed = t0.elapsed();
                 super::step("shadow: GPU retile", elapsed);
                 count_retile(&mut super::TIMES.lock().unwrap(), why, elapsed);
+                if why == Publication::Writes.label() && audit_retiles() {
+                    let flip = self.skipped.flips.load(Ordering::Relaxed);
+                    if flip <= 600 {
+                        let (hits, private) = WRITES.with(|w| PRIVATE_COLOURS.with(|p|
+                            retile_hits(&range, &w.borrow(), &p.borrow())));
+                        eprintln!("native raw retile flip={flip} {:#x}..{:#x} hits={hits} private={private} us={}",
+                            range.start, range.end, elapsed.as_micros());
+                    }
+                }
             }
             result
         } else { None };

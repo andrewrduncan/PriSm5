@@ -999,6 +999,8 @@ impl NativeBackend {
             std::env::var("DS_NATIVE_BINK_TRACE").as_deref() == Ok("1")
         });
         let mut movie_depth = 0;
+        let audit = native_table::audit_retiles();
+        if audit { native_table::PRIVATE_COLOURS.with(|v| v.borrow_mut().clear()); }
         native_table::PENDING.with(|p| p.borrow_mut().clear());
         SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
         let mut previous_acquire = None;
@@ -1020,6 +1022,7 @@ impl NativeBackend {
             let acquire = if fold && item.is_none() { stream::acquire(list, index) } else { None };
             if acquire.is_some() && previous_acquire == acquire { continue; }
             previous_acquire = None;
+            let private_mark = audit.then(|| native_table::PRIVATE_COLOURS.with(|v| v.borrow().len()));
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
             let t0 = Instant::now();
@@ -1074,6 +1077,9 @@ impl NativeBackend {
             match result {
                 Ok(()) => previous_acquire = acquire,
                 Err(e) if standalone => {
+                    if let Some(n) = private_mark {
+                        native_table::PRIVATE_COLOURS.with(|v| v.borrow_mut().truncate(n));
+                    }
                     out.truncate(mark);
                     label_audit::skipped(lane, work.node.source.address, &work.node.op);
                     self.skipped.note(&e);
@@ -1509,6 +1515,10 @@ impl NativeBackend {
         before(&access)?;
         // (Known GPU writes, ordered against the native shadows of those bytes.)
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
+        // Unknown shader writes drop the entire shader vector before CP destinations are added.
+        if access.writes.is_none() && native_table::audit_retiles() {
+            native_table::PRIVATE_COLOURS.with(|v| v.borrow_mut().clear());
+        }
         let mut known_writes = access.writes.clone().unwrap_or_default();
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
         self.table_before_writes(&known_writes);
