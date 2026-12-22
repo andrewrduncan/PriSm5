@@ -2235,13 +2235,93 @@ fn start_gds_poll(p: *mut u8) {
     });
 }
 
+/// How long a buffer the GPU cannot do without waits for video memory. An allocation refused
+/// because video memory had just run out (`GATE_MS`) is refused for a quarter of a second, whatever
+/// was freed since; the images' eviction frees some meanwhile.
+const NEEDED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `make` tried again, `pause` between the tries, until it succeeds or `limit` has passed.
+fn until_made<T, E>(limit: std::time::Duration, mut make: impl FnMut() -> Result<T, E>, mut pause: impl FnMut() -> std::time::Duration) -> Result<T, E> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match make() {
+            Err(_) if waited < limit => waited += pause(),
+            done => return done,
+        }
+    }
+}
+
+/// A GPU-only buffer made once and needed from then on: video memory if there is any within
+/// `NEEDED_WAIT`, else host memory (slower, but right). (An allocation refused in a full moment
+/// ended the program: Ratchet & Clank, 2026-12-22, its 32 MiB of LDS slices.)
+fn needed_buffer(name: &str, size: u64, usage: hal::BufUsage) -> (hal::Buffer, hal::Memory) {
+    let t0 = std::time::Instant::now();
+    let pause = || {
+        let step = std::time::Duration::from_millis(50);
+        std::thread::sleep(step);
+        step
+    };
+    match until_made(NEEDED_WAIT, || hal::device_buffer(size, usage), pause) {
+        Ok(b) => {
+            if t0.elapsed().as_millis() >= 50 {
+                crate::warn!("gpu: {name}: {size} bytes of video memory only after {} ms", t0.elapsed().as_millis());
+            }
+            b
+        }
+        Err(e) => {
+            crate::warn!("gpu: {name}: {size} bytes in host memory, no video memory in {} ms ({e})", t0.elapsed().as_millis());
+            let (buf, mem, _) = hal::host_buffer(size, usage).unwrap_or_else(|h| panic!("{name}: {e}; in host memory: {h}"));
+            (buf, mem)
+        }
+    }
+}
+
+#[cfg(test)]
+mod until_made_tests {
+    use super::until_made;
+    use std::time::Duration;
+
+    const STEP: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_refusal_that_passes_is_waited_for() {
+        let (mut tries, mut pauses) = (0, 0);
+        let r: Result<i32, &str> = until_made(
+            STEP * 10,
+            || {
+                tries += 1;
+                if tries < 4 { Err("refused") } else { Ok(tries) }
+            },
+            || {
+                pauses += 1;
+                STEP
+            },
+        );
+        assert_eq!((r, pauses), (Ok(4), 3));
+    }
+
+    #[test]
+    fn one_that_lasts_ends_with_its_error() {
+        let mut tries = 0;
+        let r: Result<(), &str> = until_made(
+            STEP * 10,
+            || {
+                tries += 1;
+                Err("refused")
+            },
+            || STEP,
+        );
+        assert_eq!((r, tries), (Err("refused"), 11));
+    }
+}
+
 /// Device-memory LDS (`rdna::translate::BindingKind::LdsSlices`), made when a program first needs
 /// it: the slot bitmap zeroed (every slot free), the slices as they come.
 fn lds_slices() -> hal::Buffer {
     static SLICES: std::sync::OnceLock<hal::Buffer> = std::sync::OnceLock::new();
     *SLICES.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
-        let (buf, _) = hal::device_buffer(rdna::translate::LDS_SLICES_BYTES, usage).expect("LDS slices buffer");
+        let (buf, _) = needed_buffer("LDS slices buffer", rdna::translate::LDS_SLICES_BYTES, usage);
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
         let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
         let fence = hal::create_fence(false).expect("fence");
@@ -2268,13 +2348,13 @@ fn fixed() -> &'static Fixed {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
-        let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
+        let (dummy, _) = needed_buffer("dummy buffer", DUMMY_BYTES, usage);
         let (zero, _, _) = hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
         }
-        let (lodstats, _) = hal::device_buffer(super::lodstats::SLOT_BYTES, usage).expect("LOD statistics buffer");
+        let (lodstats, _) = needed_buffer("LOD statistics buffer", super::lodstats::SLOT_BYTES, usage);
         let (lod_readback, _, lod_readback_ptr) = hal::host_buffer(super::lodstats::SLOT_BYTES * super::lodstats::RING as u64, usage).expect("LOD statistics readback");
         let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
