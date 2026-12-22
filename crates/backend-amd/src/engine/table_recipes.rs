@@ -162,6 +162,9 @@ struct Recipes {
     known: Mutex<HashMap<(u64, u64, u32, u32, u8, bool), Vec<Recipe>>>,
     journaled: Mutex<HashSet<u64>>,
     jobs: Mutex<HashMap<u64, Job>>,
+    /// Code keys whose journaled classes were already sent ahead (by a dispatch's plan or by
+    /// the watch): each is prepared once, even after its results were taken.
+    claimed: Mutex<HashSet<CodeKey>>,
     done: Condvar,
     worker: Mutex<Option<mpsc::Sender<(Arc<[u32]>, Recipe)>>>,
 }
@@ -181,7 +184,7 @@ fn recipes() -> &'static Recipes {
                 }
             }
         }
-        Recipes { path, known: Mutex::new(known), journaled: Mutex::new(journaled), jobs: Mutex::default(), done: Condvar::new(), worker: Mutex::new(None) }
+        Recipes { path, known: Mutex::new(known), journaled: Mutex::new(journaled), jobs: Mutex::default(), claimed: Mutex::default(), done: Condvar::new(), worker: Mutex::new(None) }
     })
 }
 
@@ -224,6 +227,9 @@ pub(super) fn code_seen(words: &Arc<[u32]>, launch: ComputeLaunch) {
     }
     let key = (words_hash(words), launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave, launch.host == NativeGfx::Gfx12);
     let Some(list) = r.known.lock().unwrap().get(&key).cloned() else { return };
+    if !claim(&r.claimed, key) {
+        return;
+    }
     for recipe in list {
         {
             let mut jobs = r.jobs.lock().unwrap();
@@ -255,16 +261,18 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
         }
         let host = Arc::downgrade(host);
         let _ = std::thread::Builder::new().name("native-table-watch".into()).spawn(move || {
-            let mut found = HashSet::new();
             loop {
                 std::thread::sleep(WATCH_EVERY);
                 let Some(host) = host.upgrade() else { return };
-                let keys: Vec<_> = recipes().known.lock().unwrap().keys().copied().filter(|k| !found.contains(k)).collect();
+                let keys: Vec<_> = {
+                    let claimed = recipes().claimed.lock().unwrap();
+                    recipes().known.lock().unwrap().keys().copied().filter(|k| !claimed.contains(k)).collect()
+                };
                 if keys.is_empty() {
                     continue;
                 }
                 let t0 = Instant::now();
-                for (key, words) in loaded(keys, &mut found, |va| host.program(va)) {
+                for (key, words) in loaded(keys, &recipes().claimed, |va| host.program(va)) {
                     let Some(launch) = recipes().known.lock().unwrap().get(&key).and_then(|l| l.first()).map(Recipe::launch) else { continue };
                     super::time("table ahead: code found by the watch", Duration::ZERO);
                     code_seen(&words, launch);
@@ -277,17 +285,21 @@ pub(super) fn watch(host: &Arc<dyn super::NativeHost>) {
 
 type CodeKey = (u64, u64, u32, u32, u8, bool);
 
-/// Of `keys`, those whose exact code (by its words' hash) is now in guest memory, with that
-/// code; each is noted in `found` and not returned again.
-fn loaded(keys: Vec<CodeKey>, found: &mut HashSet<CodeKey>, program: impl Fn(u64) -> Option<Arc<[u32]>>) -> Vec<(CodeKey, Arc<[u32]>)> {
+/// Whether this caller is the first to send `key`'s classes ahead (then it must).
+fn claim(claimed: &Mutex<HashSet<CodeKey>>, key: CodeKey) -> bool {
+    claimed.lock().unwrap().insert(key)
+}
+
+/// Of `keys`, those not yet claimed whose exact code (by its words' hash) is now in guest
+/// memory, with that code (`code_seen` claims them).
+fn loaded(keys: Vec<CodeKey>, claimed: &Mutex<HashSet<CodeKey>>, program: impl Fn(u64) -> Option<Arc<[u32]>>) -> Vec<(CodeKey, Arc<[u32]>)> {
     let mut out = Vec::new();
     for key @ (hash, code_base, ..) in keys {
-        if found.contains(&key) {
+        if claimed.lock().unwrap().contains(&key) {
             continue;
         }
         let Some(words) = program(code_base) else { continue };
         if words_hash(&words) == hash {
-            found.insert(key);
             out.push((key, words));
         }
     }
@@ -363,13 +375,31 @@ mod tests {
         let code: Arc<[u32]> = vec![0xbe80_0080u32, 0xbf81_0000].into();
         let other: Arc<[u32]> = vec![0xbe80_0081u32, 0xbf81_0000].into();
         let key = (words_hash(&code), 0x1000, 1, 2, 64, true);
-        let mut found = HashSet::new();
-        assert!(loaded(vec![key], &mut found, |_| None).is_empty(), "not loaded yet");
-        assert!(loaded(vec![key], &mut found, |_| Some(other.clone())).is_empty(), "other code at the address");
-        let hit = loaded(vec![key], &mut found, |va| (va == 0x1000).then(|| code.clone()));
+        let claimed = Mutex::new(HashSet::new());
+        assert!(loaded(vec![key], &claimed, |_| None).is_empty(), "not loaded yet");
+        assert!(loaded(vec![key], &claimed, |_| Some(other.clone())).is_empty(), "other code at the address");
+        let hit = loaded(vec![key], &claimed, |va| (va == 0x1000).then(|| code.clone()));
         assert_eq!(hit.len(), 1);
         assert_eq!(&*hit[0].1, &*code);
-        assert!(loaded(vec![key], &mut found, |_| Some(code.clone())).is_empty(), "found once");
+        assert!(claim(&claimed, key), "the watch's code_seen claims it");
+        assert!(loaded(vec![key], &claimed, |_| Some(code.clone())).is_empty(), "found once");
+    }
+
+    /// CODEX 05:54: a dispatch's plan sent the code ahead, its job finished and was taken; the
+    /// watch must not prepare it again (the claim is shared, not the watch's own).
+    #[test]
+    fn a_program_sent_ahead_by_its_dispatch_is_not_prepared_again_by_the_watch() {
+        let code: Arc<[u32]> = vec![0xbe80_0080u32, 0xbf81_0000].into();
+        let key = (words_hash(&code), 0x1000, 1, 2, 64, true);
+        let claimed = Mutex::new(HashSet::new());
+        let jobs: Mutex<HashMap<u64, Job>> = Mutex::default();
+        // The dispatch path: claimed, prepared, finished, taken.
+        assert!(claim(&claimed, key));
+        jobs.lock().unwrap().insert(7, Job::Done(Err("made".into())));
+        assert!(jobs.lock().unwrap().remove(&7).is_some());
+        // The watch then finds the same exact code: nothing to send, and no second claim.
+        assert!(loaded(vec![key], &claimed, |_| Some(code.clone())).is_empty());
+        assert!(!claim(&claimed, key));
     }
 
     #[test]
