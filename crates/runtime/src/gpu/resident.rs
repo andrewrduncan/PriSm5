@@ -497,10 +497,16 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         // too, the call's cost being the paging operation: TRIED.md
         // `bind_queue`, 2026-11-16.)
         let t0 = std::time::Instant::now();
-        let q = c.queue.lock();
-        let t1 = std::time::Instant::now();
-        let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
-        drop(q);
+        // (Binds on the queue that only binds, where the device has one: `Ctx::bind_sparse`. An
+        // unbind waits for the main queue's work: its memory is given away after it.)
+        let unbinds = binds.iter().any(|b| b.memory == vk::DeviceMemory::null());
+        let (t1, r) = if unbinds {
+            let q = c.queue.lock();
+            let t1 = std::time::Instant::now();
+            (t1, unsafe { c.device.queue_bind_sparse(*q, &[info], fence) })
+        } else {
+            (std::time::Instant::now(), c.bind_sparse(info, fence))
+        };
         super::vk::note_submit("vkQueueBindSparse", t0, t1);
         super::vk::mem_time("bind, with the queue's lock", 0, t0);
         super::vk::mem_time("bind, the call", 0, t1);
@@ -3200,10 +3206,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     let infos: Vec<vk::SparseBufferMemoryBindInfo> = bufs.iter().zip(&binds).map(|(&b, v)| vk::SparseBufferMemoryBindInfo::default().buffer(b).binds(v)).collect();
     let info = vk::BindSparseInfo::default().buffer_binds(&infos);
     let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
-    let r = {
-        let q = c.queue.lock();
-        unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
-    };
+    let r = c.bind_sparse(info, fence);
     let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
     hal::destroy_fence(fence);
     if let Err(e) = r {

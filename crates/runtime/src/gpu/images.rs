@@ -7402,10 +7402,7 @@ impl Images {
             // through is done before the image or its memory could be freed; a refused one did
             // nothing. No device-wide idle wait while other threads submit, the review of
             // 2026-12-02.)
-            let bound = {
-                let q = c.queue.lock();
-                c.device.queue_bind_sparse(*q, &[info], fence)
-            }
+            let bound = c.bind_sparse(info, fence)
             .map_err(|e| format!("vkQueueBindSparse: {e}"))
             .and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("its fence: {e}")));
             hal::destroy_fence(fence);

@@ -25,6 +25,15 @@ pub fn run() -> i32 {
             }
         };
     }
+    if std::env::var("DS_DB_BINDS").ok().as_deref() == Some("1") {
+        return match binds() {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::error!("bind bench: {e}");
+                2
+            }
+        };
+    }
     let copies_only = std::env::var("DS_DB_COPIES").ok().as_deref() == Some("1");
     #[cfg(target_os = "linux")]
     if matches!(std::env::var("DS_DB_GAPS").ok().as_deref(), Some("1" | "2")) {
@@ -46,6 +55,64 @@ pub fn run() -> i32 {
 }
 
 const N: usize = 256;
+
+/// `DS_DB_BINDS=1`: how long a sparse page's bind takes with work queued on the main queue: on that
+/// queue (its fence comes after the work) and as `Ctx::bind_sparse` does it. An error when the
+/// device has a queue that only binds and a bind there still waited for the work.
+fn binds() -> Result<(), String> {
+    const ROUNDS: usize = 9;
+    const FRONT: u64 = 64 << 20;
+    let c = ctx();
+    let d = &c.device;
+    unsafe {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (a, _am) = c.device_buffer(FRONT, usage)?;
+        let (b, _bm) = c.device_buffer(FRONT, usage)?;
+        let bi = vk::BufferCreateInfo::default().size(256 << 20).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let buf = d.create_buffer(&bi, None).map_err(|e| format!("sparse buffer: {e}"))?;
+        let req = d.get_buffer_memory_requirements(buf);
+        let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the sparse buffer")?;
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(req.alignment * 2 * ROUNDS as u64).memory_type_index(ty);
+        let mem = d.allocate_memory(&ai, None).map_err(|e| format!("sparse pages: {e}"))?;
+        let cpool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| format!("pool: {e}"))?;
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
+        let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("begin: {e}"))?;
+        for _ in 0..200 {
+            d.cmd_copy_buffer(cmd, a, b, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: FRONT }]);
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[full], &[], &[]);
+        }
+        d.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+        let fence = || d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"));
+        let (worked, bound) = (fence()?, fence()?);
+        let mut waited = false;
+        for (own, what) in [(false, "on the main queue"), (true, "as the mirror's binds")] {
+            let (mut took, mut work, mut before) = (Vec::new(), Vec::new(), 0);
+            for k in 0..ROUNDS as u64 {
+                let page = k + if own { ROUNDS as u64 } else { 0 };
+                let bind = [vk::SparseMemoryBind::default().resource_offset(page * req.alignment).size(req.alignment).memory(mem).memory_offset(page * req.alignment)];
+                let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&bind)];
+                let info = vk::BindSparseInfo::default().buffer_binds(&bb);
+                let t0 = std::time::Instant::now();
+                c.submit(cmd, &[], &[], worked)?;
+                let t1 = std::time::Instant::now();
+                if own { c.bind_sparse(info, bound) } else { d.queue_bind_sparse(*c.queue.lock(), &[info], bound) }.map_err(|e| format!("vkQueueBindSparse: {e}"))?;
+                d.wait_for_fences(&[bound], true, 10_000_000_000).map_err(|e| format!("bind's wait: {e}"))?;
+                took.push(t1.elapsed().as_secs_f64() * 1e3);
+                before += !d.get_fence_status(worked).map_err(|e| format!("fence status: {e}"))? as usize;
+                d.wait_for_fences(&[worked], true, 10_000_000_000).map_err(|e| format!("work's wait: {e}"))?;
+                work.push(t0.elapsed().as_secs_f64() * 1e3);
+                d.reset_fences(&[worked, bound]).map_err(|e| format!("reset: {e}"))?;
+            }
+            for v in [&mut took, &mut work] {
+                v.sort_by(|x, y| x.total_cmp(y));
+            }
+            crate::info!("bind bench: a page bound {what} behind {:.1} ms of work: {:.3} ms (longest {:.3}), done before the work {before} of {ROUNDS} times", work[ROUNDS / 2], took[ROUNDS / 2], took[ROUNDS - 1]);
+            waited |= own && c.binds_apart() && before < ROUNDS;
+        }
+        if waited { Err("binds on the queue that only binds waited for the main queue's work".into()) } else { Ok(()) }
+    }
+}
 
 /// `DS_DB_GAPS=1`: how long the card has nothing to do between submissions that were handed over
 /// long before. K submissions of a set length wait behind one of ~15 ms, so every one of them is in

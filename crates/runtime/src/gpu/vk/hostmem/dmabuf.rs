@@ -597,10 +597,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
         let bufs = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&driver_binds)];
         let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
         let bound = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("vkCreateFence: {e}")).and_then(|fence| {
-            let r = {
-                let q = c.queue.lock();
-                c.device.queue_bind_sparse(*q, &[info], fence)
-            };
+            let r = c.bind_sparse(info, fence);
             let r = r.map_err(|e| format!("vkQueueBindSparse(sparse window): {e}")).and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("sparse window's bind fence: {e}")));
             c.device.destroy_fence(fence, None);
             r

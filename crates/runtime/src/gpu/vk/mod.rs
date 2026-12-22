@@ -153,6 +153,9 @@ pub struct Ctx {
     /// sparseBinding and sparseResidencyBuffer enabled (`DS_RESIDENT=1`:
     /// the residency mirror, `gpu::resident`).
     pub sparse_buffers: bool,
+    /// The queue of a family that only binds sparse memory (`bind_only_family`), when the device
+    /// has one: `bind_sparse`.
+    bind_queue: Option<Mutex<vk::Queue>>,
     /// shaderDrawParameters and drawIndirectFirstInstance enabled: vertex
     /// shaders of indirect draws take the start instance from
     /// gl_BaseInstance (`tune cpu_args_base`).
@@ -220,6 +223,11 @@ pub struct ComputeQueue {
 pub fn async_compute_boot() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::tune::async_compute() >= 2)
+}
+
+/// The queue family that binds sparse memory and does nothing else (RADV has one), if any.
+fn bind_only_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    families.iter().position(|q| q.queue_count > 0 && q.queue_flags == vk::QueueFlags::SPARSE_BINDING).map(|f| f as u32)
 }
 
 /// A transfer-only queue for batch-start copies, and its timeline.
@@ -659,6 +667,11 @@ fn init_inner() -> Result<(), String> {
         let gfx_queues = if std::env::var("DS_PRESENT_QUEUE").ok().as_deref() == Some("0") { 1 } else { instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(1, |q| q.queue_count) };
         let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(if gfx_queues >= 2 { &prio2[..] } else { &prio[..] })];
         if let Some(f) = copy_family {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+        }
+        // (A family that only binds sparse memory: `Ctx::bind_sparse`.)
+        let bind_family = bind_only_family(&instance.get_physical_device_queue_family_properties(pdev));
+        if let Some(f) = bind_family {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
         let compute_prio = [if async_compute_boot() { 1.0f32 } else { 0.25f32 }];
@@ -1522,6 +1535,11 @@ fn init_inner() -> Result<(), String> {
         } else if async_compute_boot() || gdeflate::requested() {
             crate::warn!("Vulkan: no compute-only queue family: async compute and GPU decompression unavailable");
         }
+        // (Not one of `families`: it accesses no buffer.)
+        let bind_queue = bind_family.map(|f| {
+            crate::info!("Vulkan: sparse binds on a queue of their own, family {f}");
+            Mutex::new(device.get_device_queue(f, 0))
+        });
         let mut families = vec![qf];
         for f in [copy_family, compute_family].into_iter().flatten() {
             if !families.contains(&f) {
@@ -1605,6 +1623,7 @@ fn init_inner() -> Result<(), String> {
             draw_indirect_count,
             mesh: mesh_on.then(|| ash::ext::mesh_shader::Device::new(&instance, &device)),
             sparse_buffers,
+            bind_queue,
             draw_parameters: draw_parameters && first_instance,
             families,
             copy,
@@ -3211,6 +3230,22 @@ impl Ctx {
         }
     }
 
+    /// Submits binds of memory to sparse pages nothing uses yet; `fence` is signalled once they are
+    /// done. On the queue that only binds, when there is one: a fence of the main queue is
+    /// signalled only after all work submitted there before it, so the recording thread waited for
+    /// the card's whole backlog at each bind (4-43 ms at a time in a race, 2026-12-22). Unbinds
+    /// go to the main queue (their memory is given away once the fence is signalled, so the work
+    /// before them ends first).
+    pub fn bind_sparse(&self, info: vk::BindSparseInfo, fence: vk::Fence) -> Result<(), vk::Result> {
+        let q = self.bind_queue.as_ref().unwrap_or(&self.queue).lock();
+        unsafe { self.device.queue_bind_sparse(*q, &[info], fence) }
+    }
+
+    /// Whether binds have a queue of their own (`bind_sparse`).
+    pub fn binds_apart(&self) -> bool {
+        self.bind_queue.is_some()
+    }
+
     /// `bi` with the buffer shared by the families of the main, copy and
     /// compute queues (concurrent; exclusive with the main queue's alone).
     fn shared<'a>(&'a self, bi: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
@@ -3706,6 +3741,20 @@ impl Ctx {
 
 #[cfg(test)]
 mod validation_switch_tests {
+    /// Sparse binds go to the family that only binds (RADV's families on a Radeon RX 9070 XT), and
+    /// to the main queue where every family that binds does other work too.
+    #[test]
+    fn sparse_binds_have_a_queue_of_their_own() {
+        use ash::vk::{QueueFamilyProperties, QueueFlags as F};
+        let fam = |n: u32, f: F| QueueFamilyProperties::default().queue_count(n).queue_flags(f);
+        let work = F::COMPUTE | F::TRANSFER | F::SPARSE_BINDING;
+        let radv = [fam(1, F::GRAPHICS | work), fam(4, work), fam(1, F::VIDEO_DECODE_KHR), fam(1, F::VIDEO_ENCODE_KHR), fam(1, F::SPARSE_BINDING)];
+        assert_eq!(super::bind_only_family(&radv), Some(4));
+        assert_eq!(super::bind_only_family(&radv[..4]), None);
+        assert_eq!(super::bind_only_family(&[radv[0], fam(0, F::SPARSE_BINDING)]), None, "no queue in it");
+        assert_eq!(super::bind_only_family(&[radv[0], fam(2, F::TRANSFER | F::SPARSE_BINDING)]), None);
+    }
+
     /// The mirror goes into video memory's floor down to `FLOOR_KEEPS`, within both heaps' room
     /// (the figures of GTA VI's prologue, 2026-12-19, first).
     #[test]
