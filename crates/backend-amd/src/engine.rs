@@ -362,25 +362,54 @@ thread_local! {
     /// The guest ranges the shaders of the list being translated on this thread write, for later
     /// command reads: written shadows by their guest range, which `Access` leaves unknown (its
     /// ranges are also bound and ordered as GPU memory). None: not all known.
-    static SHADER_WRITES: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) };
+    static SHADER_WRITES: std::cell::RefCell<ShaderWrites> = const {
+        std::cell::RefCell::new(ShaderWrites { known: Vec::new(), unbounded: false, access: Vec::new() })
+    };
 }
 
-/// What the list being translated on this thread writes before its next node (`out`: its entries so
-/// far). None: not all known.
+/// Incomplete evidence cannot release a command read, but it still
+/// invalidates every texture whose bytes a known store can reach.
+#[derive(Default)]
+struct ShaderWrites {
+    known: Vec<(u64, u64)>,
+    unbounded: bool,
+    access: Vec<(u64, u64)>,
+}
+
+impl ShaderWrites {
+    fn note(&mut self, writes: Option<&[(u64, u64)]>, access: &Access) {
+        if let Some(ranges) = writes {
+            for r in ranges {
+                if !self.known.contains(r) { self.known.push(*r); }
+            }
+        } else {
+            self.unbounded = true;
+        }
+        if let Some(ranges) = &access.writes {
+            self.access.extend_from_slice(ranges);
+        }
+    }
+
+    fn texture_ranges(&self, access: &Access) -> Vec<(u64, u64)> {
+        let mut ranges = access.writes.clone().unwrap_or_else(|| self.access.clone());
+        for r in &self.known {
+            if !ranges.contains(r) { ranges.push(*r); }
+        }
+        ranges
+    }
+}
+
 fn writes_so_far(out: &[Entry]) -> Option<Vec<(u64, u64)>> {
-    let mut all = SHADER_WRITES.with(|w| w.borrow().clone())?;
+    let mut all = SHADER_WRITES.with(|w| {
+        let w = w.borrow();
+        (!w.unbounded).then(|| w.known.clone())
+    })?;
     all.extend(out.iter().filter_map(|e| e.item.cp_access().1));
     Some(all)
 }
 
-fn note_shader_writes(writes: Option<&[(u64, u64)]>) {
-    SHADER_WRITES.with(|w| {
-        let mut w = w.borrow_mut();
-        match (w.as_mut(), writes) {
-            (Some(all), Some(new)) => new.iter().for_each(|r| if !all.contains(r) { all.push(*r) }),
-            _ => *w = None,
-        }
-    });
+fn note_shader_writes(writes: Option<&[(u64, u64)]>, access: &Access) {
+    SHADER_WRITES.with(|w| w.borrow_mut().note(writes, access));
 }
 
 pub(crate) fn time(kind: &'static str, d: Duration) {
@@ -774,7 +803,7 @@ impl NativeBackend {
         });
         let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
-        SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
+        SHADER_WRITES.with(|w| *w.borrow_mut() = ShaderWrites::default());
         let mut previous_acquire = None;
         let fold = standalone && stream::enabled();
         let mut receipts = list.submitted_waits().iter().peekable();
@@ -945,7 +974,7 @@ impl NativeBackend {
                                 match item {
                                     Ok((item, table_access, writes)) => {
                                         access.add(&table_access);
-                                        note_shader_writes(writes.as_deref());
+                                        note_shader_writes(writes.as_deref(), &table_access);
                                         out.push(entry(item));
                                         self.dispatches.fetch_add(1, Ordering::Relaxed);
                                         return Ok(());
@@ -986,7 +1015,7 @@ impl NativeBackend {
                         launch_writes(&plan.resources().resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &user, key.0, None,
                             &mut |va| self.settled_word(va, &before))
                     });
-                    note_shader_writes(writes.as_deref());
+                    note_shader_writes(writes.as_deref(), &p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
@@ -1022,7 +1051,7 @@ impl NativeBackend {
                     if known.is_none() {
                         time("writes unknown: draw", Duration::ZERO);
                     }
-                    note_shader_writes(known);
+                    note_shader_writes(known, &writes);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -1163,16 +1192,18 @@ impl NativeBackend {
         before(&access)?;
         // (Known GPU writes, ordered against the native shadows of those bytes.)
         // (CP destinations and sources stay known when a shader's are not: CODEXDEV 01:50.)
-        let mut known_writes = access.writes.clone().unwrap_or_default();
+        let shader = SHADER_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        let unbounded = shader.unbounded || access.writes.is_none();
+        let mut known_writes = shader.texture_ranges(&access);
         known_writes.extend(entries.iter().filter_map(|entry| entry.item.cp_access().1));
-        self.table_before_writes(&known_writes);
+        self.table_before_writes(&known_writes, unbounded);
         // (Known GPU reads of bytes a dirty shadow holds newer read them after its write-back.)
         let reads: Vec<(u64, u64)> = access.reads.as_deref().unwrap_or(&[]).iter().copied()
             .chain(entries.iter().filter_map(|entry| entry.item.cp_access().0))
             .map(|(va, n)| (va, va.saturating_add(n))).collect();
         self.table_make_current_all(&reads);
         // (For later command reads: what this list's shaders may write.)
-        let shader_writes = SHADER_WRITES.with(|w| w.borrow_mut().take());
+        let shader_writes = (!shader.unbounded).then_some(shader.known);
         if entries.iter().any(|e| matches!(e.item, Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. })) {
             time(if shader_writes.is_some() { "list: shader writes known" } else { "list: shader writes unknown" }, Duration::ZERO);
         }
@@ -1205,7 +1236,7 @@ impl NativeBackend {
             result
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
-        self.table_submitted(result.as_ref().ok().copied());
+        self.table_submitted(result.as_ref().ok().copied(), unbounded);
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
