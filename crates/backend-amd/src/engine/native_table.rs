@@ -2017,7 +2017,22 @@ impl NativeBackend {
                 let r = d.guest_range();
                 r.start < range.end && range.start < r.end && !mine.as_ref().is_some_and(|m| Arc::ptr_eq(m, d))
             }).map(|(b, _)| *b).collect();
-            let images = hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
+            let images: Vec<Arc<NativeImage>> = hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect();
+            // (MAIN 07:51, the movie with 2D views: which pairs of views of the same bytes
+            // write each other back, by T#, the first 48 pairs under DS_NATIVE_TABLE_LOG=1.)
+            if !images.is_empty() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+                static SEEN: Mutex<Option<HashSet<([u32; 8], [u32; 8])>>> = Mutex::new(None);
+                let mut seen = SEEN.lock().unwrap();
+                let seen = seen.get_or_insert_with(Default::default);
+                for image in &images {
+                    let theirs = t.images.iter().find(|(_, e)| Arc::ptr_eq(&e.0, image)).map_or([0; 8], |(k, _)| *k);
+                    if seen.len() < 48 && seen.insert((theirs, words)) {
+                        let r = image.guest_range();
+                        eprintln!("native overlap write-back {:#x}..{:#x} (view T# {theirs:08x?}) for view T# {words:08x?} over {:#x}..{:#x}",
+                            r.start, r.end, range.start, range.end);
+                    }
+                }
+            }
             Self::start_writing(&mut t, images)
         };
         let t_wb = Instant::now();
