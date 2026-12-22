@@ -1986,7 +1986,7 @@ impl Backend for NativeBackend {
 
 
     fn movie_sample(&self, playing: bool, flip: u64, us: u64) {
-        movie::sample(playing, flip, us);
+        movie::sample(playing, flip, us, &self.dev);
     }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {
