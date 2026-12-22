@@ -5,7 +5,7 @@
 set -euo pipefail
 repo="$GITHUB_REPOSITORY"
 rel=dev
-keep_builds=3
+keep_builds=1
 url="https://github.com/$repo/releases/download/$rel"
 
 if ! gh release view "$rel" --repo "$repo" >/dev/null 2>&1; then
@@ -42,19 +42,23 @@ gh release upload "$rel" dev.json --repo "$repo" --clobber
 # The tag and the release's text follow the newest build the manifest names.
 top_build="$(python3 -c 'import json; print(json.load(open("dev.json"))["build"])')"
 if [ "$top_build" = "$BUILD" ]; then
-  gh api -X PATCH "repos/$repo/git/refs/tags/$rel" -f sha="$SHA" -F force=true >/dev/null
+  # (The run's token may not move a ref onto a commit that changed a workflow file: then the
+  # tag stays, with a warning; the manifest and the text below name the build's commit.)
+  if ! gh api -X PATCH "repos/$repo/git/refs/tags/$rel" -f sha="$SHA" -F force=true >/dev/null; then
+    echo "::warning::the tag $rel was not moved to ${SHA:0:8} (a workflow file changed since it was set?)"
+  fi
   {
     echo "Developer build **$VERSION** from \`${SHA:0:8}\` ($(date -u '+%Y-%m-%d %H:%M UTC'))."
     echo
-    echo "PriSm5 OS installs these itself (Settings > Updates, channel Developer). Packages may lag"
-    echo "per platform: the macOS package is built nightly. Changes since the previous build:"
+    echo "PriSm5 OS installs these itself (Settings > Updates, channel Developer). Changes since the"
+    echo "previous build:"
     echo
     cat notes.txt
   } > body.md
   gh release edit "$rel" --repo "$repo" --notes-file body.md --title "PriSm5 developer build $VERSION" --prerelease --latest=false
 fi
 
-# Prune: keep dev.json, whatever it names, and the packages of the newest $keep_builds builds.
+# Prune: keep dev.json and whatever it names (the newest build per system); older packages go.
 python3 - "$keep_builds" <<'PY' > prune.txt
 import json, re, subprocess, sys, os
 keep = int(sys.argv[1])
