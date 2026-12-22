@@ -4462,6 +4462,13 @@ impl CpuSide {
 }
 
 #[test]
+fn linear_images_are_written_back_before_a_cp_write_only_when_stored_to() {
+    // (DS_LINEAR_BEFORE_LABEL is not set in tests: the default.)
+    assert!(write_back_before_cp_write(true));
+    assert!(!write_back_before_cp_write(false));
+}
+
+#[test]
 fn linear_images_held_back_are_counted_and_named_once() {
     let ls = |base| super::images::LinearStore { image: hal::Image::default(), base, offset: 0, bytes: 4096, level: 0, width: 32, height: 32, pitch: 32 };
     assert!(note_linear_held(&ls(0x7b10_0000)));
@@ -4497,6 +4504,17 @@ fn note_linear_held(ls: &super::images::LinearStore) -> bool {
     *n == 1
 }
 
+/// CP writes the GPU performs that wrote back the batch's linear images first (`gpu_cp_store`).
+static LINEAR_BEFORE_CP_WRITE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a CP write the GPU performs writes back the linear images stored to before it in its
+/// batch first: when there are any, unless `DS_LINEAR_BEFORE_LABEL=0` (comparison; then at the
+/// batch's end, after the write).
+fn write_back_before_cp_write(pending: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    pending && *ON.get_or_init(|| std::env::var("DS_LINEAR_BEFORE_LABEL").ok().as_deref() != Some("0"))
+}
+
 /// `DS_LINEAR_WRITE_BACK_ALL=1`: `Exec::linear_write_back` writes back every linear image stored to.
 fn linear_write_back_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4514,7 +4532,7 @@ fn linear_line() -> String {
     held.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
     let h: Vec<String> = held.iter().take(8).map(|((a, w, h), c)| format!("{a:#x} {w}x{h} {c} batches")).collect();
     let all = if linear_write_back_all() { " (DS_LINEAR_WRITE_BACK_ALL=1: written back all the same)" } else { "" };
-    format!("    linear images written back: {n} ({} MiB); stored to with no CPU write to their memory seen{all}: {} images [{}]\n", b >> 20, held.len(), h.join(", "))
+    format!("    linear images written back: {n} ({} MiB; {} times before a CP write the GPU performs, DS_LINEAR_BEFORE_LABEL=0: at the batch's end); stored to with no CPU write to their memory seen{all}: {} images [{}]\n", b >> 20, LINEAR_BEFORE_CP_WRITE.load(Ordering::Relaxed), held.len(), h.join(", "))
 }
 
 fn guest_pieces(a: u64, n: u64) -> Vec<(hal::Buffer, u64, u64, u64)> {
@@ -23362,6 +23380,14 @@ impl Exec {
             self.end_rendering_before_barrier();
         } else {
             self.end_rendering();
+        }
+        // Linear images stored to so far in the batch reach guest memory before this write, as
+        // on the console, where they are that memory: a title that sees the label reads them
+        // (Ratchet & Clank: Rift Apart's occlusion depth, read by its CPU culling). Otherwise
+        // they are copied at the batch's end, after the label.
+        if write_back_before_cp_write(!self.linear_written.is_empty()) {
+            LINEAR_BEFORE_CP_WRITE.fetch_add(1, Ordering::Relaxed);
+            self.linear_write_back();
         }
         // End-of-pipe events are written in order on the console: a title
         // that sees this value may read the timestamps taken before it. (A
