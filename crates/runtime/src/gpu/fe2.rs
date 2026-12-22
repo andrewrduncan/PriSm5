@@ -5602,6 +5602,28 @@ pub(crate) mod wbr {
     static RUNS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
     static BY_CODE: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+    /// Makes [a, e) no-access for the watch. Front end 2's own arming of these pages ends first:
+    /// it trusts a page by its two bits and the host's, and the host's was gone since (the watch's
+    /// own disarm, an import's): set again under bits from before, a write from meanwhile was never
+    /// looked for. Without them its takes look at the page as at one not armed.
+    fn watch(a: u64, e: u64) -> Result<(), String> {
+        let _lock = crate::hosted::arm_lock();
+        let mut p = a;
+        while p < e {
+            let x = word_end(p, e);
+            if let Some(c) = chunk(p, false) {
+                end_arming(c, idx(p) / 64, word_mask(p, x));
+            }
+            p = x;
+        }
+        crate::hosted::arm_noaccess(a, e - a)
+    }
+    /// The pages `of` of word `w` are no longer armed by front end 2, nor taken since an arming.
+    pub(super) fn end_arming(c: &Chunk, w: usize, of: u64) {
+        c.armed[w].fetch_and(!of, Ordering::AcqRel);
+        c.varmed[w].fetch_and(!of, Ordering::AcqRel);
+        c.changed();
+    }
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| wb_buckets() && std::env::var("DS_WB_READS").ok().as_deref() == Some("1"))
@@ -5696,7 +5718,7 @@ pub(crate) mod wbr {
         let rw = ranges(&maps(), "rw-").0;
         for &(a, e) in &lost {
             for (x, y) in inside(&rw, a, e) {
-                let _ = crate::hosted::arm_noaccess(x, y - x);
+                let _ = watch(x, y);
             }
         }
     }
@@ -5857,7 +5879,7 @@ pub(crate) mod wbr {
         for &k in &ks {
             let lo = MIRROR_BASE + k * BUCKET;
             for (a, e) in inside(&rw, lo, lo + BUCKET) {
-                match crate::hosted::arm_noaccess(a, e - a) {
+                match watch(a, e) {
                     Ok(()) => runs.push((a, e - a)),
                     Err(_) => failed += 1,
                 }
@@ -5869,6 +5891,17 @@ pub(crate) mod wbr {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn a_page_the_watch_arms_is_not_trusted_for_an_older_arming() {
+            let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+            c.armed[2].store(0xFF, Ordering::Release);
+            c.varmed[2].store(0xFF, Ordering::Release);
+            assert_eq!(guarded_as(c, 2, u64::MAX, true, || 0xFF), 0xFF, "armed and taken");
+            end_arming(c, 2, 0x0F);
+            // The host's bits are set again, by the watch this time.
+            assert_eq!(guarded_as(c, 2, u64::MAX, true, || 0xFF), 0xF0);
+            assert_eq!(guarded_as(c, 2, u64::MAX, false, || 0xFF), 0xF0);
+        }
 
         #[test]
         fn a_page_is_quiet_only_while_the_kernel_still_protects_it() {
