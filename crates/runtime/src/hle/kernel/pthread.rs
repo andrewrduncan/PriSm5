@@ -439,6 +439,9 @@ sysv! {
     fn pthread_getspecific(key: i32) -> u64 { getspecific(key) }
     fn pthread_setspecific(key: i32, v: u64) -> i32 { setspecific(key, v) }
     fn pthread_yield() { std::thread::yield_now(); }
+    // (The console's priorities run from 256, the highest, to 767.)
+    fn sched_get_priority_max(policy: i32) -> i32 { 256 }
+    fn sched_get_priority_min(policy: i32) -> i32 { 767 }
     fn sched_yield() -> i32 { std::thread::yield_now(); 0 }
 }
 
@@ -461,6 +464,6 @@ pub fn register(r: &mut Registry) {
         pthread_attr_setdetachstate, pthread_attr_setschedparam, pthread_attr_getschedparam,
         pthread_attr_setschedpolicy, pthread_create, pthread_self, pthread_equal, pthread_exit, pthread_join,
         pthread_detach, pthread_once, pthread_key_create, pthread_key_delete, pthread_getspecific,
-        pthread_setspecific, pthread_yield, sched_yield, pthread_create_name_np,
+        pthread_setspecific, pthread_yield, sched_yield, sched_get_priority_max, sched_get_priority_min, pthread_create_name_np,
     ]);
 }
