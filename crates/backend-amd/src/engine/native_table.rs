@@ -191,6 +191,9 @@ pub(super) struct TableState {
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
     dirty: HashMap<u64, Arc<NativeImage>>,
+    /// Failed merges remain dirty. Remember all host overwrites until the
+    /// merge succeeds, including writes arriving between mapping attempts.
+    unpublished: HashMap<u64, (u64, Vec<std::ops::Range<usize>>)>,
     /// Write-backs under way (outside the lock): readers of their bytes wait for them.
     writing: Vec<(u64, u64, u64)>,
     writing_next: u64,
@@ -388,15 +391,23 @@ impl SeenPages {
     /// (Edges that are not whole pages, and pages never seen, are copied. Each page is checked
     /// right before its copy, and a page left alone is never written, not even with its own
     /// bytes: the CPU may be writing it now.)
+    #[cfg(test)]
     fn write_back(&mut self, start: u64, guest: &mut [u8], new: &[u8], keep: std::ops::Range<usize>) -> Vec<u64> {
+        self.merge(start, guest, new, &[keep])
+    }
+
+    fn merge(&mut self, start: u64, guest: &mut [u8], new: &[u8], keep: &[std::ops::Range<usize>]) -> Vec<u64> {
         assert_eq!(guest.len(), new.len());
         let mut left = Vec::new();
-        let copy = |guest: &mut [u8], a: usize, b: usize| {
-            for (a, b) in [(a, b.min(keep.start)), (a.max(keep.end), b)] {
-                if a < b {
-                    guest[a..b].copy_from_slice(&new[a..b]);
+        let copy = |guest: &mut [u8], mut a: usize, b: usize| {
+            for r in keep {
+                if r.start >= b { break; }
+                if a < r.start {
+                    guest[a..r.start].copy_from_slice(&new[a..r.start]);
                 }
+                a = a.max(r.end);
             }
+            if a < b { guest[a..b].copy_from_slice(&new[a..b]); }
         };
         let mut done = 0;
         for (va, at) in whole_pages(start, guest.len()) {
@@ -406,7 +417,7 @@ impl SeenPages {
             }
             done = end;
             // (Pages the host wrote part of differ for that reason: `keep` covers those bytes.)
-            let kept = keep.start < end && at < keep.end;
+            let kept = keep.iter().any(|r| r.start < end && at < r.end);
             if !kept && self.0.get(&va).is_some_and(|&seen| seen != lanes_hash(&guest[at..end])) {
                 left.push(va);
                 continue;
@@ -981,7 +992,7 @@ impl NativeBackend {
     pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
         let end = start.saturating_add(size);
         self.invalidate_gfx12_colours(start, end);
-        let partial: Vec<Arc<NativeImage>> = {
+        let partial = {
             let mut t = self.table.lock().unwrap();
             t.host_written.insert(start, end);
             let hit: Vec<u64> = t.dirty.iter().filter(|(_, image)| {
@@ -993,8 +1004,14 @@ impl NativeBackend {
                 let image = t.dirty.remove(&base).unwrap();
                 let r = image.guest_range();
                 // (Covered whole: the host's bytes are newer everywhere, the shadow is dropped.)
-                reenc::unmark_shadowed(r.start, r.end);
-                if !(start <= r.start && r.end <= end) {
+                if start <= r.start && r.end <= end {
+                    t.unpublished.remove(&base);
+                    reenc::unmark_shadowed(r.start, r.end);
+                } else {
+                    let keep = (start.max(base) - base) as usize..(end.min(r.end) - base) as usize;
+                    let ranges = &mut t.unpublished.entry(base).or_insert_with(|| (r.end, Vec::new())).1;
+                    ranges.push(keep);
+                    ranges.sort_unstable_by_key(|r| r.start);
                     partial.push(image);
                 }
             }
@@ -1004,23 +1021,9 @@ impl NativeBackend {
                     *checked = STALE;
                 }
             }
-            partial
+            Self::start_writing(&mut t, partial)
         };
-        let pool = self.write_back_pool();
-        // Partly covered: the shadow's other bytes are newer than the guest's, the host's
-        // bytes newer than the shadow's: write back around them.
-        for image in partial {
-            let r = image.guest_range();
-            let keep = (start.max(r.start) - r.start) as usize..(end.min(r.end) - r.start) as usize;
-            let cpu = self.cpu_pages(r.start, r.end);
-            self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
-                if let Some(bytes) = bytes {
-                    if let Err(e) = self.write_back_over(&image, bytes, keep.clone(), false, cpu.as_ref(), pool.as_deref(), "partial host overwrite") {
-                        eprintln!("native shadow write-back {:#x}: {e}", r.start);
-                    }
-                }
-            });
-        }
+        self.finish_writing(partial, "partial host overwrite");
     }
 
     /// The written shadow that holds the surface at guest `base`'s latest bytes (`shadowed`):
@@ -1045,15 +1048,21 @@ impl NativeBackend {
     }
 
     pub(super) fn table_make_current(&self, start: u64, end: u64) {
-        self.table_make_current_all(&[(start, end)]);
+        self.table_make_current_all(&[(start, end)]).unwrap_or_else(|e| self.refuse(&e));
     }
 
     /// `table_make_current` for several ranges `[start, end)` at once (a list's reads).
-    pub(super) fn table_make_current_all(&self, ranges: &[(u64, u64)]) {
+    pub(super) fn table_make_current_all(&self, ranges: &[(u64, u64)]) -> Result<(), String> {
+        // A failed writer returned ownership under the lock. Give a transient
+        // mapping failure one new guard, then refuse the dependent submission.
+        self.publish_ranges(ranges).or_else(|_| self.publish_ranges(ranges))
+    }
+
+    fn publish_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), String> {
         {
             let t = self.table.lock().unwrap();
             if t.dirty.is_empty() && t.retiring.is_empty() && t.writing.is_empty() {
-                return;
+                return Ok(());
             }
         }
         self.table_retire();
@@ -1069,8 +1078,9 @@ impl NativeBackend {
         };
         self.finish_writing(hit, "read by the front end, host or GPU");
         for &(a, b) in ranges {
-            self.wait_writing(a, b);
+            self.wait_writing(a, b)?;
         }
+        Ok(())
     }
 
     /// The pool for `write_back_over`. Taken before the guest's bytes are held, and waited for: a
@@ -1081,14 +1091,14 @@ impl NativeBackend {
 
     /// `image`'s texels over the guest's `bytes` of its range, except `keep` and the pages the
     /// CPU has written since the shadow took them (`SeenPages`). Returns how many pages it left.
-    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: std::ops::Range<usize>, for_cpu: bool, cpu: Option<&HashSet<u64>>, pool: Option<&NativeImagePool>, why: &str) -> Result<usize, String> {
+    fn write_back_over(&self, image: &NativeImage, bytes: &mut [u8], keep: &[std::ops::Range<usize>], for_cpu: bool, cpu: Option<&HashSet<u64>>, pool: Option<&NativeImagePool>, why: &str) -> Result<usize, String> {
         // (Retiled over a copy, so bytes between texels stay as they are; its memory is kept:
         // surfaces are tens of MiB, and fresh pages cost more than the copy.)
         thread_local!(static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
         let range = image.guest_range();
         let min = crate::native_images::retile_min(&self.dev);
         let publish = |guest: &mut [u8], new: &[u8]| {
-            self.seen_pages.lock().unwrap().write_back(range.start, guest, new, keep.clone())
+            self.seen_pages.lock().unwrap().merge(range.start, guest, new, keep)
         };
         let mut fallback = "threshold";
         let gpu = if min > 0 && bytes.len() as u64 >= min {
@@ -1165,8 +1175,9 @@ impl NativeBackend {
 
     /// Retile a written shadow into the guest's bytes: in the host's own equation when the
     /// shadow says so (`retile_in_host`), except for the guest's CPU (`for_cpu`).
-    fn write_back(&self, image: &NativeImage, why: &str) -> bool {
-        let for_cpu = FOR_CPU.with(|f| f.get());
+    fn write_back(&self, image: &NativeImage, why: &str, keep: &[std::ops::Range<usize>]) -> bool {
+        // A partial host write uses the guest equation for the protected bytes.
+        let for_cpu = !keep.is_empty() || FOR_CPU.with(|f| f.get());
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -1183,10 +1194,10 @@ impl NativeBackend {
         let mut skipped_pages = false;
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                match self.write_back_over(image, bytes, 0..0, for_cpu, cpu.as_ref(), pool.as_deref(), why) {
+                match self.write_back_over(image, bytes, keep, for_cpu, cpu.as_ref(), pool.as_deref(), why) {
                     // (With pages left as the CPU wrote them the shadow is not what they hold:
                     // its entry is checked, and taken again, at its next use.)
-                    Ok(0) => written_hash = Some(fast_hash(bytes)),
+                    Ok(0) if keep.is_empty() => written_hash = Some(fast_hash(bytes)),
                     Ok(_) => skipped_pages = true,
                     Err(e) => eprintln!("native shadow write-back {:#x}: {e}", range.start),
                 }
@@ -1335,7 +1346,9 @@ impl NativeBackend {
         };
         let t_wb = Instant::now();
         self.finish_writing(others, "overlapping view");
-        self.wait_writing(range.start, range.end);
+        if self.wait_writing(range.start, range.end).is_err() {
+            self.publish_ranges(&[(range.start, range.end)])?;
+        }
         super::time("shadow: overlap write-back", t_wb.elapsed());
         // (Those write-backs set the bytes' equation: plan again if it changed.)
         let host_now = (!self.gfx.is_gfx12() && (16..=27).contains(&sw) && reenc::host_tiled(texture.base(), sw)).then_some(sw);
@@ -1624,17 +1637,17 @@ impl NativeBackend {
     /// the GPU writes land on top: dirty ones now, ones earlier lists are still writing once
     /// those lists finish. Clean shadows of them are checked again after the list completes
     /// (`table_submitted` records it; `shadow` waits for it).
-    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)]) {
+    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)]) -> Result<(), String> {
         let writes: Vec<(u64, u64)> = writes.iter().filter(|w| w.1 != 0).map(|&(va, n)| (va, va.saturating_add(n))).collect();
         WRITES.with(|w| *w.borrow_mut() = writes.clone());
         if writes.is_empty() {
-            return;
+            return Ok(());
         }
         let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
         let earlier: Vec<sync::Ticket> = {
             let mut t = self.table.lock().unwrap();
-            if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() {
-                return;
+            if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() && t.writing.is_empty() {
+                return Ok(());
             }
             // Only the idempotent STALE notes repeat. Never skip recording
             // WRITES, waiting on tickets, or flushing newly dirty shadows.
@@ -1653,19 +1666,19 @@ impl NativeBackend {
                 eprintln!("native shadow: an earlier shadow writer did not finish in 5 s; its write-back may land over a later GPU write");
             }
         }
-        self.table_make_current_all(&writes);
+        self.table_make_current_all(&writes)
     }
 
     /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
     /// writing them finish (a shadow this list writes stays: its readers keep refusing).
-    pub(super) fn table_flush_shadowed(&self, bases: &[u64]) {
+    pub(super) fn table_flush_shadowed(&self, bases: &[u64]) -> Result<(), String> {
         let mut ranges: Vec<(u64, u64)> = bases.iter().flat_map(|&b| reenc::shadowed_ranges(b)).collect();
         ranges.sort_unstable();
         ranges.dedup();
         for &(start, end) in &ranges {
             self.table_wait_shadow_writers(start, end, None);
         }
-        self.table_make_current_all(&ranges);
+        self.table_make_current_all(&ranges)
     }
 
     /// Waits for earlier lists that write a shadow (other than `mine`) over `[start, end)`,
@@ -1756,33 +1769,113 @@ impl NativeBackend {
 
     /// Registers `images` as being written back (the caller took them out of `dirty` in the
     /// same lock).
-    fn start_writing(t: &mut TableState, images: Vec<Arc<NativeImage>>) -> Vec<(u64, Arc<NativeImage>)> {
+    fn start_writing(t: &mut TableState, images: Vec<Arc<NativeImage>>) -> Vec<PendingWrite> {
         images.into_iter().map(|image| {
-            let id = t.writing_next;
-            t.writing_next += 1;
-            let r = image.guest_range();
-            t.writing.push((r.start, r.end, id));
-            (id, image)
+            let (id, keep) = t.begin_publication(image.guest_range());
+            PendingWrite { id, image, keep }
         }).collect()
     }
 
-    fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) {
-        for (id, image) in images {
-            let published = self.write_back(&image, why);
+    fn finish_writing(&self, images: Vec<PendingWrite>, why: &str) {
+        for PendingWrite { id, image, keep } in images {
+            let published = self.write_back(&image, why, &keep);
             let mut t = self.table.lock().unwrap();
             if !published {
-                // Retain ownership before releasing waiters. A newer writer at
-                // this base already owns the next write-back if one retired.
-                t.dirty.entry(image.guest_range().start).or_insert(image);
+                let r = image.guest_range();
+                if t.dirty.contains_key(&r.start) {
+                    drop(t);
+                    self.refuse("cannot merge a displaced shadow after failed publication");
+                }
+                t.dirty.insert(r.start, image);
             }
-            t.writing.retain(|w| w.2 != id);
+            t.end_publication(id, published, keep);
         }
     }
 
-    /// Waits for write-backs other threads have under way over `[start, end)`.
-    fn wait_writing(&self, start: u64, end: u64) {
-        while self.table.lock().unwrap().writing.iter().any(|w| w.0 < end && start < w.1) {
+    fn wait_writing(&self, start: u64, end: u64) -> Result<(), String> {
+        loop {
+            if let Some(result) = self.table.lock().unwrap().publication(start, end) {
+                return result;
+            }
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
+    }
+}
+
+struct PendingWrite {
+    id: u64,
+    image: Arc<NativeImage>,
+    keep: Vec<std::ops::Range<usize>>,
+}
+
+impl TableState {
+    fn begin_publication(&mut self, r: std::ops::Range<u64>) -> (u64, Vec<std::ops::Range<usize>>) {
+        let id = self.writing_next;
+        self.writing_next += 1;
+        self.writing.push((r.start, r.end, id));
+        let keep = self.unpublished.remove(&r.start).map(|(_, ranges)| ranges).unwrap_or_default();
+        (id, keep)
+    }
+
+    fn end_publication(&mut self, id: u64, published: bool, keep: Vec<std::ops::Range<usize>>) {
+        let i = self.writing.iter().position(|w| w.2 == id).expect("registered write-back");
+        let (start, end, _) = self.writing.swap_remove(i);
+        if !published {
+            self.unpublished.insert(start, (end, keep));
+        }
+    }
+
+    // Check completion and refusal in the same critical section. None means
+    // a writer owns this range and has not yet reported its result.
+    fn publication(&self, start: u64, end: u64) -> Option<Result<(), String>> {
+        if self.writing.iter().any(|w| w.0 < end && start < w.1) { return None; }
+        if self.unpublished.iter().any(|(&a, (b, _))| a < end && start < *b) {
+            return Some(Err(format!("native shadow not published over {start:#x}..{end:#x}")));
+        }
+        Some(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::{SeenPages, TableState};
+
+    fn retry(partial: bool) {
+        let mut t = TableState::default();
+        let mut seen = SeenPages::default();
+        let mut guest = [0u8; 8192];
+        let r = 0x1000..0x3000;
+        seen.record(r.start, &guest);
+        if partial {
+            guest[..4096].fill(7);
+            t.unpublished.insert(r.start, (r.end, vec![0..4096]));
+        }
+        let (id, keep) = t.begin_publication(r.clone());
+        assert!(t.publication(0x2000, 0x3000).is_none());
+        // A missing guard must prevent a submission reading the second page.
+        t.end_publication(id, false, keep);
+        assert!(t.publication(0x2000, 0x3000).unwrap().is_err());
+        assert!(t.publication(0x3000, 0x4000).unwrap().is_ok());
+        let (id, keep) = t.begin_publication(r.clone());
+        assert!(t.publication(0x2000, 0x3000).is_none());
+        assert_eq!(keep.len(), usize::from(partial));
+        assert!(seen.merge(r.start, &mut guest, &[5; 8192], &keep).is_empty());
+        t.end_publication(id, true, keep);
+        assert!(t.publication(r.start, r.end).unwrap().is_ok());
+        assert_eq!(guest[..4096], [if partial { 7 } else { 5 }; 4096]);
+        assert_eq!(guest[4096..], [5; 4096]);
+    }
+
+    #[test]
+    fn full_write_back_refuses_until_retry() { retry(false); }
+
+    #[test]
+    fn partial_write_back_keeps_host_page_through_retry() { retry(true); }
+
+    #[test]
+    fn partial_retry_preserves_multiple_overlapping_host_writes() {
+        let mut guest = [7; 16];
+        SeenPages::default().merge(0, &mut guest, &[5; 16], &[1..4, 2..6, 9..12]);
+        assert_eq!(guest, [5,7,7,7,7,7,5,5,5,7,7,7,5,5,5,5]);
     }
 }
