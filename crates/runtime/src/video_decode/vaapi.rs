@@ -21,6 +21,9 @@ struct Device {
 // The display owns its DRM file, and the decoder exclusively uses its
 // contexts and surfaces. libva supports calls across threads.
 unsafe impl Send for Device {}
+// Only the display and immutable function table are shared. Each decoder
+// still has exclusive access to its own session and mapped images.
+unsafe impl Sync for Device {}
 
 impl Device {
     fn open(api: va::Api, path: &Path) -> Result<Self, String> {
@@ -34,16 +37,28 @@ impl Device {
         if display.is_null() {
             return Err("vaGetDisplayDRM returned no display".into());
         }
-        let mut major = 0;
-        let mut minor = 0;
-        api.check("vaInitialize", unsafe {
-            (api.initialize)(display, &mut major, &mut minor)
-        })?;
-        Ok(Self {
+        // Own the display before initialization so an error also terminates it.
+        let device = Self {
             api,
             display,
             _render_node: file,
-        })
+        };
+        let mut major = 0;
+        let mut minor = 0;
+        device.api.check("vaInitialize", unsafe {
+            (device.api.initialize)(display, &mut major, &mut minor)
+        })?;
+        Ok(device)
+    }
+
+    fn shared() -> Result<&'static Self, String> {
+        // A loop or guest reset should not reload the driver or retry a
+        // failed probe. Keep the DRM descriptor alive for the process.
+        static DEVICE: std::sync::OnceLock<Result<Device, String>> = std::sync::OnceLock::new();
+        DEVICE
+            .get_or_init(Self::discover)
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     fn discover() -> Result<Self, String> {
@@ -82,7 +97,7 @@ impl Drop for Device {
 }
 
 struct Session {
-    device: Device,
+    device: &'static Device,
     profile: i32,
     width: u32,
     height: u32,
@@ -93,7 +108,12 @@ struct Session {
 }
 
 impl Session {
-    fn create(device: Device, profile: i32, width: u32, height: u32) -> Result<Self, String> {
+    fn create(
+        device: &'static Device,
+        profile: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         let mut session = Self {
             device,
             profile,
@@ -187,7 +207,7 @@ impl Session {
         let api = &self.device.api;
         let display = self.device.display;
         let mut buffers = Buffers {
-            device: &self.device,
+            device: self.device,
             ids: Vec::new(),
             context: self.context,
         };
@@ -393,7 +413,7 @@ fn copy_image(
 
 pub(super) struct Decoder {
     layout: Layout,
-    first_device: Option<Device>,
+    device: &'static Device,
     session: Option<Session>,
     sps: HashMap<u8, Sps>,
     pps: HashMap<u8, Pps>,
@@ -406,7 +426,7 @@ impl Decoder {
     pub fn new(layout: Layout) -> Result<Self, String> {
         Ok(Self {
             layout,
-            first_device: Some(Device::discover()?),
+            device: Device::shared()?,
             session: None,
             sps: HashMap::new(),
             pps: HashMap::new(),
@@ -507,8 +527,7 @@ impl Decoder {
             self.poc = PocState::default();
             self.reference_surfaces.clear();
             self.session = None;
-            let device = self.first_device.take().map_or_else(Device::discover, Ok)?;
-            self.session = Some(Session::create(device, profile, width, height)?);
+            self.session = Some(Session::create(self.device, profile, width, height)?);
             crate::info!(
                 "video decode: VA-API H.264 profile {} at {width}x{height}",
                 sps.profile_idc

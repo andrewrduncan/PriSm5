@@ -188,3 +188,39 @@ fn compare_hardware(layout: Layout, units: &[Vec<u8>]) {
         );
     }
 }
+
+#[test]
+fn software_override_decodes_without_hardware() {
+    let decoder = Decoder::configured(Layout::VideoDec2, Some("software")).unwrap();
+    assert!(matches!(decoder.backend, Backend::Software(_)));
+    pictures(decoder, &units());
+}
+
+#[test]
+fn full_replay_history_switches_before_the_current_packet() {
+    let hardware = Failure {
+        decoder: Software::new().unwrap(),
+        decoded: 0,
+        inputs: 0,
+        fail_at: usize::MAX,
+    };
+    let mut decoder = Decoder::with_hardware(Layout::VideoDec2, Box::new(hardware));
+    let units = units();
+    let baseline = pictures(Decoder::with_software(Layout::VideoDec2).unwrap(), &units);
+    let mut actual = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        if i == 6 {
+            let Backend::Hardware { replay, .. } = &mut decoder.backend else {
+                panic!("early fallback");
+            };
+            replay.simulate_full_history();
+        }
+        actual.extend(decoder.decode(unit).unwrap());
+    }
+    assert!(matches!(decoder.backend, Backend::Software(_)));
+    actual.extend(decoder.drain().unwrap());
+    assert_eq!(actual.len(), baseline.len());
+    for (a, b) in actual.iter().zip(baseline) {
+        assert_eq!(fingerprint(&a.nv12), fingerprint(&b.nv12));
+    }
+}

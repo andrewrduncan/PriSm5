@@ -111,6 +111,14 @@ impl Software {
 
 impl Decoder {
     pub(crate) fn new(layout: Layout) -> Result<Self, String> {
+        Self::configured(layout, std::env::var("DS_VIDEO_DECODE").ok().as_deref())
+    }
+
+    fn configured(layout: Layout, mode: Option<&str>) -> Result<Self, String> {
+        // Driver workaround. Bypass even library loading and device discovery.
+        if mode == Some("software") {
+            return Self::with_software(layout);
+        }
         #[cfg(all(target_os = "linux", target_endian = "little"))]
         {
             let hardware = vaapi::Decoder::new(layout)

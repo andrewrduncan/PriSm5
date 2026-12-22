@@ -17,10 +17,27 @@ struct Gop {
     units: History,
     emitted: usize,
     has_picture: bool,
+    bytes: usize,
+    packets: usize,
 }
 
 impl Replay {
+    #[cfg(test)]
+    pub(super) fn simulate_full_history(&mut self) {
+        self.groups.back_mut().unwrap().packets = 4096;
+    }
+
     pub fn record(&mut self, unit: &[u8]) -> Result<u64, String> {
+        // Open GOP streams may never send another IDR. Switch to software
+        // while replay is still complete, including the unrecorded current
+        // packet. Bound both tmpfs consumption and the work of catching up.
+        const MAX_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_PACKETS: usize = 4096;
+        let bytes: usize = self.groups.iter().map(|g| g.bytes).sum();
+        let packets: usize = self.groups.iter().map(|g| g.packets).sum();
+        if bytes.saturating_add(unit.len()) > MAX_BYTES || packets >= MAX_PACKETS {
+            return Err("H.264 replay limit reached without a new random-access point".into());
+        }
         let nals = h264::nal_units(unit);
         let idr = nals.iter().any(|nal| nal[0] & 0x1f == h264::nal::IDR);
         if self.groups.is_empty() || (idr && self.groups.back().is_some_and(|gop| gop.has_picture))
@@ -36,6 +53,8 @@ impl Replay {
                 units: History::default(),
                 emitted: 0,
                 has_picture: false,
+                bytes: 0,
+                packets: 0,
             });
         }
         let gop = self.groups.back_mut().unwrap();
@@ -59,6 +78,8 @@ impl Replay {
         gop.units
             .push(unit)
             .map_err(|err| format!("record H.264 replay: {err}"))?;
+        gop.bytes += unit.len();
+        gop.packets += 1;
         Ok(gop.id)
     }
 
@@ -202,6 +223,26 @@ impl History {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_limits_reject_before_recording() {
+        let mut replay = Replay::default();
+        replay.record(&[1]).unwrap();
+        replay.groups[0].bytes = 128 * 1024 * 1024;
+        assert!(replay.record(&[2]).is_err());
+        replay.groups[0].bytes = 1;
+        replay.groups[0].packets = 4096;
+        assert!(replay.record(&[3]).is_err());
+        let mut restored = Vec::new();
+        replay
+            .groups
+            .pop_front()
+            .unwrap()
+            .units
+            .replay(|p| restored.extend_from_slice(p))
+            .unwrap();
+        assert_eq!(restored, [1]);
+    }
 
     #[test]
     fn replay_spills_to_disk_without_reordering_packets() {
