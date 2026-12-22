@@ -3805,16 +3805,30 @@ fn window_idle(start: u64, end: u64) -> u32 {
 }
 
 /// Whether an image can be replaced by a copy of it now: no executor has a batch open or closed and
-/// not submitted (it may name the image), and with a compute queue every submitted batch is done
-/// (the main queue's order says nothing of that queue's). Asked with the image cache locked and its
+/// not submitted (it may name the image), and with a compute or copy queue every submitted batch is
+/// done (the main queue's order says nothing of theirs). Asked with the image cache locked and its
 /// lookups ended (`Images::promote_image`).
 pub(crate) fn no_batch_names_images() -> bool {
     std::sync::atomic::fence(Ordering::SeqCst);
-    images_free(oldest_open_gen(), hal::timelines().compute.is_some(), done_seq(), NEXT_SEQ.load(Ordering::SeqCst) - 1)
+    let t = hal::timelines();
+    images_free(oldest_open_gen(), t.compute.is_some() || t.copied.is_some(), done_seq(), NEXT_SEQ.load(Ordering::SeqCst) - 1)
 }
 
-fn images_free(oldest_open: u64, compute_queue: bool, done: u64, submitted: u64) -> bool {
-    oldest_open == u64::MAX && (!compute_queue || done >= submitted)
+/// A recorder of a test, with no batch open.
+#[cfg(test)]
+pub(crate) fn test_recorder() -> std::sync::Arc<AtomicU64> {
+    let g = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+    EXEC_GENS.lock().push(g.clone());
+    g
+}
+
+#[cfg(test)]
+pub(crate) fn buried_images() -> usize {
+    IMAGE_GRAVE.lock().len()
+}
+
+fn images_free(oldest_open: u64, other_queue: bool, done: u64, submitted: u64) -> bool {
+    oldest_open == u64::MAX && (!other_queue || done >= submitted)
 }
 
 #[test]
@@ -22170,7 +22184,7 @@ impl Exec {
         let Some(key) = super::images::written_to_promote() else { return };
         // (Another recorder's batch is open: not worth the wait for our own.)
         if EXEC_GENS.lock().iter().any(|g| !std::sync::Arc::ptr_eq(g, &self.open_gen.shared) && g.load(Ordering::SeqCst) != u64::MAX) {
-            super::images::promote_again();
+            super::images::promote_put_off();
             return;
         }
         self.end_rendering();
