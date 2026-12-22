@@ -254,6 +254,7 @@ fn trace_counts_raw_packets_and_skips_payload_words() {
 // its storage until device teardown, including work pending at capture end.
 const MAX_PAIRS: u64 = 65536;
 struct Stamps {
+    calibration: Mutex<Queue>,
     memory: queue::GpuBuf,
     next: AtomicU64,
     active: AtomicBool,
@@ -338,7 +339,9 @@ impl Queues {
         }
         let stamps = if std::env::var("DS_NATIVE_IB_TIMES").as_deref() == Ok("1") {
             Some(Stamps {
-                memory: queue::GpuBuf::with(dev, MAX_PAIRS * 16, false, false, true)?,
+                // Private calibration submissions never enter the guest timelines.
+                calibration: Mutex::new(Queue::new(dev, QueueId(13), Engine::Compute { ring: 0 })?),
+                memory: queue::GpuBuf::with(dev, MAX_PAIRS * 16 + 16, false, false, true)?,
                 next: AtomicU64::new(0), active: AtomicBool::new(false),
                 records: Mutex::new(Vec::with_capacity(8192)),
             })
@@ -363,12 +366,18 @@ impl Queues {
     }
 
     pub(crate) fn ib_clock(&self) -> Option<u64> {
-        self.s.stamps.as_ref()?;
-        let dev = &self.s.dev;
-        let mut clock = 0u64;
-        // SAFETY: AMDGPU_INFO_TIMESTAMP (0x05) returns one u64.
-        let rc = unsafe { (dev.drm.f.amdgpu_query_info)(dev.dev, 0x05, 8, (&mut clock as *mut u64).cast()) };
-        (rc == 0 && clock != 0).then_some(clock)
+        let st = self.s.stamps.as_ref()?;
+        // AMDGPU_INFO_TIMESTAMP and the CP counter can have different
+        // epochs (over five seconds apart on gfx1151). Sample the exact
+        // same CP clock as the IB markers inside the host time bracket.
+        let mut queue = st.calibration.lock().unwrap();
+        let mut ib = Ib::new(self.s.dev.info.gfx.is_some_and(|g| g.is_gfx12()));
+        let offset = MAX_PAIRS * 16;
+        ib.copy_timestamp(st.memory.va + offset, true);
+        let ticket = queue.submit(&mut ib, &[], 0).ok()?;
+        if !queue.wait(ticket.seq, Duration::from_millis(250)).ok()? { return None; }
+        let clock = st.memory.read_u64(offset);
+        (clock != 0).then_some(clock)
     }
 
     pub(crate) fn ib_trace(&self, enable: bool) -> Vec<(Ticket, u64, u64, &'static str, Option<PacketCounts>)> {
@@ -943,6 +952,45 @@ fn native_ib_timestamps_use_the_device_clock_on_both_rings() {
     let queues = Queues::new(&dev, vm, &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
     for _ in 0..2 {
         let start = queues.ib_clock().expect("DS_NATIVE_IB_TIMES=1 and AMDGPU_INFO_TIMESTAMP");
+        assert!(queues.ib_trace(true).is_empty());
+        let mut submitted = Vec::new();
+        for lane in [QueueId(0), QueueId(1)] {
+            for _ in 0..8 {
+                submitted.push(queues.submit(lane, &[Entry { item_seq: 0, item: Item::Barrier }]).unwrap());
+            }
+        }
+        for &t in &submitted {
+            assert!(queues.wait(t, Duration::from_secs(3)).unwrap());
+        }
+        let records = queues.ib_trace(false);
+        let end = queues.ib_clock().unwrap();
+        assert_eq!(records.len(), submitted.len());
+        for ((ticket, a, b, kind, counts), expected) in records.into_iter().zip(submitted) {
+            assert_eq!(ticket, expected);
+            assert!(start <= a && a <= b && b <= end, "{ticket:?} [{start}, {end}] vs [{a}, {b}]");
+            assert_eq!(kind, "sync");
+            assert_eq!(counts.unwrap().partial, 1);
+        }
+        assert!(queues.ib_trace(false).is_empty());
+    }
+    assert!(queues.device_lost().is_none() && dev.new_fault().is_none());
+}
+
+#[test]
+#[ignore = "GPU: requires DS_NATIVE_IB_TIMES=1 and the GPU lock"]
+fn native_ib_timestamps_use_the_device_clock_on_both_rings() {
+    use crate::vm::{kernel::SectionFiles, table::Section};
+    struct NoSections;
+    impl SectionFiles for NoSections {
+        fn fd(&self, _: Section) -> Option<std::os::fd::RawFd> { None }
+        fn size(&self, _: Section) -> u64 { 0 }
+    }
+    let dev = Arc::new(Device::open_owned(128).unwrap());
+    let vm = Arc::new(VmManager::new_standalone(dev.clone(), Arc::new(NoSections),
+        (0x3_0000_0000, 0x800_0000_0000)).unwrap());
+    let queues = Queues::new(&dev, vm, &[Engine::Gfx, Engine::Compute { ring: 0 }]).unwrap();
+    for _ in 0..2 {
+        let start = queues.ib_clock().expect("DS_NATIVE_IB_TIMES=1 and CP calibration");
         assert!(queues.ib_trace(true).is_empty());
         let mut submitted = Vec::new();
         for lane in [QueueId(0), QueueId(1)] {
