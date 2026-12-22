@@ -886,7 +886,7 @@ impl NativeBackend {
         }
         let sampled_array_input = host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && images.iter().flatten().count() == 1
-            && images.iter().flatten().any(|words| gfx12_single_layer_sampled_array(*words))
+            && images.iter().flatten().any(|words| gfx12_sampled_array(*words))
             && resources.iter().all(|resource| !resource.written)
             && code.as_ref().is_some_and(|instructions| instructions.iter().filter(|i| i.enc == rdna::Enc::Mimg)
                 .all(|i| i.base_name().is_some_and(|name| name.starts_with("image_sample")) && i.mimg_dim() == 5));
@@ -964,10 +964,10 @@ fn gfx12_colour_sample_key(words: [u32; 8]) -> Option<(Gfx12ColourKey, graphics:
     Some(((texture.base(), width, height, bytes), format))
 }
 
-/// Admit a single-layer 2D-array sample when the table can produce matching
-/// guest and host layouts, including the view's actual mip window.
-fn gfx12_single_layer_sampled_array(words: [u32; 8]) -> bool {
-    if words[3] >> 28 != 13 || words[4] != 0 {
+/// Admit a 2D-array sample when the table can produce matching guest and host
+/// layouts, including the view's actual mip and layer windows.
+fn gfx12_sampled_array(words: [u32; 8]) -> bool {
+    if words[3] >> 28 != 13 {
         return false;
     }
     let texture = crate::native_images::GuestTexture::decode(words);
@@ -1336,17 +1336,24 @@ mod gfx12_draw_tests {
     }
 
     #[test]
-    fn gfx12_array_fallback_requires_a_plannable_single_layer_view() {
+    fn gfx12_array_fallback_uses_the_planned_mip_and_layer_windows() {
         let words = [0x0445_0000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0xb0, 0, 0];
-        assert!(gfx12_single_layer_sampled_array(words));
+        assert!(gfx12_sampled_array(words));
         let mut window = words;
         window[3] |= 1 << 12;
-        assert!(gfx12_single_layer_sampled_array(window));
-        for (index, bit) in [(4, 1), (4, 1 << 16), (5, 1 << 4), (6, 1 << 21)] {
+        assert!(gfx12_sampled_array(window));
+        for (index, bit) in [(4, 1 << 16), (5, 1 << 4), (6, 1 << 21)] {
             let mut variant = words;
             variant[index] ^= bit;
-            assert!(!gfx12_single_layer_sampled_array(variant));
+            assert!(!gfx12_sampled_array(variant));
         }
+        let live = [0x0447_9000, 0xc820_0000, 0x83ff_c3ff, 0xd090_0fac, 4, 0, 0, 0];
+        assert!(gfx12_sampled_array(live));
+        let plan = crate::native_images::LinearImagePlan::new(GfxLevel::Gfx12,
+            crate::native_images::GuestTexture::decode(live), Some(super::super::native_table::GUEST_PIPES_LOG2)).unwrap();
+        let host = plan.descriptor(GfxLevel::Gfx12, 0x200_0000, plan.size()).unwrap();
+        assert_eq!(host[3] >> 28, 13);
+        assert_eq!(host[4], 4);
         let tiled = [0x0382_e500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0003_ac3f];
         let mut linear = tiled;
         linear[3] &= !(31 << 20);
