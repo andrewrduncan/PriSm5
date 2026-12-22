@@ -15686,6 +15686,8 @@ pub struct Exec {
     /// The main command processor's executor: where its batches' writes are noted for the
     /// chunks of the parallel run it last planned (`par::Run::writes`).
     pub par_writes: Option<std::sync::Arc<Mutex<super::ranges::Ranges>>>,
+    /// The same for its mirror copies (`par::Run::copies`, `tune par_trim`).
+    pub par_copies: Option<std::sync::Arc<Mutex<super::par::Copies>>>,
     /// The runs that check found written since the stretch's checks (`tune past_repair`), and
     /// whether an upload of one failed; a repair batch is the last closed one
     /// (`submit_repair_first`).
@@ -17555,6 +17557,7 @@ impl Exec {
                 past_ranges: Vec::new(),
                 past_up: HashSet::new(),
                 par_writes: None,
+                par_copies: None,
                 chunk_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
@@ -18451,6 +18454,10 @@ impl Exec {
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
+        }
+        // (Only copies made under the run's claims, on the queue its parts follow.)
+        if let (Some(c), false, true) = (&self.par_copies, pre_on_c || on_c, self.fe2_run.0 != 0) {
+            c.lock().note(self.fe2_run, &self.fe2_up);
         }
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
@@ -25019,9 +25026,10 @@ impl Exec {
     /// copy into the mirror (`fe2::run_claim`), and the earlier part's work writes some of them:
     /// copied again, they would hold guest memory's older words. The earlier copy runs first and
     /// the write after it, so the pages are current without this part's copy, which is left out
-    /// (`defer::Lists::trim_pre_copies`), if every such page is the earlier part's and has not
-    /// changed since. Else nothing is changed, and the chunk is dropped (`closed_uploads_over`).
-    pub fn trim_uploads(&mut self, writes: &super::ranges::Ranges, (run, part): (u64, u32)) {
+    /// (`defer::Lists::trim_pre_copies`), if every such page is the earlier part's, that part
+    /// submitted its copy (`par::Copies`: it may have been dropped) and the page has not changed
+    /// since. Else nothing is changed, and the chunk is dropped (`closed_uploads_over`).
+    pub fn trim_uploads(&mut self, writes: &super::ranges::Ranges, (run, part): (u64, u32), copies: &super::par::Copies) {
         if !self.closed_uploads_over(writes) {
             return;
         }
@@ -25034,7 +25042,7 @@ impl Exec {
         };
         let mut outs: Vec<Vec<(u64, u64)>> = Vec::with_capacity(self.closed.len());
         for b in &self.closed {
-            let Some(out) = pages_left_out(&b.fe2_up, PAGE, |p| writes.overlaps(p, PAGE), |p| super::fe2::run_shared(p, run, part - 1)) else {
+            let Some(out) = pages_left_out(&b.fe2_up, PAGE, |p| writes.overlaps(p, PAGE), |p| copies.ran(p, (run, part))) else {
                 TRIMS[2].fetch_add(1, Ordering::Relaxed);
                 return;
             };
@@ -25059,6 +25067,13 @@ impl Exec {
             TRIMS[1].fetch_add(out.iter().map(|&(a, e)| (e - a) / PAGE).sum(), Ordering::Relaxed);
         }
         TRIMS[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes the mirror copies of its closed batches as `part`'s.
+    pub fn closed_copies(&self, part: (u64, u32), copies: &mut super::par::Copies) {
+        for b in self.closed.iter().filter(|b| !b.pre_on_c && !b.on_c) {
+            copies.note(part, &b.fe2_up);
+        }
     }
 
     /// Whether a closed batch copies pages into the mirror that `writes` writes.

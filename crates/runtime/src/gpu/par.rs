@@ -217,6 +217,8 @@ pub struct Run {
     /// chunks, in program order): a chunk's uploads are checked against them at its turn
     /// (`commit`).
     pub writes: Arc<Mutex<super::ranges::Ranges>>,
+    /// What its parts submitted so far copied into the mirror (`tune par_trim`).
+    pub copies: Arc<Mutex<Copies>>,
     /// Diagnosis (`gpu::parstale`): the same by program.
     pub stale_writes: Mutex<Vec<super::parstale::Write>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
@@ -296,6 +298,7 @@ impl Run {
             held_keys: Arc::new(std::collections::HashMap::new()),
             held_fills: Arc::from([]),
             writes: Default::default(),
+            copies: Default::default(),
             stale_writes: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
             direct: super::tune::par_wake(),
@@ -831,7 +834,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         let writes = run.writes.lock();
         if super::tune::par_trim() {
             // (Its part's number in the run's claims, as when it recorded: `fe2_set_run`.)
-            cp.worker_trim(&writes, (run.id, i as u32 + 1));
+            cp.worker_trim(&writes, (run.id, i as u32 + 1), &run.copies.lock());
         }
         cp.worker_stale(&writes)
     } else {
@@ -854,6 +857,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
+        if super::tune::par_trim() {
+            cp.worker_note_copies((run.id, i as u32 + 1), &mut run.copies.lock());
+        }
         if super::parstale::on() {
             run.stale_writes.lock().extend(cp.take_stale_writes());
         }
@@ -886,6 +892,55 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         run.notify();
     }
     lap4(&mut t);
+}
+
+/// The mirror copies a parallel run's parts submitted, by part. A claim (`fe2::run_claim`) alone
+/// does not say so: it is made while recording, and the part may be dropped at its turn
+/// (`commit`) or leave the page out of its copy.
+#[derive(Default)]
+pub struct Copies(std::collections::HashMap<(u64, u32), super::ranges::Ranges>);
+
+impl Copies {
+    pub fn note(&mut self, part: (u64, u32), up: &[(u64, u64)]) {
+        if !up.is_empty() {
+            let r = self.0.entry(part).or_default();
+            for &(a, e) in up {
+                r.insert(a, e - a);
+            }
+        }
+    }
+
+    /// Whether the part whose claim of page `p` stands, one before `part`, submitted its copy.
+    pub fn ran(&self, p: u64, (run, part): (u64, u32)) -> bool {
+        super::fe2::run_holder(p, run).is_some_and(|h| h < part && self.0.get(&(run, h)).is_some_and(|r| r.contains(p, super::resident::PAGE)))
+    }
+}
+
+#[test]
+fn a_claim_counts_only_with_its_own_parts_submitted_copy() {
+    use super::resident::{MIRROR_BASE, PAGE};
+    // (An id and pages no other test uses: the claims are global.)
+    let (run, p) = (0x7a_1234_5601u64, MIRROR_BASE + 0x7_1234_5000);
+    let claim = |part| {
+        let mut out = Vec::new();
+        super::fe2::run_claim(p, p + PAGE, run, part, &mut out);
+        out
+    };
+    let mut c = Copies::default();
+    // Part 3 records a copy first, then part 2 claims the page and is dropped at its turn.
+    assert_eq!(claim(3), [(p, p + PAGE)]);
+    assert_eq!(claim(2), [(p, p + PAGE)]);
+    assert!(super::fe2::run_shared(p, run, 2), "the dropped part's claim stands");
+    assert!(!c.ran(p, (run, 3)), "but no copy of it ran");
+    // Another part's copy, or another run's, does not stand in for it; nor part of the page.
+    c.note((run, 1), &[(p, p + PAGE)]);
+    c.note((run + 1, 2), &[(p, p + PAGE)]);
+    c.note((run, 2), &[(p + PAGE, p + 2 * PAGE)]);
+    assert!(!c.ran(p, (run, 3)));
+    // Submitted with its copy: for the parts after it only.
+    c.note((run, 2), &[(p, p + PAGE)]);
+    assert!(c.ran(p, (run, 3)));
+    assert!(!c.ran(p, (run, 2)));
 }
 
 /// Chunk `i` of a held run (`Run::held`), recorded in `cp`: posted as recorded with what the

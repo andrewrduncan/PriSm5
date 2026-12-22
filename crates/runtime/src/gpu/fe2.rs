@@ -1072,6 +1072,22 @@ pub fn run_any(run: u64) -> bool {
     RUN_ANY[(run & 255) as usize].load(Ordering::Acquire) == run & 0xff_ffff_ffff
 }
 
+/// The part of parallel run `run` whose claim of page `p` stands, if the page has not changed
+/// since (`run_claim`). A claim is made while recording: whether the part's copy ran is
+/// `par::Copies`' to say.
+pub fn run_holder(p: u64, run: u64) -> Option<u32> {
+    let (t, words) = (RUN_UP.get()?, RUN_WORD.get()?);
+    if !(MIRROR_BASE..MIRROR_END).contains(&p) {
+        return None;
+    }
+    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    if words[i / 64].load(Ordering::Acquire) != run & 0xff_ffff_ffff {
+        return None;
+    }
+    let v = t[i].load(Ordering::Acquire);
+    (v >> 24 == run & 0xff_ffff_ffff && v & 0xffff == page_gen16(p)).then_some((v >> 16 & 0xff) as u32)
+}
+
 /// Whether page `p` is claimed by a batch of part `chunk` or an earlier part
 /// of parallel run `run`, unchanged since (`run_claim`):
 /// that batch is queued before the asking one, its copies landing first.

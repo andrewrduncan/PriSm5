@@ -4136,9 +4136,16 @@ impl Cp {
 
     /// Leaves out of its closed batches the uploads an earlier part of the run already made of
     /// pages `writes` writes (`Exec::trim_uploads`).
-    pub fn worker_trim(&mut self, writes: &super::ranges::Ranges, part: (u64, u32)) {
+    pub fn worker_trim(&mut self, writes: &super::ranges::Ranges, part: (u64, u32), copies: &super::par::Copies) {
         if let Some(e) = self.exec.as_mut().filter(|_| !writes.is_empty()) {
-            e.trim_uploads(writes, part);
+            e.trim_uploads(writes, part, copies);
+        }
+    }
+
+    /// Its closed batches are about to be submitted as `part` of a run: their mirror copies.
+    pub fn worker_note_copies(&self, part: (u64, u32), copies: &mut super::par::Copies) {
+        if let Some(e) = &self.exec {
+            e.closed_copies(part, copies);
         }
     }
 
@@ -4989,6 +4996,7 @@ impl Cp {
             e.stale_writes.clear();
             if !held_run {
                 e.par_writes = Some(run.writes.clone());
+                e.par_copies = super::tune::par_trim().then(|| run.copies.clone());
             }
         }
         let buf = self.cur_buf;
