@@ -450,6 +450,32 @@ impl Spans {
 }
 
 /// The keys of `ranges` that overlap `[start, end)`.
+/// The guest ranges of the written shadows a node added to `PENDING` from `from`.
+fn node_written_ranges(from: usize) -> Vec<std::ops::Range<u64>> {
+    PENDING.with(|p| p.borrow().get(from..).unwrap_or(&[]).iter().filter_map(|k| match k {
+        Keep::Image(image, true) => Some(image.guest_range()),
+        _ => None,
+    }).collect())
+}
+
+/// A node was refused after it added keeps from `from`: their images stay alive until the list
+/// retires, but none of them is a writer (CODEX 07:33: a refused node never becomes the
+/// latest writer of a surface).
+pub(super) fn refuse_node_writes(from: usize) {
+    super::draw::refuse_node_rendered();
+    PENDING.with(|p| demote_writers(p.borrow_mut().iter_mut().map(|k| match k {
+        Keep::Image(_, written) => Some(written),
+        Keep::Table(_) => None,
+    }), from));
+}
+
+/// Clears the writer flag of every keep from `from` on (refused, still kept alive).
+fn demote_writers<'a>(flags: impl Iterator<Item = Option<&'a mut bool>>, from: usize) {
+    for flag in flags.skip(from).flatten() {
+        *flag = false;
+    }
+}
+
 /// Which lists of `queues` (in submission order) retire now: on each queue, those before its
 /// first one not `done` (asked once each, in order); never a later one past an unfinished one.
 fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut(usize) -> bool) -> Vec<bool> {
@@ -467,15 +493,13 @@ fn retire_in_queue_order<Q: PartialEq + Copy>(queues: &[Q], mut done: impl FnMut
 }
 
 /// The newest tier with a writer decides: this list's (`pending`), then running lists (last
-/// is newest), then the dirty shadow. A tier with two different writers is ambiguous: None.
+/// is newest), then the dirty shadow. Within a list, its last writer (program order).
 /// Running lists are ordered only on one queue (MEM 07:20): different writers in lists of
 /// different queues are ambiguous too.
 fn latest_writer<T, Q: PartialEq>(pending: Vec<Arc<T>>, retiring: Vec<(Q, Vec<Arc<T>>)>, dirty: Option<Arc<T>>) -> Option<Arc<T>> {
-    let one = |images: Vec<Arc<T>>| -> Option<Option<Arc<T>>> {
-        let mut images = images.into_iter();
-        let first = images.next()?;
-        Some(images.all(|i| Arc::ptr_eq(&i, &first)).then_some(first))
-    };
+    // (A list's keeps are in its program order, nodes accepted one by one: its last writer
+    // is its latest, CODEX 07:33.)
+    let one = |images: Vec<Arc<T>>| -> Option<Option<Arc<T>>> { images.last().cloned().map(Some) };
     if let Some(found) = one(pending) {
         return found;
     }
@@ -625,6 +649,25 @@ mod spans_tests {
     /// CODEX 07:23: tickets 10 and 11 of one queue; 10 is not done when asked, then both
     /// finish before 11 is asked. 11 must not retire ahead of 10 (its writer would turn dirty
     /// while the older one is still a running list); another queue is not held back.
+    /// CODEX 07:33: A was committed by an earlier node; node B then adds its own writer of
+    /// the same surface and is refused (a later texture over budget, or the VM guard after
+    /// its table). A stays the latest writer; B's image stays alive but writes nothing.
+    #[test]
+    fn a_refused_node_never_becomes_the_latest_writer() {
+        use std::sync::Arc;
+        let (a, b) = (Arc::new('A'), Arc::new('B'));
+        let mut pending = vec![(a.clone(), true), (b.clone(), true)];
+        let node_b = 1;
+        super::demote_writers(pending.iter_mut().map(|(_, w)| Some(w)), node_b);
+        assert_eq!(pending.len(), 2, "B is still kept alive");
+        let writers: Vec<_> = pending.iter().filter(|(_, w)| *w).map(|(i, _)| i.clone()).collect();
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(writers, vec![], None).unwrap(), &a));
+        // An accepted B is the latest writer (program order within the list).
+        let accepted = vec![a.clone(), b.clone()];
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(accepted, vec![], None).unwrap(), &b));
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![b.clone()], vec![(0, vec![a])], None).unwrap(), &b));
+    }
+
     #[test]
     fn a_queue_retires_its_lists_in_order() {
         let mut asked = Vec::new();
@@ -649,8 +692,8 @@ mod spans_tests {
         assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![], vec![], Some(c.clone())).unwrap(), &c));
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (0, vec![b.clone()])], Some(c.clone())).unwrap(), &b));
         assert!(Arc::ptr_eq(&super::latest_writer(vec![a.clone(), a.clone()], vec![(0u8, vec![b.clone()])], Some(c.clone())).unwrap(), &a));
-        assert!(super::latest_writer::<_, u8>(vec![a.clone(), b.clone()], vec![], Some(c.clone())).is_none(), "ambiguous");
-        assert!(super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (0, vec![a.clone(), c.clone()])], Some(c.clone())).is_none(), "ambiguous newest list");
+        assert!(Arc::ptr_eq(&super::latest_writer::<_, u8>(vec![a.clone(), b.clone()], vec![], Some(c.clone())).unwrap(), &b), "program order");
+        assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (0, vec![a.clone(), c.clone()])], Some(c.clone())).unwrap(), &c), "newest list, last writer");
         // MEM 07:20: lists on different queues are not ordered by their order here.
         assert!(super::latest_writer(vec![], vec![(0u8, vec![a.clone()]), (1, vec![b.clone()])], None).is_none(), "two queues");
         assert!(Arc::ptr_eq(&super::latest_writer(vec![], vec![(0u8, vec![b.clone()]), (1, vec![b.clone()])], None).unwrap(), &b), "one writer");
@@ -1046,7 +1089,18 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
+    /// `table_dispatch_attempt`; a refused attempt's shadows are no writers (MEM 07:41: an
+    /// in-place fallback may still succeed in the same node).
     pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+        let kept = PENDING.with(|p| p.borrow().len());
+        let result = self.table_dispatch_attempt(list, index, before, inputs);
+        if result.is_err() {
+            refuse_node_writes(kept);
+        }
+        result
+    }
+
+    fn table_dispatch_attempt(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -1281,12 +1335,23 @@ impl NativeBackend {
 
     pub(super) fn publish_array_colour(&self, image: Arc<NativeImage>) {
         let r = image.guest_range();
-        self.invalidate_gfx12_colours(r.start, r.end);
-        reenc::mark_shadowed(r.start, r.end);
+        // (Marked shadowed, and private colours invalidated, when the draw is accepted.)
         // Later LOADs must see this writer. Including it in direct VM writes
         // would invalidate the very shadow holding the new pixels.
         super::note_shader_writes(Some(&[(r.start, r.end - r.start)]));
         PENDING.with(|p| p.borrow_mut().push(Keep::Image(image, true)));
+    }
+
+    /// A node was accepted: its written shadows (`PENDING` from `from`) become the surfaces'
+    /// writers. Readers of those bytes take the shadow from here on, and private colour
+    /// targets of them are older (CODEX 07:33: never before the node is accepted).
+    pub(super) fn commit_node_writes(&self, from: usize) {
+        for range in node_written_ranges(from) {
+            reenc::mark_shadowed(range.start, range.end);
+            self.invalidate_gfx12_colours(range.start, range.end);
+        }
+        // (Private colour targets the node rendered: newer than the guest's bytes from here.)
+        self.commit_node_rendered();
     }
 
     pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
@@ -1361,21 +1426,11 @@ impl NativeBackend {
                             }
                         }
                     }
-                    if written {
-                        // (Readers of these bytes now take this shadow, not the guest's bytes.)
-                        let r = image.guest_range();
-                        reenc::mark_shadowed(r.start, r.end);
-                    }
+                    // (A written one is marked shadowed, and private colours of it invalidated,
+                    // when its node is accepted: `commit_node_writes`, CODEX 07:33.)
                     keeps.push(Keep::Image(image, written));
                 }
             }
-        }
-        // What this list writes is newer than a private colour target of the same surface.
-        // (After the loop: the list's own reads come before its writes.)
-        for &(_, words, _) in views.iter().filter(|view| view.2) {
-            let texture = GuestTexture::decode(words);
-            let end = texture.gfx11_data_range().map_or(texture.base() + 1, |range| range.end);
-            self.invalidate_gfx12_colours(texture.base(), end);
         }
         let t0 = Instant::now();
         let cached = self.table.lock().unwrap().tables.get(&table).cloned();

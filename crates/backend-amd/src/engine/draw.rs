@@ -50,6 +50,9 @@ pub(super) struct Gfx {
 }
 
 thread_local! {
+    /// Private colour targets the current node rendered, marked rendered when it is accepted.
+    static NODE_RENDERED: std::cell::RefCell<Vec<Gfx12ColourKey>> = const { std::cell::RefCell::new(Vec::new()) };
+
     /// DS_NATIVE_DRAW_LOG=display: the current draw's PS resource line.
     static LAST_PS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
@@ -942,6 +945,20 @@ impl NativeBackend {
         eprintln!("native target dump at flip {flip}: done");
     }
 
+    /// The node that rendered `NODE_RENDERED`'s private colour targets was accepted.
+    pub(super) fn commit_node_rendered(&self) {
+        let keys = NODE_RENDERED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        if keys.is_empty() {
+            return;
+        }
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        for key in keys {
+            if let Some(shadow) = shadows.get_mut(&key) {
+                shadow.rendered = true;
+            }
+        }
+    }
+
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
         if self.gfx.is_gfx12() {
             for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
@@ -1228,12 +1245,9 @@ s_endpgm
         if let (Some(key), Some(target)) = (depth_key, &bindings.depth) {
             self.gfx12_depth_drawn(key, target.slices);
         }
-        // This queue orders the raster writes before any later draw's sampling.
-        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
-        for key in rendered_shadows {
-            shadows.get_mut(&key).unwrap().rendered = true;
-        }
-        drop(shadows);
+        // This queue orders the raster writes before any later draw's sampling. (Marked
+        // rendered when the node is accepted: `commit_node_rendered`, MEM 07:41.)
+        NODE_RENDERED.with(|r| r.borrow_mut().extend(rendered_shadows));
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
         Ok((Item::Raw(ib.w), spans))
     }
@@ -1667,6 +1681,11 @@ fn es_class_key(class: Result<Vec<u32>, String>, table_entry: bool, table: impl 
             key
         }
     }
+}
+
+/// The current node was refused: what it rendered is not newer than anything.
+pub(super) fn refuse_node_rendered() {
+    NODE_RENDERED.with(|r| r.borrow_mut().clear());
 }
 
 /// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only

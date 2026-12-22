@@ -1008,6 +1008,7 @@ impl NativeBackend {
         });
         let mut movie_depth = 0;
         native_table::PENDING.with(|p| p.borrow_mut().clear());
+        draw::refuse_node_rendered();
         SHADER_WRITES.with(|w| *w.borrow_mut() = Some(Vec::new()));
         let mut previous_acquire = None;
         let fold = standalone && stream::enabled();
@@ -1079,6 +1080,10 @@ impl NativeBackend {
                     let ps = (sh(8) | (sh(9) & 0xff) << 32) << 8;
                     eprintln!("native BinkGPU lane {} packet {at:#x} PS {ps:#x}: {outcome}", lane.0);
                 }
+            }
+            match &result {
+                Ok(()) => self.commit_node_writes(keep_start),
+                Err(_) => native_table::refuse_node_writes(keep_start),
             }
             match result {
                 Ok(()) => previous_acquire = acquire,
