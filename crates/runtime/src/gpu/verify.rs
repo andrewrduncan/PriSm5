@@ -298,7 +298,7 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
-    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)).or_else(|| inline_fill_value(p)) {
+    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)) {
         return Some(f);
     }
     if p.user.len() < 8 || !is_fill(p) {
@@ -328,7 +328,10 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// (`Exec::fill_in_place`). The caller checks the dispatch has no base and
 /// no partial groups.
 pub fn full_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, u32)> {
-    let (_, v) = fill_value(p)?;
+    // (The inline-word variant here only: `full_fill_range` trims the range to the threads
+    // dispatched, while `fill_value`'s range is the whole V#, which Wolverine's dispatches of it
+    // cover a quarter of: 3,000-4,000 groups of 64 against 983,040 records.)
+    let (_, v) = fill_value(p).or_else(|| inline_fill_value(p))?;
     match full_fill_range(p, groups, local, threads_x, v) {
         Ok(r) => Some(r),
         Err(why) => {
