@@ -161,7 +161,7 @@ impl Guest {
             return (!pending.tickets().is_empty()).then_some(pending);
         }
         #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
-        self.backend.pending_writer(range)
+        self.backend.pending_command_writer(range)
     }
 }
 

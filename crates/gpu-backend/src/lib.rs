@@ -255,6 +255,10 @@ pub trait Backend: Send + Sync {
     /// Can an unsubmitted shader change the CP's register-load source?
     /// A false answer requires complete write bounds and no physical alias.
     fn open_load_may_write(&self, _list: &WorkList, _range: GuestRange) -> bool { true }
+    /// Command processor reads may use finer bounds than a mapping transition.
+    fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        self.pending_writer(range)
+    }
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend
     /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are

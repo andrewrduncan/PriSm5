@@ -1700,6 +1700,29 @@ impl Backend for NativeBackend {
         hazard
     }
 
+    fn pending_command_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_CP_RANGES").as_deref() != Ok("0")) {
+            return self.pending_writer(range);
+        }
+        // Don't block behind the submitting queue's ioctl. A busy or incomplete
+        // history retains the broad wait, as do shaders and aliased sources.
+        let Ok(labels) = self.submitted_labels.try_lock() else { return self.pending_writer(range) };
+        let pending = self.pending_writer(range)?;
+        let completed = self.queues.completed();
+        let independent = pending.tickets().iter().all(|&t| {
+            self.ticket(t).is_some_and(|gpu| labels.disjoint(gpu.queue, completed.seq(gpu.queue),
+                gpu.seq, range.start, range.size))
+        });
+        if independent && self.queues.vm().unique_load_source(range.start, range.size) {
+            drop(labels);
+            time("CP: disjoint pending batches", Duration::ZERO);
+            None
+        } else {
+            Some(pending)
+        }
+    }
+
     fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
         // What a program writes is not known: all work not yet complete may write the range.
         let (submitted, completed) = (self.queues.submitted(), self.queues.completed());

@@ -84,6 +84,23 @@ impl SubmittedLabels {
         lane.batches.push_back(Batch { guest_queue: queue, seq: ticket.seq, completed_before_submit: completed, writes });
     }
 
+    /// Prove a CP read independent of every unfinished ticket. A split submission
+    /// records just its last ticket, so a missing sequence is always a veto.
+    /// This never grants a GPU label promise. Shaders and truncated spans remain
+    /// Unknown, and remaps discard the history under the same mutex.
+    pub(super) fn disjoint(&self, lane: QueueId, completed: u64, submitted: u64, start: u64, bytes: u64) -> bool {
+        if self.failed || bytes == 0 || start.checked_add(bytes).is_none() { return false; }
+        let lane = &self.lanes[lane.0 as usize];
+        if lane.forgotten > completed { return false; }
+        let mut next = submitted;
+        for b in lane.batches.iter().rev() {
+            if next <= completed { break; }
+            if b.seq != next || b.writes.iter().any(|w| w.overlaps(start, bytes)) { return false; }
+            next -= 1;
+        }
+        next <= completed
+    }
+
     /// Host writes or remaps can replace label values. Preserve the pending hazard even after
     /// discarding the proofs.
     pub(super) fn invalidate(&mut self) {
@@ -194,6 +211,28 @@ mod tests {
                 when: When::EndOfPipe, cpu_visible: false,
             },
         }
+    }
+
+    #[test]
+    fn command_read_requires_unbroken_nonoverlapping_history() {
+        let mut labels = SubmittedLabels::default();
+        let q = QueueId(0);
+        let ticket = |seq| Ticket { queue: q, seq };
+        let other = LABEL + 8;
+        labels.record(GuestQueue(0), ticket(2), TicketSet::EMPTY, writes(&[release()]));
+        assert!(!labels.disjoint(q, 0, 2, other, 4), "missing first ticket");
+        assert!(!labels.disjoint(q, 1, 3, other, 4), "unrecorded tail");
+        assert!(!labels.disjoint(q, 1, 2, LABEL + 4, 4), "overlap");
+        assert!(labels.disjoint(q, 1, 2, other, 4));
+        labels.record(GuestQueue(0), ticket(3), TicketSet::EMPTY, vec![Write::Unknown]);
+        assert!(!labels.disjoint(q, 1, 3, other, 4));
+        labels.record(GuestQueue(0), ticket(4), TicketSet::EMPTY, vec![]);
+        assert!(labels.disjoint(q, 3, 4, other, 4));
+        labels.invalidate();
+        assert!(!labels.disjoint(q, 3, 4, other, 4));
+        labels.record(GuestQueue(0), ticket(5), TicketSet::EMPTY, vec![]);
+        labels.submit_failed();
+        assert!(!labels.disjoint(q, 4, 5, other, 4));
     }
 
     #[test]
