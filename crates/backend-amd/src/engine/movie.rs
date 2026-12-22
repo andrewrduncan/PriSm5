@@ -5,6 +5,8 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct Window {
+    evictions: Option<u64>,
+    moved: Option<u64>,
     first: u64,
     last: u64,
     last_us: u64,
@@ -46,11 +48,56 @@ impl Window {
     }
 }
 
-pub(super) fn sample(playing: bool, flip: u64, us: u64) {
+// Global device totals, so an eviction here may also belong to a different client.
+fn counter(dev: &super::Device, id: u32) -> Option<u64> {
+    let mut value = 0u64;
+    // SAFETY: AMDGPU_INFO_VRAM_USAGE, AMDGPU_INFO_NUM_BYTES_MOVED and AMDGPU_INFO_NUM_EVICTIONS return one u64.
+    let rc = unsafe { (dev.drm.f.amdgpu_query_info)(dev.dev, id, 8, (&mut value as *mut u64).cast()) };
+    (rc == 0).then_some(value)
+}
+
+fn delta(before: &Timings, after: &Timings, key: &str) -> (u64, u128) {
+    let (c, d) = after.get(key).copied().unwrap_or_default();
+    let (n, t) = before.get(key).copied().unwrap_or_default();
+    (c.saturating_sub(n), d.saturating_sub(t).as_micros())
+}
+
+#[test]
+fn tail_deltas_exclude_startup_and_absent_work() {
+    let t = |n| std::time::Duration::from_micros(n);
+    let a = Timings::from([("wait", (5, t(111)))]);
+    let b = Timings::from([("wait", (9, t(144))), ("read", (1, t(80000)))]);
+    assert_eq!(delta(&a, &b, "read"), (1, 80000));
+    assert_eq!(delta(&a, &b, "wait"), (4, 33));
+    assert_eq!(delta(&a, &b, "miss"), (0, 0));
+}
+
+pub(super) fn sample(playing: bool, flip: u64, us: u64, dev: &super::Device) {
     static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
     let mut state = WINDOW.lock().unwrap();
     if playing {
-        state.get_or_insert_with(Window::default).record(flip, us, &TIMES.lock().unwrap());
+        let w = state.get_or_insert_with(Window::default);
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("DS_NATIVE_VRAM_TRACE").as_deref() == Ok("1")) {
+            let evictions = counter(dev, 0x18);
+            let used = counter(dev, 0x10);
+            let moved = counter(dev, 0x0f);
+            let times = TIMES.lock().unwrap().clone();
+            if w.last != 0 {
+                let prev = if w.intervals.is_empty() { &w.before } else { &w.after };
+                let d = |k| delta(prev, &times, k);
+                let ev = w.evictions.zip(evictions).and_then(|(a, b)| b.checked_sub(a));
+                let bytes = w.moved.zip(moved).and_then(|(a, b)| b.checked_sub(a));
+                eprintln!("native tail {}..{} us={} bar={:?} private={:?} miss={:?} table={:?} evictions={ev:?} used={used:?} moved={bytes:?}",
+                    w.last, flip, us.saturating_sub(w.last_us), d("shadow: CPU retile from VRAM"),
+                    d("shadow: private wait"), d("table: program miss"), d("table_for"));
+            }
+            w.evictions = evictions;
+            w.moved = moved;
+            w.record(flip, us, &times);
+        } else {
+            w.record(flip, us, &TIMES.lock().unwrap());
+        }
     } else if let Some(window) = state.take() {
         drop(state);
         if let Some(report) = window.report() { eprintln!("{report}"); }

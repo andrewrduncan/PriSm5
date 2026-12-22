@@ -202,7 +202,9 @@ impl Converter {
             None => submit(0),
         };
         let ticket = result.map_err(|e| self.queue.private_error(e))?;
+        let wait_start = std::time::Instant::now();
         self.queue.wait_private(ticket.seq);
+        crate::engine::time("shadow: private wait", wait_start.elapsed());
         Ok(true)
     }
 }
