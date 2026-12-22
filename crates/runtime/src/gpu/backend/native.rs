@@ -66,32 +66,11 @@ fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R
     f(&table)
 }
 
-/// Whether `[a, a + len)` is all CPU-writable (the table held; `covered` checked).
-fn writable(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
-    let end = a + len;
-    let mut at = a;
-    while at < end {
-        let Some(v) = table.find(at) else { return false };
-        if v.prot & crate::mem::PROT_CPU_WRITE == 0 {
-            return false;
-        }
-        at = v.start + v.size;
-    }
-    true
-}
-
-/// Whether `[a, a + len)` is covered by CPU-readable guest mappings (the table held).
-fn covered(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
-    let Some(end) = a.checked_add(len) else { return false };
-    let mut at = a;
-    while at < end {
-        let Some(v) = table.find(at) else { return false };
-        if v.kind == platform::guestmem::VmaKind::Reserved || v.prot & crate::mem::PROT_CPU_READ == 0 {
-            return false;
-        }
-        at = v.start + v.size;
-    }
-    true
+/// Reads on behalf of the GPU require GPU_READ. The guest CPU's permissions
+/// are independent. For either GPU access bit, guestmem::win_prot gives the
+/// host a read/write view, held stable by the mapping guard.
+fn covered(table: &platform::guestmem::MappingRead<'_, crate::mem::RuntimeMemoryHooks>, a: u64, len: u64) -> bool {
+    table.permits(a, len, crate::mem::PROT_GPU_READ)
 }
 
 /// s_endpgm.
@@ -102,7 +81,7 @@ const PROGRAM_MAX: u64 = 0x10000;
 // A WAIT_REG_MEM is a GPU read. The guest may deny CPU reads while the host
 // mapping still permits the command processor to observe the label.
 fn poll_label(table: &platform::guestmem::MappingRead<'_, crate::mem::RuntimeMemoryHooks>, va: u64, wide: bool) -> Option<u64> {
-    if va % 4 != 0 || !table.host_readable(va, if wide { 8 } else { 4 }) {
+    if va % 4 != 0 || !covered(table, va, if wide { 8 } else { 4 }) {
         return None;
     }
     // SAFETY: the guard keeps the whole label host-readable. Poll aligned
@@ -136,6 +115,21 @@ fn native_wait_repolls_gpu_only_label_after_cpu_write() {
     assert_eq!(poll(va, true), Some(0x1_0000_0001));
     assert_eq!(poll(va + 4, true), None);
     assert_eq!(poll(va + 1, false), None);
+    {
+        let table = MappingRead::shared(lock.try_read().unwrap());
+        assert!(!table.permits(va, 8, crate::mem::PROT_CPU_READ));
+        assert!(table.permits(va, 8, PROT_GPU_WRITE));
+        assert!(!table.permits(u64::MAX, 4, PROT_GPU_READ));
+    }
+    // CPU-write + GPU-read/write, as on a write-combined shader/label heap.
+    lock.lock().vmas.get_mut(&va).unwrap().prot = 0xf2;
+    assert_eq!(poll(va, true), Some(0x1_0000_0001));
+    lock.lock().vmas.get_mut(&va).unwrap().prot = PROT_GPU_READ;
+    assert!(!MappingRead::shared(lock.try_read().unwrap()).permits(va, 8, PROT_GPU_WRITE));
+    lock.lock().vmas.get_mut(&va).unwrap().prot = PROT_GPU_WRITE;
+    assert_eq!(poll(va, false), None);
+    lock.lock().vmas.get_mut(&va).unwrap().prot = crate::mem::PROT_CPU_READ;
+    assert_eq!(poll(va, false), None);
     lock.lock().vmas.get_mut(&va).unwrap().prot = 0;
     assert_eq!(poll(va, false), None);
 }
@@ -150,7 +144,7 @@ impl NativeHost for Host {
             return None;
         }
         guarded(|table| {
-            // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
+            // SAFETY: an aligned dword in a GPU-readable guest mapping, kept by the table's lock.
             // (Volatile: the GPU or the title may be writing it.)
             covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
         })
@@ -159,8 +153,8 @@ impl NativeHost for Host {
     fn with_guest_bytes(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
         let mut f = Some(f);
         guarded(|table| {
-            let ok = len != 0 && covered(table, va, len);
-            // SAFETY: CPU-readable guest mappings (guest VAs are this process's), kept mapped by
+            let ok = covered(table, va, len);
+            // SAFETY: GPU-readable guest mappings (guest VAs are this process's), kept mapped by
             // the table's lock for the call; the bytes may change under a GPU or title writer.
             (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts(va as *const u8, len as usize) }));
             Some(())
@@ -185,8 +179,8 @@ impl NativeHost for Host {
                     continue;
                 };
                 let stop = (v.start + v.size).min(end);
-                if v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0 {
-                    // SAFETY: a CPU-readable guest mapping, kept mapped by the table's lock.
+                if v.permits(crate::mem::PROT_GPU_READ) {
+                    // SAFETY: a GPU-readable guest mapping, kept mapped by the table's lock.
                     let src = unsafe { std::slice::from_raw_parts(at as *const u8, (stop - at) as usize) };
                     out[(at - va) as usize..(stop - va) as usize].copy_from_slice(src);
                     any = true;
@@ -209,8 +203,8 @@ impl NativeHost for Host {
                         continue;
                     };
                     let stop = (v.start + v.size).min(end);
-                    if v.kind != platform::guestmem::VmaKind::Reserved && v.prot & crate::mem::PROT_CPU_READ != 0 {
-                        // SAFETY: a CPU-readable guest mapping, kept mapped by the table's lock
+                    if v.permits(crate::mem::PROT_GPU_READ) {
+                        // SAFETY: a GPU-readable guest mapping, kept mapped by the table's lock
                         // until `f` returns.
                         spans.push((at - va, unsafe { std::slice::from_raw_parts(at as *const u8, (stop - at) as usize) }));
                     }
@@ -228,8 +222,8 @@ impl NativeHost for Host {
     fn with_guest_bytes_mut(&self, va: u64, len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
         let mut f = Some(f);
         guarded(|table| {
-            let ok = len != 0 && covered(table, va, len) && writable(table, va, len);
-            // SAFETY: as above, and CPU-writable.
+            let ok = table.permits(va, len, crate::mem::PROT_GPU_WRITE);
+            // SAFETY: as above, and GPU-writable.
             (f.take().unwrap())(ok.then(|| unsafe { std::slice::from_raw_parts_mut(va as *mut u8, len as usize) }));
             Some(())
         });
@@ -242,7 +236,7 @@ impl NativeHost for Host {
         let mut f = Some(f);
         let ran = guarded(|table| {
             let read = |va: u64| -> Option<u32> {
-                // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
+                // SAFETY: an aligned dword in a GPU-readable guest mapping, kept by the table's lock.
                 (va % 4 == 0 && covered(table, va, 4)).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
             };
             (f.take().unwrap())(&read);
@@ -270,13 +264,13 @@ impl NativeHost for Host {
             match size {
                 Some(n) if n >= 4 && n <= 16 * PROGRAM_MAX => {
                     // SAFETY: inside host-readable mappings, checked under the table's lock.
-                    table.host_readable(code_base, n).then(|| (0..n / 4).map(read).collect())
+                    covered(table, code_base, n).then(|| (0..n / 4).map(read).collect())
                 }
                 Some(_) => None,
                 None => {
                     let mut words = Vec::new();
                     for i in 0..PROGRAM_MAX / 4 {
-                        if !table.host_readable(code_base + 4 * i, 4) {
+                        if !covered(table, code_base + 4 * i, 4) {
                             return None;
                         }
                         // SAFETY: checked just above, under the table's lock.
@@ -304,7 +298,7 @@ impl NativeHost for Host {
                 && !expected[..expected.len() - 1].contains(&ENDPGM),
         };
         exact_extent && guarded(|table| {
-            Some(table.host_readable(code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
+            Some(covered(table, code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
                 // SAFETY: the exact extent is host-readable under this mapping guard.
                 unsafe { std::ptr::read_volatile((code_base + 4 * i as u64) as *const u32) == word }
             }))
@@ -386,7 +380,7 @@ impl NativeHost for Host {
             Some(_) => {}
             None => {
                 static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| crate::warn!("native backend: display buffer {:#x} ({bytes:#x} bytes) is not CPU-readable guest memory", b.addr));
+                SAID.call_once(|| crate::warn!("native backend: display buffer {:#x} ({bytes:#x} bytes) is not GPU-readable guest memory", b.addr));
             }
         }
         PresentResult::Presented

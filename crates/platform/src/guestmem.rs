@@ -32,6 +32,11 @@ pub struct Vma {
 }
 
 impl Vma {
+    /// Guest access bits are independent of the host view's protection.
+    pub fn permits(&self, required: u32) -> bool {
+        self.kind != VmaKind::Reserved && required != 0 && self.prot & required == required
+    }
+
     pub fn end(&self) -> u64 {
         self.start + self.size
     }
@@ -1235,11 +1240,19 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
         self.state().has_unique_section_backing(base, len)
     }
 
-    /// Check host access while this guard keeps every mapping in the range stable.
-    /// GPU-visible pages can be host-readable without guest CPU read permission.
+    /// Require the requested guest access on every mapping under this guard.
     #[inline]
-    pub fn host_readable(&self, a: u64, len: u64) -> bool {
-        self.state().host_readable(a, len)
+    pub fn permits(&self, a: u64, len: u64, required: u32) -> bool {
+        let Some(end) = a.checked_add(len) else { return false };
+        let mut at = a;
+        while at < end {
+            let Some(v) = self.find(at) else { return false };
+            if !v.permits(required) {
+                return false;
+            }
+            at = v.end();
+        }
+        len != 0
     }
 
     #[inline]
