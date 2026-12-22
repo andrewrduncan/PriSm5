@@ -2654,23 +2654,35 @@ pub struct FastClear {
 /// layers or levels, writes that mark no stores.
 pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// `DS_CLEARS_AT_USE=0`: a parallel run's start applies every pending clear, as before 2026-12-22.
-fn clears_at_use() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLEARS_AT_USE").ok().as_deref() != Some("0"))
+/// `DS_CLEARS_AT_USE`: which pending clears a parallel run's start leaves to their images' first
+/// use. 0: none, as before 2026-12-22; 1: those the GPU must decide of images buffer writes covered
+/// too; 2: all those the GPU must decide.
+fn clears_at_use() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("DS_CLEARS_AT_USE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
-/// Whether a parallel run's start applies a pending clear (`Images::run_start_clears`): `known`
-/// its value is, `overwritten` buffer writes covered its image. A known one drops the reload.
-fn clear_at_run_start(known: bool, overwritten: bool) -> bool {
-    known || !overwritten
+/// Whether a parallel run's start applies a pending clear (`Images::run_start_clears`) in `mode`
+/// (`clears_at_use`): `known` its value is, `overwritten` buffer writes covered its image. A known
+/// one drops the reload. One not known costs a rendering pass a view even where the GPU finds
+/// nothing to clear, once a run for as long as the title writes near its metadata: Galactic Racer
+/// had some 170 images decided a frame, 98 in 100 for nothing.
+fn clear_at_run_start(mode: u32, known: bool, overwritten: bool) -> bool {
+    match mode {
+        0 => true,
+        1 => known || !overwritten,
+        _ => known,
+    }
 }
 
 #[test]
 fn a_run_starts_with_the_clears_that_reload_nothing() {
-    assert!(clear_at_run_start(true, true), "a known clear replaces the reload");
-    assert!(clear_at_run_start(true, false) && clear_at_run_start(false, false));
-    assert!(!clear_at_run_start(false, true), "deciding it would reload the image first");
+    for mode in 0..3 {
+        assert!(clear_at_run_start(mode, true, true), "a known clear replaces the reload");
+        assert!(clear_at_run_start(mode, true, false));
+        assert_eq!(clear_at_run_start(mode, false, true), mode == 0, "deciding it would reload the image first");
+        assert_eq!(clear_at_run_start(mode, false, false), mode < 2, "deciding it costs a pass");
+    }
 }
 
 /// The most attachment clears a gated clear records for one image (`gated_parts`).
@@ -10474,10 +10486,10 @@ impl Images {
     /// Those of `pending_clear_keys` a parallel run's start applies: a clear whose value is not
     /// known waits for its image's use when the image has a reload pending as well.
     pub fn run_start_clears(&self) -> Vec<ImageKey> {
-        let later = clears_at_use();
+        let mode = clears_at_use();
         self.pending_clears
             .iter()
-            .filter(|&(k, c)| !later || clear_at_run_start(c.1.is_some(), self.map.get(k).is_some_and(|i| i.overwritten)))
+            .filter(|&(k, c)| clear_at_run_start(mode, c.1.is_some(), self.map.get(k).is_some_and(|i| i.overwritten)))
             .map(|(k, _)| *k)
             .collect()
     }
