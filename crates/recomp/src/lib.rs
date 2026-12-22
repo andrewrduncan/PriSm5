@@ -17,6 +17,7 @@ pub mod lift;
 pub mod glue;
 pub mod f80;
 pub mod interp;
+pub mod mmx;
 pub mod inventory;
 pub mod translate;
 pub mod patches;

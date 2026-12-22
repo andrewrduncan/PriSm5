@@ -10,7 +10,10 @@ use std::cmp::Ordering;
 /// Whether translated code leaves `i` to the interpreter.
 pub fn supports(i: &Instruction) -> bool {
     use Mnemonic as M;
-    if matches!(i.mnemonic(), M::Cpuid | M::Rdtsc | M::Rdtscp | M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64) {
+    if crate::mmx::is_mmx(i) {
+        return true;
+    }
+    if matches!(i.mnemonic(), M::Cpuid | M::Xgetbv | M::Rdtsc | M::Rdtscp | M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64) {
         return true;
     }
     if matches!(i.mnemonic(), M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm | M::Insertq | M::Extrq) {
@@ -299,6 +302,9 @@ thread_local! {
 
 pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
     use Mnemonic as M;
+    if crate::mmx::is_mmx(i) {
+        return crate::mmx::exec(cpu, i, gpr, ea);
+    }
     match i.mnemonic() {
         M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm => return pcmpstr(cpu, i),
         M::Insertq | M::Extrq => return sse4a(cpu, i),
@@ -344,6 +350,12 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
                 x[0] = u64::from_le_bytes(b[160 + 16 * k..168 + 16 * k].try_into().unwrap());
                 x[1] = u64::from_le_bytes(b[168 + 16 * k..176 + 16 * k].try_into().unwrap());
             }
+            return Ok(());
+        }
+        // XCR0: x87, SSE and AVX state enabled (the AVX2 CPU `cpuid` reports, no AVX-512).
+        M::Xgetbv => {
+            cpu.gpr[0] = 7;
+            cpu.gpr[2] = 0;
             return Ok(());
         }
         M::Cpuid => {
