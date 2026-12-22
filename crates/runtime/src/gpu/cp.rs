@@ -3317,6 +3317,39 @@ fn dma_census(queue: &str, src: u64, dst: u64, bytes: u64, stepped: bool, behind
     }
 }
 
+/// What a read of the command processor does about the labels held back (`Cp::sync_reads`).
+#[derive(Debug, PartialEq)]
+enum LateRead {
+    /// None lies in it.
+    No,
+    /// They are written and the work so far completed.
+    Write,
+    /// A held stretch stops before the packet.
+    Stop,
+}
+
+fn late_read(overlaps: bool, held: bool) -> LateRead {
+    match (overlaps, held) {
+        (false, _) => LateRead::No,
+        (true, false) => LateRead::Write,
+        (true, true) => LateRead::Stop,
+    }
+}
+
+#[cfg(test)]
+mod late_read_tests {
+    use super::{late_read, LateRead};
+
+    /// A held stretch that reads a label held back in it stops; it never completes work.
+    #[test]
+    fn a_held_stretch_stops_at_its_own_label() {
+        assert_eq!(late_read(true, true), LateRead::Stop);
+        assert_eq!(late_read(true, false), LateRead::Write);
+        assert_eq!(late_read(false, true), LateRead::No);
+        assert_eq!(late_read(false, false), LateRead::No);
+    }
+}
+
 impl Cp {
     /// A command processor whose context registers hold the clear-state values, as a queue's
     /// context does before its first packet: titles may draw without a CLEAR_STATE or a write
@@ -6563,13 +6596,24 @@ impl Cp {
         // completed. (Madden NFL 27 zeroes a GDS counter's save slot with one at a frame's end and
         // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
         // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
-        if self.held.is_none() && self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) {
-            if let Some(e) = self.exec.as_mut() {
-                e.write_late_labels();
+        // A held stretch cannot complete work: it stops before the packet, which runs again once
+        // what the stretch recorded, the label with it, is submitted.
+        match late_read(self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)), self.held.is_some()) {
+            LateRead::No => {}
+            LateRead::Stop => {
+                super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
+                let at = self.cur_packet;
+                self.held_stop("a read of a label held back in it", at);
+                return false;
             }
-            super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
-            self.sync();
-            return true;
+            LateRead::Write => {
+                super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
+                if let Some(e) = self.exec.as_mut() {
+                    e.write_late_labels();
+                }
+                self.sync();
+                return true;
+            }
         }
         let mut waited = false;
         if let Some(e) = self.exec.as_mut() {
