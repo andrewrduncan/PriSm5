@@ -322,7 +322,7 @@ mod tests {
         let item = Item::PredicatedWriteData {
             va: 0x2000, data: vec![42], address: 0x1100, control: 3 << 16,
         };
-        assert_eq!(item.cp_memory_ranges().collect::<Vec<_>>(), [(0x2000, 4), (0x1100, 8)]);
+        assert_eq!(item.cp_memory_ranges().collect::<Vec<_>>(), [(0x1100, 8), (0x2000, 4)]);
     }
 
     #[test]
@@ -359,6 +359,63 @@ mod tests {
         let fixed_dst = Dma { command: (1 << 29) | 4096, to: 0x2000, ..overlap };
         assert!(matches!(memory_item(Memory::Dma(fixed_dst), || &[], |_| Ok(0)),
             Ok(Some(Item::CopyData { src: 0x1ffc, dst: 0x2000, wide: false }))));
+    }
+
+    #[test]
+    fn native_cp_access_distinguishes_sources_from_destinations() {
+        let packets = [
+            (Item::DmaCopy { src: 0x1000, dst: 0x2000, bytes: 7 },
+                (Some((0x1000, 7)), Some((0x2000, 7)))),
+            (Item::PredicatedWriteData { va: 0x2000, data: vec![42], address: 0x3000, control: 3 << 16 },
+                (Some((0x3000, 8)), Some((0x2000, 4)))),
+            (Item::DmaFill { dst: 0x2000, bytes: 8, value: 0 },
+                (None, Some((0x2000, 8)))),
+            (Item::LabelWait { va: 0x3000, reference: 1, mask: !0, cmp: crate::pm4::Cmp::Equal, writer: None },
+                (Some((0x3000, 4)), None)),
+        ];
+        for (item, access) in packets {
+            assert_eq!(item.cp_access(), access, "{item:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_destination_dma_matches_the_sequential_guest_copy() {
+        let addr = |word: usize| 0x2000 + word as u64 * 4;
+        let index = |va: u64| ((va - 0x2000) / 4) as usize;
+        for fixed_source in [false, true] {
+            for words in 0..=4 {
+                for destination in 0..6 {
+                    let packet = Dma {
+                        control: 0,
+                        command: (1 << 29) | (u32::from(fixed_source) << 28) | (words as u32 * 4 + 3),
+                        from: addr(1),
+                        to: addr(destination),
+                    };
+                    let mut expected = [11, 22, 33, 44, 55, 66];
+                    let mut actual = expected;
+                    for i in 0..words {
+                        expected[destination] = expected[if fixed_source { 1 } else { 1 + i }];
+                    }
+                    if let Some(item) = memory_item(Memory::Dma(packet), || &[], |_| Ok(0)).unwrap() {
+                        let Item::CopyData { src, dst, wide: false } = item else { panic!("{item:?}") };
+                        actual[index(dst)] = actual[index(src)];
+                    }
+                    assert_eq!(actual, expected, "{packet:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_dma_from_a_register_writes_one_dword() {
+        let dma = Dma { control: 0, command: (1 << 26) | 3, from: 0xb000, to: 0x2000 };
+        let item = memory_item(Memory::Dma(dma), || &[], |reg| {
+            assert_eq!(reg, 0xb000);
+            Ok(0xdead_beef)
+        });
+        assert!(matches!(item, Ok(Some(Item::DmaFill { dst: 0x2000, bytes: 4, value: 0xdead_beef }))));
+        let immediate = Dma { control: 2 << 29, command: 3, ..dma };
+        assert!(matches!(memory_item(Memory::Dma(immediate), || &[], |_| unreachable!()), Ok(None)));
     }
 
     #[test]

@@ -61,8 +61,7 @@ pub(super) fn writes(entries: &[Entry]) -> Vec<Write> {
             Item::LabelWrite { va, wide, value, when: When::EndOfPipe, .. } =>
                 writes.push(Write::Label { start: *va, bytes: if *wide { 8 } else { 4 }, value: *value }),
             Item::Raw(_) | Item::Dispatch(_) | Item::DispatchIndirect { .. } => writes.push(Write::Unknown),
-            Item::LabelWait { .. } => {}
-            item => writes.extend(item.cp_memory_ranges()
+            item => writes.extend(item.cp_access().1
                 .map(|(start, bytes)| Write::Range { start, bytes })),
         }
         if writes.len() > MAX_ACCESSES {
