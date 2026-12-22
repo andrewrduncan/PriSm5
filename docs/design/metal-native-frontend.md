@@ -605,3 +605,34 @@ Next: kept snapshots with byte comparison (`DS_SNAP_KEEP`, Metal only, off by
 default). Batches hold the copies they bind until they complete, as they do
 `precache` chunks. Then write watching on the default Metal build, with
 adaptive disarming of pages rewritten every frame, to skip the comparison too.
+
+### Kept snapshots by byte comparison (`DS_SNAP_KEEP=1`, 2026-12-21 night): CPU loss, kept off
+
+`gpu::snapkeep` keeps snapshot copies across batches in an arena of 32 MiB
+shared chunks, using power-of-two classes from 256 B to 64 KiB.
+- A copy is never written again after it is made.
+- Batches hold the copies they bind until they complete (`Slot::kept`).
+- Lookups by `(aligned base, bytes)` age per frame in two generations.
+- A snapshot compares guest memory with the range's kept copy. When they are
+  equal, it binds that copy and writes nothing.
+
+The first version kept lookups until the arena was full and then cleared
+them all. Ring memory the title rotates through is snapshotted once at each
+address, so the arena filled within seconds. Only 1% of snapshots were bound
+again, at 33.4 / 33.9 fps against 36.4 / 36.2 off. Aging by frame fixed that:
+
+- 62% of snapshots bound again, 77% of snapshot bytes not copied, and 4
+  chunks (128 MiB) in use.
+- Comparing cost more CPU than copying. On `gpu-gfx`, `snapshot_as` rose from
+  4.2% to 8.0% of samples. `memcmp` alone took 1,093 samples across the
+  graphics threads, against 782 for the `memmove` it replaced. The kept copy
+  is read cold, a frame after it was written.
+- `gpu-gfx` CPU was 21.37 ms/flip at 35.7 fps, against 20.49 / 21.03 off.
+- The wait for a batch slot on the GPU fell from 1.0–1.7 to 0.4–0.6 ms/flip,
+  probably from less memory traffic.
+
+Proving a range unchanged must not read it. The arena, generations and batch
+lifetimes are kept for a write-watch check of the range's pages, with pages
+rewritten every frame left unwatched. The native arm64 fault watch
+(`platform/macos/write_watch.rs`) builds only with `metal-native` today. The
+switch stays off.

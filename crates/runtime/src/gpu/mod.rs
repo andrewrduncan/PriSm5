@@ -3110,6 +3110,7 @@ pub mod par;
 mod parstale;
 pub mod prio;
 pub mod precache;
+pub mod snapkeep;
 pub mod fe2;
 pub mod zk;
 pub mod kco;

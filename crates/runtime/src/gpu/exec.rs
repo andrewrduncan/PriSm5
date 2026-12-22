@@ -12082,6 +12082,8 @@ struct Slot {
     homes: Vec<std::sync::Arc<super::homes::HomeBuf>>,
     /// Shared copy chunks the slot's batch binds (kept until it completes).
     keep: Vec<std::sync::Arc<super::precache::Chunk>>,
+    /// Kept snapshots the slot's batch binds (`snapkeep`; kept until it completes).
+    kept: Vec<std::sync::Arc<super::snapkeep::Kept>>,
     /// Staging for the batch's uploads into the residency mirror
     /// (STAGE_SEG of host memory, made on first use).
     stage: Option<(hal::Buffer, *mut u8)>,
@@ -12527,6 +12529,7 @@ impl Slot {
                 xpre,
                 homes: Vec::new(),
                 keep: Vec::new(),
+                kept: Vec::new(),
                 cpool: pool,
                 xcpool: xpool,
                 ccpool: cpool,
@@ -18023,6 +18026,7 @@ impl Exec {
             self.slots[self.cur].seq = 0;
             self.slots[self.cur].homes.clear();
             self.slots[self.cur].keep.clear();
+            self.slots[self.cur].kept.clear();
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 hal::free_buffer(b, m);
             }
@@ -24024,6 +24028,25 @@ impl Exec {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));
         }
+        // A copy kept from an earlier batch while memory still holds its bytes (`snapkeep`).
+        if super::snapkeep::on() {
+            let n = (bias + size).next_multiple_of(4);
+            if super::cp::guest_readable(al, n) {
+                if let Some(k) = super::snapkeep::take(al, n) {
+                    let (buf, at) = (k.buf, k.off);
+                    self.slots[self.cur].kept.push(k);
+                    snap_count(n, !reuse);
+                    if self.held {
+                        self.held_reads.push((base, size));
+                        self.note_kinds(6, 1);
+                    }
+                    if reuse {
+                        self.snaps.insert((base, size), (buf, at));
+                    }
+                    return Some((buf, at, bias));
+                }
+            }
+        }
         // (This batch's first snapshot: the slot's earlier batches are complete, the further
         // segments of the last go back.)
         if self.snap_used == 0 && self.snap_before == 0 && !self.slots[self.cur].snap_full.is_empty() {
@@ -24792,6 +24815,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
         self.deferred = false;
@@ -25318,6 +25342,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
     }
@@ -25346,6 +25371,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
         self.held_promises.clear();
@@ -29109,6 +29135,7 @@ pub fn status() -> String {
         + &sync_why_status()
         + &imm_line()
         + &snap_census_line()
+        + &super::snapkeep::status()
         + &match HW_BOUNDS_NARROWED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
