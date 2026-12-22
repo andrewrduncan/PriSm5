@@ -1135,7 +1135,6 @@ impl NativeBackend {
                             &mut |va| self.settled_word(va, &before))
                     });
                     note_shader_writes(writes.as_deref());
-                    let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
                         GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
                         GuestDispatch::Indirect { arguments, initiator } => {
@@ -1146,7 +1145,7 @@ impl NativeBackend {
                     };
                     let d = Dispatch {
                         code_va: p.va,
-                        rsrc1: (rsrc1 & !0x3f) | ((rsrc1 & 0x3f).max((p.vgprs - 1) / granule)),
+                        rsrc1: (rsrc1 & !0x3f) | ((rsrc1 & 0x3f).max(crate::pm4::vgpr_blocks(p.vgprs, wave))),
                         rsrc2,
                         rsrc3: 0,
                         threads: [r(sh::NUM_THREAD_X), r(sh::NUM_THREAD_X + 1), r(sh::NUM_THREAD_X + 2)],

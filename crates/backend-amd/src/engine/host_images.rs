@@ -92,8 +92,7 @@ impl HostComputeProgram {
         if self.host_rsrc2 != expected_rsrc2 {
             return Err("host compute image table allocation does not match its entry ABI".into());
         }
-        let granule = if wave32 { 8 } else { 4 };
-        let alloc = (self.vgprs - 1) / granule;
+        let alloc = crate::pm4::vgpr_blocks(self.vgprs, self.launch.wave);
         if slot < user_count || slot + 2 > 16 || alloc > 0x3f {
             return Err("host image-table entry exceeds compute allocation".into());
         }
@@ -305,6 +304,28 @@ mod tests {
         assert_eq!(dispatch.user, [11,22,33,0,0x34567800,0x12]);
         assert_eq!(dispatch.threads, guest.threads);
         assert_eq!(dispatch.groups, guest.groups);
+    }
+
+    #[test]
+    fn zero_vgprs_keep_the_guest_compute_allocation() {
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            for wave in [32, 64] {
+                for rsrc1 in [0x402c0080, 0x402c0083] {
+                    let launch = ComputeLaunch { code_base: 0x300000000, rsrc1, rsrc2: 0x984, wave, host };
+                    let program = HostComputeProgram {
+                        code_va: 0x100000, vgprs: 0, launch, host_rsrc2: 0x988,
+                        table_user_sgpr: 2, table_slots: 2, image_slots: vec![0, 1],
+                    };
+                    let mut dispatch = Dispatch {
+                        code_va: launch.code_base, rsrc1, rsrc2: launch.rsrc2, rsrc3: 0,
+                        threads: [8, 8, 1], groups: [20, 12, 1], tmpring: 0, user: vec![11, 22],
+                        initiator: if wave == 32 { 0x8041 } else { 0x41 },
+                    };
+                    program.bind_table(&mut dispatch, 0x200000, 2).unwrap();
+                    assert_eq!(dispatch.rsrc1, rsrc1);
+                }
+            }
+        }
     }
 
     #[test]

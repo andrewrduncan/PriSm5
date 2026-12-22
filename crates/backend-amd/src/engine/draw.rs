@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use super::*;
 use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11, Gfx12Rings};
-use crate::pm4::reemit;
+use crate::pm4::{reemit, vgpr_blocks};
 use crate::pm4::gfx12_state::{self, ColorLayout, ColorTarget, PreallocatedPieceContext, PreallocatedPieceDraw};
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
@@ -209,13 +209,6 @@ fn indirect_reads(indirect: &gfx12_state::BringupIndirect) -> Vec<(u64, u64)> {
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
 const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
-
-/// RSRC1's VGPRS field for a program using `vgprs`. One block is the least there is: a depth-only
-/// draw's pixel shader may use none, and a field that wrapped to its maximum asks for more than a
-/// wave can have, so the wave never starts and the draw never ends.
-fn vgpr_blocks(vgprs: u32, wave: u8) -> u32 {
-    (vgprs.max(1) - 1) / if wave == 32 { 8 } else { 4 }
-}
 
 /// The first resolved input of a stage that is not wholly live in the VM: a wave reading unmapped
 /// memory may never end, and the queue then waits for it for good. Null descriptors read nothing;
@@ -425,7 +418,6 @@ impl NativeBackend {
         let t_state = Instant::now();
         let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
-        let granule = vgpr_blocks;
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
         let stage_user = |(_, rsrc, user): (usize, usize, usize)| {
             let rsrc2 = sh(rsrc + 1);
@@ -497,9 +489,9 @@ impl NativeBackend {
             }
         }
         super::time("draw: state targets", t0.elapsed());
-        let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
+        let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | vgpr_blocks(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let es_user_words = es_p.user.len();
-        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
+        let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | vgpr_blocks(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
         s.set(0x28238, &[effective]);
         if let Some(t) = depth_target(&read) {

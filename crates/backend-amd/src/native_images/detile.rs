@@ -142,7 +142,7 @@ impl Converter {
                 return Err("invalid native detile program length".into());
             }
             code.write(i as u64 * 4096, &bytes);
-            *n = (program.vgprs.max(1) - 1) / 4;
+            *n = crate::pm4::vgpr_blocks(program.vgprs, 64);
         }
         Ok(Self {
             reverse,
