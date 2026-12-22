@@ -119,6 +119,18 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
                             tr.to_u(s)?
                         }
+                        // ANCILLARY: the render target's layer in [26:16] (Unreal's colour table: each
+                        // layer's blue is worked out from it), one sample, no other part.
+                        13 if addr & crate::translate::PS_LAYER != 0 => {
+                            tr.b.capability(spirv::Capability::Geometry);
+                            let l = tr.input(tr.t.u32, Some(BuiltIn::Layer), None);
+                            tr.b.decorate(l, Decoration::Flat, []);
+                            let l = e(tr.b.load(tr.t.u32, None, l, None, []))?;
+                            let mask = tr.u(0x7FF);
+                            let by = tr.u(16);
+                            let l = e(tr.b.bitwise_and(tr.t.u32, None, l, mask))?;
+                            e(tr.b.shift_left_logical(tr.t.u32, None, l, by))?
+                        }
                         14 => tr.u(1),
                         _ => tr.u(0),
                     };

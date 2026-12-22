@@ -724,6 +724,10 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
 /// fused geometry stage alone (`Spec::fused_back`): its mesh stage writes each primitive's layer.
 pub const POS_LAYER: u32 = 1 << 26;
 
+/// `Spec::ps_input_addr` beside the register's bits: the ancillary input (bit 13) carries the layer
+/// drawn into (0 without the mark, as before 2026-12-22: no draw had chosen one).
+pub const PS_LAYER: u32 = 1 << 31;
+
 /// [`POS_LAYER`] and the vector it lies in, as PA_CL_VS_OUT_CNTL has them (0: no layer chosen).
 pub fn layer_bits(vs_out_cntl: u32) -> u32 {
     if vs_out_cntl >> 18 & 1 != 0 && vs_out_cntl >> 21 & 1 != 0 { POS_LAYER | 1 << 29 } else { 0 }
@@ -11466,6 +11470,31 @@ pub(crate) mod tests {
         assert_eq!(layers(1 << 18 | 1 << 21), (1, 1));
         assert_eq!(layers(1 << 18), (0, 0), "chosen but not exported");
         assert_eq!(layers(1 << 21 | 1 << 16), (0, 0), "a point size");
+    }
+
+    /// The ancillary input carries the layer where it is marked, and only there.
+    #[test]
+    fn a_pixel_stage_reads_its_layer() {
+        // v_lshrrev_b32 v0, 16, v2; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm (v0, v1: i, j)
+        let code = crate::decode_program(&[0x2C00_0490, 0xF800_180F, 0, 0xBF81_0000]).unwrap();
+        assert_eq!(code[0].name(), Some("v_lshrrev_b32"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let has_layer = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut n) = (5, 0);
+            while k < out.spirv.len() {
+                let (len, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                n += (op == 71 && out.spirv[k + 2] == 11 && out.spirv[k + 3] == 9) as u32;
+                k += len;
+            }
+            n
+        };
+        assert_eq!((has_layer(0x2020 | PS_LAYER), has_layer(0x2020), has_layer(0x20 | PS_LAYER)), (1, 0, 0));
     }
 
     #[test]
