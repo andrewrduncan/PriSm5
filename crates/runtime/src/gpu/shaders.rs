@@ -4857,6 +4857,29 @@ pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// written as ones that clip (`translate::cull_as_clip`).
 pub static CULL_AS_CLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A primitive shader's vertex spec made a mesh stage (`Spec::ngg_mesh`): at its draw (`ngg_spec`)
+/// and from a learned mesh recipe (`precompile`'s `M` lines) alike, so that key and recipe cannot
+/// drift apart. `rsrc2`: the effective value, `mesh::ngg_rsrc2` of the draw's GS registers (kept
+/// as is in the recipe: no second shift); `wave64_compute`: the device's (`hal::translation`).
+pub(crate) fn mesh_stage(spec: &mut Spec, rsrc2: u32, wave64_compute: bool) {
+    spec.ngg_mesh = true;
+    // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
+    // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+    spec.wave_sg64 = wave64_compute;
+    spec.cs_rsrc2 = rsrc2;
+    spec.batched = false;
+    spec.addresses = false;
+    spec.gpu_loads = 0;
+    spec.gpu_res = 0;
+    spec.pt_linear = false;
+}
+
+/// Whether mesh recipes may be made here: the device has mesh stages and no switch narrows them
+/// (`DS_MESH_ONLY` picks programs by length, which a recipe does not decide: none then).
+pub(crate) fn mesh_recipes_here() -> bool {
+    crate::gpu::hal::caps().mesh_shader && std::env::var_os("DS_MESH_ONLY").is_none()
+}
+
 fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
     let user_sgprs = user_count(rsrc2);
     // (The distances only for a program that exports more than its position.)
@@ -4933,13 +4956,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
-        spec.ngg_mesh = true;
-        // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
-        spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
-        spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
-        spec.batched = false;
-        spec.addresses = false;
+        mesh_stage(&mut spec, rdna::translate::mesh::ngg_rsrc2(rsrc2), crate::gpu::hal::translation().wave64_compute);
         spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {

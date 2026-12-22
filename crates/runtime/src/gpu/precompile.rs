@@ -126,6 +126,9 @@ struct GfxRecipe {
     ps: u64,
     ps_seen: Option<StageSeen>,
     state: super::exec::GfxState,
+    /// A mesh stage's (`Spec::ngg_mesh`): its effective `cs_rsrc2` from the draw's GS registers
+    /// (`mesh::ngg_rsrc2`; 0 is a value). Kept in an `M` line (`format_gfx`).
+    mesh: Option<u32>,
 }
 
 /// Learned graphics pipelines with their ranks, by program hash, and those
@@ -324,8 +327,27 @@ fn live_jobs() -> Vec<(u32, Job)> {
 /// The key specs of a learned graphics recipe's stages (the programs at `vs_addr` / `ps_addr`,
 /// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
+    // (A mesh recipe only where mesh stages are made as its draw made them; never as a vertex stage.)
+    let mesh = match r.mesh {
+        Some(_) if !super::shaders::mesh_recipes_here() => return None,
+        Some(_) => Some(crate::gpu::hal::translation().wave64_compute),
+        None => None,
+    };
+    gfx_specs_on(r, vs_addr, ps_addr, mesh)
+}
+
+/// A mesh recipe's vertex spec made its mesh stage again (`shaders::mesh_stage`, as at its draw).
+fn mesh_rebuild(vs: &mut Spec, r: &GfxRecipe, mesh_wave64: Option<bool>) {
+    if let (Some(rsrc2), Some(w)) = (r.mesh, mesh_wave64) {
+        super::shaders::mesh_stage(vs, rsrc2, w);
+    }
+}
+
+/// `gfx_specs` with the device's `wave64_compute` given for a mesh recipe (tests: no device).
+fn gfx_specs_on(r: &GfxRecipe, vs_addr: u64, ps_addr: u64, mesh_wave64: Option<bool>) -> Option<(Spec, Option<Spec>)> {
     let v = &r.vs_seen;
-    let vs = Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? };
+    let mut vs = Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? };
+    mesh_rebuild(&mut vs, r, mesh_wave64);
     let ps = match &r.ps_seen {
         Some(p) if r.ps != 0 => Some(Spec {
             learn: p.learn,
@@ -424,7 +446,7 @@ fn load() {
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
             for (k, line) in text.lines().enumerate() {
                 let rank = k as u32;
-                if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
+                if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx).or_else(|| line.strip_prefix("M ").and_then(parse_mesh)) {
                     if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
@@ -1406,7 +1428,9 @@ fn run_gfx(i: usize, keep_ok: bool) -> bool {
     let live = LIVE_ONLY.load(Ordering::Relaxed);
     // Live replay already has evidence that this exact pipeline key was
     // used. Translation-only jobs never create a pipeline.
-    let mesh = !live
+    // (A mesh recipe, `M`, has the GS value its key needs: not ambiguous.)
+    let mesh = r.mesh.is_none()
+        && !live
         && !TR_ONLY.load(Ordering::Relaxed)
         && crate::gpu::hal::caps().mesh_shader
         && ambiguous_mesh_recipe(r.state.topology_class, || {
@@ -1538,11 +1562,10 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
-    // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
-    // registers, which a stage does not record; made ahead it would be the vertex stage's.)
-    if vs.0.spec.ngg_mesh {
-        return;
-    }
+    // (A mesh stage's pipeline, `Spec::ngg_mesh`, keeps the one value of its draw's GS registers
+    // its key reads, `cs_rsrc2`, as the spec has it: an `M` line. Until 2026-12-22 it was no
+    // recipe, and GR's first race made ~40 such pipelines from their programs.)
+    let mesh = vs.0.spec.ngg_mesh.then_some(vs.0.spec.cs_rsrc2);
     let Ok(vs_hash) = super::shaders::program_hash(vs.1) else { return };
     let ps_hash = match ps {
         Some(p) => match super::shaders::program_hash(p.1) {
@@ -1551,7 +1574,7 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
         },
         None => 0,
     };
-    let r = GfxRecipe { vs: vs_hash, vs_seen: StageSeen::of(&vs.0.spec), ps: ps_hash, ps_seen: ps.map(|p| StageSeen::of(&p.0.spec)), state: *state };
+    let r = GfxRecipe { vs: vs_hash, vs_seen: StageSeen::of(&vs.0.spec), ps: ps_hash, ps_seen: ps.map(|p| StageSeen::of(&p.0.spec)), state: *state, mesh };
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {
             return false;
@@ -2120,6 +2143,36 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
 /// the state: rect, colors, blend (hex), write masks, depth format,
 /// primitive class, depth clamp.
 fn format_gfx(r: &GfxRecipe) -> String {
+    let g = format_g(r);
+    match r.mesh {
+        None => g,
+        // `M 1 <cs_rsrc2> <the G line's body> <checksum>`: a tag no older build reads (they read
+        // `G `, `K ` and lines that begin with a code hash), a version, the line whole or not at
+        // all (STEWARD 2026-12-22).
+        Some(rsrc2) => {
+            let body = format!("1 {rsrc2:x} {}", g.trim_end().strip_prefix("G ").unwrap_or(""));
+            format!("M {body} {:016x}\n", fnv64(body.as_bytes()))
+        }
+    }
+}
+
+/// An `M` line without its `M `: the mesh recipe when whole, of version 1 and its G body read.
+fn parse_mesh(rest: &str) -> Option<GfxRecipe> {
+    let (body, sum) = rest.rsplit_once(' ')?;
+    if sum.len() != 16 || u64::from_str_radix(sum, 16).ok()? != fnv64(body.as_bytes()) {
+        return None;
+    }
+    let mut w = body.splitn(3, ' ');
+    if w.next()? != "1" {
+        return None;
+    }
+    let rsrc2 = u32::from_str_radix(w.next()?, 16).ok()?;
+    let mut r = parse_gfx(w.next()?)?;
+    r.mesh = Some(rsrc2);
+    Some(r)
+}
+
+fn format_g(r: &GfxRecipe) -> String {
     let st = &r.state;
     let join = |v: Vec<String>| v.join("/");
     format!(
@@ -2159,7 +2212,7 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     // (Recipes written before the fill mode was kept: filled.)
     let fill = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
-    Some(GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state })
+    Some(GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state, mesh: None })
 }
 
 /// The first field (`DIFF_NAMES` index) in which `g` and `a` differ;
@@ -2463,6 +2516,7 @@ mod tests {
             ps: 0x2222,
             ps_seen: Some(stage(true)),
             state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: 1, fill: 1 },
+            mesh: None,
         };
         let line = format_gfx(&r);
         let back = parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap();
@@ -2472,6 +2526,73 @@ mod tests {
         nops.ps_seen = None;
         let line = format_gfx(&nops);
         assert!(parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap() == nops);
+    }
+
+    fn mesh_recipe(rsrc2: Option<u32>) -> GfxRecipe {
+        let seen = StageSeen { user_sgprs: 10, wave64: false, base_instance: None, ps_input_addr: 0, ps_inputs: Vec::new(), mrt: [MrtSpec::default(); 8], early_tests: false, early_ok: false, depth_side: rdna::translate::DepthSide::of(0), lod_measure: false, resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }], pos_xform: 0, learn: Learn::No };
+        let state = super::super::exec::GfxState { rect: false, colors: [10, 0, 0, 0, 0, 0, 0, 0], blend: [0; 8], masks: [15, 0, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: 0, fill: 0 };
+        GfxRecipe { vs: 0x3333, vs_seen: seen, ps: 0, ps_seen: None, state, mesh: rsrc2 }
+    }
+
+    #[test]
+    fn mesh_recipes_are_m_lines_that_older_builds_pass() {
+        let g = mesh_recipe(None);
+        // (G lines stay byte for byte what they were.)
+        assert_eq!(format_gfx(&g), format_g(&g));
+        assert!(format_gfx(&g).starts_with("G "));
+        for rsrc2 in [0, 0x7f_8000] {
+            let m = mesh_recipe(Some(rsrc2));
+            let line = format_gfx(&m);
+            assert!(line.starts_with(&format!("M 1 {rsrc2:x} ")), "{line}");
+            let rest = line.trim_end().strip_prefix("M ").unwrap();
+            let back = parse_mesh(rest).unwrap();
+            assert!(back == m && back.mesh == Some(rsrc2));
+            // (0 is a value: a mesh recipe, not the G one.)
+            assert!(back != g);
+            // An older build: neither a G line nor a learned compute line.
+            assert!(line.strip_prefix("G ").is_none() && parse(line.trim_end()).is_none());
+            // Damaged: cut short, a word changed, another version, a short checksum. No fallback
+            // to the G body either.
+            assert!(parse_mesh(&rest[..rest.len() - 3]).is_none());
+            assert!(parse_mesh(&rest[..rest.len() - 17]).is_none());
+            assert!(parse_mesh(&rest.replacen(" ; 0 ", " ; 1 ", 1)).is_none());
+            let v2 = rest.rsplit_once(' ').unwrap().0.replacen("1 ", "2 ", 1);
+            assert!(parse_mesh(&format!("{v2} {:016x}", fnv64(v2.as_bytes()))).is_none());
+            let (body, sum) = rest.rsplit_once(' ').unwrap();
+            assert!(parse_mesh(&format!("{body} {}", &sum[1..])).is_none());
+        }
+        // Lines around a damaged M are read as before.
+        let text = format!("{}M 1 0 junk 0000000000000000\n{}", format_gfx(&g), format_gfx(&mesh_recipe(Some(5))));
+        let read: Vec<GfxRecipe> = text.lines().filter_map(|l| l.strip_prefix("G ").and_then(parse_gfx).or_else(|| l.strip_prefix("M ").and_then(parse_mesh))).collect();
+        assert!(read.len() == 2 && read[0] == g && read[1].mesh == Some(5));
+    }
+
+    /// A mesh recipe made again gives the key its draw had: the draw's spec (`ngg_spec`'s mesh
+    /// stage, through the shared `mesh_stage`) recorded, written, read back and rebuilt on the
+    /// vertex spec a recipe's replay starts from (here a fixed one: `vertex_spec` reads the device).
+    #[test]
+    fn a_mesh_recipe_rebuilds_its_draws_key() {
+        let mut base = Spec::from_words("s1 c 10 0 0 0 0 1,1,1 0 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0").unwrap();
+        base.stage = rdna::translate::Stage::Vertex;
+        let raw = 0x0024_0090; // (GS registers as a draw has them.)
+        let rsrc2 = rdna::translate::mesh::ngg_rsrc2(raw);
+        for w in [false, true] {
+            let mut live = base.clone();
+            super::super::shaders::mesh_stage(&mut live, rsrc2, w);
+            let mut r = mesh_recipe(None);
+            r.vs_seen = StageSeen::of(&live);
+            r.mesh = live.ngg_mesh.then_some(live.cs_rsrc2);
+            let back = parse_mesh(format_gfx(&r).trim_end().strip_prefix("M ").unwrap()).unwrap();
+            let mut rebuilt = base.clone();
+            mesh_rebuild(&mut rebuilt, &back, Some(w));
+            assert_eq!(super::super::shaders::key_for_spec(0x3333, &rebuilt), super::super::shaders::key_for_spec(0x3333, &live));
+            // (Not shifted twice: the effective value as the draw's spec had it.)
+            assert_eq!(rebuilt.cs_rsrc2, rsrc2);
+            // (Without the mesh stage, another key: the vertex stage's.)
+            let mut plain = base.clone();
+            mesh_rebuild(&mut plain, &back, None);
+            assert_ne!(super::super::shaders::key_for_spec(0x3333, &plain), super::super::shaders::key_for_spec(0x3333, &live));
+        }
     }
 }
 
