@@ -744,6 +744,7 @@ impl NativeBackend {
         // Only the targets the PS really writes (R2 21:30: an export-free PS with CB_TARGET_MASK
         // all ones over six aliased targets hung the GFX ring and forced a MODE2 reset).
         let effective = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+        let display = self.host.display_buffers().ok_or(DISPLAY_UNKNOWN)?;
         let mut targets = [None; 8];
         for (i, t) in targets.iter_mut().enumerate() {
             if (effective >> (4 * i)) & 15 == 0 {
@@ -755,7 +756,7 @@ impl NativeBackend {
             if (info >> 2) & 0x1f != 0 && base != 0 {
                 let mut attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
                 // Display buffers are read by the presenter, linearly: render them linear.
-                if self.host.is_display_buffer(base) {
+                if display.contains(&base) {
                     attrib3 &= !(0x1f << 14);
                 }
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
@@ -1022,8 +1023,10 @@ impl NativeBackend {
         let mut unbound_colours = Vec::new();
         // (Guest base, backing, bytes) of the targets with a private layout: a metadata clear.
         let mut dcc_bound: Vec<(u64, u64, u64)> = Vec::new();
+        // (MAIN 08:11: a busy video port is no answer; the draw waits for one.)
+        let display = self.host.display_buffers().ok_or(DISPLAY_UNKNOWN)?;
         let array = array_cb::ArrayCb::find(&read, target_mask)
-            .filter(|a| !self.host.is_display_buffer(a.base()));
+            .filter(|a| !display.contains(&a.base()));
         let mut colours = std::array::from_fn(|slot| {
             if array.as_ref().is_some_and(|a| a.contains(slot)) {
                 return None;
@@ -1032,7 +1035,7 @@ impl NativeBackend {
             if !colour_slot_bound(target_mask, guest.info, slot as u32) {
                 return None;
             }
-            if !self.host.is_display_buffer(guest.base) {
+            if !display.contains(&guest.base) {
                 if let Some((key @ (base, width, height, bytes), layout)) = gfx12_colour_key(guest) {
                     // (R2 07:12, NATIVE 07:12: the zero lit targets.) A surface whose newest
                     // texels are in a native shadow (a compute pass wrote it through the image
@@ -1076,7 +1079,7 @@ impl NativeBackend {
                     }
                 }
             }
-            let target = match gfx12_linear_target(&read, slot as u32, |va| self.host.is_display_buffer(va)) {
+            let target = match gfx12_linear_target(&read, slot as u32, |va| display.contains(&va)) {
                 Ok(target) => target,
                 Err(error) => {
                     gfx12_state::warn_bringup(format!("colour slot {slot}: {error}"));
@@ -1618,6 +1621,9 @@ s_endpgm
         result.map(|s| (stage_writes, s))
     }
 }
+
+/// A draw's refusal when the display buffers cannot be known (the video port stayed busy).
+const DISPLAY_UNKNOWN: &str = "display buffers unknown: video port busy";
 
 /// The flips `dump_private_targets` writes at.
 enum DumpFlips {

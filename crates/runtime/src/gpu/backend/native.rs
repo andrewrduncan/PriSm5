@@ -106,6 +106,21 @@ fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R
     f(&table)
 }
 
+/// The display buffers, from `cache` while its generation is `now`, else fetched (and cached).
+/// None: the port stayed busy, which is not "not a display buffer" (MAIN/CODEX 08:11: the
+/// final draw then landed in a private copy the presenter never reads). A changed generation
+/// (open, close, register, unregister) drops the cached list.
+fn current_display_buffers(cache: &std::sync::RwLock<Option<(u64, Arc<[u64]>)>>, now: u64, fetch: impl FnOnce() -> Option<(u64, Arc<[u64]>)>) -> Option<Arc<[u64]>> {
+    if let Some((generation, addrs)) = &*cache.read().unwrap()
+        && *generation == now
+    {
+        return Some(addrs.clone());
+    }
+    let (generation, addrs) = fetch()?;
+    *cache.write().unwrap() = Some((generation, addrs.clone()));
+    Some(addrs)
+}
+
 /// The end of the CPU-readable mapping holding `at` (as `covered` requires of each byte), if any.
 fn readable_end(table: &crate::mem::MappingRead, at: u64) -> Option<u64> {
     let v = table.find(at)?;
@@ -327,19 +342,12 @@ impl NativeHost for Host {
         }).unwrap_or(false)
     }
 
-    fn is_display_buffer(&self, va: u64) -> bool {
-        static KNOWN: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
-        if KNOWN.read().unwrap().contains(&va) {
-            return true;
-        }
-        match crate::hle::libs::videoout::display_buffer_addrs_try() {
-            Some(addrs) => {
-                let hit = addrs.contains(&va);
-                *KNOWN.write().unwrap() = addrs;
-                hit
-            }
-            None => false,
-        }
+    fn display_buffers(&self) -> Option<Arc<[u64]>> {
+        use crate::hle::libs::videoout;
+        static KNOWN: std::sync::RwLock<Option<(u64, Arc<[u64]>)>> = std::sync::RwLock::new(None);
+        current_display_buffers(&KNOWN, videoout::display_buffers_generation(), || {
+            videoout::display_buffer_addrs_for(std::time::Duration::from_millis(100)).map(|(g, a)| (g, a.into()))
+        })
     }
 
     fn present(&self, flip: &FlipItem) -> PresentResult {
@@ -598,5 +606,25 @@ mod scan_program_tests {
         // An unmapped base: nothing read.
         assert!(scan_program(base, |_| None, |_| unreachable!()).is_none());
         let _ = PROGRAM_MAX;
+    }
+}
+
+#[cfg(test)]
+mod display_buffer_tests {
+    use super::current_display_buffers;
+    use std::sync::{Arc, RwLock};
+
+    /// MAIN 08:11: a busy port is "unknown", never "no"; an unregister (new generation) drops
+    /// the cached list; an unchanged generation answers without the port.
+    #[test]
+    fn a_busy_port_is_not_a_no_and_unregister_drops_the_cache() {
+        let cache = RwLock::new(None);
+        assert!(current_display_buffers(&cache, 0, || None).is_none(), "busy: unknown");
+        let list: Arc<[u64]> = Arc::from([0x1000u64, 0x2000]);
+        assert_eq!(&*current_display_buffers(&cache, 1, || Some((1, list.clone()))).unwrap(), &[0x1000, 0x2000]);
+        assert_eq!(&*current_display_buffers(&cache, 1, || panic!("no port read")).unwrap(), &[0x1000, 0x2000]);
+        // Unregistered (generation 2): the old list is not used, busy is unknown, then the new one.
+        assert!(current_display_buffers(&cache, 2, || None).is_none());
+        assert!(current_display_buffers(&cache, 2, || Some((2, Arc::from([])))).unwrap().is_empty());
     }
 }

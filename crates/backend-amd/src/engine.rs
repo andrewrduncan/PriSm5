@@ -88,9 +88,15 @@ pub trait NativeHost: Send + Sync {
     }
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
     fn present(&self, flip: &FlipItem) -> PresentResult;
-    /// Whether `va` starts a registered display buffer (the presenter reads it linearly).
-    fn is_display_buffer(&self, _va: u64) -> bool {
-        false
+    /// The registered display buffers' addresses (the presenter reads them linearly); None
+    /// when they cannot be known now (the video port stayed busy), which is not "none".
+    fn display_buffers(&self) -> Option<Arc<[u64]>> {
+        Some(Arc::from([]))
+    }
+    /// Whether `va` starts a registered display buffer, as far as is known (diagnostics only:
+    /// a target decision takes `display_buffers` and refuses when unknown).
+    fn is_display_buffer(&self, va: u64) -> bool {
+        self.display_buffers().is_some_and(|d| d.contains(&va))
     }
     fn budget(&self) -> MemBudget;
     /// Stops the run: the title needs something the native backend does not do.

@@ -523,7 +523,11 @@ fn close_port(handle: i32) -> i32 {
     if handle != 1 {
         return ERR_INVALID_HANDLE;
     }
-    match PORT.lock().take() {
+    let mut g = PORT.lock();
+    let closed = g.take();
+    buffers_changed();
+    drop(g);
+    match closed {
         Some(p) => {
             CLOSED_FLIPS.store(p.flips(), std::sync::atomic::Ordering::Relaxed);
             crate::info!("sceVideoOutClose(1)");
@@ -606,9 +610,25 @@ pub fn buffer_busy(handle: i32, index: i32) -> bool {
 
 /// The registered display buffers' addresses, or None when the port is busy (never blocks:
 /// GPU submission threads ask this while a flip may hold the port).
-pub fn display_buffer_addrs_try() -> Option<Vec<u64>> {
-    let g = PORT.try_lock()?;
-    Some(g.as_ref().map(|p| p.buffers.iter().flatten().map(|b| b.addr).collect()).unwrap_or_default())
+/// Bumped (under the port's lock) whenever the registered display buffers may change: open,
+/// close, register, unregister. A reader's cached list is current while this is unchanged.
+static BUFFERS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn buffers_changed() {
+    BUFFERS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The display buffers' generation (`display_buffer_addrs_for` returns the one it read).
+pub fn display_buffers_generation() -> u64 {
+    BUFFERS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The registered display buffers' addresses and their generation, waiting at most `wait` for
+/// the port; None only when it stayed busy (not "no display buffers").
+pub fn display_buffer_addrs_for(wait: Duration) -> Option<(u64, Vec<u64>)> {
+    let g = PORT.try_lock_for(wait)?;
+    let generation = display_buffers_generation();
+    Some((generation, g.as_ref().map(|p| p.buffers.iter().flatten().map(|b| b.addr).collect()).unwrap_or_default()))
 }
 
 pub fn display_buffer(index: i32) -> Option<(DisplayBuffer, BufferAttr)> {
@@ -641,6 +661,7 @@ sysv! {
         if bus != 0 { return ERR_INVALID_VALUE; }
         let mut g = PORT.lock();
         if g.is_some() { return ERR_RESOURCE_BUSY; }
+        buffers_changed();
         *g = Some(Port {
             buffers: [None; 16],
             sets: [None; 16],
@@ -778,6 +799,7 @@ sysv! {
                 let data = *bufs.add(i * 4);
                 let meta = *bufs.add(i * 4 + 1);
                 p.buffers[start as usize + i] = Some(DisplayBuffer { addr: data, metadata: meta, set });
+                buffers_changed();
                 addrs.push((data, meta));
             }
             crate::info!(
@@ -804,6 +826,7 @@ sysv! {
             for b in p.buffers.iter_mut() {
                 if b.is_some_and(|x| x.set == set) { *b = None; }
             }
+            buffers_changed();
             0
         }).unwrap_or_else(|e| e)
     }
