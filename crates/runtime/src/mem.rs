@@ -1573,7 +1573,7 @@ fn window_pieces(a: u64, e: u64) -> impl Iterator<Item = (u64, u64)> {
 /// offset, each with an alias view that GPU imports are made of (FRONTEND2.md
 /// "GPU-quiet mappings on sections", step 2); their other parts stay private.
 /// Takes in view windows are the residency's protection tracking through the
-/// host (`gpu::resident::take_written`), and front end 2 may arm the
+/// host (`crate::pagetrack::take_written`), and front end 2 may arm the
 /// GPU-written pages there (`fe2::try_arm`): the pages the GPU writes through
 /// its imports are never the ones protected.
 fn view_rules() -> &'static [(String, u64)] {

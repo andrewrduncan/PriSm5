@@ -113,7 +113,7 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn settled(&self, base: u64, len: u64) {
-        crate::gpu::resident::settled(base, len);
+        crate::pagetrack::settled(base, len);
     }
 
     fn import_in_use(&self, base: u64, len: u64) -> bool {
@@ -155,7 +155,7 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn take_written(&self, base: u64, len: u64, out: &mut Vec<u64>) -> Option<()> {
-        crate::gpu::resident::take_written(base, len, out)
+        crate::pagetrack::take_written(base, len, out)
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {
@@ -264,8 +264,8 @@ impl VmObserver for RuntimeVmObserver {
         }
     }
 
-    fn view_census(&self) -> String { crate::gpu::resident::view_census() }
-    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::gpu::resident::describe(base, len) }
+    fn view_census(&self) -> String { crate::pagetrack::view_census() }
+    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::pagetrack::describe(base, len) }
 
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]

@@ -438,7 +438,7 @@ fn run() -> Result<(), String> {
     }
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
-    gpu::resident::init_linux_faults();
+    crate::pagetrack::init_linux_faults();
     hosted::init();
     tls::init_slot()?;
     let crash = std::fs::OpenOptions::new().create(true).append(true).open(run_dir.join("crash.log")).map_err(|e| e.to_string())?;
@@ -652,8 +652,8 @@ fn run() -> Result<(), String> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(15));
                 if let Some(l) = session_stalled() { warn!("{l}"); }
-                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
-                info!("{}", gpu::resident::linux_fault_timing());
+                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), crate::pagetrack::status(), gpu::fe2::status(), gpu::present::stats_line());
+                info!("{}", crate::pagetrack::linux_fault_timing());
                 #[cfg(gpu_vulkan)]
                 if let Some(l) = gpu::vk::combined_line() { info!("{l}"); }
                 if hosted::on() { info!("{}", hosted::status()); }
@@ -756,7 +756,7 @@ fn run() -> Result<(), String> {
             use std::sync::atomic::Ordering::Relaxed;
             let [upload_bytes, writeback_bytes, upload_runs] = gpu::fe2::traffic_counters();
             let [uffd_takes, uffd_scans, uffd_pages, uffd_ns, _, uffd_errors, _] = platform::write_watch::counters();
-            let [dirty_pages, unarmable_pages] = gpu::resident::dirty_counters();
+            let [dirty_pages, unarmable_pages] = crate::pagetrack::dirty_counters();
             let [kernel_read_shorts, kernel_read_eof, kernel_read_errors] = mem::KERNEL_READ_STATUS.each_ref().map(|v| v.load(Relaxed));
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),

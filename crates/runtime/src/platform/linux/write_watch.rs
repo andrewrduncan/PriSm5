@@ -55,7 +55,7 @@ pub fn initialize() {
     WATCH.get_or_init(|| {
         let policy = std::env::var("DS_LINUX_WRITE_WATCH").unwrap_or_else(|_| "uffd".into());
         if !matches!(policy.as_str(), "uffd" | "auto") { return None; }
-        if !crate::sections::on() || crate::gpu::resident::wanted() {
+        if !crate::sections::on() || crate::pagetrack::wanted() {
             crate::warn!("Linux async write watch unavailable outside section tracking; using mprotect");
             return None;
         }
@@ -243,7 +243,7 @@ pub fn status() -> String {
 pub fn check() -> Result<(), String> {
     unsafe { std::env::set_var("DS_SECTIONS", "1"); std::env::set_var("DS_RESIDENT", "0"); }
     crate::mem::reserve_guest_range()?;
-    crate::gpu::resident::init_linux_faults();
+    crate::pagetrack::init_linux_faults();
     if std::env::var("DS_LINUX_WRITE_WATCH").ok().as_deref() == Some("uffd") && !enabled() {
         return Err("async WP requested but unavailable (no mprotect benchmark substitution)".into());
     }
@@ -253,7 +253,7 @@ pub fn check() -> Result<(), String> {
     let pages = 512u64;
     let size = pages*PAGE;
     crate::mem::MEM.lock().map(a, size, crate::mem::VmaKind::Flexible, 3, 0, 0, "write-watch-check").map_err(|e| format!("mapping check: {e:?}"))?;
-    let take = |out: &mut Vec<u64>| crate::gpu::resident::take_written(a, size, out).ok_or("write-watch take failed".to_string());
+    let take = |out: &mut Vec<u64>| crate::pagetrack::take_written(a, size, out).ok_or("write-watch take failed".to_string());
     let mut out = Vec::new();
     take(&mut out)?;
     if out.len() != pages as usize { return Err(format!("first take: {} pages, expected {pages}", out.len())); }
@@ -294,7 +294,7 @@ fn arming_check(a: u64, pages: u64) -> Result<(), String> {
     let size = pages*PAGE;
     let mut faults = Vec::new();
     let mut out = Vec::new();
-    let take = |out: &mut Vec<u64>| crate::gpu::resident::take_written(a, size, out).ok_or("write-watch take failed".to_string());
+    let take = |out: &mut Vec<u64>| crate::pagetrack::take_written(a, size, out).ok_or("write-watch take failed".to_string());
     let drain = |f: &mut Vec<(u64, bool, u64)>| -> Result<Vec<u64>, String> {
         f.clear();
         if !crate::hosted::drain_faults(f) { return Err("arming: faults lost".into()); }
@@ -546,7 +546,7 @@ mod tests {
         };
         if mode == "uffd" && Watch::new().is_err() { println!("SKIP uffd stress: kernel/sandbox denies async WP"); return; }
         crate::mem::reserve_guest_range().unwrap();
-        crate::gpu::resident::init_linux_faults();
+        crate::pagetrack::init_linux_faults();
         crate::platform::signals::ensure_installed().unwrap();
         let _stack = crate::platform::signals::SignalStack::new().unwrap();
         const PAGES: usize = 16;
@@ -563,7 +563,7 @@ mod tests {
         let mut snapshot = vec![0; WORDS];
         let mut out = Vec::new();
         let mut scan = |snapshot: &mut [u64]| {
-            out.clear(); crate::gpu::resident::take_written(a, size, &mut out).unwrap();
+            out.clear(); crate::pagetrack::take_written(a, size, &mut out).unwrap();
             for &page in &out {
                 let start = (page-a) as usize/8;
                 // The CPU upload snapshot reads only CPU-owned words. Concurrent GPU

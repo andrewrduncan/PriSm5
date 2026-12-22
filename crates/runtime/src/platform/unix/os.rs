@@ -16,7 +16,7 @@ pub unsafe fn VirtualAlloc2(process: HANDLE, address: *const c_void, size: usize
 }
 
 pub unsafe fn VirtualQuery(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
-    unsafe { ::platform::os::VirtualQuery(address, out, size, crate::gpu::resident::linux_protection_span) }
+    unsafe { ::platform::os::VirtualQuery(address, out, size, crate::pagetrack::linux_protection_span) }
 }
 
 #[allow(non_snake_case)]
