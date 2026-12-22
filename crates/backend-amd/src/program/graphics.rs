@@ -241,15 +241,29 @@ pub enum HostImageFormat {
     Rgba32Uint = 61,
     Rgba32Float = 63,
     Rgba8Srgb = 66,
+    R8Snorm = 2,
+    Rg8Snorm = 15,
+    Rg16Unorm = 23,
+    Rg16Snorm = 24,
+    Rg16Uint = 27,
+    Rgb10A2Unorm = 32,
+    A2Bgr10Unorm = 36,
+    Rgba8Snorm = 43,
+    Rgba16Unorm = 51,
+    Rgba16Snorm = 52,
+    Rgba16Uint = 55,
+    R8Srgb = 64,
+    Rg8Srgb = 65,
 }
 
 impl HostImageFormat {
     pub(crate) fn texel_bytes(self) -> u64 {
         match self {
-            Self::R8Unorm | Self::R8Uint => 1,
-            Self::R16Unorm | Self::R16Uint | Self::R16Float | Self::Rg8Unorm | Self::Rg8Uint => 2,
-            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Uint | Self::Rgba8Srgb => 4,
-            Self::Rg32Uint | Self::Rg32Float | Self::Rgba16Float => 8,
+            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Srgb => 1,
+            Self::R16Unorm | Self::R16Uint | Self::R16Float | Self::Rg8Unorm | Self::Rg8Uint | Self::Rg8Snorm | Self::Rg8Srgb => 2,
+            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Uint | Self::Rgba8Srgb
+            | Self::Rg16Unorm | Self::Rg16Snorm | Self::Rg16Uint | Self::Rgb10A2Unorm | Self::A2Bgr10Unorm | Self::Rgba8Snorm => 4,
+            Self::Rg32Uint | Self::Rg32Float | Self::Rgba16Float | Self::Rgba16Unorm | Self::Rgba16Snorm | Self::Rgba16Uint => 8,
             Self::Rgba32Float | Self::Rgba32Uint => 16,
         }
     }
