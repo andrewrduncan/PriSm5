@@ -5988,13 +5988,27 @@ const MANY_RESOURCES: usize = 32;
 /// Textures bound as none by `odd_null`.
 pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Says once per program what it had bound as none: a wrong one is a missing texture on screen.
+fn note_odd_null(plan_key: u64, addr: u64, r: usize, inst: ImageDim, dim: ImageDim, t: &Tsharp) {
+    thread_local! {
+        static SAID_HERE: std::cell::RefCell<std::collections::HashSet<u64>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if SAID_HERE.with(|s| s.borrow_mut().insert(plan_key)) && SAID.lock().get_or_insert_with(Default::default).insert(plan_key) {
+        crate::warn!("shaders: program {addr:#x} (plan {plan_key:#018x}): image resource {r}, addressed as {inst:?}, holds a texture of shape {dim:?}, {} layers, format {}: bound as none (said once per program)", t.depth, t.format);
+    }
+}
+
 /// Whether instructions that address `inst` cannot mean a texture of dimension `t`. (2D and its
 /// arrays, cubes and their arrays, and 2D for 3D are combinations titles use. `table_dim` gives
-/// 2D for multisampled instructions too.)
-fn no_texture_of(inst: ImageDim, t: ImageDim) -> bool {
+/// 2D for multisampled instructions too.) A cube's six faces need as many `layers`: a 2D texture
+/// where only cubes are looked up is what a list's unused entries were left with (Wolverine's
+/// reflection probes: 26 entries, 315 variants of a program of 15,567 words, each new one 0.5 s in play).
+fn no_texture_of(inst: ImageDim, t: ImageDim, layers: u32) -> bool {
     use ImageDim::*;
     match inst {
-        D2 | D2Array | Cube | CubeArray => matches!(t, D1 | D1Array | D3),
+        Cube | CubeArray => matches!(t, D1 | D1Array | D3 | D2 | D2Msaa | D2MsaaArray) || t == D2Array && layers < 6,
+        D2 | D2Array => matches!(t, D1 | D1Array | D3),
         D3 | D3OrD2 => matches!(t, D1 | D1Array | D2Msaa | D2MsaaArray),
         _ => false,
     }
@@ -6003,8 +6017,12 @@ fn no_texture_of(inst: ImageDim, t: ImageDim) -> bool {
 #[test]
 fn shapes_no_instruction_means() {
     use ImageDim::*;
-    assert!(no_texture_of(D2, D1Array) && no_texture_of(D2Array, D3) && no_texture_of(D3, D2MsaaArray));
-    assert!(!no_texture_of(D2, D2Array) && !no_texture_of(D3, D2) && !no_texture_of(Cube, D2Array) && !no_texture_of(D1, D1) && !no_texture_of(D2, D2Msaa));
+    let one = |inst, t| no_texture_of(inst, t, 1);
+    assert!(one(D2, D1Array) && one(D2Array, D3) && one(D3, D2MsaaArray));
+    assert!(!one(D2, D2Array) && !one(D3, D2) && !one(D1, D1) && !one(D2, D2Msaa) && !one(D2, Cube));
+    // Cubes: any cube, and arrays of enough layers for one.
+    assert!(one(Cube, D2) && one(CubeArray, D2) && one(Cube, D2Array) && no_texture_of(Cube, D2Array, 5));
+    assert!(!no_texture_of(Cube, D2Array, 6) && !no_texture_of(Cube, Cube, 6) && !no_texture_of(Cube, CubeArray, 12));
 }
 
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
@@ -7704,10 +7722,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let ImageFacts { keyed, dim: inst, .. } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
                     let shape = match keyed {
                         Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
-                        None => !no_texture_of(inst, dim),
+                        None => !no_texture_of(inst, dim, t.depth),
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        note_odd_null(plan_key, addr, i, inst, dim, &t);
                         let (dim, class) = null_shape(plan_key, i, inst);
                         spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
@@ -7919,7 +7938,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let dim = ImageDim::from_type(t.ty, t.depth);
                     let fits = match keyed {
                         Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d, t.depth))),
                     };
                     let class_fits = match (want_class, first) {
                         (Some(c), _) => num_class(t.format) == c,
