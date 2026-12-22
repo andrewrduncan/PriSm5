@@ -483,6 +483,43 @@ pub fn set_label_reader(f: Box<dyn Fn(u64) -> String + Send + Sync>) {
     let _ = LABEL_READER.set(f);
 }
 
+type IndexProbe = Box<dyn Fn(u64, u64) -> Option<bool> + Send + Sync>;
+static INDEX_PROBE: std::sync::OnceLock<IndexProbe> = std::sync::OnceLock::new();
+
+pub(crate) fn set_index_probe(probe: IndexProbe) {
+    let _ = INDEX_PROBE.set(probe);
+}
+
+/// Recheck exactly the index spans emitted by Ib::draw_indexed, without
+/// dereferencing guest memory. This describes dump time, not submission.
+fn index_text(t: &Trip, live: &dyn Fn(u64, u64) -> Option<bool>) -> String {
+    let mut out = String::new();
+    for st in &t.stalled {
+        for (seq, w) in &st.recent {
+            if *seq <= st.completed { continue; }
+            let mut i = 0;
+            while i < w.len() {
+                let h = w[i];
+                if h >> 30 != 3 { i += 1; continue; }
+                // SET_UCONFIG_REG_INDEX (VGT_INDEX_TYPE), NUM_INSTANCES, DRAW_INDEX_2.
+                if let [0xc0017a00, 0x20000243, ty, 0xc0002f00, _, 0xc0042700, max, lo, hi, count, 0, ..] = &w[i..] {
+                    let size = match ty { 0 => 2u64, 1 => 4, 2 => 1, _ => 0 };
+                    let va = u64::from(*lo) | u64::from(*hi) << 32;
+                    let bytes = u64::from(*max.max(count)) * size;
+                    if bytes != 0 {
+                        let state = match live(va, bytes) {
+                            Some(true) => "live", Some(false) => "not live", None => "unknown",
+                        };
+                        let _ = writeln!(out, "queue {:?} IB {seq} +{:#x} DRAW_INDEX_2 {count}/{max} x {size} at {va:#x}+{bytes:#x} VM at dump {state}", st.queue, 4 * (i + 5));
+                    }
+                }
+                i += 2 + ((h >> 16) & 0x3fff) as usize;
+            }
+        }
+    }
+    out
+}
+
 /// A label an IB writes or polls: (dword offset, what, address).
 #[derive(Debug, PartialEq, Eq)]
 pub struct LabelUse {
@@ -606,6 +643,13 @@ pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
                     paths.push(p);
                 }
             }
+        }
+    }
+    if let Some(probe) = INDEX_PROBE.get() {
+        let text = index_text(t, probe.as_ref());
+        let p = d.join("indices.txt");
+        if !text.is_empty() && std::fs::write(&p, text).is_ok() {
+            paths.push(p);
         }
     }
     // What the labels the unfinished IBs write or poll hold now (last: the VM query may wait).
@@ -744,6 +788,27 @@ mod tests {
         assert!(text.contains("2 descriptors"), "{text}");
         assert!(text.contains("  1: 00000008 00000009 0000000a 0000000b 0000000c 0000000d 0000000e 0000000f"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinished_direct_draws_probe_the_full_index_range() {
+        let mut ib = crate::pm4::Ib::for_ring(true, false);
+        ib.draw_indexed(0x3_751a_71c0, 0x1d40, 0x1c80, 2, 1);
+        ib.draw_indexed(0x3000, 4, 4, 4, 1);
+        ib.draw_indexed(0x4000, 8, 8, 1, 1);
+        ib.w.extend_from_slice(&[0xc0017a00, 0x20000243, 0, 0xc0002f00, 1, 0xc0042700]);
+        let st = Stall { queue: QueueId(0), submitted: 2, completed: 1, stalled_for: Duration::ZERO,
+            recent: vec![(1, ib.w.clone()), (2, ib.w)] };
+        let text = index_text(&Trip { stalled: vec![st], others: vec![] }, &|va, len| match (va, len) {
+            (0x3_751a_71c0, 0x3a80) => Some(true),
+            (0x3000, 16) => Some(false),
+            (0x4000, 8) => None,
+            _ => panic!("unexpected index span"),
+        });
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("IB 2 +0x14 DRAW_INDEX_2 7296/7488 x 2 at 0x3751a71c0+0x3a80 VM at dump live"));
+        assert!(text.contains("VM at dump not live"));
+        assert!(text.contains("VM at dump unknown"));
     }
 
     #[test]

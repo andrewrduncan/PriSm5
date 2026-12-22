@@ -375,6 +375,17 @@ mod manager {
             Ok(self.with_prepared_access_bo_list(&list, publish, submit))
         }
 
+        /// Diagnostic snapshot only. Never block the watchdog behind a
+        /// mapping worker or report stale state while events are queued.
+        pub(crate) fn try_gpu_live(&self, va: u64, len: u64) -> Option<bool> {
+            let events = if self.worker.is_some() { Some(self.sh.ev.try_lock().ok()?) } else { None };
+            let st = self.sh.st.try_lock().ok()?;
+            if events.as_ref().is_some_and(|ev| st.applied < ev.queued) {
+                return None;
+            }
+            Some(st.t.gpu_live(va, len))
+        }
+
         pub fn gpu_live(&self, va: u64, len: u64) -> bool {
             self.current().t.gpu_live(va, len)
         }
