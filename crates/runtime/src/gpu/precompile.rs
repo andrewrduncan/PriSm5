@@ -730,6 +730,11 @@ fn init_graphics_prebuild_profile() -> Result<(), String> {
 #[cfg(all(unix, gpu_vulkan))]
 pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
+    use super::hal::gfx_replay::Replay;
+
+    const REPAIR_ATTEMPTS: usize = 8;
+    const REPAIR_ADMISSION: std::time::Duration = std::time::Duration::from_secs(10);
+    let missing_only = std::env::var("DS_GFX_PREBUILD_INCREMENTAL").as_deref() == Ok("1");
 
     super::pcache::background_process();
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
@@ -741,50 +746,93 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
     }
 
     let began = std::time::Instant::now();
+    let first = if missing_only { replay_set.repair_start() } else { 0 };
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
+    let requested = if missing_only { 1 } else { requested };
     let workers = bounded_translation_workers(requested).min(graphics.len());
     crate::info!("graphics prebuild: {} live graphics captures on {workers} workers", graphics.len());
     let next = AtomicUsize::new(0);
+    let existing = AtomicUsize::new(0);
     let succeeded = AtomicUsize::new(0);
     let quarantined = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let stopped = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                if stopped.lock().is_some() {
-                    break;
-                }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = graphics.get(i) else { break };
-                match super::hal::gfx_replay::replay(path) {
-                    Ok(true) => { succeeded.fetch_add(1, Ordering::Relaxed); }
-                    Ok(false) => { quarantined.fetch_add(1, Ordering::Relaxed); }
-                    Err(e) => {
-                        if e.contains("DEVICE_LOST") {
-                            stopped.lock().get_or_insert_with(|| e.clone());
+            scope.spawn(|| {
+                let mut attempts = 0;
+                let mut last_examined = None;
+                loop {
+                    if stopped.lock().is_some() {
+                        break;
+                    }
+                    if missing_only && (attempts >= REPAIR_ATTEMPTS || began.elapsed() >= REPAIR_ADMISSION) {
+                        if let Some(path) = last_examined
+                            && let Err(e) = replay_set.checkpoint_repair(path)
+                        {
+                            stopped.lock().get_or_insert_with(|| format!("repair checkpoint: {e}"));
                         }
-                        if failed.fetch_add(1, Ordering::Relaxed) < 12 {
-                            crate::warn!("graphics prebuild: {}: {e}", path.display());
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= graphics.len() { break; }
+                    let path = graphics[(first + i) % graphics.len()].as_path();
+                    last_examined = Some(path);
+                    let result = super::hal::gfx_replay::replay(path, missing_only, || {
+                        if missing_only {
+                            if let Err(e) = replay_set.checkpoint_repair(path) {
+                                let reason = format!("repair checkpoint: {e}");
+                                stopped.lock().get_or_insert_with(|| reason.clone());
+                                return Err(reason);
+                            }
+                            attempts += 1;
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(Replay::Stored) => { existing.fetch_add(1, Ordering::Relaxed); }
+                        Ok(Replay::Replayed) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                            if missing_only {
+                                crate::info!("graphics prebuild: persisted {}", path.file_name().unwrap_or_default().to_string_lossy());
+                                crate::log::flush();
+                            }
+                        }
+                        Ok(Replay::Quarantined) => { quarantined.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => {
+                            if e.contains("DEVICE_LOST") {
+                                stopped.lock().get_or_insert_with(|| e.clone());
+                            }
+                            if failed.fetch_add(1, Ordering::Relaxed) < 12 {
+                                crate::warn!("graphics prebuild: {}: {e}", path.display());
+                            }
                         }
                     }
-                }
-                if super::pcache::store_full() || super::pcache::store_unwritable() {
-                    stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    if super::pcache::store_full() || super::pcache::store_unwritable() {
+                        stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    }
                 }
             });
         }
     });
+    let existing = existing.into_inner();
     let succeeded = succeeded.into_inner();
     let failed = failed.into_inner();
     let quarantined = quarantined.into_inner();
     let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
-    crate::info!("graphics prebuild: {succeeded} created or replayed, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    crate::info!("graphics prebuild: {succeeded} created or replayed, {existing} existing, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
     if let Some(reason) = stopped.into_inner() {
         crate::error!("graphics prebuild stopped: {reason}");
         return Ok(2);
     }
-    Ok(i32::from(failed != 0 || quarantined != 0 || write_failures != 0))
+    let deferred = graphics.len().saturating_sub(next.into_inner());
+    if missing_only && deferred != 0 {
+        crate::info!("graphics prebuild: {deferred} records deferred until the next pass");
+    }
+    if failed != 0 || quarantined != 0 || write_failures != 0 {
+        return Ok(1);
+    }
+    Ok(if missing_only && deferred != 0 { 3 } else { 0 })
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
