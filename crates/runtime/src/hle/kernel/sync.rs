@@ -563,9 +563,10 @@ pub struct GSema {
     cancels: std::sync::atomic::AtomicU32,
     /// DeleteSema ran: waiters leave with EACCES.
     deleted: std::sync::atomic::AtomicBool,
-    /// Waiting threads' tickets in arrival order (locked under `count`): signalled tokens go
-    /// to the first waiter, so a later waiter or a poller cannot take them first.
-    queue: Mutex<std::collections::VecDeque<u64>>,
+    /// Waiting threads' (ticket, tokens needed) in arrival order (locked under `count`):
+    /// signalled tokens go to the waiters in that order, stopping at the first that needs more
+    /// than is left, as on a PS5; a later waiter or a poller cannot take them first.
+    queue: Mutex<std::collections::VecDeque<(u64, i32)>>,
     next_ticket: AtomicU64,
 }
 
@@ -573,6 +574,17 @@ impl GSema {
     fn new(name: String, init: i32, max: i32) -> GSema {
         GSema { magic: SEMA_MAGIC, name, count: Mutex::new(init), max, cv: Condvar::new(), init, waiters: Default::default(), cancels: Default::default(), deleted: Default::default(), queue: Mutex::new(Default::default()), next_ticket: AtomicU64::new(0) }
     }
+}
+
+/// Tokens of `count` the queued waiters get, in order, stopping at the first that needs more
+/// than is left.
+fn sema_reserved(count: i32, queue: &std::collections::VecDeque<(u64, i32)>) -> i32 {
+    let mut left = count;
+    for &(_, n) in queue {
+        if n > left { break; }
+        left -= n;
+    }
+    count - left
 }
 
 fn sema_detail(p: u64) -> String {
@@ -829,16 +841,16 @@ sysv! {
         let _leave = Leave(&s.waiters);
         // FIFO handoff: wait for enough tokens and for this thread's turn.
         let ticket = s.next_ticket.fetch_add(1, Ordering::Relaxed);
-        s.queue.lock().push_back(ticket);
+        s.queue.lock().push_back((ticket, need));
         struct Dequeue<'a>(&'a GSema, u64);
         impl Drop for Dequeue<'_> {
             fn drop(&mut self) {
-                self.0.queue.lock().retain(|&t| t != self.1);
+                self.0.queue.lock().retain(|&(t, _)| t != self.1);
                 self.0.cv.notify_all();
             }
         }
         let _dq = Dequeue(s, ticket);
-        let turn = |s: &GSema| s.queue.lock().front() == Some(&ticket);
+        let turn = |s: &GSema| s.queue.lock().front().map(|q| q.0) == Some(ticket);
         while *c < need || !turn(s) {
             match deadline {
                 Some(d) => {
@@ -863,15 +875,21 @@ sysv! {
     fn sceKernelPollSema(h: u64, need: i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         let mut c = s.count.lock();
-        // (Tokens are reserved for queued waiters.)
-        if *c < need || !s.queue.lock().is_empty() { return sce(EBUSY); }
+        // A poll takes free tokens even while a waiter that needs more is queued: on a PS5 a
+        // waiter of 3, signalled 1, kept waiting and a poll of 1 then succeeded (AnyPS5 21061,
+        // firmware 13.59; Kyty 2810).
+        // Tokens a signal already handed to queued waiters (in order, up to the first that
+        // needs more than is left) are theirs, even before they wake.
+        if *c - sema_reserved(*c, &s.queue.lock()) < need { return sce(EBUSY); }
         *c -= need;
         0
     }
     fn sceKernelSignalSema(h: u64, n: i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
+        // (A PS5 refuses a signal of 0 or less with EINVAL.)
+        if n < 1 { return sce(EINVAL); }
         let mut c = s.count.lock();
-        if *c + n > s.max { return sce(EINVAL); }
+        if (*c).checked_add(n).is_none_or(|t| t > s.max) { return sce(EINVAL); }
         *c += n;
         s.cv.notify_all();
         0
@@ -1169,6 +1187,94 @@ mod title_words_tests {
             let m = mutex_from(&mut slot).expect("still a mutex");
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sema_order_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn queued(h: u64) -> usize { unsafe { sema_from(h) }.unwrap().queue.lock().len() }
+    fn count(h: u64) -> i32 { *unsafe { sema_from(h) }.unwrap().count.lock() }
+
+    /// The steps measured on a PS5 (firmware 13.59, AnyPS5 21061; Kyty 2810): a waiter of 3
+    /// queued ahead of a waiter of 1 holds it back, a poll takes what neither gets, and a large
+    /// enough signal wakes them in queue order.
+    #[test]
+    fn a_waiter_that_needs_more_holds_back_the_ones_behind_it() {
+        let mut h = 0u64;
+        unsafe { assert_eq!(sceKernelCreateSema(&mut h, c"order".as_ptr().cast(), 1, 0, 100, 0), 0) };
+        let woke = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let waiter = |need: i32| {
+            let woke = woke.clone();
+            std::thread::spawn(move || {
+                assert_eq!(unsafe { sceKernelWaitSema(h, need, std::ptr::null_mut()) }, 0);
+                woke.lock().push(need);
+            })
+        };
+        let settle = |n: usize| {
+            for _ in 0..500 {
+                if queued(h) == n { break; }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let three = waiter(3);
+        settle(1);
+        let one = waiter(1);
+        settle(2);
+
+        unsafe { assert_eq!(sceKernelSignalSema(h, 1), 0) };
+        settle(2);
+        assert!(woke.lock().is_empty(), "a signal of 1 wakes neither");
+        unsafe { assert_eq!(sceKernelPollSema(h, 1), 0, "a poll of 1 then succeeds") };
+        assert_eq!(count(h), 0);
+
+        unsafe { assert_eq!(sceKernelSignalSema(h, 2), 0) };
+        settle(2);
+        assert!(woke.lock().is_empty(), "2 left, the first needs 3");
+        unsafe { assert_eq!(sceKernelPollSema(h, 1), 0, "the 2 are free while the first needs 3") };
+
+        unsafe { assert_eq!(sceKernelSignalSema(h, 3), 0) };
+        three.join().unwrap();
+        one.join().unwrap();
+        let mut w = woke.lock().clone();
+        w.sort();
+        assert_eq!(w, vec![1, 3], "both woke");
+        assert_eq!(count(h), 0, "4 tokens: 3 to the first, 1 to the second");
+    }
+
+    /// Tokens a signal hands to queued waiters stay theirs until they wake: a poll cannot take them.
+    #[test]
+    fn a_poll_does_not_take_what_queued_waiters_get() {
+        let mut h = 0u64;
+        unsafe { assert_eq!(sceKernelCreateSema(&mut h, c"reserved".as_ptr().cast(), 1, 0, 100, 0), 0) };
+        assert_eq!(sema_reserved(1, &[(0, 1)].into()), 1);
+        assert_eq!(sema_reserved(5, &[(0, 3), (1, 1), (2, 4)].into()), 4);
+        assert_eq!(sema_reserved(2, &[(0, 3), (1, 1)].into()), 0);
+        unsafe {
+            assert_eq!(sceKernelPollSema(h, 1), sce(EBUSY));
+            assert_eq!(sceKernelSignalSema(h, 2), 0);
+            assert_eq!(sceKernelPollSema(h, 1), 0);
+            assert_eq!(count(h), 1);
+        }
+    }
+
+    /// A PS5 refuses a signal of 0 or less (prosper's console results), and one past the maximum.
+    #[test]
+    fn signals_below_one_or_past_the_maximum_are_refused() {
+        let mut h = 0u64;
+        unsafe {
+            assert_eq!(sceKernelCreateSema(&mut h, c"limits".as_ptr().cast(), 1, 1, 2, 0), 0);
+            assert_eq!(sceKernelSignalSema(h, 0), sce(EINVAL));
+            assert_eq!(sceKernelSignalSema(h, -1), sce(EINVAL));
+            assert_eq!(count(h), 1);
+            assert_eq!(sceKernelSignalSema(h, 2), sce(EINVAL));
+            assert_eq!(sceKernelSignalSema(h, i32::MAX), sce(EINVAL));
+            assert_eq!(sceKernelSignalSema(h, 1), 0);
+            assert_eq!(count(h), 2);
         }
     }
 }
