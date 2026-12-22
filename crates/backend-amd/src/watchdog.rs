@@ -91,6 +91,45 @@ pub fn note_program_code(va: u64, words: &[u32]) {
     CODE.lock().unwrap().get_or_insert_with(Default::default).entry(va & ((1 << 48) - 1)).or_insert_with(|| words.to_vec());
 }
 
+static TABLES: Mutex<Option<std::collections::HashMap<u64, Vec<u32>>>> = Mutex::new(None);
+
+/// The descriptors of the host image table made at `va` (while the watchdog runs; tables are
+/// made once per content): a dump writes each table a stalled IB's shader registers point at,
+/// `table-<va>.txt`, one 8-word descriptor a line (rig R1: the stalled dispatch read its
+/// images through one).
+pub fn note_table(va: u64, words: &[u32]) {
+    if !RUNNING.load(Relaxed) {
+        return;
+    }
+    TABLES.lock().unwrap().get_or_insert_with(Default::default).entry(va & ((1 << 48) - 1)).or_insert_with(|| words.to_vec());
+}
+
+/// The known addresses an IB's SET_SH_REG writes carry as (lo, hi) register pairs read as a
+/// 64-bit address (low 48 bits) (pure, given `known`).
+pub fn addresses_in(words: &[u32], known: &dyn Fn(u64) -> bool) -> Vec<u64> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let h = words[i];
+        if h >> 30 != 3 {
+            i += 1;
+            continue;
+        }
+        let (op, n) = ((h >> 8) & 0xff, (((h >> 16) & 0x3fff) + 1) as usize);
+        if op == 0x76 {
+            let body = &words[(i + 2).min(words.len())..(i + 1 + n).min(words.len())];
+            for p in body.windows(2) {
+                let va = (u64::from(p[0]) | u64::from(p[1]) << 32) & ((1 << 48) - 1);
+                if known(va) && !found.contains(&va) {
+                    found.push(va);
+                }
+            }
+        }
+        i += n + 1;
+    }
+    found
+}
+
 /// The programs an IB's SET_SH_REG writes point at (pure, given `known`): each consecutive
 /// register pair read as a PGM_LO/PGM_HI address ((lo | (hi & 0xff) << 32) << 8).
 pub fn programs_in(words: &[u32], known: &dyn Fn(u64) -> Option<String>) -> Vec<(u64, String)> {
@@ -389,6 +428,31 @@ pub fn write_dumps(t: &Trip, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             }
         }
     }
+    drop(code);
+    // The host image tables they read through.
+    let tables = TABLES.lock().unwrap();
+    let known = |va: u64| tables.as_ref().is_some_and(|m| m.contains_key(&va));
+    let mut seen = Vec::new();
+    for st in &t.stalled {
+        for (_, w) in &st.recent {
+            for va in addresses_in(w, &known) {
+                if seen.contains(&va) {
+                    continue;
+                }
+                seen.push(va);
+                let words = &tables.as_ref().unwrap()[&va];
+                let mut text = format!("host image table {va:#x}: {} descriptors\n", words.len() / 8);
+                for (k, d) in words.chunks(8).enumerate() {
+                    let row: Vec<String> = d.iter().map(|w| format!("{w:08x}")).collect();
+                    text.push_str(&format!("{k:3}: {}\n", row.join(" ")));
+                }
+                let p = d.join(format!("table-{va:x}.txt"));
+                if std::fs::write(&p, text).is_ok() {
+                    paths.push(p);
+                }
+            }
+        }
+    }
     paths
 }
 
@@ -494,6 +558,29 @@ mod tests {
         let bin = dir.join(format!("native-hang/program-{va:x}.bin"));
         assert!(paths.contains(&bin), "{paths:?}");
         assert_eq!(std::fs::read(&bin).unwrap(), 0xbf81_0000u32.to_le_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rig R1 6f6e95e7-023415: the stalled dispatch's user data carried host image table
+    /// 0xffff8001_05940000; the dump writes that table's descriptors beside the IBs.
+    #[test]
+    fn a_dump_writes_the_host_image_tables_its_shader_registers_point_at() {
+        let was = RUNNING.swap(true, Relaxed);
+        let va = 0x8001_0594_0000u64;
+        let t: Vec<u32> = (0..16).collect();
+        note_table(0xffff_0000_0000_0000 | va, &t);
+        RUNNING.store(was, Relaxed);
+        let ib = vec![0xc0047600u32, 0x240, 0x68a0_18a0, 0x4, 0x0594_0000, 0xffff_8001];
+        assert_eq!(addresses_in(&ib, &|a| a == va), [va]);
+        assert!(addresses_in(&[0xc0004600, 0x407], &|_| true).is_empty());
+        let st = Stall { queue: QueueId(7), submitted: 2, completed: 1, stalled_for: Duration::from_secs(1), recent: vec![(2, ib)] };
+        let dir = std::env::temp_dir().join(format!("watchdog-table-{}", std::process::id()));
+        let paths = write_dumps(&Trip { stalled: vec![st], others: Vec::new() }, &dir);
+        let txt = dir.join(format!("native-hang/table-{va:x}.txt"));
+        assert!(paths.contains(&txt), "{paths:?}");
+        let text = std::fs::read_to_string(&txt).unwrap();
+        assert!(text.contains("2 descriptors"), "{text}");
+        assert!(text.contains("  1: 00000008 00000009 0000000a 0000000b 0000000c 0000000d 0000000e 0000000f"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

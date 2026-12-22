@@ -599,6 +599,7 @@ impl NativeBackend {
                 let data: Vec<u8> = table.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
                 let m = Arc::new(GpuBuf::shader_data(&self.dev, data.len() as u64, false)?);
                 m.write(0, &data);
+                crate::watchdog::note_table(m.va, &table.iter().flatten().copied().collect::<Vec<u32>>());
                 let mut t = self.table.lock().unwrap();
                 t.tables.insert(table.clone(), m.clone());
                 t.stats[8] += 1;
