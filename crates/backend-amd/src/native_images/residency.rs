@@ -189,7 +189,8 @@ impl NativeImagePool {
             Ok(true) => {}
             Ok(false) => return None,
             Err(e) => {
-                // Never publish, fall back or reuse staging after an uncertain fence.
+                // Only pre-acceptance errors return. Loss and uncertain
+                // completion stop inside the queue with both BOs still held.
                 *disabled = true;
                 return Some(Err(e));
             }

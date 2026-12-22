@@ -354,9 +354,67 @@ impl SeenPages {
     }
 }
 
+// An accepted private submit either completes or stops in wait_private.
+// A refused one left the guest untouched and can use the normal CPU path.
+fn completed_retile<T>(attempt: Option<Result<T, String>>) -> Option<T> {
+    match attempt? {
+        Ok(published) => Some(published),
+        Err(e) => {
+            eprintln!("native retile refused, falling back: {e}");
+            None
+        }
+    }
+}
+
+// Publish the new equation before allowing in-place readers again. An
+// absent mapping or failed CPU conversion still belongs to the shadow.
+fn publish_layout(range: std::ops::Range<u64>, published: bool, mode: Option<u32>) -> bool {
+    if !published { return false; }
+    reenc::unmark_host_tiled(range.start, range.end - range.start);
+    if let Some(sw) = mode {
+        reenc::mark_host_tiled(range.start, sw);
+    }
+    reenc::unmark_shadowed(range.start, range.end);
+    true
+}
+
 #[cfg(test)]
 mod spans_tests {
-    use super::{SeenPages, Spans};
+    use super::{SeenPages, Spans, completed_retile, publish_layout, reenc};
+
+    #[test]
+    fn rejected_retile_uses_cpu_before_publishing_written_layout() {
+        let base = 0x7000_0020_0000;
+        let end = base + 4096;
+        reenc::mark_shadowed(base, end);
+        reenc::mark_host_tiled(base, 16);
+        let mut guest = [0; 4];
+        let published = completed_retile(Some(Err("refused".into()))).or_else(|| {
+            assert!(reenc::shadowed(base) && reenc::host_tiled(base, 16));
+            assert!(!reenc::host_tiled(base, 27));
+            guest.copy_from_slice(&[1, 2, 3, 4]);
+            Some(())
+        });
+        assert!(publish_layout(base..end, published.is_some(), Some(27)));
+        assert_eq!(guest, [1, 2, 3, 4]);
+        assert!(!reenc::shadowed(base) && !reenc::host_tiled(base, 16));
+        assert!(reenc::host_tiled(base, 27));
+        reenc::unmark_host_tiled(base, 4096);
+    }
+
+    #[test]
+    fn unmapped_shadow_keeps_ownership_and_guest_layout_until_retry() {
+        let base = 0x7000_0030_0000;
+        let end = base + 4096;
+        reenc::mark_shadowed(base, end);
+        reenc::mark_host_tiled(base, 16);
+        assert!(!publish_layout(base..end, false, Some(27)));
+        assert!(reenc::shadowed(base) && reenc::host_tiled(base, 16));
+        assert!(!reenc::host_tiled(base, 27));
+        assert!(publish_layout(base..end, true, Some(27)));
+        assert!(!reenc::shadowed(base) && reenc::host_tiled(base, 27));
+        reenc::unmark_host_tiled(base, 4096);
+    }
 
     /// The rig's startup crash (R2): a surface freed by the guest, its memory reused by the
     /// guest's allocator, and the surface's shadow written back over a slab's free list.
@@ -969,7 +1027,7 @@ impl NativeBackend {
         let gpu = if min > 0 && bytes.len() as u64 >= min {
             let t0 = Instant::now();
             fallback = if pool.is_some() { "converter" } else { "table" };
-            let result = pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)).transpose()?;
+            let result = completed_retile(pool.and_then(|pool| pool.try_retile(image, bytes, for_cpu, publish)));
             if result.is_some() { super::time("shadow: GPU retile", t0.elapsed()); }
             result
         } else { None };
@@ -1040,7 +1098,7 @@ impl NativeBackend {
 
     /// Retile a written shadow into the guest's bytes: in the host's own equation when the
     /// shadow says so (`retile_in_host`), except for the guest's CPU (`for_cpu`).
-    fn write_back(&self, image: &NativeImage, why: &str) {
+    fn write_back(&self, image: &NativeImage, why: &str) -> bool {
         let for_cpu = FOR_CPU.with(|f| f.get());
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             static N: AtomicU64 = AtomicU64::new(0);
@@ -1050,7 +1108,6 @@ impl NativeBackend {
         }
         let t0 = Instant::now();
         let range = image.guest_range();
-        reenc::unmark_shadowed(range.start, range.end);
         let mut written_hash = None;
         // (Asked before the copy, whose own stores would count as the CPU's; and outside the
         // guest mapping's guard, which the scan takes itself.)
@@ -1068,12 +1125,11 @@ impl NativeBackend {
                 }
             }
         });
-        self.watch_pages(range.start, range.end);
-        // The bytes now follow the equation the shadow retiled with.
-        reenc::unmark_host_tiled(range.start, range.end - range.start);
-        if let Some(sw) = if for_cpu { image.host_mode() } else { image.written_host_mode() } {
-            reenc::mark_host_tiled(range.start, sw);
+        let mode = if for_cpu { image.host_mode() } else { image.written_host_mode() };
+        if !publish_layout(range.clone(), written_hash.is_some() || skipped_pages, mode) {
+            return false;
         }
+        self.watch_pages(range.start, range.end);
         let mut t = self.table.lock().unwrap();
         // The guest's bytes now hold exactly this shadow: its cache entry takes their hash, so
         // its next use keeps it rather than uploading what it already holds (evo r11: 13,253
@@ -1102,6 +1158,7 @@ impl NativeBackend {
         }
         t.stats[6] += 1;
         t.stats[7] += t0.elapsed().as_micros() as u64;
+        true
     }
 
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
@@ -1614,8 +1671,14 @@ impl NativeBackend {
 
     fn finish_writing(&self, images: Vec<(u64, Arc<NativeImage>)>, why: &str) {
         for (id, image) in images {
-            self.write_back(&image, why);
-            self.table.lock().unwrap().writing.retain(|w| w.2 != id);
+            let published = self.write_back(&image, why);
+            let mut t = self.table.lock().unwrap();
+            if !published {
+                // Retain ownership before releasing waiters. A newer writer at
+                // this base already owns the next write-back if one retired.
+                t.dirty.entry(image.guest_range().start).or_insert(image);
+            }
+            t.writing.retain(|w| w.2 != id);
         }
     }
 
