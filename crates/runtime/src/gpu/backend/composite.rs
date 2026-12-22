@@ -841,6 +841,10 @@ impl Composite {
 }
 
 impl Backend for Composite {
+    fn uses_vulkan_guest_work(&self) -> bool {
+        self.vulkan.uses_vulkan_guest_work()
+    }
+
     fn gdeflate_decoder(&self) -> Option<gpu_backend::GDeflateDecode> {
         self.vulkan.gdeflate_decoder()
     }
@@ -1212,6 +1216,19 @@ mod tests {
         b.push(label, &read).unwrap();
         let _ = Body { first: 0, count: 0 };
         b.take(None).0
+    }
+
+    #[test]
+    fn only_backends_with_a_vulkan_guest_path_use_translator_services() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| false);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let composite = Composite::new(native, vulkan, Stages::Compute);
+        use crate::gpu::particles::should_scan;
+        assert!(!should_scan(native, true));
+        assert!(should_scan(vulkan, true));
+        assert!(should_scan(&composite, true));
+        assert!(!should_scan(vulkan, false));
     }
 
     #[test]

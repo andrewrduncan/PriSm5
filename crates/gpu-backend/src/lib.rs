@@ -202,6 +202,8 @@ pub type GDeflateDecode = fn(&[&[u8]], &mut [u8]) -> std::io::Result<()>;
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
+    /// Whether this backend can route guest commands through the Vulkan translator.
+    fn uses_vulkan_guest_work(&self) -> bool { self.caps().backend == BackendKind::Vulkan }
     /// Optional archive accelerator. When absent, APR decodes on the CPU.
     fn gdeflate_decoder(&self) -> Option<GDeflateDecode> { None }
     fn describe(&self, out: &mut String);
