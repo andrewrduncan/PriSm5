@@ -113,6 +113,31 @@ impl Canvas {
             }
         }
     }
+    /// `fill` with corners rounded to `radius` (points), their edge blended into what is there.
+    pub fn fill_round(&mut self, rect: (f32, f32, f32, f32), radius: f32, color: [u8; 3]) {
+        let s = self.scale;
+        let (x0, y0, x1, y1) = (rect.0 * s, rect.1 * s, (rect.0 + rect.2) * s, (rect.1 + rect.3) * s);
+        let r = (radius * s).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+        for py in (y0.max(0.0) as usize)..(y1.min(self.h as f32).ceil() as usize) {
+            for px in (x0.max(0.0) as usize)..(x1.min(self.w as f32).ceil() as usize) {
+                // (The pixel's centre: its distance past the rounded corner's circle.)
+                let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let dx = (x0 + r - cx).max(cx - (x1 - r)).max(0.0);
+                let dy = (y0 + r - cy).max(cy - (y1 - r)).max(0.0);
+                let edge = if dx > 0.0 && dy > 0.0 { (dx * dx + dy * dy).sqrt() - r } else { (x0 - cx).max(cx - x1).max(y0 - cy).max(cy - y1) };
+                let cover = (0.5 - edge).clamp(0.0, 1.0);
+                if cover <= 0.0 {
+                    continue;
+                }
+                let i = (py * self.w + px) * 4;
+                for (k, ch) in [color[2], color[1], color[0]].into_iter().enumerate() {
+                    let old = self.pixels[i + k] as f32;
+                    self.pixels[i + k] = (old + (ch as f32 - old) * cover).round() as u8;
+                }
+                self.pixels[i + 3] = 255;
+            }
+        }
+    }
     pub fn text(&mut self, text: &str, rect: (f32, f32, f32, f32), color: [u8; 3]) {
         let (x, y, w, h) = rect;
         if let Some(mask) = mask(

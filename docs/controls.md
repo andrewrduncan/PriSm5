@@ -38,7 +38,7 @@ The port's own settings panel (frame rate limit, render scale, window mode, upsc
 
 | | Controller | Keyboard and mouse |
 | --- | --- | --- |
-| Open or close | PS / Guide button, or hold View and Menu (Create and Options) for a second | F2, or ⌘, and **Settings…** in the app menu on macOS |
+| Open or close | PS / Guide button (a tap: holding it, to switch the controller off, does not open the panel), or hold View and Menu (Create and Options) for a second | F2, or ⌘, and **Settings…** in the app menu on macOS |
 | Choose a setting | D-pad or left stick up and down | Up and Down (W, S), mouse wheel, click a row |
 | Change its value | D-pad or left stick left and right | Left and Right (A, D), click the arrows |
 | Apply the changes | Cross / A | Enter (Space, E), the Apply button |
