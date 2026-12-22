@@ -5,7 +5,7 @@
 set -euo pipefail
 repo="$GITHUB_REPOSITORY"
 rel=dev
-keep_builds=3
+keep_builds=1
 url="https://github.com/$repo/releases/download/$rel"
 
 if ! gh release view "$rel" --repo "$repo" >/dev/null 2>&1; then
@@ -54,7 +54,7 @@ if [ "$top_build" = "$BUILD" ]; then
   gh release edit "$rel" --repo "$repo" --notes-file body.md --title "PriSm5 developer build $VERSION" --prerelease --latest=false
 fi
 
-# Prune: keep dev.json, whatever it names, and the packages of the newest $keep_builds builds.
+# Prune: keep dev.json and whatever it names (the newest build per system); older packages go.
 python3 - "$keep_builds" <<'PY' > prune.txt
 import json, re, subprocess, sys, os
 keep = int(sys.argv[1])
