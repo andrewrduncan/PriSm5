@@ -735,6 +735,7 @@ impl super::Backend for Vulkan {
             subgroup_partitioned: vk::subgroup_partitioned(),
             subgroup_modes_checked: vk::subgroup_modes_checked(),
             wave64_compute: vk::wave64_compute(),
+            pixel_interlock: vk::pixel_interlock(),
             bvh_intersect_ray: vk::bvh_intersect_ray(),
         }
     }
