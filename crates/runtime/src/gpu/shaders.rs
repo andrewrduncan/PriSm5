@@ -6333,6 +6333,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     static STATS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let stats = *STATS.get_or_init(|| std::env::var("DS_TRANSLATE_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     if stats >= 2 {
+        super::trcache::note_evidence(plan_key, spec_hash, &out);
         // (The SPIR-V also for programs no shader object holds: run-dispatch tests.)
         let _ = super::capture::save_program(addr);
         if let Some(dir) = crate::run_dir() {

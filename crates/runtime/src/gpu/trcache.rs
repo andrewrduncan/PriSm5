@@ -681,6 +681,42 @@ pub fn note_verify(loaded: &Output, fresh: &Output, what: impl FnOnce() -> Strin
     }
 }
 
+/// Fingerprint the actual output of this run, including the fields reconstructed
+/// after a disk hit. Only called for explicit shader diagnostics. A run can
+/// include speculative compilation, so this is not evidence of a visible draw.
+fn evidence_digest(output: &Output, plan: u64, spec: u64) -> std::io::Result<String> {
+    // Classify each new Output field as encoded, diagnostic, or reconstructed.
+    let Output {
+        spirv: _, bindings: _, params: _, mrt_mask: _, param_mask: _, writes_depth: _,
+        warnings: _, sgpr_pc: _, batched: _, masked_skips: _, lockstep: _, wave_masks: _,
+        sg_waves: _, sg_appends: _, known_active: _, unchecked_res: _, in_mask: _,
+        bary_gs: _, guest_reads: _, hook_loads, sampler_images, lod_free,
+    } = output;
+    let mut canonical = output.clone();
+    canonical.warnings.clear();
+    let mut digest = dsconfig::sha::Sha256::new()?;
+    digest.update(&encode(&canonical, plan, spec))?;
+    digest.update(&(hook_loads.len() as u64).to_le_bytes())?;
+    for value in hook_loads {
+        digest.update(&value.to_le_bytes())?;
+    }
+    digest.update(&(sampler_images.len() as u64).to_le_bytes())?;
+    for (sampler, image) in sampler_images {
+        digest.update(&sampler.to_le_bytes())?;
+        digest.update(&image.to_le_bytes())?;
+    }
+    digest.update(&lod_free.to_le_bytes())?;
+    Ok(dsconfig::sha::hex(&digest.finish()?))
+}
+
+pub(super) fn note_evidence(plan: u64, spec: u64, output: &Output) {
+    let Some(entry) = path(plan, spec) else { return };
+    match evidence_digest(output, plan, spec) {
+        Ok(hash) => crate::info!("shader evidence v1 {} {} {hash}", rdna::SOURCE_HASH, entry.file_name().unwrap().to_string_lossy()),
+        Err(e) => crate::warn!("shader evidence unavailable: {e}"),
+    }
+}
+
 /// One status line ("" when the store is off).
 pub fn status() -> String {
     if DIR.get().is_none() {
@@ -1072,6 +1108,22 @@ mod tests {
         sampler_images: Vec::new(),
             lod_free: 0,
         };
+        let digest = |x: &Output| evidence_digest(x, 0x1234, 0x5678).unwrap();
+        let original = digest(&o);
+        let mut variant = o.clone();
+        variant.warnings.clear();
+        assert_eq!(original, digest(&variant));
+        for change in [
+            (|x: &mut Output| x.spirv[2] += 1) as fn(&mut Output),
+            |x| x.bindings[0].binding += 1,
+            |x| x.hook_loads.push(8),
+            |x| x.sampler_images.push((1, 2)),
+            |x| x.lod_free = 2,
+        ] {
+            let mut variant = o.clone();
+            change(&mut variant);
+            assert_ne!(original, digest(&variant));
+        }
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
         assert_eq!(encode(&d, 0x1234, 0x5678), b);
