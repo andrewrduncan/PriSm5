@@ -49,7 +49,7 @@ The processor decompresses the archive while the game reads it. From the drive i
 
 ## Update
 
-Unzip the new release over the old one or into a new folder, and start its 'prism5-os.exe'. (Versions up to 0.2 had 'prism5-launcher.exe' instead: delete it.) Settings, key bindings and saves are in '%APPDATA%\PriSm5', which every version uses. Prepared shaders in '%LOCALAPPDATA%\PriSm5' carry on too.
+PriSm5 updates itself: **Settings > Updates** chooses the channel (Developer or Stable) and checks; a newer build shows on the home screen and installs when you choose **Install and restart** ([how it works](prism5-os.md#updates)). By hand: unzip the new release over the old one or into a new folder, and start its 'prism5-os.exe'. (Versions up to 0.2 had 'prism5-launcher.exe' instead: delete it.) Settings, key bindings and saves are in '%APPDATA%\PriSm5', which every version uses. Prepared shaders in '%LOCALAPPDATA%\PriSm5' carry on too.
 
 ## Uninstall
 
