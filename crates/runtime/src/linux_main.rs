@@ -415,6 +415,7 @@ fn run() -> Result<(), String> {
     if std::env::var("DS_LENIENT_IMPORTS").ok().as_deref() == Some("1") {
         hle::LENIENT_IMPORTS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    info!("{} version {}", crate::BUILT_FROM, env!("PRISM5_VERSION"));
     info!("PriSm5 Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
     info!("output: {}; user data: {}", run_dir.display(), user.display());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }

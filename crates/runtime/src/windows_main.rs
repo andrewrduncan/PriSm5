@@ -889,7 +889,7 @@ This happens when other software takes that range. Restart the PC and try again.
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
     info!("PriSm5 {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("PRISM5_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
-    info!("start: {}", system_line());
+    info!("start: {}; {}", system_line(), crate::BUILT_FROM);
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

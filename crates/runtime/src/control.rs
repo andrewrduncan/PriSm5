@@ -734,7 +734,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "status" => {
                 // The status report without stacks (GPU, image cache with its
                 // upload breakdown, audio, file traffic).
-                info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                info!("status at flip {flip}:\n{}\n{}{}", crate::BUILT_FROM, thread_summary(), hle::libs::agc_cmd::emit_status());
                 Ok(())
             }
             "waits" => {

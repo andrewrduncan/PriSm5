@@ -83,6 +83,12 @@ fn main() {
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("version = \"").and_then(|v| v.strip_suffix('"'))))
         .expect("[workspace.package] version");
     println!("cargo:rustc-env=PRISM5_VERSION={version}");
+    // The commit this was built from, as the build script names it (`PRISM5_COMMIT`; "-dirty" with
+    // uncommitted changes): another commit compiles this crate anew, whatever the files' times say.
+    println!("cargo:rerun-if-env-changed=PRISM5_COMMIT");
+    let commit = std::env::var("PRISM5_COMMIT").unwrap_or_default();
+    assert!(commit.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'), "PRISM5_COMMIT={commit}");
+    println!("cargo:rustc-env=PRISM5_COMMIT={}", if commit.is_empty() { "unknown" } else { &commit });
     // Keep bottom-up allocations (heaps, stacks) in the low 4 GiB so the guest
     // address range (16 GiB .. 8 TiB) can be reserved at startup. Image ASLR stays on.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
