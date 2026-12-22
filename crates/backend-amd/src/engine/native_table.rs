@@ -181,12 +181,29 @@ fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
 // at g+1. Two further idle flips are enough to release it at g+3.
 const IDLE_FLIPS: u64 = 2;
 
+// A refused node may leave keeps for the lifetime of the submission.
+// Ranges refer to the append-only list, not to VAs: a later accepted
+// node can still use the same image.
+#[derive(Default)]
+pub(super) struct RefusedKeeps(Vec<std::ops::Range<usize>>);
+
+impl RefusedKeeps {
+    pub(super) fn record(&mut self, start: usize, end: usize) {
+        if start < end { self.0.push(start..end); }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        let next = self.0.partition_point(|r| r.end <= index);
+        self.0.get(next).is_some_and(|r| r.contains(&index))
+    }
+}
+
 #[derive(Default)]
 struct ImageUses(HashMap<u64, u64>);
 
 impl ImageUses {
-    fn submit(&mut self, va: u64, generation: u64) {
-        self.0.insert(va, generation);
+    fn submit(&mut self, va: u64, generation: u64, index: usize, refused: &RefusedKeeps) {
+        if !refused.contains(index) { self.0.insert(va, generation); }
     }
 
     fn expire(&mut self, generation: u64) {
@@ -205,11 +222,18 @@ fn submitted_image_outlives_unused_decode_even_when_stale() {
     let mut uses = ImageUses::default();
     let decode = Arc::new(1);
     let output = Arc::new(2);
-    uses.submit(2, 10);
+    let mut refused = RefusedKeeps::default();
+    refused.record(0, 2);
+    refused.record(3, 3);
+    refused.record(4, 5);
+    uses.submit(1, 10, 0, &refused);
+    uses.submit(2, 10, 1, &refused);
+    uses.submit(2, 10, 2, &refused);
     uses.expire(11);
     assert!(uses.idle(1, &decode, 1), "a refused draw did not use the decode");
     assert!(!uses.idle(2, &output, 1));
-    uses.submit(2, 11);
+    uses.submit(2, 11, 3, &refused);
+    uses.submit(2, 12, 4, &refused); // refused again, must still expire at 14
     uses.expire(13);
     assert!(!uses.idle(2, &output, 1));
     uses.expire(14);
@@ -2112,7 +2136,7 @@ impl NativeBackend {
         super::time("shadow: wait for GPU writers", t0.elapsed());
     }
 
-    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>) {
+    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>, refused: &RefusedKeeps) {
         let keeps = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         let writes = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let mut t = self.table.lock().unwrap();
@@ -2122,9 +2146,9 @@ impl NativeBackend {
         match ticket {
             Some(ticket) if !keeps.is_empty() => {
                 let generation = t.generation;
-                for keep in &keeps {
+                for (index, keep) in keeps.iter().enumerate() {
                     if let Keep::Image(image, _) = keep {
-                        t.uses.submit(image.host_va(), generation);
+                        t.uses.submit(image.host_va(), generation, index, refused);
                     }
                 }
                 t.retiring.push((ticket, keeps));
