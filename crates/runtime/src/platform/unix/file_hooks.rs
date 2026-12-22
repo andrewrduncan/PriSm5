@@ -53,6 +53,7 @@ pub fn save_root(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 pub fn prepare_kernel_io(base: u64, len: u64, into_guest: bool) {
+    crate::gpu::fe2::wbr::kernel_copy(base, len, into_guest);
     if into_guest {
         crate::gpu::backend::on_memory!(b => gpu_backend::Backend::unprotect_for_host(b, gpu_backend::GuestRange { start: base, size: len }));
         // (Armed pages too: a kernel copy into a read-only page fails with EFAULT, no signal.)

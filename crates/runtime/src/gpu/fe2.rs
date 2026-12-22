@@ -4302,6 +4302,7 @@ fn watch() {
         if hold_census() && HELD_MAP.get().is_some() {
             hold_tick(&mut reconciled);
         }
+        wbr::tick();
         if window.elapsed().as_millis() >= BURST_MS {
             for &k in &touched {
                 counts[k] = 0;
@@ -5580,19 +5581,24 @@ fn note_wb_lazy_fault(page: u64, write: bool, rip: u64) {
 /// reads. At each status report the 1 MiB buckets with the most dwords written back since the
 /// last (95% of the volume) are made no-access in the title's own mapping (the GPU writes them through their alias
 /// views, and every store stays); each first access faults, is counted by page and code, and
-/// runs again. A page is quiet only when the kernel's own map still has it no-access at the
-/// next report; one that lost its protection without a fault we saw counts as unknown.
-mod wbr {
+/// runs again. The kernel's own copies out of such pages (which would fail, not fault) release
+/// them first and count as reads. Imports and arming take the protection away too: `tick` puts
+/// it back within TICK_MS, and such a page counts as watched with gaps, not as quiet.
+pub(crate) mod wbr {
     use super::*;
 
     const MAX_BUCKETS: usize = 2048;
     /// Mappings left free for the title and the driver when the watch starts.
     const SPARE_MAPS: usize = 20_000;
     const BUCKET: u64 = 1 << (rdna::kernels::WB_BUCKET_SHIFT + 12);
-    const NAMES: [&str; 6] = ["read by the title", "read by other code", "read by us", "only written by a processor", "no access at all", "unknown (watch lost)"];
+    const NAMES: [&str; 6] = ["read by the title", "read by other code", "read by us", "only written by a processor", "no access at all", "no access seen, watched with gaps"];
 
-    /// Pages read by [the title, us, other code], and written, since the watch began.
-    static SEEN: [std::sync::OnceLock<Box<[AtomicU64]>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    /// Pages read by [the title, us, other code], written, and found without their protection,
+    /// since the watch began.
+    static SEEN: [std::sync::OnceLock<Box<[AtomicU64]>>; 5] = [const { std::sync::OnceLock::new() }; 5];
+    const TICK_MS: u128 = 500;
+    /// Ticks, watched pages looked at, of them found without protection, pages a kernel copy read.
+    static GAPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static RUNS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
     static BY_CODE: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
@@ -5601,11 +5607,105 @@ mod wbr {
         *ON.get_or_init(|| wb_buckets() && std::env::var("DS_WB_READS").ok().as_deref() == Some("1"))
     }
 
+    /// Our own code's addresses.
+    fn image() -> (u64, u64) {
+        static AT: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        *AT.get_or_init(|| {
+            let i = crate::exception::host_image();
+            if i.1 != 0 {
+                return i;
+            }
+            let exe = std::env::current_exe().ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_default();
+            span_of(&std::fs::read_to_string("/proc/self/maps").unwrap_or_default(), &exe)
+        })
+    }
+
+    /// From the first to the last mapping of `file` in `maps`.
+    pub(super) fn span_of(maps: &str, file: &str) -> (u64, u64) {
+        let own: String = maps.lines().filter(|l| !file.is_empty() && l.ends_with(file)).map(|l| format!("{l}\n")).collect();
+        let r = ranges(&own, "").0;
+        (r.first().map_or(0, |x| x.0), r.last().map_or(0, |x| x.1))
+    }
+
+    /// The kernel is about to copy out of guest [base, base+len) (`into`: into it): it fails on
+    /// a no-access page instead of faulting, so the watched pages there are released first.
+    pub fn kernel_copy(base: u64, len: u64, into: bool) {
+        if !on() || len == 0 {
+            return;
+        }
+        let (lo, hi) = (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
+        let parts: Vec<(u64, u64)> = RUNS.lock().iter().map(|&(a, n)| (a.max(lo), (a + n).min(hi))).filter(|r| r.0 < r.1).collect();
+        for (a, e) in parts {
+            note_wb_pages(&SEEN[if into { 3 } else { 0 }], a, e - a);
+            if !into {
+                GAPS[3].fetch_add((e - a) / PAGE, Ordering::Relaxed);
+                crate::hosted::disarm_if_armed(a, e - a);
+            }
+        }
+    }
+
+    /// Every TICK_MS (the fault thread): watched pages nobody touched that lost their
+    /// protection (an import, a file read, front end 2's arming) get it back.
+    pub fn tick() {
+        static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+        if !on() {
+            return;
+        }
+        {
+            let mut l = LAST.lock();
+            if l.is_some_and(|t| t.elapsed().as_millis() < TICK_MS) {
+                return;
+            }
+            *l = Some(std::time::Instant::now());
+        }
+        let _readers = crate::mem::guest_readers_recursive();
+        let _arming = super::super::resident::arm_guard();
+        let runs = RUNS.lock().clone();
+        if runs.is_empty() {
+            return;
+        }
+        let maps = || std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let held = ranges(&maps(), "---").0;
+        let seen: Vec<&[AtomicU64]> = SEEN.iter().map(wb_bits).collect();
+        let mut lost: Vec<(u64, u64)> = Vec::new();
+        let mut looked = 0;
+        for &(a, n) in &runs {
+            for p in (a..a + n).step_by(PAGE as usize) {
+                if seen[..4].iter().any(|b| has(b, p)) {
+                    continue;
+                }
+                looked += 1;
+                if inside(&held, p, p + PAGE).is_empty() {
+                    match lost.last_mut() {
+                        Some(l) if l.1 == p => l.1 = p + PAGE,
+                        _ => lost.push((p, p + PAGE)),
+                    }
+                }
+            }
+        }
+        GAPS[0].fetch_add(1, Ordering::Relaxed);
+        GAPS[1].fetch_add(looked, Ordering::Relaxed);
+        if lost.is_empty() {
+            return;
+        }
+        for &(a, e) in &lost {
+            GAPS[2].fetch_add((e - a) / PAGE, Ordering::Relaxed);
+            note_wb_pages(&SEEN[4], a, e - a);
+            crate::hosted::disarm_if_armed(a, e - a);
+        }
+        let rw = ranges(&maps(), "rw-").0;
+        for &(a, e) in &lost {
+            for (x, y) in inside(&rw, a, e) {
+                let _ = crate::hosted::arm_noaccess(x, y - x);
+            }
+        }
+    }
+
     pub fn fault(page: u64, write: bool, rip: u64) {
         if !on() {
             return;
         }
-        let (b, e) = crate::exception::host_image();
+        let (b, e) = image();
         let k = if write {
             3
         } else if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&rip) {
@@ -5682,7 +5782,7 @@ mod wbr {
         for &(a, n) in runs.iter() {
             let mut p = a;
             while p < a + n {
-                let c = class(has(seen[0], p), has(seen[1], p) || has(cp, p), has(seen[2], p), has(seen[3], p), !inside(&held, p, p + PAGE).is_empty());
+                let c = class(has(seen[0], p), has(seen[1], p) || has(cp, p), has(seen[2], p), has(seen[3], p), !has(seen[4], p) && !inside(&held, p, p + PAGE).is_empty());
                 by.entry((p - MIRROR_BASE) / BUCKET).or_default()[c] += 1;
                 p += PAGE;
             }
@@ -5715,8 +5815,12 @@ mod wbr {
             for (a, b, d, c) in spans.iter().take(16) {
                 out += &format!("      {:#x}+{:#x}: {:.3} M dwords a flip; pages {}\n", MIRROR_BASE + a * BUCKET, (b + 1 - a) * BUCKET, *d as f64 / flips / 1e6, (0..6).filter(|&i| c[i] > 0).map(|i| format!("{} {}", NAMES[i], c[i])).collect::<Vec<_>>().join(", "));
             }
-            for (rip, n) in code.iter().take(12) {
-                out += &format!("      {n} pages first read at {}\n", describe_code(*rip));
+            let g: Vec<u64> = GAPS.iter().map(|x| x.swap(0, Ordering::Relaxed)).collect();
+            out += &format!("      the watch was put back {} times: {:.1}% of the pages looked at had lost it; {} pages read by a kernel copy\n", g[0], 100.0 * g[2] as f64 / g[1].max(1) as f64, g[3]);
+            let (b, e) = image();
+            for (rip, n) in code.iter().take(16) {
+                let at = if (b..e).contains(rip) { format!("prism5+{:#x}", rip - b) } else { describe_code(*rip) };
+                out += &format!("      {n} pages first read at {at}\n");
             }
         }
         // The next watch.
@@ -5778,6 +5882,8 @@ mod wbr {
             assert_eq!(class(false, false, false, false, false), 5, "protection lost without a fault: unknown, not quiet");
             assert_eq!(class(false, true, false, true, true), 2, "a read counts even when armed again since");
             assert_eq!(class(true, true, true, true, false), 0);
+            let m = "500-600 r--p 0 00:00 0 /x/prism5\n600-900 r-xp 0 00:00 0 /x/prism5\n900-a00 rw-p 0 00:00 0 /x/lib.so\n";
+            assert_eq!((span_of(m, "/x/prism5"), span_of(m, "")), ((0x500, 0x900), (0, 0)));
         }
     }
 }
