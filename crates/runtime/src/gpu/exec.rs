@@ -393,8 +393,9 @@ pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
 /// `sync_block_textures`, NATIVEC 2026-12-22).
 static BLOCK_COPY_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
 /// Overwritten images reloaded in the command stream (`reload_on_gpu`), by image: (base, width,
-/// height, format) -> (reloads, guest bytes). In the status line beside `BLOCK_COPY_BY`.
-static GPU_RELOAD_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+/// height, format) -> (reloads, guest bytes, of them read from the mirror's video memory; the rest
+/// came through a host import, over the bus). In the status line beside `BLOCK_COPY_BY`.
+static GPU_RELOAD_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64, u64)>>> = Mutex::new(None);
 
 /// The status line's part for `BLOCK_COPY_BY`: the eight textures copied into most, by texels.
 fn block_copy_line() -> String {
@@ -414,7 +415,7 @@ fn gpu_reload_line() -> String {
     let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
     let mut v: Vec<_> = m.iter().collect();
     v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
-    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB){}", t >> 20, super::images::overwritten_by(*b))).collect();
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t, vram))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB, {} from video memory, {} from host memory){}{}", t >> 20, vram >> 20, (t - vram) >> 20, super::images::overwritten_by(*b), super::images::after_reload(*b))).collect();
     format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
 }
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
@@ -21668,6 +21669,7 @@ impl Exec {
             return false;
         }
         let mut from = Vec::with_capacity(list.len());
+        let mirror = super::resident::mirror_buffer().map(|(m, _)| m);
         let mut need = [0; 3];
         for r in &list {
             match self.fe2_place(r.base, r.size, false) {
@@ -21686,6 +21688,7 @@ impl Exec {
         if !(list.iter().any(|r| r.wants_write_back()) && self.fe2_marked && self.fe2_scatter()) {
             self.barrier();
         }
+        let from_bufs: Vec<(hal::Buffer, u64)> = list.iter().zip(&from).map(|(r, &(b, _))| (b, r.base)).collect();
         for (r, (buf, at)) in list.iter().zip(from) {
             match r.record(self.cmd(), buf, at, bufs) {
                 // The next dispatch binds its own pipeline and pushes all its descriptors: these
@@ -21711,6 +21714,9 @@ impl Exec {
                     let e = m.entry((k.base, k.width, k.height, k.format)).or_default();
                     e.0 += 1;
                     e.1 += r.size;
+                    if mirror.is_some_and(|mb| from_bufs.iter().any(|&(b, base)| b == mb && base == r.base)) {
+                        e.2 += r.size;
+                    }
                 }
             }
         }
@@ -29330,12 +29336,12 @@ mod block_copy_line_tests {
         {
             let mut g = GPU_RELOAD_BY.lock();
             let m = g.get_or_insert_with(HashMap::new);
-            m.insert((0x1000, 1920, 1080, hal::Format::R8G8B8A8_UNORM), (10, 10 << 20));
-            m.insert((0x2000, 3840, 2160, hal::Format::R16G16B16A16_SFLOAT), (2, 128 << 20));
+            m.insert((0x1000, 1920, 1080, hal::Format::R8G8B8A8_UNORM), (10, 10 << 20, 4 << 20));
+            m.insert((0x2000, 3840, 2160, hal::Format::R16G16B16A16_SFLOAT), (2, 128 << 20, 128 << 20));
         }
         let l = gpu_reload_line();
         assert!(l.find("0x2000").unwrap() < l.find("0x1000").unwrap(), "{l}");
-        assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
+        assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB, 4 from video memory, 6 from host memory)"), "{l}");
         *GPU_RELOAD_BY.lock() = None;
     }
 }

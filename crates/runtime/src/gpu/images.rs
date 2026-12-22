@@ -11491,6 +11491,9 @@ impl Images {
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
             if super::exec::profiling() {
+                AFTER_RELOAD.lock().get_or_insert_with(Default::default).entry(k.base).or_insert((true, [0; 3])).0 = true;
+            }
+            if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
                 let c = by.entry((k.base, k.width, k.height, format!("{:?}", k.format), site, self.marked_only.contains_key(k))).or_default();
@@ -12031,6 +12034,7 @@ impl Images {
             }
             key
         };
+        note_after_reload(k.base, 2);
         if traced_image(k.base) {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -13386,6 +13390,7 @@ impl Images {
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
         let place = place.or_else(|| if storage { None } else { self.twin_of(&key) });
+        note_after_reload(key.base, if storage { 0 } else { 1 });
         if traced_image(key.base) {
             trace_image_event(&key, format_args!("{} by shader {:#x} (level {}, {} levels, layers {}+{})", if storage { "stored to" } else { "sampled" }, BINDING_SHADER.with(|s| s.get()), t.base_level, levels, base_layer, layer_count));
         }
@@ -13841,6 +13846,27 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 /// The last write that marked each image overwritten, by base: the program bound then (stale for
 /// a command processor write) and the site that noted it (NATIVEC's GR reload census).
 static OVERWRITE_FROM: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, &'static std::panic::Location<'static>)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Images reloaded on the GPU (profiling), by base: (waiting for its first use since the last
+/// reload, its first uses after reloads [stored to, sampled, bound as a render target]). Whether
+/// the reload's bytes are read (sampled) or may be written over first (NATIVEC's lazy reload).
+static AFTER_RELOAD: parking_lot::Mutex<Option<std::collections::HashMap<u64, (bool, [u64; 3])>>> = parking_lot::Mutex::new(None);
+
+/// A use of the image at `base` (0 stored to, 1 sampled, 2 render target): counted if it is the
+/// first since its reload.
+fn note_after_reload(base: u64, kind: usize) {
+    let mut g = AFTER_RELOAD.lock();
+    if let Some(e) = g.as_mut().and_then(|m| m.get_mut(&base)).filter(|e| e.0) {
+        e.0 = false;
+        e.1[kind] += 1;
+    }
+}
+
+/// The first uses after reloads of the image at `base`, as " then stored to N, sampled N, drawn
+/// into N" (empty when none counted).
+pub(super) fn after_reload(base: u64) -> String {
+    AFTER_RELOAD.lock().as_ref().and_then(|m| m.get(&base)).map_or(String::new(), |(_, c)| format!("; first use after: stored to {}, sampled {}, drawn into {}", c[0], c[1], c[2]))
+}
 
 /// `OVERWRITE_FROM` for `base`, as "by <shader> at <file:line>" (empty when none).
 pub(super) fn overwritten_by(base: u64) -> String {
