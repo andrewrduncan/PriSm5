@@ -1789,6 +1789,39 @@ mod tests {
         assert_eq!(m.duration_us, 10_000_000);
     }
 
+    /// Run on the affected PCI 1002:1586 with DS_TEST_MP4 pointing at the
+    /// local 2955-frame opening. Compare the first 100 NV12 hashes against
+    /// a second run with DS_VIDEO_DECODE=software. No media is bundled.
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    #[ignore = "requires the 4K High Profile opening and a Strix Halo render node"]
+    fn strix_halo_opening_hashes() {
+        fn hash(bytes: &[u8]) -> u64 {
+            bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        }
+
+        let path = std::env::var("DS_TEST_MP4").expect("DS_TEST_MP4");
+        let m = parse(&std::fs::read(&path).unwrap()).unwrap();
+        let v = m.video.unwrap();
+        let avc = v.avc.clone().unwrap();
+        let (pitch, _, h, _) = super::Player::layout(&v);
+        assert_eq!((pitch, h, avc.samples.len()), (3840, 2160, 2955));
+        let stream = super::decode::Stream::start(
+            path.clone(), super::Data::Host(path.into()), avc, v.width, pitch, h,
+        );
+        for k in 0..100 {
+            let frame = stream.frame(k, std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(frame.len(), 3840 * 2160 * 3 / 2);
+            eprintln!("NV12 {k} {:016x}", hash(&frame));
+            if k == 60 {
+                // OpenH264 luma. The faulty VA output hashed to e444b28b80a4832f.
+                assert_eq!(hash(&frame[..3840 * 2160]), 0x1a70066c723d4ca8);
+            }
+        }
+    }
+
     /// `DS_TEST_MP4=<file.mp4> [DS_TEST_MP4_SHOT=<out.pgm>] cargo test ... decodes_a_file -- --ignored`:
     /// decodes a real H.264 file through the player's decoder thread, as fast as it goes, and
     /// reports the rate; the shot is frame 60's luma (a PGM picture).
