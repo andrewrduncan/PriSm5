@@ -746,9 +746,14 @@ impl App {
             }
             Screen::PreparingToPlay => {
                 // (Asked at the two minutes: Cross keeps preparing to the end, anything else plays now.)
+                // (The choice logged, R2 2026-12-22: why a start waited, or did not.)
                 if a == Action::Accept && self.prepare_asked.is_some() && !self.prepare_keep {
+                    eprintln!("preparing before play: at the two minutes the player chose Keep preparing");
                     self.prepare_keep = true;
                 } else if matches!(a, Action::Back | Action::Options | Action::Menu | Action::Accept) {
+                    if self.prepare_asked.is_some() && !self.prepare_keep {
+                        eprintln!("preparing before play: at the two minutes the player chose Play now");
+                    }
                     if let Some(p) = self.prepare.as_mut() {
                         p.job.stop(&p.paths);
                     }
@@ -1256,7 +1261,8 @@ impl App {
             // end as before. Kept on, a stuck compile is still ended by the runtime's own watchdog.)
             if p.job.started.elapsed() >= CAP && !self.prepare_keep {
                 let asked = *self.prepare_asked.get_or_insert_with(Instant::now);
-                if asked.elapsed() >= ASK_FOR {
+                if asked.elapsed() >= ASK_FOR && !p.job.stopping() {
+                    eprintln!("preparing before play: no answer at the two minutes in {} s; playing", ASK_FOR.as_secs());
                     p.job.stop(&p.paths);
                 }
             }

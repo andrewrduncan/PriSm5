@@ -1473,6 +1473,19 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
 
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
+/// The place of learned graphics recipe `i`'s pipeline in the last sessions' order of first use
+/// (`pipeuse::ahead_rank`), stored or not; None: none of them used it, or its key needs its
+/// stages' translations (a rectangle list).
+pub(crate) fn gfx_first_use(i: usize) -> Option<u32> {
+    let r = gfx_learned(|g| g.recipes.get(i).map(|(_, r)| r.clone()))?;
+    if r.state.rect {
+        return None;
+    }
+    let (vs, ps) = gfx_specs(&r, 0, 0)?;
+    let keys = (super::shaders::key_for_spec(r.vs, &vs), ps.map_or(0, |p| super::shaders::key_for_spec(r.ps, &p)));
+    super::exec::gfx_first_use(keys.0, keys.1, &r.state)
+}
+
 pub(crate) fn prepare_gfx(i: usize) -> bool {
     let before = GFX_DONE[3].load(Ordering::Relaxed);
     run_gfx(i, false);
