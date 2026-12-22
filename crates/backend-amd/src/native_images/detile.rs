@@ -213,7 +213,10 @@ mod tests {
     use crate::native_images::{GuestTexture, Gfx11Swizzle};
 
     fn plan(gfx: GfxLevel, format: u32, sw: u32, host: bool, layers: u32) -> LinearImagePlan {
-        let (w, h) = (513u32, 277u32);
+        sized_plan(gfx, format, sw, host, layers, 513, 277)
+    }
+
+    fn sized_plan(gfx: GfxLevel, format: u32, sw: u32, host: bool, layers: u32, w: u32, h: u32) -> LinearImagePlan {
         let words = [0x0400_0000, (format << 20) | ((w - 1) << 30),
             ((w - 1) >> 2) | ((h - 1) << 14), (if layers == 1 { 9 } else { 13 } << 28) | (sw << 20) | 0xfac, layers - 1, 0, 0, 0];
         LinearImagePlan::new_with(gfx, GuestTexture::decode(words), Some(4),
@@ -223,6 +226,59 @@ mod tests {
     fn cases() -> impl Iterator<Item = (u32, bool, u32)> {
         [(0, false), (9, false), (27, false), (27, true)].into_iter()
             .flat_map(|(sw, host)| [1, 3].map(|layers| (sw, host, layers)))
+    }
+
+    /// Paired conversions on resident buffers. Includes CPU table generation,
+    /// the private queue round trip, and seeding the write-back destination.
+    /// Excludes shadow lookup, VM admission, allocation and page publication.
+    #[test]
+    #[ignore = "quiet native GPU under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_layout_paired_transfers() {
+        use std::time::Instant;
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let gfx = dev.info.gfx.unwrap();
+        for reverse in [false, true] {
+            let mut converter = Converter::create(&dev, reverse).unwrap();
+            for (format, w, h) in [(56, 257, 129), (56, 513, 277), (14, 1920, 1080), (1, 3840, 2160)] {
+                let p = sized_plan(gfx, format, 27, false, 1, w, h);
+                let n = p.guest_range().end - p.guest_range().start;
+                let (input, output) = if reverse { (p.size(), n) } else { (n, p.size()) };
+                let src = GpuBuf::new(&dev, input, false, false).unwrap();
+                let dst = GpuBuf::new(&dev, output, false, false).unwrap();
+                let bytes: Vec<_> = (0..input).map(|i| (i ^ (i >> 8) ^ (i >> 19)) as u8).collect();
+                src.write(0, &bytes);
+                // SAFETY: the source stays resident and read-only throughout.
+                let source = unsafe { std::slice::from_raw_parts(src.cpu, input as usize) };
+                let seed = vec![0x59; output as usize];
+                let mut reference = seed.clone();
+                let mut actual = seed.clone();
+                let mut times = [Vec::new(), Vec::new()];
+                for lap in 0..3 {
+                    let repeats = 8;
+                    for gpu in [false, true] {
+                        let start = Instant::now();
+                        for _ in 0..repeats {
+                            if gpu {
+                                if reverse { dst.write(0, &seed); }
+                                let a = Axes::new(&p).unwrap();
+                                assert!(converter.run(gfx, &a, src.va, &dst, None).unwrap());
+                            } else if reverse {
+                                reference.copy_from_slice(&seed);
+                                p.copy_back(source, &mut reference).unwrap();
+                            } else {
+                                reference.fill(0);
+                                p.copy_into(source, &mut reference).unwrap();
+                            }
+                        }
+                        if lap != 0 { times[gpu as usize].push(start.elapsed().as_micros() / repeats); }
+                    }
+                    dst.read(0, &mut actual);
+                    assert_eq!(reference.iter().zip(&actual).position(|(x, y)| x != y), None);
+                }
+                eprintln!("native layout {gfx:?} reverse={reverse} format={format} {w}x{h} bytes={output} cpu_us={:?} gpu_us={:?}", times[0], times[1]);
+                assert!(dev.new_fault().is_none());
+            }
+        }
     }
 
     #[test]
