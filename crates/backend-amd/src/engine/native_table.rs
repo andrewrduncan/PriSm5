@@ -470,6 +470,36 @@ mod spans_tests {
     }
 
     #[test]
+    fn identical_image_encodes_on_first_publication_after_four_failed_write_backs() {
+        use super::super::{Retries, RetryKey};
+        use rdna::reenc::{ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let launch = ComputeLaunch { code_base: 0x10000, rsrc1: 0x402c00c7, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11 };
+        let plan = ComputePlan::new(&words, launch).unwrap();
+        let (image, sampler) = plan.resources().inst_res[&0];
+        let mut images = vec![None; plan.resources().resources.len()];
+        let mut samplers = vec![None; images.len()];
+        let view = [0x4000, (56 << 20) | 0x70, 0, 9 << 28, 0, 0, 0, 0];
+        let base = reenc::tsharp_base(&view);
+        let end = base + 4096;
+        images[image] = Some(view);
+        samplers[sampler.unwrap()] = Some([0; 4]);
+        let mut retries = Retries::default();
+        let key = RetryKey(1, view.to_vec());
+        reenc::mark_shadowed(base, end);
+        for available in [false, false, false, false, true] {
+            assert!(retries.worth_a_flush(&key));
+            let published = publish_layout(base..end, available, None);
+            let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots {
+                images: &images, samplers: &samplers, ..Default::default()
+            }));
+            retries.note(key.clone(), published, prepared.is_ok(), plan.impossible_image_layout(&images));
+            assert_eq!(prepared.is_ok(), available, "first publication must permit encoding");
+        }
+        assert!(!reenc::shadowed(base));
+    }
+
+    #[test]
     fn unmapped_shadow_keeps_ownership_and_guest_layout_until_retry() {
         let base = 0x7000_0030_0000;
         let end = base + 4096;
