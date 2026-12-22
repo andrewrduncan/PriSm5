@@ -30,6 +30,15 @@ struct RgLeaf {
     pages: [std::sync::atomic::AtomicU32; RG_LEAF_GRANULES],
 }
 
+impl RgLeaf {
+    /// Usable granules from granule `i` on, within its word of the map.
+    #[inline]
+    fn run(&self, i: usize) -> u64 {
+        let ok = self.ok[i / 64].load(std::sync::atomic::Ordering::Acquire) >> (i % 64);
+        u64::from(ok.trailing_ones())
+    }
+}
+
 /// `RgLeaf::pages`: the bits are the table's.
 pub const RG_PAGES_VALID: u32 = 1 << 16;
 
@@ -83,7 +92,8 @@ pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+        let n = leaf.run(i);
+        if n == 0 {
             if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
                 return Some(false);
             }
@@ -103,7 +113,7 @@ pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
                 return None;
             }
         }
-        g += 1;
+        g += n.max(1);
     }
     Some(true)
 }
@@ -222,13 +232,14 @@ pub fn rg_readable(a: u64, len: u64, checked: impl FnOnce(u64, u64, u64, bool) -
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+        let n = leaf.run(i);
+        if n == 0 {
             if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
                 return checked(a, len, end, false);
             }
             mixed = true;
         }
-        g += 1;
+        g += n.max(1);
     }
     if mixed {
         None
@@ -262,8 +273,11 @@ pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b != 0 {
-            a = ge;
+        // (The usable granules of the word at once: a pool of 128 MiB is 2,048 granules, asked
+        // for at each of its placements.)
+        let n = leaf.run(i);
+        if n != 0 {
+            a = ((g + n) << RG_SHIFT).min(end);
             continue;
         }
         if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
@@ -304,7 +318,7 @@ pub fn readable_granules(a: u64) -> u64 {
     let i = (g % RG_LEAF_GRANULES as u64) as usize;
     let leaf = RG.get((g / RG_LEAF_GRANULES as u64) as usize).map_or(std::ptr::null_mut(), |l| l.load(Ordering::Acquire));
     // (Granules readable from this one on, within its word.)
-    if leaf.is_null() { 0 } else { (!(unsafe { &*leaf }.ok[i / 64].load(Ordering::Acquire) >> (i % 64))).trailing_zeros().min(64 - (i % 64) as u32) as u64 }
+    if leaf.is_null() { 0 } else { unsafe { &*leaf }.run(i) }
 }
 
 /// The readability map's granules over [start, end) made again from the
@@ -373,5 +387,102 @@ pub fn update(table: &crate::guestmem::MappingTable, start: u64, end: u64) {
         }
         rg_set_range(g, g + 1, false, any_ok);
         g += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The three walks, a granule (and a page of a mixed one) at a time.
+    fn plain(from: u64, end: u64, page: impl Fn(u64) -> Option<bool>) -> (Option<u64>, Option<bool>) {
+        let mut a = from;
+        while a < end {
+            match page(a) {
+                Some(true) => a = ((a >> 12) + 1) << 12,
+                Some(false) => return (Some(a), Some(false)),
+                None => return (None, None),
+            }
+        }
+        (Some(end), Some(true))
+    }
+
+    /// Runs of usable granules taken a word at a time end where they do granule by granule:
+    /// across words and leaves, at holes, at mixed granules and at one being changed.
+    #[test]
+    fn runs_of_granules_end_where_single_ones_do() {
+        // (Granules far from what other tests map; the last leaf's end lies inside.)
+        let g0 = (0x7e0_0000_0000u64 >> RG_SHIFT) + RG_LEAF_GRANULES as u64 - 200;
+        #[derive(Clone, Copy, PartialEq)]
+        enum G { Ok, Hole, Mixed(u32), Changing }
+        let mut map = vec![G::Ok; 400];
+        for (at, g) in [(0, G::Hole), (70, G::Mixed(0xFFFF)), (135, G::Mixed(0x00FF)), (136, G::Mixed(0xFF00)), (264, G::Changing), (330, G::Hole), (399, G::Hole)] {
+            map[at] = g;
+        }
+        for (i, g) in map.iter().enumerate() {
+            let at = g0 + i as u64;
+            if let G::Mixed(bits) = g {
+                rg_set_pages(at, RG_PAGES_VALID | bits);
+            }
+            rg_set_range(at, at + 1, *g == G::Ok, matches!(g, G::Mixed(_) | G::Changing));
+        }
+        let page = |a: u64| match map[((a >> RG_SHIFT) - g0) as usize] {
+            G::Ok => Some(true),
+            G::Hole => Some(false),
+            G::Mixed(bits) => Some(bits >> ((a >> 12) & 15) & 1 != 0),
+            G::Changing => None,
+        };
+        let edges: Vec<u64> = (0..map.len() as u64).step_by(7).chain([1, 63, 64, 65, 69, 70, 71, 134, 135, 136, 137, 199, 200, 201, 263, 264, 265, 329, 330, 331, 398]).collect();
+        for &x in &edges {
+            for &y in &edges {
+                for (o, e) in [(0, 0), (0x1010, 0x8000), (0x8000, 0x7FF0)] {
+                    let (from, end) = (((g0 + x) << RG_SHIFT) + o, ((g0 + y) << RG_SHIFT) + e);
+                    if from >= end {
+                        continue;
+                    }
+                    let (stop, all) = plain(from, end, page);
+                    assert_eq!(rg_readable_end(from, end), stop, "the end of {x}+{o:#x}..{y}+{e:#x}");
+                    assert_eq!(rg_page_readable(from, end - from), all, "pages of {x}+{o:#x}..{y}+{e:#x}");
+                    // (Whole granules only: the first hole decides, a mixed one before it leaves it open.)
+                    let gs = &map[x as usize..=(((end - 1) >> RG_SHIFT) - g0) as usize];
+                    let want = if gs.contains(&G::Hole) { Some(false) } else if gs.iter().all(|&g| g == G::Ok) { Some(true) } else { None };
+                    assert_eq!(rg_readable(from, end - from, |_, _, _, b| Some(b)), want, "granules of {x}+{o:#x}..{y}+{e:#x}");
+                }
+            }
+        }
+        rg_set_range(g0, g0 + map.len() as u64, false, false);
+    }
+
+    /// The walk's cost over a 128 MiB pool (`cargo test --release -- --ignored --nocapture pool_walk`).
+    #[test]
+    #[ignore]
+    fn pool_walk_cost() {
+        let g0 = 0x7d0_0000_0000u64 >> RG_SHIFT;
+        rg_set_range(g0, g0 + 2048, true, false);
+        let (a, e) = (g0 << RG_SHIFT, (g0 + 2048) << RG_SHIFT);
+        let t = std::time::Instant::now();
+        for _ in 0..100_000 {
+            assert_eq!(rg_readable_end(std::hint::black_box(a), e), Some(e));
+        }
+        let words = t.elapsed().as_nanos() as f64 / 1e5;
+        // (A granule at a time, as until 2026-12-22.)
+        let single = |from: u64, end: u64| {
+            let mut g = from >> RG_SHIFT;
+            while g < end >> RG_SHIFT {
+                let leaf = unsafe { &*RG[(g / RG_LEAF_GRANULES as u64) as usize].load(std::sync::atomic::Ordering::Acquire) };
+                let i = (g % RG_LEAF_GRANULES as u64) as usize;
+                if leaf.ok[i / 64].load(std::sync::atomic::Ordering::Acquire) & 1 << (i % 64) == 0 {
+                    break;
+                }
+                g += 1;
+            }
+            g << RG_SHIFT
+        };
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert_eq!(single(std::hint::black_box(a), e), e);
+        }
+        println!("a walk of 128 MiB: {words:.1} ns, a granule at a time {:.1} ns", t.elapsed().as_nanos() as f64 / 1e4);
+        rg_set_range(g0, g0 + 2048, false, false);
     }
 }
