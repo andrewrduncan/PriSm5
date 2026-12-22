@@ -580,7 +580,42 @@ impl NativeImage {
         // SAFETY: the mapping covers the plan's size; the GPU is done with the BO (the caller's
         // retirement), and only this copy reads it now.
         let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
+        self.trace_movie_plane(host);
         self.plan.copy_back(host, guest).map_err(str::to_owned)
+    }
+
+    fn trace_movie_plane(&self, bytes: &[u8]) {
+        use std::sync::{OnceLock, atomic::{AtomicU32, Ordering}};
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        if !*ENABLED.get_or_init(|| std::env::var("DS_NATIVE_MOVIE_PLANE_STATS").as_deref() == Ok("1")) {
+            return;
+        }
+        let h = self.plan.host;
+        let channels = match (h.format, h.width, h.height) {
+            (HostImageFormat::R8Unorm, 3840, 2160) => 1,
+            (HostImageFormat::Rg8Unorm, 1920, 1080) => 2,
+            _ => return,
+        };
+        if self.plan.layers != 1 || self.plan.layout.mips.len() != 1 || COUNT.fetch_add(1, Ordering::Relaxed) >= 32 {
+            return;
+        }
+        let (mut min, mut max, mut sums) = ([255u8; 2], [0u8; 2], [0u32; 2]);
+        for y in 0..16 {
+            let row = (y * (h.height - 1) / 15) as usize * h.row_pitch as usize;
+            for x in 0..16 {
+                let pixel = row + (x * (h.width - 1) / 15) as usize * channels;
+                for channel in 0..channels {
+                    let v = bytes[pixel + channel];
+                    min[channel] = min[channel].min(v);
+                    max[channel] = max[channel].max(v);
+                    sums[channel] += u32::from(v);
+                }
+            }
+        }
+        eprintln!("native completed movie plane {:#x} host {:#x} {}x{}: sample min {:?} max {:?} sum {:?}",
+            self.guest_range().start, self.buffer.va, h.width, h.height,
+            &min[..channels], &max[..channels], &sums[..channels]);
     }
 
     pub fn guest_range(&self) -> Range<u64> {

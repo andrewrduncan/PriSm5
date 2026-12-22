@@ -20,6 +20,7 @@ use rdna::reenc::{GraphicsLaunch, GraphicsPlan, GraphicsStage};
 pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
+    movie_uv: OnceLock<Result<Stage, String>>,
     gfx12_colours: Mutex<HashMap<Gfx12ColourKey, Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
@@ -652,7 +653,35 @@ impl NativeBackend {
         });
         let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
         let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
-        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?;
+        static PROBE_MOVIE_UV: OnceLock<bool> = OnceLock::new();
+        let probe_movie_uv = *PROBE_MOVIE_UV.get_or_init(|| std::env::var("DS_NATIVE_GFX12_MOVIE_UV").as_deref() == Ok("1"))
+            && (u64::from(sh(PS.0)) << 8 | u64::from(sh(PS.0 + 1) & 255) << 40) == 0x308a26c00
+            && count == 4 && exports == 4 && [read(0x286cc), read(0x286d0)] == [2; 2];
+        let param_exports = es.ring.map_or(0, |ring| ring.param_exports);
+        let ps = if probe_movie_uv {
+            self.graphics.movie_uv.get_or_init(|| {
+                eprintln!("gfx1201 movie UV probe: guest PS 0x308a26c00, NUM_INTERP {}, INPUT_CNTL_0 {:#x}, ES parameter exports {param_exports}",
+                    read(0x286d8) & 63, read(0x28644));
+                // Preserve the movie draw's ES, raster state, colour backing
+                // and successor draws. Only replace the movie PS with a UV export.
+                let listing = "
+v_interp_p1_f32_e32 v2, v0, attr0.x
+v_interp_p1_f32_e32 v3, v0, attr0.y
+v_interp_p2_f32_e32 v2, v1, attr0.x
+v_interp_p2_f32_e32 v3, v1, attr0.y
+v_cvt_pkrtz_f16_f32_e32 v2, v2, v3
+v_mov_b32_e32 v3, 0x3c000000
+exp mrt0 v2, v2, v3, v3 done compr vm
+s_endpgm
+";
+                let program = self.bridge.lift_graphics(self.gfx, 64, aco::GraphicsStage::Pixel, listing, 0)?;
+                let placed = self.place(&program, Access::default())?;
+                Ok(Stage { va: placed.va, vgprs: program.vgprs, bytes: (program.code.len() * 4) as u32,
+                    ring: None, table: None })
+            }).clone()?
+        } else {
+            self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?.1
+        };
         if let (Some(reads), Some(writes)) = (&spans.reads, &spans.writes) {
             if writes.iter().any(|&(va, bytes)| reads.iter().any(|&(start, len)| {
                 start < va.saturating_add(bytes) && va < start.saturating_add(len)
@@ -661,7 +690,7 @@ impl NativeBackend {
             }
         }
         let ps_rsrc2 = sh(PS.1 + 1);
-        let ps_count = gfx12_state::ps_user_sgprs(ps_rsrc2);
+        let ps_count = if probe_movie_uv { 0 } else { gfx12_state::ps_user_sgprs(ps_rsrc2) };
         if ps.ring.is_some() || ps_count > 32 {
             return Err("GFX12 draw has no executable pixel user-data ABI".into());
         }
@@ -693,7 +722,7 @@ impl NativeBackend {
         }
         let bindings = gfx12_state::BringupBindings {
             colours, target_mask, shader_mask, exports, instances, index, indirect,
-            param_exports: es.ring.map_or(0, |ring| ring.param_exports),
+            param_exports,
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         for reason in unbound_colours {
