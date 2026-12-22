@@ -20,7 +20,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(nact, kill, merge, []))?;
         e(tr.b.begin_block(Some(kill)))?;
-        ok(tr.b.kill())?;
+        if crate::translate::pops_ordered(tr) {
+            // In an ordered critical section (`pops_ordered`) the fragment must reach the section's
+            // end at the return: it is demoted (its outputs and stores dropped) and runs on, not
+            // killed. (rspirv's demote ends its block; the instruction does not, so it goes in raw.)
+            tr.b.extension("SPV_EXT_demote_to_helper_invocation");
+            tr.b.capability(spirv::Capability::DemoteToHelperInvocation);
+            let demote = rspirv::dr::Instruction::new(spirv::Op::DemoteToHelperInvocation, None, None, vec![]);
+            ok(tr.b.insert_into_block(rspirv::dr::InsertPoint::End, demote))?;
+            ok(tr.b.branch(merge))?;
+        } else {
+            ok(tr.b.kill())?;
+        }
         e(tr.b.begin_block(Some(merge)))?;
     }
     match tgt {
