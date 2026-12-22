@@ -2123,8 +2123,36 @@ impl<'a> Lifter<'a> {
             }
             M::Cmpxchg16b => unsupported(i, "cmpxchg16b"),
             M::Bts | M::Btr | M::Btc => {
+                let op = match i.mnemonic() {
+                    M::Bts => AtomicOp::Set,
+                    M::Btr => AtomicOp::Clr,
+                    _ => AtomicOp::Eor,
+                };
                 if i.op_kind(1) != OpKind::Immediate8 {
-                    return unsupported(i, "locked bt with a register index");
+                    // A register index: signed, it selects the operand-sized unit at
+                    // addr + (index >> log2 bits) * bytes, and the bit index & (bits - 1) there.
+                    let x = self.read(i, 1, None, T3)?;
+                    if bits == 32 {
+                        self.a.sxtw(T3, x);
+                    } else if bits == 16 {
+                        self.a.sbfx(true, T3, x, 0, 16);
+                    } else if x != T3 {
+                        self.a.mov(true, T3, x);
+                    }
+                    let lg = bits.trailing_zeros();
+                    self.a.asr_imm(true, T4, T3, lg);
+                    self.a.lsl_imm(true, T4, T4, lg - 3);
+                    self.a.add(true, T4, addr, T4);
+                    self.a.and_imm(true, T3, T3, (bits - 1) as u64);
+                    self.a.mov_imm(true, T1, 1);
+                    self.a.lslv(true, T1, T1, T3);
+                    self.a.ldopal(op, size, T1, T2, T4);
+                    if self.live(flag::CF) {
+                        self.a.lsrv(true, T2, T2, T3);
+                        self.a.and_imm(true, T2, T2, 1);
+                        self.set_cf_from(T2);
+                    }
+                    return Ok(());
                 }
                 let n = i.immediate(1) as u32 & (bits - 1);
                 self.a.mov_imm(true, T1, 1u64 << n);
