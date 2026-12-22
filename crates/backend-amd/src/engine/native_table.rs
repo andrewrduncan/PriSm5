@@ -29,8 +29,6 @@ pub(super) enum Keep {
 thread_local! {
     /// The keeps of the list being translated on this thread (`translate` to `try_submit`).
     pub(super) static PENDING: RefCell<Vec<Keep>> = const { RefCell::new(Vec::new()) };
-    /// The guest ranges the list being submitted on this thread writes (`table_before_writes`).
-    static WRITES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `checked` of a shadow whose guest bytes a known GPU write changes: checked again at its
@@ -100,6 +98,27 @@ pub(crate) fn reuse_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WATCH").as_deref() == Ok("1"))
 }
 
+// Unlike the original full watch experiment, only replace work that is
+// already due. Leave the normal age check, submit path and phase choice alone.
+fn periodic_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_RECHECK_WATCH").as_deref() == Ok("1"))
+}
+
+pub(super) fn track_writers() -> bool { periodic_watch() || reuse_enabled() }
+
+fn periodic_candidate(written: bool, seen: bool, len: u64) -> bool {
+    !written && !seen && len >= 1 << 20
+}
+
+#[test]
+fn periodic_watch_excludes_small_and_previously_written_shadows() {
+    assert!(periodic_candidate(false, false, 1 << 20));
+    assert!(!periodic_candidate(false, true, 60 << 20));
+    assert!(!periodic_candidate(true, false, 60 << 20));
+    assert!(!periodic_candidate(false, false, (1 << 20) - 1));
+}
+
 #[derive(Default)]
 struct WriteNotes(Vec<(u64, u64)>);
 
@@ -149,6 +168,10 @@ fn hot_ranges_require_every_page() {
 }
 
 impl ShadowWatch {
+    fn baseline(prior: Option<&Self>, partial: bool, generation: u64) -> u64 {
+        if partial { prior.expect("partial refresh needs an armed baseline").hashed } else { generation }
+    }
+
     fn share(&self, range: &std::ops::Range<u64>, backing: Option<u64>, generation: u64, mode: Option<u32>, view: u64) -> bool {
         self.view_epoch == view && backing.is_some_and(|id| self.valid(range, id, generation, mode))
     }
@@ -175,6 +198,46 @@ fn shadow_watch_expires_on_remap_extent_change_or_full_refresh() {
     assert!(!w.valid(&w.range, 1, 35, Some(27)));
 }
 
+/// CPU dirty bits cannot observe GPU stores. Drop every old token at the
+/// first unbounded store and forbid *arming* until its last ticket retires.
+/// A submission between snapshot and publication also vetoes that result.
+#[derive(Default)]
+struct WatchFence {
+    serial: u64,
+    submitting: usize,
+    unknown: sync::TicketSet,
+    failed: bool,
+}
+
+impl WatchFence {
+    fn begin(&mut self) {
+        self.serial += 1;
+        self.submitting += 1;
+    }
+
+    fn publish(&mut self, ticket: Option<sync::Ticket>, unbounded: bool) {
+        self.submitting -= 1;
+        match ticket {
+            Some(t) if unbounded => self.unknown.add(t),
+            Some(_) => {}
+            None => self.failed = true,
+        }
+    }
+
+    fn snapshot(&mut self, completed: impl FnOnce() -> sync::TicketSet) -> Option<u64> {
+        if self.failed || self.submitting != 0 { return None; }
+        if !self.unknown.is_empty() {
+            if !self.unknown.done_by(&completed()) { return None; }
+            self.unknown = sync::TicketSet::EMPTY;
+        }
+        Some(self.serial)
+    }
+
+    fn current(&self, snapshot: Option<u64>) -> bool {
+        snapshot == Some(self.serial) && self.submitting == 0 && !self.failed && self.unknown.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TableState {
     programs: HashMap<(u64, u64), Result<Arc<HostComputeProgram>, String>>,
@@ -182,6 +245,7 @@ pub(super) struct TableState {
     /// was last checked in (checked again once per flip).
     images: HashMap<[u32; 8], (Arc<NativeImage>, Option<u64>, u64)>,
     notes: WriteNotes,
+    fence: WatchFence,
     watches: HashMap<[u32; 8], ShadowWatch>,
     /// Tables by their exact words (a flip's dispatches repeat them).
     tables: HashMap<Vec<[u32; 8]>, Arc<GpuBuf>>,
@@ -208,6 +272,172 @@ pub(super) struct TableState {
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
 pub(super) const GUEST_PIPES_LOG2: u32 = 4;
+
+/// Owns precisely one submission's intervals and its fence reservation.
+/// Dropping before publication cancels only this reservation. A queue error
+/// after possible publication is finished explicitly with a missing ticket.
+pub(super) struct WatchSubmission<'a> {
+    reservation: Option<&'a Mutex<TableState>>,
+    writes: Vec<(u64, u64)>,
+    unbounded: bool,
+}
+
+impl<'a> WatchSubmission<'a> {
+    fn new(writes: &[(u64, u64)], unbounded: bool) -> Self {
+        let writes = writes.iter().filter(|w| w.1 != 0)
+            .map(|&(va, n)| (va, va.saturating_add(n))).collect();
+        Self { reservation: None, writes, unbounded }
+    }
+
+    fn reserve(&mut self, table: &'a Mutex<TableState>, state: &mut TableState) {
+        state.begin_watch_write(&self.writes, self.unbounded);
+        self.reservation = Some(table);
+    }
+
+    fn finish(mut self, state: &mut TableState, ticket: Option<sync::Ticket>) {
+        if self.reservation.take().is_some() {
+            state.fence.publish(ticket, self.unbounded);
+        }
+        if let Some(ticket) = ticket {
+            state.writers.extend(self.writes.drain(..).map(|(a, b)| (a, b, ticket)));
+        }
+    }
+}
+
+impl Drop for WatchSubmission<'_> {
+    fn drop(&mut self) {
+        if let Some(table) = self.reservation.take() {
+            let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+            t.fence.submitting -= 1;
+            // Unwinding from inside queue submission has no publication proof.
+            if std::thread::panicking() { t.fence.failed = true; }
+        }
+    }
+}
+
+#[test]
+fn declined_composite_write_cancels_only_its_own_reservation() {
+    let table = Mutex::new(TableState::default());
+    let reserve = || {
+        let mut s = WatchSubmission::new(&[(0x1000, 4)], true);
+        s.reserve(&table, &mut table.lock().unwrap());
+        s
+    };
+    let decline = || -> Result<(), &'static str> {
+        let _submission = reserve();
+        // The outer error of submit_after_access guarantees no publication.
+        Err("incomplete Composite access")?
+    };
+    let snapshot = || table.lock().unwrap().fence.snapshot(|| sync::TicketSet::EMPTY);
+    let before = snapshot().unwrap();
+    assert!(decline().is_err());
+    assert!(snapshot().is_some_and(|serial| serial > before));
+    assert!(table.lock().unwrap().writers.is_empty());
+    let active = reserve();
+    assert!(decline().is_err());
+    assert!(snapshot().is_none());
+    drop(active);
+    assert!(snapshot().is_some());
+    // An inner error could have published a prefix. It must not cancel.
+    let ambiguous = reserve();
+    ambiguous.finish(&mut table.lock().unwrap(), None);
+    assert_eq!(table.lock().unwrap().fence.submitting, 0);
+    assert!(snapshot().is_none());
+}
+
+impl TableState {
+    fn begin_watch_write(&mut self, writes: &[(u64, u64)], unbounded: bool) {
+        self.fence.begin();
+        self.watches.retain(|_, w| !unbounded &&
+            !writes.iter().any(|&(a,b)| w.range.start < b && a < w.range.end));
+    }
+}
+
+#[test]
+fn mixed_gpu_writer_and_repeated_cpu_slice_updates_require_a_new_baseline() {
+    use crate::device::GfxLevel;
+    let words = [0x3092600, 0xc160_0000, 0x0005c00b, 0xd092_1204, 1, 0x00700020, 0, 0];
+    let plan = LinearImagePlan::new(GfxLevel::Gfx11_5, GuestTexture::decode(words), None).unwrap();
+    let range = plan.guest_range();
+    let mut guest = vec![0; (range.end - range.start) as usize];
+    let mut cached = vec![0; plan.size() as usize];
+    let mut expected = cached.clone();
+    let half = guest.len() / 2;
+    assert_eq!(half % 4096, 0);
+    plan.copy_into(&guest, &mut cached).unwrap();
+    let watch = ShadowWatch { range: range.clone(), epoch: 1, token: 1, hashed: 0,
+        source_mode: None, view_epoch: 0, hot: 0 };
+    let mut t = TableState::default();
+    t.watches.insert(words, watch.clone());
+    let mut other = watch.clone();
+    other.range = range.end..range.end + 4096;
+    t.watches.insert([0; 8], other);
+    let before = t.fence.snapshot(|| sync::TicketSet::EMPTY);
+    let raw_store = (range.start, half as u64);
+    let mut list = ShaderWrites::default();
+    let raw = Access { reads: Some(vec![]), writes: Some(vec![raw_store]) };
+    list.note(Some(&[raw_store]), &raw, 0);
+    list.note(None, &Access::default(), 0);
+    let after = (range.end + 4096, 4);
+    let shadow = (range.end + 8192, 4096);
+    list.note(Some(&[after, shadow]), &Access::default(), 1);
+    assert!(list.known.contains(&shadow));
+    let mut access = raw;
+    access.add(&Access::default());
+    assert!(access.writes.is_none());
+    assert!(list.unbounded);
+    let writes = list.texture_ranges(&access);
+    assert_eq!(writes, [raw_store, after]);
+    let intervals: Vec<_> = writes.iter().map(|&(a,n)| (a, a+n)).collect();
+    t.begin_watch_write(&intervals, list.unbounded);
+    assert!(t.watches.is_empty(), "unknown also invalidates the disjoint view");
+    assert!(!t.fence.current(before));
+    assert_eq!(t.fence.snapshot(|| sync::TicketSet::EMPTY), None);
+    let ticket = sync::Ticket { queue: sync::QueueId(0), seq: 7 };
+    t.fence.publish(Some(ticket), true);
+    assert_eq!(t.fence.snapshot(|| sync::TicketSet::EMPTY), None);
+    // The GPU changes A without any CPU mark. Only B ever appears dirty.
+    guest[..half].fill(9);
+    let mut done = sync::TicketSet::EMPTY;
+    done.add(ticket);
+    let fresh = t.fence.snapshot(|| done);
+    assert!(t.fence.current(fresh));
+    assert!(!t.fence.current(before));
+    let pages: Vec<_> = (range.start + half as u64..range.end).step_by(4096).collect();
+    let mut full = Vec::new();
+    for generation in (4..=44).step_by(4) {
+        guest[half..].fill(generation as u8);
+        let prior = t.watches.remove(&words).filter(|w| w.valid(&range, 1, generation, None));
+        let partial = prior.is_some();
+        if partial {
+            assert!(plan.refresh_slices(&guest, &mut cached, &pages).unwrap());
+        } else {
+            full.push(generation);
+            plan.copy_into(&guest, &mut cached).unwrap();
+        }
+        plan.copy_into(&guest, &mut expected).unwrap();
+        assert_eq!(cached, expected, "stale A at flip {generation}");
+        let hashed = ShadowWatch::baseline(prior.as_ref(), partial, generation);
+        t.watches.insert(words, ShadowWatch { hashed, ..watch.clone() });
+    }
+    assert_eq!(full, [4, 36], "partial refresh cannot extend A's deadline");
+}
+
+#[test]
+fn an_unbounded_list_must_finish_on_every_lane_before_arming() {
+    let mut f = WatchFence::default();
+    let mut done = sync::TicketSet::EMPTY;
+    let a = sync::Ticket { queue: sync::QueueId(0), seq: 1 };
+    let b = sync::Ticket { queue: sync::QueueId(1), seq: 2 };
+    for t in [a,b] { f.begin(); f.publish(Some(t), true); }
+    done.add(b);
+    assert_eq!(f.snapshot(|| done), None);
+    done.add(a);
+    assert!(f.snapshot(|| done).is_some());
+    f.begin();
+    f.publish(None, true);
+    assert_eq!(f.snapshot(|| done), None);
+}
 
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
@@ -827,7 +1057,7 @@ impl NativeBackend {
 
     /// Dispatch `index` through the host image table, or why it cannot, with what it reads and
     /// writes in guest memory (written images count as their guest ranges: a shadow goes back).
-    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>), String> {
+    pub(super) fn table_dispatch(&self, list: &WorkList, index: usize, before: &Option<Vec<(u64, u64)>>, inputs: Option<DispatchInputs>) -> Result<(Item, super::Access, Option<Vec<(u64, u64)>>, usize), String> {
         if crate::watchdog::diag_off("cs-table") {
             return Err("refused by DS_NATIVE_DIAG_OFF".into());
         }
@@ -976,6 +1206,9 @@ impl NativeBackend {
                 Keep::Image(image, true) => Some((image.guest_range().start, image.guest_range().end - image.guest_range().start)),
                 _ => None,
             }).collect()));
+        let shadow_count = if resources.iter().any(|r| r.kind == ResKind::Image && (r.written || r.atomic)) {
+            shadows.as_ref().map_or(0, Vec::len)
+        } else { 0 };
         let writes = super::launch_writes(resources, info.stray_writes, &info.bounded_buffers, &info.indexed_buffers, &d.user, code_base, shadows,
             &mut |va| self.settled_word(va, before));
         if let Some(args) = args {
@@ -984,7 +1217,7 @@ impl NativeBackend {
         Ok((match args {
             None => Item::Dispatch(d),
             Some(args) => Item::DispatchIndirect { d, args },
-        }, access, writes))
+        }, access, writes, shadow_count))
     }
 
 /// A host image table for `views` (slot, guest T#, written) in `slots` slots: its address,
@@ -1370,14 +1603,14 @@ impl NativeBackend {
     /// back yet (never when `settled`).
     fn shadow_checked(&self, words: [u32; 8], written: bool, settled: bool) -> Result<Option<Arc<NativeImage>>, String> {
         let t_lookup = Instant::now();
-        let (generation, known, pool) = {
+        let (generation, known, pool, serial) = {
             let mut t = self.table.lock().unwrap();
             super::time("shadow: lock wait", t_lookup.elapsed());
             let generation = t.generation;
             let known = match t.images.get(&words) {
                 // (Rechecked every 4 flips: a later change shows up to 4 flips late.)
                 // (A shadow about to be written for the first time needs its guest pages seen.)
-                Some((image, _, checked)) if (!written || image.pages_seen()) && {
+                Some((image, _, checked)) if !reuse_enabled() && (!written || image.pages_seen()) && {
                     static SPREAD: OnceLock<bool> = OnceLock::new();
                     let spread = *SPREAD.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_SPREAD").as_deref() != Ok("0"));
                     let phase = (spread && !written && !image.pages_seen()).then(|| shadow_phase(words[0]));
@@ -1388,7 +1621,10 @@ impl NativeBackend {
             };
             let dev = self.dev.clone();
             let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
-            (generation, known, pool)
+            let serial = if reuse_enabled() || (periodic_watch() && !written) {
+                t.fence.snapshot(|| self.queues.completed())
+            } else { None };
+            (generation, known, pool, serial)
         };
         // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
         // conversion strips COMPRESSION_EN), so the guest's compression flags and metadata
@@ -1436,7 +1672,7 @@ impl NativeBackend {
         })?;
         let range = plan.guest_range();
         // (Submitted work that writes these bytes finishes first: the upload reads its result.)
-        self.table_wait_writers(range.start, range.end);
+        let serial = if self.table_wait_writers(range.start, range.end) { serial } else { None };
         // (So do earlier lists still writing another view's shadow of them: GTASPEED/WCODEX
         // 01:47, a decoder's UINT plane read as UNORM. Then that shadow is dirty, below.)
         self.table_wait_shadow_writers(range.start, range.end, known.as_ref().map(|(image, _)| image));
@@ -1495,14 +1731,23 @@ impl NativeBackend {
         // Serialize only the slow refresh, after all producer waits. Never
         // hold the table lock while waiting for a concurrent refresher.
         let view_epoch = VIEW_EPOCH.load(Ordering::Acquire);
-        let _refresh = reuse_enabled().then(|| REFRESH[((range.start >> 16) & 63) as usize].lock().unwrap());
         let len = range.end - range.start;
-        let backing = if len >= 4096 && reuse_enabled() {
+        let periodic = periodic_watch() && periodic_candidate(written,
+            known.as_ref().is_some_and(|(image, _)| image.pages_seen()), len);
+        let watching = reuse_enabled() || periodic;
+        let _refresh = watching.then(|| REFRESH[((range.start >> 16) & 63) as usize].lock().unwrap());
+        let epoch = MAP_EPOCH.load(Ordering::Acquire);
+        let backing = if watching && len >= 4096 && serial.is_some() {
             self.queues.vm().shadow_generation(range.start, len)
         } else { None };
-        if backing.is_some() {
+        if periodic && backing.is_none() {
+            super::time(if serial.is_none() { "shadow: watch writer pending" }
+                else { "shadow: watch backing unproved" }, std::time::Duration::ZERO);
+        }
+        if reuse_enabled() && backing.is_some() {
             let t = self.table.lock().unwrap();
             if let Some((image, _, checked)) = t.images.get(&words)
+                && t.fence.current(serial) && epoch == MAP_EPOCH.load(Ordering::Acquire)
                 && *checked == generation && t.watches.get(&words).is_some_and(|w|
                     w.share(&range, backing, generation, host_now, view_epoch))
                 && (!written || image.written_host_mode() == plan.written_host_mode())
@@ -1513,16 +1758,14 @@ impl NativeBackend {
                 return Ok(Some(image.clone()));
             }
         }
-        let epoch = MAP_EPOCH.load(Ordering::Acquire);
         let mut arm = None;
         let mut partial = None;
         let mut hot_upload = false;
-        if len >= 4096 && reuse_enabled()
-        {
+        if backing.is_some() {
             let start = Instant::now();
             let prior = self.table.lock().unwrap().watches.remove(&words)
                 .filter(|w| backing.is_some_and(|id| w.valid(&range, id, generation, host_now)));
-            if !written && prior.as_ref().is_some_and(|w| w.hot >= 2 && generation < w.hashed + 8) {
+            if reuse_enabled() && !written && prior.as_ref().is_some_and(|w| w.hot >= 2 && generation < w.hashed + 8) {
                 // Recently rewritten small textures: bypass both the scan
                 // and hash. No clean proof survives an unconditional upload.
                 hot_upload = true;
@@ -1533,7 +1776,8 @@ impl NativeBackend {
                 let clean = dirty.as_ref().is_some_and(Vec::is_empty);
                 if clean && let (Some(old), Some((image, hash))) = (prior.as_ref(), &known) {
                     let mut t = self.table.lock().unwrap();
-                    if let Some((current, current_hash, checked)) = t.images.get_mut(&words)
+                    if t.fence.current(serial) && view_epoch == VIEW_EPOCH.load(Ordering::Acquire)
+                        && let Some((current, current_hash, checked)) = t.images.get_mut(&words)
                         && *checked != STALE && Arc::ptr_eq(current, image) && current_hash == hash
                         && (!written || image.pages_seen())
                         && epoch == MAP_EPOCH.load(Ordering::Acquire)
@@ -1546,12 +1790,13 @@ impl NativeBackend {
                     }
                 }
                 let mut hot = 0;
-                if !written && epoch == MAP_EPOCH.load(Ordering::Acquire)
+                if reuse_enabled() && !written && epoch == MAP_EPOCH.load(Ordering::Acquire)
                     && let Some(pages) = dirty.filter(|p| !p.is_empty())
                     && let Some((old, _)) = known.as_ref()
                 {
                     let mut t = self.table.lock().unwrap();
-                    if let Some((current, _, checked)) = t.images.get(&words)
+                    if t.fence.current(serial) && view_epoch == VIEW_EPOCH.load(Ordering::Acquire)
+                        && let Some((current, _, checked)) = t.images.get(&words)
                         && *checked != STALE && Arc::ptr_eq(current, old)
                     {
                         if all_hot(&range, &pages) {
@@ -1566,7 +1811,10 @@ impl NativeBackend {
                         }
                     }
                 }
-                arm = Some(ShadowWatch { range: range.clone(), epoch: id, token, hashed: generation, source_mode: host_now, view_epoch, hot });
+                // An untouched slice has not had a full comparison. Retain
+                // its original deadline even if another slice is always dirty.
+                let hashed = ShadowWatch::baseline(prior.as_ref(), partial.is_some(), generation);
+                arm = Some(ShadowWatch { range: range.clone(), epoch: id, token, hashed, source_mode: host_now, view_epoch, hot });
             }
             super::time(if arm.is_some() { "shadow: watch dirty or cold" } else { "shadow: watch unavailable" }, start.elapsed());
         }
@@ -1728,8 +1976,13 @@ impl NativeBackend {
             t.stats[5] += timing[2];
         }
         t.watches.remove(&words);
-        if contiguous && let Some(watch) = arm && epoch == MAP_EPOCH.load(Ordering::Acquire) {
+        // The periodic mode only arms from a full guest-source hash, never
+        // from a deferred GPU result or a new upload without a comparison.
+        if contiguous && (!periodic || hash.is_some()) && t.fence.current(serial) && let Some(watch) = arm
+            && epoch == MAP_EPOCH.load(Ordering::Acquire) && view_epoch == VIEW_EPOCH.load(Ordering::Acquire)
+        {
             t.watches.insert(words, watch);
+            if periodic { super::time("shadow: watch armed", std::time::Duration::ZERO); }
         }
         t.notes.changed();
         t.images.insert(words, (image.clone(), hash, generation));
@@ -1742,21 +1995,25 @@ impl NativeBackend {
     /// the GPU writes land on top: dirty ones now, ones earlier lists are still writing once
     /// those lists finish. Clean shadows of them are checked again after the list completes
     /// (`table_submitted` records it; `shadow` waits for it).
-    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)]) -> Result<(), String> {
-        let writes: Vec<(u64, u64)> = writes.iter().filter(|w| w.1 != 0).map(|&(va, n)| (va, va.saturating_add(n))).collect();
-        WRITES.with(|w| *w.borrow_mut() = writes.clone());
-        if writes.is_empty() {
-            return Ok(());
-        }
-        let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
+    pub(super) fn table_before_writes(&self, writes: &[(u64, u64)], unbounded: bool) -> Result<WatchSubmission<'_>, String> {
+        let mut submission = WatchSubmission::new(writes, unbounded);
+        if submission.writes.is_empty() && !unbounded { return Ok(submission); }
         let earlier: Vec<sync::Ticket> = {
             let mut t = self.table.lock().unwrap();
-            if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() && t.writing.is_empty() {
-                return Ok(());
+            if track_writers() {
+                if periodic_watch() && unbounded && !t.watches.is_empty() {
+                    super::time("shadow: watch lost to unknown writer", std::time::Duration::ZERO);
+                }
+                submission.reserve(&self.table, &mut t);
             }
+            if t.dirty.is_empty() && t.retiring.is_empty() && t.images.is_empty() && t.writing.is_empty() {
+                return Ok(submission);
+            }
+            let writes = &submission.writes;
+            let hits = |r: std::ops::Range<u64>| writes.iter().any(|&(a, b)| r.start < b && a < r.end);
             // Only the idempotent STALE notes repeat. Never skip recording
-            // WRITES, waiting on tickets, or flushing newly dirty shadows.
-            if !reuse_enabled() || !t.notes.repeat(&writes) {
+            // the intervals, waiting on tickets, or flushing newly dirty shadows.
+            if !reuse_enabled() || !t.notes.repeat(writes) {
                 for entry in t.images.values_mut() {
                     if hits(entry.0.guest_range()) {
                         entry.2 = STALE;
@@ -1771,7 +2028,8 @@ impl NativeBackend {
                 eprintln!("native shadow: an earlier shadow writer did not finish in 5 s; its write-back may land over a later GPU write");
             }
         }
-        self.table_make_current_all(&writes)
+        self.table_make_current_all(&submission.writes)?;
+        Ok(submission)
     }
 
     /// The written shadows holding `bases` go back to the guest's bytes, once the lists still
@@ -1807,30 +2065,29 @@ impl NativeBackend {
     }
 
     /// Waits for submitted work that writes `[start, end)` (and forgets completed writers).
-    fn table_wait_writers(&self, start: u64, end: u64) {
+    fn table_wait_writers(&self, start: u64, end: u64) -> bool {
         let pending: Vec<sync::Ticket> = {
             let mut t = self.table.lock().unwrap();
             if t.writers.is_empty() {
-                return;
+                return true;
             }
             let queues = &self.queues;
             t.writers.retain(|w| !queues.done(w.2));
             t.writers.iter().filter(|w| w.0 < end && start < w.1).map(|w| w.2).collect()
         };
         let t0 = Instant::now();
+        let mut complete = true;
         for ticket in pending {
-            let _ = self.queues.wait(ticket, std::time::Duration::from_secs(5));
+            complete &= matches!(self.queues.wait(ticket, std::time::Duration::from_secs(5)), Ok(true));
         }
         super::time("shadow: wait for GPU writers", t0.elapsed());
+        complete
     }
 
-    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>) {
+    pub(super) fn table_submitted(&self, ticket: Option<sync::Ticket>, submission: WatchSubmission<'_>) {
         let keeps = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        let writes = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
         let mut t = self.table.lock().unwrap();
-        if let Some(ticket) = ticket {
-            t.writers.extend(writes.into_iter().map(|(a, b)| (a, b, ticket)));
-        }
+        submission.finish(&mut t, ticket);
         match ticket {
             Some(ticket) if !keeps.is_empty() => t.retiring.push((ticket, keeps)),
             Some(_) => {}
