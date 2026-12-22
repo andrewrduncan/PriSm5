@@ -679,7 +679,7 @@ s_endpgm
         // The host list and the CPU path's list are fetched by the CP as IBs: executable
         // mappings only (a CPF permission fault and a GPU reset otherwise, 08:49Z).
         let lists = GpuBuf::shader_data(&dev, 0x4_0000, true).unwrap();
-        let (out_va, fallback_va) = (lists.va, lists.va + 0x2_0000);
+        let out_va = lists.va;
         let (list_at, blocks_at, slots_at, programs_at, ranges_at, template_at, map_at, params_at, status_at, label_at, results_at, args_at) =
             (0u64, 0x3_0000u64, 0x3_8000u64, 0x3_8400u64, 0x3_8800u64, 0x3_8c00u64, 0x3_9000u64, 0x3_9400u64, 0x3_9800u64, 0x3_9900u64, 0x3_a000u64, 0x3_b000u64);
         let at = |off: u64| mem.va + off;
@@ -760,10 +760,10 @@ s_endpgm
             ib.acquire_inv();
             ib.pfp_sync_me();
             ib.cond_exec(at(status_at + 12), 4);
-            ib.call(out_va, capacity);
+            ib.call(lists.ib_target(0, u64::from(capacity)).unwrap());
             ib.cond_exec(at(status_at + 16), 7 + 4);
             ib.wait_mem(at(label_at), 1, !0, crate::pm4::Cmp::Equal);
-            ib.call(fallback_va, capacity);
+            ib.call(lists.ib_target(0x2_0000, u64::from(capacity)).unwrap());
             ib.cs_partial_flush();
             ib.acquire_inv();
             let start = Instant::now();

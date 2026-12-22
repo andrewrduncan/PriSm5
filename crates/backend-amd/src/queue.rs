@@ -20,6 +20,34 @@ pub struct GpuBuf {
     pub va: u64,
     pub cpu: *mut u8,
     pub size: u64,
+    /// Mapped PAGE_EXECUTABLE: the CP may fetch commands from it (`ib_target`).
+    exec: bool,
+}
+
+/// A span the CP may fetch as commands: in an executable mapping, inside its buffer, dword
+/// aligned, and of a size an INDIRECT_BUFFER (or a submitted IB) can name. Only `ib_target`
+/// makes one: every called IB (`pm4::Ib::call`) and every submitted one goes through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IbTarget {
+    pub va: u64,
+    pub dwords: u32,
+}
+
+/// Why `dwords` at `offset` of a buffer (`size` bytes at `va`, executable or not) may not be
+/// fetched as commands (08:49Z: a CP fetch from a non-executable mapping is a permission fault
+/// and a GPU reset).
+pub fn ib_target(va: u64, size: u64, exec: bool, offset: u64, dwords: u64) -> Result<IbTarget, String> {
+    let at = va.checked_add(offset).ok_or("IB address overflows")?;
+    if !exec {
+        return Err(format!("IB at {at:#x} is in a mapping that is not executable"));
+    }
+    if dwords == 0 || dwords >= 1 << 20 {
+        return Err(format!("IB at {at:#x}: {dwords} dwords (1 to 2^20 - 1)"));
+    }
+    if at % 4 != 0 || offset.checked_add(dwords * 4).is_none_or(|end| end > size) {
+        return Err(format!("IB at {at:#x} of {dwords} dwords is unaligned or past its buffer ({size:#x} bytes at {va:#x})"));
+    }
+    Ok(IbTarget { va: at, dwords: dwords as u32 })
 }
 
 // SAFETY: the BO and its CPU mapping are plain shared memory; users synchronise through tickets.
@@ -100,7 +128,7 @@ impl GpuBuf {
             }
             return Err(format!("mapping a {size:#x} buffer: {}", drm::errno_text(r)));
         }
-        Ok(GpuBuf { dev: dev.clone(), bo, va_handle, va, cpu: cpu as *mut u8, size })
+        Ok(GpuBuf { dev: dev.clone(), bo, va_handle, va, cpu: cpu as *mut u8, size, exec })
     }
 
     /// A buffer at a fixed GPU VA (inside a range reserved in libdrm's allocator by the caller,
@@ -123,7 +151,12 @@ impl GpuBuf {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("mapping a {size:#x} buffer at {va:#x}: {}", drm::errno_text(r)));
         }
-        Ok(GpuBuf { dev: dev.clone(), bo, va_handle: std::ptr::null_mut(), va, cpu: cpu as *mut u8, size })
+        Ok(GpuBuf { dev: dev.clone(), bo, va_handle: std::ptr::null_mut(), va, cpu: cpu as *mut u8, size, exec })
+    }
+
+    /// `dwords` at `offset` as commands the CP may fetch (`ib_target`).
+    pub fn ib_target(&self, offset: u64, dwords: u64) -> Result<IbTarget, String> {
+        ib_target(self.va, self.size, self.exec, offset, dwords)
     }
 
     /// Reads a u64 the GPU writes (volatile: the CPU must see each new value).
@@ -630,7 +663,9 @@ impl Queue {
             Engine::Gfx => (drm::HW_IP_GFX, 0),
             Engine::Compute { ring } => (drm::HW_IP_COMPUTE, ring),
         };
-        let mut cib = drm::ChunkIb { va_start: self.arena.va + at, ib_bytes: bytes as u32, ip_type, ring, ..Default::default() };
+        // (The same check as every called IB: executable, inside the arena, sized.)
+        let target = self.arena.ib_target(at, bytes / 4).map_err(QueueError::Submit)?;
+        let mut cib = drm::ChunkIb { va_start: target.va, ib_bytes: bytes as u32, ip_type, ring, ..Default::default() };
         let mut signal = drm::ChunkSyncobj { handle: self.syncobj, flags: 0, point: seq };
         let mut wait: Vec<drm::ChunkSyncobj> = waits.iter().map(|&(handle, point)| drm::ChunkSyncobj { handle, flags: drm::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, point }).collect();
         let sz = |n: usize| (n * std::mem::size_of::<drm::ChunkSyncobj>() / 4) as u32;
@@ -711,6 +746,21 @@ pub fn completed(queues: &[Queue]) -> TicketSet {
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    /// 08:49Z (MAIN 08:51): only an executable span inside its buffer, aligned and of an IB's
+    /// size, may be fetched as commands.
+    #[test]
+    fn only_an_executable_span_inside_its_buffer_is_an_ib() {
+        let (va, size) = (0x8001_0000_0000u64, 0x4_0000u64);
+        assert_eq!(ib_target(va, size, true, 0x100, 66), Ok(IbTarget { va: va + 0x100, dwords: 66 }));
+        assert!(ib_target(va, size, false, 0x100, 66).unwrap_err().contains("not executable"));
+        assert!(ib_target(va, size, true, size - 8, 3).is_err()); // past the end
+        assert!(ib_target(va, size, true, size - 12, 3).is_ok()); // ends exactly at it
+        assert!(ib_target(va, size, true, 2, 4).is_err()); // unaligned
+        assert!(ib_target(va, size, true, 0, 0).is_err());
+        assert!(ib_target(va, 1 << 24, true, 0, 1 << 20).is_err()); // past the size field
+        assert!(ib_target(va, size, true, u64::MAX - 3, 1).is_err());
+    }
 
     #[test]
     fn every_buffer_reserves_an_unmapped_guard_gap() {

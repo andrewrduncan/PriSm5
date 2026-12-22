@@ -192,11 +192,11 @@ impl Ib {
         self.w.extend_from_slice(&[pkt3(0x22, 3), va as u32, (va >> 32) as u32, 0, dwords]);
     }
 
-    /// Runs the `dwords` at `va` as a called IB (INDIRECT_BUFFER without CHAIN: the CP returns
-    /// after it), VALID set. **`va` must be in an executable mapping** (`GpuBuf::shader_data(..,
-    /// true)`): the CP fetcher otherwise takes a permission fault and the GPU resets.
-    pub fn call(&mut self, va: u64, dwords: u32) {
-        debug_assert!(va % 4 == 0 && dwords < 1 << 20);
+    /// Runs `target` as a called IB (INDIRECT_BUFFER without CHAIN: the CP returns after it),
+    /// VALID set. Only `queue::ib_target` makes a target: executable, inside its buffer, sized
+    /// (a CP fetch from a non-executable mapping faults and resets the GPU, 08:49Z).
+    pub fn call(&mut self, target: crate::queue::IbTarget) {
+        let crate::queue::IbTarget { va, dwords } = target;
         self.w.extend_from_slice(&[pkt3(0x3f, 2), va as u32, (va >> 32) as u32, dwords | 1 << 23]);
     }
 
