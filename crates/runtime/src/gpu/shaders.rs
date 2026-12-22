@@ -7902,6 +7902,100 @@ impl Drop for PlanRecGuard {
     }
 }
 
+/// A call whose address is two words of a record the program reads from a table at an offset
+/// only the running program knows (`Prov::Table`): Spider-Man 2's ray programs call the material
+/// function of each hit this way, from 16-byte records of a buffer indexed by the material,
+/// in a loop over the wave's hits. Unlinked, the call was skipped without a word and every hit
+/// shaded nothing (no bounced light, 2026-12-22). The table's V#, the byte its reads start at,
+/// how far apart its records are (0: one record), and the words of a record holding the address.
+#[derive(Clone)]
+struct CallTable {
+    vsharp: Vec<Prov>,
+    at: u32,
+    step: u32,
+    words: (u8, u8),
+}
+
+impl CallTable {
+    fn of(plan: &rdna::analysis::Plan, lo: &Prov, hi: &Prov) -> Option<CallTable> {
+        let (Prov::Table(a, klo), Prov::Table(b, khi)) = (lo, hi) else { return None };
+        if a != b {
+            return None;
+        }
+        let v = plan.table_loads.get(a).filter(|v| v.len() == 4)?.clone();
+        let &(imm, fixed, multiple) = plan.table_offsets.get(a)?;
+        Some(CallTable { vsharp: v, at: imm.wrapping_add(fixed.unwrap_or(0)), step: if fixed.is_some() { 0 } else { multiple }, words: (*klo, *khi) })
+    }
+}
+
+/// The code addresses in a table of call targets: records `step` bytes apart (0: one record;
+/// at least 4) from byte `at` of the buffer V# `vsharp` describes, the address in words `lo`
+/// and `hi` of each; each once, in table order, zeros left out, at most 64 of them from at most
+/// 4096 records. `read`: a guest dword (None: unreadable, that record left out).
+fn table_targets(vsharp: [u32; 4], at: u32, step: u32, (lo, hi): (u8, u8), mut read: impl FnMut(u64) -> Option<u32>) -> Vec<u64> {
+    let base = vsharp[0] as u64 | ((vsharp[1] & 0xffff) as u64) << 32;
+    let stride = ((vsharp[1] >> 16) & 0x3fff) as u64;
+    let bytes = if stride == 0 { vsharp[2] as u64 } else { vsharp[2] as u64 * stride };
+    let need = 4 * (lo.max(hi) as u64 + 1);
+    let mut out: Vec<u64> = Vec::new();
+    let mut off = at as u64;
+    for _ in 0..4096 {
+        if off + need > bytes || out.len() >= 64 {
+            break;
+        }
+        if let (Some(l), Some(h)) = (read(base + off + 4 * lo as u64), read(base + off + 4 * hi as u64)) {
+            let t = l as u64 | (h as u64) << 32;
+            if t != 0 && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if step == 0 {
+            break;
+        }
+        off += step.max(4) as u64;
+    }
+    out
+}
+
+#[cfg(test)]
+mod call_table_tests {
+    use super::*;
+
+    /// A table of three 16-byte records (one address twice, one zero) and a read past its end.
+    #[test]
+    fn a_call_table_s_addresses_are_read_from_each_record() {
+        let base = 0x10_0000u64;
+        let mut mem = std::collections::HashMap::new();
+        for (i, t) in [0x8_0000_1000u64, 0, 0x8_0000_1000, 0x8_0000_2000].iter().enumerate() {
+            let at = base + 0x10 * i as u64;
+            mem.insert(at, *t as u32);
+            mem.insert(at + 4, (*t >> 32) as u32);
+        }
+        let read = |a: u64| mem.get(&a).copied().or(Some(0));
+        // Raw buffer (stride 0), 64 bytes: four records.
+        let v = [base as u32, (base >> 32) as u32, 64, 0];
+        assert_eq!(table_targets(v, 0, 16, (0, 1), read), vec![0x8_0000_1000, 0x8_0000_2000]);
+        // One record at a fixed offset; a table of 2 records only.
+        assert_eq!(table_targets(v, 0x30, 0, (0, 1), read), vec![0x8_0000_2000]);
+        assert_eq!(table_targets([base as u32, (base >> 32) as u32, 32, 0], 0, 16, (0, 1), read), vec![0x8_0000_1000]);
+    }
+
+    /// Spider-Man 2's shape: a V# loaded from user data, a record read at a run-time offset (the
+    /// material << 4), its first two words the called address. The call's address is the table's
+    /// words 0 and 1, read 16 bytes apart.
+    #[test]
+    fn a_call_through_a_table_record_knows_its_table() {
+        let words = [0xf4080400, 0xfa0000a0, 0x8f6a8402, 0xbf8cc07f, 0xf4280208, 0xd4000000, 0xbf8cc07f, 0xbe8e0308, 0xbe8f0309, 0xbe8e210e, 0xbf810000];
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze(&insts, 4, 0);
+        assert_eq!(plan.calls.len(), 1);
+        let (_, lo, hi) = &plan.calls[0];
+        let t = CallTable::of(&plan, lo, hi).expect("the call's table");
+        assert_eq!((t.at, t.step, t.words), (0, 16, (0, 1)));
+        assert_eq!(t.vsharp.len(), 4);
+    }
+}
+
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
@@ -7911,7 +8005,7 @@ impl Drop for PlanRecGuard {
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
-    type Calls = std::rc::Rc<Vec<(u32, Prov, Prov)>>;
+    type Calls = std::rc::Rc<Vec<(u32, Prov, Prov, Option<CallTable>)>>;
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
     }
@@ -7925,7 +8019,9 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
                     return Calls::default();
                 }
-                std::rc::Rc::new(rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls)
+                let plan = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base);
+                let calls = plan.calls.iter().map(|(pc, lo, hi)| (*pc, lo.clone(), hi.clone(), CallTable::of(&plan, lo, hi))).collect();
+                std::rc::Rc::new(calls)
             })
             .clone()
     });
@@ -7939,11 +8035,23 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
     let mut key = code_hash;
-    for (pc, lo, hi) in calls.iter() {
-        let target = match (eval(lo), eval(hi)) {
-            (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
+    let mut rd = Reader::new(addr);
+    for (pc, lo, hi, table) in calls.iter() {
+        // (The address in the user data or a constant; else every one in the table the program
+        // reads it from at a run-time offset: a material function per hit, `CallTable`.)
+        let targets = match (eval(lo), eval(hi), table) {
+            (Some(l), Some(h), _) => vec![l as u64 | (h as u64) << 32],
+            (_, _, Some(t)) => {
+                let v: Option<Vec<u32>> = t.vsharp.iter().map(|p| rd.eval(p, user)).collect();
+                match v {
+                    Some(v) if v.len() == 4 => table_targets([v[0], v[1], v[2], v[3]], t.at, t.step, t.words, |a| rd.u32(a)),
+                    _ => Vec::new(),
+                }
+            }
             _ => continue,
         };
+        for target in targets {
+        let from = if table.is_some() && eval(lo).is_none() { ", from a table" } else { "" };
         let off = target.wrapping_sub(addr) as i64;
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
             continue;
@@ -7952,7 +8060,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
-            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
+            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked", spec.stage, words.len());
+        }
         }
     }
     if parts.is_empty() {
