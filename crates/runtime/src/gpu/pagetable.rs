@@ -22,7 +22,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_MISS_REGIONS, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -41,7 +41,8 @@ const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+const FEEDBACK_BYTES: u64 = PT_MISS_REGIONS + 4 * REGIONS as u64;
+const _: () = assert!(PT_MISS_REGIONS == PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -53,20 +54,140 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
+/// The flip programs were last found to read each region at (0: never): reported (`note_regions`) or
+/// missed (`page_in_regions`).
+static READ_AT: [std::sync::atomic::AtomicU32; REGIONS] = [const { std::sync::atomic::AtomicU32::new(0) }; REGIONS];
+
+/// The known regions whose entries do not say so for now ([`KNOWN_OFF`]): the next read reports again.
+static ASKED: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; REGIONS.div_ceil(64)];
+
+/// A known region is asked for again once in this many flips (each at its own flip of them, so that
+/// a level's regions are not all asked for at once).
+const ASK_FLIPS: u32 = 240;
+
+fn asked(r: usize) -> bool {
+    ASKED[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
+}
+
+fn flip_now() -> u32 {
+    super::FRAMES.load(Ordering::Relaxed) as u32
+}
+
+fn note_read(r: usize, now: u32) {
+    READ_AT[r].store(now.max(1), Ordering::Relaxed);
+}
+
+/// Whether a region read last at flip `at` counts as read in the last `flips` flips (at least the
+/// two rounds of asking a region read all the time can go without a report).
+fn read_lately(at: u32, now: u32, flips: u32) -> bool {
+    at != 0 && (now.wrapping_sub(at) as i32) < flips.max(2 * ASK_FLIPS) as i32
+}
+
+/// The table's regions guest [start, end) touches (clipped to its span).
+fn regions_of(start: u64, end: u64) -> std::ops::Range<usize> {
+    let (a, b) = (start.max(PT_BASE), end.min(PT_END));
+    if a >= b {
+        return 0..0;
+    }
+    ((a - PT_BASE) >> PT_REGION_SHIFT) as usize..((b - PT_BASE).div_ceil(1 << PT_REGION_SHIFT)) as usize
+}
+
+/// Whether programs read guest [start, end) through the table in the last `flips` flips. No binding
+/// names such memory, so nothing stamps its import window as used: `exec::window_cold` asks here.
+pub(super) fn programs_read(start: u64, end: u64, flips: u32) -> bool {
+    let now = flip_now();
+    regions_of(start, end).any(|r| read_lately(READ_AT[r].load(Ordering::Relaxed), now, flips))
+}
+
+/// Tests: the region of guest `a` was read at flip `at` (0: never).
+#[cfg(test)]
+pub(super) fn set_read_at(a: u64, at: u32) {
+    for r in regions_of(a, a + 1) {
+        READ_AT[r].store(at, Ordering::Relaxed);
+    }
+}
+
+fn reads_line() -> String {
+    let now = flip_now();
+    let (mut ever, mut lately) = (0, 0);
+    for a in READ_AT.iter().map(|a| a.load(Ordering::Relaxed)).filter(|&a| a != 0) {
+        ever += 1;
+        lately += read_lately(a, now, 0) as u32;
+    }
+    format!("    regions read through the table: {ever} ever, {lately} in the last {} flips\n", 2 * ASK_FLIPS)
+}
+
+#[cfg(test)]
+#[test]
+fn memory_programs_read_is_found_by_its_regions() {
+    // (Two regions near the span's end, which no other test uses.)
+    let a = PT_END - (4 << PT_REGION_SHIFT);
+    let size = 1u64 << PT_REGION_SHIFT;
+    assert_eq!((regions_of(a, a + 1).len(), regions_of(a, a + size + 1).len()), (1, 2));
+    assert!(regions_of(PT_END, PT_END + size).is_empty() && regions_of(PT_BASE - size, PT_BASE).is_empty());
+    assert!(!programs_read(a, a + size, 600));
+    note_read(regions_of(a, a + 1).start, flip_now());
+    assert!(programs_read(a, a + size, 600) && programs_read(a - size, a + 1, 600) && !programs_read(a + size, a + 2 * size, 600));
+    set_read_at(a, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_region_read_ages_and_a_flip_count_that_wraps_does_not_matter() {
+    assert!(!read_lately(0, 5, 600));
+    assert!(read_lately(1000, 1599, 600) && !read_lately(1000, 1600, 600));
+    // (Never less than two rounds of asking: a region read at every flip is reported once a round.)
+    assert!(read_lately(1000, 1000 + 2 * ASK_FLIPS - 1, 120) && !read_lately(1000, 1000 + 2 * ASK_FLIPS, 120));
+    assert!(read_lately(u32::MAX - 5, 10, 600));
+}
+
+#[cfg(test)]
+#[test]
+fn an_asked_regions_entries_lose_only_the_known_bit() {
+    let mut e = [0x1000 | PT_KNOWN | PT_IN_MIRROR, 0, 0x3000 | PT_KNOWN];
+    apply(&mut e, 0, KNOWN_OFF);
+    assert_eq!(e, [0x1000 | PT_IN_MIRROR, 0, 0x3000]);
+    apply(&mut e, 0, KNOWN_ON);
+    assert_eq!(e, [0x1000 | PT_KNOWN | PT_IN_MIRROR, 0, 0x3000 | PT_KNOWN]);
+}
+
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
-/// their pages are checked and read in the mirror (`point_at_mirror`).
+/// their pages are checked and read in the mirror (`point_at_mirror`). A known region's entries stop
+/// saying so once in `ASK_FLIPS` flips, until a read reports it again: when it was last read
+/// (`programs_read`).
 pub fn note_regions() {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    let now = flip_now();
     for (k, w) in KNOWN.iter().enumerate() {
         for b in 0..64.min(REGIONS - k * 64) {
             let r = k * 64 + b;
+            if w.load(Ordering::Relaxed) >> b & 1 != 0 {
+                let word = PT_REGIONS as usize / 4 + r;
+                let first = r as u64 * REGION_PAGES;
+                if !asked(r) {
+                    // (Its turn: the word first, so that a report after the entries change stays.)
+                    if (now.wrapping_add(r as u32)) % ASK_FLIPS == 0 {
+                        // SAFETY: as below.
+                        unsafe { std::ptr::write_volatile(t.feedback.add(word), 0) };
+                        ASKED[k].fetch_or(1 << b, Ordering::Relaxed);
+                        PENDING.lock().push(Run::table(first, REGION_PAGES, KNOWN_OFF));
+                    }
+                // SAFETY: as below.
+                } else if unsafe { std::ptr::read_volatile(t.feedback.add(word)) } != 0 {
+                    note_read(r, now);
+                    ASKED[k].fetch_and(!(1 << b), Ordering::Relaxed);
+                    PENDING.lock().push(Run::table(first, REGION_PAGES, KNOWN_ON));
+                }
+                continue;
+            }
             // SAFETY: host-visible words the shaders store 1 into.
-            if w.load(Ordering::Relaxed) >> b & 1 != 0 || unsafe { std::ptr::read_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r)) } == 0 {
+            if unsafe { std::ptr::read_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r)) } == 0 {
                 continue;
             }
             let first = r as u64 * REGION_PAGES;
             let mut p = PENDING.lock();
             w.fetch_or(1 << b, Ordering::Relaxed);
+            note_read(r, now);
             p.push(Run::table(first, REGION_PAGES, KNOWN_ON));
             for (&at, m) in MIRRORED.lock().range_mut(..=first) {
                 if at + 64 * m.bits.len() as u64 > first {
@@ -445,12 +566,14 @@ pub fn map(guest: u64, len: u64, dev: u64) {
 }
 
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
+#[track_caller]
 pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
     let Some((first, n, _)) = pages(guest, len) else { return };
+    note_clear(first, n);
     let mut p = PENDING.lock();
     p.push(Run::table(first, n, 0));
     not_mirrored(first, n);
@@ -462,9 +585,15 @@ pub fn unmap(guest: u64, len: u64) {
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
+#[track_caller]
 pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
+    }
+    if len > 0 {
+        if let Some((first, n, _)) = pages(guest, len) {
+            note_clear(first, n);
+        }
     }
     // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
     let mut l = LEAVES.lock();
@@ -499,8 +628,9 @@ static MIRROR_AT: AtomicU64 = AtomicU64::new(0);
 /// In place of a device address in `PENDING`: the pages' entries gain or lose [`PT_IN_MIRROR`].
 const FLAG_ON: u64 = 1;
 const FLAG_OFF: u64 = 2;
-/// The same for [`PT_KNOWN`], which entries only gain.
+/// The same for [`PT_KNOWN`].
 const KNOWN_ON: u64 = 3;
+const KNOWN_OFF: u64 = 4;
 
 /// The entries as of the last update submitted, for the flags' updates (its lock held by the
 /// submitter alone; address space for the whole table, memory for the pages mapped).
@@ -515,7 +645,8 @@ fn apply(entries: &mut [u64], first: u64, dev: u64) {
             FLAG_ON => *x | PT_IN_MIRROR,
             FLAG_OFF => *x & !PT_IN_MIRROR,
             KNOWN_ON => *x | PT_KNOWN,
-            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) { PT_KNOWN } else { 0 },
+            KNOWN_OFF => *x & !PT_KNOWN,
+            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) && !asked(((first + k as u64) / REGION_PAGES) as usize) { PT_KNOWN } else { 0 },
         };
     }
 }
@@ -907,7 +1038,11 @@ fn words_are_peeked_without_a_fault() {
 /// that gave 0.
 pub fn page_in_misses() {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_N: AtomicU64 = AtomicU64::new(0);
     let (n, last) = misses();
+    if n as u64 != LAST_N.swap(n as u64, Ordering::Relaxed) || PAGE_IN_LEFT.load(Ordering::Relaxed) {
+        page_in_regions();
+    }
     if n == 0 || LAST.swap(last, Ordering::Relaxed) == last {
         return;
     }
@@ -919,6 +1054,206 @@ pub fn page_in_misses() {
             entries_aside([last].into_iter().chain(lost_tree(last)).collect(), |line| crate::info!("gpu: guest page table: {line}"));
         }
     }
+}
+
+/// Bytes of missed regions paged in a flip at most (`page_in_regions`); the rest waits for the next.
+const PAGE_IN_BUDGET: u64 = 64 << 20;
+/// Regions were left for the next flip.
+static PAGE_IN_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Paged in so far: [regions, bytes imported, windows mapped again, regions with nothing to import].
+static PAGED_IN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Every region shaders reported reading through an unmapped page (`PT_MISS_REGIONS`), in runs of
+/// adjacent regions, paged in (`exec::page_in_range`) up to `PAGE_IN_BUDGET` bytes a flip. One
+/// address a flip (`page_in_misses`'s last) left a ray tree's pages unread for minutes: its leaf
+/// lists read as zeros and their walks never ended (Ratchet & Clank, 1M such reads, 2026-12-22).
+fn page_in_regions() {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    // (The imports, ~2.6 ms per 32 MiB, run on a thread of their own, not on the flip's (vblank);
+    // while one batch runs the regions stay flagged for a later flip.)
+    if PAGING_IN.swap(true, Ordering::AcqRel) {
+        PAGE_IN_LEFT.store(true, Ordering::Relaxed);
+        return;
+    }
+    let words = PT_MISS_REGIONS as usize / 4;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for r in 0..REGIONS {
+        // SAFETY: host-visible words the shaders store 1 into.
+        if unsafe { std::ptr::read_volatile(t.feedback.add(words + r)) } == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(l) if l.1 == r => l.1 = r + 1,
+            _ => runs.push((r, r + 1)),
+        }
+    }
+    let mut left = false;
+    let take = regions_within(&runs, PAGE_IN_BUDGET >> PT_REGION_SHIFT, &mut left);
+    PAGE_IN_LEFT.store(left, Ordering::Relaxed);
+    if take.is_empty() {
+        PAGING_IN.store(false, Ordering::Release);
+        return;
+    }
+    for &(a, b) in &take {
+        for r in a..b {
+            // SAFETY: as above; cleared before the import, so a read meanwhile flags it again.
+            unsafe { std::ptr::write_volatile(t.feedback.add(words + r), 0) };
+            note_read(r, flip_now());
+        }
+    }
+    let spawned = std::thread::Builder::new().name("gpu-page-in".into()).spawn(move || {
+        for (a, b) in take {
+            let start = PT_BASE + ((a as u64) << PT_REGION_SHIFT);
+            let end = PT_BASE + ((b as u64) << PT_REGION_SHIFT);
+            let (bytes, remapped, none) = super::exec::page_in_range(start, end);
+            PAGED_IN[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+            PAGED_IN[1].fetch_add(bytes, Ordering::Relaxed);
+            PAGED_IN[2].fetch_add(remapped, Ordering::Relaxed);
+            PAGED_IN[3].fetch_add(none as u64, Ordering::Relaxed);
+        }
+        PAGING_IN.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        PAGING_IN.store(false, Ordering::Release);
+    }
+}
+
+/// A batch of `page_in_regions` is being imported.
+static PAGING_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first of `runs` (region ranges) that together hold at most `budget` regions; a run longer
+/// than the budget is cut. `left`: some were not taken.
+fn regions_within(runs: &[(usize, usize)], budget: u64, left: &mut bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut n = 0u64;
+    for &(a, b) in runs {
+        if n >= budget {
+            *left = true;
+            break;
+        }
+        let take = ((b - a) as u64).min(budget - n) as usize;
+        out.push((a, a + take));
+        n += take as u64;
+        if take < b - a {
+            *left = true;
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn missed_regions_are_paged_in_within_a_budget() {
+    let mut left = false;
+    assert_eq!(regions_within(&[(0, 2), (5, 6)], 8, &mut left), vec![(0, 2), (5, 6)]);
+    assert!(!left);
+    assert_eq!(regions_within(&[(0, 2), (5, 9)], 4, &mut left), vec![(0, 2), (5, 7)]);
+    assert!(left);
+    left = false;
+    assert_eq!(regions_within(&[(0, 4), (5, 9)], 4, &mut left), vec![(0, 4)]);
+    assert!(left);
+}
+
+/// Status line: what `page_in_regions` did.
+pub fn page_in_line() -> String {
+    let v: Vec<u64> = PAGED_IN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let (n, last) = misses();
+    let causes = reads_line();
+    format!("    guest page table misses: {n} reads (last {last:#x}); missed regions paged in: {} (256 KiB each), {} MiB imported, {} windows mapped again, {} regions with nothing to import (unmapped, reserved or no access)\n", v[0], v[1] >> 20, v[2], v[3]) + &causes
+}
+
+/// The last clears of entries (`unmap`, `repoint`): [first page, end page) and the flip, with the
+/// source line that asked (`#[track_caller]`), the newest last; for `cleared_by`.
+static CLEARS: Mutex<std::collections::VecDeque<(u64, u64, u64, &'static std::panic::Location<'static>)>> = Mutex::new(std::collections::VecDeque::new());
+const CLEARS_KEPT: usize = 16384;
+
+/// Clears by source line: [calls, pages].
+static CLEAR_SITES: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+/// `DS_PT_CLEARS=1` (a diagnosis): clears are kept with who asked for them, two locks a clear.
+fn clears_noted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_CLEARS").is_ok_and(|v| v == "1"))
+}
+
+#[track_caller]
+fn note_clear(first: u64, n: u64) {
+    if !clears_noted() {
+        return;
+    }
+    let at = std::panic::Location::caller();
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    {
+        let mut c = CLEARS.lock();
+        if c.len() >= CLEARS_KEPT {
+            c.pop_front();
+        }
+        c.push_back((first, first + n, flip, at));
+    }
+    let mut s = CLEAR_SITES.lock();
+    match s.iter_mut().find(|x| std::ptr::eq(x.0, at)) {
+        Some(x) => {
+            x.1 += 1;
+            x.2 += n;
+        }
+        None => s.push((at, 1, n)),
+    }
+}
+
+/// Valid windows page-in met over missed pages (`note_window_met`): their entry there present
+/// (the miss read by a batch from before a map, or no miss), absent with the last clear by source
+/// line, or absent with no clear kept over it (never mapped into the table, or cleared long ago).
+static MET: Mutex<(u64, Vec<(String, u64)>, u64, u64)> = Mutex::new((0, Vec::new(), 0, 0));
+
+/// Page-in met a listed, valid window over missed guest page `guest`.
+pub(super) fn note_window_met(guest: u64) {
+    if !clears_noted() {
+        return;
+    }
+    if !(PT_BASE..PT_END).contains(&guest) {
+        return;
+    }
+    let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
+    let entry = ENTRIES.try_lock().and_then(|e| e.get(page as usize).copied());
+    let mut m = MET.lock();
+    match entry {
+        None => {
+            m.3 += 1;
+            return;
+        }
+        Some(e) if e != 0 => {
+            m.0 += 1;
+            return;
+        }
+        _ => {}
+    }
+    let by = CLEARS.lock().iter().rev().find(|c| c.0 <= page && page < c.1).map(|c| (c.3, c.2));
+    match by {
+        Some((at, flip)) => {
+            let key = format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line());
+            let ago = super::FRAMES.load(Ordering::Relaxed).saturating_sub(flip);
+            if m.1.iter().map(|x| x.1).sum::<u64>() < 16 {
+                crate::info!("gpu: guest page table: page-in met a valid window without its entry at {guest:#x}; last cleared by {key}, {ago} flips ago");
+            }
+            match m.1.iter_mut().find(|x| x.0 == key) {
+                Some(x) => x.1 += 1,
+                None => m.1.push((key, 1)),
+            }
+        }
+        None => m.2 += 1,
+    }
+}
+
+/// The status line's clear causes (`note_clear`, `note_window_met`).
+pub fn clears_line() -> String {
+    if !clears_noted() {
+        return String::new();
+    }
+    let sites: Vec<String> = CLEAR_SITES.lock().iter().map(|(at, calls, pages)| format!("{}:{} {calls}x/{pages}p", at.file().rsplit('/').next().unwrap_or(""), at.line())).collect();
+    let m = MET.lock();
+    let by: Vec<String> = m.1.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    format!("    guest page table clears by caller: {}; valid windows page-in met: entry there {}, absent and last cleared by [{}], absent with no clear kept {}, not looked at (entries busy) {}\n", sites.join(", "), m.0, by.join(", "), m.2, m.3)
 }
 
 /// `DS_TRACE_PT=1` (diagnosis): the table's entries for the pages of `page_in_misses`, as the GPU
@@ -1021,7 +1356,7 @@ fn read_back(buf: hal::Buffer, at: u64, limit_ns: u64) -> Option<u64> {
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
 fn is_queued(runs: &[Run], buf: u32, at: u64) -> bool {
-    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_ON && (r.first..r.first + r.n).contains(&at))
+    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_OFF && (r.first..r.first + r.n).contains(&at))
 }
 
 #[cfg(test)]

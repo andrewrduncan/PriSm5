@@ -2583,7 +2583,117 @@ pub(super) fn import_missed(a: u64) -> Missed {
         return why;
     }
     let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
-    if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
+    match (e > s).then(|| import_span(s, e - s)).flatten() {
+        Some((_, ws, we)) => {
+            note_window_use(ws, we);
+            Missed::Imported
+        }
+        None => Missed::Failed,
+    }
+}
+
+/// Pages in guest memory in [start, end) that shaders read through the guest page table without a
+/// mapping (`pagetable::page_in_regions`): what the title has mapped and usable there is imported;
+/// a valid import window there is mapped into the table again (its entries may have been
+/// cleared). Returns the bytes imported, the windows mapped again, and whether nothing was found.
+pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
+    let window = |a: u64| {
+        // (Mapped with the list held, as `map_imports_into_table` does: a window dropped meanwhile
+        // leaves the list first and has its entries cleared after, so none is left leading into
+        // its freed buffer. R3's review of 2026-12-22.)
+        let listed = spans_read();
+        let (s, e, buf) = listed.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, s.buffer))?;
+        super::pagetable::note_window_met(a);
+        super::pagetable::map(s, e - s, hal::buffer_address(buf));
+        drop(listed);
+        // (Read, by programs no binding of which names it.)
+        note_window_use(s, e);
+        Some((s, e))
+    };
+    let mapping = |a: u64| crate::mem::mapping_read().find(a).map(|v| (v.start, v.end(), missed_unusable(v.kind, v.prot).is_none()));
+    let import = |s: u64, n: u64| {
+        let (_, ws, we) = import_span(s, n)?;
+        note_window_use(ws, we);
+        Some(())
+    };
+    page_in_walk(start, end, window, |p| window_buffer_of(p).is_some(), mapping, import)
+}
+
+/// `page_in_range`'s walk over [start, end): `window` maps the listed window over an address again
+/// and tells its range, `listed` only whether there is one, `mapping` tells the title's mapping
+/// over an address and whether it can be read, `import` imports (address, bytes).
+fn page_in_walk(
+    start: u64,
+    end: u64,
+    window: impl Fn(u64) -> Option<(u64, u64)>,
+    listed: impl Fn(u64) -> bool,
+    mapping: impl Fn(u64) -> Option<(u64, u64, bool)>,
+    mut import: impl FnMut(u64, u64) -> Option<()>,
+) -> (u64, u64, bool) {
+    let (mut bytes, mut remapped, mut found) = (0u64, 0u64, false);
+    let mut a = start;
+    while a < end {
+        if let Some((_, e)) = window(a) {
+            remapped += 1;
+            found = true;
+            a = e.max(a + 0x1000);
+            continue;
+        }
+        let Some((vs, ve, usable)) = mapping(a) else {
+            a = (a + 0x1000) & !0xFFF;
+            continue;
+        };
+        let seg_end = ve.min(end);
+        if usable {
+            // (Up to the next window: one is met there.)
+            let mut e = seg_end;
+            let mut p = a + 0x1000;
+            while p < seg_end {
+                if listed(p) {
+                    e = p;
+                    break;
+                }
+                p += 0x1_0000;
+            }
+            let s = a.max(vs) & !0xFFF;
+            if e > s && import(s, e - s).is_some() {
+                bytes += e - s;
+                found = true;
+            }
+            a = e;
+        } else {
+            a = seg_end;
+        }
+    }
+    (bytes, remapped, !found)
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_region_is_paged_in_part_by_part() {
+    let run = |windows: &[(u64, u64)], maps: &[(u64, u64, bool)], fails: bool| {
+        let at = |a: u64| windows.iter().copied().find(|w| w.0 <= a && a < w.1);
+        let mut got = Vec::new();
+        let r = page_in_walk(0x10_0000, 0x14_0000, at, |a| at(a).is_some(), |a| maps.iter().copied().find(|m| m.0 <= a && a < m.1), |s, n| {
+            got.push((s, n));
+            (!fails).then_some(())
+        });
+        (r, got)
+    };
+    // Nothing mapped there, and memory without access: nothing to import.
+    assert_eq!(run(&[], &[], false), ((0, 0, true), vec![]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, false)], false), ((0, 0, true), vec![]));
+    // A mapping reaching past both ends: the region's part alone.
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], false), ((0x4_0000, 0, false), vec![(0x10_0000, 0x4_0000)]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], true), ((0, 0, true), vec![(0x10_0000, 0x4_0000)]), "a failed import");
+    // Two mappings with a gap between them.
+    let two = [(0x10_0000, 0x11_0000, true), (0x13_0000, 0x15_0000, true)];
+    assert_eq!(run(&[], &two, false), ((0x2_0000, 0, false), vec![(0x10_0000, 0x1_0000), (0x13_0000, 0x1_0000)]));
+    // A window over the middle or over all of it is mapped again, never imported twice.
+    let (r, got) = run(&[(0x12_1000, 0x13_0000)], &[(0x0, 0x20_0000, true)], false);
+    assert_eq!((r.1, r.2), (1, false));
+    assert_eq!(got, [(0x10_0000, 0x2_1000), (0x13_0000, 0x1_0000)]);
+    assert_eq!(run(&[(0x0, 0x20_0000)], &[], false), ((0, 1, false), vec![]));
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -3730,7 +3840,28 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     // audio running dry on the full card, up to 34 s in all in a 16 GB boot. Before these rules,
     // 4 runs of 428 met that path. FINDINGS.md 2026-11-23. Asked last: the held map's scan costs
     // more than the stamps.)
-    unused && !super::fe2::c4_any_held(start, end)
+    // (Nor one programs read through the guest page table: no binding names it, so its stamp says
+    // nothing. Aged out, its entries went, the programs read zeros, the misses brought it back and
+    // the next pass dropped it again: 0.5-15 million such reads a Ratchet & Clank launch, from the
+    // first pass on, 2026-12-22.)
+    unused && !super::pagetable::programs_read(start, end, flips) && !super::fe2::c4_any_held(start, end)
+}
+
+/// Memory programs read through the guest page table is in use, however long no binding named it.
+#[cfg(test)]
+#[test]
+fn a_window_programs_read_through_the_table_is_cold_only_once_they_stop() {
+    let a = rdna::translate::PT_END - (64 << 20);
+    let w = window_bytes();
+    let was = super::FRAMES.swap(1_000_000, Ordering::Relaxed);
+    let cold = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 500);
+    let read = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 700);
+    let left = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 0);
+    super::FRAMES.store(was, Ordering::Relaxed);
+    assert!(cold && !read && left);
 }
 
 /// Flips since the last use of any import window over [start, end) (`WIN_USE`; 0 outside guest
@@ -3904,14 +4035,45 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// no-copy buffer in the residency set: the OS can neither compress nor page them out), and
 /// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
 /// least `EVICT_COLD_FLIPS`.
+/// By default only while the machine wants memory back (`trim_applies`).
 fn import_trim_flips() -> u32 {
-    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
+    let set = import_trim_set();
     #[cfg(all(gpu_vulkan, target_os = "linux"))]
     let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
     #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
     let aged = || 0;
     set.unwrap_or_else(aged)
+}
+
+/// `DS_IMPORT_TRIM`'s flips, when it is set.
+fn import_trim_set() -> Option<u32> {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+}
+
+/// Whether unused imports are dropped now: `asked` for (`DS_IMPORT_TRIM`), or while the machine
+/// wants memory back (`sections::want_back`). An import is a second way to pages the title holds:
+/// dropping it frees none of them, it only lets them leave RAM where they are to. In Ratchet &
+/// Clank the driver counted 1.6 GB less with the trim and the machine had no more memory free,
+/// for 60 GB of windows dropped and imported again in three minutes (the rig, 2026-12-22).
+fn trim_applies(asked: bool, wanted_back: bool) -> bool {
+    asked || wanted_back
+}
+
+/// Whether the machine wants memory back (dma-buf imports: Linux only).
+fn memory_wanted_back() -> bool {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    return crate::sections::want_back();
+    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn unused_imports_are_dropped_only_where_it_helps_or_is_asked_for() {
+    assert!(!trim_applies(false, false), "memory to spare: they stay");
+    assert!(trim_applies(false, true));
+    assert!(trim_applies(true, false) && trim_applies(true, true));
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
@@ -4033,7 +4195,7 @@ fn evict_cold_imports() {
     super::vk::hostmem::dmabuf::set_memory_short(super::vk::hostmem::dmabuf::Short::Heap, near);
     let used = used.saturating_sub(free_unused_chunks(near));
     let short = used.saturating_add(room) > budget;
-    let trim = import_trim_flips();
+    let trim = if trim_applies(import_trim_set().is_some(), memory_wanted_back()) { import_trim_flips() } else { 0 };
     let trimming = !short && over_count == 0 && trim != 0;
     if !short && over_count == 0 && !trimming || !table && !trimming {
         return;

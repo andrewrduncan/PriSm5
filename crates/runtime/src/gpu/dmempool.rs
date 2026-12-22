@@ -177,6 +177,7 @@ fn pieces(list: &[(u64, u64, u64)], mut dev: impl FnMut(u64) -> Option<(u64, u64
 
 /// Points the table at the direct memory guest [a, a+n) maps now; `clear`: its other pages
 /// leave the table in the same update. The ranges pointed at go to `covered`.
+#[track_caller]
 pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64, u64)>>) {
     let (a, e) = (a & !(PAGE - 1), a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE));
     if a >= e {
@@ -229,6 +230,7 @@ pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
 }
 
 /// The title unmapped guest [a, e) (under `MEM`): its pages leave the table.
+#[track_caller]
 pub(crate) fn unmapped(a: u64, e: u64) {
     if on() && a < PT_SPACE {
         STATS[8].fetch_add(1, Ordering::Relaxed);
