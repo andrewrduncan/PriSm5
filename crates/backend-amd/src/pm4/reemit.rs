@@ -222,6 +222,10 @@ impl State {
                     r.written += 1;
                 }
                 Ok(None) => r.dropped += 1,
+                // AGC public type 0xF6D8A76E, UCONFIG[0x383]. Mesa gfx103 and
+                // gfx115 have no mapping for it. Leave the host at its own
+                // defaults only for the exact guest reset value.
+                Err(Unknown(0x30e0c)) if v == 0x4000_0040 => r.dropped += 1,
                 Err(Unknown(a)) => r.unknown.push((a, v)),
             }
         }
@@ -502,6 +506,32 @@ mod tests {
         assert_eq!(ib.w[0], super::super::pkt3(0x76, 1)); // SET_SH_REG
         assert!(ib.w.windows(3).any(|w| w == [super::super::pkt3(0x7a, 1), ((0x30908 - 0x30000) / 4) | (1 << 28), 4]));
         assert!(parse_regset(text, 7).is_none());
+    }
+
+    #[test]
+    fn agc_uconfig_383_only_omits_the_public_default() {
+        let def = guest_gpu::agc_defaults::PUBLIC.iter().find(|d| d.id == 0xF6D8_A76E).unwrap();
+        assert_eq!(def.table(), 2);
+        assert_eq!(def.regs, &[(0x383, 0x4000_0040)]);
+        let (index, value) = def.regs[0];
+        let addr = 0x30000 + 4 * index;
+        let base = [(0x30908, 4)];
+        let (expected, _) = State::from_guest(base);
+        let draw = [base[0], (addr, value)];
+        let (state, report) = State::from_guest(draw);
+        assert_eq!(report.dropped, 1);
+        assert_eq!(report.admit(&state), Ok(()));
+        assert_eq!(state.regs, expected.regs);
+        assert!(!admission_ignores(addr));
+
+        let mut cache = StateCache::default();
+        assert_eq!(cache.convert(&draw).unwrap().regs, expected.regs);
+        for bit in 0..32 {
+            let changed = [base[0], (addr, value ^ (1 << bit))];
+            assert!(cache.convert(&changed).unwrap_err().contains("unknown guest register 0x30e0c"));
+        }
+        assert!(cache.convert(&[(addr - 4, value)]).unwrap_err().contains("unknown guest register"));
+        assert_eq!(cache.convert(&draw).unwrap().regs, expected.regs);
     }
 
     #[test]
