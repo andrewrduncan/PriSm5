@@ -71,7 +71,7 @@ s_waitcnt lgkmcnt(0)
 s_and_b32 s49, s55, 3
 s_cmp_eq_u32 s49, 0
 s_cbranch_scc0 LFORM
-s_and_b32 s56, s56, 0xffff
+s_sext_i32_i16 s56, s56
 s_and_b32 s59, s57, 0x3fff
 s_cmp_eq_u32 s59, 0
 s_cbranch_scc1 LSRC
@@ -268,7 +268,7 @@ s_or_b32 s49, s49, s66
 s_or_b32 s49, s49, s67
 s_cmp_eq_u32 s49, 0
 s_cbranch_scc0 LTAILR
-s_and_b32 s57, s57, 0xffff
+s_sext_i32_i16 s57, s57
 s_cmp_eq_u32 s56, s6
 s_cbranch_scc0 LTAILR
 s_cmp_eq_u32 s57, s7

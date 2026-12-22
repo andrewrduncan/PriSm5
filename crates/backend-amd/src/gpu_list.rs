@@ -120,6 +120,11 @@ impl Sh {
     }
 }
 
+/// A packet's 48-bit address as the VM takes it: bit 47 extended through the top.
+fn canonical(va: u64) -> u64 {
+    ((va << 16) as i64 >> 16) as u64
+}
+
 /// The guest dispatches of `words` (state carried in from before the list: `sh_in`, none known
 /// here), or why not.
 fn parse(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<GuestDispatch>, Refusal> {
@@ -146,7 +151,7 @@ fn parse(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<GuestDispatch>, Refus
                 if header & 0xff != 0 || body[0] & 3 != 0 {
                     return Err(Refusal::Form { at });
                 }
-                let va = u64::from(body[0]) | u64::from(body[1] & 0xffff) << 32;
+                let va = canonical(u64::from(body[0]) | u64::from(body[1] & 0xffff) << 32);
                 let count = body[2] & 0x3fff;
                 if count == 0 || !(inputs.readable)(va, u64::from(count) * 8) {
                     return Err(Refusal::Source { at, va });
@@ -193,7 +198,7 @@ fn parse(words: &[u32], inputs: &Inputs<'_>) -> Result<Vec<GuestDispatch>, Refus
             }
             // COND_INDIRECT_BUFFER: only as the last packet, always taken, back to the caller.
             (0x3f, 13) => {
-                let target = u64::from(body[7]) | u64::from(body[8] & 0xffff) << 32;
+                let target = canonical(u64::from(body[7]) | u64::from(body[8] & 0xffff) << 32);
                 let always = body[0] == 1 && body[3..7].iter().all(|&w| w == 0);
                 let rest_nop = words[at + 1 + len..].iter().all(|&w| w == 0xffff_1000);
                 if !always || target != inputs.return_va || !rest_nop {
@@ -535,6 +540,7 @@ mod tests {
             (0u64, 0x2_0000u64, 0x3_0000u64, 0x3_1000u64, 0x3_2000u64, 0x3_3000u64, 0x3_4000u64, 0x3_5000u64, 0x3_6000u64, 0x4_0000u64);
         let shared = mem.va + blocks_at;
         let own = |n: u32| mem.va + blocks_at + 0x100 + u64::from(n) * 0x60;
+        // (A packet's address has 48 bits; these buffers are in the sign-extended high range.)
         let ret = mem.va + 0x1_0000;
         let args_base = 0x7_0000_0000u64;
         let guest_pgm = 0x8_071b_e000u64;
@@ -565,7 +571,7 @@ mod tests {
         };
         let (template, map) = host_template();
         let words_of = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let mut run = |words: &[u32], placed_too: bool, live: bool, capacity: u32| {
+        let mut run = |words: &[u32], placed_too: bool, live: bool, capacity: u32, ok: bool| {
             let ranges: Vec<(u64, u64)> = if live { vec![(mem.va, mem.va + (1 << 20))] } else { vec![] };
             let table: Vec<u32> = if placed_too {
                 vec![(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
@@ -616,32 +622,33 @@ mod tests {
             let inputs = Inputs { return_va: ret, user_in: [Some(0); 16], readable: &readable, pairs: &pairs, programs: &programs };
             let model = translate_host(words, &inputs, args_base, capacity as usize);
             assert_eq!(got, status(&model), "status");
+            assert_eq!(model.is_ok(), ok, "a list meant to be {} was {model:?}", if ok { "ok" } else { "refused" });
             if let Ok(expected) = model {
                 assert_eq!(read(out_at, expected.len()), expected, "host words");
             }
         };
         let cap = 16 * HOST_RECORD as u32;
-        run(&good(5), true, true, cap);
-        run(&good(1), true, true, HOST_RECORD as u32 + 1);
-        run(&good(3), true, true, 3 * HOST_RECORD as u32);
-        run(&good(3), true, true, 2 * HOST_RECORD as u32); // capacity
-        run(&good(3), false, true, cap); // program not placed
-        run(&good(3), true, false, cap); // source not live
+        run(&good(5), true, true, cap, true);
+        run(&good(1), true, true, HOST_RECORD as u32 + 1, true);
+        run(&good(3), true, true, 3 * HOST_RECORD as u32, true);
+        run(&good(3), true, true, 2 * HOST_RECORD as u32, false); // capacity
+        run(&good(3), false, true, cap, false); // program not placed
+        run(&good(3), true, false, cap, false); // source not live
         let mut w = good(3);
         w[42] = 0xc000_4600; // an opcode outside the set
-        run(&w, true, true, cap);
+        run(&w, true, true, cap, false);
         let mut w = good(2);
         w[16] |= 1 << 3; // an initiator bit outside the set
-        run(&w, true, true, cap);
+        run(&w, true, true, cap, false);
         let mut w = good(2);
         w[9] = 0x300; // a register outside the set
-        run(&w, true, true, cap);
+        run(&w, true, true, cap, false);
         let mut w = good(2);
         let at = w.len() - 9 - 14 + 9;
         w[at] ^= 4; // the tail returns elsewhere
-        run(&w, true, true, cap);
+        run(&w, true, true, cap, false);
         let w: Vec<u32> = (0..2).flat_map(record).collect();
-        run(&w, true, true, cap); // no tail
+        run(&w, true, true, cap, false); // no tail
     }
 
 /// GPU-SIDE-CP (a) + (b) end to end, R2 08:46: a list the GPU writes in the same submission
@@ -726,7 +733,8 @@ s_endpgm
         let (template, map) = host_template();
         let entry = [(guest_pgm >> 8) as u32, (guest_pgm >> 40) as u32 & 0xff, 0x402c_0041, 0x90, 1,
             (host.va >> 8) as u32, (host.va >> 40) as u32, host.rsrc1, host.rsrc2, 0, 0, 0];
-        let live = [mem.va as u32, (mem.va >> 32) as u32, (mem.va + (1 << 20)) as u32, ((mem.va + (1 << 20)) >> 32) as u32];
+        let (lo, hi) = (mem.va, mem.va + (1 << 20));
+        let live = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
         let args: Vec<u32> = (0..records).flat_map(|_| [1, 1, 1, 0]).collect();
         let mut queue = crate::queue::Queue::new(&dev, crate::sync::QueueId(0), crate::queue::Engine::Gfx).unwrap();
         let read = |off: u64, n: usize| (0..n).map(|i| {
@@ -818,7 +826,7 @@ s_endpgm
                 std::thread::yield_now();
             };
             let pass_ms = start.elapsed().as_secs_f64() * 1e3;
-            let readable = |va: u64, n: u64| mem.va <= va && va + n <= mem.va + (1 << 20);
+            let readable = |va: u64, n: u64| lo <= va && va + n <= hi;
             let pairs = |va: u64, count: u32| {
                 let i = (va.checked_sub(at(blocks_at))? / 4) as usize;
                 Some((0..count as usize).map(|k| (blocks[i + 2 * k], blocks[i + 2 * k + 1])).collect())
@@ -835,6 +843,8 @@ s_endpgm
             // waiting: its results show it).
             mem.write(label_at, &bytes(&[1]));
             assert_eq!(got, expected, "status");
+            // (A list meant to run must not pass as a refusal both sides agree on.)
+            assert_eq!(got[..2], if placed { [0, 0] } else { [7, 14] }, "status {got:?}");
             if !placed {
                 assert_eq!(got[..2], [7, 14]);
             }
@@ -856,6 +866,21 @@ s_endpgm
             assert_eq!(results, (0..records).map(|n| n * 100).collect::<Vec<_>>(), "placed {placed}");
             eprintln!("placed {placed}: status {got:?} after {pass_ms:.2} ms");
         }
+    }
+
+    /// Addresses in the sign-extended high range (where host buffers live) parse as the VM
+    /// takes them: a packet carries 48 bits.
+    #[test]
+    fn a_packet_address_is_48_bits_sign_extended() {
+        assert_eq!(canonical(0x8001_0002_0000), 0xffff_8001_0002_0000);
+        assert_eq!(canonical(0x10_644b_8d50), 0x10_644b_8d50);
+        let high = 0xffff_8001_0002_0000u64;
+        let mut w = list(1);
+        w[1..3].copy_from_slice(&[high as u32, (high >> 32) as u32]);
+        let seen = std::cell::Cell::new(0);
+        let readable = |va: u64, _: u64| { if seen.get() == 0 { seen.set(va); } true };
+        let _ = translate(&w, &Inputs { return_va: RETURN, user_in: [None; 16], readable: &readable, pairs: &pairs, programs: &placed });
+        assert_eq!(seen.get(), high);
     }
 
     #[test]
