@@ -4462,6 +4462,15 @@ impl CpuSide {
 }
 
 #[test]
+fn linear_images_held_back_are_counted_and_named_once() {
+    let ls = |base| super::images::LinearStore { image: hal::Image::default(), base, offset: 0, bytes: 4096, level: 0, width: 32, height: 32, pitch: 32 };
+    assert!(note_linear_held(&ls(0x7b10_0000)));
+    assert!(!note_linear_held(&ls(0x7b10_0000)));
+    assert!(note_linear_held(&ls(0x7b20_0000)));
+    assert!(linear_line().contains("0x7b100000 32x32 2 batches"), "{}", linear_line());
+}
+
+#[test]
 fn linear_images_the_cpu_writes_are_written_back() {
     // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
     let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
@@ -4476,6 +4485,37 @@ fn linear_images_the_cpu_writes_are_written_back() {
 
 /// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
 pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Linear images stored to and not written back (no CPU write seen): (base, width, height) ->
+/// batches. In the status line (`linear_line`).
+static LINEAR_HELD: Mutex<Option<HashMap<(u64, u32, u32), u64>>> = Mutex::new(None);
+
+/// `LINEAR_HELD` counts one more batch for `ls`; true the first time.
+fn note_linear_held(ls: &super::images::LinearStore) -> bool {
+    let mut g = LINEAR_HELD.lock();
+    let n = g.get_or_insert_with(Default::default).entry((ls.base, ls.width, ls.height)).or_insert(0);
+    *n += 1;
+    *n == 1
+}
+
+/// `DS_LINEAR_WRITE_BACK_ALL=1`: `Exec::linear_write_back` writes back every linear image stored to.
+fn linear_write_back_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LINEAR_WRITE_BACK_ALL").ok().as_deref() == Some("1"))
+}
+
+/// The status line's part for linear images: written back, and held back (the most stored first).
+fn linear_line() -> String {
+    let (n, b) = (LINEAR_WRITE_BACKS[0].load(Ordering::Relaxed), LINEAR_WRITE_BACKS[1].load(Ordering::Relaxed));
+    let g = LINEAR_HELD.lock();
+    let mut held: Vec<_> = g.iter().flatten().collect();
+    if n == 0 && held.is_empty() {
+        return String::new();
+    }
+    held.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
+    let h: Vec<String> = held.iter().take(8).map(|((a, w, h), c)| format!("{a:#x} {w}x{h} {c} batches")).collect();
+    let all = if linear_write_back_all() { " (DS_LINEAR_WRITE_BACK_ALL=1: written back all the same)" } else { "" };
+    format!("    linear images written back: {n} ({} MiB); stored to with no CPU write to their memory seen{all}: {} images [{}]\n", b >> 20, held.len(), h.join(", "))
+}
 
 fn guest_pieces(a: u64, n: u64) -> Vec<(hal::Buffer, u64, u64, u64)> {
     if let Some((buf, start, _)) = span(a, n) {
@@ -18908,12 +18948,23 @@ impl Exec {
     fn linear_write_back(&mut self) {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
-        // Only images whose memory the CPU wrote (a title preparing what it will read back, as
+        // `DS_LINEAR_WRITE_BACK_ALL=1` (diagnosis, Ratchet's missing collision, MAIN 20:55Z): every
+        // linear image the batch stored to is written back, as another emulator does for its
+        // Ratchet, also those whose memory the CPU only reads. Otherwise only images whose memory
+        // the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
         // every batch).
+        let all = linear_write_back_all();
         stores.retain(|ls| {
             let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
+            if !keep {
+                // (Counted, and named once: GPU results the CPU might only read, `linear_line`.)
+                if note_linear_held(ls) {
+                    crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}) stored by GPU work and not written back: no CPU write to its memory seen (DS_LINEAR_WRITE_BACK_ALL=1 writes it back)", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
+                }
+                return all;
+            }
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
@@ -28803,6 +28854,7 @@ pub fn status() -> String {
         super::cp::sync_summary()
     ) + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
         + &slot_mem_line()
+        + &linear_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
         + &super::images::pressure_line()
