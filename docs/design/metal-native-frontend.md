@@ -51,6 +51,10 @@ To reach 60 fps, `gpu-gfx` must produce a frame in under ~16 ms, so ~11 ms of it
 Prefer Metal renderer changes that apply across titles. Workload-specific techniques have
 individual switches. A title-specific hook lives in its title pack and has its own toggle.
 
+Keep behavior-preserving changes that make the renderer easier to read or maintain, even
+when measured FPS is flat. When two implementations perform about the same, choose the
+more practical one based on correctness, complexity, and maintenance cost.
+
 Each experiment is A/B'd at 720p in gameplay (`tools/run-to-gameplay.py`, two runs per arm),
 with screenshots compared at the same place.
 
