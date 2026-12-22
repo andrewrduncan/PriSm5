@@ -214,6 +214,10 @@ const POLICY_ENV: &[&str] = &[
     "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
     // Effective modes used by the game when reconstructing a recorded spec.
     "DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS",
+    // Subgroup choice, resource handling and the set of programs accepted
+    // at play. Some affect eligibility even when the spec itself is unchanged.
+    "DS_WAVE_SG64", "DS_GPU_DATA_LOADS", "DS_PARTIAL_GROUPS", "DS_NULL_SHAPE",
+    "DS_PICKED_WRITES", "DS_RUNTIME_BUFFER_WRITES", "DS_LEAN_RUNTIME", "DS_OPEN_BUFFER_KIB",
     // Settings in the key itself are absent from trcache's bypass list. The
     // preparation child still needs them to reproduce the key used at play.
     "DS_ADDRESS_CHECKS", "DS_BUF_RUNS", "DS_BVH_LIST_END", "DS_EXEC_VALUES",
@@ -529,7 +533,11 @@ mod tests {
     #[test]
     fn preparation_child_keeps_translation_inputs() {
         let base = policy_identity(vec![], "", b"").unwrap();
-        let runtime = ["DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS"];
+        let runtime = [
+            "DS_FIXED_ADDRS", "DS_FE2", "DS_TR_SET", "DS_LOCKSTEP_FREE", "DS_RT_HW", "DS_RAYS",
+            "DS_WAVE_SG64", "DS_GPU_DATA_LOADS", "DS_PARTIAL_GROUPS", "DS_NULL_SHAPE",
+            "DS_PICKED_WRITES", "DS_RUNTIME_BUFFER_WRITES", "DS_LEAN_RUNTIME", "DS_OPEN_BUFFER_KIB",
+        ];
         for key in env!("PRISM5_TRANSLATOR_SETTINGS").split(',').filter(|k| k.starts_with("DS_")).chain(runtime) {
             assert!(child_switch(key), "preparation drops {key}");
             let changed = policy_identity(vec![(key.into(), "0".into())], "", b"").unwrap();
