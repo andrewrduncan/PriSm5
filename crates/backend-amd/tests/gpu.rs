@@ -1990,6 +1990,79 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
 }
 
 #[test]
+#[ignore = "GPU: gfx1201 RG8 UINT/UNORM component order, serialize under both rig locks"]
+fn gfx12_rg8_view_component_order() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::{
+        aco,
+        graphics::{host_image_2d_descriptor, HostImage2d, HostImageFormat},
+    };
+
+    let dev = Arc::new(Device::open_owned(128).expect("standalone AMD render device"));
+    let gfx = GfxLevel::Gfx12;
+    assert_eq!(dev.info.gfx, Some(gfx));
+    let bridge = aco::bridge().unwrap();
+    let image = GpuBuf::shader_data(&dev, 4096, false).unwrap();
+    let output = GpuBuf::shader_data(&dev, 4096, false).unwrap();
+    let code = GpuBuf::shader_data(&dev, 4096, true).unwrap();
+    let descriptor = |memory: &GpuBuf, format, selectors, pitch| {
+        host_image_2d_descriptor(gfx, HostImage2d {
+            va: memory.va, size: memory.size, width: 64, height: 1,
+            row_pitch: pitch, modifier: 0, format, dst_sel: selectors,
+        }).unwrap()
+    };
+    let writer = [
+        "v_mov_b32_e32 v1, 0",
+        "v_mov_b32_e32 v2, 37",
+        "v_mov_b32_e32 v3, 201",
+        "image_store v[2:3], [v0, v1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        "s_endpgm",
+    ].join("\n");
+    let reader = [
+        "v_mov_b32_e32 v1, 0",
+        "image_load v[2:3], [v0, v1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        "s_waitcnt vmcnt(0)",
+        "image_store v[2:3], [v0, v1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        "s_endpgm",
+    ].join("\n");
+    let mut queue = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let mut launch = |offset, listing: &str, user: Vec<u32>| {
+        let rsrc2 = (user.len() as u32) << 1;
+        let shader = bridge.lift_wave(gfx, 64, listing, Some(rsrc2), 0).unwrap();
+        let bytes: Vec<u8> = shader.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.write(offset, &bytes);
+        let mut commands = ib(&dev);
+        commands.acquire_inv();
+        commands.dispatch(&Dispatch {
+            code_va: code.va + offset, rsrc1: ((shader.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
+            rsrc2, rsrc3: 0, threads: [64, 1, 1], groups: [1, 1, 1], tmpring: 0, user, initiator: 1,
+        });
+        commands.release(code.va + 0xc00, Some(1), false, true);
+        let ticket = queue.submit(&mut commands, &[], 0).unwrap();
+        assert!(matches!(queue.wait(ticket.seq, Duration::from_secs(2)), Ok(true)));
+        assert!(dev.new_fault().is_none());
+    };
+    launch(0, &writer, descriptor(&image, HostImageFormat::Rg8Uint, 0x22c, 128).to_vec());
+    let raw = unsafe { std::slice::from_raw_parts(image.cpu, 128) };
+    assert!(raw.chunks_exact(2).all(|texel| texel == [37, 201]), "{:?}", &raw[..8]);
+
+    for (selectors, expected) in [(0x22c, [37, 201]), (0x225, [201, 37])] {
+        let source = descriptor(&image, HostImageFormat::Rg8Unorm, selectors, 128);
+        let destination = descriptor(&output, HostImageFormat::Rg32Float, 0x22c, 512);
+        output.write(0, &[0; 512]);
+        launch(0x400, &reader, [source, destination].concat());
+        let raw = unsafe { std::slice::from_raw_parts(output.cpu, 512) };
+        for (i, texel) in raw.chunks_exact(8).enumerate() {
+            for (component, want) in texel.chunks_exact(4).zip(expected) {
+                let value = f32::from_le_bytes(component.try_into().unwrap());
+                assert!((value - want as f32 / 255.0).abs() < 0.00001, "texel {i}: {value}, expected {want}/255");
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "GPU: GFX1201 converted state; run only after stock captured draw and reviewed state preflight"]
 fn gfx12_des_draw_8917_reemit() {
     gfx12_des_draw_8917_primitive(false, false);
