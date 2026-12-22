@@ -109,6 +109,8 @@ libc = "0.2"
 fontdue = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+tempfile = "3"
 sdl3 = { version = "0.22", features = ["ash", "use-pkg-config"] }
 backend-amd = { path = "../backend-amd" }
 

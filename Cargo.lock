@@ -2702,6 +2702,7 @@ dependencies = [
  "guest-gpu",
  "iced-x86",
  "libc",
+ "libloading",
  "mimalloc",
  "miniz_oxide 0.8.9",
  "objc2 0.6.5",
@@ -2721,6 +2722,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spirv-cross2",
+ "tempfile",
  "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
