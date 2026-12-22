@@ -182,6 +182,9 @@ struct DispatchInputs {
     buffers: Vec<Option<[u32; 4]>>,
     samplers: Vec<Option<[u32; 4]>>,
     images: Vec<Option<[u32; 8]>>,
+    /// Where the descriptor words were read in guest memory, when known (R2 07:04: the
+    /// layout veto holds only if no write-back can rewrite them).
+    sources: Option<Vec<(u64, u64)>>,
 }
 
 impl DispatchInputs {
@@ -197,7 +200,7 @@ impl DispatchInputs {
                 _ => {}
             }
         }
-        Ok(Self { info, descriptors, buffers, samplers, images })
+        Ok(Self { info, descriptors, buffers, samplers, images, sources: None })
     }
 
     fn for_table(saved: Option<Self>, code: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch, user: &[u32]) -> Result<Self, String> {
@@ -397,8 +400,11 @@ impl RetryKey {
 
 /// Whether a dispatch's in-place preparation refuses whatever happens to the bytes and
 /// ownership of its images: a view whose words alone have no in-place form.
+/// The descriptor words must also be beyond any write-back's reach: none was read from
+/// inside a shadowed range (a superset of what this write-back would write).
 fn impossible_layout(inputs: &DispatchInputs) -> bool {
-    inputs.info.plan.as_ref().is_ok_and(|plan| plan.impossible_image_layout(&inputs.images))
+    inputs.sources.as_ref().is_some_and(|sources| sources.iter().all(|&(va, n)| !reenc::shadowed_overlap(va, va.saturating_add(n))))
+        && inputs.info.plan.as_ref().is_ok_and(|plan| plan.impossible_image_layout(&inputs.images))
 }
 
 /// Per backend. Eviction costs an extra retry, never an extra refusal.
@@ -898,6 +904,7 @@ impl NativeBackend {
         let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), user, code_base, before_read);
         time("program: snapshot", t0.elapsed());
         let (descriptors, source_reads, scalar_reads) = snap?;
+        let source_reads_kept = source_reads.clone();
         let t_rest = Instant::now();
         let mut access = access(resources, &descriptors, &info.bounded_buffers);
         let scalar_unknown = scalar_reads.is_none();
@@ -909,8 +916,9 @@ impl NativeBackend {
         } else {
             access.reads = None;
         }
-        let DispatchInputs { buffers, samplers, images, descriptors, .. } =
-            &*saved.insert(DispatchInputs::decode(info.clone(), descriptors)?);
+        let mut decoded = DispatchInputs::decode(info.clone(), descriptors)?;
+        decoded.sources = Some(source_reads_kept);
+        let DispatchInputs { buffers, samplers, images, descriptors, .. } = &*saved.insert(decoded);
         // A view whose bytes are newest in a written native shadow reads that shadow (the image
         // table path), before any cached in-place program is reused.
         if let Some(i) = images.iter().position(|w| w.as_ref().is_some_and(|w| reenc::shadowed(reenc::tsharp_base(w)))) {
@@ -3006,7 +3014,8 @@ mod access_tests {
         let inputs = |view: Option<[u32; 8]>| {
             let mut images = vec![None; n];
             images[slot] = view;
-            DispatchInputs { info: info.clone(), descriptors: vec![None; n], buffers: vec![None; n], samplers: vec![None; n], images }
+            DispatchInputs { info: info.clone(), descriptors: vec![None; n], buffers: vec![None; n], samplers: vec![None; n], images,
+                sources: Some(vec![(0x7000_0050_0040, 32)]) }
         };
         let plain = [0x1234, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         let mut sw24 = plain;
@@ -3014,6 +3023,13 @@ mod access_tests {
         assert!(impossible_layout(&inputs(Some(sw24))));
         assert!(!impossible_layout(&inputs(Some(plain))));
         assert!(!impossible_layout(&inputs(None)));
+        // R2 07:04: a T# whose words sit inside a shadowed image range is not vetoed early,
+        // nor one whose sources are unknown.
+        reenc::mark_shadowed(0x7000_0050_0000, 0x7000_0051_0000);
+        assert!(!impossible_layout(&inputs(Some(sw24))));
+        reenc::unmark_shadowed(0x7000_0050_0000, 0x7000_0051_0000);
+        assert!(impossible_layout(&inputs(Some(sw24))));
+        assert!(!impossible_layout(&DispatchInputs { sources: None, ..inputs(Some(sw24)) }));
     }
 
     /// CODEX's review of 6783c1c1: a V#'s writer that finishes between the read and the test left the

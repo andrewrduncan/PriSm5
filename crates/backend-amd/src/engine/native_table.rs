@@ -851,7 +851,7 @@ impl NativeBackend {
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let t0 = std::time::Instant::now();
         let reused = inputs.is_some();
-        let DispatchInputs { info, descriptors, buffers, samplers, images } =
+        let DispatchInputs { info, descriptors, buffers, samplers, images, .. } =
             DispatchInputs::for_table(inputs, &self.code, self.host.as_ref(), launch, &user)?;
         super::time(if reused { "table: reused snapshot" } else { "table: descriptors" }, t0.elapsed());
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
