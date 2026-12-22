@@ -458,6 +458,7 @@ impl Lifter<'_> {
             M::Vpmaskmovd | M::Vmaskmovps => self.vmaskmov(i, 2),
             M::Vpmaskmovq | M::Vmaskmovpd => self.vmaskmov(i, 3),
             M::Vcvtph2ps => self.vcvtph2ps(i),
+            M::Vcvtps2ph => self.vcvtps2ph(i),
             M::Vpsadbw => self.vpsadbw(i),
             M::Vphminposuw => self.vphminposuw(i),
             M::Vstmxcsr | M::Vldmxcsr => self.mxcsr(i),
@@ -1792,6 +1793,33 @@ impl Lifter<'_> {
         }
         let d = Self::vreg(i, 0)?;
         self.a.fcvtl_h(false, d, x);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vcvtps2ph: singles to halves, rounded as imm8 says (bit 2 set: as MXCSR, which FPCR's
+    /// rounding mode follows); a 128-bit source's four halves fill the low 64 bits.
+    fn vcvtps2ph(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(2) as u32;
+        let set = imm & 4 == 0;
+        if set {
+            // x86 RC (nearest, down, up, toward zero) as FPCR.RMode (RN, RP, RM, RZ).
+            self.a.mrs_fpcr(T0);
+            self.a.mov(true, T1, T0);
+            self.a.mov_imm(false, T2, [0u64, 2, 1, 3][(imm & 3) as usize]);
+            self.a.bfi(true, T1, T2, 22, 2);
+            self.a.msr_fpcr(T1);
+        }
+        let x = self.vsrc(i, 1, 0, V0)?;
+        self.a.fcvtn_h(false, V1, x);
+        if i.op_register(1).is_ymm() {
+            let h = self.vsrc(i, 1, 1, V2)?;
+            self.a.fcvtn_h(true, V1, h);
+        }
+        if set {
+            self.a.msr_fpcr(T0);
+        }
+        self.vdst(i, 0, V1)?;
         self.clear_upper(i);
         Ok(())
     }

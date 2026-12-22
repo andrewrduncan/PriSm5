@@ -906,6 +906,11 @@ impl Asm {
     pub fn uaddlp(&mut self, q: bool, size: u32, d: u32, n: u32) {
         self.v2(0x2e20_2800, q, size, d, n);
     }
+    /// `fcvtn` to halves (to the low half, the rest zeroed; `q`: `fcvtn2`, the high half):
+    /// singles to half precision, rounded as FPCR says.
+    pub fn fcvtn_h(&mut self, q: bool, d: u32, n: u32) {
+        self.v2(0x0e21_6800, q, 0, d, n);
+    }
     /// `fcvtl` from halves (`q`: `fcvtl2`): half precision to single.
     pub fn fcvtl_h(&mut self, q: bool, d: u32, n: u32) {
         self.v2(0x0e21_7800, q, 0, d, n);
