@@ -1261,7 +1261,9 @@ fn worker() {
                 live_done();
             }
             Some((_, Job::Code(h))) => run_code(h),
-            Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
+            Some((r, Job::Gfx(i))) => {
+                run_gfx(i, r & STARTUP == 0);
+            }
         }
         lower();
     }
@@ -1350,9 +1352,9 @@ fn ambiguous_mesh_recipe(class: u8, makes_primitives: impl FnOnce() -> bool) -> 
 }
 
 /// Makes the learned graphics pipeline `i` from the programs of the
-/// objects created for its stages.
-fn run_gfx(i: usize, keep_ok: bool) {
-    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return };
+/// objects created for its stages. Returns whether this recipe was made or found.
+fn run_gfx(i: usize, keep_ok: bool) -> bool {
+    let Some(r) = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone())) else { return false };
     let (vs_addr, ps_addr) = {
         let m = HASH_ADDR.lock();
         let m = m.as_ref();
@@ -1440,14 +1442,17 @@ fn run_gfx(i: usize, keep_ok: bool) {
         Ok(Some(true)) => {
             GFX_DONE[0].fetch_add(1, Ordering::Relaxed);
             GFX_DONE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            true
         }
         Ok(Some(false)) => {
             GFX_DONE[2].fetch_add(1, Ordering::Relaxed);
+            true
         }
         Ok(None) | Err(_) => {
             if GFX_DONE[3].fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_default());
             }
+            false
         }
     }
 }
@@ -1487,9 +1492,8 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
 pub(crate) fn prepare_gfx(i: usize) -> bool {
-    let before = GFX_DONE[3].load(Ordering::Relaxed);
-    run_gfx(i, false);
-    GFX_DONE[3].load(Ordering::Relaxed) == before
+    // Other workers can increment GFX_DONE[3] during this job.
+    run_gfx(i, false)
 }
 
 /// Graphics pipelines made from objects: [created, their ns, present
@@ -2307,6 +2311,11 @@ mod tests {
         assert!(ambiguous_mesh_recipe(0, || true));
         assert!(!ambiguous_mesh_recipe(0, || false));
         assert!(ambiguous_mesh_recipe(u8::MAX, || true));
+    }
+
+    #[test]
+    fn missing_graphics_recipe_is_not_prepared() {
+        assert!(!prepare_gfx(usize::MAX));
     }
 
     /// A code record as `keep_code` appends it.
