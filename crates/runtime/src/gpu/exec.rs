@@ -6513,8 +6513,8 @@ fn split_awaited() -> bool {
 /// submit_coalesce`): [calls, batches in them, single submissions of a group, batches in them].
 pub static COALESCED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Fused submissions (`tune submit_fuse`): [submissions, batches in them,
-/// groups whose first batch went alone because the main queue was idle
-/// (`submit_fuse` 2)].
+/// groups whose first batch went alone before replaying the rest
+/// (`submit_fuse` 2 or 3)].
 pub static FUSED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Seamless chunks (`seamless_replay`): [fused groups
 /// replayed so, prologues moved into the first one's buffer, seams between
@@ -28794,7 +28794,7 @@ pub fn status() -> String {
         + &verify::args_line()
         + &wb_empty_line()
         + &format!(
-            "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches, {} single submissions with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone (the main queue idle)
+            "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches, {} single submissions with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone before replaying the rest
 ",
             super::tune::submit_coalesce(),
             COALESCED[0].load(Ordering::Relaxed),
