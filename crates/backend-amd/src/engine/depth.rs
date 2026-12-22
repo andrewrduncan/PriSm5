@@ -184,12 +184,13 @@ impl NativeBackend {
         surface.z_only = d.stencil_info >> 29 & 1 != 0;
         let control = read(0x28000);
         let view = slice_bits(first, last);
-        // (Kept if this draw is refused later on: the next one clears.)
-        if control & 1 != 0 { surface.clear_z |= view; }
-        if control & 2 != 0 { surface.clear_s |= view; }
+        // (This draw's own DB clear joins its local clear list only: nothing of a draw refused
+        // later changes the surface, MEM/R2 07:44-45. Accepted, its slices are drawn.)
+        let pending_z = surface.clear_z | if control & 1 != 0 { view } else { 0 };
+        let pending_s = surface.clear_s | if control & 2 != 0 { view } else { 0 };
         let clear = |plane: u64, bits: u128| (first..=last).filter(move |n| plane != 0 && bits >> n & 1 != 0);
-        let clear_z: Vec<u32> = clear(z, surface.clear_z).collect();
-        let clear_s: Vec<u32> = clear(s, surface.clear_s).collect();
+        let clear_z: Vec<u32> = clear(z, pending_z).collect();
+        let clear_s: Vec<u32> = clear(s, pending_s).collect();
         let va = surface.buffer.va;
         let mut words = Vec::new();
         if !clear_z.is_empty() || !clear_s.is_empty() {
@@ -225,7 +226,30 @@ impl NativeBackend {
     }
 
     /// The draw was built: its clears and writes to these slices are in its list.
-    pub(super) fn gfx12_depth_drawn(&self, key: Key, (first, last): (u32, u32)) {
+    /// A draw rendered `key`'s slices: applied when its node is accepted (MEM 07:44).
+    pub(super) fn gfx12_depth_drawn(&self, key: Key, slices: (u32, u32)) {
+        NODE_DEPTH.with(|d| d.borrow_mut().push(DepthEffect::Drawn(key, slices)));
+    }
+
+    /// Guest work other than a draw wrote `[va, va + bytes)`: applied when its node is accepted
+    /// (MEM 07:44: a metadata write taken for a clear must not come from a refused node).
+    pub(super) fn gfx12_depth_written(&self, va: u64, bytes: u64, value: Option<u32>) {
+        NODE_DEPTH.with(|d| d.borrow_mut().push(DepthEffect::Written(va, bytes, value)));
+    }
+
+    /// The current node was accepted: its depth effects, in order.
+    pub(super) fn commit_node_depth(&self) {
+        // (And the node's colour metadata checks.)
+        self.commit_node_colour_dcc();
+        for effect in NODE_DEPTH.with(|d| std::mem::take(&mut *d.borrow_mut())) {
+            match effect {
+                DepthEffect::Drawn(key, slices) => self.apply_depth_drawn(key, slices),
+                DepthEffect::Written(va, bytes, value) => self.apply_depth_written(va, bytes, value),
+            }
+        }
+    }
+
+    fn apply_depth_drawn(&self, key: Key, (first, last): (u32, u32)) {
         if let Some(surface) = self.graphics.gfx12_depths.lock().unwrap().get_mut(&key) {
             surface.clear_z &= !slice_bits(first, last);
             surface.clear_s &= !slice_bits(first, last);
@@ -234,10 +258,12 @@ impl NativeBackend {
     }
 
     /// Guest work other than a draw writes `[va, va + bytes)`, with `value` throughout if known.
-    pub(super) fn gfx12_depth_written(&self, va: u64, bytes: u64, value: Option<u32>) {
+    fn apply_depth_written(&self, va: u64, bytes: u64, value: Option<u32>) {
         if !self.gfx.is_gfx12() {
             return;
         }
+        // (And a colour target's: the same writes clear DCC metadata.)
+        self.gfx12_colour_meta_written(va, bytes, value);
         for (key, surface) in self.graphics.gfx12_depths.lock().unwrap().iter_mut() {
             let Some(htile) = surface.htile else { continue };
             let (cleared, stencil) = metadata_clears(htile, surface.layers, surface.z_only, va, va.saturating_add(bytes), value);
@@ -358,5 +384,32 @@ mod tests {
             assert_eq!(data.read_u64(at), expected, "at {at:#x}");
         }
         assert!(dev.new_fault().is_none());
+    }
+}
+
+/// A node's effects on the depth surfaces, applied when it is accepted.
+enum DepthEffect {
+    Drawn(Key, (u32, u32)),
+    Written(u64, u64, Option<u32>),
+}
+
+thread_local! {
+    static NODE_DEPTH: std::cell::RefCell<Vec<DepthEffect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The current node was refused (or a list starts): its depth effects are dropped.
+pub(super) fn refuse_node_depth() {
+    super::colour_dcc::refuse_node_colour_dcc();
+    NODE_DEPTH.with(|d| d.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod node_depth_tests {
+    /// MEM 07:44: depth effects wait for their node; a refused node's are dropped.
+    #[test]
+    fn a_refused_node_leaves_no_depth_effect() {
+        super::NODE_DEPTH.with(|d| d.borrow_mut().push(super::DepthEffect::Written(0x1000, 64, None)));
+        super::refuse_node_depth();
+        assert!(super::NODE_DEPTH.with(|d| d.borrow().is_empty()));
     }
 }

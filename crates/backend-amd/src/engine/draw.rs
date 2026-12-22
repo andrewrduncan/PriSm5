@@ -26,6 +26,11 @@ pub(super) struct Gfx {
     pub(super) gfx12_depths: Mutex<HashMap<super::depth::Key, super::depth::Surface>>,
     /// The program that fills a depth plane: its address and VGPRs.
     pub(super) depth_fill: OnceLock<Result<(u64, u32), String>>,
+    /// Colour targets with guest DCC metadata, by guest base (`colour_dcc`), and the program
+    /// passes that check a metadata clear and fill, with their flags.
+    pub(super) colour_dcc: Mutex<HashMap<u64, super::colour_dcc::Dcc>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) colour_dcc_fill: OnceLock<Result<((u64, u32), (u64, u32), GpuBuf), String>>,
     /// Placed stages and refusals, in memory for this process only: every admission switch
     /// (DS_NATIVE_GFX12_*, DS_NATIVE_DIAG_OFF) and the bridge are fixed for the process, so a
     /// result cannot outlive its setting. A switch made changeable at run time must clear this
@@ -50,6 +55,9 @@ pub(super) struct Gfx {
 }
 
 thread_local! {
+    /// Private colour targets the current node rendered, marked rendered when it is accepted.
+    static NODE_RENDERED: std::cell::RefCell<Vec<Gfx12ColourKey>> = const { std::cell::RefCell::new(Vec::new()) };
+
     /// DS_NATIVE_DRAW_LOG=display: the current draw's PS resource line.
     static LAST_PS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
@@ -942,6 +950,20 @@ impl NativeBackend {
         eprintln!("native target dump at flip {flip}: done");
     }
 
+    /// The node that rendered `NODE_RENDERED`'s private colour targets was accepted.
+    pub(super) fn commit_node_rendered(&self) {
+        let keys = NODE_RENDERED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        if keys.is_empty() {
+            return;
+        }
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        for key in keys {
+            if let Some(shadow) = shadows.get_mut(&key) {
+                shadow.rendered = true;
+            }
+        }
+    }
+
     pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
         if self.gfx.is_gfx12() {
             for (&(base, _, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
@@ -998,6 +1020,8 @@ impl NativeBackend {
         let mut into_shadows = Vec::new();
         let mut render_targets = Vec::new();
         let mut unbound_colours = Vec::new();
+        // (Guest base, backing, bytes) of the targets with a private layout: a metadata clear.
+        let mut dcc_bound: Vec<(u64, u64, u64)> = Vec::new();
         let array = array_cb::ArrayCb::find(&read, target_mask)
             .filter(|a| !self.host.is_display_buffer(a.base()));
         let mut colours = std::array::from_fn(|slot| {
@@ -1018,10 +1042,13 @@ impl NativeBackend {
                     // (Its write is a shader write published after encoding, as an array colour's,
                     // not a raw guest write: that would write the shadow back and leave it
                     // clean before this draw runs. MEM/R2 07:16.)
+                    let data = u64::from(width) * u64::from(height) * bytes;
+                    self.gfx12_colour_dcc_bound(base, guest.info, guest.dcc_base, data);
                     if !crate::watchdog::diag_off("colour-into-shadow")
                         && let Some(image) = self.latest_written_shadow(base)
                         && let Some(va) = image.linear_colour_va(width, height, bytes)
                     {
+                        dcc_bound.push((base, va, data));
                         render_targets.push(base);
                         into_shadows.push(image);
                         return Some(ColorTarget { va, width, height, layout });
@@ -1031,6 +1058,7 @@ impl NativeBackend {
                     }
                     match self.gfx12_colour_shadow(key, layout) {
                         Ok(target) => {
+                            dcc_bound.push((base, target.va, data));
                             rendered_shadows.push(key);
                             render_targets.push(base);
                             spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * bytes));
@@ -1222,18 +1250,27 @@ s_endpgm
             self.skipped.note_unbound_colour(&reason);
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        // (A check that cannot be made leaves the backing as it was, and is tried again.)
+        let (colour_clears, checked, metadata_reads) = self.gfx12_colour_dcc_fills(&dcc_bound).unwrap_or_else(|why| {
+            gfx12_state::warn_bringup(format!("colour metadata clear check: {why}"));
+            (Vec::new(), Vec::new(), Vec::new())
+        });
+        if let Some(reads) = &mut spans.reads {
+            reads.extend(metadata_reads);
+        }
         if !clears.is_empty() {
             ib.w.splice(0..0, clears);
         }
+        if !colour_clears.is_empty() {
+            ib.w.splice(0..0, colour_clears);
+        }
+        self.gfx12_colour_dcc_drawn(&checked);
         if let (Some(key), Some(target)) = (depth_key, &bindings.depth) {
             self.gfx12_depth_drawn(key, target.slices);
         }
-        // This queue orders the raster writes before any later draw's sampling.
-        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
-        for key in rendered_shadows {
-            shadows.get_mut(&key).unwrap().rendered = true;
-        }
-        drop(shadows);
+        // This queue orders the raster writes before any later draw's sampling. (Marked
+        // rendered when the node is accepted: `commit_node_rendered`, MEM 07:41.)
+        NODE_RENDERED.with(|r| r.borrow_mut().extend(rendered_shadows));
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
         Ok((Item::Raw(ib.w), spans))
     }
@@ -1667,6 +1704,11 @@ fn es_class_key(class: Result<Vec<u32>, String>, table_entry: bool, table: impl 
             key
         }
     }
+}
+
+/// The current node was refused: what it rendered is not newer than anything.
+pub(super) fn refuse_node_rendered() {
+    NODE_RENDERED.with(|r| r.borrow_mut().clear());
 }
 
 /// The placed-stage key part of a GFX12 pixel stage: its in-place class, or of a refusal only
