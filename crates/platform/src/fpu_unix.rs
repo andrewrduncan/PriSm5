@@ -1,6 +1,9 @@
-//! New guest threads match the Windows CreateThread entry environment: masked exceptions,
-//! round-to-nearest, x87 53-bit precision. Shared fresh guest fibers independently use 0x037f.
-//! Round 5 used 0x037f for threads too; matching fibers was not evidence for thread defaults.
+//! New guest threads and fibers start with the console's controls (`guest()`): every exception
+//! masked, round-to-nearest, flush-to-zero and denormals-are-zero (MXCSR 0x9fc0), x87 64-bit
+//! precision (0x037f). Measured on a PS5 (firmware 12.70) for the main thread, pthreads and
+//! scePthreadCreate threads (AnyPS5 issue 7548); Kyty starts threads the same way. In Uncharted
+//! the old 0x1f80 gave NaN in Havok's collision casts. `DS_FP_OLD=1` keeps the old values
+//! (x87 0x027f, MXCSR 0x1f80). Our own threads keep the host's defaults (`HOST`).
 //! Linux pthreads inherit their creator's controls (which may be running guest code).
 //! sigreturn restores the interrupted FP state; a recovery handler must not reset it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,13 +12,22 @@ pub struct Controls {
     pub mxcsr: u32,
 }
 
-// TODO(census 15): AnyPS5 runs guests with FTZ/DAZ (MXCSR 0x9fc0); confirm the console's
-// value on hardware before changing it (physics stability).
-pub const GUEST: Controls = Controls { x87: 0x027f, mxcsr: 0x1f80 };
+/// The console's controls for a new thread or fiber (see the module text).
+pub const CONSOLE: Controls = Controls { x87: 0x037f, mxcsr: 0x9fc0 };
+/// The controls guest threads started with before (`DS_FP_OLD=1`).
+pub const OLD: Controls = Controls { x87: 0x027f, mxcsr: 0x1f80 };
+/// The host's defaults: exceptions masked, round-to-nearest, denormals kept, x87 64-bit.
+pub const HOST: Controls = Controls { x87: 0x037f, mxcsr: 0x1f80 };
+
+/// The controls a new guest thread or fiber starts with: `CONSOLE`, or `OLD` with `DS_FP_OLD=1`.
+pub fn guest() -> Controls {
+    static G: std::sync::OnceLock<Controls> = std::sync::OnceLock::new();
+    *G.get_or_init(|| if std::env::var("DS_FP_OLD").ok().as_deref() == Some("1") { OLD } else { CONSOLE })
+}
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn controls() -> Controls {
-    GUEST
+    HOST
 }
 
 /// (No x87 or MXCSR without title code: ARM's FPCR keeps its default.)
@@ -27,7 +39,7 @@ pub fn enter(_before: impl FnOnce(Controls)) {}
 
 #[cfg(target_arch = "x86_64")]
 pub fn controls() -> Controls {
-    let mut c = GUEST;
+    let mut c = HOST;
     unsafe { std::arch::asm!("fnstcw [{cw}]", "stmxcsr [{mx}]", cw = in(reg) &mut c.x87, mx = in(reg) &mut c.mxcsr, options(nostack, preserves_flags)); }
     c
 }
@@ -59,7 +71,7 @@ pub fn modes(m: u32) -> u32 {
 pub fn enter(before_reset: impl FnOnce(Controls)) {
     let before = controls();
     before_reset(before);
-    let guest = if inherit() { Controls { x87: GUEST.x87, mxcsr: modes(before.mxcsr) } } else { GUEST };
+    let guest = if inherit() { Controls { x87: guest().x87, mxcsr: modes(before.mxcsr) } } else { guest() };
     // Logging formats a floating-point timestamp and can set MXCSR exception flags.
     unsafe {
         std::arch::asm!("fninit", options(nostack));
@@ -86,7 +98,7 @@ mod tests {
             }).join().unwrap();
             unsafe { set(original); }
             assert_eq!(child.0, changed);
-            assert_eq!(child.1, GUEST);
+            assert_eq!(child.1, guest());
         }).join().unwrap();
     }
 }

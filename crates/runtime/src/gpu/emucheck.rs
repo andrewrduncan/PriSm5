@@ -244,7 +244,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         }
         let c = fpu::controls();
         // SAFETY: the defaults: exceptions masked, rounding to nearest, denormals kept.
-        unsafe { fpu::set(fpu::GUEST) };
+        unsafe { fpu::set(fpu::HOST) };
         (c.mxcsr, Back(c))
     };
     let p = interpret(cp, groups, initiator);
