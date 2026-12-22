@@ -153,8 +153,9 @@ pub unsafe fn from_handle<'a>(h: u64) -> Option<&'a Equeue> {
 /// leaves its old timer without effect.
 #[derive(Default)]
 struct HrTimers {
-    due: BinaryHeap<Reverse<(Instant, u64, u64, i32)>>,
-    current: HashMap<(u64, i32), u64>,
+    /// When, which one (`current`), its queue, id, filter, and the period of a repeating one.
+    due: BinaryHeap<Reverse<(Instant, u64, u64, i32, i16, Option<Duration>)>>,
+    current: HashMap<(u64, i32, i16), u64>,
     count: u64,
 }
 
@@ -167,7 +168,7 @@ fn hr_timer_thread() {
     let (lock, cv) = &*HR_TIMERS;
     let mut t = lock.lock();
     loop {
-        let Some(&Reverse((at, n, h, id))) = t.due.peek() else {
+        let Some(&Reverse((at, n, h, id, filter, period))) = t.due.peek() else {
             cv.wait(&mut t);
             continue;
         };
@@ -176,11 +177,21 @@ fn hr_timer_thread() {
             continue;
         }
         t.due.pop();
-        if t.current.get(&(h, id)) == Some(&n) {
-            t.current.remove(&(h, id));
+        if t.current.get(&(h, id, filter)) == Some(&n) {
+            match period {
+                // (Late by a period or more: the missed ones are this one event.)
+                Some(p) => {
+                    let now = Instant::now();
+                    let next = if at + p > now { at + p } else { now + p };
+                    t.due.push(Reverse((next, n, h, id, filter, period)));
+                }
+                None => {
+                    t.current.remove(&(h, id, filter));
+                }
+            }
             // (Under the lock: a delete that has returned is not followed by the event.)
             if let Some(q) = unsafe { from_handle(h) } {
-                q.trigger(id as u64, EVFILT_HRTIMER, Some(1), None);
+                q.trigger(id as u64, filter, Some(1), None);
             }
         }
     }
@@ -199,16 +210,37 @@ sysv! {
         q.add(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
         t.count += 1;
         let n = t.count;
-        t.current.insert((h, id), n);
-        t.due.push(Reverse((at, n, h, id)));
+        t.current.insert((h, id, EVFILT_HRTIMER), n);
+        t.due.push(Reverse((at, n, h, id, EVFILT_HRTIMER, None)));
         cv.notify_one();
         0
     }
     fn sceKernelDeleteHRTimerEvent(h: u64, id: i32) -> i32 {
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         let mut t = HR_TIMERS.0.lock();
-        t.current.remove(&(h, id));
+        t.current.remove(&(h, id, EVFILT_HRTIMER));
         if q.remove(id as u64, EVFILT_HRTIMER) { 0 } else { sce(ENOENT) }
+    }
+    /// A repeating timer: an event every `usec` microseconds until it is deleted.
+    fn sceKernelAddTimerEvent(h: u64, id: i32, usec: u32, udata: u64) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        if usec == 0 { return sce(EINVAL); }
+        let p = Duration::from_micros(usec as u64);
+        let (lock, cv) = &*HR_TIMERS;
+        let mut t = lock.lock();
+        q.add(id as u64, EVFILT_TIMER, EV_CLEAR, udata);
+        t.count += 1;
+        let n = t.count;
+        t.current.insert((h, id, EVFILT_TIMER), n);
+        t.due.push(Reverse((Instant::now() + p, n, h, id, EVFILT_TIMER, Some(p))));
+        cv.notify_one();
+        0
+    }
+    fn sceKernelDeleteTimerEvent(h: u64, id: i32) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        let mut t = HR_TIMERS.0.lock();
+        t.current.remove(&(h, id, EVFILT_TIMER));
+        if q.remove(id as u64, EVFILT_TIMER) { 0 } else { sce(ENOENT) }
     }
 }
 
@@ -278,7 +310,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libkernel", [sceKernelAddHRTimerEvent, sceKernelDeleteHRTimerEvent]);
+    reg!(r, "libkernel", [sceKernelAddHRTimerEvent, sceKernelDeleteHRTimerEvent, sceKernelAddTimerEvent, sceKernelDeleteTimerEvent]);
     reg!(r, "libkernel", [
         sceKernelCreateEqueue, sceKernelDeleteEqueue, sceKernelWaitEqueue, sceKernelAddUserEvent,
         sceKernelAddUserEventEdge, sceKernelTriggerUserEvent, sceKernelDeleteUserEvent, sceKernelGetEventId,
@@ -338,6 +370,27 @@ mod hr_timer_tests {
             assert_eq!(sceKernelDeleteHRTimerEvent(h, 8), sce(ENOENT));
             assert_eq!(wait(20), 2);
             assert_eq!(sceKernelAddHRTimerEvent(h, 8, &[0, 1_000_000_000], 0), sce(EINVAL));
+        }
+    }
+
+    #[test]
+    fn a_timer_event_repeats_until_it_is_deleted() {
+        unsafe {
+            let mut h = 0u64;
+            assert_eq!(sceKernelCreateEqueue(&mut h, c"t".as_ptr() as _), 0);
+            let q = from_handle(h).unwrap();
+            let mut ev = [Kevent::default(); 4];
+            assert_eq!(sceKernelAddTimerEvent(h, 7, 0, 0), sce(EINVAL));
+            assert_eq!(sceKernelAddTimerEvent(h, 7, 2000, 5), 0);
+            for _ in 0..3 {
+                assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_secs(5))), 1);
+                assert_eq!((ev[0].ident, ev[0].filter, ev[0].udata), (7, EVFILT_TIMER, 5));
+            }
+            // A one-shot timer of the same id is another event.
+            assert_eq!(sceKernelDeleteHRTimerEvent(h, 7), sce(ENOENT));
+            assert_eq!(sceKernelDeleteTimerEvent(h, 7), 0);
+            assert_eq!(sceKernelDeleteTimerEvent(h, 7), sce(ENOENT));
+            assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(20))), 0);
         }
     }
 }
