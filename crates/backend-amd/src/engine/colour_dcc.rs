@@ -11,6 +11,10 @@
 //! uncompressed, keep the texels; 0x40/0x80/0xc0/0x20: clears to 0001/1110/1111/the register
 //! colour, which need the target's format; or real compressed blocks) leaves the backing alone,
 //! and the CPU counts it in the skip table at the target's next check ('colour metadata mixed').
+//! A target bound for the first time (or with new metadata) is checked too: metadata that is all
+//! 0x00 means cleared, whoever wrote it. A check is consumed only when the node of its draw is
+//! accepted (with the depth effects, NATIVE 702c1012); a refused draw's fill never ran. A
+//! metadata range not live in the VM is not checked; a checked one is among the draw's reads.
 //! `DS_NATIVE_DIAG_OFF=dcc-clear` turns the check off.
 use super::*;
 use crate::pm4::gfx12_state;
@@ -107,11 +111,12 @@ impl NativeBackend {
             return;
         }
         let meta_bytes = meta_bytes(data);
+        // (First bound, or with new metadata: checked at this draw.)
         let next = targets.len() as u32;
-        let entry = targets.entry(base).or_insert(Dcc { meta: dcc_base, meta_bytes, check: false,
+        let entry = targets.entry(base).or_insert(Dcc { meta: dcc_base, meta_bytes, check: true,
             flag: (next < FLAGS).then_some(next), checked: false });
         if (entry.meta, entry.meta_bytes) != (dcc_base, meta_bytes) {
-            (entry.meta, entry.meta_bytes, entry.check) = (dcc_base, meta_bytes, false);
+            (entry.meta, entry.meta_bytes, entry.check) = (dcc_base, meta_bytes, true);
         }
     }
 
@@ -131,15 +136,15 @@ impl NativeBackend {
     }
 
     /// The packets that clear the bound targets `(guest base, backing va, bytes)` whose metadata
-    /// was written as a clear, and those targets' bases (`gfx12_colour_dcc_drawn` once the draw
-    /// is built).
-    pub(super) fn gfx12_colour_dcc_fills(&self, bound: &[(u64, u64, u64)]) -> Result<(Vec<u32>, Vec<u64>), String> {
+    /// was written as a clear, those targets' bases (`gfx12_colour_dcc_drawn` once the draw is
+    /// built) and the metadata ranges the packets read.
+    pub(super) fn gfx12_colour_dcc_fills(&self, bound: &[(u64, u64, u64)]) -> Result<(Vec<u32>, Vec<u64>, Vec<(u64, u64)>), String> {
         let wanted = {
             let targets = self.graphics.colour_dcc.lock().unwrap();
             bound.iter().any(|(base, ..)| targets.get(base).is_some_and(|dcc| dcc.check && dcc.flag.is_some()))
         };
-        if !wanted {
-            return Ok((Vec::new(), Vec::new()));
+        if !wanted || crate::watchdog::diag_off("dcc-clear") {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let lift = |listing: &str| -> Result<(u64, u32), String> {
             let program = self.bridge.lift(self.gfx, listing, Some(RSRC2), 0)?;
@@ -155,6 +160,10 @@ impl NativeBackend {
             for &(base, va, bytes) in bound {
                 let Some(dcc) = targets.get_mut(&base).filter(|dcc| dcc.check) else { continue };
                 let Some(slot) = dcc.flag else { continue };
+                if !self.queues.vm().gpu_live(dcc.meta, dcc.meta_bytes) {
+                    gfx12_state::warn_bringup(format!("colour {base:#x}: metadata {:#x}+{:#x} not live in the VM, not checked", dcc.meta, dcc.meta_bytes));
+                    continue;
+                }
                 let at = u64::from(slot) * 4;
                 if dcc.checked {
                     // (The last check's flag: a frame or more ago, so as a rule retired.)
@@ -167,10 +176,7 @@ impl NativeBackend {
                     }
                 }
                 match launch(va, bytes, dcc.meta, dcc.meta_bytes, flags.va + at) {
-                    Some(l) => {
-                        dcc.checked = true;
-                        due.push((base, at, l));
-                    }
+                    Some(l) => due.push((base, at, l, (dcc.meta, dcc.meta_bytes))),
                     None => gfx12_state::warn_bringup(format!("colour {base:#x}: metadata written, but {bytes:#x} bytes are not whole fill groups")),
                 }
             }
@@ -183,7 +189,7 @@ impl NativeBackend {
             super::time("draw: colour metadata clear applied", Duration::ZERO);
         }
         if due.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let dispatch = |ib: &mut Ib, code: (u64, u32), user: &[u32; 7], groups: u32| ib.dispatch(&Dispatch {
             code_va: code.0, rsrc1: ((code.1.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25),
@@ -192,35 +198,63 @@ impl NativeBackend {
             user: user.to_vec(),
         });
         let mut ib = Ib::for_ring(true, false);
-        for (_, at, _) in &due {
+        for (_, at, ..) in &due {
             ib.write_data(flags.va + at, &[0]);
         }
         // (The metadata's writer ran before, in this queue's order. The CP's flag writes and the
         // shaders' meet past GL2: written back and invalidated each time.)
         ib.acquire_inv();
-        for (_, _, (user, check_groups, _)) in &due {
+        for (_, _, (user, check_groups, _), _) in &due {
             dispatch(&mut ib, *check, user, *check_groups);
         }
         ib.cs_partial_flush();
         ib.acquire_inv();
-        for (_, _, (user, _, fill_groups)) in &due {
+        for (_, _, (user, _, fill_groups), _) in &due {
             dispatch(&mut ib, *fill, user, *fill_groups);
         }
         ib.cs_partial_flush();
         ib.acquire_inv();
         super::time("draw: colour metadata clear checked", Duration::ZERO);
-        Ok((ib.w, due.into_iter().map(|(base, ..)| base).collect()))
+        let reads = due.iter().map(|&(.., range)| range).collect();
+        Ok((ib.w, due.into_iter().map(|(base, ..)| base).collect(), reads))
     }
 
-    /// The draw that checked these targets' metadata was built.
+    /// The draw that checked these targets' metadata was built: consumed when its node is
+    /// accepted (`commit_node_colour_dcc`).
     pub(super) fn gfx12_colour_dcc_drawn(&self, bases: &[u64]) {
-        let mut targets = self.graphics.colour_dcc.lock().unwrap();
-        for base in bases {
-            if let Some(dcc) = targets.get_mut(base) {
-                dcc.check = false;
-            }
+        if !bases.is_empty() {
+            NODE_DCC.with(|n| n.borrow_mut().extend_from_slice(bases));
         }
     }
+
+    /// The current node was accepted: its checks are consumed, and their flags read next time.
+    pub(super) fn commit_node_colour_dcc(&self) {
+        let bases = NODE_DCC.with(|n| std::mem::take(&mut *n.borrow_mut()));
+        if bases.is_empty() {
+            return;
+        }
+        let mut targets = self.graphics.colour_dcc.lock().unwrap();
+        consume(&mut targets, &bases);
+    }
+}
+
+/// Checks run by an accepted node: done, and their flags hold a result.
+fn consume(targets: &mut HashMap<u64, Dcc>, bases: &[u64]) {
+    for base in bases {
+        if let Some(dcc) = targets.get_mut(base) {
+            (dcc.check, dcc.checked) = (false, true);
+        }
+    }
+}
+
+thread_local! {
+    /// The current node's checked targets, consumed when it is accepted.
+    static NODE_DCC: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The current node was refused (or a list starts): its checks stay due.
+pub(super) fn refuse_node_colour_dcc() {
+    NODE_DCC.with(|n| n.borrow_mut().clear());
 }
 
 #[cfg(test)]
@@ -278,6 +312,19 @@ mod tests {
         let last = meta.len() - 1;
         let groups = (meta.len() * 4).div_ceil(256);
         u32::from((0..groups * 64).any(|lane| meta[lane.min(last)] != 0))
+    }
+
+    /// CODEX 07:44: a check is consumed only by an accepted node; a refused draw's stays due.
+    #[test]
+    fn a_refused_draw_leaves_its_check_due() {
+        let mut targets = HashMap::new();
+        targets.insert(0x1000, Dcc { meta: 0x2000, meta_bytes: 64, check: true, flag: Some(0), checked: false });
+        NODE_DCC.with(|n| n.borrow_mut().push(0x1000));
+        refuse_node_colour_dcc();
+        consume(&mut targets, &NODE_DCC.with(|n| std::mem::take(&mut *n.borrow_mut())));
+        assert!(targets[&0x1000].check && !targets[&0x1000].checked);
+        consume(&mut targets, &[0x1000]);
+        assert!(!targets[&0x1000].check && targets[&0x1000].checked);
     }
 
     #[test]

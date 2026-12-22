@@ -1251,10 +1251,13 @@ s_endpgm
         }
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
         // (A check that cannot be made leaves the backing as it was, and is tried again.)
-        let (colour_clears, checked) = self.gfx12_colour_dcc_fills(&dcc_bound).unwrap_or_else(|why| {
+        let (colour_clears, checked, metadata_reads) = self.gfx12_colour_dcc_fills(&dcc_bound).unwrap_or_else(|why| {
             gfx12_state::warn_bringup(format!("colour metadata clear check: {why}"));
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         });
+        if let Some(reads) = &mut spans.reads {
+            reads.extend(metadata_reads);
+        }
         if !clears.is_empty() {
             ib.w.splice(0..0, clears);
         }

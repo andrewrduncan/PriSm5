@@ -239,6 +239,8 @@ impl NativeBackend {
 
     /// The current node was accepted: its depth effects, in order.
     pub(super) fn commit_node_depth(&self) {
+        // (And the node's colour metadata checks.)
+        self.commit_node_colour_dcc();
         for effect in NODE_DEPTH.with(|d| std::mem::take(&mut *d.borrow_mut())) {
             match effect {
                 DepthEffect::Drawn(key, slices) => self.apply_depth_drawn(key, slices),
@@ -397,6 +399,7 @@ thread_local! {
 
 /// The current node was refused (or a list starts): its depth effects are dropped.
 pub(super) fn refuse_node_depth() {
+    super::colour_dcc::refuse_node_colour_dcc();
     NODE_DEPTH.with(|d| d.borrow_mut().clear());
 }
 
