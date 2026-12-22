@@ -10,7 +10,7 @@ use super::timeline;
 use guest_gpu::ir::{Frame, Node, Op, Wait};
 use guest_gpu::registers::{Bank, Registers};
 use guest_gpu::state::GuestState;
-use guest_gpu::walk::{Host, Item, Problem, Range, Seal, Stop, Walk, Walked};
+use guest_gpu::walk::{Host, Item, Problem, Range, Refusal, Seal, Stop, Walk, Walked};
 use guest_gpu::worklist::{Builder, SubmittedWait, TrackedRegisters};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,6 +43,12 @@ static NODES: AtomicU64 = AtomicU64::new(0);
 // Aggregate time across queue threads, excluding translation and submission.
 static PAUSE_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
+/// Why waits and command reads went to the CPU, by [`Refusal`] (B0, overhaul/GPU-SIDE-CP.md).
+static REFUSED: [AtomicU64; Refusal::ALL.len()] = [const { AtomicU64::new(0) }; Refusal::ALL.len()];
+
+fn refusals_text(per: f64) -> String {
+    Refusal::ALL.iter().map(|&r| format!("{r:?} {:.2}", REFUSED[r as usize].load(Ordering::Relaxed) as f64 / per)).collect::<Vec<_>>().join(", ")
+}
 
 #[cfg(all(target_os = "macos", feature = "metal-native"))]
 static METAL_FRONT_LABEL_NS: AtomicU64 = AtomicU64::new(0);
@@ -96,11 +102,15 @@ fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), In
 /// Sum of pause durations across queue threads, not elapsed frame time.
 pub(super) fn movie_sample(playing: bool, flip: u64) {
     static WINDOW: std::sync::Mutex<Option<(u64, [u64; 5], [u64; 5])>> = std::sync::Mutex::new(None);
+    static REFUSED_AT: std::sync::Mutex<[u64; Refusal::ALL.len()]> = std::sync::Mutex::new([0; Refusal::ALL.len()]);
     let mut window = WINDOW.lock().unwrap();
     if playing {
         let [memory, label, display] = PAUSE_NS.each_ref().map(|v| v.load(Ordering::Relaxed));
         let sample = [memory, label, display, SEALED[Seal::Wait as usize].load(Ordering::Relaxed),
             SEALED[Seal::Load as usize].load(Ordering::Relaxed)];
+        if window.is_none() {
+            *REFUSED_AT.lock().unwrap() = REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        }
         window.get_or_insert((flip, sample, sample)).2 = sample;
     } else if let Some((first, start, end)) = window.take() {
         let n = flip.saturating_sub(first + 1);
@@ -108,6 +118,11 @@ pub(super) fn movie_sample(playing: bool, flip: u64) {
         let delta = |i: usize| end[i].saturating_sub(start[i]) as f64 / n as f64;
         eprintln!("native movie queue pauses per flip (thread ms) memory {:.3}, label {:.3}, display {:.3}. Seals per flip Wait {:.2}, Load {:.2}",
             delta(0) / 1e6, delta(1) / 1e6, delta(2) / 1e6, delta(3), delta(4));
+        let at = *REFUSED_AT.lock().unwrap();
+        let why: Vec<String> = Refusal::ALL.iter().map(|&r| {
+            format!("{r:?} {:.2}", REFUSED[r as usize].load(Ordering::Relaxed).saturating_sub(at[r as usize]) as f64 / n as f64)
+        }).collect();
+        eprintln!("native movie CPU waits and reads per flip, by first refusal: {}", why.join(", "));
     }
 }
 
@@ -115,7 +130,8 @@ pub fn status() -> String {
     const KINDS: [Seal; 9] = [Seal::Wait, Seal::Load, Seal::Branch, Seal::Conditional, Seal::Rewind, Seal::Display, Seal::Buffer, Seal::BufferEnd, Seal::Length];
     let by: Vec<String> = KINDS.iter().map(|&k| format!("{k:?} {}", SEALED[k as usize].load(Ordering::Relaxed))).collect();
     let n: u64 = SEALED.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-    format!("work lists: {n} of {} nodes, ended by: {}; {} ended for what their own shaders might write", NODES.load(Ordering::Relaxed), by.join(", "), FOR_SHADERS.load(Ordering::Relaxed))
+    format!("work lists: {n} of {} nodes, ended by: {}; {} ended for what their own shaders might write; CPU waits and reads by first refusal: {}",
+        NODES.load(Ordering::Relaxed), by.join(", "), FOR_SHADERS.load(Ordering::Relaxed), refusals_text(1.0))
 }
 
 struct Guest {
@@ -431,6 +447,9 @@ impl Host for Guest {
             cp::note_flip_clock();
         }
         None
+    }
+    fn refused(&mut self, why: Refusal) {
+        REFUSED[why as usize].fetch_add(1, Ordering::Relaxed);
     }
     fn problem(&mut self, p: Problem) {
         static SAID: AtomicU64 = AtomicU64::new(0);

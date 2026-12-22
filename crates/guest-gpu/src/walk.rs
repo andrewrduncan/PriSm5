@@ -51,6 +51,38 @@ pub enum Seal {
     Length,
 }
 
+/// Why a wait or a command read went to the CPU (B0, overhaul/GPU-SIDE-CP.md): the first test
+/// that kept it off the GPU, when it ended a non-empty list, and whether the walk then stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The host has no in-list waits.
+    WaitNotNative,
+    /// The open list carries completion items.
+    WaitItems,
+    /// The open list's CP writes the label.
+    WaitOpenWrite,
+    /// The open list's shaders may write the label.
+    WaitShaders,
+    /// No proved writer in the list or submitted, and not already met.
+    WaitNoProducer,
+    /// The walk stopped for the wait (not met on the CPU either).
+    WaitStopped,
+    /// A read (LOAD pairs, COPY_DATA to a register, an IB) after a wait that may fall back to
+    /// the CPU at submission.
+    ReadReceipts,
+    /// The open list's CP writes the bytes read.
+    ReadOpenWrite,
+    /// The open list's shaders may write the bytes read.
+    ReadShaders,
+    /// The walk stopped for submitted work that may still write them.
+    ReadStopped,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 10] = [Refusal::WaitNotNative, Refusal::WaitItems, Refusal::WaitOpenWrite, Refusal::WaitShaders,
+        Refusal::WaitNoProducer, Refusal::WaitStopped, Refusal::ReadReceipts, Refusal::ReadOpenWrite, Refusal::ReadShaders, Refusal::ReadStopped];
+}
+
 /// What the queue waits for. The work before it has been submitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -118,6 +150,8 @@ pub trait Host {
     fn shaders_write(&self, open: &WorkList, r: Range) -> bool;
     /// Allow narrow label proofs and already satisfied comparisons on capable hosts.
     fn batch_proved_waits(&self) -> bool { true }
+    /// A wait or read went to the CPU, and why (counters only).
+    fn refused(&mut self, _why: Refusal) {}
     /// Register loads can use a more precise proof than waits or indirect command fetches.
     fn load_may_change(&self, open: &WorkList, r: Range) -> bool { self.shaders_write(open, r) }
     /// The queue may go on past `w` (`Backend::satisfied`). A wait on an unreadable address passes.
@@ -355,10 +389,25 @@ impl Walk {
                     }
                 }
                 if !in_list && writer.is_none() {
+                    if !self.builder.list().is_empty() {
+                        let range = Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } };
+                        host.refused(if !native_waits {
+                            Refusal::WaitNotNative
+                        } else if !self.builder.list().items().is_empty() {
+                            Refusal::WaitItems
+                        } else if self.writes_open(range) {
+                            Refusal::WaitOpenWrite
+                        } else if self.shaders && host.shaders_write(self.builder.list(), range) {
+                            Refusal::WaitShaders
+                        } else {
+                            Refusal::WaitNoProducer
+                        });
+                    }
                     // Satisfaction can come from another queue's submitted promise. Submit earlier
                     // work first so the promise orders only work after this wait, never its writers.
                     self.seal(host, Seal::Wait);
                     if !host.passes(&w) {
+                        host.refused(Refusal::WaitStopped);
                         return Go::Stop(Stop::Wait(w));
                     }
                 }
@@ -575,13 +624,22 @@ impl Walk {
     /// Nothing before this point has still to write `r`; else what to wait for, all of it
     /// submitted.
     fn current<H: Host>(&mut self, host: &mut H, r: Range, why: Seal) -> Option<Stop> {
-        if !self.builder.list().submitted_waits().is_empty()
-            || self.writes_open(r)
-            || self.shaders && match why {
-                Seal::Load => host.load_may_change(self.builder.list(), r),
-                _ => host.shaders_write(self.builder.list(), r),
+        let refusal = if !self.builder.list().submitted_waits().is_empty() {
+            Some(Refusal::ReadReceipts)
+        } else if self.writes_open(r) {
+            Some(Refusal::ReadOpenWrite)
+        } else if self.shaders && match why {
+            Seal::Load => host.load_may_change(self.builder.list(), r),
+            _ => host.shaders_write(self.builder.list(), r),
+        } {
+            Some(Refusal::ReadShaders)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if !self.builder.list().is_empty() {
+                host.refused(refusal);
             }
-        {
             // A deferred wait may fall back to a CPU comparison when this list
             // submits. Resolve that boundary before fetching more guest memory.
             self.seal(host, why);
@@ -591,6 +649,7 @@ impl Walk {
         }
         // (Nothing held back while the queue waits.)
         self.seal(host, why);
+        host.refused(Refusal::ReadStopped);
         Some(Stop::Memory(r))
     }
 
@@ -650,6 +709,7 @@ mod tests {
         hungry: bool,
         items: u64,
         lists: Vec<(WorkList, Seal)>,
+        refusals: Vec<Refusal>,
         problems: Vec<Problem>,
         entered: std::cell::RefCell<Vec<Range>>,
     }
@@ -713,6 +773,9 @@ mod tests {
         }
         fn problem(&mut self, p: Problem) {
             self.problems.push(p);
+        }
+        fn refused(&mut self, why: Refusal) {
+            self.refusals.push(why);
         }
     }
 
@@ -901,6 +964,43 @@ mod tests {
         start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw()]);
         assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
         assert_eq!(h.seals(), [(2, Seal::Wait)]);
+    }
+
+    /// B0 (overhaul/GPU-SIDE-CP.md): each wait or read that ends a list says the first test that
+    /// kept it off the GPU, and a stop says so too.
+    #[test]
+    fn a_wait_or_read_sent_to_the_cpu_says_why() {
+        let refusals = |native: bool, packets: &[Vec<u32>], shader_label: bool, pending: bool| {
+            let (mut w, mut h) = (walk(), Fake { in_list: native, ..Fake::default() });
+            if shader_label {
+                h.shader_writes.push(Range { start: DATA, bytes: 8 });
+            }
+            if pending {
+                h.pending.push(Range { start: DATA, bytes: 8 });
+            }
+            h.put(DATA, &[0x8c, 1]);
+            start(&mut w, &mut h, packets);
+            let _ = w.run(&mut h);
+            h.refusals
+        };
+        use Refusal::*;
+        // Waits: a host without in-list waits; a met label with no producer still ends the list.
+        assert_eq!(refusals(false, &[draw(), wait(DATA, 0x8c), draw()], false, false), [WaitNotNative]);
+        // A release that raises an item, then an unproved value: items come first.
+        assert_eq!(refusals(true, &[release(DATA, 1, 2), wait(DATA, 7)], false, false), [WaitItems, WaitStopped]);
+        // The list's CP writes the label with another value.
+        let write = packet(op::WRITE_DATA, &[5 << 8, DATA as u32, 0, 5]);
+        assert_eq!(refusals(true, &[write, wait(DATA, 7)], false, false), [WaitOpenWrite, WaitStopped]);
+        // A shader may write it; nobody does.
+        assert_eq!(refusals(true, &[draw(), wait(DATA, 7)], true, false), [WaitShaders, WaitStopped]);
+        assert_eq!(refusals(true, &[draw(), wait(DATA, 7)], false, false), [WaitNoProducer, WaitStopped]);
+        // An empty list costs no submit: only the stop is told.
+        assert_eq!(refusals(true, &[wait(DATA, 7)], false, false), [WaitStopped]);
+        // Reads: LOAD pairs a shader may write, then submitted work that still may.
+        let load = packet(op::LOAD_SH_REG_INDEX, &[DATA as u32, 0, 1]);
+        assert_eq!(refusals(true, &[draw(), load.clone()], true, false), [ReadShaders]);
+        assert_eq!(refusals(true, &[draw(), load.clone()], true, true), [ReadShaders, ReadStopped]);
+        assert_eq!(refusals(true, &[draw(), load], false, false), []);
     }
 
     #[test]
