@@ -19,6 +19,45 @@ use std::sync::{Arc, OnceLock};
 
 struct Host;
 
+fn display_upload_bgra(mut rgba: Vec<u8>, packed: bool, hdr: bool) -> Vec<u8> {
+    if hdr {
+        rgba = crate::gpu::images::hdr10_to_srgb8(crate::gpu::hal::Format::A2B10G10R10_UNORM_PACK32, &rgba)
+            .expect("R10G10B10A2 supports HDR readback");
+    } else if packed {
+        for p in rgba.chunks_exact_mut(4) {
+            let word = u32::from_le_bytes(p.try_into().unwrap());
+            p.copy_from_slice(&[(word >> 2) as u8, (word >> 12) as u8, (word >> 22) as u8, 255]);
+        }
+    }
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_upload_bgra;
+
+    #[test]
+    fn native_present_upload_uses_bgra_for_sdr() {
+        assert_eq!(display_upload_bgra(vec![19, 51, 217, 0], false, false), [217, 51, 19, 255]);
+        let packed = 76u32 | (204 << 10) | (868 << 20);
+        assert_eq!(display_upload_bgra(packed.to_le_bytes().to_vec(), true, false), [217, 51, 19, 255]);
+    }
+
+    #[test]
+    fn native_hdr_present_applies_the_screenshot_transfer_before_bgra() {
+        let packed = 280u32 | (350 << 10) | (560 << 20);
+        let raw = packed.to_le_bytes();
+        let rgba = crate::gpu::images::hdr10_to_srgb8(crate::gpu::hal::Format::A2B10G10R10_UNORM_PACK32, &raw).unwrap();
+        let hdr = display_upload_bgra(raw.to_vec(), true, true);
+        assert_eq!(hdr, [rgba[2], rgba[1], rgba[0], 255]);
+        assert_ne!(hdr, display_upload_bgra(raw.to_vec(), true, false));
+    }
+}
+
 /// The guest memory section files the native VM manager imports pages from.
 struct Sections;
 
@@ -280,8 +319,8 @@ impl NativeHost for Host {
 
     fn present(&self, flip: &FlipItem) -> PresentResult {
         // The guest display buffer, read from guest memory (linear only for now; the native
-        // backend's work completed before this). 10:10:10:2 (HDR class) or 8:8:8:8, down to
-        // at most 1920 wide, as RGBA8 for the presenter.
+        // backend's work completed before this). Take at most 1920 pixels per
+        // row and convert to the presenter's BGRA8 upload after releasing the VM lock.
         let found = (0..16).find_map(|i| crate::hle::libs::videoout::display_buffer(i).filter(|(b, _)| b.addr == flip.address));
         let Some((b, a)) = found else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -299,7 +338,8 @@ impl NativeHost for Host {
         let (w, h, pitch) = (a.width.clamp(1, 8192), a.height.clamp(1, 8192), a.pitch.max(a.width));
         let step = w.div_ceil(1920).max(1);
         let (ow, oh) = (w / step, h / step);
-        let hdr = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
+        let packed = crate::hle::libs::videoout::packs_10_10_10_2(a.pixel_format);
+        let hdr = crate::hle::libs::videoout::display_hdr(b.set);
         let bytes = pitch as u64 * h as u64 * 4;
         let pixels = guarded(|table| {
             if !covered(table, b.addr, bytes) {
@@ -311,21 +351,15 @@ impl NativeHost for Host {
                 for x in 0..ow {
                     // SAFETY: inside the covered guest mapping, kept by the table's lock.
                     let v = unsafe { std::ptr::read_volatile((row + (x * step) as u64 * 4) as *const u32) };
-                    let px = if hdr {
-                        [(v & 0x3ff) >> 2, (v >> 10 & 0x3ff) >> 2, (v >> 20 & 0x3ff) >> 2, 255].map(|c| c as u8)
-                    } else {
-                        v.to_le_bytes()
-                    };
                     let o = ((y * ow + x) * 4) as usize;
-                    out[o..o + 4].copy_from_slice(&px);
-                    out[o + 3] = 255;
+                    out[o..o + 4].copy_from_slice(&v.to_le_bytes());
                 }
             }
             // DS_NATIVE_PRESENT_POISON=1 (diagnostic): mid-grey over the shown buffer after reading
             // it, so the next frame's pixels tell whether the GPU wrote it at all.
             static POISON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *POISON.get_or_init(|| crate::mem::env_is("DS_NATIVE_PRESENT_POISON", "1")) {
-                let grey: u32 = if hdr { 0xC020_0802 << 0 | 0x200 | 0x200 << 10 | 0x200 << 20 } else { 0xff80_8080 };
+                let grey: u32 = if packed { 0xC020_0802 << 0 | 0x200 | 0x200 << 10 | 0x200 << 20 } else { 0xff80_8080 };
                 for i in 0..(bytes / 4) {
                     // SAFETY: inside the covered guest mapping, kept by the table's lock.
                     unsafe { std::ptr::write_volatile((b.addr + i * 4) as *mut u32, grey) };
@@ -334,7 +368,9 @@ impl NativeHost for Host {
             Some(out)
         });
         match pixels {
-            Some(p) if crate::gpu::present::ready() => crate::gpu::present::pixels(p, ow, oh),
+            Some(p) if crate::gpu::present::ready() => {
+                crate::gpu::present::pixels(display_upload_bgra(p, packed, hdr), ow, oh);
+            }
             Some(_) => {}
             None => {
                 static SAID: std::sync::Once = std::sync::Once::new();
