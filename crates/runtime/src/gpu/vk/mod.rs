@@ -3236,6 +3236,9 @@ impl Ctx {
     /// the card's whole backlog at each bind (4-43 ms at a time in a race, 2026-12-22). Unbinds
     /// go to the main queue (their memory is given away once the fence is signalled, so the work
     /// before them ends first).
+    ///
+    /// Never over a page bound to other memory: queued work reading the old memory would see the
+    /// new before its turn. An unbind goes first.
     pub fn bind_sparse(&self, info: vk::BindSparseInfo, fence: vk::Fence) -> Result<(), vk::Result> {
         let q = self.bind_queue.as_ref().unwrap_or(&self.queue).lock();
         unsafe { self.device.queue_bind_sparse(*q, &[info], fence) }
