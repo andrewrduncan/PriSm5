@@ -584,6 +584,54 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
+/// `code_slice`'s words, copied. The title may unmap a program while another thread decodes it (NBA
+/// 2K27 streams its shader objects, and the precompile workers look at each): the copy then
+/// fails, where reading in place faulted.
+fn code_copy(addr: u64) -> Option<Vec<u32>> {
+    let code = code_slice(addr)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = vec![0u32; code.len()];
+        if copy_mapped(addr, &mut out) {
+            return Some(out);
+        }
+        // (Unmapped since; or mapped with pages that a first touch brings in, or the call is
+        // refused by a strict ptrace policy: read in place.)
+        return code_slice(addr).map(<[u32]>::to_vec);
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some(code.to_vec())
+}
+
+/// Copies this process's memory at `addr` into `out`; false when not all of it can be read.
+#[cfg(target_os = "linux")]
+fn copy_mapped(addr: u64, out: &mut [u32]) -> bool {
+    let len = std::mem::size_of_val(out);
+    let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: len };
+    let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: len };
+    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == len as isize }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_copy_of_unmapped_code_fails_without_a_fault() {
+    unsafe {
+        let page = 4096usize;
+        let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        assert!(p != libc::MAP_FAILED);
+        let words = p as *mut u32;
+        for i in 0..4 {
+            *words.add(page / 4 - 4 + i) = i as u32 + 1;
+        }
+        let at = words.add(page / 4 - 4) as u64;
+        assert_eq!(libc::mprotect(p.add(page), page, libc::PROT_NONE), 0);
+        let mut out = [0u32; 4];
+        assert!(copy_mapped(at, &mut out) && out == [1, 2, 3, 4]);
+        assert!(!copy_mapped(at, &mut [0u32; 8]), "runs into the closed page");
+        assert_eq!(libc::munmap(p, 2 * page), 0);
+    }
+}
+
 /// Whether the program at `addr` uses ds_ordered_count (diagnostics: `DS_EMU_CHECK=ordered`).
 pub(crate) fn uses_ordered_count(addr: u64) -> bool {
     program(addr).is_ok_and(|(p, _)| p.iter().any(|i| i.name() == Some("ds_ordered_count")))
@@ -625,7 +673,7 @@ fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String
 
 /// The program at `addr`, decoded (cached and checked by hashing its code).
 fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let mut g = PROGRAMS.lock();
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(p) = map.get(&addr) {
@@ -6603,7 +6651,7 @@ pub(crate) fn program_hash(addr: u64) -> Result<u64, String> {
 /// The words of the program at `addr` its code hash covers (up to its last
 /// instruction), and that hash (`gpu::precompile` keeps them).
 pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = ((last.pc / 4 + last.len as u32) as usize).min(code.len());
@@ -6667,13 +6715,13 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
 /// and makes pipelines for few).
 pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
     if let Some(p) = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).map(|p| (p.words, p.hash))) {
-        if let Some(code) = code_slice(addr) {
+        if let Some(code) = code_copy(addr) {
             if p.0 <= code.len() && hash_words(&code[..p.0]) == p.1 {
                 return Ok(p.1);
             }
         }
     }
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
