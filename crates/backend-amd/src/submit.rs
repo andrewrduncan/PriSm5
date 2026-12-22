@@ -112,6 +112,25 @@ impl Item {
     }
 }
 
+/// What a barrier inside a list invalidates, `rest` being the entries after it. GL2 is shared by the
+/// shaders and the CP, so work of one list needs only its V$ and K$ dropped, as RADV does for a
+/// shader's reads of a shader's writes; the CPU's writes were made visible by the acquire at the
+/// list's start. GL2 is written back only where a label the CPU may poll follows, before any other
+/// barrier would do it: gfx12's release does not (`Ib::release`).
+/// `DS_NATIVE_BARRIER_L2=1`: at every barrier, as before.
+fn barrier_cache(rest: &[Entry]) -> CacheInvalidate {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let always = *ALWAYS.get_or_init(|| std::env::var("DS_NATIVE_BARRIER_L2").as_deref() == Ok("1"));
+    let l2 = always || label_before_barrier(rest);
+    crate::engine::time(if l2 { "barrier: with GL2" } else { "barrier: without GL2" }, std::time::Duration::ZERO);
+    CacheInvalidate { l2, ..CacheInvalidate::CONSERVATIVE }
+}
+
+fn label_before_barrier(rest: &[Entry]) -> bool {
+    rest.iter().take_while(|e| !matches!(e.item, Item::Barrier | Item::CpBarrier { .. }))
+        .any(|e| matches!(e.item, Item::LabelWrite { .. }))
+}
+
 /// One item and the front end's sequence number for it (what the sink reports).
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -379,20 +398,20 @@ impl Queues {
             *last = Some(t);
             Ok(())
         };
-        for e in list {
+        for (at, e) in list.iter().enumerate() {
             match &e.item {
                 Item::Dispatch(d) => ib.dispatch(d),
                 Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
                 Item::Barrier => {
                     ib.cs_partial_flush();
-                    ib.acquire_inv();
+                    ib.acquire_cache(barrier_cache(&list[at + 1..]));
                 }
                 Item::CpBarrier { instruction } => {
                     ib.cs_partial_flush();
                     if !lane.mec {
                         ib.ps_partial_flush();
                     }
-                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..CacheInvalidate::CONSERVATIVE });
+                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..barrier_cache(&list[at + 1..]) });
                 }
                 Item::PfpSyncMe => ib.pfp_sync_me(),
                 Item::OcclusionSample { va } => ib.occlusion_sample(*va),
@@ -656,5 +675,21 @@ impl Drop for Queues {
         if let Some(t) = self.retire.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gl2_goes_back_at_the_last_barrier_before_a_label() {
+        let entry = |item| Entry { item_seq: 0, item };
+        let write = || entry(Item::WriteData { va: 0x1000, data: vec![1] });
+        let label = || entry(Item::LabelWrite { va: 0x2000, value: 1, wide: false, when: When::EndOfPipe, cpu_visible: false });
+        assert!(!label_before_barrier(&[]), "the end of the list: the kernel's fence writes it back");
+        assert!(!label_before_barrier(&[write(), entry(Item::Barrier), label()]), "the barrier between does");
+        assert!(!label_before_barrier(&[entry(Item::CpBarrier { instruction: false }), label()]));
+        assert!(label_before_barrier(&[write(), label(), entry(Item::Barrier)]));
     }
 }

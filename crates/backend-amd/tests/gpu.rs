@@ -364,6 +364,70 @@ fn bridge_dispatch() {
     drop((q, vm, code));
 }
 
+/// A chain of dispatches in one IB, each adding 1 to what the one before stored, with barriers that
+/// drop only V$ and K$ (`submit::barrier_cache`): every word must count every dispatch. Prints the
+/// time beside the same chain with GL2 written back and invalidated at each barrier.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock, with DS_NATIVE_ACO"]
+fn barriers_without_gl2_order_dependent_dispatches() {
+    use backend_amd::pm4::{CacheInvalidate, Dispatch};
+    use backend_amd::program::aco::Bridge;
+    let bridge = Bridge::load(&std::env::var("DS_NATIVE_ACO").expect("DS_NATIVE_ACO")).expect("bridge");
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let rsrc2 = (2 << 1) | (1 << 7);
+    let listing = "\
+        s_lshl_b32 s4, s2, 6\n\
+        v_add_nc_u32 v2, s4, v0\n\
+        v_lshlrev_b32 v2, 2, v2\n\
+        global_load_dword v1, v2, s[0:1]\n\
+        s_waitcnt 0\n\
+        v_add_nc_u32 v1, 1, v1\n\
+        global_store_dword v2, v1, s[0:1]\n\
+        s_endpgm\n";
+    let lifted = bridge.lift(dev.info.gfx.expect("gfx level"), listing, Some(rsrc2), 0).unwrap_or_else(|e| panic!("{e}"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let mem = Arc::new(Memfd::new(64 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let out = 0x10_0000_0000u64;
+    vm.mapped(out, 2 * MB, Some((Section(0), 0)), || TicketSet::EMPTY);
+    let (groups, chain) = (4096u32, 100u32);
+    let d = Dispatch {
+        code_va: code.va,
+        rsrc1: ((lifted.vgprs.max(1) - 1) / 4) | (0xC0 << 12) | (1 << 25),
+        rsrc2,
+        rsrc3: 0,
+        threads: [64, 1, 1],
+        groups: [groups, 1, 1],
+        tmpring: 0,
+        user: vec![out as u32, (out >> 32) as u32],
+        initiator: 1,
+    };
+    let mut done = 0;
+    for l2 in [true, false, true, false] {
+        let mut b = ib(&dev);
+        b.acquire_inv();
+        for i in 0..chain {
+            if i > 0 {
+                b.cs_partial_flush();
+                b.acquire_cache(CacheInvalidate { l2, ..CacheInvalidate::CONSERVATIVE });
+            }
+            b.dispatch(&d);
+        }
+        let start = std::time::Instant::now();
+        let t = vm.with_bo_list(|| {}, |l| q.submit(&mut b, &[], l)).unwrap().expect("submit");
+        assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "chain did not complete");
+        eprintln!("{chain} dependent dispatches, GL2 at each barrier {l2}: {:.3} ms", start.elapsed().as_secs_f64() * 1e3);
+        assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+        done += chain;
+        let wrong = (0..u64::from(groups) * 64).filter(|i| mem.u32_at(i * 4) != done).count();
+        assert_eq!(wrong, 0, "words not {done} (first: {})", mem.u32_at(0));
+    }
+    drop((q, vm, code));
+}
+
 /// DISPATCH_INDIRECT in both forms (compute ring: address in the packet; graphics ring:
 /// SET_BASE then an offset), the group counts read from guest memory when it runs.
 #[test]
