@@ -17339,11 +17339,94 @@ mod promote_tests {
         let mem = super::super::slab::Mem::test_empty();
         #[cfg(gpu_metal)]
         let mem = Default::default();
-        im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
+        im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
         assert_eq!(im.promote_image(k), Ok(false));
+    }
+
+    /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
+    /// in part, in system memory: moved, they read as before, the colour one through a blit, which
+    /// samples it; a fast clear of the title's not applied yet goes along; and a pass that keeps
+    /// what is there draws on in the new image.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_cleared_and_drawn_target_moves_as_it_was() {
+        const W: u32 = 4096;
+        const H: u32 = 2304;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let size = (W * H * 4) as u64;
+        let (buf, _m, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).unwrap();
+        let at = at as *const u32;
+        let part = hal::Rect { x: 100, y: 200, width: 1000, height: 700 };
+        let later = hal::Rect { x: 3000, y: 1000, width: 64, height: 64 };
+        for (base, format) in [(0x7300_0000, hal::Format::B10G11R11_UFLOAT_PACK32), (0x7400_0000, hal::Format::D32_SFLOAT)] {
+            let k = ImageKey { base, format, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+            let depth = is_depth(format);
+            with(|im| {
+                let (image, mem, bytes) = im.create_in(k, true).unwrap();
+                assert!(<hal::B as hal::Backend>::in_system(&mem), "made in system memory");
+                let (sampled, _keep, _) = im.create_in(k, false).unwrap();
+                im.to_general(image, format);
+                im.to_general(sampled, format);
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+                im.pending_clears.insert(k, (0x1234, Some(7), None, 0));
+                let pass = |im: &mut Images, load: hal::LoadOp, rect: hal::Rect, v: f32| {
+                    let view = im.attachment_view(k, format, 0, 0).unwrap();
+                    let color = [Some(hal::ColorAttachment { view, load, clear: hal::ClearColor::Float([0.25, 0.5, 1.0, 1.0]) })];
+                    im.one_shot(|cmd| {
+                        let cmd = hal::Cmd::raw(cmd);
+                        cmd.begin_rendering(&hal::RenderingDesc {
+                            colors: if depth { &[] } else { &color },
+                            depth: depth.then(|| hal::DepthAttachment { view, load, depth: true, stencil: false, clear_depth: 0.25, clear_stencil: 0 }),
+                            area: hal::Rect { x: 0, y: 0, width: W, height: H },
+                        });
+                        let c = if depth { hal::ClearAttachment::Depth(v) } else { hal::ClearAttachment::Color { index: 0, value: hal::ClearColor::Float([v, v, v, 1.0]) } };
+                        cmd.clear_attachments(&[c], &[rect]);
+                        cmd.end_rendering();
+                    });
+                };
+                let read = |im: &mut Images| -> Vec<u32> {
+                    let from = im.map[&k].image;
+                    let sub = hal::ImageLayers { aspect_mask: aspects(format), mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let ends = [hal::Offset3D::default(), hal::Offset3D { x: W as i32, y: H as i32, z: 1 }];
+                    im.one_shot(|cmd| {
+                        let cmd = hal::Cmd::raw(cmd);
+                        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                        if depth {
+                            cmd.copy_image(from, hal::Layout::General, sampled, hal::Layout::General, &whole_copy(&k));
+                        } else {
+                            cmd.blit_image(from, hal::Layout::General, sampled, hal::Layout::General, &[hal::ImageBlit { src_subresource: sub, src_offsets: ends, dst_subresource: sub, dst_offsets: ends }], hal::Filter::Nearest);
+                        }
+                        cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                        let extent = hal::Extent3D { width: W, height: H, depth: 1 };
+                        cmd.copy_image_to_buffer(sampled, hal::Layout::General, buf, &[hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: extent }]);
+                        let host = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[host], &[]);
+                    });
+                    unsafe { std::slice::from_raw_parts(at, (W * H) as usize) }.to_vec()
+                };
+                let texel = |v: &[u32], r: hal::Rect| v[(r.y as u32 * W) as usize + r.x as usize];
+                pass(im, hal::LoadOp::Clear, part, 0.75);
+                let before = read(im);
+                let (cleared, drawn) = (before[0], texel(&before, part));
+                assert!(cleared != 0 && drawn != 0 && cleared != drawn, "{format:?}: {cleared:#x} {drawn:#x}");
+                assert_eq!(before.iter().filter(|x| **x == drawn).count(), 700_000, "{format:?}: what was drawn");
+                assert!(im.promote_image(k).unwrap(), "{format:?} moved");
+                assert_eq!(im.pending_clears.get(&k), Some(&(0x1234, Some(7), None, 0)), "the clear not applied yet");
+                let after = read(im);
+                assert_eq!(before.iter().zip(&after).filter(|(a, b)| a != b).count(), 0, "{format:?}: texels changed by the move");
+                pass(im, hal::LoadOp::Load, later, 0.75);
+                let on = read(im);
+                assert_eq!(texel(&on, later), drawn, "{format:?}: drawn after the move");
+                assert_eq!(after.iter().zip(&on).filter(|(a, b)| a != b).count(), 64 * 64, "{format:?}: only that changed");
+                im.pending_clears.remove(&k);
+            });
+        }
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
@@ -17380,7 +17463,7 @@ mod promote_tests {
                 im.one_shot(|cmd| {
                     hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &regions);
                 });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: 0, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
                 open.store(1, SeqCst);
                 assert!(!im.promote_image(k).unwrap(), "a batch is open");
                 assert!(im.map[&k].image == image);
