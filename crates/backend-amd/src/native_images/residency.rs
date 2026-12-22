@@ -143,7 +143,7 @@ impl NativeImagePool {
         let (buffer, vram) = shadow_buffer(&self.device, p)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
         before_read();
-        if !converter.run(gfx, &axes, range.start, &buffer, Some((vm, guest.len() as u64)))? {
+        if !converter.run(gfx, &axes, p.guest_range().start, &buffer, Some((vm, guest.len() as u64)))? {
             return Ok(None);
         }
         Ok(Some(Arc::new(NativeImage { plan: plan.take().unwrap(), buffer, descriptor, allocation: Some(allocation), pages_seen: false.into(), vram })))
