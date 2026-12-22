@@ -21203,7 +21203,7 @@ impl Exec {
             // Clears of the work before the stretch are not its to take; its
             // own are, once their values are known (else they wait for its
             // own unsubmitted work).
-            if pending_for(keys) && super::images::with(|im| im.clears_pending(keys)) {
+            if pending_for(keys) && super::images::with(|im| im.clears_stop(keys)) {
                 self.stop("fast clear (the current frame's)");
                 return;
             }

@@ -4811,6 +4811,7 @@ impl Cp {
         if !clears.is_empty() {
             if let Some(e) = self.exec.as_mut() {
                 e.resolve_fast_clears(&clears);
+                super::images::with(|im| im.run_start_applied(&clears));
             }
         }
         // Indirect arguments are read when the chunks run: GPU work still

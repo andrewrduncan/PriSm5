@@ -2656,7 +2656,8 @@ pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::
 
 /// `DS_CLEARS_AT_USE`: which pending clears a parallel run's start leaves to their images' first
 /// use. 0: none, as before 2026-12-22; 1: those the GPU must decide of images buffer writes covered
-/// too; 2: all those the GPU must decide.
+/// too; 2: all those the GPU must decide, but of images that stopped a recorder lately
+/// (`ClearStops`).
 fn clears_at_use() -> u32 {
     static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| std::env::var("DS_CLEARS_AT_USE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
@@ -2683,6 +2684,52 @@ fn a_run_starts_with_the_clears_that_reload_nothing() {
         assert_eq!(clear_at_run_start(mode, false, true), mode == 0, "deciding it would reload the image first");
         assert_eq!(clear_at_run_start(mode, false, false), mode < 2, "deciding it costs a pass");
     }
+}
+
+/// The images whose clear, left to their first use, stopped a parallel recorder there: what it had
+/// left was recorded again after it. The next `KEPT` runs' starts apply theirs; then their first
+/// use is tried again, as a title stops using an image without saying so.
+struct ClearStops<K>(HashMap<K, u8>);
+
+impl<K: Copy + Eq + std::hash::Hash> ClearStops<K> {
+    const KEPT: u8 = 64;
+
+    fn stopped(&mut self, k: K) {
+        self.0.insert(k, Self::KEPT);
+    }
+
+    fn early(&self, k: &K) -> bool {
+        self.0.contains_key(k)
+    }
+
+    /// A run's start applied `keys`' clears.
+    fn applied(&mut self, keys: &[K]) {
+        for k in keys {
+            if let Some(n) = self.0.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.0.remove(k);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clear_that_stopped_a_recorder_comes_early_for_a_while() {
+    let mut s = ClearStops(HashMap::default());
+    s.stopped(1);
+    assert!(s.early(&1) && !s.early(&2));
+    let kept = usize::from(ClearStops::<i32>::KEPT);
+    (0..kept - 1).for_each(|_| s.applied(&[1, 2]));
+    assert!(s.early(&1) && !s.early(&2), "an image that stopped none is not added");
+    s.applied(&[1]);
+    assert!(!s.early(&1), "its first use is tried again");
+    s.stopped(1);
+    s.applied(&[1]);
+    s.stopped(1);
+    (0..kept - 1).for_each(|_| s.applied(&[1]));
+    assert!(s.early(&1), "a further stop starts the count anew");
 }
 
 /// The most attachment clears a gated clear records for one image (`gated_parts`).
@@ -5094,6 +5141,7 @@ pub struct Images {
     /// Images whose fast-clear metadata was written: (metadata address, its
     /// first word when the writer's value is known: `note_meta_fill`).
     pending_clears: HashMap<ImageKey, PendingClear>,
+    clear_stops: ClearStops<ImageKey>,
     samplers: HashMap<([u32; 4], bool, u32), hal::Sampler>,
     pool: hal::CmdPool,
     cmd: hal::CmdBuffer,
@@ -7467,7 +7515,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), clear_stops: ClearStops(HashMap::default()), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -10489,9 +10537,25 @@ impl Images {
         let mode = clears_at_use();
         self.pending_clears
             .iter()
-            .filter(|&(k, c)| clear_at_run_start(mode, c.1.is_some(), self.map.get(k).is_some_and(|i| i.overwritten)))
+            .filter(|&(k, c)| clear_at_run_start(mode, c.1.is_some(), self.map.get(k).is_some_and(|i| i.overwritten)) || (mode > 1 && self.clear_stops.early(k)))
             .map(|(k, _)| *k)
             .collect()
+    }
+
+    /// A run's start applied `keys`' clears (`run_start_clears`).
+    pub fn run_start_applied(&mut self, keys: &[ImageKey]) {
+        self.clear_stops.applied(keys);
+    }
+
+    /// Whether any of `keys` has a clear pending, which stops the parallel recorder that asks:
+    /// remembered for `run_start_clears`.
+    pub fn clears_stop(&mut self, keys: &[ImageKey]) -> bool {
+        let mut any = false;
+        for k in keys.iter().filter(|k| self.pending_clears.contains_key(k)) {
+            self.clear_stops.stopped(*k);
+            any = true;
+        }
+        any
     }
 
     /// Whether any of `keys` has a fast clear pending.
@@ -12165,6 +12229,7 @@ impl Images {
     }
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
+        self.clear_stops.0.remove(key);
         let img = self.map.remove(key)?;
         self.placed.remove(key);
         self.copied.remove(key);
