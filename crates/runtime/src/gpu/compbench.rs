@@ -589,6 +589,12 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
             super::fixedva::NotPrepared::PlayFirst(_) => crate::prepplay::EXIT_NO_ADDRESSES,
         };
     }
+    if let Some(m) = marker.filter(|m| translator_changed(m)) {
+        // (A first preparation finds an empty store: nothing to check, the cost is none.)
+        crate::info!("precompile all: the store's pipelines are of another translator or unknown ({}): each held one is checked, the changed ones made again", m.display());
+        OTHER_TRANSLATOR.store(true, Relaxed);
+        super::pcache::CHECK_HELD.store(true, Relaxed);
+    }
     let t_all = Instant::now();
     let (progs, recipes, order, total_words) = work_list(src, threads);
     let all = progs.len() + recipes.len();
@@ -832,10 +838,11 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
     // (Of them, those the store held already: made by an earlier preparation or session.)
     let skipped = STORED_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
     let t = format!(
-        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\ntranslator = {}\n",
         crate::utc_stamp(),
         id.name,
         id.driver,
+        rdna::SOURCE_HASH,
     );
     // (Written beside, flushed to the drive, then put in place: a power loss while it was
     // written would leave an empty marker, read as nothing prepared.)
@@ -867,7 +874,24 @@ pub static STORED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// which makes a stale one again).
 fn store_trusted() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("DS_STORE_UNTRUSTED").ok().as_deref() != Some("1"))
+    *T.get_or_init(|| std::env::var("DS_STORE_UNTRUSTED").ok().as_deref() != Some("1") && !OTHER_TRANSLATOR.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The store's pipelines may be of another translator (`translator_changed`): each held item goes
+/// through the store's own check of its SPIR-V, and only those whose SPIR-V changed are made again.
+static OTHER_TRANSLATOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the last completed preparation (`marker`, its `translator` line) was of another
+/// translator than this build's (`rdna::SOURCE_HASH`), or says none (written before 2026-12-22, or
+/// no preparation yet beside pipelines sessions made): its pipelines are then not taken as made
+/// unchecked. A pipeline file's header names its driver, not its translation, so a preparation
+/// after a translator change counted the stale ones as held and the game made them again at
+/// their first draws (ARCH-IR and R2 2026-12-22; the translation fingerprint, its check, is empty
+/// for games whose shader files the scan cannot read, GR and Wolverine among them).
+pub fn translator_changed(marker: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(marker).unwrap_or_default();
+    let kept = text.lines().find_map(|l| l.strip_prefix("translator = ")).map(str::trim);
+    kept != Some(rdna::SOURCE_HASH)
 }
 
 /// A work item's pipeline failed with the device lost (`precompile_all` ends with
@@ -1606,4 +1630,23 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod translator_tests {
+    #[test]
+    fn a_preparation_of_another_or_no_translator_checks_what_the_store_holds() {
+        let dir = std::env::temp_dir().join(format!("prism5-translator-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = dir.join("prepared.txt");
+        assert!(super::translator_changed(&m), "no marker");
+        std::fs::write(&m, "date = x\ntranslation = \n").unwrap();
+        assert!(super::translator_changed(&m), "a marker of before the translator line");
+        std::fs::write(&m, "date = x\ntranslator = 0000000000000000\n").unwrap();
+        assert!(super::translator_changed(&m), "another translator");
+        std::fs::write(&m, format!("date = x\ntranslator = {}\n", rdna::SOURCE_HASH)).unwrap();
+        assert!(!super::translator_changed(&m), "this one");
+        let _ = std::fs::remove_file(&m);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

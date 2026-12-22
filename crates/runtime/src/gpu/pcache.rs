@@ -743,9 +743,15 @@ pub fn stored_cheap(kind: char, key: u64) -> bool {
 
 /// Preparation skips what the store holds for this driver and contract (`stored_cheap`),
 /// and makes again binaries left by another.
+/// With `CHECK_HELD` (a preparation after a translator change, `compbench::translator_changed`)
+/// nothing is skipped: each goes through the store, which takes a binary only for the SPIR-V
+/// it was made from, so only the changed ones are compiled.
 pub(super) fn stored_for_precompile(kind: char, key: u64) -> bool {
-    stored_cheap(kind, key)
+    !CHECK_HELD.load(Ordering::Relaxed) && stored_cheap(kind, key)
 }
+
+/// `stored_for_precompile`: the store's pipelines may be of another translator.
+pub static CHECK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A preparation hint only. Replay still validates the fingerprint, checksum and binary parts.
 fn compatible_pb_header(mut reader: impl std::io::Read, global: &[u8]) -> bool {
