@@ -428,6 +428,71 @@ fn bridge_dispatch_indirect() {
     drop((vm, code));
 }
 
+/// Captured DeS metadata fill 0x80271be00 at the stalled R1 launch size.
+#[test]
+#[ignore = "gfx1201: run under both rig locks with the pinned native bridge"]
+fn gfx1201_des_metadata_fill_exact_descriptor() {
+    use backend_amd::{device::GfxLevel, pm4::Dispatch, program::aco};
+    use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
+
+    let minor = std::env::var("GFX1201_RENDER_MINOR").unwrap_or_else(|_| "128".into()).parse().unwrap();
+    let dev = Arc::new(Device::open_owned(minor).expect("owned GPU"));
+    assert_eq!(dev.info.gfx, Some(GfxLevel::Gfx12));
+    reenc::set_native_owned(true);
+
+    let guest = [
+        0xd746_0004, 0x0401_0c08, 0x7e00_0204, 0x7e02_0205, 0x7e04_0206,
+        0x7e06_0207, 0xe01c_2000, 0x8000_0004, 0xbf81_0000,
+    ];
+    let descriptor = [0xb827_0000, 0x0010_0003, 0x0000_0800, 0x0004_bfac];
+    let base = 0x3_b827_0000;
+    let groups = 2048;
+    let span = u64::from(groups) * 64 * 16;
+    let written = u64::from(descriptor[2]) * 16;
+    let sentinel = 0x53a9_2ec4;
+    // Map the entire index range plus the EOP marker. A bounds regression changes
+    // a canary instead of issuing stores beyond the fixture's VA mapping.
+    let mem = Arc::new(Memfd::new(span + 4096));
+    let vm = VmManager::new_standalone(dev.clone(), mem.clone(), GUEST).expect("native VM");
+    assert_eq!(vm.mapped(base, span + 4096, Some((Section(0), 0)), || TicketSet::EMPTY), 0);
+
+    let launch = ComputeLaunch {
+        code_base: 0x8_0271_be00, rsrc1: 0x402c_0041, rsrc2: 0x90,
+        wave: 64, host: NativeGfx::Gfx12,
+    };
+    let plan = ComputePlan::new(&guest, launch).unwrap();
+    let descriptors = DescriptorSnapshots { buffers: &[Some(descriptor)], ..Default::default() };
+    let prepared = reenc::prepare(&plan, Descriptors::Guest(descriptors)).unwrap();
+    let lifted = aco::bridge().unwrap().lift_wave(GfxLevel::Gfx12, 64, &prepared.listing, Some(launch.rsrc2), 0).unwrap();
+    let code = GpuBuf::shader_data(&dev, 64 << 10, true).unwrap();
+    code.write(0, &lifted.code.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>());
+
+    let mut queue = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("graphics queue");
+    for (group_count, fill) in [(32, [1, 2, 3, 4]), (groups, [0; 4])] {
+        for offset in (0..span + 4).step_by(4) {
+            mem.set_u32(offset, sentinel);
+        }
+        let dispatch = Dispatch {
+            code_va: code.va, rsrc1: launch.rsrc1 | ((lifted.vgprs.max(1) - 1) / 4),
+            rsrc2: launch.rsrc2, rsrc3: 0, threads: [64, 1, 1],
+            groups: [group_count, 1, 1], tmpring: 0, user: [descriptor, fill].concat(),
+            initiator: 0x65,
+        };
+        let mut commands = Ib::new(true);
+        commands.acquire_inv();
+        commands.dispatch(&dispatch);
+        commands.release(base + span, Some(1), false, true);
+        let ticket = vm.with_bo_list(|| {}, |list| queue.submit(&mut commands, &[], list)).unwrap().unwrap();
+        assert!(queue.wait(ticket.seq, Duration::from_secs(2)).unwrap(), "queue stalled at {ticket:?}");
+        assert!(queue.lost().is_none());
+        assert_eq!(mem.u32_at(span), 1);
+        for offset in (0..span).step_by(4) {
+            let expected = if offset < written { fill[((offset / 4) % 4) as usize] } else { sentinel };
+            assert_eq!(mem.u32_at(offset), expected, "{group_count} groups at {offset:#x}");
+        }
+    }
+}
+
 /// GFX produces the label and the compute ring consumes it through a kernel
 /// dependency. The consumer contains no PM4 memory poll.
 #[test]
