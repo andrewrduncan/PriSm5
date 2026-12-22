@@ -279,6 +279,8 @@ pub struct LinearImagePlan {
     /// Block-compressed guest texels decoded into the host's plain format on upload.
     bc: Option<Bc>,
     guest: GuestSurface,
+    /// The surface write-back retiles into when not `guest`'s equation (`retile_in_host`).
+    write_back_as: Option<GuestSurface>,
     host: HostImage2d,
     layout: surface::Layout,
     layers: u32,
@@ -329,7 +331,7 @@ impl LinearImagePlan {
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
         let view_words = [w3 & 0x000f_f000, w4, min_lod];
-        Ok(Self { bc, guest, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
+        Ok(Self { bc, guest, write_back_as: None, host, layout, layers, array: matches!(kind, 11 | 13), cube: kind == 11, volume, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
@@ -339,6 +341,27 @@ impl LinearImagePlan {
     /// See [`GuestSurface::host_mode`].
     pub fn host_mode(&self) -> Option<u32> {
         self.guest.host_mode()
+    }
+
+    /// Write-back retiles in the host's own equation (as a native view writing the surface in
+    /// place would leave it), so the surface is then host-tiled and in-place views read it.
+    /// Unchanged (false) when `texture` has no host-equation plan over the same bytes.
+    pub fn retile_in_host(&mut self, texture: GuestTexture, host: surface::Gfx11Swizzle) -> bool {
+        if self.guest.host_mode().is_some() || self.bc.is_some() {
+            return self.guest.host_mode().is_some();
+        }
+        match GuestSurface::plan_with(texture, None, Some(host)) {
+            Ok(surface) if surface.range == self.guest.range && surface.host_mode.is_some() => {
+                self.write_back_as = Some(surface);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The swizzle mode when write-back leaves the bytes in the host's own equation.
+    pub fn written_host_mode(&self) -> Option<u32> {
+        self.write_back_as.as_ref().map_or(self.guest.host_mode(), GuestSurface::host_mode)
     }
 
     pub fn size(&self) -> u64 {
@@ -400,15 +423,21 @@ impl LinearImagePlan {
     }
 
     fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
+        self.copy_back_in(host, guest, true)
+    }
+
+    /// `copy_back`, in the guest's own equation unless `as_written` (`retile_in_host`).
+    fn copy_back_in(&self, host: &[u8], guest: &mut [u8], as_written: bool) -> Result<(), &'static str> {
         if self.bc.is_some() {
             return Err("written block-compressed shadow");
         }
         let host = host.get(..self.size() as usize).ok_or("native image input size")?;
+        let target = self.write_back_as.as_ref().filter(|_| as_written).unwrap_or(&self.guest);
         for layer in 0..self.layers {
             for (level, mip) in self.layout.mips.iter().enumerate() {
                 let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
                 let pitch = mip.pitch as usize * self.guest.element_bytes;
-                self.guest.retile_plane(&host[base..], pitch, level, layer, guest)?;
+                target.retile_plane(&host[base..], pitch, level, layer, guest)?;
             }
         }
         Ok(())
@@ -616,6 +645,14 @@ impl NativeImage {
         self.plan.copy_back(host, guest).map_err(str::to_owned)
     }
 
+    /// `write_back_all` in the equation the guest's CPU reads (a guest-CPU reader's
+    /// write-back): the upload's (`host_mode`), not `retile_in_host`'s.
+    pub fn write_back_all_for_cpu(&self, guest: &mut [u8]) -> Result<(), String> {
+        // SAFETY: as write_back_all.
+        let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
+        self.plan.copy_back_in(host, guest, false).map_err(str::to_owned)
+    }
+
     pub fn guest_range(&self) -> Range<u64> {
         self.plan.guest_range()
     }
@@ -623,6 +660,11 @@ impl NativeImage {
     /// See [`GuestSurface::host_mode`].
     pub fn host_mode(&self) -> Option<u32> {
         self.plan.host_mode()
+    }
+
+    /// See [`LinearImagePlan::written_host_mode`].
+    pub fn written_host_mode(&self) -> Option<u32> {
+        self.plan.written_host_mode()
     }
 
     /// The address a linear colour target over this shadow renders at: a plain 2D image (not
@@ -790,6 +832,39 @@ mod tests {
         let mut multi = words;
         multi[5] = 1 << 4;
         assert!(GuestSurface::plan_with(GuestTexture::decode(multi), None, Some(host)).is_err());
+    }
+
+    /// A written shadow uploaded from guest-equation bytes goes back in the host's equation
+    /// after `retile_in_host`: the evo's measured 64KB_R_X layout, texel for texel.
+    #[test]
+    fn written_shadow_retiles_in_the_host_equation() {
+        let xs = [0x4, 0x10, 0x40, 0x800, 0x200, 0x8000, 0x2400, 0x14100, 0x20000u64];
+        let ys = [0x8, 0x20, 0x80, 0x1000, 0x300, 0x400, 0xc000, 0x42100u64];
+        let expect = |x: u32, y: u32| (0..9).filter(|k| x >> k & 1 != 0).fold(0, |a, k| a ^ xs[k])
+            ^ (0..8).filter(|k| y >> k & 1 != 0).fold(0, |a, k| a ^ ys[k]);
+        let (w, h) = (512u32, 256u32);
+        let words = [0x0400_0000, (60 << 20) | ((w - 1) << 30), ((w - 1) >> 2) | ((h - 1) << 14), (9 << 28) | (27 << 20) | 0xfac, 0, 0, 0, 0];
+        let texture = GuestTexture::decode(words);
+        let host = Gfx11Swizzle::from_gb_addr_config(0x343).unwrap();
+        let linear: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8])).collect();
+        let mut plan = LinearImagePlan::new(GfxLevel::Gfx11_5, texture, Some(4)).unwrap();
+        let mut guest = vec![0u8; (plan.guest.range.end - plan.guest.range.start) as usize];
+        plan.guest.retile_plane(&linear, (w * 4) as usize, 0, 0, &mut guest).unwrap();
+        let mut shadow = vec![0u8; plan.size() as usize];
+        plan.copy_into(&guest, &mut shadow).unwrap();
+        assert_eq!(plan.written_host_mode(), None);
+        assert!(plan.retile_in_host(texture, host));
+        assert_eq!((plan.host_mode(), plan.written_host_mode()), (None, Some(27)));
+        // (For the guest's CPU: its own equation, the bytes it started from.)
+        let mut cpu = vec![0u8; guest.len()];
+        plan.copy_back_in(&shadow, &mut cpu, false).unwrap();
+        assert!(cpu == guest);
+        let mut back = vec![0u8; guest.len()];
+        plan.copy_back(&shadow, &mut back).unwrap();
+        assert!((0..h).all(|y| (0..w).all(|x| {
+            let at = expect(x, y) as usize;
+            back[at..at + 4] == [x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8]
+        })));
     }
 
     #[test]

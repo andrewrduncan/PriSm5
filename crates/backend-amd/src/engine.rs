@@ -1549,7 +1549,7 @@ impl Backend for NativeBackend {
 
     fn before_host_access(&self, range: GuestRange) {
         // (R2 00:06 (c): a guest CPU read of bytes a dirty shadow holds newer.)
-        self.table_make_current(range.start, range.start.saturating_add(range.size));
+        self.table_make_current_for_cpu(range.start, range.start.saturating_add(range.size));
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {

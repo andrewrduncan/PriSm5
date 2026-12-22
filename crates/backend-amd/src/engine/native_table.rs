@@ -8,7 +8,12 @@
 use super::host_images::HostComputeProgram;
 use super::*;
 use crate::native_images::{Gfx11Swizzle, GuestTexture, LinearImagePlan, NativeImage, NativeImagePool};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    /// The write-backs this thread does now are for the guest's CPU (`write_back`).
+    static FOR_CPU: Cell<bool> = const { Cell::new(false) };
+}
 
 /// What a submitted list must keep alive until it retires.
 pub(super) enum Keep {
@@ -279,9 +284,12 @@ impl NativeBackend {
                 out
             }
         };
+        // (Every flip: the eager mode is for the guest's CPU.)
+        FOR_CPU.with(|f| f.set(every_flip));
         for image in flush {
             self.write_back(&image, if every_flip { "flip" } else { "evicted" });
         }
+        FOR_CPU.with(|f| f.set(false));
         let mut t = self.table.lock().unwrap();
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
@@ -548,6 +556,13 @@ impl NativeBackend {
     /// The front end (or the host) reads `[start, end)` next: dirty shadows over it go back to
     /// the guest's bytes first (ARCH 00:05, R2 00:06 (b)). Lists still running are
     /// `pending_writer`'s; completed ones are retired here first.
+    /// `table_make_current` for the guest's CPU: write-backs in the equation it reads.
+    pub(super) fn table_make_current_for_cpu(&self, start: u64, end: u64) {
+        FOR_CPU.with(|f| f.set(true));
+        self.table_make_current(start, end);
+        FOR_CPU.with(|f| f.set(false));
+    }
+
     pub(super) fn table_make_current(&self, start: u64, end: u64) {
         self.table_make_current_all(&[(start, end)]);
     }
@@ -582,8 +597,10 @@ impl NativeBackend {
         self.dev.info.gb_addr_config.and_then(Gfx11Swizzle::from_gb_addr_config)
     }
 
-    /// Retile a written shadow into the guest's bytes.
+    /// Retile a written shadow into the guest's bytes: in the host's own equation when the
+    /// shadow says so (`retile_in_host`), except for the guest's CPU (`for_cpu`).
     fn write_back(&self, image: &NativeImage, why: &str) {
+        let for_cpu = FOR_CPU.with(|f| f.get());
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -595,14 +612,15 @@ impl NativeBackend {
         reenc::unmark_shadowed(range.start, range.end);
         self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
             if let Some(bytes) = bytes {
-                if let Err(e) = image.write_back_all(bytes) {
+                let done = if for_cpu { image.write_back_all_for_cpu(bytes) } else { image.write_back_all(bytes) };
+                if let Err(e) = done {
                     eprintln!("native shadow write-back {:#x}: {e}", range.start);
                 }
             }
         });
         // The bytes now follow the equation the shadow retiled with.
         reenc::unmark_host_tiled(range.start, range.end - range.start);
-        if let Some(sw) = image.host_mode() {
+        if let Some(sw) = if for_cpu { image.host_mode() } else { image.written_host_mode() } {
             reenc::mark_host_tiled(range.start, sw);
         }
         let mut t = self.table.lock().unwrap();
@@ -705,8 +723,20 @@ impl NativeBackend {
             };
             LinearImagePlan::new_with(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2), host_swizzle).map_err(|e| format!("shadow: {e}"))?
         };
+        // A written view goes back in the host's own equation, as the same view written in
+        // place would leave it: later in-place views of the surface then read it (not refused
+        // as guest-tiled XOR). DS_NATIVE_SHADOW_GUEST_RETILE=1 keeps the guest's (A/B).
+        let mut plan = plan;
+        static GUEST_RETILE: OnceLock<bool> = OnceLock::new();
+        if written && !self.gfx.is_gfx12() && reenc::host_implements_swizzle_mode(NativeGfx::Gfx11, sw) && (16..=27).contains(&sw)
+            && !*GUEST_RETILE.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_GUEST_RETILE").as_deref() == Ok("1"))
+        {
+            if let Some(host) = self.host_swizzle() {
+                plan.retile_in_host(GuestTexture::decode(plain), host);
+            }
+        }
         // (A cached shadow in the other equation is not reused.)
-        let known = known.filter(|(image, _)| image.host_mode() == host_now);
+        let known = known.filter(|(image, _)| image.host_mode() == host_now && (!written || image.written_host_mode() == plan.written_host_mode()));
         let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
