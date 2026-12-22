@@ -106,6 +106,10 @@ pub struct Stats {
     /// The title's patches (`patches`): calls placed, instructions relaxed.
     pub patch_calls: usize,
     pub relaxed: usize,
+    /// Copies of the dispatch stubs in the blob (`ISLAND_WORDS`), and guest branch targets
+    /// some branch could not reach directly (reached through `dispatch`).
+    pub islands: usize,
+    pub far_targets: usize,
 }
 
 impl Stats {
@@ -565,7 +569,17 @@ struct Emitter<'a> {
     stats: &'a mut Stats,
     pcmap: Vec<(u32, u32)>,
     patches: &'a crate::patches::Applied,
+    /// Guest targets reached through `dispatch` instead of a direct branch (out of reach).
+    far: HashSet<u64>,
+    /// Where the stubs `dispatch` and `ret_miss` name were placed.
+    island: usize,
 }
+
+/// A blob's code between copies of the dispatch stubs: `b` and `bl` reach ±32 Mi words (128
+/// MiB), so every branch to `dispatch` or `ret_miss` reaches the copy before its unit while
+/// units stay under the other half. (Modules this size or smaller have the one copy at the
+/// blob's start.)
+const ISLAND_WORDS: usize = 1 << 24;
 
 impl Emitter<'_> {
     fn label(&mut self, g: u64) -> Label {
@@ -581,6 +595,18 @@ impl Emitter<'_> {
     /// unit), else over an inverted one.
     fn branch_if(&mut self, c: Option<Cond>, t: u64, near: bool) {
         let l = self.label(t);
+        // (A conditional branch `near` stays in its unit; a `b` reaches as far as any.)
+        if (c.is_none() || !near) && self.far.contains(&t) {
+            // (Out of a branch's reach: through `dispatch`; T0 and flags are free at a branch.)
+            let skip = self.a.label();
+            if let Some(c) = c {
+                self.a.b_cond(c.invert(), skip);
+            }
+            guest_addr(&mut self.a, T0, t, Some(self.blob));
+            self.a.b(self.dispatch);
+            self.a.bind(skip);
+            return;
+        }
         match c {
             None => self.a.b(l),
             Some(c) if near => self.a.b_cond(c, l),
@@ -648,8 +674,14 @@ impl Emitter<'_> {
                     }
                 }
                 FlowControl::Call => {
-                    let l = self.label(i.near_branch_target());
-                    self.call(i, Some(l));
+                    let t = i.near_branch_target();
+                    if self.far.contains(&t) {
+                        guest_addr(&mut self.a, T2, t, Some(self.blob));
+                        self.call(i, None);
+                    } else {
+                        let l = self.label(t);
+                        self.call(i, Some(l));
+                    }
                 }
                 FlowControl::IndirectCall => {
                     let mut l = Lifter::new(&mut self.a, live);
@@ -754,10 +786,10 @@ impl Emitter<'_> {
 }
 
 /// The shared stubs, at the blob's start.
-fn stubs(e: &mut Emitter) -> Stubs {
-    let a = &mut e.a;
+/// `dispatch` and `ret_miss` bound here (their word offsets).
+fn dispatch_stubs(a: &mut Asm, dispatch_l: Label, ret_miss_l: Label) -> (u32, u32) {
     // dispatch: T0 = the guest address.
-    a.bind(e.dispatch);
+    a.bind(dispatch_l);
     let dispatch = a.len() as u32;
     let miss = a.label();
     a.ldr(Size::X, TB, CPU, off::LOOKUP as i64);
@@ -775,7 +807,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
     a.br(T0);
 
     // ret_miss: T0 = the guest address returned to, T1 = it xor the popped pair's.
-    a.bind(e.ret_miss);
+    a.bind(ret_miss_l);
     let ret_miss = a.len() as u32;
     let scan = a.label();
     a.eor(true, T1, T1, T0);
@@ -783,7 +815,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
     a.cbnz(true, T2, scan);
     // (The pair popped was the host's entry mark: it stays.)
     a.sub_imm(true, SP, SP, 16);
-    a.b(e.dispatch);
+    a.b(dispatch_l);
     a.bind(scan);
     let (top, fail, found) = (a.label(), a.label(), a.label());
     a.mov_from_sp(T3);
@@ -799,10 +831,15 @@ fn stubs(e: &mut Emitter) -> Stubs {
     a.cbnz(true, T4, top);
     a.bind(fail);
     a.mov_to_sp(T3);
-    a.b(e.dispatch);
+    a.b(dispatch_l);
     a.bind(found);
     a.br(T2);
+    (dispatch, ret_miss)
+}
 
+fn stubs(e: &mut Emitter) -> Stubs {
+    let (dispatch, ret_miss) = dispatch_stubs(&mut e.a, e.dispatch, e.ret_miss);
+    let a = &mut e.a;
     // enter / exit.
     let enter = a.len() as u32;
     let exit_l = a.label();
@@ -909,7 +946,7 @@ impl More {
             }
             a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
         }
-        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new(), patches: &self.patches };
+        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new(), patches: &self.patches, far: HashSet::new(), island: 0 };
         for &t in targets.iter().chain(entries.iter()) {
             em.label(t);
         }
@@ -1062,83 +1099,112 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
     }
 
     // Pass 2: each unit analysed and emitted.
+    // (Again, with the targets some branch could not reach sent through `dispatch`, while
+    // any are: modules over 128 MiB of translation.)
     let blob = blob_offset(img);
-    let mut a = Asm::new();
-    let dispatch = a.label();
-    let ret_miss = a.label();
-    let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new(), patches };
-    for &t in targets.iter().chain(entries.iter()) {
-        em.label(t);
-    }
-    let stub = stubs(&mut em);
     let starts: HashSet<u64> = starts_v.iter().copied().collect();
-    let mut table_entries = Vec::new();
-    for u in units {
-        let insns = match u {
-            Unit::Range(s, e) => decode_range(img, s, e),
-            Unit::List(l) => l,
-        };
-        let an = analyse(insns, img, &relative, &starts);
-        if let Ok(v) = std::env::var("RECOMP_SHOW_TABLE") {
-            for (k, ts) in &an.tables {
-                if format!("{:x}", an.insns[*k].ip()) == v {
-                    eprintln!("table at {v}: {:x?}", ts);
-                }
-            }
-        }
-        for ts in an.tables.values() {
-            em.stats.jump_tables += 1;
-            table_entries.extend_from_slice(ts);
-            // (Labelled before the unit is emitted, so they are bound in it.)
-            for &t in ts {
-                em.label(t);
-            }
-        }
-        for &t in &an.maybe {
-            table_entries.push(t);
+    let mut far: HashSet<u64> = HashSet::new();
+    let (functions, extra_regions) = (stats.functions, stats.extra_regions);
+    for attempt in 0.. {
+        let mut stats = Stats { functions, extra_regions, far_targets: far.len(), islands: 1, ..Default::default() };
+        let mut a = Asm::new();
+        let dispatch = a.label();
+        let ret_miss = a.label();
+        let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new(), patches, far: std::mem::take(&mut far), island: 0 };
+        for &t in targets.iter().chain(entries.iter()) {
             em.label(t);
         }
-        for (k, i) in an.insns.iter().enumerate() {
-            if i.flow_control() == FlowControl::IndirectBranch && !an.tables.contains_key(&k) && i.is_ip_rel_memory_operand() {
-                em.stats.got_jumps += 1;
-            } else if i.flow_control() == FlowControl::IndirectBranch && !an.tables.contains_key(&k) {
-                em.stats.jump_tables_unresolved += 1;
-                if std::env::var_os("RECOMP_SHOW_JUMPS").is_some() && !i.is_ip_rel_memory_operand() {
-                    let from = k.saturating_sub(6);
-                    eprintln!("-- {:#x}", i.ip());
-                    for x in &an.insns[from..=k] {
-                        eprintln!("   {:#x} {x}", x.ip());
+        let mut stub = stubs(&mut em);
+        let mut table_entries = Vec::new();
+        for u in &units {
+            if em.a.len() - em.island >= ISLAND_WORDS {
+                // (Units never fall through to the next: the stubs' copy goes between two.)
+                (em.dispatch, em.ret_miss) = (em.a.label(), em.a.label());
+                em.island = em.a.len();
+                dispatch_stubs(&mut em.a, em.dispatch, em.ret_miss);
+                em.stats.islands += 1;
+            }
+            let insns = match u {
+                Unit::Range(s, e) => decode_range(img, *s, *e),
+                Unit::List(l) => l.clone(),
+            };
+            let an = analyse(insns, img, &relative, &starts);
+            if let Ok(v) = std::env::var("RECOMP_SHOW_TABLE") {
+                for (k, ts) in &an.tables {
+                    if format!("{:x}", an.insns[*k].ip()) == v {
+                        eprintln!("table at {v}: {:x?}", ts);
                     }
                 }
             }
+            for ts in an.tables.values() {
+                em.stats.jump_tables += 1;
+                table_entries.extend_from_slice(ts);
+                // (Labelled before the unit is emitted, so they are bound in it.)
+                for &t in ts {
+                    em.label(t);
+                }
+            }
+            for &t in &an.maybe {
+                table_entries.push(t);
+                em.label(t);
+            }
+            for (k, i) in an.insns.iter().enumerate() {
+                if i.flow_control() == FlowControl::IndirectBranch && !an.tables.contains_key(&k) && i.is_ip_rel_memory_operand() {
+                    em.stats.got_jumps += 1;
+                } else if i.flow_control() == FlowControl::IndirectBranch && !an.tables.contains_key(&k) {
+                    em.stats.jump_tables_unresolved += 1;
+                    if std::env::var_os("RECOMP_SHOW_JUMPS").is_some() && !i.is_ip_rel_memory_operand() {
+                        let from = k.saturating_sub(6);
+                        eprintln!("-- {:#x}", i.ip());
+                        for x in &an.insns[from..=k] {
+                            eprintln!("   {:#x} {x}", x.ip());
+                        }
+                    }
+                }
+            }
+            em.unit(&an);
         }
-        em.unit(&an);
-    }
-    // The entry points: those translated.
-    let mut out: Vec<(u64, u32)> = Vec::new();
-    for g in entries.iter().chain(table_entries.iter()) {
-        if let Some(p) = em.labels.get(g).and_then(|l| em.a.label_pos(*l)) {
-            out.push((*g, p));
+        // The entry points: those translated.
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        for g in entries.iter().chain(table_entries.iter()) {
+            if let Some(p) = em.labels.get(g).and_then(|l| em.a.label_pos(*l)) {
+                out.push((*g, p));
+            }
         }
-    }
-    out.sort_unstable();
-    out.dedup();
-    // Branch targets nothing translated: dispatched at run time.
-    let mut unbound: Vec<(u64, Label)> = em.labels.iter().filter(|(_, l)| em.a.label_pos(**l).is_none()).map(|(g, l)| (*g, *l)).collect();
-    unbound.sort_unstable_by_key(|x| x.0);
-    em.stats.targets_unbound = unbound.iter().filter(|(g, _)| targets.contains(g) && !falls.contains(g)).count();
-    if std::env::var_os("RECOMP_SHOW_UNBOUND").is_some() {
-        for (g, _) in unbound.iter().filter(|(g, _)| targets.contains(g) && !falls.contains(g)).take(20) {
-            eprintln!("unbound target {g:#x} (in code: {}, inside a function: {})", in_code(*g), inside(*g));
+        out.sort_unstable();
+        out.dedup();
+        // Branch targets nothing translated: dispatched at run time.
+        let mut unbound: Vec<(u64, Label)> = em.labels.iter().filter(|(_, l)| em.a.label_pos(**l).is_none()).map(|(g, l)| (*g, *l)).collect();
+        unbound.sort_unstable_by_key(|x| x.0);
+        em.stats.targets_unbound = unbound.iter().filter(|(g, _)| targets.contains(g) && !falls.contains(g)).count();
+        if std::env::var_os("RECOMP_SHOW_UNBOUND").is_some() {
+            for (g, _) in unbound.iter().filter(|(g, _)| targets.contains(g) && !falls.contains(g)).take(20) {
+                eprintln!("unbound target {g:#x} (in code: {}, inside a function: {})", in_code(*g), inside(*g));
+            }
         }
+        if em.stats.islands > 1 {
+            // A last copy, near the code translated at run time after the blob (`More`).
+            (em.dispatch, em.ret_miss) = (em.a.label(), em.a.label());
+            (stub.dispatch, stub.ret_miss) = dispatch_stubs(&mut em.a, em.dispatch, em.ret_miss);
+            em.stats.islands += 1;
+        }
+        for (g, l) in unbound {
+            em.a.bind(l);
+            guest_addr(&mut em.a, T0, g, Some(blob));
+            em.a.b(em.dispatch);
+        }
+        let by_label: HashMap<u32, u64> = em.labels.iter().map(|(g, l)| (l.0, *g)).collect();
+        let mut more_far: Vec<u64> = em.a.out_of_reach().iter().filter_map(|l| by_label.get(&l.0).copied()).collect();
+        more_far.retain(|g| !em.far.contains(g));
+        if !more_far.is_empty() && attempt < 4 {
+            far = std::mem::take(&mut em.far);
+            far.extend(more_far);
+            continue;
+        }
+        let pcmap = std::mem::take(&mut em.pcmap);
+        let mut a = em.a;
+        a.finish()?;
+        return Ok(Translation { code: a.code, blob_offset: blob, entries: out, stubs: stub, stats, pcmap });
     }
-    for (g, l) in unbound {
-        em.a.bind(l);
-        guest_addr(&mut em.a, T0, g, Some(blob));
-        em.a.b(em.dispatch);
-    }
-    let pcmap = std::mem::take(&mut em.pcmap);
-    let mut a = em.a;
-    a.finish()?;
-    Ok(Translation { code: a.code, blob_offset: blob, entries: out, stubs: stub, stats, pcmap })
+    unreachable!()
 }

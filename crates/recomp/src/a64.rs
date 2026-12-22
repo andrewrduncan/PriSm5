@@ -177,6 +177,21 @@ impl Asm {
         self.emit(w);
     }
 
+    /// The bound labels some `b`/`bl` cannot reach (±128 MiB).
+    pub fn out_of_reach(&self) -> Vec<Label> {
+        self.fixups
+            .iter()
+            .filter(|&&(at, l, f)| {
+                matches!(f, Fix::B26)
+                    && self.labels[l.0 as usize].is_some_and(|to| {
+                        let d = to as i64 - at as i64;
+                        d < -(1 << 25) || d >= 1 << 25
+                    })
+            })
+            .map(|x| x.1)
+            .collect()
+    }
+
     /// Resolves the branches to labels; every label used must be bound.
     pub fn finish(&mut self) -> Result<(), String> {
         for &(at, l, f) in &self.fixups {
@@ -1735,6 +1750,20 @@ mod tests {
         a.nop();
         a.finish().unwrap();
         check(&a, "1:\nb.ne 2f\ncbz x3, 2f\ntbnz x4, #40, 2f\ntbz w5, #2, 1b\nb 1b\nbl 2f\nadr x6, 2f\n2:\nnop");
+    }
+
+    #[test]
+    fn out_of_reach() {
+        // A `b` reaches 2^25 - 1 words forward; the label one word further is out of reach.
+        for (gap, far) in [((1usize << 25) - 1, false), (1 << 25, true)] {
+            let mut a = Asm::new();
+            let to = a.label();
+            a.b(to);
+            a.code.resize(gap, 0);
+            a.bind(to);
+            assert_eq!(a.out_of_reach().len(), far as usize, "gap {gap}");
+            assert_eq!(a.finish().is_err(), far);
+        }
     }
 
     #[test]
