@@ -1194,6 +1194,19 @@ s_endpgm
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         lap("draw12: encode");
+        // DS_NATIVE_DRAW_LOG=display and DS_NATIVE_DRAW_LOG_TARGET=VA (diagnosis, MAIN 07:32: the
+        // NaN lit target): the first 64 GFX12 draws whose colour target is at VA, with their
+        // ES/PS code, the bound target and the PS's resources.
+        static TARGET_LOG: OnceLock<Option<u64>> = OnceLock::new();
+        static TARGET_LOGGED: AtomicU64 = AtomicU64::new(0);
+        if let Some(va) = *TARGET_LOG.get_or_init(|| (std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
+            .then(|| std::env::var("DS_NATIVE_DRAW_LOG_TARGET").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())).flatten())
+            && render_targets.contains(&va) && TARGET_LOGGED.fetch_add(1, Ordering::Relaxed) < 64
+        {
+            let code = |at: usize| u64::from(sh(at)) << 8 | u64::from(sh(at + 1) & 255) << 40;
+            eprintln!("native gfx12 target draw {va:#x}: es {:#x} ps {:#x} count {count} targets {render_targets:x?} blend0 {:#x} cb_info0 {:#x}\n  {}",
+                code(ES.0), code(PS.0), read(0x28780), read(0x28c70), LAST_PS.with(|l| l.borrow().clone()));
+        }
         if let Some(image) = array_image {
             self.publish_array_colour(image);
         }
