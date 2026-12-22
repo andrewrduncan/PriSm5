@@ -35,6 +35,18 @@ pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static AGES: [[AtomicU64; AGE_BOUNDS_MS.len() + 1]; 2] = [const { [const { AtomicU64::new(0) }; AGE_BOUNDS_MS.len() + 1] }; 2];
 static AGE_MAX_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Of `DROPPED`, those raised after all (`raise_dropped`).
+static RAISED_LATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `DS_EOP_RAISE_DROPPED=1`: an end-of-pipe interrupt is never lost with its work (a stretch
+/// recorded again, a held or lost batch). It is kept, and raised just before the next item its
+/// queue reaches, the first fence after it: late, but raised, as a console raises every
+/// RELEASE_MEM interrupt the GPU passes (R2, 2026-12-22: a title that polls for it with timeout 0
+/// otherwise waits for another queue's or the next frame's). Off until the census shows drops.
+fn raise_dropped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_EOP_RAISE_DROPPED").ok().as_deref() == Some("1"))
+}
 const AGE_BOUNDS_MS: [u64; 5] = [1, 4, 16, 34, 100];
 
 fn note_age(queue: QueueId, us: u64) {
@@ -51,7 +63,7 @@ pub fn eop_line() -> String {
         let n: Vec<u64> = AGES[q].iter().map(|a| a.load(Ordering::Relaxed)).collect();
         let mut parts: Vec<String> = AGE_BOUNDS_MS.iter().zip(&n).map(|(ms, k)| format!("<{ms} ms {k}")).collect();
         parts.push(format!("longer {}", n[AGE_BOUNDS_MS.len()]));
-        s += &format!("; {name}: {}, longest {} us, dropped with their work {}", parts.join(", "), AGE_MAX_US[q].load(Ordering::Relaxed), DROPPED[q].load(Ordering::Relaxed));
+        s += &format!("; {name}: {}, longest {} us, dropped with their work {} (raised after all at the next fence {})", parts.join(", "), AGE_MAX_US[q].load(Ordering::Relaxed), DROPPED[q].load(Ordering::Relaxed), RAISED_LATE[q].load(Ordering::Relaxed));
     }
     s += "\n";
     s
@@ -61,6 +73,10 @@ pub struct Retire {
     next: AtomicU64,
     /// (With when it was registered: the census's age.)
     waiting: Mutex<HashMap<(QueueId, u64), (Effect, std::time::Instant)>>,
+    /// Interrupts dropped with their work, in order, to raise at their queue's next item
+    /// (`raise_dropped`).
+    orphans: Mutex<Vec<(QueueId, Effect)>>,
+    raise_dropped: bool,
     perform: fn(QueueId, Effect),
     thread: Option<Mutex<Sender<(QueueId, Effect)>>>,
 }
@@ -78,7 +94,7 @@ impl Retire {
             crate::thread::spawn_host("gpu-retire", 1 << 20, Box::new(run)).expect("gpu retire thread");
             Mutex::new(send)
         });
-        Self { next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), perform, thread }
+        Self { next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), orphans: Mutex::new(Vec::new()), raise_dropped: raise_dropped(), perform, thread }
     }
 
     /// Registers the effect of the packet `queue`'s command processor is at.
@@ -100,12 +116,32 @@ impl CompletionSink for Retire {
         }
         // (Not for a replayed frame, `gpu::replay`: the title is held. Judged now: the replay may be
         // over when the retire thread gets to it.)
-        if matches!(effect, Effect::Interrupt { .. }) && super::replay::replaying() {
-            return;
+        let replaying = super::replay::replaying();
+        // (Interrupts dropped before this item, first: they come from the queue's earlier work.)
+        let mut effects = Vec::new();
+        if self.raise_dropped {
+            let mut o = self.orphans.lock();
+            if o.iter().any(|(q, _)| *q == queue) {
+                o.retain(|&(q, e)| {
+                    if q != queue {
+                        return true;
+                    }
+                    if !replaying {
+                        RAISED_LATE[(queue.0 != 0) as usize].fetch_add(1, Ordering::Relaxed);
+                        effects.push(e);
+                    }
+                    false
+                });
+            }
         }
-        match thread {
-            Some(t) => t.send((queue, effect)).expect("the gpu retire thread is gone: guest interrupts and flips would be lost"),
-            None => (self.perform)(queue, effect),
+        if !(matches!(effect, Effect::Interrupt { .. }) && replaying) {
+            effects.push(effect);
+        }
+        for effect in effects {
+            match &thread {
+                Some(t) => t.send((queue, effect)).expect("the gpu retire thread is gone: guest interrupts and flips would be lost"),
+                None => (self.perform)(queue, effect),
+            }
         }
     }
 }
@@ -132,8 +168,12 @@ impl Item {
 impl Drop for Item {
     fn drop(&mut self) {
         // (Reached: nothing is left to remove.)
-        if let Some((Effect::Interrupt { .. }, _)) = self.retire.waiting.lock().remove(&(self.queue, self.seq)) {
+        let gone = self.retire.waiting.lock().remove(&(self.queue, self.seq));
+        if let Some((effect @ Effect::Interrupt { .. }, _)) = gone {
             DROPPED[(self.queue.0 != 0) as usize].fetch_add(1, Ordering::Relaxed);
+            if self.retire.raise_dropped {
+                self.retire.orphans.lock().push((self.queue, effect));
+            }
         }
     }
 }
@@ -198,6 +238,30 @@ mod tests {
         let n = r.item(q, Effect::Interrupt { context: 4 }).into_sequence();
         r.reached(q, n);
         assert_eq!(of(q.0).last(), Some(&Effect::Interrupt { context: 4 }));
+    }
+
+    /// With `raise_dropped`, an interrupt dropped with its work is raised just before the next
+    /// item its queue reaches, in order, once; another queue's items don't raise it. A dropped
+    /// flip stays dropped.
+    #[test]
+    fn dropped_interrupts_are_raised_at_their_queue_s_next_item() {
+        let mut r = Retire::new(seen, false);
+        r.raise_dropped = true;
+        let r: &'static Retire = Box::leak(Box::new(r));
+        let (q, other) = (QueueId(0x931), QueueId(0x932));
+        let [a, b, c] = [1, 2, 3].map(|context| r.item(q, Effect::Interrupt { context }));
+        let flip = r.item(q, Effect::Flip { ticket: 9 });
+        drop(a);
+        drop(b);
+        drop(flip);
+        assert!(of(q.0).is_empty(), "not raised when dropped");
+        r.item(other, Effect::Interrupt { context: 7 }).reached();
+        assert!(of(q.0).is_empty(), "not by another queue's item");
+        c.reached();
+        assert_eq!(of(q.0), [1, 2, 3].map(|context| Effect::Interrupt { context }));
+        r.item(q, Effect::Interrupt { context: 4 }).reached();
+        assert_eq!(of(q.0).len(), 4, "raised once");
+        assert!(r.orphans.lock().is_empty());
     }
 
     #[test]
