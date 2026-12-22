@@ -3614,31 +3614,29 @@ const PROMOTE_USED: u64 = 4;
 /// memory.
 static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The GPU-written image to move back from system memory now, if any (`DS_PROMOTE_WRITTEN=1`;
-/// off by default). Images made while video memory was short (a level's load) stay in system memory
-/// for as long as they live: a texture comes back by an eviction and an upload (`promote`), but an
-/// image the GPU wrote has its contents nowhere else. Off: in the race it was made for, the images
-/// left there were ones the title had stopped using, and the frame rate was the same (2026-12-17).
+/// The GPU-written image to move back from system memory now, if any. Images made while video
+/// memory was short (a level's load) stayed in system memory for as long as they lived: a texture
+/// comes back by an eviction and an upload (`promote`), but an image the GPU wrote has its contents
+/// nowhere else. A 3840x2160 target written and read once a frame there cost 2.2 ms of GPU time a
+/// frame (2026-12-22), in the launches where it happened to be made at such a moment.
 /// Asked once a flip by the graphics command processor; looks every `PROMOTE_EVERY_MS`, and
-/// only while no pressure is on and the image fits under the eviction mark (`tune vram_high`).
+/// only while no pressure is on and there is room (`promote_room`).
 pub fn written_to_promote() -> Option<ImageKey> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     const PROMOTE_EVERY_MS: u64 = 250;
-    let on = *ON.get_or_init(|| std::env::var("DS_PROMOTE_WRITTEN").is_ok_and(|v| v == "1"));
     if hal::memory_stats().system_bytes == 0 {
         return None;
     }
     let ms = pressure_clock_ms();
-    // (What is there and why it stays, every 10 s while profiling.)
+    // (What is there and why it stays, every 10 s: which images they are decides what it costs.)
     static SAY_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if super::exec::profiling() && ms >= SAY_NEXT_MS.load(Relaxed) {
+    if ms >= SAY_NEXT_MS.load(Relaxed) {
         SAY_NEXT_MS.store(ms + 10_000, Relaxed);
         let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
         let (used, budget) = hal::device_budget().unwrap_or_default();
         crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure());
     }
-    if !on || under_pressure() {
+    if under_pressure() {
         return None;
     }
     if ms < PROMOTE_NEXT_MS.load(Relaxed) {
@@ -3646,9 +3644,22 @@ pub fn written_to_promote() -> Option<ImageKey> {
     }
     PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
     let (used, budget) = hal::device_budget()?;
-    let room = (budget / 100 * super::tune::vram_high()).saturating_sub(used);
+    let room = promote_room(used, hal::idle_image_bytes(), budget, super::tune::vram_high());
     let g = IMAGES.try_lock()?;
     g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
+}
+
+/// Bytes a GPU-written image may take of video memory as it moves back: what is left under the
+/// eviction mark (`high_pct` of the budget), the memory no image uses in the slabs counted as free,
+/// as the eviction counts it (`make_room`).
+fn promote_room(used: u64, idle: u64, budget: u64, high_pct: u64) -> u64 {
+    (budget / 100 * high_pct).saturating_sub(used.saturating_sub(idle))
+}
+
+/// The move `written_to_promote` named could not be made now (another recorder's batch was open):
+/// asked for again at the next flip.
+pub fn promote_again() {
+    PROMOTE_NEXT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Textures moved back from system memory a check at most (`promote`), bytes: each comes back at
@@ -14263,8 +14274,17 @@ impl Images {
     }
 
     /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
-    /// stays. The caller has completed the work that used it. False: no video memory was had.
+    /// stays. The caller has completed its own work that used it. False: not moved, as no video
+    /// memory was had or a batch that may name the image is open or unfinished.
     pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
+        // (What every thread remembers of its lookups ends first: a batch begun after the check
+        // below looks the image up again, which waits for this lock and finds the new one. One
+        // open before it may have recorded a write to the old image, lost after the copy.)
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !super::exec::no_batch_names_images() {
+            promote_again();
+            return Ok(false);
+        }
         let Some(i) = self.map.get(&key) else { return Ok(false) };
         let (bytes, span, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
         self.grow_layers(key, key.layers)?;
@@ -17225,6 +17245,23 @@ mod dry_lookup_tests {
         let before = snapshot(&im);
         assert_eq!(im.dry_sample_lookup(&tex, 101, None).err(), Some("dry lookup needs overwrite reload"));
         assert_eq!(snapshot(&im), before);
+    }
+}
+
+#[cfg(test)]
+mod promote_tests {
+    use super::*;
+
+    /// Memory the slabs hold and no image uses is room: with the sizes of 2026-12-22 (12,907 MiB of
+    /// 14,326 in use, 1,314 of it idle) nothing moved back while it counted as used.
+    #[test]
+    fn idle_slab_memory_is_room_for_an_image_moving_back() {
+        let mib = |x: u64| x << 20;
+        assert_eq!(promote_room(mib(12_907), 0, mib(14_326), 85), 0);
+        let room = promote_room(mib(12_907), mib(1_314), mib(14_326), 85);
+        assert!(room >= mib(127) && room < mib(1_314), "{}", room >> 20);
+        assert_eq!(promote_room(mib(14_000), mib(100), mib(14_326), 85), 0);
+        assert_eq!(promote_room(mib(100), mib(200), 0, 85), 0);
     }
 }
 
