@@ -337,7 +337,7 @@ mod tests {
         let item = Item::PredicatedWriteData {
             va: 0x2000, data: vec![42], address: 0x1100, control: 3 << 16,
         };
-        assert_eq!(item.cp_memory_ranges().collect::<Vec<_>>(), [(0x2000, 4), (0x1100, 8)]);
+        assert_eq!(item.cp_memory_ranges().collect::<Vec<_>>(), [(0x1100, 8), (0x2000, 4)]);
     }
 
     #[test]
@@ -374,6 +374,23 @@ mod tests {
         let fixed_dst = Dma { command: (1 << 29) | 4096, to: 0x2000, ..overlap };
         assert!(matches!(memory_item(Memory::Dma(fixed_dst), || &[], |_| Ok(0)),
             Ok(Some(Item::CopyData { src: 0x1ffc, dst: 0x2000, wide: false }))));
+    }
+
+    #[test]
+    fn native_cp_access_distinguishes_sources_from_destinations() {
+        let packets = [
+            (Item::DmaCopy { src: 0x1000, dst: 0x2000, bytes: 7 },
+                (Some((0x1000, 7)), Some((0x2000, 7)))),
+            (Item::PredicatedWriteData { va: 0x2000, data: vec![42], address: 0x3000, control: 3 << 16 },
+                (Some((0x3000, 8)), Some((0x2000, 4)))),
+            (Item::DmaFill { dst: 0x2000, bytes: 8, value: 0 },
+                (None, Some((0x2000, 8)))),
+            (Item::LabelWait { va: 0x3000, reference: 1, mask: !0, cmp: crate::pm4::Cmp::Equal, writer: None },
+                (Some((0x3000, 4)), None)),
+        ];
+        for (item, access) in packets {
+            assert_eq!(item.cp_access(), access, "{item:?}");
+        }
     }
 
     #[test]

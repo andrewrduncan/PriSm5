@@ -78,29 +78,33 @@ pub enum Item {
 }
 
 impl Item {
-    /// Exact guest ranges touched by the command processor, for the native VM
-    /// submit guard. Shader and draw resource footprints are supplied separately.
-    pub(crate) fn cp_memory_ranges(&self) -> impl Iterator<Item = (u64, u64)> {
-        let (first, second) = match self {
-            Self::WriteData { va, data } => (Some((*va, data.len() as u64 * 4)), None),
+    /// The guest byte ranges read and written by a CP item. Shader and draw
+    /// resource footprints are supplied separately.
+    pub(crate) fn cp_access(&self) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+        match self {
+            Self::WriteData { va, data } => (None, Some((*va, data.len() as u64 * 4))),
             Self::PredicatedWriteData { va, data, address, control } => {
                 let width = if (control >> 16) & 7 == 3 { 8 } else { 4 };
-                (Some((*va, data.len() as u64 * 4)), Some((*address, width)))
+                (Some((*address, width)), Some((*va, data.len() as u64 * 4)))
             }
             Self::CopyData { src, dst, wide } => {
                 let width = if *wide { 8 } else { 4 };
                 (Some((*src, width)), Some((*dst, width)))
             }
             Self::DmaCopy { src, dst, bytes } => (Some((*src, *bytes)), Some((*dst, *bytes))),
-            Self::DmaFill { dst, bytes, .. } => (Some((*dst, *bytes)), None),
-            Self::LabelWrite { va, wide, .. } => (Some((*va, if *wide { 8 } else { 4 })), None),
-            Self::ClockCopy { va, wide } => (Some((*va, if *wide { 8 } else { 4 })), None),
+            Self::DmaFill { dst, bytes, .. } => (None, Some((*dst, *bytes))),
+            Self::LabelWrite { va, wide, .. } | Self::ClockCopy { va, wide } =>
+                (None, Some((*va, if *wide { 8 } else { 4 }))),
             Self::LabelWait { va, .. } => (Some((*va, 4)), None),
-            Self::Timestamp { va } => (Some((*va, 8)), None),
-            Self::OcclusionSample { va } => (Some((*va, 256)), None),
+            Self::Timestamp { va } => (None, Some((*va, 8))),
+            Self::OcclusionSample { va } => (None, Some((*va, 256))),
             _ => (None, None),
-        };
-        [first, second].into_iter().flatten()
+        }
+    }
+
+    pub(crate) fn cp_memory_ranges(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (read, write) = self.cp_access();
+        [read, write].into_iter().flatten()
     }
 
     fn effect(&self) -> bool {
