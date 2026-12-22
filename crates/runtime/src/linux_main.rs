@@ -358,6 +358,7 @@ fn run() -> Result<(), String> {
         }
     }
     game::set_profile(game.profile);
+    crate::startprogress::start();
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
     // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
     // archive five times as fast. `DS_ZAR_THREADS=1`: as before. A `.pkg` game's Kraken blocks

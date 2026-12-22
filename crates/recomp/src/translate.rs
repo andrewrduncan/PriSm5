@@ -984,6 +984,7 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
 
 /// [`translate`] with the title's patches for the module.
 pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Result<Translation, String> {
+    let _progress = crate::progress::Over;
     let funcs = img.functions()?;
     let mut stats = Stats { functions: funcs.len(), ..Default::default() };
     let starts_v: Vec<u64> = funcs.iter().map(|f| f.0).collect();
@@ -1116,7 +1117,9 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
         }
         let mut stub = stubs(&mut em);
         let mut table_entries = Vec::new();
+        crate::progress::begin(units.len(), attempt);
         for u in &units {
+            crate::progress::unit_done();
             if em.a.len() - em.island >= ISLAND_WORDS {
                 // (Units never fall through to the next: the stubs' copy goes between two.)
                 (em.dispatch, em.ret_miss) = (em.a.label(), em.a.label());
