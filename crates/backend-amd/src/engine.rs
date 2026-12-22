@@ -922,6 +922,14 @@ impl NativeBackend {
         if rsrc2 & 1 != 0 {
             return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
         }
+        // DIAGNOSTIC (rig crash split, not for production): DS_ARCH_DIAG_REFUSE=0x30892a100,...
+        // refuses dispatches of the named guest compute programs.
+        static REFUSE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        if REFUSE.get_or_init(|| std::env::var("DS_ARCH_DIAG_REFUSE").unwrap_or_default().split(',')
+            .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).contains(&code_base)
+        {
+            return Err(format!("{at:#x}: compute program {code_base:#x} refused by DS_ARCH_DIAG_REFUSE"));
+        }
         let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
         let n_user = ((rsrc2 >> 1) & 31) as usize;
         let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
