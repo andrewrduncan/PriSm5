@@ -26,6 +26,15 @@ pub fn run() -> i32 {
         };
     }
     let copies_only = std::env::var("DS_DB_COPIES").ok().as_deref() == Some("1");
+    if std::env::var("DS_DB_GAPS").ok().as_deref() == Some("3") {
+        return match barrier_gaps() {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::error!("barrier bench: {e}");
+                2
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if matches!(std::env::var("DS_DB_GAPS").ok().as_deref(), Some("1" | "2")) {
         return match gaps() {
@@ -344,6 +353,256 @@ fn gaps() -> Result<(), String> {
             }
           }
         }
+    }
+    Ok(())
+}
+
+/// The barriers a batch boundary is priced with (`barrier_gaps`), by name: the one a batch's
+/// command buffer ends with (`exec::finish_main`), the global one (`exec::global_barrier`: a
+/// prologue's lead and tail, a batch's opening), and the global one narrowed to what a batch reads
+/// and writes (R2 12:44Z).
+#[derive(Clone, Copy)]
+enum Bar {
+    Closing,
+    Global,
+    Narrow,
+}
+
+/// Boundary rows of `barrier_gaps`: what is recorded between one job's end and the next one's
+/// start, and what to call it.
+const BOUNDARIES: [(&[Bar], &str); 10] = [
+    (&[], "nothing"),
+    (&[Bar::Closing], "the closing barrier (all to host, memory write to host read)"),
+    (&[Bar::Closing, Bar::Global], "closing and a prologue's lead barrier (the gap the timeline shows)"),
+    (&[Bar::Closing, Bar::Global, Bar::Global, Bar::Global], "the whole boundary: closing, lead, tail, opening"),
+    (&[Bar::Global], "one global barrier"),
+    (&[Bar::Global, Bar::Global], "two global barriers"),
+    (&[Bar::Global; 4], "four global barriers"),
+    (&[Bar::Global; 3], "the whole boundary with no host bits (lead, tail, opening only)"),
+    (&[Bar::Narrow; 3], "the whole boundary narrowed (shader, attachment and transfer writes to shader, indirect, index, vertex, uniform and transfer accesses), no host bits"),
+    (&[Bar::Narrow, Bar::Narrow, Bar::Narrow, Bar::Closing], "narrowed, with the closing barrier kept"),
+];
+
+/// Records `bars` into `cb`.
+unsafe fn record_bars(d: &ash::Device, cb: vk::CommandBuffer, bars: &[Bar]) {
+    let all = vk::PipelineStageFlags::ALL_COMMANDS;
+    for b in bars {
+        let (dst_stage, src, dst) = match b {
+            Bar::Closing => (vk::PipelineStageFlags::HOST, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::HOST_READ),
+            Bar::Global => (all, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE),
+            Bar::Narrow => (
+                all,
+                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ
+                    | vk::AccessFlags::INDEX_READ
+                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            ),
+        };
+        let mb = vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst);
+        unsafe { d.cmd_pipeline_barrier(cb, all, dst_stage, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+    }
+}
+
+/// `DS_DB_GAPS=3` (diagnosis, VULKAN and R2 12:43-12:44Z): what our batch boundary's barriers cost
+/// the card. Galactic Racer's gfx batches leave it idle ~41-49 us at each boundary even inside
+/// one command buffer submission, where the plain submission rows above show 2 us; its boundary
+/// records only barriers (none with an image layout change). Here K jobs of copies, all in one
+/// submission, each ending with nothing more, 2 MiB written to video memory or 2 MiB to cached
+/// host memory (where a title's guest memory is), then each boundary of `BOUNDARIES` after its
+/// end timestamp: the time between one job's end and the next one's start.
+fn barrier_gaps() -> Result<(), String> {
+    const K: usize = 64;
+    const BLOCK: u64 = 1 << 20;
+    const DIRTY: u64 = 2 << 20;
+    const COPIES: usize = 160;
+    const ROUNDS: usize = 7;
+    let c = ctx();
+    let d = &c.device;
+    unsafe {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (a, _am) = c.device_buffer(BLOCK, usage)?;
+        let (b, _bm) = c.device_buffer(BLOCK, usage)?;
+        let (dirty_dev, _ddm) = c.device_buffer(DIRTY, usage)?;
+        let (dirty_host, _dhm, _dhp) = c.host_buffer(DIRTY, usage)?;
+        let cpool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("command pool: {e}"))?;
+        let cmds = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(K as u32)).map_err(|e| format!("cmds: {e}"))?;
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        let qp = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * K as u32), None).map_err(|e| format!("query pool: {e}"))?;
+        let period = c.instance.get_physical_device_properties(c.pdev).limits.timestamp_period as f64;
+        let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        for (ending, target) in [("nothing more written", None), ("2 MiB written to video memory", Some(dirty_dev)), ("2 MiB written to host memory", Some(dirty_host))] {
+            for (bars, what) in BOUNDARIES {
+                for (k, &cb) in cmds.iter().enumerate() {
+                    d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
+                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("begin: {e}"))?;
+                    if k == 0 {
+                        d.cmd_reset_query_pool(cb, qp, 0, 2 * K as u32);
+                    }
+                    d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 2 * k as u32);
+                    for _ in 0..COPIES {
+                        d.cmd_copy_buffer(cb, a, b, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: BLOCK }]);
+                        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
+                    }
+                    if let Some(t) = target {
+                        d.cmd_fill_buffer(cb, t, 0, DIRTY, k as u32);
+                    }
+                    d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * k as u32 + 1);
+                    record_bars(d, cb, bars);
+                    d.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
+                }
+                let (mut len, mut gap, mut longest) = (Vec::new(), Vec::new(), 0f64);
+                for _ in 0..ROUNDS {
+                    let cbi: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
+                    {
+                        let q = c.queue.lock();
+                        d.queue_submit2(*q, &[vk::SubmitInfo2::default().command_buffer_infos(&cbi)], fence).map_err(|e| format!("vkQueueSubmit2: {e}"))?;
+                    }
+                    d.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+                    d.reset_fences(&[fence]).map_err(|e| format!("reset: {e}"))?;
+                    let mut t = [0u64; 2 * K];
+                    d.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(|e| format!("query: {e}"))?;
+                    let us = |x: u64, y: u64| (y as i64 - x as i64) as f64 * period / 1000.0;
+                    // (The first job's start follows the CPU's hand-over: from the second on.)
+                    for k in 1..K {
+                        len.push(us(t[2 * k], t[2 * k + 1]));
+                        let g = us(t[2 * k - 1], t[2 * k]);
+                        longest = longest.max(g);
+                        gap.push(g);
+                    }
+                }
+                let mean = gap.iter().sum::<f64>() / gap.len() as f64;
+                for v in [&mut len, &mut gap] {
+                    v.sort_by(|x, y| x.total_cmp(y));
+                }
+                crate::info!(
+                    "barrier bench: {K} jobs of {:.0} us in one submission, each ending with {ending}, then {what}: between two {mean:.1} us on average (median {:.1}, nine in ten below {:.1}, longest {longest:.1})",
+                    len[len.len() / 2],
+                    gap[gap.len() / 2],
+                    gap[gap.len() * 9 / 10]
+                );
+            }
+        }
+        reload_rows(c, cmds[0], fence, qp, period)?;
+        d.destroy_query_pool(qp, None);
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(cpool, None);
+    }
+    Ok(())
+}
+
+/// Reload rows of `RELOADS`: whether the source is first copied to a video-memory buffer, and
+/// whether the reload's barriers are recorded.
+const RELOADS: [(bool, bool, &str); 4] = [
+    (false, true, "host memory copied into the image, with the reload's barriers (global, image, after)"),
+    (false, false, "host memory copied into the image, no barriers"),
+    (true, true, "host memory copied to a video-memory buffer, then into the image, with the reload's barriers"),
+    (true, false, "host memory copied to a video-memory buffer, then into the image, no barriers"),
+];
+
+/// (VULKAN 12:59Z) A 3840x2160 RGBA16F image reloaded from 63 MiB of host memory as an image
+/// reload records it (`images::record_upload`'s shape after `Exec::reload_on_gpu`'s global
+/// barrier: the GPU path detiles by dispatches where this copies, the same bytes read and
+/// written), and the same copies without barriers: the card time of one, median of a few.
+unsafe fn reload_rows(c: &super::vk::Ctx, cb: vk::CommandBuffer, fence: vk::Fence, qp: vk::QueryPool, period: f64) -> Result<(), String> {
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+    const SIZE: u64 = W as u64 * H as u64 * 8;
+    const TIMES: usize = 7;
+    let d = &c.device;
+    unsafe {
+        let ii = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R16G16B16A16_SFLOAT)
+            .extent(vk::Extent3D { width: W, height: H, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = d.create_image(&ii, None).map_err(|e| format!("vkCreateImage: {e}"))?;
+        let req = d.get_image_memory_requirements(image);
+        let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the image")?;
+        let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).map_err(|e| format!("image memory: {e}"))?;
+        d.bind_image_memory(image, mem, 0).map_err(|e| format!("bind image: {e}"))?;
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (src, _sm, _sp) = c.host_buffer(SIZE, usage)?;
+        let (tb, _tm) = c.device_buffer(SIZE, usage)?;
+        let color = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let layout_barrier = |old: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .image(image)
+                .subresource_range(color)
+                .old_layout(old)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        };
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: W, height: H, depth: 1 });
+        let run = |record: &dyn Fn(vk::CommandBuffer)| -> Result<f64, String> {
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("begin: {e}"))?;
+            d.cmd_reset_query_pool(cb, qp, 0, 2);
+            d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
+            record(cb);
+            d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
+            d.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
+            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            {
+                let q = c.queue.lock();
+                d.queue_submit2(*q, &[vk::SubmitInfo2::default().command_buffer_infos(&cbi)], fence).map_err(|e| format!("vkQueueSubmit2: {e}"))?;
+            }
+            d.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+            d.reset_fences(&[fence]).map_err(|e| format!("reset: {e}"))?;
+            let mut t = [0u64; 2];
+            d.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(|e| format!("query: {e}"))?;
+            Ok((t[1] as i64 - t[0] as i64) as f64 * period / 1000.0)
+        };
+        // (Once into GENERAL, as a cached image lives.)
+        run(&|cb| d.cmd_pipeline_barrier(cb, all, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[layout_barrier(vk::ImageLayout::UNDEFINED)]))?;
+        for (staged, barriers, what) in RELOADS {
+            let mut took: Vec<f64> = Vec::with_capacity(TIMES);
+            for _ in 0..TIMES {
+                took.push(run(&|cb| {
+                    if barriers {
+                        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
+                    }
+                    let from = if staged {
+                        d.cmd_copy_buffer(cb, src, tb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: SIZE }]);
+                        if barriers {
+                            d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
+                        }
+                        tb
+                    } else {
+                        src
+                    };
+                    if barriers {
+                        d.cmd_pipeline_barrier(cb, all, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[layout_barrier(vk::ImageLayout::GENERAL)]);
+                    }
+                    d.cmd_copy_buffer_to_image(cb, from, image, vk::ImageLayout::GENERAL, &[region]);
+                    if barriers {
+                        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, all, vk::DependencyFlags::empty(), &[after], &[], &[]);
+                    }
+                })?);
+            }
+            took.sort_by(|x, y| x.total_cmp(y));
+            crate::info!("reload bench: a 3840x2160 RGBA16F image (63 MiB), {what}: {:.0} us (median of {TIMES}, least {:.0}, most {:.0})", took[TIMES / 2], took[0], took[TIMES - 1]);
+        }
+        d.destroy_image(image, None);
+        d.free_memory(mem, None);
     }
     Ok(())
 }
@@ -1029,4 +1288,38 @@ fn bench() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod barrier_bench_tests {
+    use super::{BOUNDARIES, Bar, RELOADS};
+
+    /// (VULKAN 12:59Z) Reloads with and without their barriers, from host memory directly and by
+    /// a video-memory buffer: each of the four once.
+    #[test]
+    fn the_reload_rows_cover_barriers_and_staging_once_each() {
+        let mut ways: Vec<(bool, bool)> = RELOADS.iter().map(|&(s, b, _)| (s, b)).collect();
+        ways.sort_unstable();
+        ways.dedup();
+        assert_eq!(ways, [(false, false), (false, true), (true, false), (true, true)]);
+    }
+
+    /// The rows R2 and VULKAN asked for (12:43-12:44Z): nothing; the boundary as recorded
+    /// (closing, then lead, tail and opening); one, two and four global barriers; without host
+    /// bits; narrowed, with and without the closing one. Each named once.
+    #[test]
+    fn the_barrier_rows_price_the_boundary_as_recorded_and_its_variants() {
+        let count = |bars: &[Bar], f: fn(&Bar) -> bool| bars.iter().filter(|b| f(b)).count();
+        let shape: Vec<(usize, usize, usize)> = BOUNDARIES
+            .iter()
+            .map(|(bars, _)| (count(bars, |b| matches!(b, Bar::Closing)), count(bars, |b| matches!(b, Bar::Global)), count(bars, |b| matches!(b, Bar::Narrow))))
+            .collect();
+        assert_eq!(shape, [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 3, 0), (0, 1, 0), (0, 2, 0), (0, 4, 0), (0, 3, 0), (0, 0, 3), (1, 0, 3)]);
+        // The recorded boundary starts with the closing barrier, as a batch's command buffer ends.
+        assert!(matches!(BOUNDARIES[3].0[0], Bar::Closing));
+        let mut names: Vec<&str> = BOUNDARIES.iter().map(|(_, n)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), BOUNDARIES.len());
+    }
 }
