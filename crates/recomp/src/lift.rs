@@ -1076,6 +1076,13 @@ impl<'a> Lifter<'a> {
             let saved = self.save_nzcv(flag::ARITH);
             self.a.cmp_imm(false, T1, 0);
             let c = if i.condition_code() == ConditionCode::p { Cond::Ne } else { Cond::Eq };
+            if d.bits == 16 {
+                // (Bits 16-63 kept, as the other conditions' 16-bit form does.)
+                self.a.csel(false, T1, s, d.host, c);
+                self.restore_nzcv(saved, flag::ARITH);
+                self.write_reg(d, T1);
+                return Ok(());
+            }
             self.a.csel(d.bits == 64, d.host, s, d.host, c);
             self.restore_nzcv(saved, flag::ARITH);
             return Ok(());
@@ -1678,7 +1685,9 @@ impl<'a> Lifter<'a> {
             self.a.csel(false, T2, T2, d.host, Cond::Ne);
             self.write_reg(d, T2);
         } else {
-            self.a.csel(x64, d.host, T2, d.host, Cond::Ne);
+            // (64-bit select for the 32-bit form too: a zero source leaves all 64 bits, as the
+            // console's processor does; a result is zero-extended, T2's upper half being 0.)
+            self.a.csel(true, d.host, T2, d.host, Cond::Ne);
         }
         self.restore_nzcv(saved, flag::CF | flag::SF | flag::OF);
         Ok(())

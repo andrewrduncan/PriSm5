@@ -272,6 +272,10 @@ impl Lifter<'_> {
                 a.fmul_v(true, false, V4, x, V3);
                 a.frsqrts_v(true, false, V4, V4, V3);
                 a.fmul_v(true, false, d, V3, V4);
+                // (At 0 and infinity the step's x * e is 0 * inf, NaN: x86 gives the estimate,
+                // inf or 0, as frsqrte does. Lanes the step made NaN keep the estimate.)
+                a.fcmeq_v(true, false, V5, d, d);
+                a.bif_v(true, d, V3, V5);
             }),
             // Logic (any element type).
             M::Vandps | M::Vandpd | M::Vpand => self.binop(i, |a, d, x, y| a.and_v(true, d, x, y)),
@@ -357,8 +361,11 @@ impl Lifter<'_> {
                 a.frsqrte_s(false, V3, x);
                 a.fmul_v(false, false, V4, x, V3);
                 a.frsqrts_s(false, V4, V4, V3);
-                a.fmul_v(false, false, V3, V3, V4);
-                a.ins_s0(d, V3);
+                a.fmul_v(false, false, V4, V3, V4);
+                // (0 and infinity: the estimate, as for vrsqrtps.)
+                a.fcmeq_v(false, false, V5, V4, V4);
+                a.bif_v(false, V4, V3, V5);
+                a.ins_s0(d, V4);
             }),
             M::Vcvtss2sd => self.scalar1(i, |a, d, x| a.fcvt_s(true, d, x)),
             M::Vcvtsd2ss => self.scalar1(i, |a, d, x| a.fcvt_s(false, d, x)),
