@@ -9603,6 +9603,7 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
             log_batch_disp(&r.name, r.seq);
+            crate::gpu::vk::defer::log_last_sets();
             for &a in &r.shaders {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
             }

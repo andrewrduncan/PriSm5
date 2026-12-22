@@ -630,6 +630,68 @@ unsafe fn pushed(writes: &[vk::WriteDescriptorSet<'_>]) -> Vec<u64> {
     infos.flat_map(|w| unsafe { std::slice::from_raw_parts(w.p_buffer_info, w.descriptor_count as usize) }).map(|i| i.buffer.as_raw()).filter(|&b| b != 0).collect()
 }
 
+/// One buffer descriptor as the driver was given it: binding, element, kind, buffer, offset, range.
+type Given = (u32, u32, vk::DescriptorType, u64, u64, u64);
+
+/// The last compute sets pushed at a replay, oldest first: their numbers, the pipelines bound then
+/// and their buffers. Under DS_RECORD_CHECK alone, for a device lost soon after.
+#[derive(Default)]
+struct LastSets {
+    count: u64,
+    sets: std::collections::VecDeque<(u64, u64, Vec<Given>)>,
+}
+
+impl LastSets {
+    const KEPT: usize = 512;
+
+    fn keep(&mut self, pipeline: u64, given: Vec<Given>) {
+        self.count += 1;
+        if self.sets.len() == Self::KEPT {
+            self.sets.pop_front();
+        }
+        self.sets.push_back((self.count, pipeline, given));
+    }
+
+    /// A line per set; `address` gives a buffer's (0: none).
+    fn lines(&self, address: impl Fn(u64) -> u64) -> Vec<String> {
+        let one = |&(b, e, t, buffer, offset, range): &Given| {
+            let kind = match t {
+                vk::DescriptorType::UNIFORM_BUFFER => "u",
+                vk::DescriptorType::STORAGE_BUFFER => "s",
+                _ => "?",
+            };
+            let element = if e == 0 { String::new() } else { format!(".{e}") };
+            let at = if buffer == 0 { 0 } else { address(buffer) };
+            let odd = if at == 0 || range == 0 { " ODD" } else { "" };
+            format!("{b}{element}{kind} {:#x}+{offset:#x} for {range:#x}{odd}", at)
+        };
+        self.sets.iter().map(|(n, p, given)| format!("set {n} pipeline {p:#x}: {}", given.iter().map(one).collect::<Vec<_>>().join(", "))).collect()
+    }
+}
+
+static LAST_SETS: Mutex<Option<LastSets>> = Mutex::new(None);
+
+/// The buffer descriptors of `writes`, those of no buffer too.
+///
+/// # Safety
+/// As for `pushed`.
+unsafe fn given(writes: &[vk::WriteDescriptorSet<'_>]) -> Vec<Given> {
+    let infos = writes.iter().filter(|w| !w.p_buffer_info.is_null());
+    infos.flat_map(|w| unsafe { std::slice::from_raw_parts(w.p_buffer_info, w.descriptor_count as usize) }.iter().enumerate().map(|(e, i)| (w.dst_binding, w.dst_array_element + e as u32, w.descriptor_type, i.buffer.as_raw(), i.offset, i.range))).collect()
+}
+
+/// Logs the last compute sets pushed (a batch does not finish); nothing without DS_RECORD_CHECK.
+pub(crate) fn log_last_sets() {
+    if !checking() {
+        return;
+    }
+    // (Not of a buffer gone since: the driver would read what is left of it.)
+    let stands: std::collections::HashSet<u64> = buffers(|b| b.live.keys().copied().collect());
+    let address = |b: u64| if stands.contains(&b) { unsafe { real().get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vk::Buffer::from_raw(b))) } } else { 0 };
+    let lines = LAST_SETS.lock().as_ref().map(|l| l.lines(address)).unwrap_or_default();
+    crate::warn!("record_defer: the last {} compute set(s) pushed (binding, kind, address + offset for range):\n    {}", lines.len(), lines.join("\n    "));
+}
+
 /// Looks at the buffers of a push, as recorded (`then` None) or as replayed; their numbers now.
 #[cold]
 fn check_pushed(named: &[u64], then: Option<&Vec<u64>>, replayed: bool) -> Vec<u64> {
@@ -1325,6 +1387,8 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
         narrow_barriers(l, cuts);
     }
     let base = l.arena.as_mut_ptr();
+    // (The compute pipeline bound, for the sets DS_RECORD_CHECK keeps; 0: bound before this part.)
+    let mut compute = 0u64;
     let at = move |s: Span| -> *const u64 { if s.n == 0 { null() } else { unsafe { base.add(s.at as usize).cast_const() } } };
     let one = move |i: u32| -> *const u64 { if i == NONE { null() } else { unsafe { base.add(i as usize).cast_const() } } };
     let profile = record_profile();
@@ -1381,7 +1445,12 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                         let _ = (f0.end_command_buffer)(cb);
                     }
                 }
-                Op::BindPipeline(bp, p) => (f0.cmd_bind_pipeline)(cb, bp, p),
+                Op::BindPipeline(bp, p) => {
+                    if bp == vk::PipelineBindPoint::COMPUTE {
+                        compute = p.as_raw();
+                    }
+                    (f0.cmd_bind_pipeline)(cb, bp, p)
+                }
                 Op::Viewports(first, s) => (f0.cmd_set_viewport)(cb, first, s.n, at(s).cast()),
                 Op::Scissors(first, s) => (f0.cmd_set_scissor)(cb, first, s.n, at(s).cast()),
                 Op::LineWidth(w) => (f0.cmd_set_line_width)(cb, w),
@@ -1478,7 +1547,11 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                         x.p_texel_buffer_view = rebase(x.p_texel_buffer_view as usize, base);
                     }
                     if checking() {
-                        check_pushed(&pushed(std::slice::from_raw_parts(writes, w.n as usize)), l.pushed.get(&w.at), true);
+                        let writes = std::slice::from_raw_parts(writes, w.n as usize);
+                        check_pushed(&pushed(writes), l.pushed.get(&w.at), true);
+                        if bp == vk::PipelineBindPoint::COMPUTE {
+                            LAST_SETS.lock().get_or_insert_with(Default::default).keep(compute, given(writes));
+                        }
                     }
                     (c.push_desc.fp().cmd_push_descriptor_set_khr)(cb, bp, layout, set, w.n, writes);
                 }
@@ -2306,6 +2379,20 @@ mod tests {
         full(&mut l);
         narrow_barriers(&mut l, &[(2, 3, false)]);
         assert_eq!(wide(&mut l), [(true, true), (true, true), (true, true)]);
+    }
+
+    #[test]
+    fn the_last_sets_are_kept_in_order_and_a_descriptor_of_address_0_stands_out() {
+        let mut l = LastSets::default();
+        let u = vk::DescriptorType::UNIFORM_BUFFER;
+        for n in 0..LastSets::KEPT as u64 + 1 {
+            l.keep(n, vec![(0, 0, u, 7, 16, 64)]);
+        }
+        l.keep(9, vec![(0, 0, u, 7, 16, 64), (1, 2, vk::DescriptorType::STORAGE_BUFFER, 0, 0, 32)]);
+        let lines = l.lines(|b| b * 0x1000);
+        assert_eq!(lines.len(), LastSets::KEPT);
+        assert_eq!(lines[0], "set 3 pipeline 0x2: 0u 0x7000+0x10 for 0x40");
+        assert_eq!(lines.last().unwrap(), "set 514 pipeline 0x9: 0u 0x7000+0x10 for 0x40, 1.2s 0x0+0x0 for 0x20 ODD");
     }
 
     #[test]
