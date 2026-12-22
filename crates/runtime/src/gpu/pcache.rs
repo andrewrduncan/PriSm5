@@ -78,6 +78,24 @@ static SOURCE_CALLS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_STARTED: AtomicU64 = AtomicU64::new(0);
 static SOURCE_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static SOURCE_NS: AtomicU64 = AtomicU64::new(0);
+/// The compile journal's markers (`compile_journal`): made durable before each source compile and
+/// cleared after it, on the compiling thread: markers, time in all, the longest (ns). Their fsyncs
+/// are free on the evo's ext4 (1.7 ms a marker) but may wait for writeback on a busy btrfs: the
+/// rig's Spider-Man 2 freeze at flip 2640 caught gpu-gfx in one (2026-12-22).
+static JOURNAL: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Counts one journal step's time; one taking over 100 ms is reported (the first 20).
+#[cfg(unix)]
+fn journal_time(what: &str, kind: char, key: u64, t: std::time::Instant) {
+    let ns = t.elapsed().as_nanos() as u64;
+    JOURNAL[0].fetch_add(1, Ordering::Relaxed);
+    JOURNAL[1].fetch_add(ns, Ordering::Relaxed);
+    JOURNAL[2].fetch_max(ns, Ordering::Relaxed);
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    if ns > 100_000_000 && SLOW.fetch_add(1, Ordering::Relaxed) < 20 {
+        crate::warn!("pipeline cache: the compile journal's {what} for {kind}{key:016x} took {} ms (its fsyncs, on this thread)", ns / 1_000_000);
+    }
+}
 static PB_MISSING: AtomicU64 = AtomicU64::new(0);
 static PB_SCHEMA: AtomicU64 = AtomicU64::new(0);
 static PB_INVALID: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +164,7 @@ pub fn reuse_report() -> serde_json::Value {
         "old_schema":PB_SCHEMA.load(Ordering::Relaxed), "other_driver":PB_OTHER_KEY.load(Ordering::Relaxed), "other_code":PB_STALE.load(Ordering::Relaxed),
         "captured":PB[3].load(Ordering::Relaxed), "capture_failed":PB[6].load(Ordering::Relaxed),
         "source_create_calls":SOURCE_CALLS.load(Ordering::Relaxed), "source_create_ms":SOURCE_NS.load(Ordering::Relaxed) as f64/1e6,
+        "journal_steps":JOURNAL[0].load(Ordering::Relaxed), "journal_ms":JOURNAL[1].load(Ordering::Relaxed) as f64/1e6, "journal_max_ms":JOURNAL[2].load(Ordering::Relaxed) as f64/1e6,
         "source_create_started":SOURCE_STARTED.load(Ordering::SeqCst), "source_create_active":SOURCE_ACTIVE.load(Ordering::SeqCst),
         "binary_total_ms":PB[1].load(Ordering::Relaxed) as f64/1e6,
         "binary_reads_calls_bytes_ns": {"ahead":reads[0], "file":reads[1], "failed":reads[2]},
@@ -1538,7 +1557,12 @@ fn create_pipeline_now(
         #[cfg(unix)]
         let pending = if source && !READ_ONLY.load(Ordering::Relaxed) {
             match (DIR.get(), crash_identity()) {
-                (Some(dir), Some(id)) => Some(compile_journal::Pending::begin(dir, id, kind, key, fp)?),
+                (Some(dir), Some(id)) => {
+                    let j = std::time::Instant::now();
+                    let p = compile_journal::Pending::begin(dir, id, kind, key, fp);
+                    journal_time("marker", kind, key, j);
+                    Some(p?)
+                }
                 _ => None,
             }
         } else { None };
@@ -1554,7 +1578,9 @@ fn create_pipeline_now(
         let result = create(via);
         #[cfg(unix)]
         if let Some(pending) = pending {
+            let j = std::time::Instant::now();
             if let Err(e) = pending.finish(result.is_ok()) { crate::warn!("{e}"); }
+            journal_time("clearing", kind, key, j);
         }
         if source {
             let elapsed = t.elapsed();
