@@ -276,6 +276,60 @@ fn gfx12_static_view(words: Option<&[u32]>) -> bool {
     })
 }
 
+// One ordinary array storage resource, with every other image instruction
+// addressing a 2D view. In particular, no untracked buffer/global writes,
+// atomics or stores through a second handle. Verify instruction dimensions
+// from the code: static image resources do not retain their DIM field.
+fn ps_array_store(code: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Option<usize> {
+    let mut writers = plan.resources.iter().enumerate().filter(|(_, r)| r.written);
+    let (slot, writer) = writers.next()?;
+    if writers.next().is_some() || writer.kind != ResKind::Image || writer.atomic {
+        return None;
+    }
+    let mut stored = false;
+    for i in code {
+        if i.enc != rdna::Enc::Mimg {
+            if rdna::translate::writes_memory(std::slice::from_ref(i)) { return None; }
+            continue;
+        }
+        let &(index, _) = plan.inst_res.get(&i.pc)?;
+        let name = i.base_name()?;
+        if index == slot {
+            if i.mimg_dim() != 5 || !matches!(name, "image_load" | "image_store") { return None; }
+            stored |= name == "image_store";
+        } else if i.mimg_dim() != 1 || !(name == "image_load" || name.starts_with("image_sample")) {
+            return None;
+        }
+    }
+    stored.then_some(slot)
+}
+
+fn ps_storage_surface(words: [u32; 8]) -> Option<std::ops::Range<u64>> {
+    let texture = crate::native_images::GuestTexture::decode(words);
+    // Full, single-mip R32_UINT array. Require identity R, no metadata
+    // or slice offset. Keep the same linear shadow as the compute path.
+    if texture.format() != 20 || words[3] >> 28 != 13 || words[3] & 0xfffff != 0x204
+        || words[4] >> 13 != 0 || words[5] & 0xf0 != 0 || words[1] & 0xfff00 != 0
+    {
+        return None;
+    }
+    let plan = crate::native_images::LinearImagePlan::new(GfxLevel::Gfx12, texture, Some(super::native_table::GUEST_PIPES_LOG2)).ok()?;
+    Some(plan.guest_range())
+}
+
+// A private table store is visible to a later indirect command read once
+// written back. Track it separately from direct VM destinations, as for CS.
+fn note_ps_storage_writes(views: &[(usize, [u32; 8], bool)]) {
+    for &(_, words, written) in views {
+        if written {
+            match ps_storage_surface(words) {
+                Some(r) => super::note_shader_writes(Some(&[(r.start, r.end - r.start)])),
+                None => super::note_shader_writes(None),
+            }
+        }
+    }
+}
+
 /// What a draw needs to know of a stage's program besides its words: decoding and analysing it
 /// takes far longer than the rest of a draw, and a title's programs are few.
 struct StagePlan {
@@ -283,6 +337,7 @@ struct StagePlan {
     /// Its scalar loads, when every one has a known address (`scalar_read_uses`).
     scalar_loads: Option<Vec<super::ScalarLoad>>,
     pixel_writes_memory: bool,
+    array_store: Option<usize>,
     /// Reads memory through addresses that are not in a descriptor.
     loads_memory: bool,
     /// A buffer access adds a scalar register to its address.
@@ -298,6 +353,7 @@ impl StagePlan {
         Ok(Self {
             scalar_loads: scalar_read_uses(plan.resources(), &code),
             pixel_writes_memory: plan.pixel_writes_memory(),
+            array_store: ps_array_store(&code, plan.resources()),
             loads_memory: !plan.resources().loads.is_empty(),
             register_offset: code.iter().any(|i| i.enc == rdna::Enc::Mubuf && i.buf_soffset() != rdna::OP_NULL && i.buf_soffset() != 128),
             samples_only_arrays: code.iter().filter(|i| i.enc == rdna::Enc::Mimg)
@@ -933,6 +989,9 @@ s_endpgm
         if let Some(image) = array_image {
             self.publish_array_colour(image);
         }
+        if let Some(table) = &ps.table {
+            note_ps_storage_writes(&table.views);
+        }
         for reason in unbound_colours {
             self.skipped.note_unbound_colour(&reason);
         }
@@ -1013,15 +1072,36 @@ s_endpgm
             }
         }
         let gfx12_access_checked = gfx12_access.is_some();
+        static PS_STORAGE: OnceLock<bool> = OnceLock::new();
+        let storage = if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+            && gfx12_access_checked && plan.array_store.is_some()
+            && *PS_STORAGE.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_STORAGE").as_deref() == Ok("1"))
+            && gfx12_ps_table_entry([read(0x286cc), read(0x286d0)], wave, rsrc2)
+            && !crate::watchdog::diag_off("ps-table")
+            && resources.iter().zip(&descriptors).all(|(r, d)| !r.runtime && !r.picked && !r.open
+                && match r.kind {
+                    ResKind::Buffer | ResKind::Sampler => !r.written,
+                    ResKind::Image => r.written || d.as_deref().is_some_and(|w| w.len() == 8 && w[3] >> 28 == 9 && w[4] == 0),
+                    _ => false,
+                })
+        {
+            plan.array_store.and_then(|slot| ps_storage_surface(descriptors.get(slot)?.as_deref()?.try_into().ok()?))
+        } else { None };
         if let Some((access, display)) = gfx12_access {
             let checked = (|| -> Result<(), String> {
-                if plan.pixel_writes_memory || (!display && plan.loads_memory) {
+                if (plan.pixel_writes_memory && storage.is_none()) || (!display && plan.loads_memory) {
                     return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
                 }
                 let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
                 let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
                 reads.extend(scalar);
                 for (resource, words) in resources.iter().zip(&descriptors) {
+                    if storage.is_some() && resource.written {
+                        // Table images have a separate writer ticket (Keep::Image).
+                        // They are not direct guest writes or reads: adding either
+                        // here would flush the private shadow before each draw.
+                        continue;
+                    }
                     if display && !resource.written && !resource.runtime && !resource.picked {
                         if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
                             continue;
@@ -1059,12 +1139,21 @@ s_endpgm
                 if plan.register_offset {
                     return Err("GFX12 draw V# uses an unproved scalar offset".into());
                 }
+                if let Some(range) = &storage {
+                    if !self.queues.vm().gpu_live(range.start, range.end - range.start)
+                        || reads.iter().chain(access.writes.iter().flatten()).any(|&(va, n)|
+                            range.start < va.saturating_add(n) && va < range.end)
+                    {
+                        return Err("GFX12 PS storage array overlaps another view or lies outside the live VM".into());
+                    }
+                }
                 if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
                     return Err("GFX12 draw shader input lies outside the live VM".into());
                 }
                 Ok(())
             })();
             if let Err(error) = checked {
+                if storage.is_some() { return Err(format!("GFX12 PS storage: {error}")); }
                 gfx12_state::warn_bringup(error);
                 *access = Access::default();
             }
@@ -1094,7 +1183,7 @@ s_endpgm
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
         static PS_2D: OnceLock<bool> = OnceLock::new();
         let inputs = [read(0x286cc), read(0x286d0)];
-        let table_entry = host == NativeGfx::Gfx11 || inputs == [2; 2]
+        let table_entry = host == NativeGfx::Gfx11 || inputs == [2; 2] || storage.is_some()
             || (matches!(stage, GraphicsStage::Pixel) && gfx12_access_checked
                 && *PS_2D.get_or_init(|| std::env::var("DS_NATIVE_GFX12_PS_2D").as_deref() == Ok("1"))
                 && gfx12_ps_table_entry(inputs, wave, rsrc2) && !plan.pixel_writes_memory
@@ -1104,7 +1193,7 @@ s_endpgm
                     && (r.kind != ResKind::Image || (!r.runtime && !r.open && !r.picked && gfx12_static_view(d.as_deref())))));
         // A guest linear view can still name a target whose current writes
         // went to private native CB backing. It must bind that allocation too.
-        let owned_colour_input = !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
+        let owned_colour_input = storage.is_some() || !crate::watchdog::diag_off("ps-owned") && host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Pixel)
             && table_entry
             && {
                 let colours = self.graphics.gfx12_colours.lock().unwrap();
@@ -1925,6 +2014,36 @@ mod stage_plan_tests {
         build(&mut a);
         a.end();
         StagePlan::new(&a.words(), launch()).unwrap()
+    }
+
+    #[test]
+    fn ps_storage_requires_one_array_writer_and_a_full_typed_view() {
+        // image_load + image_store through one s[0:7] array descriptor.
+        let words = [0xf000_0128, 4 << 8, 0xf020_0128, 4 << 8, 0xbf81_0000];
+        let check = |w: &[u32]| StagePlan::new(w, GraphicsLaunch { rsrc2: 16 << 1, ..launch() }).unwrap().array_store;
+        assert_eq!(check(&words), Some(0));
+        let mut mixed = vec![0xf000_0108, (2 << 16) | 4 << 8]; // 2D load through s[8:15]
+        mixed.extend(words);
+        assert_eq!(check(&mixed), Some(1));
+        let mut wrong = words;
+        wrong[2] ^= 4 << 3; // store uses DIM_2D
+        assert_eq!(check(&wrong), None);
+        let mut two = words[..4].to_vec();
+        two.extend([words[2], words[3] | (2 << 16), words[4]]);
+        assert_eq!(check(&two), None);
+        let t = [0x038d7000, 0xc1400000, 0x0167c27f, 0xd1b00204, 3, 0x00700000, 0, 0];
+        let r = ps_storage_surface(t).unwrap();
+        assert_eq!(r.start, 0x38d700000);
+        let prior = crate::engine::SHADER_WRITES.with(|w| w.replace(Some(Vec::new())));
+        note_ps_storage_writes(&[(0, [0; 8], false), (1, t, true)]);
+        let noted = crate::engine::SHADER_WRITES.with(|w| w.replace(prior));
+        assert_eq!(noted, Some(vec![(r.start, r.end - r.start)]));
+        assert!(r.end - r.start >= 2560 * 1440 * 4 * 4);
+        for (i, bit) in [(1, 1 << 20), (3, 1 << 12), (3, 4 << 28), (4, 1 << 16), (5, 16), (6, 1 << 21)] {
+            let mut bad = t;
+            bad[i] ^= bit;
+            assert_eq!(ps_storage_surface(bad), None);
+        }
     }
 
     #[test]
