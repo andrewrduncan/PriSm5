@@ -427,6 +427,7 @@ dependencies = [
  "gpu-backend",
  "guest-gpu",
  "libc",
+ "rayon",
  "rdna",
  "serde",
  "serde_json",
