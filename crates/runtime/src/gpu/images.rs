@@ -4935,7 +4935,21 @@ fn piece_readable(a: u64, n: u64) -> bool {
 }
 
 fn slice_hash(base: u64, size: u64, slice: usize) -> u64 {
-    slice_hash_over(base, size, slice, &untouched_in(base, size), piece_readable)
+    // (Asked of the kernel only where the last hashes met such memory: these checks are many.)
+    let empty = if SPARSE.read().contains(&(base, size)) { untouched_of(base, size) } else { Vec::new() };
+    slice_hash_over(base, size, slice, &empty, piece_readable)
+}
+
+/// The hashed ranges in which some memory was untouched when last looked at (`untouched_of`).
+static SPARSE: parking_lot::RwLock<std::collections::BTreeSet<(u64, u64)>> = parking_lot::RwLock::new(std::collections::BTreeSet::new());
+
+/// `untouched_in`, and whether there was any kept for the checks of single slices.
+fn untouched_of(base: u64, size: u64) -> Vec<(u64, u64)> {
+    let v = untouched_in(base, size);
+    if SPARSE.read().contains(&(base, size)) == v.is_empty() {
+        if v.is_empty() { SPARSE.write().remove(&(base, size)) } else { SPARSE.write().insert((base, size)) };
+    }
+    v
 }
 
 /// `slice_hash` with the memory nobody touched looked up already: hashed as the zeros it holds
@@ -5067,7 +5081,7 @@ pub(crate) fn sampled_hash(base: u64, size: u64) -> u64 {
 fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
     use std::sync::atomic::Ordering::Relaxed;
     let (mut check_ns, mut read_ns) = (0u64, 0u64);
-    let empty = untouched_in(base, size);
+    let empty = untouched_of(base, size);
     let r = std::array::from_fn(|s| {
         let mut h = 0u64;
         let mut a = base + 4096 * s as u64;
@@ -5107,7 +5121,7 @@ fn the_stepped_hashes_are_the_hashes() {
 static MAP_ONLY_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
-    let empty = untouched_in(base, size);
+    let empty = untouched_of(base, size);
     std::array::from_fn(|s| slice_hash_over(base, size, s, &empty, piece_readable))
 }
 
