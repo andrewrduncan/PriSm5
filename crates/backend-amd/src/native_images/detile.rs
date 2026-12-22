@@ -262,6 +262,41 @@ mod tests {
 
     #[test]
     #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
+    fn gpu_retile_staging_publishes_after_fence_and_yields_to_images() {
+        let dev = Arc::new(Device::open_owned(128).unwrap());
+        let p = plan(dev.info.gfx.unwrap(), 56, 27, false, 3);
+        let n = p.guest_range().end - p.guest_range().start;
+        let host = p.size().next_multiple_of(1 << 16);
+        let scratch = n.next_multiple_of(1 << 16);
+        let gfx = dev.info.gfx.unwrap();
+        let pool = super::super::NativeImagePool::new(dev, host + scratch);
+        let input: Vec<_> = (0..n).map(|i| (i ^ (i >> 9) ^ (i >> 16)) as u8).collect();
+        let image = pool.upload(p, &input).unwrap();
+        let mut guest = vec![0x5a; n as usize];
+        let mut expected = guest.clone();
+        image.write_back_all_for_cpu(&mut expected).unwrap();
+        // A protected subrange is never written by the private queue.
+        expected[4096..8192].fill(0x5a);
+        for _ in 0..2 {
+            guest.fill(0x5a);
+            pool.try_retile(&image, &mut guest, true, |before, staged| {
+                assert!(before.iter().all(|&b| b == 0x5a));
+                before[..4096].copy_from_slice(&staged[..4096]);
+                before[8192..].copy_from_slice(&staged[8192..]);
+            }).unwrap().unwrap();
+            assert_eq!(guest.iter().zip(&expected).position(|(a, b)| a != b), None);
+            assert_eq!(pool.used(), host + scratch);
+        }
+        drop(image);
+        let images: Vec<_> = (0..(host + scratch) / host)
+            .map(|_| pool.upload(plan(gfx, 56, 27, false, 3), &input).unwrap()).collect();
+        assert_eq!(pool.used(), images.len() as u64 * host);
+        drop(images);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    #[ignore = "native GPU, run under gpu.lock with DS_NATIVE_ACO"]
     fn gpu_retile_preserves_padding_and_matches_cpu() {
         let dev = Arc::new(Device::open_owned(128).unwrap());
         let gfx = dev.info.gfx.unwrap();

@@ -66,11 +66,22 @@ impl NativeImagePool {
         self.budget.used.load(Ordering::Acquire)
     }
 
+    // An optional staging allocation must not displace a resident image.
+    // Only evict it when the conversion queue is idle.
+    fn reserve_image(&self, bytes: u64) -> Option<Allocation> {
+        self.budget.reserve(bytes).or_else(|| {
+            let mut state = self.retile.try_lock().ok()?;
+            if state.disabled { return None; }
+            drop(state.staging.take()?);
+            self.budget.reserve(bytes)
+        })
+    }
+
     /// The source bytes must be stable for the duration of the upload.
     pub fn upload(&self, plan: LinearImagePlan, guest: &[u8]) -> Result<Arc<NativeImage>, String> {
         // GpuBuf's GTT allocation granularity, including unused end padding.
         let bytes = plan.size().next_multiple_of(1 << 16);
-        let allocation = self.budget.reserve(bytes).ok_or("native image GTT budget")?;
+        let allocation = self.reserve_image(bytes).ok_or("native image GTT budget")?;
         let mut image = plan.upload(&self.device, guest)?;
         assert_eq!(image.allocation_size(), bytes);
         image.allocation = Some(allocation);
@@ -99,7 +110,7 @@ impl NativeImagePool {
                 .ok().map(std::sync::Mutex::new)
         }) else { return Ok(None) };
         let Ok(mut converter) = converter.try_lock() else { return Ok(None) };
-        let allocation = self.budget.reserve(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
+        let allocation = self.reserve_image(p.size().next_multiple_of(1 << 16)).ok_or("native image GTT budget")?;
         let gfx = self.device.info.gfx.ok_or("image hardware level")?;
         let buffer = crate::queue::GpuBuf::new(&self.device, p.size(), false, false)?;
         let descriptor = p.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
