@@ -421,7 +421,7 @@ impl LinearImagePlan {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: sfence has no preconditions.
         unsafe { std::arch::x86_64::_mm_sfence() };
-        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None, pages_seen: false.into(), vram })
+        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None, local: None, pages_seen: false.into(), vram })
     }
 
     fn copy_back(&self, host: &[u8], guest: &mut [u8]) -> Result<(), &'static str> {
@@ -651,11 +651,28 @@ pub(crate) fn gfx12_shadow_view(
     descriptor
 }
 
+// CPU-visible VRAM can be write-combined. Keep scattered layout accesses
+// in cached RAM and make exactly one contiguous transfer through the BAR.
+// Clear padding on every use, even between differently shaped images.
+fn with_staging(size: usize, f: impl FnOnce(&mut [u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    thread_local!(static STAGING: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+    STAGING.with(|s| {
+        let mut data = s.borrow_mut();
+        data.clear();
+        data.try_reserve_exact(size).map_err(|_| "native image staging allocation")?;
+        data.resize(size, 0);
+        let result = f(&mut data);
+        if data.capacity() > 32 << 20 { *data = Vec::new(); }
+        result
+    })
+}
+
 pub struct NativeImage {
     plan: LinearImagePlan,
     buffer: GpuBuf,
     descriptor: [u32; 8],
     allocation: Option<residency::Allocation>,
+    local: Option<residency::Allocation>,
     /// The guest pages it was uploaded from are recorded, for its write-back.
     pages_seen: std::sync::atomic::AtomicBool,
     /// In the card's own memory, which the CPU reads very slowly.
@@ -690,6 +707,9 @@ impl NativeImage {
     /// guest's bytes of `guest_range` (standalone overhaul; `write_back` is the proved form).
     pub fn write_back_all(&self, guest: &mut [u8]) -> Result<(), String> {
         self.count_vram_read();
+        if self.vram && (self.local.is_some() || residency::staged_reads()) {
+            return self.read_local(guest, true);
+        }
         // SAFETY: the mapping covers the plan's size; the GPU is done with the BO (the caller's
         // retirement), and only this copy reads it now.
         let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
@@ -701,6 +721,16 @@ impl NativeImage {
         if self.vram {
             crate::engine::time("shadow: CPU read of video memory", std::time::Duration::ZERO);
         }
+}
+
+    fn read_local(&self, guest: &mut [u8], as_written: bool) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        with_staging(self.plan.size() as usize, |host| {
+            self.buffer.read(0, host);
+            crate::engine::time("shadow: CPU read from VRAM", start.elapsed());
+            if as_written { self.trace_movie_plane(host); }
+            self.plan.copy_back_in(host, guest, as_written)
+        }).map_err(str::to_owned)
     }
 
     fn trace_movie_plane(&self, bytes: &[u8]) {
@@ -759,6 +789,9 @@ impl NativeImage {
     /// write-back): the upload's (`host_mode`), not `retile_in_host`'s.
     pub fn write_back_all_for_cpu(&self, guest: &mut [u8]) -> Result<(), String> {
         self.count_vram_read();
+        if self.vram && (self.local.is_some() || residency::staged_reads()) {
+            return self.read_local(guest, false);
+        }
         // SAFETY: as write_back_all.
         let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
         self.plan.copy_back_in(host, guest, false).map_err(str::to_owned)
@@ -808,6 +841,34 @@ mod tests {
     use super::*;
 
     const SW9_R16: [u32; 8] = [0x3092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+
+    #[test]
+    fn placement_staging_matches_cached_upload_and_preserves_copy_back_padding() {
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(SW9_R16), None).unwrap();
+        let range = plan.guest_range();
+        let guest: Vec<_> = (0..range.end-range.start).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let size = plan.size() as usize;
+        let mut expected = vec![0; size];
+        plan.copy_into(&guest, &mut expected).unwrap();
+        with_staging(size + 256, |host| { host.fill(0xcc); Ok(()) }).unwrap();
+        let mut bar = vec![0xaa; size];
+        with_staging(size, |host| {
+            plan.copy_into(&guest, host)?;
+            bar.copy_from_slice(host);
+            Ok(())
+        }).unwrap();
+        assert_eq!(bar, expected);
+        for as_written in [true, false] {
+            let mut result = vec![0x5a; guest.len()];
+            let mut reference = result.clone();
+            plan.copy_back_in(&expected, &mut reference, as_written).unwrap();
+            with_staging(size, |host| {
+                host.copy_from_slice(&bar);
+                plan.copy_back_in(host, &mut result, as_written)
+            }).unwrap();
+            assert_eq!(result, reference);
+        }
+    }
 
     #[test]
     fn sw9_r16_round_trip_preserves_guest_padding() {
