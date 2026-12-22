@@ -7,13 +7,14 @@
 //! waits and one more after it. With other programs writing to the disk each took seconds, of
 //! small pipelines too, the GPU thread stood for 30 s on an empty cache and STAR WARS Galactic
 //! Racer's own watchdog ended the game. Its pipelines then counted as interrupted.
+use crate::platform::signals::CompileMarker;
 use std::{fs::{File, OpenOptions}, io::Write, path::{Path, PathBuf}};
 
 /// Interrupted compiles of one call allowed before it is quarantined.
 const MAX_INTERRUPTED: usize = 3;
 
 #[derive(Debug)]
-pub struct Pending(PathBuf);
+pub struct Pending(PathBuf, CompileMarker);
 impl Pending {
     pub fn begin(root: &Path, identity: &str, kind: char, key: u64, fingerprint: u64) -> Result<Self, String> {
         // identity is hashed to keep arbitrary driver names out of paths. Full identity is
@@ -31,12 +32,18 @@ impl Pending {
                 // MAX_INTERRUPTED tries in all; a call the driver failed, or one under way in this
                 // process, is not tried again.
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let tries = text.lines().filter(|l| l.starts_with("try ")).count().max(1);
+                // (Tries a process ended by itself, the player's quit or the game's own fault, say
+                // so: `end_compiles`. Until 2026-12-22 a first loading quit three times left its
+                // pipelines out for good.)
+                let lines = |what: &str| text.lines().filter(|l| l.starts_with(what)).count();
+                let tries = lines("try ").max(1).saturating_sub(lines("ended "));
+                let mine = |what: &str| text.lines().filter(|l| *l == format!("{what} {me}")).count();
                 let why = if text.lines().any(|l| l == "failed") { Some("its compile failed before".to_string()) }
-                    else if text.lines().any(|l| l == format!("try {me}")) { Some("it is being compiled now".to_string()) }
+                    else if mine("try") > mine("ended") { Some("it is being compiled now".to_string()) }
                     else if tries >= MAX_INTERRUPTED { Some(format!("{tries} compiles of it were interrupted")) }
                     else { None };
                 if let Some(why) = why {
+                    say_once(kind, key, &why);
                     return Err(format!("{kind}{key:016x}: source compile not attempted: {} ({why}); an unfinished prior compile is quarantined", path.display()));
                 }
                 OpenOptions::new().append(true).open(&path).map_err(|e| format!("compile journal: {e}"))?
@@ -45,19 +52,28 @@ impl Pending {
         };
         writeln!(f, "try {me}").map_err(|e| format!("compile journal: {e}"))?;
         make_durable(&path);
-        Ok(Self(path))
+        Ok(Self(path, CompileMarker::new(f)))
     }
-    pub fn finish(self, success: bool) -> Result<(), String> {
+    pub fn finish(mut self, success: bool) -> Result<(), String> {
         if success {
             // (Back after a power loss: one try counted that ended well.)
             std::fs::remove_file(&self.0)
                 .map_err(|e| format!("successful compile's journal could not be cleared: {e}"))?;
-        } else {
-            OpenOptions::new().append(true).open(&self.0).and_then(|mut f| writeln!(f, "failed"))
+        } else if let Some(mut f) = self.1.take() {
+            writeln!(f, "failed")
                 .map_err(|e| format!("failed compile's journal could not be marked: {e}"))?;
             make_durable(&self.0);
         }
         Ok(())
+    }
+}
+
+/// A pipeline left out is said once a session, with how to have it tried again.
+fn say_once(kind: char, key: u64, why: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<(char, u64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.insert((kind, key)) {
+        crate::warn!("pipeline cache: {kind}{key:016x} quarantined, not compiled: {why}; {} left out this session (DS_CLEAR_QUARANTINE=1 tries all again)", said.len());
     }
 }
 
@@ -102,6 +118,88 @@ mod tests {
     thread_local! {
         /// Markers this thread put on the disk itself.
         pub(super) static SYNCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A process that ends by itself during its compiles, and one a compile ended.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[test]
+    fn only_a_crash_in_a_compile_or_a_kill_counts_against_it() {
+        const NAME: &str = "gpu::pcache::compile_journal::tests::only_a_crash_in_a_compile_or_a_kill_counts_against_it";
+        const CHILD: &str = "PRISM5_JOURNAL_END_TEST";
+        let begin = |root: &std::path::Path, key| super::Pending::begin(root, "driver/source", 'c', key, 9);
+        if let Ok(how) = std::env::var(CHILD) {
+            let root = std::path::PathBuf::from(std::env::var_os("PRISM5_JOURNAL_ROOT").unwrap());
+            crate::platform::signals::ensure_installed().unwrap();
+            let _stack = crate::platform::signals::SignalStack::new().unwrap();
+            // Another thread's compile (1), under way for as long as the process lives.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let r = root.clone();
+            std::thread::spawn(move || {
+                let _p = super::Pending::begin(&r, "driver/source", 'c', 1, 9).unwrap();
+                tx.send(()).unwrap();
+                loop { std::thread::park(); }
+            });
+            rx.recv().unwrap();
+            // This thread's own (2).
+            let _mine = (how == "compile").then(|| begin(&root, 2).unwrap());
+            match how.as_str() {
+                "quit" => {
+                    let ends_late = begin(&root, 4).unwrap();
+                    crate::platform::signals::end_compiles(0);
+                    let _late = begin(&root, 3).unwrap();
+                    // A compile that ends well while the process does: its marker goes.
+                    let path = ends_late.0.clone();
+                    ends_late.finish(true).unwrap();
+                    let code = i32::from(path.exists());
+                    unsafe { libc::_exit(code) }
+                }
+                // Asked to end before the main loop runs, and with it running: twice there, as
+                // the first is a quit the loop takes up.
+                "asked" | "asked-twice" | "asked-stuck" => unsafe {
+                    crate::platform::signals::install(2).unwrap();
+                    if how != "asked" {
+                        crate::platform::signals::main_loop_runs();
+                        libc::raise(libc::SIGTERM);
+                        if !crate::quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) { libc::_exit(3); }
+                    }
+                    // A main thread that never looks: the deadline ends it.
+                    if how == "asked-stuck" {
+                        std::thread::sleep(std::time::Duration::from_secs(20));
+                        libc::_exit(5);
+                    }
+                    libc::raise(libc::SIGTERM);
+                    libc::_exit(4);
+                },
+                "kill" => unsafe { libc::kill(libc::getpid(), libc::SIGKILL); },
+                "game" => unsafe {
+                    let at = crate::mem::MODULE_BASE as *mut libc::c_void;
+                    let p = libc::mmap(at, 4096, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
+                    assert_eq!(p, at);
+                    p.cast::<[u8; 2]>().write([0x0f, 0x0b]);
+                    std::mem::transmute::<*mut libc::c_void, extern "C" fn()>(p)();
+                },
+                _ => unsafe { std::arch::asm!("ud2") },
+            }
+            unreachable!();
+        }
+        // How the process ends; whether the other thread's compile, and its own, are held to blame.
+        for (how, other, own) in [("quit", false, false), ("asked", false, false), ("asked-twice", false, false), ("asked-stuck", false, false), ("game", false, false), ("compile", false, true), ("elsewhere", true, false), ("kill", true, false)] {
+            let root = std::env::temp_dir().join(format!("prism5-journal-end-{how}-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            for _ in 0..super::MAX_INTERRUPTED {
+                let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+                    .env(CHILD, how).env("PRISM5_JOURNAL_ROOT", &root).output().unwrap();
+                if how.starts_with("asked") {
+                    use std::os::unix::process::ExitStatusExt;
+                    assert_eq!(out.status.signal(), Some(if how == "asked-stuck" { libc::SIGALRM } else { libc::SIGTERM }), "{how}: {:?}", out.status);
+                }
+                assert_eq!(out.status.success(), how == "quit", "{how}: {}", String::from_utf8_lossy(&out.stderr));
+                assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"), "{how}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let left_out = |key| begin(&root, key).is_err_and(|e| e.contains("3 compiles of it were interrupted"));
+            assert_eq!((left_out(1), left_out(2), left_out(3)), (other, own, false), "{how}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
