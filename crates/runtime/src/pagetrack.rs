@@ -6,6 +6,8 @@
 //! Vulkan's mirror (`gpu::resident`, `DS_RESIDENT`) keeps its own bits in the same table; its
 //! module doc describes both. All that tracking asks of it goes through `mirror`.
 
+use crate::gpu::backend::on_memory;
+use gpu_backend::{Backend, GuestRange};
 use crate::gpu::resident as mirror;
 use crate::platform::guestvm as vm;
 use crate::remapgate::*;
@@ -859,10 +861,10 @@ pub(crate) fn arm_with(base: u64, len: u64, extra: u8) -> u64 {
                         }
                         if m & ST_ARMED != 0 {
                             *armed += 1;
-                            // (A view page armed at a take: front end 2's
-                            // arming too, `fe2::adopt_armed`.)
+                            // (A view page armed at a take: the backend's
+                            // arming too.)
                             if host && crate::mem::view_window(q) {
-                                crate::gpu::fe2::adopt_armed(q);
+                                on_memory!(b => b.write_protected(q));
                             }
                         }
                     }
@@ -1024,10 +1026,7 @@ pub fn settled(base: u64, len: u64) {
     crate::platform::write_watch::remapped(base, len);
     remapped(base, len);
     crate::hosted::forget(base, len);
-    // (Front end 4's held pages there: their pending words died with the
-    // mapping; marks and held bits cleared.)
-    crate::gpu::fe2::c4_forgotten(base, len);
-    crate::gpu::fe2::hash_clear_range(base, len);
+    on_memory!(b => b.remap_settled(GuestRange { start: base, size: len }));
 }
 
 /// An access violation at `addr` (`write`: a write): handled when it is a

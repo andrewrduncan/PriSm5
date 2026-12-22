@@ -206,6 +206,11 @@ pub trait Backend: Send + Sync {
 
     /// The mapping or protection of `range` changed.
     fn remapped(&self, _range: GuestRange, _kind: RemapKind) {}
+    /// That change is in place and the write tracking has forgotten the pages' states: what the
+    /// backend still held for them is dead.
+    fn remap_settled(&self, _range: GuestRange) {}
+    /// The write tracking write-protected the page at `address` when it reported it.
+    fn write_protected(&self, _address: u64) {}
     /// Whether the host pages of `range` are imported or pinned: they are not given back to the
     /// system while they are.
     fn imports(&self, _range: GuestRange) -> bool { false }
@@ -255,6 +260,10 @@ pub trait Backend: Send + Sync {
     fn done(&self, t: Ticket) -> bool;
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult;
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult;
+    /// A flip was shown. Called without the display's lock, which completions need.
+    fn flipped(&self) {}
+    /// The title has streamed a texture's final data into `range` (for statistics).
+    fn streamed(&self, _range: GuestRange) {}
     fn budget(&self) -> MemBudget;
     fn device_lost(&self) -> Option<LostInfo>;
     fn status(&self, out: &mut String);

@@ -186,6 +186,22 @@ impl Backend for VulkanBackend {
         });
     }
 
+    fn remap_settled(&self, range: GuestRange) {
+        // (Front end 4's held pages there: their pending words died with the mapping; marks and
+        // held bits cleared.)
+        super::fe2::c4_forgotten(range.start, range.size);
+        super::fe2::hash_clear_range(range.start, range.size);
+    }
+
+    fn write_protected(&self, address: u64) { super::fe2::adopt_armed(address); }
+
+    fn flipped(&self) {
+        // The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26.
+        super::upscale::free_retired();
+    }
+
+    fn streamed(&self, range: GuestRange) { super::images::stream_chunk_done(range.start, range.size); }
+
     fn imports(&self, range: GuestRange) -> bool { super::imports_may_cover(range.start, range.size) }
 
     fn reusing(&self, range: GuestRange, backing: Backing, offset: u64) {
