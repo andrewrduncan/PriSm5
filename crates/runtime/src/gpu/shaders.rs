@@ -5985,6 +5985,21 @@ fn odd_null() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ODD_NULL").is_ok_and(|v| v == "1"))
 }
 const MANY_RESOURCES: usize = 32;
+/// The dimension and class of an image table: `first`, its first entry a texture is bound for,
+/// decides, or the instructions' own dimension (`keyed`) and class (`want`). Without such an entry
+/// it reads 0 throughout, in the instructions' dimension `inst`, where that is what its entries
+/// say (`none`): null T#s (records without a texture, such as lights that project none), or
+/// textures all bound as none for their shape (`odd_null`; the draw was not made). Else None.
+fn table_shape(keyed: Option<ImageDim>, want: Option<rdna::translate::NumClass>, first: Option<(ImageDim, u16)>, inst: ImageDim, none: bool) -> Option<(ImageDim, rdna::translate::NumClass)> {
+    let float = rdna::translate::NumClass::Float;
+    match (keyed, first) {
+        (Some(k), Some((_, format))) => Some((k, want.unwrap_or(num_class(format)))),
+        (Some(k), None) => Some((k, want.unwrap_or(float))),
+        (None, Some((dim, format))) => Some((dim, num_class(format))),
+        (None, None) => none.then_some((inst, float)),
+    }
+}
+
 /// Textures bound as none by `odd_null`.
 pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -5993,6 +6008,17 @@ pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// (`skipped`: another shape's, or bound as none).
 fn ends_table(usable: bool, image: bool, skipped: bool) -> bool {
     !usable && !(skipped && image)
+}
+
+/// A table whose textures are all of the shape its program does not address (a list of cubes
+/// fully unused, only 2D ones left in it) reads 0 in the program's dimension, and its draw is made.
+#[test]
+fn a_table_of_only_left_out_textures_is_bound_as_none() {
+    use rdna::translate::NumClass;
+    let cube = ImageDim::Cube;
+    assert_eq!(table_shape(None, None, None, cube, true), Some((cube, NumClass::Float)));
+    assert_eq!(table_shape(None, None, None, cube, false), None, "textures it cannot use, for no known reason");
+    assert_eq!(table_shape(Some(ImageDim::D2Array), None, None, cube, false), Some((ImageDim::D2Array, NumClass::Float)));
 }
 
 #[test]
@@ -7934,6 +7960,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut entries = Vec::with_capacity(n as usize);
                 let mut first: Option<(ImageDim, u16)> = None;
                 let mut null = true;
+                let mut left_out = false;
                 // (Keyed by its instructions where they address it only as 2D or only as a 2D
                 // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
                 let ImageFacts { keyed, sampled, dim: inst, mixed } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
@@ -7977,6 +8004,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         break;
                     }
                     if odd && image {
+                        left_out = true;
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         note_odd_null(plan_key, addr, i, inst, dim.unwrap(), &t);
                     }
@@ -7993,15 +8021,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         *last = None;
                     }
                 }
-                let (dim, class) = match (keyed, first) {
-                    (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
-                    (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
-                    (None, Some((dim, format))) => (dim, num_class(format)),
-                    // Nothing but null T#s, which read 0 (records without a texture, such as
-                    // lights that project none): the dimension is the instructions'.
-                    (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
-                    (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
-                };
+                let (dim, class) = table_shape(keyed, want_class, first, inst, null || mixed || left_out || picked.is_some())
+                    .ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage))?;
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
                 match picked {
