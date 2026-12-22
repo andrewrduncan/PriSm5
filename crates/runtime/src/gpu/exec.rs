@@ -1128,6 +1128,33 @@ impl OpenGen {
     }
 }
 
+/// What a pass over a grave judges its entries by, taken before the grave's lock: an entry may
+/// come in between, dropped under a draw that began after this was taken.
+struct GraveView {
+    /// Every executor's open work began at this generation or later. At most the generation this
+    /// was taken at, read first: with nothing open then, an executor may since have opened, looked
+    /// an image up and had it buried, at a later one, and that burial waits for the next pass.
+    oldest_open: u64,
+    /// The next submission's sequence, then the last one done.
+    next: u64,
+    done: u64,
+}
+
+impl GraveView {
+    fn now() -> GraveView {
+        let cutoff = SPAN_GEN.load(Ordering::SeqCst);
+        let oldest_open = oldest_open_gen().min(cutoff);
+        let next = NEXT_SEQ.load(Ordering::SeqCst);
+        GraveView { oldest_open, next, done: done_seq() }
+    }
+
+    /// The last submission that may use what was buried at `generation`, once every batch that may
+    /// was submitted.
+    fn last_use(&self, generation: u64) -> Option<u64> {
+        (self.oldest_open >= generation).then(|| self.next - 1)
+    }
+}
+
 /// Images the cache dropped (`images::Evicted`), destroyed once no batch can
 /// use them: as dead imports, SPAN_GEN when buried and, once every batch
 /// begun before was submitted, the last batch sequence submitted then.
@@ -1182,9 +1209,7 @@ fn reap_dead_images() {
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
-    let next = NEXT_SEQ.load(Ordering::SeqCst);
-    let done = done_seq();
+    let at = GraveView::now();
     // (Taken out under the grave's lock and destroyed outside it, at most `REAP_IMAGE_BYTES` a
     // pass, the rest at the next: until 2026-11-22 they were destroyed under it, and the 7 GB
     // tour's reaper spent 139 ms freeing images there, every thread burying one waiting behind
@@ -1195,10 +1220,10 @@ fn reap_dead_images() {
         let lost = DEVICE_LOST.load(Ordering::Relaxed);
         while i < g.len() {
             let d = &mut g[i];
-            if d.seq.is_none() && oldest_open >= d.generation {
-                d.seq = Some(next - 1);
+            if d.seq.is_none() {
+                d.seq = at.last_use(d.generation);
             }
-            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
+            if matches!(d.seq, Some(s) if at.done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
                 let d = g.swap_remove(i);
                 bytes += d.img.bytes;
                 out.push(d.img);
@@ -1225,10 +1250,8 @@ fn reap_dead_spans() {
     if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
-    backlog_watch(oldest_open);
-    let next = NEXT_SEQ.load(Ordering::SeqCst);
-    let done = done_seq();
+    backlog_watch(oldest_open_gen());
+    let at = GraveView::now();
     // Taken out under the graveyard's lock and freed outside it (the
     // driver's unpinning took up to tens of milliseconds a batch of them,
     // and a recording thread meeting a remap waits for that lock to bury
@@ -1239,11 +1262,10 @@ fn reap_dead_spans() {
         let mut i = 0;
         while i < g.len() {
             let d = &mut g[i];
-            if !d.held && d.seq.is_none() && oldest_open >= d.generation {
-                // Every batch that may use it was submitted by now.
-                d.seq = Some(next - 1);
+            if !d.held && d.seq.is_none() {
+                d.seq = at.last_use(d.generation);
             }
-            if !d.held && d.seq.is_some_and(|s| done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
+            if !d.held && d.seq.is_some_and(|s| at.done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
                 out.push(g.swap_remove(i).span);
             } else {
                 i += 1;
@@ -1890,11 +1912,11 @@ struct DeadPipe {
 impl DeadPipe {
     /// After the recording generation has drained, every possible use has a
     /// submission sequence. Freeze that boundary while later submissions run.
-    fn submissions_complete(&mut self, oldest_open: u64, next: u64, done: u64) -> bool {
-        if self.seq.is_none() && self.generation.is_some_and(|g| oldest_open >= g) {
-            self.seq = Some(next - 1);
+    fn submissions_complete(&mut self, at: &GraveView) -> bool {
+        if self.seq.is_none() {
+            self.seq = self.generation.and_then(|g| at.last_use(g));
         }
-        self.seq.is_some_and(|s| done >= s)
+        self.seq.is_some_and(|s| at.done >= s)
     }
 }
 
@@ -1992,9 +2014,7 @@ fn reap_dead_pipes() {
     if PIPE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
-    let next = NEXT_SEQ.load(Ordering::SeqCst);
-    let done = done_seq();
+    let at = GraveView::now();
     let free: Vec<Pipe> = {
         let mut g = PIPE_GRAVE.lock();
         let mut out = Vec::new();
@@ -2014,7 +2034,8 @@ fn reap_dead_pipes() {
             if d.generation.is_none() && d.at.elapsed() >= std::time::Duration::from_secs(10) {
                 d.generation = Some(SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1);
             }
-            let complete = d.submissions_complete(oldest_open, next, done);
+            // (Not in the pass that gave it its generation: later than `at`'s.)
+            let complete = d.submissions_complete(&at);
             if out.len() < 200 && complete && !DEVICE_LOST.load(Ordering::Relaxed) {
                 out.push(g.swap_remove(i).pipe);
             } else {
@@ -29138,6 +29159,33 @@ fn log_program(addr: u64) {
 #[cfg(test)]
 mod open_gen_tests {
     use super::*;
+
+    /// What came into a grave between a pass's view and its look at the entries: a draw began
+    /// after the view, looked an image up, and it was dropped. The entries of before settle.
+    #[test]
+    fn a_burial_after_the_graves_view_waits_for_the_next_pass() {
+        let bury = || SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut e = OpenGen::new();
+        let old = bury();
+        let at = GraveView::now();
+        let outer = e.work_begins();
+        let named = bury();
+        assert_eq!(at.last_use(named), None, "the draw under way names it");
+        // With nothing open, what was buried before settles, and only the cap keeps the other back.
+        let cutoff = named - 1;
+        let at = GraveView { oldest_open: u64::MAX.min(cutoff), next: 9, done: 8 };
+        assert_eq!(at.last_use(old), Some(8));
+        assert_eq!(at.last_use(named), None);
+        assert_eq!(GraveView { oldest_open: u64::MAX, ..at }.last_use(named), Some(8), "as it was taken before");
+        // The next pass: held by the draw, then by the batch it submitted.
+        let view = |next| GraveView { oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next, done: 8 };
+        assert_eq!(view(9).last_use(named), None);
+        e.none_left();
+        assert_eq!(view(10).last_use(named), None, "the draw goes on");
+        e.work_ends(outer, true);
+        let view = GraveView { oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next: 10, done: 8 };
+        assert_eq!(view.last_use(named), Some(9), "its own batch's, not the one before");
+    }
 
     /// `reap_dead_images`'s rule: every executor's open work began after the burial.
     fn may_destroy(e: &OpenGen, buried: u64) -> bool {
