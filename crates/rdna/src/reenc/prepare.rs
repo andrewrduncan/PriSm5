@@ -331,16 +331,26 @@ pub fn prepare_gfx12_single_instance_host_images(program: &GraphicsPlan<'_>, des
     // User data starts at s8 of a merged stage; 28 leaves room for the attribute ring's V#.
     const FIRST: u16 = 8;
     let named = |r: u16| program.code.iter().any(|i| crate::wavered::reads_sgpr(i, r) || crate::translate::may_write_sgpr(i, r));
-    let slot = (program.user.next_multiple_of(2)..=26).step_by(2)
-        .find(|&s| !named(FIRST + s) && !named(FIRST + s + 1))
-        .ok_or_else(|| Refusal("no user SGPR pair the primitive shader leaves alone for its image table".into()))?;
+    let free = |s: u16| !named(s) && !named(s + 1);
+    let first = program.user.next_multiple_of(2);
+    if first > 26 {
+        return Err(Refusal("no user SGPR pair left for the primitive shader's image table".into()));
+    }
+    // A pair in user data that the program never names; else the first one after the guest's
+    // user data (undefined there, and the matched prologue does not name it), copied right
+    // after the prologue to a high pair the program never names.
+    let (slot, pointer) = match (first..=26).step_by(2).find(|&s| free(FIRST + s)) {
+        Some(slot) => (slot, FIRST + slot),
+        None => (first, (40..=104).step_by(2).find(|&s| free(s))
+            .ok_or_else(|| Refusal("no SGPR pair the primitive shader leaves alone for its image table".into()))?),
+    };
     let host_user = slot + 2;
     let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, resources, &[])?;
     let mut uses = descriptor_uses(&program.code, &program.plan, &descriptors, launch.host, true)?;
     uses.images = program.code.iter().filter(|i| i.enc == crate::Enc::Mimg).zip(offsets).map(|(i, offset)| super::TsharpUse {
-        pc: i.pc, guest_format: 0, host: launch.host, guest_pitch_bpe: None, table: Some((FIRST + slot, offset as u32)),
+        pc: i.pc, guest_format: 0, host: launch.host, guest_pitch_bpe: None, table: Some((pointer, offset as u32)),
     }).collect();
-    let reserved = (1u128 << 32.max(u32::from(FIRST + host_user.next_multiple_of(4)) + 4)) - 1;
+    let reserved = (1u128 << 32.max(u32::from(FIRST + host_user.next_multiple_of(4)) + 4)) - 1 | 3u128 << pointer;
     let opts = Opts {
         code_base: Some(launch.code_base),
         float_mode: Some(((launch.rsrc1 >> 12) & 255) as u8),
@@ -351,7 +361,13 @@ pub fn prepare_gfx12_single_instance_host_images(program: &GraphicsPlan<'_>, des
     };
     let (common_words, stats) = common_subset_with_image_uses(program.words, &opts, &uses.buffers, &uses.samplers, &uses.images, reserved)?;
     let listing = listing(&common_words, launch.code_base, launch.wave)?;
-    let prepared = finish_gfx12_passthrough(program, Prepared { common_words, listing, stats, decoder_id: listing_decoder_id()? }, Gfx12InstanceInput::Zero)?;
+    let mut prepared = finish_gfx12_passthrough(program, Prepared { common_words, listing, stats, decoder_id: listing_decoder_id()? }, Gfx12InstanceInput::Zero)?;
+    if pointer != FIRST + slot {
+        // (Behind the vertex-ID copy, the first instruction after the prologue.)
+        const AT: &str = "  v_mov_b32_e32 v5, v3\n";
+        let at = prepared.listing.find(AT).ok_or_else(|| Refusal("missing GFX12 passthrough vertex ID copy".into()))? + AT.len();
+        prepared.listing.insert_str(at, &format!("  s_mov_b64 s[{pointer}:{}], s[{}:{}]\n", pointer + 1, FIRST + slot, FIRST + slot + 1));
+    }
     Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
 }
 
@@ -1224,13 +1240,59 @@ mod tests {
         let sample = code.iter().find(|i| i.enc == crate::Enc::Mimg).unwrap();
         assert!(sample.mimg_srsrc() >= 32 && sample.mimg_dim() == 2);
         assert_eq!(sample.mimg_srsrc(), ((code[load].w0 >> 6) & 127) as u16);
-        // Every pair in reach named by the program: refused, never shared.
-        let mut full = crate::asm::Asm::new();
-        (20..36).for_each(|r| full.sop1("s_mov_b32", r, crate::asm::Src::I(1)));
-        full.raw(&words[1..]);
-        let full = full.words();
-        let program = GraphicsPlan::new(&full, launch).unwrap();
-        assert!(prepare_gfx12_single_instance_host_images(&program, proof(), &resources).err().unwrap().0.contains("SGPR pair"));
+    }
+
+    /// A guest NGG program: the prologue the passthrough matches, `body`, a volume sample at
+    /// v1..v3 through s[8:15] and s[16:19], and its result exported as the position.
+    fn volume_primitive(body: impl Fn(&mut crate::asm::Asm)) -> Vec<u32> {
+        use crate::asm::Src::{I, L, S, V};
+        let mut a = crate::asm::Asm::new();
+        a.sop2("s_bfe_u32", 107, S(3), L(0x80008));
+        a.sop2("s_and_b32", 0, S(3), L(0xff));
+        a.sop2("s_lshl_b32", 106, S(107), I(12));
+        a.sop2("s_or_b32", 124, S(0), S(106));
+        a.sopp("s_nop", 0);
+        a.sopp("s_sendmsg", 9);
+        a.sop2("s_sub_i32", 106, I(64), S(107));
+        a.sop2("s_lshr_b64", 126, I(-1), S(106));
+        a.raw(&[0xf800_0941, 0]);
+        a.sop2("s_sub_i32", 106, I(64), S(0));
+        a.sopp("s_waitcnt", 0xff0f);
+        a.sop2("s_lshr_b64", 126, I(-1), S(106));
+        body(&mut a);
+        (1..4).for_each(|v| a.vop1("v_cvt_f32_u32", v, V(5)));
+        a.raw(&[0xf09c_0f10, 2 << 16 | 4 << 21 | 1 << 8 | 1]);
+        a.sopp("s_waitcnt", 0x3f70);
+        a.raw(&[0xf800_08cf, 0x0403_0201]);
+        a.end();
+        a.words()
+    }
+
+    #[test]
+    fn a_primitive_stage_using_every_low_register_keeps_the_table_pointer_in_a_high_pair() {
+        let prepare = |words: &[u32]| {
+            let launch = GraphicsLaunch { code_base: 0, rsrc1: 1, rsrc2: 12 << 1, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+            let program = GraphicsPlan::new(words, launch).unwrap();
+            let resources: Vec<bool> = program.resources().resources.iter().map(|r| r.kind == analysis::ResKind::Image).collect();
+            let samplers: Vec<_> = resources.iter().map(|&i| (!i).then_some([0, 0x00ff_f000, 0x0500_0000, 0])).collect();
+            let images = vec![None; resources.len()];
+            prepare_gfx12_single_instance_host_images(&program, DescriptorSnapshots { samplers: &samplers, images: &images, ..Default::default() }, &resources)
+        };
+        let clobber = |to: u16| volume_primitive(|a| (20..to).for_each(|r| a.sop1("s_mov_b32", r, crate::asm::Src::I(1))));
+        // Room in user data: the pointer stays where the draw puts it.
+        let p = prepare(&clobber(22)).unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!((p.table_user_sgpr, p.host_user_sgprs), (14, 16));
+        assert!(p.prepared.listing.contains("s[22:23]") && !p.prepared.listing.contains("s_mov_b64"), "{}", p.prepared.listing);
+        // None: s[20:21] holds it at entry, copied before the program's own first write there.
+        let p = prepare(&clobber(42)).unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!((p.table_user_sgpr, p.host_user_sgprs), (12, 14));
+        let listing = &p.prepared.listing;
+        let copy = listing.find("s_mov_b64 s[42:43], s[20:21]").expect(listing);
+        assert!(copy < listing.find("s_mov_b32 s20, 1").unwrap());
+        assert!(listing.contains("s_load_dwordx8") || listing.contains("s_load_b256"));
+        assert!(listing.lines().any(|l| l.contains("s_load") && l.contains("s[42:43]")), "{listing}");
+        // Every pair named: refused, never shared.
+        assert!(prepare(&clobber(106)).err().unwrap().0.contains("SGPR pair"));
     }
 
     #[test]
