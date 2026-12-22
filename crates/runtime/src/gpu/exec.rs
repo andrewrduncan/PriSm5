@@ -13333,6 +13333,81 @@ fn gds_watch(queue: &str, shaders: &[u64]) {
     }
 }
 
+/// Diagnosis, `DS_WATCHDOG_PEEK=s<k>,v<j>[,<add>]` (with `DS_WATCHDOG_VGPRS=1`): at each stop
+/// report, the record the stopped invocation reads through the buffer descriptor in s[k:k+3] at
+/// index v<j> + add, as guest memory has it now, and a census of the descriptor's records (how many
+/// are all zero, how many have a negative second dword, the first and last non-zero ones). For a
+/// walk that follows records (Ratchet's leaf lists: a record of zeros never ends the list).
+fn watchdog_peek(sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
+    static CFG: std::sync::OnceLock<Option<(usize, usize, i64)>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let &(k, j, add) = CFG
+        .get_or_init(|| {
+            let v = std::env::var("DS_WATCHDOG_PEEK").ok()?;
+            let mut it = v.split(',');
+            let k = it.next()?.trim().strip_prefix('s')?.parse().ok()?;
+            let j = it.next()?.trim().strip_prefix('v')?.parse().ok()?;
+            let add = it.next().map_or(Some(0), |a| a.trim().parse().ok())?;
+            Some((k, j, add))
+        })
+        .as_ref()?;
+    if k + 4 > sgprs.len() || j >= vgprs.len() || DONE.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return None;
+    }
+    let v = super::desc::Vsharp::decode(&sgprs[k..k + 4]);
+    let stride = (v.stride as u64).max(4);
+    let idx = vgprs[j] as i64 + add;
+    let mut out = format!("V# base {:#x} stride {} records {:#x} (oob {}); index {idx:#x}", v.base, v.stride, v.num_records, v.oob_select);
+    let rec = |i: u64| -> Option<Vec<u32>> {
+        let a = v.base + i * stride;
+        super::cp::guest_readable(a, stride).then(|| (0..stride / 4).map(|w| unsafe { std::ptr::read_volatile((a + 4 * w) as *const u32) }).collect())
+    };
+    if idx < 0 || idx as u64 >= v.num_records as u64 {
+        out.push_str(" is past the records");
+    } else {
+        match rec(idx as u64) {
+            Some(r) => out.push_str(&format!(", its record in guest memory now {:x?}", r)),
+            None => out.push_str(", its record is not mapped"),
+        }
+    }
+    // The records around it, then all of them (up to 4M).
+    let n = (v.num_records as u64).min(1 << 22);
+    let (mut zero, mut neg, mut unmapped, mut first, mut last) = (0u64, 0u64, 0u64, None, None);
+    let (mut run, mut run_max) = (0u64, (0u64, 0u64));
+    for i in 0..n {
+        match rec(i) {
+            None => unmapped += 1,
+            Some(r) if r.iter().all(|&w| w == 0) => {
+                zero += 1;
+                run += 1;
+                if run > run_max.0 {
+                    run_max = (run, i + 1 - run);
+                }
+                continue;
+            }
+            Some(r) => {
+                if r.get(1).is_some_and(|&w| (w as i32) < 0) {
+                    neg += 1;
+                }
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        run = 0;
+    }
+    let near = |i: i64| if i >= 0 && (i as u64) < n { rec(i as u64).map_or("unmapped".to_string(), |r| format!("{r:x?}")) } else { "-".into() };
+    out.push_str(&format!(
+        "; around it: [-1] {} [+1] {}; of {n} records: {zero} all zero (longest run {} from {:#x}), {neg} with a negative second dword, {unmapped} not mapped, non-zero ones from {:#x?} to {:#x?}",
+        near(idx - 1),
+        near(idx + 1),
+        run_max.0,
+        run_max.1,
+        first,
+        last
+    ));
+    Some(out)
+}
+
 #[cold]
 fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
@@ -13357,6 +13432,9 @@ fn log_watchdog(queue: &str, shaders: &[u64], p: *mut u32, n: u32) {
     // 100 flips: the first one may be of data still arriving.)
     static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
     let flip = super::FRAMES.load(Ordering::Relaxed);
+    if let Some(line) = watchdog_peek(&sgprs, &vgprs) {
+        crate::warn!("gpu[{queue}]: loop watchdog peek ({addr:#x}, flip {flip}): {line}");
+    }
     {
         let mut g = SEEN.lock();
         let seen = g.get_or_insert_with(HashMap::new);
