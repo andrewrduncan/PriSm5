@@ -1694,6 +1694,264 @@ fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64
 }
 
 /// `DS_UPLOAD_HAZARD=1` (diagnosis, `Exec::note_upload_hazard`).
+/// `DS_PAR_UPLOAD_KEEP=1`: a parallel run's chunk whose prologue copies pages into the mirror that
+/// an earlier part's GPU work writes is kept when front end 2 finds every such page current at the
+/// chunk's turn (the main command processor recording it again would copy none of them): the
+/// prologue alone is recorded again without them (`Exec::keep_uploads_over`). Otherwise, and
+/// without the switch, the chunk is dropped and recorded again (`par::commit`).
+pub(super) fn par_upload_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAR_UPLOAD_KEEP").ok().as_deref() == Some("1"))
+}
+
+/// Chunks `keep_uploads_over` kept, those it found a page not current in (dropped), pages left out.
+pub static UPLOAD_KEEP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A batch's copy prologue as lists, recorded from them (`record_pre`): a parallel worker's under
+/// `par_upload_keep`, kept with the closed batch so that it can be recorded again with copies left
+/// out (`Exec::keep_uploads_over`).
+#[derive(Clone, Default)]
+struct PreRecipe {
+    label: Option<String>,
+    bq: hal::QueryPool,
+    qreset: bool,
+    lead_barrier: bool,
+    lead_mark: bool,
+    tail_mark: bool,
+    copies: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
+    after: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
+    clamps: Vec<(hal::DescSet, Vec<u8>)>,
+    args: Vec<[u32; rdna::kernels::ARGS_PC_WORDS as usize]>,
+}
+
+/// Records `r` into `pre` (begun and ended here), as `Exec::open_pre` and `end_pre` would have.
+fn record_pre(pre: hal::CmdBuffer, r: &PreRecipe) {
+    hal::begin(pre, true).ok();
+    if r.bq != hal::QueryPool::default() && r.qreset {
+        hal::Cmd::raw(pre).reset_queries(r.bq, BQ_PRE, 2);
+    }
+    if let Some(l) = r.label.as_deref() {
+        hal::label_begin(pre, l);
+    }
+    if r.lead_barrier {
+        if r.lead_mark {
+            super::defer::seam_mark(pre, super::defer::SEAM_LEAD, true);
+        }
+        global_barrier(pre);
+        if r.lead_mark {
+            super::defer::seam_mark(pre, super::defer::SEAM_LEAD, false);
+        }
+    }
+    if r.bq != hal::QueryPool::default() {
+        hal::Cmd::raw(pre).write_timestamp(r.bq, BQ_PRE);
+    }
+    record_copies(pre, &mut r.copies.clone());
+    if !r.after.is_empty() {
+        global_barrier(pre);
+        record_copies(pre, &mut r.after.clone());
+    }
+    if !r.args.is_empty() || !r.clamps.is_empty() {
+        global_barrier(pre);
+    }
+    if let (false, Ok(pipe)) = (r.clamps.is_empty(), clamp_pipe()) {
+        for (set, pc) in &r.clamps {
+            record_clamp(pre, pipe, *set, pc);
+        }
+    }
+    if !r.args.is_empty() {
+        if let Ok(pipe) = args_pipe() {
+            hal::Cmd::raw(pre).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+            for w in &r.args {
+                let pc: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                hal::Cmd::raw(pre).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+                hal::Cmd::raw(pre).dispatch(1, 1, 1);
+            }
+        }
+    }
+    if r.tail_mark {
+        super::defer::seam_mark(pre, super::defer::SEAM_TAIL, true);
+    }
+    global_barrier(pre);
+    if r.tail_mark {
+        super::defer::seam_mark(pre, super::defer::SEAM_TAIL, false);
+    }
+    if r.bq != hal::QueryPool::default() {
+        hal::Cmd::raw(pre).write_timestamp(r.bq, BQ_PRE + 1);
+    }
+    if r.label.is_some() {
+        hal::label_end(pre);
+    }
+    hal::end(pre).ok();
+}
+
+/// `copies` without what they copy into the mirror over `pages` (page-aligned ranges, as
+/// (start, end)), copies split around them; copies into other buffers kept whole.
+fn copies_without(copies: &[(hal::Buffer, hal::Buffer, hal::BufferCopy)], mbuf: hal::Buffer, pages: &[(u64, u64)]) -> Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)> {
+    use super::resident::MIRROR_BASE;
+    let mut out = Vec::with_capacity(copies.len() + pages.len());
+    for &(src, dst, r) in copies {
+        if dst != mbuf {
+            out.push((src, dst, r));
+            continue;
+        }
+        let (a, e) = (MIRROR_BASE + r.dst_offset, MIRROR_BASE + r.dst_offset + r.size);
+        let mut x = a;
+        for &(pa, pe) in pages.iter().filter(|&&(pa, pe)| pa < e && pe > a) {
+            if pa > x {
+                out.push((src, dst, hal::BufferCopy { src_offset: r.src_offset + (x - a), dst_offset: x - MIRROR_BASE, size: pa - x }));
+            }
+            x = x.max(pe);
+        }
+        if x < e {
+            out.push((src, dst, hal::BufferCopy { src_offset: r.src_offset + (x - a), dst_offset: x - MIRROR_BASE, size: e - x }));
+        }
+    }
+    out
+}
+
+/// `runs` (start, end) without `pages` (start, end, sorted).
+fn runs_without(runs: &[(u64, u64)], pages: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(runs.len() + pages.len());
+    for &(a, e) in runs {
+        let mut x = a;
+        for &(pa, pe) in pages.iter().filter(|&&(pa, pe)| pa < e && pe > a) {
+            if pa > x {
+                out.push((x, pa));
+            }
+            x = x.max(pe);
+        }
+        if x < e {
+            out.push((x, e));
+        }
+    }
+    out
+}
+
+/// The whole pages of `runs` (start, end) that `writes` touches, merged and sorted.
+fn shared_pages(runs: &[(u64, u64)], writes: &super::ranges::Ranges) -> Vec<(u64, u64)> {
+    use super::resident::PAGE;
+    let mut pages: Vec<(u64, u64)> = Vec::new();
+    for &(a, e) in runs {
+        for (x, n) in writes.intersect(a, e - a) {
+            let (pa, pe) = (x & !(PAGE - 1), (x + n + PAGE - 1) & !(PAGE - 1));
+            pages.push((pa.max(a), pe.min(e)));
+        }
+    }
+    pages.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
+    for (a, e) in pages {
+        match merged.last_mut() {
+            Some(l) if l.1 >= a => l.1 = l.1.max(e),
+            _ => merged.push((a, e)),
+        }
+    }
+    merged
+}
+
+/// The mirror ranges (start, end, sorted) `copies` copy into `mbuf` from guest memory itself
+/// (`imports`: read when the batch runs), not from bytes staged when it was recorded.
+fn import_runs(copies: &[(hal::Buffer, hal::Buffer, hal::BufferCopy)], imports: &[hal::Buffer], mbuf: hal::Buffer) -> Vec<(u64, u64)> {
+    use super::resident::MIRROR_BASE;
+    let mut runs: Vec<(u64, u64)> = copies.iter().filter(|&&(src, dst, _)| dst == mbuf && imports.contains(&src)).map(|&(_, _, r)| (MIRROR_BASE + r.dst_offset, MIRROR_BASE + r.dst_offset + r.size)).collect();
+    runs.sort_unstable();
+    runs
+}
+
+/// Whether sorted `runs` cover all of [x, y).
+fn covers(runs: &[(u64, u64)], x: u64, y: u64) -> bool {
+    let mut at = x;
+    for &(a, e) in runs {
+        if a > at {
+            break;
+        }
+        at = at.max(e);
+        if at >= y {
+            return true;
+        }
+    }
+    at >= y
+}
+
+/// `Exec::keep_uploads_over`'s decision. `batches`: per closed batch, the pages its copies share
+/// with earlier parts' writes, and what it copies from guest memory itself (`import_runs`).
+/// `check(start, end, copy)`: front end 2's check of a run of pages (false: failed), asking
+/// `copy` for each range to copy (false: it cannot be). Per batch, the pages to leave out of its
+/// copies: those the check found current. Err: the ranges the check asked to copy, all of them, when
+/// one is not copied from guest memory by the batch already or the check failed; the chunk is
+/// dropped and they are made stale for the main command processor's check (R2 11:08Z).
+fn decide_keep(batches: &[(Vec<(u64, u64)>, Vec<(u64, u64)>)], check: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u64) -> bool) -> bool) -> Result<Vec<Vec<(u64, u64)>>, Vec<(u64, u64)>> {
+    let mut asked: Vec<(u64, u64)> = Vec::new();
+    let mut outs = Vec::with_capacity(batches.len());
+    for (pages, imports) in batches {
+        let mut kept: Vec<(u64, u64)> = Vec::new();
+        for &(pa, pe) in pages {
+            let ok = check(pa, pe, &mut |x, y| {
+                asked.push((x, y));
+                if covers(imports, x, y) {
+                    kept.push((x, y));
+                    true
+                } else {
+                    false
+                }
+            });
+            if !ok {
+                return Err(asked);
+            }
+        }
+        kept.sort_unstable();
+        outs.push(runs_without(pages, &kept));
+    }
+    Ok(outs)
+}
+
+#[cfg(test)]
+mod upload_keep_tests {
+    use super::{covers, decide_keep, runs_without, shared_pages};
+    const P: u64 = 0x1000;
+
+    #[test]
+    fn the_pages_a_copy_shares_with_earlier_writes_are_whole_pages_inside_the_copy() {
+        let mut w = crate::gpu::ranges::Ranges::new();
+        // (A 0x12c-byte write, as the upload-stop writer's, and one across two pages.)
+        w.insert(0x10_3080, 0x12c);
+        w.insert(0x20_0ff0, 0x20);
+        let runs = [(0x10_0000, 0x10_8000), (0x20_1000, 0x20_3000)];
+        assert_eq!(shared_pages(&runs, &w), vec![(0x10_3000, 0x10_4000), (0x20_1000, 0x20_2000)]);
+        assert_eq!(runs_without(&runs, &shared_pages(&runs, &w)), vec![(0x10_0000, 0x10_3000), (0x10_4000, 0x10_8000), (0x20_2000, 0x20_3000)]);
+        assert!(covers(&[(0, P), (P, 3 * P)], P / 2, 3 * P));
+        assert!(!covers(&[(0, P), (2 * P, 3 * P)], 0, 3 * P));
+    }
+
+    #[test]
+    fn a_page_front_end_2_finds_current_is_left_out() {
+        // (The CPU wrote outside the overlapped page: the check copies nothing there.)
+        let batches = vec![(vec![(3 * P, 4 * P)], vec![(0, 8 * P)])];
+        let r = decide_keep(&batches, &mut |_, _, _| true);
+        assert_eq!(r, Ok(vec![vec![(3 * P, 4 * P)]]));
+    }
+
+    #[test]
+    fn a_page_the_cpu_wrote_keeps_its_copy_from_guest_memory() {
+        // (The CPU wrote inside it: the check copies it, the batch copies it from guest memory.)
+        let batches = vec![(vec![(3 * P, 5 * P)], vec![(0, 8 * P)])];
+        let r = decide_keep(&batches, &mut |_, _, copy| copy(4 * P, 5 * P));
+        assert_eq!(r, Ok(vec![vec![(3 * P, 4 * P)]]));
+    }
+
+    #[test]
+    fn a_page_the_cpu_wrote_without_a_copy_from_guest_memory_drops_the_chunk_and_is_made_stale() {
+        // (Its copy is from bytes staged at recording, or none: the chunk is dropped, and every
+        // range the check asked for, also those it accepted before, is returned to be made stale,
+        // so that the main command processor copies them: no take stays without its copy.)
+        let batches = vec![(vec![(3 * P, 4 * P)], vec![(0, 8 * P)]), (vec![(9 * P, 10 * P)], vec![])];
+        let r = decide_keep(&batches, &mut |pa, pe, copy| copy(pa, pe));
+        assert_eq!(r, Err(vec![(3 * P, 4 * P), (9 * P, 10 * P)]));
+        // A failed check drops it as well.
+        let r = decide_keep(&batches, &mut |pa, _, _| pa != 9 * P);
+        assert_eq!(r, Err(vec![]));
+    }
+}
+
 fn upload_hazard_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_UPLOAD_HAZARD").ok().as_deref() == Some("1"))
@@ -15309,6 +15567,10 @@ pub struct Exec {
     pre_used: u64,
     pre_open: bool,
     pre_failed: bool,
+    /// The prologue is kept as lists and recorded at its end (`par_upload_keep`, a worker's), and
+    /// those lists for the batch being closed (`PreRecipe`).
+    pre_lazy: bool,
+    pre_recipe: Option<Box<PreRecipe>>,
     pres: super::fx::Map<(u64, u64), (hal::Buffer, u64)>,
     /// Pages this batch uploads into the residency mirror (`resident_bind`),
     /// the same as a set, scratch for the pages a binding needs, and the
@@ -17034,6 +17296,8 @@ struct Closed {
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, hal::Buffer)>,
+    /// Its prologue as lists (`par_upload_keep`), to record it again (`Exec::keep_uploads_over`).
+    pre_recipe: Option<Box<PreRecipe>>,
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
     lists: Option<super::defer::Lists>,
@@ -17404,6 +17668,8 @@ impl Exec {
                 f3_placed: Default::default(),
                 fe2_min_want: u32::MAX,
                 pre_copies: Vec::new(),
+                pre_lazy: false,
+                pre_recipe: None,
                 xcopies: Vec::new(),
                 copy_wait: 0,
                 ring_align: hal::caps().min_storage_align.max(16),
@@ -18326,7 +18592,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), pre_recipe: self.pre_recipe.take(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -18953,6 +19219,23 @@ impl Exec {
             return None;
         }
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
+        if std::mem::take(&mut self.pre_lazy) {
+            let r = PreRecipe {
+                label: hal::labels_on().then(|| format!("{} prologue", self.name)),
+                bq,
+                qreset: gpu_qresets(),
+                lead_barrier: super::tune::skip_barriers() & 128 == 0,
+                lead_mark: self.batch_lists && !seg_stamps(),
+                tail_mark: self.batch_lists && !seg_stamps() && self.pre_after.is_empty() && self.pre_args.is_empty() && self.pre_clamps.is_empty(),
+                copies: std::mem::take(&mut self.pre_copies),
+                after: std::mem::take(&mut self.pre_after),
+                clamps: std::mem::take(&mut self.pre_clamps),
+                args: std::mem::take(&mut self.pre_args),
+            };
+            record_pre(pre, &r);
+            self.pre_recipe = Some(Box::new(r));
+            return Some(pre);
+        }
         record_copies(pre, &mut self.pre_copies);
         // (Its trailing barrier marked for merged prologues when no copies
         // follow a middle barrier of its own.)
@@ -22660,6 +22943,12 @@ impl Exec {
     /// after all earlier submitted work and before this batch's.
     fn open_pre(&mut self) -> hal::CmdBuffer {
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
+        if !self.pre_open && self.deferred && par_upload_keep() {
+            // (Recorded whole at its end, from lists: `end_pre`.)
+            self.pre_lazy = true;
+            self.pre_open = true;
+            return pre;
+        }
         if !self.pre_open {
             {
                 hal::begin(pre, true).ok();
@@ -24964,6 +25253,69 @@ impl Exec {
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
     pub fn closed_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
+    }
+
+    /// `par_upload_keep`: the closed batches' copies into the mirror over pages `writes` writes are
+    /// left out where front end 2 finds those pages current now, as the main command processor
+    /// recording the chunk again would (its own check, `fe2::ensure`); their prologues are recorded
+    /// again. A page it would copy keeps its copy when the batch already copies it from guest
+    /// memory itself (an import, read when the batch runs); otherwise the chunk is dropped (false),
+    /// and every range the check asked to copy is invalidated first, so that the main command
+    /// processor's check copies it in turn (R2 2026-12-22 11:08Z: a take of the check's must never
+    /// stay without its copy). Called last of the reasons to drop a chunk (`Cp::worker_stale`).
+    pub fn keep_uploads_over(&mut self, writes: &super::ranges::Ranges) -> bool {
+        use super::resident::PAGE;
+        let Some((mbuf, _)) = super::resident::mirror_buffer() else { return false };
+        // (Per batch: the pages its copies and `writes` share.)
+        let mut plan: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
+        for (k, b) in self.closed.iter().enumerate() {
+            let pages = shared_pages(&b.fe2_up, writes);
+            if pages.is_empty() {
+                continue;
+            }
+            if b.pre_recipe.is_none() || b.lists.is_some() || b.pre.is_none() {
+                UPLOAD_KEEP[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            plan.push((k, pages));
+        }
+        let ep = super::precache::epoch() as u32;
+        let want = self.fe2_want(ep);
+        let batches: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = plan
+            .iter()
+            .map(|(k, pages)| {
+                let b = &self.closed[*k];
+                let imports: Vec<hal::Buffer> = b.fe2_spans.iter().map(|&(_, buf)| buf).collect();
+                (pages.clone(), import_runs(&b.pre_recipe.as_ref().expect("checked above").copies, &imports, mbuf))
+            })
+            .collect();
+        let decided = decide_keep(&batches, &mut |pa, pe, up| super::fe2::ensure(pa, pe, want, ep, false, &|_| false, false, up, &fe2_armable).is_ok());
+        let outs = match decided {
+            Ok(outs) => outs,
+            Err(asked) => {
+                // (A take without its copy: the main command processor's check copies them.)
+                for &(x, y) in &asked {
+                    super::fe2::invalidate(x, y - x);
+                }
+                UPLOAD_KEEP[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        let mut left = 0;
+        for ((k, _), out) in plan.into_iter().zip(outs) {
+            if out.is_empty() {
+                continue;
+            }
+            let b = &mut self.closed[k];
+            let r = b.pre_recipe.as_mut().expect("checked above");
+            r.copies = copies_without(&r.copies, mbuf, &out);
+            b.fe2_up = runs_without(&b.fe2_up, &out);
+            left += out.iter().map(|&(a, e)| (e - a) / PAGE).sum::<u64>();
+            record_pre(b.pre.expect("checked above"), r);
+        }
+        UPLOAD_KEEP[0].fetch_add(1, Ordering::Relaxed);
+        UPLOAD_KEEP[2].fetch_add(left, Ordering::Relaxed);
+        true
     }
 
     /// Diagnosis (`gpu::parstale`): its chunk was dropped, `writes` being the run's earlier parts'.

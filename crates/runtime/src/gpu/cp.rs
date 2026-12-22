@@ -4129,9 +4129,14 @@ impl Cp {
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
     /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
-    pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
-        let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
-        if e.closed_uploads_over(writes) {
+    pub fn worker_stale(&mut self, writes: &super::ranges::Ranges) -> Option<&'static str> {
+        let e = self.exec.as_mut().filter(|_| !writes.is_empty())?;
+        let uploads = e.closed_uploads_over(writes);
+        // (`par_upload_keep`: front end 2's check, which takes marks, only once no other reason
+        // drops the chunk: its reads are looked at first.)
+        if uploads && !(super::exec::par_upload_keep() && !e.chunk_reads_over(writes)) {
+            Some("uploads over earlier writes")
+        } else if uploads && !e.keep_uploads_over(writes) {
             Some("uploads over earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {

@@ -1071,6 +1071,17 @@ pub fn status() -> String {
         ends_c.join(", "),
         super::cp::run_passed_line()
     ) + &super::parstale::line()
+        + &if super::exec::par_upload_keep() {
+            let k = &super::exec::UPLOAD_KEEP;
+            format!(
+                "    parallel chunks kept over earlier parts' writes (DS_PAR_UPLOAD_KEEP): {} kept, {} pages left out of their copies; {} dropped (a page front end 2 would copy, or no prologue lists)\n",
+                k[0].load(Ordering::Relaxed),
+                k[2].load(Ordering::Relaxed),
+                k[1].load(Ordering::Relaxed)
+            )
+        } else {
+            String::new()
+        }
         + &super::hscensus::line()
         + &idle_line()
         + &{
