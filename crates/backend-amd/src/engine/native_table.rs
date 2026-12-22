@@ -945,6 +945,22 @@ impl NativeBackend {
                 super::time("shadow: partial upload", t0.elapsed());
                 return;
             }
+            // Full contiguous sources only. The guard pins the guest mapping
+            // through the compute fence. No CPU content sum was calculated.
+            match pool.try_gpu_upload(self.queues.vm(), &mut plan, bytes) {
+                Ok(Some(image)) => {
+                    result = Ok((image, None));
+                    timing[1] = t0.elapsed().as_micros() as u64 + 1;
+                    timing[2] = bytes.len() as u64;
+                    super::time("shadow: GPU detile", t0.elapsed());
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    result = Err(error);
+                    return;
+                }
+            }
             let hash = fast_hash(bytes);
             timing[0] = t0.elapsed().as_micros() as u64;
             result = match &known {
