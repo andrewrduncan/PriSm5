@@ -497,6 +497,18 @@ fn bridge_dispatch_indirect() {
 #[test]
 #[ignore = "GPU: requires DS_NATIVE_ACO and the GPU lock"]
 fn shader_writes_dispatch_indirect_arguments() {
+    check_shader_publication(false);
+}
+
+/// Observe the payload at the first CPU-visible CP write, with independent
+/// GPU work still in flight. A completed kernel fence can mask a missing WB.
+#[test]
+#[ignore = "GPU: requires DS_NATIVE_ACO and the GPU lock"]
+fn cpu_sees_shader_payload_at_first_cp_publication() {
+    check_shader_publication(true);
+}
+
+fn check_shader_publication(poll: bool) {
     use backend_amd::pm4::Dispatch;
     use backend_amd::program::aco::Bridge;
     use backend_amd::submit::{Entry, Item, Queues};
@@ -511,15 +523,6 @@ fn shader_writes_dispatch_indirect_arguments() {
         let rsrc1 = ((lifted.vgprs.max(1) - 1) / 4) | (0xc0 << 12) | (1 << 25);
         (code, rsrc1)
     };
-    let writer = place("v_mov_b32 v1, 3
-        v_mov_b32 v2, 0
-        global_store_dword v2, v1, s[0:1]
-        v_mov_b32 v1, 1
-        v_mov_b32 v2, 4
-        global_store_dword v2, v1, s[0:1]
-        v_mov_b32 v2, 8
-        global_store_dword v2, v1, s[0:1]
-        s_endpgm\n");
     let reader = place("s_lshl_b32 s3, s2, 6
         v_add_nc_u32 v1, s3, v0
         v_lshlrev_b32 v2, 2, v1
@@ -536,6 +539,51 @@ fn shader_writes_dispatch_indirect_arguments() {
         groups: [1; 3], tmpring: 0, user: vec![address as u32, (address >> 32) as u32], initiator: 1,
     };
     let entry = |item| Entry { item_seq: 0, item };
+    if poll {
+        for ring in [0u8, 1] {
+            for timestamp in [false, true] {
+                let mut early = false;
+                for attempt in 0..4 {
+                    let offset = (u64::from(ring) * 8 + u64::from(timestamp) * 4 + attempt) * 4096;
+                    let va = base + offset + 1024;
+                    let publication = if timestamp { Item::Timestamp { va } }
+                        else { Item::WriteData { va, data: vec![1] } };
+                    let mut tail = launch(&reader, base + MB, 64);
+                    tail.groups[0] = 8192; // 2 MiB of independent output
+                    let ticket = qs.submit(QueueId(ring), &[
+                        entry(Item::Dispatch(launch(&reader, base + offset, 64))),
+                        entry(Item::Barrier),
+                        entry(publication),
+                        entry(Item::Dispatch(tail)),
+                    ]).unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let observed = loop {
+                        let value = mem.u32_at(offset + 1024);
+                        if value != 0 || std::time::Instant::now() >= deadline { break value; }
+                        std::hint::spin_loop();
+                    };
+                    let payload = std::array::from_fn::<_, 64, _>(|i| mem.u32_at(offset + i as u64 * 4));
+                    early = !qs.done(ticket);
+                    assert!(qs.wait(ticket, Duration::from_secs(3)).unwrap());
+                    assert!(qs.device_lost().is_none() && dev.new_fault().is_none());
+                    assert_ne!(observed, 0, "publication missing");
+                    assert_eq!(payload, std::array::from_fn(|i| i as u32 + 1), "q{ring} timestamp={timestamp}");
+                    if early { break; }
+                }
+                assert!(early, "q{ring} timestamp={timestamp}: all observations after fence, inconclusive");
+            }
+        }
+        return;
+    }
+    let writer = place("v_mov_b32 v1, 3
+        v_mov_b32 v2, 0
+        global_store_dword v2, v1, s[0:1]
+        v_mov_b32 v1, 1
+        v_mov_b32 v2, 4
+        global_store_dword v2, v1, s[0:1]
+        v_mov_b32 v2, 8
+        global_store_dword v2, v1, s[0:1]
+        s_endpgm\n");
     for ring in [0u8, 1] {
         for pass in 0..2 {
             let offset = u64::from(ring) * MB + pass * 4096;
