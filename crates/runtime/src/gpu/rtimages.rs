@@ -24,13 +24,21 @@ use super::hal;
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
-    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
+    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_GEN_BINDING, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Heap classes (`runtime_heap_class`): five dimensions by three number classes.
 pub const CLASSES: u32 = 15;
+
+/// Generations kept in the generation buffer (a batch's offset there names its generation): one
+/// is used again only after this many more, long after any batch of it completed.
+const GENS: u32 = 4096;
+/// Bytes between two generations' words (the largest offset alignment a device may ask for).
+const GEN_STRIDE: u64 = 256;
+/// The class word of an entry no probe takes (a learned T# whose image is gone).
+const DEAD: u32 = 0xFF;
 
 /// Asked for (`DS_RUNTIME_IMAGES=1`), read once.
 pub fn wanted() -> bool {
@@ -78,14 +86,20 @@ struct Heap {
     layout: vk::DescriptorSetLayout,
     set: vk::DescriptorSet,
     dir: *mut u32,
+    /// The generation buffer's words (`GEN_STRIDE` apart).
+    gens: *mut u32,
+    /// The generation of the entries learned last; batches recorded from now on take it.
+    generation: u32,
     /// (key low, key high, class) to its heap slot.
     slots: HashMap<(u32, u32, u32), u32>,
     /// Next free slot of each class (slot 0 is the zero view).
     next: [u32; CLASSES as usize],
     /// Whether entry 0 of every class holds its zero view.
     zeros: bool,
-    /// The learned T#s: words, class, slot and the view in the slot.
-    learned: Vec<([u32; 8], u32, u32, hal::ImageView)>,
+    /// The learned T#s: words, class, slot, the view in the slot and its directory entry.
+    /// A slot is never used again: a view made again goes to a new one, so no batch that may
+    /// still read a slot sees its descriptor change.
+    learned: Vec<([u32; 8], u32, u32, hal::ImageView, u32)>,
     /// Their images as of `frame`, kept with every command of such programs.
     images: Vec<hal::Image>,
     /// The frame whose first such command resolved the learned T#s again.
@@ -136,16 +150,24 @@ fn make() -> Result<Heap, String> {
     unsafe {
         let mut bindings = vec![vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)];
         let mut flags = vec![vk::DescriptorBindingFlags::empty()];
+        // (A new slot is written while batches that bound the set are pending: none of them
+        // can take it, by the generations, so the slot is unused while they are.)
         for k in 0..CLASSES {
             bindings.push(vk::DescriptorSetLayoutBinding::default().binding(1 + k).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(RUNTIME_HEAP_LEN).stage_flags(vk::ShaderStageFlags::ALL));
-            flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND);
+            flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING);
         }
+        bindings.push(vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
+        flags.push(vk::DescriptorBindingFlags::empty());
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         let layout = c
             .device
             .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut bf), None)
             .map_err(|e| format!("set layout: {e}"))?;
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: CLASSES * RUNTIME_HEAP_LEN }];
+        let sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: CLASSES * RUNTIME_HEAP_LEN },
+        ];
         let pool = c
             .device
             .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None)
@@ -156,8 +178,13 @@ fn make() -> Result<Heap, String> {
         std::ptr::write_bytes(ptr, 0, bytes as usize);
         let info = [vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: bytes }];
         c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)], &[]);
+        let gbytes = GEN_STRIDE * GENS as u64;
+        let (gbuf, _gmem, gptr) = c.host_buffer(gbytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        std::ptr::write_bytes(gptr, 0, gbytes as usize);
+        let ginfo = [vk::DescriptorBufferInfo { buffer: gbuf, offset: 0, range: 16 }];
+        c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&ginfo)], &[]);
         crate::info!("run-time images: heap of {CLASSES} classes x {RUNTIME_HEAP_LEN} views, directory of {RUNTIME_DIR_ENTRIES} entries ({} KiB)", bytes / 1024);
-        Ok(Heap { layout, set, dir: ptr as *mut u32, slots: HashMap::new(), next: [1; CLASSES as usize], zeros: false, learned: Vec::new(), images: Vec::new(), frame: u64::MAX })
+        Ok(Heap { layout, set, dir: ptr as *mut u32, gens: gptr as *mut u32, generation: 0, slots: HashMap::new(), next: [1; CLASSES as usize], zeros: false, learned: Vec::new(), images: Vec::new(), frame: u64::MAX })
     }
 }
 
@@ -173,11 +200,13 @@ pub fn bind(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout
     if !on() || !LAYOUTS.lock().as_ref().is_some_and(|s| s.contains(&layout.as_raw())) {
         return;
     }
-    let Some(set) = HEAP.lock().as_ref().map(|h| h.set) else { return };
+    // (The batch's generation: the entries learned so far, none learned after.)
+    let Some((set, generation)) = HEAP.lock().as_ref().map(|h| (h.set, h.generation)) else { return };
+    let offset = [(GEN_STRIDE * (generation % GENS) as u64) as u32];
     unsafe { super::vk::ctx().device.cmd_bind_descriptor_sets(cmd, match at {
         hal::BindPoint::Graphics => vk::PipelineBindPoint::GRAPHICS,
         hal::BindPoint::Compute => vk::PipelineBindPoint::COMPUTE,
-    }, layout, rdna::translate::RUNTIME_SET, &[set], &[]) };
+    }, layout, rdna::translate::RUNTIME_SET, &[set], &offset) };
 }
 
 /// After a batch completed: the ring's records into the pending list (those whose key is the
@@ -240,53 +269,65 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
     let mut g = HEAP.lock();
     let Some(h) = g.as_mut() else { return Ok(()) };
     let dev = &super::vk::ctx().device;
+    let write = |h: &Heap, class: u32, slot: u32, view: hal::ImageView| {
+        let info = [hal::image_binding(view)];
+        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+    };
     if !h.zeros {
         for c in 0..CLASSES {
             let view = im.dummy_view(class_shape(c))?;
-            let info = [hal::image_binding(view)];
-            unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + c).dst_array_element(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+            write(h, c, 0, view);
         }
         h.zeros = true;
     }
+    // Entries made now get the next generation: batches already recorded don't take them.
+    let generation = h.generation + 1;
+    let mut made = false;
     // Once a frame, every learned T# resolved again as a bound one is each frame: CPU writes
-    // uploaded, the image kept from eviction, and a slot whose image was made again rewritten.
+    // uploaded, the image kept from eviction. One whose view changed (the image made again) or
+    // that has none now: its entry dead at once, and a new view goes to a new slot and entry.
     if h.frame != frame {
         h.frame = frame;
         h.images.clear();
-        for k in 0..h.learned.len() {
-            let (t, class, slot, old) = h.learned[k];
+        let mut k = 0;
+        while k < h.learned.len() {
+            let (t, class, _, old, entry) = h.learned[k];
             let (dim, _) = class_shape(class);
-            match im.view_as(&super::desc::Tsharp::decode(&t), false, frame, Some(view_dim(dim))) {
-                Ok((view, image)) => {
-                    if view != old {
-                        let info = [hal::image_binding(view)];
-                        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
-                        h.learned[k].3 = view;
+            let got = im.view_as(&super::desc::Tsharp::decode(&t), false, frame, Some(view_dim(dim)));
+            if let Ok((view, image)) = got.as_ref().map(|x| *x) {
+                if view == old {
+                    h.images.push(image);
+                    k += 1;
+                    continue;
+                }
+            }
+            kill_entry(h.dir, entry);
+            let key = runtime_image_key(&t);
+            h.slots.remove(&(key.0, key.1, class));
+            h.learned.swap_remove(k);
+            match got {
+                Ok((view, image)) => match place(h, &t, class) {
+                    Some((slot, e)) => {
+                        write(h, class, slot, view);
+                        put_entry(h.dir, e, key, slot, class, generation);
+                        h.learned.push((t, class, slot, view, e));
+                        h.slots.insert((key.0, key.1, class), slot);
+                        h.images.push(image);
+                        made = true;
                         REWRITTEN.fetch_add(1, Ordering::Relaxed);
                     }
-                    h.images.push(image);
-                }
-                // (No image for it now: its slot reads zeros.)
-                Err(e) => {
-                    let zero = im.dummy_view(class_shape(class))?;
-                    if zero != old {
-                        let info = [hal::image_binding(zero)];
-                        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
-                        h.learned[k].3 = zero;
-                        note_failure(&t, class, &e);
+                    None => {
+                        FAILED.fetch_add(1, Ordering::Relaxed);
                     }
-                }
+                },
+                // (No image for it now: it misses, reads zeros, and is learned again when there is one.)
+                Err(e) => note_failure(&t, class, &e),
             }
         }
     }
     for (t, class) in pending {
         let key = runtime_image_key(&t);
         if h.slots.contains_key(&(key.0, key.1, class)) {
-            continue;
-        }
-        let slot = h.next[class as usize];
-        if slot >= RUNTIME_HEAP_LEN {
-            FAILED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         let ts = super::desc::Tsharp::decode(&t);
@@ -299,36 +340,65 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
                 continue;
             }
         };
-        // A directory entry within the probes the programs make; none free: not learned.
-        let start = runtime_image_start(key);
-        let Some(e) = (0..RUNTIME_DIR_PROBES).map(|p| (start + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&e| unsafe { std::ptr::read_volatile(h.dir.add(4 * e as usize)) } == 0 && unsafe { std::ptr::read_volatile(h.dir.add(4 * e as usize + 1)) } == 0) else {
+        let Some((slot, e)) = place(h, &t, class) else {
             FAILED.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let info = [hal::image_binding(view)];
-        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
-        write_entry(h.dir, e, key, slot, class);
-        h.next[class as usize] = slot + 1;
+        write(h, class, slot, view);
+        put_entry(h.dir, e, key, slot, class, generation);
         h.slots.insert((key.0, key.1, class), slot);
-        h.learned.push((t, class, slot, view));
+        h.learned.push((t, class, slot, view, e));
         h.images.push(image);
+        made = true;
         LEARNED.fetch_add(1, Ordering::Relaxed);
+    }
+    // The new generation, for the batches recorded from now on (this command's included).
+    if made {
+        unsafe { std::ptr::write_volatile(h.gens.add(((generation % GENS) as u64 * GEN_STRIDE / 4) as usize), generation) };
+        std::sync::atomic::fence(Ordering::Release);
+        h.generation = generation;
     }
     images.extend_from_slice(&h.images);
     Ok(())
 }
 
-/// Writes directory entry `e`: slot and class first, the key last (a program that sees the
-/// key sees its slot and class).
-fn write_entry(dir: *mut u32, e: u32, key: (u32, u32), slot: u32, class: u32) {
+/// A new slot of `class` and a free directory entry within the probes the programs make for the
+/// T#'s key; None when the class is full or no entry is free.
+fn place(h: &mut Heap, t: &[u32; 8], class: u32) -> Option<(u32, u32)> {
+    let slot = h.next[class as usize];
+    if slot >= RUNTIME_HEAP_LEN {
+        return None;
+    }
+    let start = runtime_image_start(runtime_image_key(t));
+    let e = (0..RUNTIME_DIR_PROBES).map(|p| (start + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&e| free_entry(h.dir, e))?;
+    h.next[class as usize] = slot + 1;
+    Some((slot, e))
+}
+
+/// Whether directory entry `e` is free: never written (dead ones keep their key and stay taken,
+/// so a probe of a batch that saw them alive still finds what it found).
+fn free_entry(dir: *mut u32, e: u32) -> bool {
+    let at = 4 * e as usize;
+    unsafe { std::ptr::read_volatile(dir.add(at)) == 0 && std::ptr::read_volatile(dir.add(at + 1)) == 0 }
+}
+
+/// Writes directory entry `e`: slot and class with its generation first, the key last (a
+/// program that sees the key sees its slot and class).
+fn put_entry(dir: *mut u32, e: u32, key: (u32, u32), slot: u32, class: u32, generation: u32) {
     let at = 4 * e as usize;
     unsafe {
         std::ptr::write_volatile(dir.add(at + 2), slot);
-        std::ptr::write_volatile(dir.add(at + 3), class);
+        std::ptr::write_volatile(dir.add(at + 3), class | generation << 8);
         std::sync::atomic::fence(Ordering::Release);
         std::ptr::write_volatile(dir.add(at + 1), key.1);
         std::ptr::write_volatile(dir.add(at), key.0);
     }
+}
+
+/// Makes entry `e` one no probe takes (its slot keeps its view: a batch recorded before may
+/// still read it, and the image it holds keeps it alive).
+fn kill_entry(dir: *mut u32, e: u32) {
+    unsafe { std::ptr::write_volatile(dir.add(4 * e as usize + 3), DEAD) };
 }
 
 /// The first few T#s not learned, with why.
@@ -374,12 +444,21 @@ mod tests {
         let t = [0x1234_5600, 0x0010_0011, 0x00ff_c0ff, 0x9000_0fac, 0, 0x0070_0000, 0, 0];
         let key = runtime_image_key(&t);
         let e = runtime_image_start(key);
-        write_entry(dir.as_mut_ptr(), e, key, 7, 3);
-        // (The program's probe: entries from the start, matching key and class.)
-        let found = (0..RUNTIME_DIR_PROBES).map(|p| (e + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&x| {
-            let a = 4 * x as usize;
-            (dir[a], dir[a + 1], dir[a + 3]) == (key.0, key.1, 3)
-        });
-        assert_eq!(found.map(|x| dir[4 * x as usize + 2]), Some(7));
+        put_entry(dir.as_mut_ptr(), e, key, 7, 3, 5);
+        // (The program's probe: entries from the start, matching key and class, not newer than
+        // the batch's generation.)
+        let probe = |dir: &[u32], batch: u32| {
+            (0..RUNTIME_DIR_PROBES).map(|p| (e + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&x| {
+                let a = 4 * x as usize;
+                (dir[a], dir[a + 1], dir[a + 3] & 0xFF) == (key.0, key.1, 3) && dir[a + 3] >> 8 <= batch
+            })
+        };
+        assert_eq!(probe(&dir, 5).map(|x| dir[4 * x as usize + 2]), Some(7));
+        // A batch recorded before the entry's generation doesn't take it.
+        assert_eq!(probe(&dir, 4), None);
+        // A dead entry is taken by none, and its place stays taken.
+        kill_entry(dir.as_mut_ptr(), e);
+        assert_eq!(probe(&dir, 9), None);
+        assert!(!free_entry(dir.as_mut_ptr(), e));
     }
 }

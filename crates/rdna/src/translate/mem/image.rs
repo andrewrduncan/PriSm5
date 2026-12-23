@@ -773,6 +773,11 @@ fn runtime_slot(tr: &mut T, ins: &Inst, hc: u32) -> R<Word> {
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at]))?;
         e(tr.b.load(u, None, p, None, []))
     };
+    // (The batch's generation: entries learned after it was recorded are not taken.)
+    let gv = tr.runtime_gen.ok_or("run-time image without its generation")?;
+    let gp = e(tr.b.access_chain(tr.t.sb_u32, None, gv, [zero, zero]))?;
+    let batch_gen = e(tr.b.load(u, None, gp, None, []))?;
+    let (low8, eight) = (tr.u(0xFF), tr.u(8));
     for k in 0..RUNTIME_DIR_PROBES {
         let kk = tr.u(k);
         let at = e(tr.b.i_add(u, None, start, kk))?;
@@ -788,9 +793,13 @@ fn runtime_slot(tr: &mut T, ins: &Inst, hc: u32) -> R<Word> {
         let c = word(tr, a3)?;
         let m0 = e(tr.b.i_equal(bt, None, k0, lo))?;
         let m1 = e(tr.b.i_equal(bt, None, k1, h))?;
-        let mc = e(tr.b.i_equal(bt, None, c, class))?;
+        let cl = e(tr.b.bitwise_and(u, None, c, low8))?;
+        let mc = e(tr.b.i_equal(bt, None, cl, class))?;
+        let cg = e(tr.b.shift_right_logical(u, None, c, eight))?;
+        let mg = e(tr.b.u_less_than_equal(bt, None, cg, batch_gen))?;
         let hit = e(tr.b.logical_and(bt, None, m0, m1))?;
         let hit = e(tr.b.logical_and(bt, None, hit, mc))?;
+        let hit = e(tr.b.logical_and(bt, None, hit, mg))?;
         let not_yet = e(tr.b.logical_not(bt, None, found))?;
         let take = e(tr.b.logical_and(bt, None, hit, not_yet))?;
         slot = e(tr.b.select(u, None, take, s, slot))?;

@@ -1352,6 +1352,11 @@ pub const RUNTIME_DIR_PROBES: u32 = 8;
 /// runtime when it reads the ring), then `RUNTIME_NOTED` pairs (keys noted missed, against repeats),
 /// then the ring: `RUNTIME_RING` records of 12 dwords (the T#'s 8 words, its class, 3 unused).
 pub const RUNTIME_NOTED: u32 = 1024;
+/// Binding in `RUNTIME_SET` of the batch's generation (its first word, through a dynamic offset
+/// chosen when the batch binds the set): a directory entry's class word holds the class in bits
+/// 0-7 and the generation it was learned in above; a probe takes only entries not newer than
+/// its batch, so a batch never uses a slot written after it was recorded.
+pub const RUNTIME_GEN_BINDING: u32 = 16;
 pub const RUNTIME_RING: u32 = 256;
 pub const RUNTIME_DIR_HEADER: u32 = 4 * RUNTIME_DIR_ENTRIES;
 pub const RUNTIME_DIR_NOTED: u32 = RUNTIME_DIR_HEADER + 4;
@@ -2174,6 +2179,8 @@ pub(crate) struct T<'a> {
     /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
     pub runtime_images: HashMap<usize, u32>,
     pub runtime_dir: Option<Word>,
+    /// The batch's generation (`RUNTIME_GEN_BINDING`).
+    pub runtime_gen: Option<Word>,
     pub runtime_heaps: u32,
     pub heap_vars: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
@@ -5231,6 +5238,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         image_tables: HashMap::default(),
         runtime_images: HashMap::default(),
         runtime_dir: None,
+        runtime_gen: None,
         runtime_heaps: 0,
         heap_vars: HashMap::default(),
         table_offsets: HashMap::default(),
@@ -5462,6 +5470,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     tr.b.decorate(d, Decoration::Binding, [Operand::LiteralBit32(0)]);
                     tr.runtime_dir = Some(d);
                     tr.runtime_heaps |= 1;
+                    let g = tr.sb_var();
+                    tr.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                    tr.b.decorate(g, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_GEN_BINDING)]);
+                    tr.runtime_gen = Some(g);
                 }
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
                 tr.runtime_images.insert(i, hc);
