@@ -4,7 +4,7 @@
 
 <img src="images/app/home.jpg" alt="The PriSm5 app's home screen with Astro Bot chosen" width="820">
 
-PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller or the keyboard, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
+PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
 
 There are two ways to play, and both use the same game check, the same settings and the same saves:
 

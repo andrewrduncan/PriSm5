@@ -6,6 +6,8 @@ Xbox and other XInput controllers work like the PS5 pad, with their own button p
 
 ## Keyboard
 
+A controller is the way to play. The keyboard is a basic fallback: its default keys were laid out for Demon's Souls, some buttons have no key until you set one (R2 and L3 among them), and no other game's layout has been made or tested.
+
 The game reads no mouse: the PS5 game does not support one, so neither does the port. The mouse works only in the port's own Advanced Settings panel and save list.
 
 Defaults, Dark Souls III-style:
