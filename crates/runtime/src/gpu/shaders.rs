@@ -4292,7 +4292,8 @@ const CB_BLEND0_CONTROL: u32 = 0x28780;
 /// was refused before) and covers the whole field in flat grey: the translation matches the
 /// program (source 1 = (0, 0, 0, transmittance)), so an input of the fog (its froxel volumes or
 /// the depth it reads) is wrong and is being traced. Until then the passes stay refused, as
-/// before, rather than greying the picture.
+/// before, rather than greying the picture: on Metal by the host, on Vulkan by
+/// `exec::draw::source1_untranslated` (whose result there was undefined, not refused before).
 pub(super) fn dual_source_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() == Some("1"))
