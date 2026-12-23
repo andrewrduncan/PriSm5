@@ -22,6 +22,10 @@ pub struct File {
     pub text: &'static str,
 }
 
+/// The Rendering Tricks catalogue (`tricks.catalogue`): every trick, its texts and the games it
+/// was tested in. A pack's `tricks.defaults` turns tested tricks on for its game.
+pub static TRICKS_CATALOGUE: &str = include_str!("../tricks.catalogue");
+
 /// Every pack file, by pack then name.
 pub static FILES: &[File] = include!(concat!(env!("OUT_DIR"), "/packs.rs"));
 

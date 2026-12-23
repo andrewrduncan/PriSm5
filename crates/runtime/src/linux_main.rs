@@ -382,6 +382,9 @@ fn run() -> Result<(), String> {
     let paths = PATHS.get_or_init(dsconfig::paths::Paths::current);
     let cache = platform::files::output_path(&paths.cache, &[&game.app]).map_err(|e| e.to_string())?;
     let user = platform::files::output_path(&paths.user, &[&game.app]).map_err(|e| e.to_string())?;
+    // Rendering Tricks on for this game (its pack, the player's tricks.txt): their switches set
+    // before anything reads them.
+    crate::tricks::apply(&game.id, &user);
     let shader_path = std::env::var_os("DS_LINUX_SHADER_CACHE").map(PathBuf::from).unwrap_or_else(|| paths.shaders());
     let shaders = platform::files::output_path(&shader_path, &[&game.app]).map_err(|e| e.to_string())?;
     for output in [&cache, &user, &shaders] { platform::files::validate_output_tree(output).map_err(|e| e.to_string())?; }

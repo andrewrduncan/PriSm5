@@ -1,0 +1,16 @@
+# The Rendering Tricks catalogue (overhaul/refs/TRICKS-DESIGN.md; read by the runtime's tricks.rs).
+#
+# A trick is a guess about a game, or older or less exact data shown to it, for speed. Off by
+# default. One block a trick:
+#
+#   [id]
+#   switch = DS_NAME=value      the switch it sets when on (its own default in the code is off)
+#   kind = guess | older-data | picture-cost
+#   name = what the page shows
+#   does = what it does, in a sentence or two
+#   risk = what a player might see go wrong, and to try it off for that game
+#   default = off | on          on only with tested lines, none of them with a problem
+#   tested = <game ID> <version> | <how far> | <picture looked at> | <what was seen> | <who, date>
+#
+# A 'tested' line whose 'what was seen' is not 'nothing wrong' records a problem.
+# A game turns a tested trick on in its pack: packs/<ID>/tricks.defaults, one id a line.
