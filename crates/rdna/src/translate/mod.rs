@@ -14258,7 +14258,8 @@ mod runtime_census {
             crate::analysis::set_runtime_images(false);
             // (16 user SGPRs: their words are what the draw sets, known to a run's analysis.)
             let before = crate::analysis::analyze(&code, 16, 0);
-            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) {
+            // (Refused for an image, or run with images read as empty stand-ins.)
+            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) && before.absent == 0 {
                 continue;
             }
             refused += 1;
