@@ -442,8 +442,25 @@ fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
 pub(crate) fn gpu_data_loads(code: u64) -> bool {
     match data_loads_mode() {
         Some(all) => all,
-        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && DATA_WAITERS.read().contains_key(&code),
+        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && data_waiter(code),
     }
+}
+
+/// Whether `code` is in `DATA_WAITERS`, by this thread's copy of its keys (asked at every stage
+/// preparation once any program waited; the shared lock only when the set grew, `DATA_WAITERS_GEN`).
+fn data_waiter(code: u64) -> bool {
+    thread_local! {
+        static LOCAL: std::cell::RefCell<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<super::fx::FxHasher>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
+    }
+    let g = DATA_WAITERS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.0 != g {
+            l.1 = DATA_WAITERS.read().keys().copied().collect();
+            l.0 = g;
+        }
+        l.1.contains(&code)
+    })
 }
 
 fn data_loads_mode() -> Option<bool> {
@@ -455,6 +472,8 @@ fn data_loads_mode() -> Option<bool> {
 /// their data loads are read on the GPU from then on.
 static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
 static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Moves on with every program put into `DATA_WAITERS` (the threads' copies, `data_waiter`).
+static DATA_WAITERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Waits for a program's data before it counts as one: a wait now and then costs less than the
 /// second translation. (Compute programs only: a draw's pipelines are kept for the next session by
 /// specs its plan then would not have.)
@@ -488,6 +507,7 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     }
     drop(g);
     if DATA_WAITERS.write().insert(p.code_hash, p.addr).is_none() {
+        DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
         // (The templates and memos hold plans from before.)
         BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
