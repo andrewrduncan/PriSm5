@@ -342,6 +342,17 @@ sysv! {
     }
 }
 
+sysv! {
+    /// libSceDeviceService (external devices: wheels, headsets) export 84fDxStrG44, name not
+    /// known: Gran Turismo 7 calls it once during start-up with (3, 0) and does not read the
+    /// result. No external device is attached and nothing is reported later, so it is accepted:
+    /// 0, logged once with its arguments' meaning unknown.
+    fn device_service_84fdx(_a: u64, _b: u64) -> i32 {
+        stub_log("libSceDeviceService 84fDxStrG44 (accepted; no external devices attached)", 0);
+        0
+    }
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
@@ -400,6 +411,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceVoiceQoS", [sceVoiceQoSInit, sceVoiceQoSEnd]);
     r.func_nid("libSceHmd2", "c812oYs7Vsc", "Hmd2 c812oYs7Vsc", hmd2_first_call as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "84fDxStrG44", "DeviceService 84fDxStrG44", device_service_84fdx as *const () as usize as u64);
     reg!(r, "libScePsml", [
         scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
         scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,
@@ -426,7 +438,7 @@ mod tests {
         for (lib, nid) in [
             ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
-            ("libSceHmd2", "c812oYs7Vsc"),
+            ("libSceHmd2", "c812oYs7Vsc"), ("libSceDeviceService", "84fDxStrG44"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
         }
@@ -438,5 +450,11 @@ mod tests {
         let mut block = [0u8; 16];
         assert_eq!(unsafe { super::hmd2_first_call(block.as_mut_ptr()) }, super::NO_DEVICE);
         assert_eq!(block, [0u8; 16], "nothing is written into the title's block");
+    }
+
+    /// The device service's start-up call is accepted.
+    #[test]
+    fn device_service_start_call_is_accepted() {
+        assert_eq!(unsafe { super::device_service_84fdx(3, 0) }, 0);
     }
 }
