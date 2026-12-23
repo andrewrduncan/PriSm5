@@ -1817,13 +1817,15 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
 /// classes. Floating comparisons can flush subnormals and, without float-controls
 /// preservation, need not distinguish NaNs. Do not implement a bit classification
 /// with floating arithmetic (the fog history rejection tests mask 56).
-fn fclass_bits(b: &mut rspirv::dr::Builder, u: Word, bt: Word, raw: Word, mask: Word) -> R<Word> {
+/// `half`: v_cmp_class_f16, `raw` a half in the low bits (one widened to f32 has no subnormals).
+fn fclass_bits(b: &mut rspirv::dr::Builder, u: Word, bt: Word, raw: Word, mask: Word, half: bool) -> R<Word> {
+    let [sign, inf, min_normal, quiet_bit] = if half { [0x8000, 0x7c00, 0x0400, 0x0200] } else { [0x8000_0000, 0x7f80_0000, 0x0080_0000, 0x0040_0000] };
     let zero = b.constant_bit32(u, 0);
-    let sign = b.constant_bit32(u, 0x8000_0000);
-    let magnitude = b.constant_bit32(u, 0x7fff_ffff);
-    let inf = b.constant_bit32(u, 0x7f80_0000);
-    let min_normal = b.constant_bit32(u, 0x0080_0000);
-    let quiet_bit = b.constant_bit32(u, 0x0040_0000);
+    let magnitude = b.constant_bit32(u, sign - 1);
+    let sign = b.constant_bit32(u, sign);
+    let inf = b.constant_bit32(u, inf);
+    let min_normal = b.constant_bit32(u, min_normal);
+    let quiet_bit = b.constant_bit32(u, quiet_bit);
     let abs = e(b.bitwise_and(u, None, raw, magnitude))?;
     let sign = e(b.bitwise_and(u, None, raw, sign))?;
     let neg = e(b.i_not_equal(bt, None, sign, zero))?;
@@ -2411,7 +2413,21 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             ("class", "f32") => {
                 let a = bsrc(tr, ins, &v, 0)?;
                 let m = usrc(tr, ins, &v, 1)?;
-                Some(fclass_bits(&mut tr.b, u, bt, a, m)?)
+                Some(fclass_bits(&mut tr.b, u, bt, a, m, false)?)
+            }
+            ("class", "f16") => {
+                // (abs and neg on the bits, as nothing else may change them.)
+                let mut a = src16(tr, ins, &v, 0)?;
+                if v.abs & 1 != 0 {
+                    let k = tr.u(0x7fff);
+                    a = e(tr.b.bitwise_and(u, None, a, k))?;
+                }
+                if v.neg & 1 != 0 {
+                    let k = tr.u(0x8000);
+                    a = e(tr.b.bitwise_xor(u, None, a, k))?;
+                }
+                let m = usrc(tr, ins, &v, 1)?;
+                Some(fclass_bits(&mut tr.b, u, bt, a, m, true)?)
             }
             (_, "f32") => {
                 let a = fsrc(tr, ins, &v, 0)?;
@@ -3921,10 +3937,8 @@ mod tests {
         spirv::{FunctionControl, Op},
     };
 
-    // Execute the emitted integer expression, not a second copy of its algorithm.
-    // This needs neither a Vulkan device nor any title data.
-    #[test]
-    fn class_spirv_distinguishes_all_ieee_classes_and_nan_payloads() {
+    /// The emitted class test as a function of the value's bits and the mask.
+    fn class_evaluator(half: bool) -> impl Fn(u32, u32) -> bool {
         let mut b = Builder::new();
         let u = b.type_int(32, 0);
         let bt = b.type_bool();
@@ -3933,7 +3947,7 @@ mod tests {
         let raw = b.function_parameter(u).unwrap();
         let mask = b.function_parameter(u).unwrap();
         b.begin_block(None).unwrap();
-        let result = fclass_bits(&mut b, u, bt, raw, mask).unwrap();
+        let result = fclass_bits(&mut b, u, bt, raw, mask, half).unwrap();
         b.ret_value(result).unwrap();
         b.end_function().unwrap();
         let module = b.module();
@@ -3944,7 +3958,7 @@ mod tests {
                 constants.insert(i.result_id.unwrap(), v);
             }
         }
-        let eval = |bits, m| {
+        move |bits, m| {
             let mut values = constants.clone();
             values.insert(raw, bits);
             values.insert(mask, m);
@@ -3966,7 +3980,28 @@ mod tests {
                 values.insert(i.result_id.unwrap(), x);
             }
             panic!("no result")
-        };
+        }
+    }
+
+    #[test]
+    fn half_classes_are_told_by_their_own_encoding() {
+        let eval = class_evaluator(true);
+        let cases = [
+            (0x7c01, 0), (0xfdff, 0), (0x7e00, 1), (0xffff, 1), (0xfc00, 2), (0xbc00, 3), (0x8400, 3),
+            (0x8001, 4), (0x83ff, 4), (0x8000, 5), (0, 6), (1, 7), (0x03ff, 7), (0x0400, 8), (0x7bff, 8), (0x7c00, 9),
+        ];
+        for (bits, class) in cases {
+            for mask in 0..1024 {
+                assert_eq!(eval(bits, mask), mask & (1 << class) != 0, "bits={bits:04x} mask={mask}");
+            }
+        }
+    }
+
+    // Execute the emitted integer expression, not a second copy of its algorithm.
+    // This needs neither a Vulkan device nor any title data.
+    #[test]
+    fn class_spirv_distinguishes_all_ieee_classes_and_nan_payloads() {
+        let eval = class_evaluator(false);
         let cases = [
             (0x7f80_0001, 0), (0xffbf_ffff, 0),
             (0x7fc0_0000, 1), (0xffff_ffff, 1), (0x7fff_e000, 1),
