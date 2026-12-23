@@ -3057,6 +3057,12 @@ pub mod tune {
         ALL.iter().position(|t| t.name == name).map(get)
     }
 
+    /// Moves the generation without a switch changing: state learned at run time that stage
+    /// preparations read (`holes::note`), so records made before it are made again.
+    pub fn moved() {
+        GEN.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Sets a switch by name; false if unknown.
     pub fn set(name: &str, v: u64) -> bool {
         match ALL.iter().find(|t| t.name == name) {
@@ -3102,6 +3108,7 @@ mod present_metal;
 pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
+pub mod holes;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;

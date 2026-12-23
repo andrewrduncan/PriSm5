@@ -15279,6 +15279,7 @@ pub fn shader_profile() -> String {
     s.push_str(&merge_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&fill_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&zero_fill_census_line());
+    s.push_str(&super::holes::line());
     s.push_str(&flush_site_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&super::titlestamps::report());
     s.push_str(&batch_by_lines());
@@ -25632,7 +25633,9 @@ impl Exec {
                     // 2: in the mirror at guest offsets, its device address in
                     // the resource's address entry, `Spec::pt_linear`).
                     BindingKind::Address(i) if i < 64 && gpu_res & (1u64 << i) != 0 => {
-                        #[cfg(gpu_metal)]
+                        // (Without addresses the program takes its V# from this draw-time snapshot,
+                        // `rdna::translate::mem::paging::rt_vsharp`: on Metal, and for a buffer
+                        // past a hole in the guest's mappings, `holes`.)
                         if !spec.addresses {
                             let Resolved::Buffer(v) = &found.resources[i] else {
                                 return Err("GPU V# binding/resource mismatch".into());
@@ -25882,6 +25885,17 @@ impl Exec {
                             // (generic sizes on ring allocations): the mapped part
                             // is bound, the rest reads 0.
                             if let Some(Some(end)) = mapped_short(base, base + size) {
+                                // (A read-only buffer the guest has more of behind the hole: its
+                                // program reads it through the page table from its next
+                                // preparation on, `holes`.)
+                                if read_only && end > base && i < 64 && !super::holes::known(p.addr, i)
+                                    && matches!(res_i, Resolved::Buffer(_))
+                                    && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
+                                    && super::pagetable::address() != 0
+                                    && super::holes::guest_mapped_behind(end, base + size)
+                                {
+                                    super::holes::note(p.addr, i);
+                                }
                                 if end > base {
                                     size = end - base;
                                     span = self::span(base, size);

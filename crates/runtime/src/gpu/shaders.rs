@@ -126,6 +126,12 @@ impl Drop for GpuDrawMasks {
 
 /// The GPU-resolved masks of a batched draw stage being prepared (0:
 /// vertex, 1: pixel), when the page table exists.
+/// Resources of program `addr` read through the page table for going on past a hole in the
+/// guest's mappings (`holes`): none without a page table.
+fn holes_now(addr: u64) -> u64 {
+    if super::pagetable::address() == 0 { 0 } else { super::holes::bits(addr) }
+}
+
 fn gpu_draw_masks_now(stage: usize) -> Option<(u64, u64)> {
     let m = GPU_DRAW_MASKS.with(|c| c.get())?;
     (super::pagetable::address() != 0).then_some(m[stage])
@@ -3458,6 +3464,8 @@ pub fn prep_memo_key<R: RegRead + ?Sized>(kind: StageKind, packet: u64, r: &R, e
     h.write_u64(packet);
     h.write_u64(kind as u64);
     h.write_u64(extra);
+    // (A buffer found past a hole changes the preparation of its program, `holes`.)
+    h.write_u64(super::holes::HOLES[1].load(std::sync::atomic::Ordering::Relaxed));
     for &i in sh {
         h.write_u32(r.sh(i));
     }
@@ -3931,6 +3939,11 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
             // Front end 2: its buffers and scalar loads from the mirror at guest offsets.
             spec.pt_linear = super::fe2::on();
         }
+    }
+    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
+    // table (not with front end 2's mirror without addresses: the translator refuses that).
+    if spec.addresses || !spec.pt_linear {
+        spec.gpu_res |= holes_now(addr);
     }
     spec
 }
@@ -4763,6 +4776,11 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         spec.lod_stats = false;
         spec.lod_lean = false;
     }
+    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
+    // table (not with front end 2's mirror without addresses: the translator refuses that).
+    if spec.addresses || !spec.pt_linear {
+        spec.gpu_res |= holes_now(addr);
+    }
     spec
 }
 
@@ -5218,6 +5236,11 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
             spec.gpu_res = r;
             spec.pt_linear = super::fe2::on();
         }
+    }
+    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
+    // table (not with front end 2's mirror without addresses: the translator refuses that).
+    if spec.addresses || !spec.pt_linear {
+        spec.gpu_res |= holes_now(addr);
     }
     spec
 }
