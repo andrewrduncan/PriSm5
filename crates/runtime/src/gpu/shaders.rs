@@ -442,7 +442,7 @@ fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
 pub(crate) fn gpu_data_loads(code: u64) -> bool {
     match data_loads_mode() {
         Some(all) => all,
-        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && data_waiter(code),
+        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && data_waiter_here(code),
     }
 }
 
@@ -450,7 +450,7 @@ pub(crate) fn gpu_data_loads(code: u64) -> bool {
 /// preparation once any program waited; the shared lock only when the set grew, `DATA_WAITERS_GEN`).
 /// (The thread-local copies here and in `link_calls` / `prepare` are never pruned: an entry per
 /// program a thread prepared, thousands at most; the shared sets they stand before aren't either.)
-fn data_waiter(code: u64) -> bool {
+fn data_waiter_here(code: u64) -> bool {
     thread_local! {
         static LOCAL: std::cell::RefCell<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<super::fx::FxHasher>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
     }
@@ -474,7 +474,7 @@ fn data_loads_mode() -> Option<bool> {
 /// their data loads are read on the GPU from then on.
 static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
 static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Moves on with every program put into `DATA_WAITERS` (the threads' copies, `data_waiter`).
+/// Moves on with every program put into `DATA_WAITERS` (the threads' copies, `data_waiter_here`).
 static DATA_WAITERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Waits for a program's data before it counts as one: a wait now and then costs less than the
 /// second translation. (Compute programs only: a draw's pipelines are kept for the next session by
@@ -8744,15 +8744,15 @@ fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
 fn a_new_data_waiter_is_seen_by_threads_that_asked_before() {
     let code = 0x5eed_da7a_0000_0001;
     let other = 0x5eed_da7a_0000_0002;
-    assert!(!data_waiter(code) && !data_waiter(other));
+    assert!(!data_waiter_here(code) && !data_waiter_here(other));
     DATA_WAITERS.write().insert(code, 0x1000);
     DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    assert!(data_waiter(code) && !data_waiter(other));
+    assert!(data_waiter_here(code) && !data_waiter_here(other));
     // (Another thread's first ask finds it too.)
-    assert!(std::thread::spawn(move || data_waiter(code)).join().unwrap());
+    assert!(std::thread::spawn(move || data_waiter_here(code)).join().unwrap());
     DATA_WAITERS.write().remove(&code);
     DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    assert!(!data_waiter(code));
+    assert!(!data_waiter_here(code));
 }
 
 #[test]
