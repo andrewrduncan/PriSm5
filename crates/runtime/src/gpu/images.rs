@@ -9772,7 +9772,7 @@ impl Images {
                 continue;
             }
             let Some(dst) = self.map.get(k) else { continue };
-            let gen = self.stencil_gens.get(k).copied().unwrap_or(0);
+            let took = self.stencil_gens.get(k).copied().unwrap_or(0);
             for (&s, _) in self.stencil_of.iter().filter(|(s, v)| **v == *k && self.stencil_feeds.contains(*s)) {
                 let view = ImageKey { base: s, format: hal::Format::R8_UINT, width: k.width, height: k.height, layers: k.layers, levels: 1, ty3d: false, cube: false };
                 let src = self
@@ -9781,7 +9781,7 @@ impl Images {
                     .into_iter()
                     .flatten()
                     .filter_map(|kk| self.map.get(kk))
-                    .filter(|i| i.gpu_written && i.key.format == view.format && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > gen)
+                    .filter(|i| i.gpu_written && i.key.format == view.format && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > took)
                     .max_by_key(|i| i.write_gen);
                 let Some(src) = src else { continue };
                 out.push(DepthCopy { key: *k, dst: dst.image, src: src.image, width: k.width, height: k.height, layers: k.layers.min(src.key.layers).max(1), texel: 1, convert: false, seq: src.write_gen, stencil: Some(s) });
