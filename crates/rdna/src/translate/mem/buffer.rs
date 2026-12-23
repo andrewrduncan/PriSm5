@@ -169,12 +169,16 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     if gpu_resolved(tr, r) {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
         // (A run's lookup reports what it misses itself.)
-        if !tr.page_runs.contains_key(&ins.pc) {
+        if !tr.page_runs.contains_key(&ins.pc) && !tr.plan.resources[r].runtime {
             check_rt_base(tr, v)?;
         }
         tr.rt_vsharp = Some(v);
     }
     let addr = buffer_addr(tr, ins, r)?;
+    if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc) && tr.plan.resources[r].runtime) {
+        let act = tr.active()?;
+        check_rt_at(tr, v, addr, Some(act))?;
+    }
     if let Some(v) = tr.rt_vsharp {
         buf_span(tr, ins, v, addr)?;
     }
