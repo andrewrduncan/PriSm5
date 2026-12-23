@@ -319,7 +319,38 @@ mod tests {
         };
         show("alone", &caller);
         let parts: Vec<(i64, &[u32])> = callees.iter().map(|(o, w)| (*o, &w[..])).collect();
-        show("linked", &link(&caller, &parts).unwrap());
+        let code = link(&caller, &parts).unwrap();
+        show("linked", &code);
+        // (`LINK_LOCAL=x,y,z`: translated as a compute program of that workgroup, its modes shown;
+        // images the analysis can't resolve are bound as plain 2D ones.)
+        if let Ok(l) = std::env::var("LINK_LOCAL") {
+            use crate::translate::*;
+            let local: Vec<u32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+            let plan = crate::analysis::analyze(&code, users, 0);
+            let mut spec = Spec::compute([local[0], local[1], local[2]]);
+            spec.user_sgprs = users;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    crate::analysis::ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                    crate::analysis::ResKind::Global => ResSpec::Global,
+                    crate::analysis::ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                })
+                .collect();
+            let mut plan = plan;
+            plan.errors.clear();
+            match translate(&code, &plan, &spec) {
+                Ok(o) => {
+                    println!("== translated: lockstep {}, wave masks {}, subgroup waves {}, {} words", o.lockstep, o.wave_masks, o.sg_waves, o.spirv.len());
+                    for w in o.warnings.iter().take(20) {
+                        println!("  warn: {}", w.chars().take(200).collect::<String>());
+                    }
+                }
+                Err(e) => println!("== translation failed: {e}"),
+            }
+        }
     }
 
     #[test]
