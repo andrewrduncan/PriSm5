@@ -526,7 +526,8 @@ pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
     crate::info!("function {:#x}..{:#x} around {:#x}:\n{}", range.0, range.1, site, out);
 }
 
-#[cfg(all(test, unix))]
+// (They run the patched x86 code on the host CPU: x86-64 hosts only.)
+#[cfg(all(test, unix, target_arch = "x86_64"))]
 mod linux_tests {
     use super::*;
     use crate::platform::{tls, vm};
