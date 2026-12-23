@@ -4083,20 +4083,26 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     // Without them, where the device's compute subgroups are exactly 32: a wave64 needing whole
     // masks as a pair of them (the translator decides per program, `Spec::pair_waves`).
-    // Asked for on Metal by default, on Vulkan only with `DS_PAIR_WAVES=1` (`pair_waves_wanted`);
-    // the choice is the spec's own, so stored translations made under the other one aren't read.
-    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(crate::gpu::hal::translation().compute_subgroups32);
+    // Asked for on Metal by default, on Vulkan only with `DS_PAIR_WAVES=1` where they would run
+    // (`pair_waves_here`); the choice is the spec's own, so stored translations made under the
+    // other one aren't read.
+    let t = crate::gpu::hal::translation();
+    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
-/// Whether pair waves are asked for on a device whose compute subgroups are exactly 32 lanes
-/// (`hal::Translation::compute_subgroups32`), said once where such a Vulkan device goes without.
-fn pair_waves_here(subgroups32: bool) -> bool {
+/// `Spec::pair_waves` on a device whose compute subgroups can be exactly 32 lanes
+/// (`hal::Translation::compute_subgroups32`; our AMD cards too), as `pair_waves_wanted` decides.
+/// Off on Vulkan by default even where compute has 64-lane subgroups (`wave64_compute`), where the
+/// translator never pairs (`rdna::translate::real_waves_refusal`): the bit is in the spec's hash,
+/// and builds before pair waves never set it, so their stored translations keep their keys (R3).
+/// Said once where a Vulkan device would pair and goes without.
+fn pair_waves_here(subgroups32: bool, wave64_compute: bool) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     subgroups32
         && *ON.get_or_init(|| {
             let on = pair_waves_wanted(cfg!(gpu_metal), std::env::var("DS_PAIR_WAVES").ok().as_deref());
-            if !on && !cfg!(gpu_metal) {
+            if !on && !cfg!(gpu_metal) && !wave64_compute {
                 crate::info!("shaders: compute subgroups are 32 lanes and none of 64: pair waves would serve wave64 programs that need whole masks, off on Vulkan until shown on such a card (DS_PAIR_WAVES=1 asks for them)");
             }
             on
@@ -4123,7 +4129,8 @@ mod pair_waves_tests {
         use super::pair_waves_wanted as w;
         assert!(!w(false, None) && !w(false, Some("")) && !w(false, Some("0")) && w(false, Some("1")));
         assert!(w(true, None) && w(true, Some("")) && !w(true, Some("0")) && w(true, Some("1")));
-        assert!(!super::pair_waves_here(false));
+        // (No 32-lane compute subgroups: never, whatever the switch.)
+        assert!(!super::pair_waves_here(false, false) && !super::pair_waves_here(false, true));
     }
 }
 
