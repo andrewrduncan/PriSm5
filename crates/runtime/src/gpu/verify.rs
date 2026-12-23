@@ -197,6 +197,9 @@ fn is_fill(p: &Prepared) -> bool {
 /// been in stayed in it, and whatever moved away from the camera failed the depth test).
 const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
 
+/// Constant fills whose word came from a user register, as judged at their dispatches.
+pub static REGISTER_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
@@ -205,6 +208,9 @@ fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
         return None;
     }
     let v = const_fill_word(&p.insts, &p.user, (p.tr.spec.cs_rsrc2 >> 1) & 0x1F)?;
+    if (4..=31).contains(&p.insts[1].src(0)) {
+        REGISTER_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let d = Vsharp::decode(&p.user[0..4]);
     (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
 }

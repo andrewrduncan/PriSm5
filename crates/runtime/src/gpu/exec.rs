@@ -367,6 +367,9 @@ fn note_gens() -> [u64; 4] {
 /// Fast clears resolved without waiting for the GPU (metadata value known
 /// from the fill that wrote it).
 pub static FAST_CLEARS_KNOWN: AtomicU64 = AtomicU64::new(0);
+/// Depth clears applied from HTILE whose block then waits for its mark (`Exec::expand_htile`), and
+/// those that mark nothing (no known fill); marks made, their bytes, and marks not recorded.
+static HTILE_MARKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `DS_CLEAR_CHECK=1` (diagnosis, 2026-11-21): known fast clears' layers checked against their
 /// metadata read after the GPU work, and those that differed.
 pub static FAST_CLEARS_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -20990,8 +20993,15 @@ impl Exec {
         for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
-            match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
+            let marked = self.fill_in_place(meta, len, super::images::HTILE_EXPANDED);
+            if !matches!(marked, Ok(true)) {
+                HTILE_MARKS[4].fetch_add(1, Ordering::Relaxed);
+                super::images::with(|im| im.htile_not_marked(key, (meta, len)));
+            }
+            match marked {
                 Ok(true) => {
+                    HTILE_MARKS[2].fetch_add(1, Ordering::Relaxed);
+                    HTILE_MARKS[3].fetch_add(len, Ordering::Relaxed);
                     self.note_write(meta, len);
                     self.barrier_wanted = true;
                 }
@@ -21676,8 +21686,9 @@ impl Exec {
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
                 // (A clear read from memory, or one a later write was noted over, tells nothing of
                 // how much of the block is still the title's fill: not marked.)
-                if c.known.is_some() {
-                    super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                if super::tune::htile_marks() {
+                    let waits = c.known.is_some() && super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                    HTILE_MARKS[if waits { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
                 }
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
@@ -29021,6 +29032,19 @@ fn note_clear_resolve(rendering: bool) {
     }
 }
 
+fn htile_line() -> String {
+    let n = |i: usize| HTILE_MARKS[i].load(Ordering::Relaxed);
+    format!(
+        "    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} tries not recorded; {} fills with their word in a user register\n",
+        n(0),
+        n(1),
+        n(2),
+        n(3) >> 10,
+        n(4),
+        verify::REGISTER_FILLS.load(Ordering::Relaxed)
+    )
+}
+
 fn clear_pass_line() -> String {
     format!(
         "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
@@ -29097,6 +29121,7 @@ pub fn status() -> String {
         + &slot_mem_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
+        + &htile_line()
         + &super::images::pressure_line()
         + &clock_line()
         + &super::upmerge::status_line()

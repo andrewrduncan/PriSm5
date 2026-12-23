@@ -503,14 +503,15 @@ impl ClearedHtile {
         end.map_or(0, |e| (e - base).min(len))
     }
 
-    fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
+    fn applied(&mut self, key: ImageKey, base: u64, len: u64) -> bool {
         let len = self.covered(base, len);
         if len == 0 {
-            return;
+            return false;
         }
         let blocks = self.blocks.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
+        true
     }
 
     /// Other data in [base, base + len): a block that begins there holds what the title put there.
@@ -520,6 +521,14 @@ impl ClearedHtile {
             blocks.retain(|b| !(b.0 >= base && b.0 < end));
             !blocks.is_empty()
         });
+    }
+
+    /// A block taken whose mark could not be recorded: it waits for the next draw.
+    fn put_back(&mut self, key: ImageKey, block: (u64, u64)) {
+        let blocks = self.blocks.entry(key).or_default();
+        if !blocks.iter().any(|b| b.0 == block.0) {
+            blocks.push(block);
+        }
     }
 
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
@@ -553,6 +562,9 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     c.applied(key(2), 0x3000, 0x100);
     assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
     assert!(c.take(&key(1)).is_empty());
+    // A mark that was not recorded waits for the next draw.
+    c.put_back(key(1), (0x1000, 0x100));
+    assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
     // The title's own write comes first: nothing of ours over it.
     c.written_over(0x2000, 0x1000);
     assert_eq!(c.blocks.len(), 1);
@@ -13567,14 +13579,21 @@ impl Images {
     }
 
     /// The clear in the HTILE at `meta` was applied to `key`, or to a run of its layers that
-    /// begins there (`layers`: how many; None: the whole image).
-    pub fn htile_applied(&mut self, key: ImageKey, meta: u64, layers: Option<u32>) {
+    /// begins there (`layers`: how many; None: the whole image). Whether it waits for a mark now.
+    pub fn htile_applied(&mut self, key: ImageKey, meta: u64, layers: Option<u32>) -> bool {
         let len = match (layers, meta_layer_bytes(&key)) {
             (Some(n), Some(per)) => n as u64 * per,
             _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
         };
-        self.htile_cleared.applied(key, meta, len);
+        let waits = self.htile_cleared.applied(key, meta, len);
         HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        waits
+    }
+
+    /// The mark on `block` of `key` was not recorded.
+    pub fn htile_not_marked(&mut self, key: ImageKey, block: (u64, u64)) {
+        self.htile_cleared.put_back(key, block);
+        HTILE_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).

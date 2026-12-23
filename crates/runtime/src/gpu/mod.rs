@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 237] = [
+    static ALL: [Tunable; 238] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -289,6 +289,7 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "htile_marks", env: "DS_HTILE_MARKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -791,6 +792,7 @@ pub mod tune {
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
+    const HTILE_MARKS: usize = 237;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1087,6 +1089,7 @@ pub mod tune {
         assert_eq!(ALL[VRR].name, "vrr");
         assert_eq!(ALL[TICK_LEAD].name, "tick_lead");
         assert_eq!(ALL[LAYER_CLEARS].name, "layer_clears");
+        assert_eq!(ALL[HTILE_MARKS].name, "htile_marks");
         assert_eq!(ALL[ARM_INLINE_MAX].name, "arm_inline_max");
         assert_eq!(ALL[FAST_READ].name, "fast_read");
         assert_eq!(ALL[SUBMIT_HOLD].name, "submit_hold");
@@ -2370,6 +2373,13 @@ pub mod tune {
     #[inline]
     pub fn layer_clears() -> bool {
         get(LAYER_CLEARS) != 0
+    }
+
+    /// A depth target's HTILE is marked expanded once drawn to after its clear
+    /// (`Exec::expand_htile`); 0: left as the title wrote it, to compare.
+    #[inline]
+    pub fn htile_marks() -> bool {
+        get(HTILE_MARKS) != 0
     }
 
     /// The checks of threads that arm as they take (all but the graphics CP's and queue
