@@ -15279,7 +15279,6 @@ pub fn shader_profile() -> String {
     s.push_str(&merge_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&fill_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&zero_fill_census_line());
-    s.push_str(&super::holes::line());
     s.push_str(&flush_site_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&super::titlestamps::report());
     s.push_str(&batch_by_lines());
@@ -25898,13 +25897,10 @@ impl Exec {
                                     && super::pagetable::address() != 0
                                     && super::holes::guest_mapped_behind(end, base + size)
                                 {
-                                    // (Only a stage that reads through the page table already
-                                    // (R2): others would change more than the hole asks.)
-                                    if found.tr.out.guest_reads {
-                                        super::holes::note(p.addr, i);
-                                    } else {
-                                        super::holes::refused(p.addr, i);
-                                    }
+                                    // (Also a stage that reads nothing else through the page table: its
+                                    // translation then loads the table's address itself. Keeping
+                                    // those bound up to the hole left people missing, joint-n2.)
+                                    super::holes::note(p.addr, i, found.tr.out.guest_reads);
                                 }
                                 if end > base {
                                     size = end - base;
