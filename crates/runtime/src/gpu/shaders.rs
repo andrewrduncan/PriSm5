@@ -448,6 +448,8 @@ pub(crate) fn gpu_data_loads(code: u64) -> bool {
 
 /// Whether `code` is in `DATA_WAITERS`, by this thread's copy of its keys (asked at every stage
 /// preparation once any program waited; the shared lock only when the set grew, `DATA_WAITERS_GEN`).
+/// (The thread-local copies here and in `link_calls` / `prepare` are never pruned: an entry per
+/// program a thread prepared, thousands at most; the shared sets they stand before aren't either.)
 fn data_waiter(code: u64) -> bool {
     thread_local! {
         static LOCAL: std::cell::RefCell<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<super::fx::FxHasher>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));

@@ -1005,7 +1005,8 @@ pub fn is_copy_kernel(p: &Prepared) -> bool {
 
 fn roles(p: &Prepared) -> Option<Roles> {
     // (Asked at every direct dispatch of the graphics queue: a program's answer never changes, so
-    // each thread keeps the ones it has seen and takes the shared map's lock only for a new one.)
+    // each thread keeps the ones it has seen and takes the shared map's lock only for a new one.
+    // Never pruned: one entry per program a thread dispatched, thousands at most.)
     thread_local! {
         static SEEN: RefCell<HashMap<u64, Option<Roles>>> = RefCell::new(HashMap::new());
     }
@@ -1025,6 +1026,7 @@ fn roles(p: &Prepared) -> Option<Roles> {
         crate::info!("gpu: cs {:#x} (code hash {key:#018x}) is a guarded modulo copy: its results are forwarded to later reads (`tune forward_copies`)", p.addr);
     }
     PROGRAMS.lock().get_or_insert_with(HashMap::new).insert(key, r);
+    SEEN.with(|s| s.borrow_mut().insert(key, r));
     r
 }
 
