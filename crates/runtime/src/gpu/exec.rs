@@ -9420,16 +9420,29 @@ const CLAMP_SLOTS: u32 = 4096;
 /// this its arguments are zeroed. 16M groups: far more than any full-screen pass at 4K (130,000
 /// groups of 8x8), and arguments the CPU reads past it go to the GPU to read (`cp`'s `absurd`).
 pub const CLAMP_MAX_GROUPS: u32 = 1 << 24;
+/// `DS_CLAMP_MAX=<groups>` (diagnosis): the GPU clamp zeroes indirect dispatches past this many
+/// workgroups instead of `CLAMP_MAX_GROUPS` (with `DS_INDIRECT_CLAMP=all`, every dispatch the GPU
+/// reads the size of: whether one too large for the title's data is what runs long).
+fn clamp_max_groups() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("DS_CLAMP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(CLAMP_MAX_GROUPS))
+}
 
 /// `DS_INDIRECT_CLAMP`: which indirect dispatches the GPU reads go through
-/// `Exec::clamp_indirect`: `all`, `off`, or (default) those whose arguments guest memory shows
-/// absurd (over `CLAMP_MAX_GROUPS`, or y or z over 65,535) or cannot show.
+/// `Exec::clamp_indirect`: (default) `all`, `off`, or `absurd`: those whose arguments guest
+/// memory shows absurd (over `CLAMP_MAX_GROUPS`, or y or z over 65,535) or cannot show.
+///
+/// All by default: what guest memory shows when the dispatch is recorded is not what the GPU
+/// reads. Madden 27 (2026-12-23): arguments guest memory showed as [201, 1, 1] were read as
+/// [0xFFFFFFFF; 3], and [449, 1, 1] as [786432; 3], in memory a GPU-written image also covers;
+/// run as read, the batch ran past the driver's timeout and the device was lost after minutes of
+/// play. The clamp is one invocation before the dispatch.
 fn indirect_clamp_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("DS_INDIRECT_CLAMP").ok().as_deref() {
-        Some("all") => 2,
+        Some("absurd") => 1,
         Some("off") | Some("0") => 0,
-        _ => 1,
+        _ => 2,
     })
 }
 
@@ -16130,7 +16143,8 @@ pub struct Exec {
     clamp_args: Option<(hal::Buffer, hal::Memory, *mut u8)>,
     clamp_next: u32,
     /// The program of each slot's last clamped dispatch (`clamp_indirect`'s zeroed report).
-    clamp_cs: Vec<u64>,
+    /// Per clamp slot: the program and its arguments' address.
+    clamp_cs: Vec<(u64, u64)>,
     /// Mirror mode: the placement in progress binds an unbounded pointer
     /// (statistics, `mm_place_line`).
     mm_unsized: bool,
@@ -20624,10 +20638,11 @@ impl Exec {
         if self.clamp_args.is_none() {
             // (Host-visible: the CPU reads a slot's zeroed flag when the slot comes round again,
             // its dispatch long complete.)
-            let (b, m, ptr) = hal::host_buffer((CLAMP_SLOTS as u64 + 1) * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
-            unsafe { std::ptr::write_bytes(ptr, 0, (CLAMP_SLOTS as usize + 1) * 16) };
+            // (Then per slot the arguments as the GPU read them, where no program reads its size.)
+            let (b, m, ptr) = hal::host_buffer(CLAMP_SLOTS as u64 * 32, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, CLAMP_SLOTS as usize * 32) };
             self.clamp_args = Some((b, m, ptr));
-            self.clamp_cs = vec![0; CLAMP_SLOTS as usize];
+            self.clamp_cs = vec![(0, 0); CLAMP_SLOTS as usize];
         }
         let (dst, _, ptr) = self.clamp_args.expect("made above");
         let slot = self.clamp_next % CLAMP_SLOTS;
@@ -20638,15 +20653,19 @@ impl Exec {
             unsafe { std::ptr::write_volatile((ptr as *mut u32).add(slot as usize * 4 + 3), 0) };
             if CLAMP_ZEROED.fetch_add(1, Ordering::Relaxed) < 16 {
                 let w: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add(slot as usize * 4 + k)) }).collect();
-                crate::info!("gpu[{}]: a clamped dispatch of cs {:#x} was zeroed on the GPU (its slot now {:?})", self.name, self.clamp_cs[slot as usize], w);
+                let (zcs, za) = self.clamp_cs[slot as usize];
+                // (Guest memory's words now: the GPU's own write of them may not have reached it.)
+                let read: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add((CLAMP_SLOTS + slot) as usize * 4 + k)) }).collect();
+                let g: Option<Vec<u32>> = super::cp::guest_readable(za, 12).then(|| (0..3).map(|k| unsafe { std::ptr::read_volatile((za as *const u32).add(k)) }).collect());
+                crate::info!("gpu[{}]: a clamped dispatch of cs {zcs:#x} was zeroed on the GPU (read as {read:?} (0s: a program's size slot); its slot now {:?}; arguments at {za:#x}, guest memory now {g:?}; images over them [{}])", self.name, w, super::images::with(|im| im.covering_report(za, 12)));
             }
         }
-        self.clamp_cs[slot as usize] = cs;
+        self.clamp_cs[slot as usize] = (cs, a);
         let pipe = clamp_pipe()?;
         let align = hal::caps().min_storage_align.max(4);
         let base = off - off % align;
         let src = ((off - base) / 4) as u32;
-        let (lbuf, loff) = limit.unwrap_or((dst, CLAMP_SLOTS as u64 * 16));
+        let (lbuf, loff) = limit.unwrap_or((dst, (CLAMP_SLOTS + slot) as u64 * 16));
         let lbase = loff - loff % align;
         let set = self.alloc_set(pipe.set_layout)?;
         let writes = [
@@ -20656,7 +20675,7 @@ impl Exec {
         ];
         hal::write_set(set, &writes, &[]);
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
-        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let pc: Vec<u8> = [src, slot * 4, clamp_max_groups(), lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
         if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
             let _ = self.open_pre();
