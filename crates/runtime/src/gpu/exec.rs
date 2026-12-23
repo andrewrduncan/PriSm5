@@ -2360,6 +2360,18 @@ fn absent_buffers_are_told_once_whatever_their_size() {
     assert_ne!(zeros_key(0x80a555f00, 2, 0x1000, 40), zeros_key(0x80a555f00, 2, 0x1000, 80));
 }
 
+/// A failed import's exit is told for the binding it was made for, on the thread that tried it.
+#[cfg(test)]
+#[test]
+fn a_failed_import_names_its_exit() {
+    note_import_miss(0x13bf760000, 0x17a34, ImportMiss::NoAliasSlot);
+    assert_eq!(import_miss_over(0x13bf760000, 0x17a34), Some(ImportMiss::NoAliasSlot));
+    assert_eq!(import_miss_over(0x13bf770000, 0x10), Some(ImportMiss::NoAliasSlot));
+    assert_eq!(import_miss_over(0x13bf780000, 0x10), None);
+    assert_eq!(std::thread::spawn(|| import_miss_over(0x13bf760000, 0x17a34)).join().unwrap(), None);
+    assert_eq!(ImportMiss::RunEnds(0x13bf770000).to_string(), "the run of mappings ends at 0x13bf770000, before the binding");
+}
+
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
     let st = crate::mem::mapping_read();
@@ -2372,7 +2384,11 @@ fn unmapped_reason(base: u64, size: u64) -> String {
             Some(v) => p = v.end(),
         }
     }
-    "mapped: the import failed".into()
+    // (Which exit, where this thread tried the import: `import_once`.)
+    match import_miss_over(base, size) {
+        Some(why) => format!("mapped: the import failed: {why}"),
+        None => "mapped: the import failed (no import tried for it on this thread)".into(),
+    }
 }
 
 /// Mapping changes of guest memory inside a live import (diagnostics of
@@ -4587,7 +4603,55 @@ fn import_span_win(base: u64, size: u64, window: u64) -> Option<(hal::Buffer, u6
             return r;
         }
     }
+    note_import_miss(base, size, ImportMiss::Raced);
     None
+}
+
+/// Which way an import gave no buffer (`import_once`'s exits; diagnostics: `unmapped_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportMiss {
+    /// No run of guest mappings over the window (`mapping_run`).
+    NoRun,
+    /// The run of mappings ends before the binding does.
+    RunEnds(u64),
+    /// The run is narrower than the import alignment.
+    Unaligned,
+    /// Section-backed memory: no alias slot maps the views there (`ALIAS_MISSES`).
+    NoAliasSlot,
+    /// The driver refused the window lately and wasn't asked again (`refused_lately`).
+    RefusedLately,
+    /// The driver refused it now (its error is warned).
+    Refused,
+    /// A mapping change met the import three times (`IMPORTS_RACED`).
+    Raced,
+}
+
+impl std::fmt::Display for ImportMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ImportMiss::NoRun => write!(f, "no run of mappings over the window"),
+            ImportMiss::RunEnds(e) => write!(f, "the run of mappings ends at {e:#x}, before the binding"),
+            ImportMiss::Unaligned => write!(f, "the run of mappings is narrower than the import alignment"),
+            ImportMiss::NoAliasSlot => write!(f, "no alias slot maps the views there"),
+            ImportMiss::RefusedLately => write!(f, "the driver refused the window lately, not asked again"),
+            ImportMiss::Refused => write!(f, "the driver refused it"),
+            ImportMiss::Raced => write!(f, "a mapping change met the import three times"),
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's last import that gave no buffer: its binding and why.
+    static IMPORT_MISS: std::cell::Cell<Option<(u64, u64, ImportMiss)>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_import_miss(base: u64, size: u64, why: ImportMiss) {
+    IMPORT_MISS.with(|c| c.set(Some((base, size, why))));
+}
+
+/// Why this thread's import for guest [base, base+size) gave no buffer, if it tried one.
+fn import_miss_over(base: u64, size: u64) -> Option<ImportMiss> {
+    IMPORT_MISS.with(|c| c.get()).filter(|&(b, s, _)| b < base + size.max(1) && base < b + s.max(1)).map(|m| m.2)
 }
 
 /// The imports listed, dropped and in progress over guest [a, b), and the
@@ -4677,8 +4741,12 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         g.push(me.clone());
         break Registered(me);
     };
-    let Some((vs, ve, pieces)) = mapping_run(base, lo, hi) else { return Some(None) };
+    let Some((vs, ve, pieces)) = mapping_run(base, lo, hi) else {
+        note_import_miss(base, size, ImportMiss::NoRun);
+        return Some(None);
+    };
     if base + size > ve {
+        note_import_miss(base, size, ImportMiss::RunEnds(ve));
         return Some(None);
     }
     // Imported pages must never be protected: host class from now on
@@ -4703,6 +4771,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     let a = fixed().import_align;
     let (mut start, mut end) = (vs & !(a - 1), ve.next_multiple_of(a).min(ve));
     if start < vs || end <= start {
+        note_import_miss(base, size, ImportMiss::Unaligned);
         return Some(None);
     }
     // Section-backed memory: the import is of the alias views (contiguous in
@@ -4718,6 +4787,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         });
         let Some(slot) = slot else {
             ALIAS_MISSES.fetch_add(1, Ordering::Relaxed);
+            note_import_miss(base, size, ImportMiss::NoAliasSlot);
             return Some(None);
         };
         alias = crate::sections::alias_of(0, slot);
@@ -4725,6 +4795,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     // A window the driver refused lately fails at once (`REFUSED`).
     if !WRITTEN_IMPORT.with(|c| c.get()) && refused_lately(start, end) {
         REFUSED_FAST.fetch_add(1, Ordering::Relaxed);
+        note_import_miss(base, size, ImportMiss::RefusedLately);
         return Some(None);
     }
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT;
@@ -4830,6 +4901,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             }
             crate::warn!("gpu: importing guest {start:#x}..{end:#x} failed: {e}{heaps}");
             note_refused(start, end);
+            note_import_miss(base, size, ImportMiss::Refused);
             Some(None)
         }
     }
