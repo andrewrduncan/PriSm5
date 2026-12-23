@@ -290,13 +290,38 @@ mod order_tests {
     }
 }
 
+/// Appends `name` to this run's list of loads, aside (`super::aside`: this is a drawing thread's
+/// path).
+fn note_order(name: &str) {
+    let line = format!("{name}\n");
+    super::aside::later(move || {
+        if let Some(f) = ORDER.lock().as_mut() {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_standing_disk_does_not_hold_a_load() {
+    let file = std::env::temp_dir().join(format!("prism5-order-aside-{}", std::process::id()));
+    let was = ORDER.lock().replace(std::fs::File::create(&file).unwrap());
+    let held = super::aside::hold();
+    // (Written by this thread it would be there now; with the disk standing it would hang here.)
+    assert!(take_ahead("0000000000000001-0000000000000002.tr").is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    drop(held);
+    assert!(super::aside::flush(std::time::Duration::from_secs(20)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "0000000000000001-0000000000000002.tr\n");
+    *ORDER.lock() = was;
+    std::fs::remove_file(file).unwrap();
+}
+
 /// Notes a load of the file `name` for the next run's list and takes its translation if it
 /// was decoded ahead.
 fn take_ahead(name: &str) -> Option<Output> {
-    if let Some(f) = ORDER.lock().as_mut() {
-        use std::io::Write;
-        let _ = writeln!(f, "{name}");
-    }
+    note_order(name);
     let mut r = READY.lock();
     let r = r.as_mut()?;
     r.used.insert(name.to_string());

@@ -36,6 +36,8 @@ fn shutdown(code: i32) -> ! {
         gpu::hal::gfx_replay::flush();
         if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     }
+    // (Every build's: the notes for later runs handed to the thread that writes them.)
+    gpu::aside::flush_at_end();
     info!("Linux shutdown complete: status {code}; process-lifetime workers end together");
     log::flush();
     // Guest, Vulkan and SDL workers have process lifetime. libc exit runs DSO finalizers
@@ -71,6 +73,7 @@ fn fatal_end(code: u32, why: &str) -> ! {
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     gpu::backend::metal::log_status("fatal exit");
     crate::bench::save_on_exit();
+    gpu::aside::flush(std::time::Duration::from_millis(200));
     log::flush();
     unsafe { libc::_exit((code & 255) as i32) };
 }
