@@ -676,6 +676,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     dim
                 };
                 let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
+                // (Refused by the full path, with its reason.)
+                if r.written && lp.plan.resources[i].read && !super::super::images::loads_what_it_stores(t.format) {
+                    FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
+                    fail(resources, res_addrs);
+                    return None;
+                }
                 specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
             }

@@ -670,6 +670,14 @@ fn with_view_min_lod<'a>(ci: vk::ImageViewCreateInfo<'a>, ml: &'a mut vk::ImageV
     if enabled && ml.min_lod != 0.0 { ci.push_next(ml) } else { ci }
 }
 
+/// Whether a storage image view of `f` can be loaded from by a program that names no format.
+pub fn loads_without_format(f: Format) -> bool {
+    let c = crate::gpu::vk::ctx();
+    let mut p3 = vk::FormatProperties3::default();
+    unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format(f), &mut vk::FormatProperties2::default().push_next(&mut p3)) };
+    p3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT)
+}
+
 impl super::Backend for Vulkan {
     type Buffer = vk::Buffer;
     type Memory = vk::DeviceMemory;

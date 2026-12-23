@@ -68,6 +68,8 @@ pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
 #[cfg(gpu_vulkan)]
 pub type B = backend::Vulkan;
+#[cfg(gpu_vulkan)]
+pub use vulkan::loads_without_format;
 
 #[cfg(gpu_metal)]
 pub mod metal;
@@ -76,6 +78,12 @@ pub use metal::backend;
 /// The selected backend (`Backend` implementation).
 #[cfg(gpu_metal)]
 pub type B = backend::Metal;
+/// Whether a storage image view of `f` can be loaded from by a program that names no format
+/// (Metal's textures carry their own).
+#[cfg(gpu_metal)]
+pub fn loads_without_format(_f: Format) -> bool {
+    true
+}
 
 mod cmd;
 pub use cmd::*;

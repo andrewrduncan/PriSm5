@@ -8047,6 +8047,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 super::lodstats::note(&t.raw);
                 // `depth` is decided below for all images at once.
                 let order = if res.written { super::images::shader_order(t.format, t.dst_sel) } else { 0 };
+                if res.written && res.read && !super::images::loads_what_it_stores(t.format) {
+                    return Err(format!("{:?} shader {addr:#x}: image {i} of format {} is loaded as well as stored to, which the device does not allow without a declared format", spec.stage, t.format));
+                }
                 spec.resources.push(ResSpec::Image { dim, class: num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
             }

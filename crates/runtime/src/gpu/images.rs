@@ -2470,6 +2470,10 @@ mod layout_tests {
                 }
             }
         }
+        // (A program that loads too asks the device, for these formats only.)
+        assert!(super::stored_load_allowed(56, |_| false));
+        assert!(!super::stored_load_allowed(134, |f| f != hal::Format::A1R5G5B5_UNORM_PACK16));
+        assert!(super::stored_load_allowed(43, |f| f == hal::Format::B10G11R11_UFLOAT_PACK32));
         // (A constant stays one: loads through the view give it.)
         assert_eq!(super::shader_order(43, 0x3AC) >> 9, 1);
     }
@@ -2980,6 +2984,28 @@ pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
         Some(l) if !is_depth(l.format) && storage_order(storage_format(l.format), dst_sel).is_err() => dst_sel,
         _ => 0,
     }
+}
+
+/// Whether a program that stores to an image of `format` may load from it too: the view's program
+/// names no format, which a device allows for each format apart from storing to it. (Asked for the
+/// formats held in another channel order: the 16-bit ones are not among those every device with
+/// `shaderStorageImageReadWithoutFormat` has. The others are taken as they always were.)
+pub fn loads_what_it_stores(format: u16) -> bool {
+    stored_load_allowed(format, |f| {
+        static ASKED: Mutex<Vec<(hal::Format, bool)>> = Mutex::new(Vec::new());
+        let mut asked = ASKED.lock();
+        if let Some(a) = asked.iter().find(|a| a.0 == f) {
+            return a.1;
+        }
+        let can = hal::loads_without_format(f);
+        asked.push((f, can));
+        can
+    })
+}
+
+/// `loads_what_it_stores` by the device's answer.
+fn stored_load_allowed(format: u16, device: impl FnOnce(hal::Format) -> bool) -> bool {
+    img_layout(format).is_none_or(|l| l.identity() || device(storage_format(l.format)))
 }
 
 /// Things with a span of memory, by address and size (a map per power of two): those a write covers
