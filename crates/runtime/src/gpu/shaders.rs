@@ -3970,9 +3970,12 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         }
     }
     // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table (not with front end 2's mirror without addresses: the translator refuses that).
-    if spec.addresses || !spec.pt_linear {
-        spec.gpu_res |= holes_now(addr);
+    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
+    let holes = holes_now(addr);
+    if holes != 0 {
+        spec.gpu_res |= holes;
+        spec.pt_linear = false;
+        super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     spec
 }
@@ -4915,9 +4918,12 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         spec.lod_lean = false;
     }
     // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table (not with front end 2's mirror without addresses: the translator refuses that).
-    if spec.addresses || !spec.pt_linear {
-        spec.gpu_res |= holes_now(addr);
+    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
+    let holes = holes_now(addr);
+    if holes != 0 {
+        spec.gpu_res |= holes;
+        spec.pt_linear = false;
+        super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     spec
 }
@@ -5376,9 +5382,12 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         }
     }
     // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table (not with front end 2's mirror without addresses: the translator refuses that).
-    if spec.addresses || !spec.pt_linear {
-        spec.gpu_res |= holes_now(addr);
+    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
+    let holes = holes_now(addr);
+    if holes != 0 {
+        spec.gpu_res |= holes;
+        spec.pt_linear = false;
+        super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     spec
 }

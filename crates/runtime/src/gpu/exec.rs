@@ -25927,6 +25927,10 @@ impl Exec {
                                 return Err("GPU V# binding/resource mismatch".into());
                             };
                             let size = v.extent();
+                            // (The CP-write wait over what the guest has mapped of it, R2: a table's
+                            // declared range is gigabytes, its memory megabytes.)
+                            #[cfg(not(gpu_metal))]
+                            let size = super::holes::mapped_extent(v.base, size, maps_generation());
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
