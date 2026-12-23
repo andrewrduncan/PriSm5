@@ -9372,8 +9372,10 @@ pub(crate) struct ClampSeen {
     pub early: bool,
     /// The batch has a prologue to use (not held, not past a growth, not async compute).
     pub prologue_ok: bool,
-    /// Since the batch began, work wrote where the lists cannot see (`batch_blind`).
+    /// Since the batch began, work wrote where the lists cannot see (`Unseen::in_batch`).
     pub blind: bool,
+    /// The same since the last full barrier (`Unseen::since_barrier`).
+    pub blind_since_barrier: bool,
     /// A write the batch's lists hold lies over the arguments.
     pub listed: bool,
     /// A write since the last barrier (or an open CP write) lies over the arguments.
@@ -9383,15 +9385,162 @@ pub(crate) struct ClampSeen {
 /// The prologue runs before everything recorded in the batch so far, so a clamp goes there
 /// only if none of that can write its arguments: no listed write over them, and no write the
 /// lists cannot see (computed addresses, image stores, draws: Linux review of PR #6). Among
-/// the commands it needs a barrier of its own when work since the last barrier may write them,
-/// and after any unseen write it assumes so.
+/// the commands it needs a barrier of its own only when work since the last full barrier may
+/// write them, listed or unseen: that barrier orders everything before it. (Asked of the whole
+/// batch, 835,059 of 845,000 clamps of a race had two barriers, and the card took 24 ms a frame
+/// for 17.)
 pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
-    if s.early && s.prologue_ok && !s.blind && !s.listed && !s.since_barrier {
+    let since_barrier = s.since_barrier || s.blind_since_barrier;
+    if s.early && s.prologue_ok && !s.blind && !s.listed && !since_barrier {
         ClampPlace::Prologue
-    } else if !s.early || s.blind || s.since_barrier {
+    } else if !s.early || since_barrier {
         ClampPlace::AfterBarrier
     } else {
         ClampPlace::InPlace
+    }
+}
+
+/// Work recorded that may write memory the write lists do not hold: a program that computes
+/// addresses or writes through shadows, a dispatch storing to images, a draw (its targets may lie
+/// over other data), commands appended without their writes. Two questions, for a clamp's place:
+/// whether any came since the batch began, and whether any came since the last full barrier.
+/// (`Exec::since_unknown` is not the second: it is kept only for `skip_free` and profiling, and
+/// knows neither draws nor image stores.)
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unseen {
+    in_batch: bool,
+    since_barrier: bool,
+}
+
+/// Nothing is known of what came before a recorder's first barrier: earlier batches, other
+/// recorders' (a parallel run's workers, a held stretch).
+impl Default for Unseen {
+    fn default() -> Self {
+        Unseen { in_batch: false, since_barrier: true }
+    }
+}
+
+impl Unseen {
+    /// A batch begins, on whichever recorder: as a new one, until its first barrier.
+    fn batch_begins(&mut self) {
+        *self = Unseen::default();
+    }
+
+    /// Such work is about to be recorded; barriers may still come before it.
+    fn coming(&mut self) {
+        self.in_batch = true;
+    }
+
+    /// Such work was recorded: after every barrier that comes before it.
+    fn recorded(&mut self) {
+        *self = Unseen { in_batch: true, since_barrier: true };
+    }
+
+    /// A full barrier was recorded.
+    fn barrier(&mut self) {
+        self.since_barrier = false;
+    }
+}
+
+#[cfg(test)]
+mod unseen_tests {
+    use super::*;
+
+    /// Where a clamp goes with these marks, its arguments in no list.
+    fn place(u: Unseen) -> ClampPlace {
+        clamp_place(ClampSeen { early: true, prologue_ok: true, blind: u.in_batch, blind_since_barrier: u.since_barrier, ..Default::default() })
+    }
+
+    /// A batch after its first barrier.
+    fn begun() -> Unseen {
+        let mut u = Unseen::default();
+        u.batch_begins();
+        u.barrier();
+        u
+    }
+
+    /// Unseen work right before the clamp: behind a barrier.
+    #[test]
+    fn right_after_unseen_work() {
+        let mut u = begun();
+        assert_eq!(place(u), ClampPlace::Prologue);
+        u.recorded();
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+    }
+
+    /// A barrier in between orders it: no second one, but the prologue, before all of it, stays
+    /// barred for the rest of the batch.
+    #[test]
+    fn a_barrier_between_is_enough() {
+        let mut u = begun();
+        u.recorded();
+        u.barrier();
+        assert_eq!(place(u), ClampPlace::InPlace);
+        u.barrier();
+        assert_eq!(place(u), ClampPlace::InPlace);
+    }
+
+    /// The work's own barrier, recorded before it, does not order it.
+    #[test]
+    fn its_own_barrier_comes_before_it() {
+        let mut u = begun();
+        u.coming();
+        u.barrier();
+        u.recorded();
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+    }
+
+    /// Work that is unseen itself, reading clamped arguments: its clamp is in place, no writer
+    /// having come before it.
+    #[test]
+    fn its_own_clamp_needs_no_barrier() {
+        let mut u = begun();
+        u.coming();
+        assert_eq!(place(u), ClampPlace::InPlace);
+    }
+
+    /// More unseen work after the barrier (a draw into a new rendering instance, one more command
+    /// of a run): asked again.
+    #[test]
+    fn work_after_the_barrier_counts_again() {
+        let mut u = begun();
+        u.recorded();
+        u.barrier();
+        u.recorded();
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+    }
+
+    /// Every start waits for a barrier of its own: a new recorder (a worker's first chunk, a
+    /// held stretch's), and the next batch of one whose last ended ordered, or not.
+    #[test]
+    fn a_start_is_not_a_barrier() {
+        assert_eq!(place(Unseen::default()), ClampPlace::AfterBarrier);
+        let (ordered, mut open) = (begun(), begun());
+        open.recorded();
+        for mut last in [ordered, open] {
+            last.batch_begins();
+            assert_eq!(place(last), ClampPlace::AfterBarrier);
+            last.barrier();
+            assert_eq!(place(last), ClampPlace::Prologue);
+        }
+    }
+
+    /// A batch whose first barrier may be cut at a seam (marked right after it).
+    #[test]
+    fn a_first_barrier_that_may_be_cut() {
+        let mut u = begun();
+        u.recorded();
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+    }
+
+    /// The clamp's own barriers order what came before it: the next one of a stretch needs none.
+    #[test]
+    fn a_stretch_of_clamps_pays_once() {
+        let mut u = begun();
+        u.recorded();
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+        u.barrier();
+        assert_eq!(place(u), ClampPlace::InPlace);
     }
 }
 
@@ -9400,13 +9549,17 @@ fn clamp_after_unseen_writer() {
     let clean = ClampSeen { early: true, prologue_ok: true, ..Default::default() };
     assert_eq!(clamp_place(clean), ClampPlace::Prologue);
     // An unknown writer earlier in the batch, then an indirect dispatch: the clamp comes after
-    // the writer, behind a barrier.
-    assert_eq!(clamp_place(ClampSeen { blind: true, ..clean }), ClampPlace::AfterBarrier);
+    // the writer, behind a barrier if none came since.
+    assert_eq!(clamp_place(ClampSeen { blind: true, blind_since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
+    assert_eq!(clamp_place(ClampSeen { blind: true, ..clean }), ClampPlace::InPlace);
+    // A listed write since the barrier counts whatever the unseen ones did.
+    assert_eq!(clamp_place(ClampSeen { blind: true, since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
     assert_eq!(clamp_place(ClampSeen { since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
     // Written before the batch's last barrier: in place, that barrier orders it.
     assert_eq!(clamp_place(ClampSeen { listed: true, ..clean }), ClampPlace::InPlace);
     // Metal (no prologue clamps): always behind a barrier.
     assert_eq!(clamp_place(ClampSeen { early: false, ..clean }), ClampPlace::AfterBarrier);
+    assert_eq!(clamp_place(ClampSeen { early: false, blind: true, ..clean }), ClampPlace::AfterBarrier);
 }
 
 /// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
@@ -16161,12 +16314,10 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
-    /// Since the batch began (not reset by barriers): work recorded that may write memory
-    /// `pending` does not list: a program that computes addresses, a dispatch storing to
-    /// images, a draw (its targets may lie over other data), commands appended without their
-    /// writes. An indirect dispatch's size clamp goes into the batch's prologue, before all of
-    /// it, only while this is false (`clamp_indirect`).
-    batch_blind: bool,
+    /// Work that may write memory `pending` and `since_barrier` do not list, in the batch and
+    /// since the last full barrier: where an indirect dispatch's size clamp goes
+    /// (`clamp_indirect`).
+    unseen: Unseen,
     /// `tune skip_free` as it was when the batch began (its lists are whole then): the title's
     /// barrier before a dispatch that touches nothing the work since the last full barrier wrote,
     /// and writes nothing it read (`dispatch_hazard`), is not recorded. It stays wanted: every
@@ -17962,7 +18113,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
-                batch_blind: false,
+                unseen: Unseen::default(),
                 skip_free: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
@@ -18213,7 +18364,7 @@ impl Exec {
         // call, so a try costs nothing while memory is out.)
         self.pre_failed = false;
         self.label_open = false;
-        self.batch_blind = false;
+        self.unseen.batch_begins();
         // Imports looked up from now on belong to this batch (`reap_spans`).
         if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
             self.open_gen.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -18422,7 +18573,7 @@ impl Exec {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
                 // (The barrier may be cut at a seam: what ran before it is not in the lists.)
                 self.since_unknown = true;
-                self.batch_blind = true;
+                self.unseen.recorded();
             }
         }
         self.barrier_wanted = false;
@@ -20792,7 +20943,8 @@ impl Exec {
         let place = clamp_place(ClampSeen {
             early: clamp_early(),
             prologue_ok: !self.held && !self.past_grow && !self.batch_c,
-            blind: self.batch_blind,
+            blind: self.unseen.in_batch,
+            blind_since_barrier: self.unseen.since_barrier,
             listed: self.pending.overlaps_any(&r),
             since_barrier: self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12),
         });
@@ -20808,6 +20960,9 @@ impl Exec {
             record_clamp(cmd, pipe, set, &pc);
             self.dyncache.cs_pipeline = pipe.pipeline;
             global_barrier(cmd);
+            // (Everything recorded so far is ordered by it. The lists keep their ranges until the
+            // executor's own next barrier, as before.)
+            self.unseen.barrier();
         }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
         Ok((dst, slot as u64 * 16))
@@ -24667,6 +24822,7 @@ impl Exec {
         self.since_gds = false;
         self.since_unknown = false;
         self.since_draws = false;
+        self.unseen.barrier();
     }
 
     /// Whether a dispatch binding `bound` (and reading its arguments at
@@ -27639,7 +27795,7 @@ impl Exec {
         }
         let t4 = tsc();
         self.since_unknown = true;
-        self.batch_blind = true;
+        self.unseen.recorded();
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -28602,7 +28758,11 @@ impl Exec {
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
         // images written back.)
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
-        self.batch_blind |= unknown || !bound.stored.is_empty();
+        // (Marked again once it is recorded: its own barriers come before it.)
+        let unseen = unknown || !bound.stored.is_empty();
+        if unseen {
+            self.unseen.coming();
+        }
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
@@ -29096,6 +29256,9 @@ impl Exec {
             self.taa_upscale(&p, &bound);
             #[cfg(unix)]
             self.capture_framegen_inputs(&p);
+        }
+        if unseen {
+            self.unseen.recorded();
         }
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
