@@ -43,8 +43,9 @@ static ALL: parking_lot::Mutex<Option<HashMap<Id, Versions>>> = parking_lot::Mut
 /// Programs that have a next version.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 /// [versions made aside, their ns, preparations that kept the version before meanwhile, versions
-/// made where they were met as a function's code had changed, versions that did not link].
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// made where they were met as a function's code had changed, versions that did not link,
+/// preparations that wanted a version newer than the next one].
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -75,6 +76,9 @@ pub(super) fn version(id: Id, key: u64, main: &Arc<Local<Vec<Inst>>>, parts: &[(
         return None;
     }
     if let Some(next) = &of.next {
+        if next.key != key {
+            STATS[5].fetch_add(1, Relaxed);
+        }
         // (Not while its pipeline compiles; one whose compile failed is met by the dispatch, which
         // reports it.)
         if of.compiling.is_none_or(super::exec::compute_pipe_settled) {
@@ -102,10 +106,11 @@ pub(super) fn version(id: Id, key: u64, main: &Arc<Local<Vec<Inst>>>, parts: &[(
 
 /// Links and analyses the next version of `id` (a thread of its own, below normal priority).
 fn make(id: Id, key: u64, main: &[Inst], parts: &[(i64, Vec<u32>)], hashes: Vec<Part>, analyse: impl FnOnce(&Arc<Vec<Inst>>)) {
+    // (This thread alone, for good: nobody waits for it. `SetThreadPriority` does nothing on Linux.)
+    #[cfg(target_os = "linux")]
     unsafe {
-        use crate::platform::os::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5)
+    };
     let t = std::time::Instant::now();
     let refs: Vec<(i64, &[u32])> = parts.iter().map(|(o, w)| (*o, &w[..])).collect();
     let linked = rdna::pcflow::link(main, &refs).map(Arc::new);
@@ -178,11 +183,11 @@ pub(super) fn runs(key: u64) {
 
 /// Status line, empty without any.
 pub(super) fn line() -> String {
-    let [n, ns, kept, changed, failed] = [0, 1, 2, 3, 4].map(|k| STATS[k].load(Relaxed));
+    let [n, ns, kept, changed, failed, newer] = [0, 1, 2, 3, 4, 5].map(|k| STATS[k].load(Relaxed));
     if n + kept + changed + failed == 0 {
         return String::new();
     }
-    format!("    programs linked again beside the game (`DS_RELINK_ASIDE`): {n} versions in {:.1} s, {kept} preparations kept the version before meanwhile; {changed} made where they were met (a function's code had changed), {failed} did not link\n", ns as f64 / 1e9)
+    format!("    programs linked again beside the game (`DS_RELINK_ASIDE`): {n} versions in {:.1} s, {kept} preparations kept the version before meanwhile, {newer} wanted one newer than the next; {changed} made where they were met (a function's code had changed), {failed} did not link\n", ns as f64 / 1e9)
 }
 
 #[cfg(test)]
