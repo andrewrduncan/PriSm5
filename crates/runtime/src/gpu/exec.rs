@@ -10355,6 +10355,39 @@ mod span_lookup_tests {
         }
     }
 
+    /// A CMASK marked drawn (`Exec::expand_cmasks`) counts as written by the batch: a reader bound
+    /// after it is given no copy of guest memory taken now or at the batch's start, which would
+    /// hold the title's clear codes, and the mark is what the card leaves there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_cmask_marked_drawn_is_not_read_from_a_copy_made_before() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        // (What 3840x2160 takes: 4 bits a 8x8 tile, padded to 512x512 blocks.)
+        let len = 81920u64;
+        let size = len.next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, size, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let meta = crate::mem::MMAP_BASE + 0x7000_0000;
+        MEM.lock().map(meta, size, VmaKind::Direct, prot, phys, 0, "CMASK mark test").unwrap();
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0, len as usize) };
+        let mut exec = super::Exec::new("cmask-mark").unwrap();
+        exec.begin();
+        assert!(exec.pre_copy(meta, len).is_some(), "nothing writes it yet: a batch-start copy serves");
+        super::super::images::with(|im| im.name_test_cmask(meta));
+        exec.expand_cmasks(&[(meta, 3840, 2160)]);
+        assert!(exec.pre_copy(meta, len).is_none(), "a batch-start copy holds the codes from before the mark");
+        assert!(exec.snapshot(meta, 4096, 4096).is_none(), "a copy taken now holds the codes from before the mark");
+        exec.submit_for("CMASK mark test");
+        exec.wait_own();
+        let words = unsafe { std::slice::from_raw_parts(meta as *const u32, len as usize / 4) };
+        assert!(words.iter().all(|&w| w == u32::MAX), "every quad drawn");
+        MEM.lock().unmap_range(meta, meta + size);
+    }
+
     #[test]
     fn a_known_import_is_found_for_any_range_inside_it() {
         let (w, b) = (window_bytes(), hal::Buffer::default());
@@ -21013,14 +21046,20 @@ impl Exec {
             }
             match self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
                 // (A GPU write of this batch like the title's: a read-only binding of the CMASK
-                // recorded after is not copied from guest memory now (`snapshot_as`), when the fill
-                // has not run. Madden 27's tile pass bound its 24 KiB CMASK as such a snapshot,
-                // taken after the title's zeroing ran and before the fill: no quad drawn.)
-                Ok(true) if cfg!(gpu_metal) => {
+                // recorded after is not copied from guest memory now (`snapshot_as`) or at the
+                // batch's start (`pre_copy`), when the fill has not run. A title's tile pass bound
+                // its 24 KiB CMASK as such a snapshot, taken after the title's zeroing ran and
+                // before the fill; without front end 2 another's 80 KiB as a batch-start copy: no
+                // quad drawn, and the interface layer composited through those tiles was gone.)
+                Ok(true) => {
                     self.note_write(meta, len.next_multiple_of(4));
-                    self.barrier_wanted = true;
+                    // (Recorded before the target's first draw after its clear. Vulkan: the wait a
+                    // title puts between its draws and its CMASK's reader, for the bits the colour
+                    // block writes with them, comes after the fill and orders it too.)
+                    if cfg!(gpu_metal) {
+                        self.barrier_wanted = true;
+                    }
                 }
-                Ok(true) => {}
                 Ok(false) => {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 8 {
