@@ -4319,15 +4319,32 @@ const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
 const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
-/// Dual-source blending translated (`MrtSpec::apply_dual_source`): off by default for now,
-/// `DS_DUAL_SOURCE=1` turns it on. With it, Madden 27's volumetric fog pass runs (its pipeline
-/// was refused before) and covers the whole field in flat grey: the translation matches the
-/// program (source 1 = (0, 0, 0, transmittance)), so an input of the fog (its froxel volumes or
-/// the depth it reads) is wrong and is being traced. Until then the passes stay refused, as
-/// before, rather than greying the picture.
+/// Dual-source blending translated (`MrtSpec::apply_dual_source`): the hardware's meaning of a
+/// blend with a SRC1 factor (MRT1 is target 0's second source). On by default on Vulkan, where a
+/// title's haze pass then blends right (its inputs read sane, the scene comes through it); before,
+/// it blended with an undefined value and turned whole frames white. Off by default on Metal,
+/// where the same pass was seen flat grey and isn't checked again yet. `DS_DUAL_SOURCE=0` or `1`
+/// sets it either way. Off, such passes are left out (`exec::draw::source1_untranslated`).
 pub(super) fn dual_source_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_DUAL_SOURCE").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| dual_source_default(std::env::var("DS_DUAL_SOURCE").ok().as_deref(), cfg!(gpu_metal)))
+}
+
+fn dual_source_default(env: Option<&str>, metal: bool) -> bool {
+    match env {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !metal,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dual_source_is_on_by_default_on_vulkan() {
+    assert!(dual_source_default(None, false));
+    assert!(!dual_source_default(None, true));
+    assert!(!dual_source_default(Some("0"), false));
+    assert!(dual_source_default(Some("1"), true));
 }
 
 /// Whether the draw's state lets the depth and stencil tests run before a
@@ -4798,7 +4815,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
     }
     // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
     // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).
-    // (Off unless `DS_DUAL_SOURCE=1` for now: `dual_source_on`.)
+    // (Where `dual_source_on` is: on by default on Vulkan, off on Metal.)
     if dual_source_on() {
         MrtSpec::apply_dual_source(&mut mrt, ctx(CB_BLEND0_CONTROL));
     }

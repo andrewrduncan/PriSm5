@@ -2082,7 +2082,7 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     // (A recipe recorded before dual-source blending was translated, `MrtSpec::apply_dual_source`:
     // its pixel stage writes source 1 to location 1 and its state binds a second target, a
     // pipeline the host refuses. Left out; the draw records the recipe anew.)
-    // (On Vulkan only with `DS_DUAL_SOURCE=1`: without it the draw records the same recipe again,
+    // (Where `dual_source_on` is: off, the draw records the same recipe again,
     // and its pipeline would never be made ahead.)
     if (cfg!(gpu_metal) || super::shaders::dual_source_on())
         && ps_seen.as_ref().is_some_and(|p| !p.mrt[1].source1())
