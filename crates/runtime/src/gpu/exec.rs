@@ -9465,8 +9465,9 @@ pub(crate) mod unseen {
 /// store to it writes what a clamp reads. Not on Vulkan: every image has memory of its own there
 /// (`hal::vulkan`'s images; no buffer lies over it), and what goes back to guest memory goes by
 /// copies: a linear image's after the batch's dispatches (`linear_write_back`, those dispatches
-/// count as `unseen::LINEAR`). A new copy out of an image into guest memory or the mirror has to
-/// put its range on the write lists (`Exec::note_write`) or mark itself here.
+/// count as `unseen::LINEAR`). A copy out of an image into guest memory or the mirror puts its
+/// range on a list the clamps ask (`Exec::note_copied`, or `note_write`): the test
+/// `copies_into_guest_memory_are_listed` holds the recorders there are.
 const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
 
 /// The kinds of unseen work a program is as bound (`unseen` bits; 0: all it writes is on the lists).
@@ -9744,6 +9745,35 @@ mod unseen_tests {
         assert_eq!(at(0x10F8), ClampPlace::AfterBarrier);
         #[cfg(not(gpu_metal))]
         assert_eq!(at(0x1100), ClampPlace::Prologue);
+    }
+
+    /// Each function that records a copy or fill into guest memory lists its range for the clamps,
+    /// and every function that copies an image into a buffer is known here: a new one is to be
+    /// looked at (does its buffer lie over guest memory or the mirror?) and added.
+    #[test]
+    fn copies_into_guest_memory_are_listed() {
+        let source = include_str!("exec.rs");
+        let mut functions: Vec<(&str, String)> = Vec::new();
+        for l in source.lines() {
+            let t = l.trim_start();
+            let head = ["pub(super) fn ", "pub(crate) fn ", "pub fn ", "fn "].iter().find_map(|p| t.strip_prefix(p));
+            if let Some(name) = head.filter(|_| l.len() - t.len() <= 4).and_then(|h| h.split(['(', '<']).next()) {
+                functions.push((name, String::new()));
+            }
+            if let Some(f) = functions.last_mut() {
+                f.1.push_str(l);
+                f.1.push('\n');
+            }
+        }
+        let lists = |b: &str| b.contains("self.note_copied(") || b.contains("self.note_write(");
+        for name in ["homes_evict_all", "evict_watched_homes", "home_write_back", "linear_write_back", "fill_mirror_only", "fill_in_place_parts", "gpu_cp_store", "flush_resident"] {
+            let f = functions.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is gone"));
+            assert!(lists(&f.1), "{name} does not list its range");
+        }
+        // (`tap_cs`: a diagnosis's own buffer; `copy_depth_planes`: a staging buffer of ours.)
+        let copy = concat!(".copy_image_", "to_buffer(");
+        let from_images: Vec<&str> = functions.iter().filter(|f| f.1.contains(copy)).map(|f| f.0).collect();
+        assert_eq!(from_images, ["tap_cs", "linear_write_back", "copy_depth_planes"]);
     }
 
     /// A clamp is freed only when every kind its batch had is.
@@ -16345,6 +16375,11 @@ pub struct Exec {
     /// What the batch being recorded wrote by GPU-performed CP writes and
     /// the title's GPU timestamps (`only_effect_writes`).
     effect_writes: super::ranges::Ranges,
+    /// Guest ranges the batch being recorded wrote by copies and fills of our own (homes, shadows
+    /// and linear images copied back, fills in place): their data may be an earlier batch's, so
+    /// `pending` need not hold them. Asked by `clamp_indirect` alone, whose prologue runs before
+    /// them. Every new recorder of such a copy puts its range here (`note_copied`).
+    copied: super::ranges::Ranges,
     /// The open batch's command buffers are claimed (`vk::defer`): its
     /// commands go to lists the submission thread replays into them just
     /// before submitting it (`tune record_defer`).
@@ -18254,6 +18289,7 @@ impl Exec {
                 run_writes: Vec::new(),
                 hs_seg: 0,
                 effect_writes: Default::default(),
+                copied: Default::default(),
                 batch_lists: false,
                 held: false,
                 past: false,
@@ -18823,6 +18859,7 @@ impl Exec {
         self.slots[self.cur].pool_at = 0;
         self.ops = [0; OPS];
         self.effect_writes = Default::default();
+        self.copied = Default::default();
         self.eop_unordered = false;
         note_seg_use(self.deferred, self.compute_cp, self.shadow_used, 0);
         self.shadow_used = 0;
@@ -19549,6 +19586,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
+            self.note_copied(a, n);
         }
         self.barrier();
         self.barrier_wanted = false;
@@ -19666,6 +19704,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
+            self.note_copied(a, n);
         }
         self.barrier();
         super::homes::WRITE_BACKS.fetch_add(1, Ordering::Relaxed);
@@ -19730,6 +19769,7 @@ impl Exec {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(a - res::MIRROR_BASE)]);
                 }
             }
+            self.note_copied(a, ls.bytes);
             super::precache::invalidate_gpu(a, ls.bytes);
             LINEAR_WRITE_BACKS[0].fetch_add(1, Ordering::Relaxed);
             LINEAR_WRITE_BACKS[1].fetch_add(ls.bytes, Ordering::Relaxed);
@@ -21163,7 +21203,7 @@ impl Exec {
             prologue_ok: !self.held && !self.past_grow && !self.batch_c,
             blind: self.unseen.in_batch,
             blind_since_barrier: self.unseen.since_barrier,
-            listed: self.pending.overlaps_any(&r),
+            listed: self.pending.overlaps_any(&r) || self.copied.overlaps_any(&r),
             since_barrier: self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12),
         };
         let place = clamp_place(seen);
@@ -21630,7 +21670,8 @@ impl Exec {
                     self.note_write(meta, len.next_multiple_of(4));
                     self.barrier_wanted = true;
                 }
-                Ok(true) => {}
+                // (No barrier behind it: a clamp of arguments there records one.)
+                Ok(true) => self.note_since(meta, len.next_multiple_of(4)),
                 Ok(false) => {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -21696,6 +21737,7 @@ impl Exec {
         }
         hal::Cmd::raw(cmd).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
         super::fe2::gpu_wrote(base & !4095, (base + len).next_multiple_of(4096));
+        self.note_copied(base, len);
         if audit_ms() != 0 {
             note_mirror_only(base, len);
         }
@@ -21836,6 +21878,7 @@ impl Exec {
         self.ops[OP_FILLS] += 1;
         self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
+        self.note_copied(base, len);
         if !lazy_barriers() {
             self.barrier();
         }
@@ -24693,6 +24736,9 @@ impl Exec {
         // Later work reads guest memory after the write-back (counted
         // before that barrier: `seg_stamps` names the segment by it).
         self.ops[OP_MERGES] += flush.len() as u64;
+        for sh in &flush {
+            self.note_copied(sh.guest, sh.range);
+        }
         self.barrier();
         self.barrier_wanted = false;
         self.dispatched = false;
@@ -25119,6 +25165,11 @@ impl Exec {
             }
         }
         self.since_gds |= bound.gds;
+    }
+
+    /// A copy or fill of our own into guest [a, a + n) was recorded (`copied`).
+    fn note_copied(&mut self, a: u64, n: u64) {
+        self.copied.insert(a, n);
     }
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
