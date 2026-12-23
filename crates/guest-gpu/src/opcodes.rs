@@ -10,6 +10,8 @@ pub mod op {
     pub const DISPATCH_DIRECT: u32 = 0x15;
     pub const DISPATCH_INDIRECT: u32 = 0x16;
     pub const SET_PREDICATION: u32 = 0x20;
+    pub const ATOMIC_GDS: u32 = 0x1D;
+    pub const ATOMIC_MEM: u32 = 0x1E;
     pub const COND_EXEC: u32 = 0x22;
     pub const DRAW_INDIRECT: u32 = 0x24;
     pub const DRAW_INDEX_INDIRECT: u32 = 0x25;
@@ -24,6 +26,7 @@ pub mod op {
     pub const DRAW_INDEX_OFFSET_2: u32 = 0x35;
     pub const WRITE_DATA: u32 = 0x37;
     pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
+    pub const MEM_SEMAPHORE: u32 = 0x39;
     pub const WAIT_REG_MEM: u32 = 0x3C;
     pub const INDIRECT_BUFFER: u32 = 0x3F;
     pub const COPY_DATA: u32 = 0x40;
@@ -34,6 +37,7 @@ pub mod op {
     pub const DMA_DATA: u32 = 0x50;
     pub const ACQUIRE_MEM: u32 = 0x58;
     pub const REWIND: u32 = 0x59;
+    pub const PRIME_UTCL2: u32 = 0x5D;
     pub const LOAD_UCONFIG_REG: u32 = 0x5E;
     pub const LOAD_SH_REG: u32 = 0x5F;
     pub const LOAD_CONTEXT_REG: u32 = 0x61;
@@ -70,4 +74,5 @@ pub mod pop {
     pub const LOD_STATS: u32 = 10; // buffer lo, hi, size, flags
     pub const ACB_RESET: u32 = 11; // op
     pub const CONTEXT_STATE: u32 = 12; // operation
+    pub const WORKLOAD_INACTIVE: u32 = 13; // stream, then five zero words
 }
