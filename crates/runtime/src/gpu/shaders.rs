@@ -6718,6 +6718,32 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
     assert_eq!(grown_records(4 << 20, (64 << 20) + 1, 0), 4 << 20);
 }
 
+/// The programs [`refused`], by stage and address, with how often each was asked for: their draws and
+/// dispatches do not run. (Named once in the log and in no count, two half-screen ray passes of
+/// Spider-Man 2 went missing from every frame unnoticed, 2026-12-23.)
+static REFUSED: Mutex<Option<HashMap<(Stage, u64), u64>>> = Mutex::new(None);
+
+/// Status line of [`REFUSED`], empty without any.
+pub fn refused_line() -> String {
+    REFUSED.lock().as_ref().map_or_else(String::new, refused_text)
+}
+
+fn refused_text(all: &HashMap<(Stage, u64), u64>) -> String {
+    let mut most: Vec<_> = all.iter().map(|(&(stage, addr), &n)| (n, addr, stage)).collect();
+    most.sort_by_key(|&(n, addr, _)| (std::cmp::Reverse(n), addr));
+    let named: Vec<String> = most.iter().take(8).map(|(n, addr, stage)| format!("{stage:?} {addr:#x} {n}x")).collect();
+    format!("    programs refused, their draws and dispatches missing: {}, asked for {} times; the most: {}\n", all.len(), all.values().sum::<u64>(), named.join(", "))
+}
+
+#[test]
+fn the_refused_programs_are_named_by_how_often() {
+    let mut all = HashMap::new();
+    all.insert((Stage::Compute, 0x100), 2);
+    all.insert((Stage::Compute, 0x200), 5);
+    let line = refused_text(&all);
+    assert!(line.contains("missing: 2, asked for 7 times; the most: Compute 0x200 5x, Compute 0x100 2x"), "{line}");
+}
+
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
 /// write through a V# that is only known when the program runs (`Resource::runtime`) by a
 /// program that also uses atomics and can loop.
@@ -8718,6 +8744,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
     }
     if let Some(why) = refused(&plan) {
+        *REFUSED.lock().get_or_insert_with(HashMap::new).entry((spec.stage, addr)).or_insert(0) += 1;
         // (The refused program saved once, as `capture::save_program` allows: development
         // checkouts or DS_CAPTURE_CODE=1.)
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
