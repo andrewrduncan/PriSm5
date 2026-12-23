@@ -2394,7 +2394,13 @@ fn make_mirror() -> Result<Mirror, String> {
     if !c.sparse_buffers {
         return Err("sparse buffers not enabled".into());
     }
-    let size = MIRROR_END - MIRROR_BASE;
+    // (Programs were handed a base without a mirror behind it: too late for one.)
+    if super::block::settled() {
+        return Err("the zero page and the page table were made before the mirror".into());
+    }
+    let span = MIRROR_END - MIRROR_BASE;
+    // (Behind the mirror the zero page and the page table, reached from its address: `block`.)
+    let size = super::block::BYTES;
     // (The device's own limit for all its sparse resources together, asked before the call: the
     // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
     let together = size + MARK_BYTES * (1 + c.compute.is_some() as u64);
@@ -2419,12 +2425,12 @@ fn make_mirror() -> Result<Mirror, String> {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err("no device-local memory type for the mirror".into());
     };
-    let pages = (size / req.alignment) as usize;
+    let pages = (span / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
     crate::info!(
-        "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
+        "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB and the zero page and page table behind it, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
         size >> 30,
         req.alignment >> 10,
         req.memory_type_bits,
@@ -2432,12 +2438,36 @@ fn make_mirror() -> Result<Mirror, String> {
     );
     let words = pages.div_ceil(64);
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
-    super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, size, None);
-    Ok(Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+    super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, span, None);
+    let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() };
+    if let Err(e) = back_tail(&m, va) {
+        unsafe { c.device.destroy_buffer(buf, None) };
+        return Err(e);
+    }
+    Ok(m)
 }
 
-/// The mirror as a Metal placement-sparse buffer (pages of `SPARSE_PAGE`), its pages mapped to
-/// placement heaps of BLOCK bytes (`alloc_block_now`).
+/// Binds the zero page and the page table behind the mirror (`block`), from one allocation of their
+/// own and for good. The table is bound as one piece whose device address and place in memory agree
+/// within 2 MiB, so that the card can map it by large pages as it does an ordinary buffer's: every
+/// lookup reads it. `va`: the mirror's device address.
+#[cfg(gpu_vulkan)]
+fn back_tail(m: &Mirror, va: u64) -> Result<(), String> {
+    use super::block;
+    let c = ctx();
+    let t = block::tail_binds(va, m.page);
+    let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(t.bytes).memory_type_index(m.mem_type);
+    let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
+    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
+        c.note_alloc_fail(m.mem_type, t.bytes);
+        format!("vkAllocateMemory (page table, {} MiB): {e}", t.bytes >> 20)
+    })?;
+    super::vk::track_mem(mem, Some("the page table"), std::panic::Location::caller(), t.bytes, c.is_local(m.mem_type));
+    let binds = t.binds.map(|(at, off, n)| vk::SparseMemoryBind::default().resource_offset(at).size(n).memory(mem).memory_offset(off));
+    bind_pages_now(m, &binds, &[], " (page table)").inspect_err(|_| free_block_now(mem))
+}
+
 #[cfg(gpu_metal)]
 fn make_mirror() -> Result<Mirror, String> {
     let size = MIRROR_END - MIRROR_BASE;

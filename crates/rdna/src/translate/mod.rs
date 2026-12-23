@@ -794,6 +794,13 @@ pub const PT_DIR_SHIFT: u32 = 21;
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
 pub const PT_SPACE: u64 = 1 << 43;
 
+/// Where the zero page and the guest page table lie from the mirror's first byte on
+/// (`gpu::block`): one reservation holds all three, so its address alone reaches them. The mirror
+/// is guest [PT_BASE, PT_END) at guest offsets; the zero page lies right behind it, the table 2 MiB
+/// on (at the same place within a large page as the zero page).
+pub const BLOCK_ZERO: u64 = PT_END - PT_BASE;
+pub const BLOCK_TABLE: u64 = BLOCK_ZERO + (2 << 20);
+
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
 pub const SGPR_UBO_MAX_DWORDS: u32 = 4096;

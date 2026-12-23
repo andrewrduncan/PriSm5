@@ -2420,7 +2420,15 @@ fn fixed() -> &'static Fixed {
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _, _) = hal::device_buffer_addressed(ZERO_PAGE_BYTES, usage).expect("zero page");
+        // (On Vulkan behind the mirror, reached from the same address: `block`.)
+        #[cfg(gpu_vulkan)]
+        let behind = super::block::tail().ok().map(|t| (t.buf, t.at, super::block::base().wrapping_add(rdna::translate::BLOCK_ZERO)));
+        #[cfg(not(gpu_vulkan))]
+        let behind = None;
+        let (zero, zero_at, zero_va) = behind.unwrap_or_else(|| {
+            let (b, _, va) = hal::device_buffer_addressed(ZERO_PAGE_BYTES, usage).expect("zero page");
+            (b, 0, va)
+        });
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
@@ -2440,7 +2448,7 @@ fn fixed() -> &'static Fixed {
             let fence = hal::create_fence(false).expect("fence");
             hal::begin(cmd, true).ok();
             hal::Cmd::raw(cmd).fill_buffer(dummy, 0, hal::WHOLE_SIZE, 0);
-            hal::Cmd::raw(cmd).fill_buffer(zero, 0, hal::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(zero, zero_at, ZERO_PAGE_BYTES, 0);
             // Every bank: no mip sampled (15), count 0.
             hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
@@ -2451,7 +2459,6 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        let zero_va = hal::buffer_address(zero);
         // (Two starts' logs say whether the driver gave the same address, issue #7.)
         crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
         Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
@@ -3606,7 +3613,7 @@ pub fn pt_audit() -> String {
 
 /// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
 fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
-    let Some(tbuf) = super::pagetable::buffer() else { return "no guest page table".into() };
+    let Some((tbuf, table_at)) = super::pagetable::buffer() else { return "no guest page table".into() };
     let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
     let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
@@ -3627,7 +3634,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             wins.push((va, va + (s.end - s.start), s.start, s.valid));
         }
     }
-    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]));
+    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[hal::BufferCopy { src_offset: table_at, dst_offset: 0, size: bytes }]));
     let out = match r {
         Err(e) => format!("readback failed: {e}"),
         Ok(()) => {

@@ -6345,7 +6345,7 @@ fn protection_test() -> String {
 fn self_test() -> Result<String, String> {
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     let marks = super::resident::marks().ok_or("no written-bit map")?;
-    let table = super::pagetable::buffer().ok_or("no page table")?;
+    let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
     let guest = MIRROR_END - PAGE;
     let page = (guest - MIRROR_BASE) / PAGE;
     let pattern: Vec<u8> = (0..1024u32).flat_map(|i| (0x5000_0000 + i).to_le_bytes()).collect();
@@ -6374,7 +6374,7 @@ fn self_test() -> Result<String, String> {
         let before = counters();
         let (rb, rbm, rbp) = hal::host_buffer(256, hal::BufUsage::TRANSFER_DST)?;
         let r = super::resident::one_off_now(|cmd| unsafe {
-            hal::Cmd::raw(cmd).update_buffer(table, page * 8, &hva.to_le_bytes());
+            hal::Cmd::raw(cmd).update_buffer(table, table_at + page * 8, &hva.to_le_bytes());
             hal::Cmd::raw(cmd).update_buffer(marks, page * 128, &mask_bytes);
             hal::Cmd::raw(cmd).update_buffer(marks, pbit_at, &pbit);
             hal::Cmd::raw(cmd).update_buffer(marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &list);
@@ -6386,7 +6386,7 @@ fn self_test() -> Result<String, String> {
             }
             // What the kernel left in the map, then the table entry cleared.
             hal::Cmd::raw(cmd).copy_buffer(marks, rb, &[hal::BufferCopy { src_offset: page * 128, dst_offset: 0, size: 128 }, hal::BufferCopy { src_offset: pbit_at, dst_offset: 128, size: 4 }, hal::BufferCopy { src_offset: rdna::kernels::MARK_LIST_AT as u64 * 4, dst_offset: 132, size: 4 }]);
-            hal::Cmd::raw(cmd).update_buffer(table, page * 8, &0u64.to_le_bytes());
+            hal::Cmd::raw(cmd).update_buffer(table, table_at + page * 8, &0u64.to_le_bytes());
         });
         let after = counters();
         let left: Vec<u32> = (0..35).map(|k| unsafe { std::ptr::read_volatile((rbp as *const u32).add(k)) }).collect();
@@ -6440,7 +6440,7 @@ fn scatter_bench() -> Result<String, String> {
         }
     };
     let marks = super::resident::marks().ok_or("no written-bit map")?;
-    let table = super::pagetable::buffer().ok_or("no page table")?;
+    let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
     let guest = MIRROR_END - bench_pages * PAGE;
     let p0 = (guest - MIRROR_BASE) / PAGE;
     if p0 % 32 != 0 {
@@ -6506,7 +6506,7 @@ fn scatter_bench() -> Result<String, String> {
                 let bytes = bench_pages * PAGE;
                 super::resident::one_off_now(|cmd| {
                     hal::Cmd::raw(cmd).reset_queries(qp, 0, n);
-                    update(cmd, table, p0 * 8, &entries);
+                    update(cmd, table, table_at + p0 * 8, &entries);
                     for r in 0..BENCH_REPS as u32 {
                         update(cmd, marks, p0 * 128, &masks);
                         update(cmd, marks, bits_at, &touched);
@@ -6593,7 +6593,7 @@ fn scatter_bench() -> Result<String, String> {
         let zeros_m = vec![0u8; (bench_pages * 128) as usize];
         let zeros_b = vec![0u8; (bench_pages / 32 * 4) as usize];
         let cleared = super::resident::one_off_now(|cmd| {
-            update(cmd, table, p0 * 8, &zeros_t);
+            update(cmd, table, table_at + p0 * 8, &zeros_t);
             update(cmd, marks, p0 * 128, &zeros_m);
             update(cmd, marks, bits_at, &zeros_b);
             hal::Cmd::raw(cmd).update_buffer(marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &[0u8; 4]);
