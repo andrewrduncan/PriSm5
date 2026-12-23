@@ -416,10 +416,14 @@ fn build_upload_unmarked() -> Result<Vec<u32>, rspirv::dr::Error> {
     let wid_v = global(&mut b, p_in, StorageClass::Input);
     b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let p_wg = b.type_pointer(None, StorageClass::Workgroup, u32t);
+    let kept_v = global(&mut b, p_wg, StorageClass::Workgroup);
     let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
     let (c0, c1, c4, c31) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 4), c(&mut b, 31));
     let c_scope = c(&mut b, spirv::Scope::Device as u32);
     let c_sem = c(&mut b, 0);
+    let c_wscope = c(&mut b, spirv::Scope::Workgroup as u32);
+    let c_wsem = c(&mut b, (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
     let c32_64 = b.constant_bit64(u64t, 32);
     let c5_64 = b.constant_bit64(u64t, 5);
     let c2_64 = b.constant_bit64(u64t, 2);
@@ -450,6 +454,10 @@ fn build_upload_unmarked() -> Result<Vec<u32>, rspirv::dr::Error> {
     let m1 = addr(&mut b, pcw[6], pcw[7])?;
     let (ent_at, wg_base) = (pcw[8], pcw[9]);
     let g = b.i_add(u32t, None, g0, wg_base)?;
+    // The workgroup's kept dwords, added to the entry's count once (not one
+    // atomic per dword into host memory).
+    b.atomic_store(kept_v, c_wscope, c_sem, c0)?;
+    b.control_barrier(c_wscope, c_wscope, c_wsem)?;
     // A pointer to dword `i` (u32) of the table.
     let tptr = |b: &mut Builder, i: Word| -> Result<Word, rspirv::dr::Error> {
         let i4 = b.u_convert(u64t, None, i)?;
@@ -514,14 +522,26 @@ fn build_upload_unmarked() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
     b.branch(l_join)?;
     b.begin_block(Some(l_keep))?;
-    let c6 = c(&mut b, 6);
-    let ki = b.i_add(u32t, None, eb, c6)?;
-    let kp = tptr(&mut b, ki)?;
-    b.atomic_i_add(u32t, None, kp, c_scope, c_sem, c1)?;
+    b.atomic_i_add(u32t, None, kept_v, c_wscope, c_sem, c1)?;
     b.branch(l_join)?;
     b.begin_block(Some(l_join))?;
     b.branch(l_end)?;
     b.begin_block(Some(l_end))?;
+    b.control_barrier(c_wscope, c_wscope, c_wsem)?;
+    let kept = b.atomic_load(u32t, None, kept_v, c_wscope, c_sem)?;
+    let some = b.i_not_equal(bool_, None, kept, c0)?;
+    let lead = b.i_equal(bool_, None, lx, c0)?;
+    let add = b.logical_and(bool_, None, some, lead)?;
+    let (l_add, l_done) = (b.id(), b.id());
+    b.selection_merge(l_done, SelectionControl::NONE)?;
+    b.branch_conditional(add, l_add, l_done, [])?;
+    b.begin_block(Some(l_add))?;
+    let c6 = c(&mut b, 6);
+    let ki = b.i_add(u32t, None, eb, c6)?;
+    let kp = tptr(&mut b, ki)?;
+    b.atomic_i_add(u32t, None, kp, c_scope, c_sem, kept)?;
+    b.branch(l_done)?;
+    b.begin_block(Some(l_done))?;
     b.ret()?;
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);

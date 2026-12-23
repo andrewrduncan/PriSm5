@@ -9714,23 +9714,29 @@ const U_KEPT: usize = 3;
 const U_PLAIN: usize = 4;
 const U_KEPT_COPIES: usize = 5;
 
-/// A batch's table for `upload_unmarked`: its entries' guest addresses and dwords.
-struct UpTable {
+/// A host buffer for `upload_unmarked`'s tables, kept by a slot for its next batches.
+struct UpBuf {
     buf: hal::Buffer,
     mem: hal::Memory,
-    ptr: *const u32,
+    ptr: *mut u8,
+    words: u64,
+    addr: u64,
+}
+
+/// A batch's table for `upload_unmarked`: its entries' guest addresses and dwords.
+struct UpTable {
+    buf: UpBuf,
     ent_at: usize,
     entries: Vec<(u64, u64)>,
 }
 
 impl UpTable {
     /// The batch is done: the dwords each copy kept counted (and the first ones logged, with the
-    /// batch's name: where the rule acts), the table freed.
-    fn settle(self, name: &str) {
+    /// batch's name: where the rule acts). Its buffer is free for the next table.
+    fn settle(self, name: &str) -> UpBuf {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         for (k, &(a, n)) in self.entries.iter().enumerate() {
-            // SAFETY: the table outlives its batch, which the slot's reuse waited for.
-            let kept = unsafe { std::ptr::read_volatile(self.ptr.add(self.ent_at + k * rdna::kernels::UPLOAD_ENTRY_DWORDS as usize + 6)) } as u64;
+            let kept = self.kept(k);
             if kept == 0 {
                 continue;
             }
@@ -9740,14 +9746,55 @@ impl UpTable {
                 crate::info!("gpu[{name}]: an upload into the mirror kept {kept} of {n} dwords the card wrote and had not stored back ({a:#x}+{:#x}, flip {})", 4 * n, super::FRAMES.load(Ordering::Relaxed));
             }
         }
-        hal::free_buffer(self.buf, self.mem);
+        self.buf
+    }
+
+    /// The dwords entry `k`'s copy kept.
+    fn kept(&self, k: usize) -> u64 {
+        // SAFETY: the table outlives its batch, which the slot's reuse (or the test) waited for.
+        unsafe { std::ptr::read_volatile((self.buf.ptr as *const u32).add(self.ent_at + k * rdna::kernels::UPLOAD_ENTRY_DWORDS as usize + 6)) as u64 }
     }
 }
 
+/// Takes out of `copies` those into the mirror `mbuf` that `upload_unmarked` can do (a source
+/// with a device address by `addr`, whole dwords): their entries (source address, first mirror
+/// dword, dwords) and the copies. The rest stay; those into the mirror that stay are counted.
+fn take_mirror_copies(
+    copies: &mut Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
+    mbuf: hal::Buffer,
+    addr: impl Fn(hal::Buffer) -> u64,
+) -> (Vec<(u64, u64, u64)>, Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>) {
+    let mut entries = Vec::new();
+    let mut done = Vec::new();
+    let mut addrs: Vec<(hal::Buffer, u64)> = Vec::new();
+    copies.retain(|&(src, dst, r)| {
+        if dst != mbuf {
+            return true;
+        }
+        let sa = match addrs.iter().find(|x| x.0 == src) {
+            Some(x) => x.1,
+            None => {
+                let a = addr(src);
+                addrs.push((src, a));
+                a
+            }
+        };
+        if sa == 0 || r.size == 0 || (r.size | r.src_offset | r.dst_offset) % 4 != 0 {
+            UNMARKED[U_PLAIN].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        entries.push((sa + r.src_offset, r.dst_offset / 4, r.size / 4));
+        done.push((src, dst, r));
+        false
+    });
+    (entries, done)
+}
+
 /// Records `upload_unmarked` for `entries` (source address, first mirror dword, dwords) into the
-/// mirror at `maddr`, with the written-bit maps at `m0` and `m1`: its table, which must live until
-/// the work is done (then `UpTable::settle`). None if no table could be made.
-fn record_upload_unmarked(cmd: hal::CmdBuffer, entries: &[(u64, u64, u64)], maddr: u64, m0: u64, m1: u64) -> Option<UpTable> {
+/// mirror at `maddr`, with the written-bit maps at `m0` and `m1`: its table (in a buffer of `pool`
+/// when one is large enough), which must live until the work is done (then `UpTable::settle`).
+/// None if no table could be made.
+fn record_upload_unmarked(cmd: hal::CmdBuffer, entries: &[(u64, u64, u64)], maddr: u64, m0: u64, m1: u64, pool: &mut Vec<UpBuf>) -> Option<UpTable> {
     use super::resident as res;
     let pipe = upload_pipe().ok()?;
     let ls = rdna::kernels::UPLOAD_LOCAL_SIZE as u64;
@@ -9755,13 +9802,26 @@ fn record_upload_unmarked(cmd: hal::CmdBuffer, entries: &[(u64, u64, u64)], madd
     let total: u64 = wgs.iter().sum();
     let ent_at = total;
     let words = total + entries.len() as u64 * rdna::kernels::UPLOAD_ENTRY_DWORDS as u64;
-    let (tbuf, tmem, tptr) = hal::host_buffer(4 * words, hal::BufUsage::STORAGE).ok()?;
-    let taddr = hal::buffer_address(tbuf);
-    if taddr == 0 {
-        hal::free_buffer(tbuf, tmem);
-        return None;
-    }
-    // SAFETY: a fresh host buffer of `words` dwords, the GPU's only once `cmd` is pushed.
+    let ub = match pool.iter().position(|b| b.words >= words) {
+        Some(i) => pool.swap_remove(i),
+        None => {
+            // (The smallest goes: a larger one takes its place.)
+            if let Some(i) = (0..pool.len()).min_by_key(|&i| pool[i].words) {
+                let b = pool.swap_remove(i);
+                hal::free_buffer(b.buf, b.mem);
+            }
+            let w = words.next_power_of_two().max(1024);
+            let (buf, mem, ptr) = hal::host_buffer(4 * w, hal::BufUsage::STORAGE).ok()?;
+            let addr = hal::buffer_address(buf);
+            if addr == 0 {
+                hal::free_buffer(buf, mem);
+                return None;
+            }
+            UpBuf { buf, mem, ptr, words: w, addr }
+        }
+    };
+    let (taddr, tptr) = (ub.addr, ub.ptr);
+    // SAFETY: a host buffer of at least `words` dwords, no batch's until `cmd` is pushed.
     let t = unsafe { std::slice::from_raw_parts_mut(tptr as *mut u32, words as usize) };
     let mut wg = 0u64;
     for (k, (&(sa, first, n), &w)) in entries.iter().zip(&wgs).enumerate() {
@@ -9783,7 +9843,7 @@ fn record_upload_unmarked(cmd: hal::CmdBuffer, entries: &[(u64, u64, u64)], madd
         UNMARKED[U_DISPATCHES].fetch_add(1, Ordering::Relaxed);
         base += n;
     }
-    Some(UpTable { buf: tbuf, mem: tmem, ptr: tptr as *const u32, ent_at: ent_at as usize, entries: entries.iter().map(|e| (res::MIRROR_BASE + 4 * e.1, e.2)).collect() })
+    Some(UpTable { ent_at: ent_at as usize, entries: entries.iter().map(|e| (res::MIRROR_BASE + 4 * e.1, e.2)).collect(), buf: ub })
 }
 
 /// The status line of `UNMARKED`.
@@ -12966,6 +13026,8 @@ struct Slot {
     /// The tables of the batch's uploads into the mirror that keep the card's unstored dwords
     /// (`Exec::record_unmarked`): read back and freed when the slot is reused.
     up_tables: Vec<UpTable>,
+    /// Those tables' buffers once read, for the slot's next batches (no allocation per batch).
+    up_free: Vec<UpBuf>,
     /// Mirror mode's write-backs: the gather kernel's outputs (host memory;
     /// records with the dwords, records of masks) and their sizes (grown
     /// when a batch needs more).
@@ -13402,6 +13464,7 @@ impl Slot {
                 stage: None,
                 stage_extra: Vec::new(),
                 up_tables: Vec::new(),
+                up_free: Vec::new(),
                 mm_out: [(hal::Buffer::default(), hal::Memory::default(), std::ptr::null_mut(), 0); 2],
                 xpre,
                 homes: Vec::new(),
@@ -18915,7 +18978,8 @@ impl Exec {
                 hal::free_buffer(b, m);
             }
             for t in std::mem::take(&mut self.slots[self.cur].up_tables) {
-                t.settle(&self.name);
+                let b = t.settle(&self.name);
+                self.slots[self.cur].up_free.push(b);
             }
         }
         self.extra_used = 0;
@@ -21435,11 +21499,13 @@ impl Exec {
     /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
     /// into the batch's staging and records their copies into the mirror.
     /// The prologue's copies into the mirror, recorded so that none replaces a dword the card
-    /// wrote and has not stored back yet (`rdna::kernels::upload_unmarked`): a copy of guest
-    /// memory is only right once the card's words in it reached guest memory, which queue order
-    /// promised only on one queue with its write-back already run (DeS's lists lost whole pages
-    /// when an upload came between a store and its write-back, 2026-12-23). The other copies stay
-    /// in `pre_copies`; copies whose source has no device address, too (counted).
+    /// wrote and has not stored back yet (`rdna::kernels::upload_unmarked`: one whose written bit
+    /// is set in either map). A copy of guest memory is right there only once the card's words
+    /// reached guest memory, which queue order alone does not promise: a write-back can be left
+    /// to a later batch. The order it changes: a CPU write to a dword after the card's unstored
+    /// write to it now loses to the card's (the write-back would have stored the card's over it
+    /// all the same). Not covered: card-written dwords without a written bit (their page is not
+    /// told apart here). The other copies stay in `pre_copies`, those into the mirror counted.
     fn record_unmarked(&mut self, cmd: hal::CmdBuffer) {
         use super::resident as res;
         if !upload_unmarked_on() || self.pre_copies.is_empty() {
@@ -21455,33 +21521,11 @@ impl Exec {
             return;
         }
         let (m0, m1) = (maps[0], *maps.last().expect("a map"));
-        let mut entries: Vec<(u64, u64, u64)> = Vec::new();
-        let mut done: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)> = Vec::new();
-        let mut addrs: Vec<(hal::Buffer, u64)> = Vec::new();
-        self.pre_copies.retain(|&(src, dst, r)| {
-            if dst != mbuf {
-                return true;
-            }
-            let sa = match addrs.iter().find(|x| x.0 == src) {
-                Some(x) => x.1,
-                None => {
-                    let a = hal::buffer_address(src);
-                    addrs.push((src, a));
-                    a
-                }
-            };
-            if sa == 0 || r.size % 4 != 0 || r.src_offset % 4 != 0 || r.dst_offset % 4 != 0 || r.size == 0 {
-                UNMARKED[U_PLAIN].fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            entries.push((sa + r.src_offset, r.dst_offset / 4, r.size / 4));
-            done.push((src, dst, r));
-            false
-        });
+        let (entries, done) = take_mirror_copies(&mut self.pre_copies, mbuf, hal::buffer_address);
         if entries.is_empty() {
             return;
         }
-        let Some(table) = record_upload_unmarked(cmd, &entries, maddr, m0, m1) else {
+        let Some(table) = record_upload_unmarked(cmd, &entries, maddr, m0, m1, &mut self.slots[self.cur].up_free) else {
             UNMARKED[U_PLAIN].fetch_add(done.len() as u64, Ordering::Relaxed);
             self.pre_copies.extend(done);
             return;
@@ -30501,58 +30545,80 @@ mod block_copy_line_tests {
 #[cfg(test)]
 mod unmarked_tests {
     use super::*;
+    use hal::AsRaw;
 
-    /// The race made certain: page B holds dwords the card wrote and has not stored back (its
-    /// marks set); an upload of guest memory over A and B comes. B's words must survive and A
-    /// and B's other dwords take the guest's. A plain copy, recorded beside it, shows the order
-    /// alone loses them.
+    /// Only copies into the mirror are taken, and of them only those the kernel can do.
+    #[test]
+    fn only_whole_dword_copies_into_the_mirror_are_taken() {
+        let (m, x, y, z): (hal::Buffer, hal::Buffer, hal::Buffer, hal::Buffer) = (AsRaw::from_raw(1), AsRaw::from_raw(2), AsRaw::from_raw(3), AsRaw::from_raw(4));
+        let bc = |s: u64, d: u64, n: u64| hal::BufferCopy { src_offset: s, dst_offset: d, size: n };
+        let mut copies = vec![(x, m, bc(16, 0x2010, 0x1000)), (x, y, bc(0, 0, 64)), (z, m, bc(0, 0, 64)), (y, m, bc(2, 0, 64)), (y, m, bc(8, 0x40, 0x20))];
+        let (e, done) = take_mirror_copies(&mut copies, m, |b| if b == z { 0 } else { 0x1_0000_0000 * AsRaw::as_raw(b) });
+        assert_eq!(e, vec![(0x2_0000_0010, 0x804, 0x400), (0x3_0000_0008, 0x10, 8)]);
+        assert_eq!(done.len(), 2);
+        assert_eq!(copies.iter().map(|c| c.0).collect::<Vec<_>>(), vec![x, z, y], "the copy elsewhere, the one without an address and the one off a dword stay");
+    }
+
+    /// The race made certain: page B holds dwords the card wrote and has not stored back (their
+    /// marks set, in either map); an upload of guest memory starting inside page A and running
+    /// over B comes. B's words must survive and the rest take the guest's. A plain copy of the
+    /// same order shows the order alone loses them.
     #[test]
     #[ignore = "needs the card; run alone under gpu.lock"]
     fn an_upload_keeps_the_dwords_the_card_has_not_stored() {
         crate::gpu::vk::init().unwrap();
         const DW: usize = 2048;
-        const CARD: usize = 935;
+        const FROM: usize = 300;
+        // The card's dwords of B: a run marked in the first map and one in the second.
+        let card = |i: usize| (1100..1500).contains(&i) || (1700..1735).contains(&i);
+        let in_m1 = |i: usize| i >= 1700;
         let buf = |bytes: u64| hal::host_buffer(bytes, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
-        let (src, _, sp) = buf(4 * DW as u64);
         let words = |p: *mut u8, n: usize| unsafe { std::slice::from_raw_parts_mut(p as *mut u32, n) };
+        let (src, _, sp) = buf(4 * DW as u64);
         for (i, w) in words(sp, DW).iter_mut().enumerate() {
-            *w = if i < 1024 { 0xA000_0000 } else { 0xB000_0000 } + i as u32;
+            *w = 0xA000_0000 + i as u32;
         }
-        let run = |fixed: bool| -> (Vec<u32>, u64) {
+        let mut pool = Vec::new();
+        let mut run = |fixed: bool| -> (Vec<u32>, u64) {
             let (mirror, _, mp) = buf(4 * DW as u64);
             let (m0, _, m0p) = buf(4 * 64);
             let (m1, _, m1p) = buf(4 * 64);
-            let mw = words(mp, DW);
-            mw.fill(0);
-            // (The card's words in B, and their marks: bit i of word i / 32.)
-            for i in 0..CARD {
-                mw[1024 + i] = 0xC000_0000 + i as u32;
-                words(m0p, 64)[(1024 + i) / 32] |= 1 << ((1024 + i) % 32);
-            }
+            words(m0p, 64).fill(0);
             words(m1p, 64).fill(0);
+            let mw = words(mp, DW);
+            for (i, w) in mw.iter_mut().enumerate() {
+                *w = if card(i) { 0xC000_0000 + i as u32 } else { 0 };
+                if card(i) {
+                    words(if in_m1(i) { m1p } else { m0p }, 64)[i / 32] |= 1 << (i % 32);
+                }
+            }
+            let n = (DW - FROM) as u64;
             let mut table = None;
             super::super::resident::one_off_now(|cmd| {
                 if fixed {
-                    table = record_upload_unmarked(cmd, &[(hal::buffer_address(src), 0, DW as u64)], hal::buffer_address(mirror), hal::buffer_address(m0), hal::buffer_address(m1));
+                    table = record_upload_unmarked(cmd, &[(hal::buffer_address(src) + 4 * FROM as u64, FROM as u64, n)], hal::buffer_address(mirror), hal::buffer_address(m0), hal::buffer_address(m1), &mut pool);
                 } else {
-                    hal::Cmd::raw(cmd).copy_buffer(src, mirror, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 * DW as u64 }]);
+                    hal::Cmd::raw(cmd).copy_buffer(src, mirror, &[hal::BufferCopy { src_offset: 4 * FROM as u64, dst_offset: 4 * FROM as u64, size: 4 * n }]);
                 }
             })
             .unwrap();
             let kept = table.map_or(0, |t| {
-                let k = unsafe { std::ptr::read_volatile(t.ptr.add(t.ent_at + 6)) } as u64;
-                t.settle("test");
+                let k = t.kept(0);
+                pool.push(t.settle("test"));
                 k
             });
             (words(mp, DW).to_vec(), kept)
         };
         let (plain, _) = run(false);
-        assert_ne!(plain[1024], 0xC000_0000, "a plain copy replaces the card's words (the race is real)");
-        let (m, kept) = run(true);
-        assert_eq!(kept, CARD as u64, "the rule kept the card's dwords and only those");
-        for i in 0..DW {
-            let want = if (1024..1024 + CARD).contains(&i) { 0xC000_0000 + (i - 1024) as u32 } else if i < 1024 { 0xA000_0000 + i as u32 } else { 0xB000_0000 + i as u32 };
-            assert_eq!(m[i], want, "dword {i}");
+        assert_ne!(plain[1100], 0xC000_0000 + 1100, "a plain copy replaces the card's words (the race is real)");
+        for round in 0..2 {
+            let (m, kept) = run(true);
+            assert_eq!(kept, 435, "the rule kept the card's dwords and only those (round {round})");
+            for i in 0..DW {
+                let want = if card(i) { 0xC000_0000 + i as u32 } else if i >= FROM { 0xA000_0000 + i as u32 } else { 0 };
+                assert_eq!(m[i], want, "dword {i} (round {round})");
+            }
         }
+        assert_eq!(pool.len(), 1, "the second round reused the first's table");
     }
 }
