@@ -21034,7 +21034,14 @@ impl Exec {
         for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
-            match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
+            let marked = self.fill_in_place(meta, len, super::images::HTILE_EXPANDED);
+            // (Not made outside a recording: the next draw, recording, makes it. One that fails while
+            // recording (no buffer over the range, or the title's memory in a home) stays so and
+            // would be tried at every draw: left. R3 on the breadth line, a2a244321.)
+            if !matches!(marked, Ok(true)) && !self.recording {
+                super::images::with(|im| im.htile_not_marked(key, (meta, len)));
+            }
+            match marked {
                 Ok(true) => {
                     self.note_write(meta, len);
                     self.barrier_wanted = true;

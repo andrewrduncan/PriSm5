@@ -501,6 +501,11 @@ impl ClearedHtile {
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         self.0.remove(key).unwrap_or_default()
     }
+
+    /// A block `take` gave whose mark could not be made: it waits for the next draw again.
+    fn put_back(&mut self, key: ImageKey, block: (u64, u64)) {
+        self.applied(key, block.0, block.1);
+    }
 }
 
 #[test]
@@ -516,6 +521,10 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     c.applied(key(2), 0x3000, 0x100);
     assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
     assert!(c.take(&key(1)).is_empty());
+    // A mark not made goes back for the next draw, once.
+    c.put_back(key(1), (0x1000, 0x100));
+    c.put_back(key(1), (0x1000, 0x100));
+    assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
     // The title's own write comes first: nothing of ours over it.
     c.written_over(0x2000, 0x1000);
     assert_eq!(c.0.len(), 1);
@@ -13531,6 +13540,13 @@ impl Images {
     }
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
+    /// HTILE block `block` of depth target `key`, given by `htile_to_expand`, was not marked: it is
+    /// marked at the next draw to the target instead.
+    pub fn htile_not_marked(&mut self, key: ImageKey, block: (u64, u64)) {
+        self.htile_cleared.put_back(key, block);
+        HTILE_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         let blocks = self.htile_cleared.take(key);
         HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
