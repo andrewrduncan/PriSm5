@@ -6573,16 +6573,17 @@ pub static COALESCED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static FUSED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Seamless chunks (`seamless_replay`): [fused groups
 /// replayed so, prologues moved into the first one's buffer, seams between
-/// a run's pure parts, write-backs left to a later batch, pure batches].
-pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// a run's pure parts, write-backs left to a later batch, pure batches];
+/// the last: pure batches' write-backs kept although a later batch writes back.
+pub static SEAMS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// A fused group's replay with seamless chunks: every prologue first (into
 /// the first prologue's buffer: no upload lands between the batches'
 /// commands, and a run's later parts rely on its earlier parts' uploads),
 /// then the batches' commands into `first_cmd`, where two consecutive pure
 /// parts of one parallel run (`Exec::submit_for`) meet: the earlier one's
-/// close write-back left to a later batch of the group (the touched list is
-/// global: the last write-back stores all; one must follow), its host
+/// close write-back left to a later batch of the group (`write_backs_left`;
+/// the touched list is global: the last write-back stores all), its host
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
@@ -6625,10 +6626,11 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
     let cross = host.is_none() && cross_seam(&seams[0]);
     note_run_order(&seams);
     SEAMS[4].fetch_add(seams.iter().filter(|s| s.pure_run != 0).count() as u64, Ordering::Relaxed);
-    // Write-backs left to a later one: a pure batch's, when a later batch of
-    // the group writes back.
-    let last_wb = seams.iter().rposition(|s| s.has[SEAM_WB]);
-    let cut_wb: Vec<bool> = (0..n).map(|k| seams[k].pure_run != 0 && seams[k].has[SEAM_WB] && last_wb.is_some_and(|w| w > k)).collect();
+    let cut_wb = write_backs_left(&seams);
+    // (Kept for a batch between that may write a label.)
+    let last_wb = seams.iter().rposition(|s| s.has[SEAM_WB]).unwrap_or(0);
+    let kept = (0..last_wb).filter(|&k| seams[k].pure_run != 0 && seams[k].has[SEAM_WB] && !cut_wb[k]).count();
+    SEAMS[9].fetch_add(kept as u64, Ordering::Relaxed);
     // A seam after batch k: it and the next are pure parts of one run, the
     // next marked its leading barrier, and k leaves no write-back of its own.
     let seam: Vec<bool> = (0..n)
@@ -6688,6 +6690,60 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
     }
     end_fused(first_cmd);
     pre_cb
+}
+
+/// Which batches of a fused group leave their write-back to a later one of the group: a pure
+/// batch, when the next batch that writes back is pure too and only pure batches lie between.
+/// Any other batch may write a label, and a title that sees it reads guest memory for the work
+/// before it: the batch writing the label stores first only what it marked itself, so the
+/// earlier batch's own write-back must have run (as on the console, where a label follows the
+/// work before it). Pure means no label: `Exec::submit_for` calls a part pure only with no CP
+/// write recorded (`OP_CP_WRITES`, which every label the GPU writes counts), no completion
+/// action and no promise.
+fn write_backs_left(seams: &[super::defer::Seams]) -> Vec<bool> {
+    use super::defer::SEAM_WB;
+    let mut left = vec![false; seams.len()];
+    // (Whether a write-back follows with only pure batches up to and including its own.)
+    let mut follows = false;
+    for (l, s) in left.iter_mut().zip(seams).rev() {
+        let pure = s.pure_run != 0;
+        *l = pure && s.has[SEAM_WB] && follows;
+        follows = pure && (s.has[SEAM_WB] || follows);
+    }
+    left
+}
+
+#[cfg(test)]
+mod write_backs_left_tests {
+    use super::super::defer::{SEAM_WB, Seams};
+    use super::write_backs_left;
+
+    fn batch(pure_run: u64, writes_back: bool) -> Seams {
+        let mut s = Seams { pure_run, run: 7, ..Default::default() };
+        s.has[SEAM_WB] = writes_back;
+        s
+    }
+
+    /// A batch that is not pure (it may write a label) never comes between a batch's stores
+    /// and their write-back, whether or not it writes back itself.
+    #[test]
+    fn no_label_comes_before_an_earlier_batchs_write_back() {
+        let (wb, plain) = (batch(7, true), batch(7, false));
+        let (label, label_wb) = (batch(0, false), batch(0, true));
+        assert_eq!(write_backs_left(&[wb, label, wb]), [false; 3]);
+        assert_eq!(write_backs_left(&[wb, label_wb]), [false; 2]);
+        assert_eq!(write_backs_left(&[wb, plain, label, wb]), [false; 4]);
+    }
+
+    /// Pure batches alone still share the last one's write-back.
+    #[test]
+    fn pure_batches_share_one_write_back() {
+        let (wb, plain, label) = (batch(7, true), batch(7, false), batch(0, false));
+        assert_eq!(write_backs_left(&[wb, plain, wb, wb]), [true, false, true, false]);
+        assert_eq!(write_backs_left(&[wb, wb, label, wb, wb]), [true, false, false, true, false]);
+        assert_eq!(write_backs_left(&[wb, plain]), [false; 2]);
+        assert_eq!(write_backs_left(&[]), [false; 0]);
+    }
 }
 
 /// Seamless chunks' census (`Exec::submit_for`): run parts recorded into
@@ -29157,11 +29213,12 @@ pub fn status() -> String {
             RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
-            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
+            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch ({} kept, a batch between may write a label), {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
             SEAMS[0].load(Ordering::Relaxed),
             SEAMS[1].load(Ordering::Relaxed),
             SEAMS[2].load(Ordering::Relaxed),
             SEAMS[3].load(Ordering::Relaxed),
+            SEAMS[9].load(Ordering::Relaxed),
             SEAMS[4].load(Ordering::Relaxed),
             SEAMS[5].load(Ordering::Relaxed),
             SEAMS[6].load(Ordering::Relaxed),
