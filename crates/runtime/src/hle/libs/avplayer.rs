@@ -1399,6 +1399,8 @@ sysv! {
     }
     fn sceAvPlayerStop(h: u64) -> i32 {
         let Some(p) = player_for(h, "sceAvPlayerStop") else { return ERROR_INVALID_PARAMS };
+        // (Who ends a film before its end: SAROS stops one so and waits for ever on the next.)
+        crate::info!("avplayer: player {h:#x}: stopped by the title from {}", crate::platform::loader_hooks::current_guest_frames(8).join(" <- "));
         p.stop(State::Idle, "stop");
         0
     }
