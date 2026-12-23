@@ -6903,13 +6903,10 @@ fn cpu_wait_hold() -> bool {
 }
 
 /// End-of-pipe interrupts that write nothing (`Exec::raise_after_gpu`), by `DS_RAISE_ORDER`:
-/// 1 (the default): later CP writes by the GPU wait until the CPU has raised them, as they do for
-/// the CPU's own writes; 0: they do not, no guest memory depends on it; 2: nor do they, and a
-/// batch with an interrupt ends its group of submissions, so that it is raised as soon as the
-/// batch's own work is done.
-/// (A speed trick, so off until its list of tested titles bears it: with 0 a title sees an
-/// interrupt later, by the work submitted together with its batch, and may see a later label
-/// before it.)
+/// 0 (the default): later CP writes by the GPU do not wait until the CPU has raised them, as they
+/// do not on the console: no guest memory depends on it. For tests: 1: they wait, as for the CPU's
+/// own writes; 2: they do not, and a batch with an interrupt ends its group of submissions, so
+/// that it is raised as soon as the batch's own work is done.
 fn raise_order() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| raise_order_of(std::env::var("DS_RAISE_ORDER").ok().as_deref()))
@@ -6917,9 +6914,9 @@ fn raise_order() -> u8 {
 
 fn raise_order_of(v: Option<&str>) -> u8 {
     match v {
-        Some("0") => 0,
+        Some("1") => 1,
         Some("2") => 2,
-        _ => 1,
+        _ => 0,
     }
 }
 
@@ -6981,8 +6978,8 @@ mod raise_order_tests {
     }
 
     #[test]
-    fn interrupts_keep_their_order_unless_asked() {
-        assert_eq!([None, Some(""), Some("1"), Some("0"), Some("2")].map(raise_order_of), [1, 1, 1, 0, 2]);
+    fn the_card_waits_for_an_interrupt_only_when_asked() {
+        assert_eq!([None, Some(""), Some("1"), Some("0"), Some("2")].map(raise_order_of), [0, 0, 1, 0, 2]);
     }
 
     #[test]
