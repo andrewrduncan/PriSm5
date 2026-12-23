@@ -1425,7 +1425,13 @@ sysv! {
     }
     fn sceAvPlayerSetLooping(h: u64, on: u32) -> i32 {
         let Some(p) = player_for(h, "sceAvPlayerSetLooping") else { return ERROR_INVALID_PARAMS };
-        p.inner.lock().unwrap().looping = on & 0xFF != 0;
+        let mut g = p.inner.lock().unwrap();
+        let on = on & 0xFF != 0;
+        if g.looping != on {
+            crate::info!("avplayer: player {h:#x}: looping {}", if on { "on" } else { "off" });
+        }
+        g.looping = on;
+        drop(g);
         p.cv.notify_one();
         0
     }
