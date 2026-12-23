@@ -1392,7 +1392,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     }
     if let Some((first, n)) = trace_rec_words() {
         // (`DS_TRACE_PS_REC_PROBE=1`: only while `atprobe` runs.)
-        if std::env::var("DS_TRACE_PS_REC_PROBE").is_ok_and(|v| v == "1") && super::AT_PROBE.lock().is_none() {
+        if env_once!("DS_TRACE_PS_REC_PROBE") == Some("1") && super::AT_PROBE.lock().is_none() {
             return;
         }
         let bufs: Vec<String> = p.found.resources.iter().enumerate().filter_map(|(i, r)| match r {
@@ -2149,7 +2149,7 @@ pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 /// The winding `gs::bary_tess` gives its triangle (`DS_BARY_TESS_CW=1`: clockwise).
 fn bary_tess_ccw() -> bool {
-    std::env::var("DS_BARY_TESS_CW").ok().as_deref() != Some("1")
+    env_once!("DS_BARY_TESS_CW") != Some("1")
 }
 
 /// The barycentric geometry shader's generator version (`rdna::translate::gs::bary_gs`, in

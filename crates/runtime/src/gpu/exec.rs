@@ -27702,7 +27702,7 @@ impl Exec {
                 }
                 // (`DS_ATPROBE_BOUND=1`: the traced draw's buffer through its bound import and
                 // every listed import over it, against the CPU's view: `atprobe bound`.)
-                if std::env::var("DS_ATPROBE_BOUND").is_ok_and(|v| v == "1") {
+                if env_once!("DS_ATPROBE_BOUND") == Some("1") {
                     if let Some((addr, len, bound, at)) = *PROBE_BIND.lock() {
                         use crate::gpu::hal::AsRaw;
                         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;

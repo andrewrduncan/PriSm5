@@ -3329,7 +3329,7 @@ fn fmt_run_time(key_spec: &Spec, specialized: u64, plan_key: u64, addr: u64, ins
                 crate::info!("fmt miss: cs {addr:#x} code {code_hash:#x} rsrc2 {:#x} local {:?} user_base {}: guess stored {stored}, guess == run-time {}; differs: {}", rt.cs_rsrc2, rt.cs_local_size, rt.user_base, g == rt, super::exec::spec_diff(&g, &rt));
                 // (`DS_FMT_MISS_SPEC=1`: the run-time variant's whole spec, to set beside the
                 // preparation's `prep obj:` line, `DS_CB_OBJ`.)
-                if std::env::var("DS_FMT_MISS_SPEC").ok().as_deref() == Some("1") {
+                if env_once!("DS_FMT_MISS_SPEC") == Some("1") {
                     crate::info!("fmt miss spec: cs {addr:#x} code {code_hash:#x}: {rt:?}");
                 }
             }

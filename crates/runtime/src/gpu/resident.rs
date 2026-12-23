@@ -2952,7 +2952,7 @@ pub fn maybe_unback() {
                 if cold == 0 {
                     continue;
                 }
-                let keep = roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none();
+                let keep = roomy && !pressure && env_once!("DS_MIRROR_COLD").is_none();
                 if keep && !cfg!(target_os = "linux") {
                     continue;
                 }

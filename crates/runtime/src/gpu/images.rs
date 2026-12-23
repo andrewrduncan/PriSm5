@@ -4825,7 +4825,7 @@ fn cmask_rearm() -> bool {
 /// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
 /// cannot recover from the faults mprotect-based tracking raises in AVX stores).
 pub(super) fn no_write_tracking() -> bool {
-    (cfg!(target_os = "macos") || forced_hash_tracking()) && std::env::var("DS_TEX_SLICE_CHECK").ok().as_deref() != Some("1")
+    (cfg!(target_os = "macos") || forced_hash_tracking()) && env_once!("DS_TEX_SLICE_CHECK") != Some("1")
 }
 
 /// `DS_HASH_TRACKING=1` (diagnosis): elsewhere too, CPU writes found as macOS finds them, by
@@ -14884,7 +14884,7 @@ impl Images {
                     continue;
                 }
                 self.overwrite_uploads += 1;
-                if self.overwrite_uploads > 100 && std::env::var("DS_TRACE_IMAGE").ok().as_deref() == Some("overwritten") {
+                if self.overwrite_uploads > 100 && env_once!("DS_TRACE_IMAGE") == Some("overwritten") {
                     let _ = TRACE_FIRST_OVERWRITTEN.compare_exchange(0, k.base, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
                 }
                 let by = OVERWRITE_BY.lock().get(&k.base).copied().unwrap_or_default();

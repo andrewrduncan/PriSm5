@@ -1097,7 +1097,7 @@ sysv! {
         // headphone bit): the title then masters 6-8 dB louder, sends sound to object ports
         // outside the field (mixed to the centre here) and the mix reached the soft knee 2,974
         // times in 70 s of the cinematic (FINDINGS.md 2026-11-13).
-        let (output, ch) = if std::env::var("DS_AUDIO_PORT_STATE").ok().as_deref() != Some("1") {
+        let (output, ch) = if env_once!("DS_AUDIO_PORT_STATE") != Some("1") {
             (1u16, own as u8)
         } else if ty == PORT_PAD_SPEAKER {
             (4, 1)
