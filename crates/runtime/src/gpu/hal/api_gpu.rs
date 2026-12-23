@@ -665,6 +665,12 @@ pub trait GpuBackend: super::Backend {
     fn shared_memory(_mem: Self::Memory) -> Option<(u64, u64)> {
         None
     }
+    /// Whether the import `mem` holds the guest's pages themselves (a dma-buf of the section):
+    /// the addresses it was made from may then be unmapped while it lives. A host pointer's
+    /// import needs them mapped.
+    fn holds_pages(_mem: Self::Memory) -> bool {
+        false
+    }
     /// Every shared memory an import window (`buffer` bound to `mem`) holds, as `shared_memory`
     /// names them: a window over several dma-buf chunks keeps each of them. Empty: its own memory.
     fn shared_memories(_buffer: Self::Buffer, mem: Self::Memory) -> Vec<(u64, u64)> {
