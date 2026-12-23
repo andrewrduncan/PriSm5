@@ -1581,12 +1581,34 @@ fn trace_cs_list() -> &'static [u64] {
 /// console's does, its interrupt too if it has one: the CPU then only raises that. (With the
 /// CPU writing a label for its interrupt's sake, every label after it waited on the card until
 /// the completion thread had been there: Astro Bot has 5 such packets a frame, and some 20
-/// submissions a frame waited, 65 us each.) `held`: in a stretch held back, which an interrupt
-/// ends, the packet then being met again. `hold`: labels wait for their waiters (`labelhold`),
-/// their interrupts with them.
+/// submissions a frame waited, 65 us each.) `held`: in a stretch held back that does not carry
+/// its interrupt (`Cp::carries_effects` false): the interrupt ends the stretch and the packet is
+/// met again, so its label must not have been written already. A stretch that carries it takes
+/// the label as anywhere. `hold`: labels wait for their waiters (`labelhold`), their interrupts
+/// with them.
 fn label_by_gpu(data_sel: u32, int_sel: u32, held: bool, hold: bool) -> bool {
     let raises = !(int_sel == 0 || int_sel == 3);
     matches!(data_sel, 1 | 2) && !(raises && (held || hold))
+}
+
+/// `Cp::carries_effects`: held, not in work-list mode, the switch on, and the executor able to.
+fn carries(held: bool, list_mode: bool, on: bool, can: bool) -> bool {
+    held && !list_mode && on && can
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stretch_carries_an_interrupt_and_writes_its_label_on_the_gpu() {
+    assert!(carries(true, false, true, true));
+    for (held, list, on, can) in [(false, false, true, true), (true, true, true, true), (true, false, false, true), (true, false, true, false)] {
+        assert!(!carries(held, list, on, can), "{held} {list} {on} {can}");
+    }
+    // Carried: the label goes to the GPU in the stretch too (`held` false for label_by_gpu);
+    // not carried, the stretch ends at the interrupt with its label unwritten.
+    for data in [1, 2] {
+        assert!(label_by_gpu(data, 2, true && !carries(true, false, true, true), false));
+        assert!(!label_by_gpu(data, 2, true && !carries(true, false, false, true), false));
+    }
 }
 
 #[cfg(test)]
@@ -6501,10 +6523,30 @@ impl Cp {
         true
     }
 
+    /// Whether a held stretch here carries CP effects without a memory write instead of stopping
+    /// at them (`DS_HELD_EFFECTS=0`: it stops, as before; a test switch while measured). Not in
+    /// work-list mode, whose completion item a dropped stretch could not give back.
+    fn carries_effects(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        carries(self.held.is_some(), self.list_mode, *ON.get_or_init(|| std::env::var("DS_HELD_EFFECTS").ok().as_deref() != Some("0")), self.exec.as_ref().is_some_and(|e| e.can_carry()))
+    }
+
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
         if self.held.is_some() {
+            // An effect without a memory write (an interrupt) rides with the held stretch,
+            // performed after its batch, dropped with it (`Exec::held_effect`).
+            if write.is_none() && self.carries_effects() {
+                if self.exec.as_mut().is_some_and(|e| e.held_effect(f)) {
+                    self.fence_pending = false;
+                    return None;
+                }
+                // (`carries_effects` holds a batch can carry it: not reached.)
+                crate::error!("gpu[{}]: a CP effect the held stretch could not carry (dropped)", self.name);
+                self.held_stop("CP effect", self.cur_packet);
+                return None;
+            }
             // Held batches: nothing they do may happen before the work they
-            // follow (CPU-side effects are not held).
+            // follow (other CPU-side effects are not held).
             drop(f);
             self.held_stop("CP effect", self.cur_packet);
             return None;
@@ -9241,7 +9283,7 @@ impl Cp {
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
         let mut write = write;
-        if label_by_gpu(data_sel, int_sel, self.held.is_some(), super::labelhold::hold_mode() != 0) {
+        if label_by_gpu(data_sel, int_sel, self.held.is_some() && !self.carries_effects(), super::labelhold::hold_mode() != 0) {
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
             if self.gpu_cp_write(a, &vals, Some(label), true) {
                 if int_sel == 0 || int_sel == 3 {

@@ -1108,7 +1108,10 @@ pub fn status() -> String {
             p(4) as f64 / 1e3 / p(0).max(1) as f64,
             p(5) as f64 / 1e3 / p(0).max(1) as f64,
             list(&PAST_STOPS)
-        )
+        ) + &{
+            let h = |i: usize| super::exec::HELD_EFFECTS[i].load(Ordering::Relaxed);
+            format!("    CP effects without a memory write carried past runs and label waits (`DS_HELD_EFFECTS`): {} carried, {} batches submitted with some, {} dropped with their stretch\n", h(0), h(1), h(2))
+        }
     } else {
         String::new()
     };

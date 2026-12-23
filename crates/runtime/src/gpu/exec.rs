@@ -17609,6 +17609,9 @@ struct Closed {
     res_pages: Vec<u64>,
     /// Mirror mode: its write-back (`Exec::eager_action`) and its ownership
     /// (`Exec::mm_own`).
+    /// CP effects without a memory write carried by a held stretch (`Exec::held_effect`),
+    /// performed once the batch completed.
+    carried: Vec<Action>,
     eager_action: Option<Action>,
     mm_own: Option<std::sync::Arc<super::resident::Owned>>,
     /// A held executor's label writes in it (address, value, bytes):
@@ -18902,7 +18905,10 @@ impl Exec {
             ch.overwritten = self.pending_log.get(ch.writes_mark..).unwrap_or(&[]).iter().any(|&(w, m)| w < a + n && a < w + m);
         }
         if self.deferred {
-            let promises = if (self.held || self.par_worker) && !has_actions {
+            // (A held stretch's own batch carries its write-less CP effects, `held_effect`; a
+            // parallel run's chunks have none.)
+            let carries = self.held && !self.par_worker;
+            let promises = if (self.held || self.par_worker) && (!has_actions || carries) {
                 // Its later waits pass on them (`open_promise`); promised
                 // when the batch is submitted (`submit_closed`).
                 self.held_promises.extend_from_slice(&self.pending_promises);
@@ -18913,10 +18919,11 @@ impl Exec {
                 }
                 Vec::new()
             };
+            let carried = if carries { actions } else { Vec::new() };
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), carried, eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -25221,6 +25228,32 @@ impl Exec {
         self.past_want_min
     }
 
+    /// Whether a CP effect without a memory write can ride with the held stretch
+    /// (`held_effect`): held, and not a parallel run's chunk.
+    pub fn can_carry(&self) -> bool {
+        self.held && !self.par_worker
+    }
+
+    /// A CP effect without a memory write (an interrupt) met in a held stretch: carried by the
+    /// batch being recorded and performed once it completed, after the run's chunks and the
+    /// stretch's work before it (`past_commit` submits them in that order); dropped with the
+    /// stretch (`past_drop`: the packet is met again). False: no batch to carry it (the stretch
+    /// stops there as before).
+    pub fn held_effect(&mut self, f: Action) -> bool {
+        if !self.can_carry() {
+            return false;
+        }
+        if !self.recording {
+            self.begin();
+        }
+        if !self.recording || self.stopped {
+            return false;
+        }
+        self.actions.push(f);
+        HELD_EFFECTS[0].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// What it recorded past the run holds (`Cp::past_settle`): its closed
     /// batches go to the GPU after the run's chunks', with their label
     /// writes; its image notes go to the image cache; the open batch goes
@@ -25320,6 +25353,9 @@ impl Exec {
     /// closed batches and its open one (begun past the run: the batch
     /// before it was submitted) never go to the GPU.
     pub fn past_drop(&mut self) {
+        // (Its carried effects never happen: the packets are met again.)
+        let dropped = std::mem::take(&mut self.actions).len() as u64 + self.closed.iter().map(|b| b.carried.len() as u64).sum::<u64>();
+        HELD_EFFECTS[2].fetch_add(dropped, Ordering::Relaxed);
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
         self.discard_closed();
@@ -25759,6 +25795,9 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
+            // (Then the stretch's carried effects: after its work, as `after_gpu` orders them.)
+            let carried = !b.carried.is_empty();
+            acts.extend(b.carried);
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
@@ -25777,6 +25816,10 @@ impl Exec {
                 l.push_back((seq, cpu_wait));
             }
             self.slots[b.slot].seq = seq;
+            if carried {
+                self.last_action_seq = self.last_action_seq.max(seq);
+                HELD_EFFECTS[1].fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(id) = fb_id {
                 super::fe2::fallback_pushed(id, seq);
                 self.cpu_action_seq = self.cpu_action_seq.max(seq);
@@ -29952,3 +29995,7 @@ mod block_copy_line_tests {
         *GPU_RELOAD_BY.lock() = None;
     }
 }
+
+/// CP effects without a memory write carried by held stretches: [carried, batches submitted
+/// with some, dropped with their stretch].
+pub static HELD_EFFECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
