@@ -9476,7 +9476,7 @@ pub(crate) mod unseen {
     pub const DRAW: u8 = 2;
     /// A store to an image (on Metal only).
     pub const IMAGE_STORE: u8 = 4;
-    /// A program that computes the addresses it writes or reads.
+    /// A program that computes the addresses it writes (`shaders::writes_unbound`).
     pub const COMPUTED: u8 = 8;
     /// Loads or resources the card resolves.
     pub const GPU_RESOLVED: u8 = 16;
@@ -9500,8 +9500,10 @@ pub(crate) mod unseen {
 const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
 
 /// The kinds of unseen work a program is as bound (`unseen` bits; 0: all it writes is on the lists).
+/// One that only loads through addresses it computes is none (290,582 of a race's 959,000 clamps
+/// were kept out of the prologue for programs that reach such addresses, loads included).
 fn unseen_by(tr: &shaders::Translated, bound: &Bound) -> u8 {
-    unseen_kinds(reaches_computed(&tr.out), tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
+    unseen_kinds(tr.writes_unbound && reaches_computed(&tr.out), tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
 }
 
 fn unseen_kinds(computed: bool, resolved: bool, shadows: bool, linear: bool, stores_images: bool) -> u8 {

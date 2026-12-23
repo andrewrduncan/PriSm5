@@ -369,6 +369,8 @@ pub struct Translated {
     /// on buffers, through flat or global memory, on images); counted as they run
     /// (`note_atomic64_run`).
     pub atomic64_fallbacks: [u32; 3],
+    /// It may write guest memory that no binding of it lists (`writes_unbound`).
+    pub writes_unbound: bool,
     /// The specialization it was made for (program address zero unless
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
@@ -6674,6 +6676,44 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     Ok(t)
 }
 
+/// Whether a program may write guest memory that no binding lists: a store or an atomic through an
+/// address it computes, or through a V# known only when it runs. Loads there (`Output::guest_reads`
+/// is set for them too) write nothing. Decided from the program each time, not kept with stored
+/// translations. Programs with calls count as writing: what they call is not all in `insts`.
+fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
+    use rdna::Enc;
+    !plan.calls.is_empty()
+        || plan.resources.iter().any(|r| r.runtime && r.written)
+        || insts.iter().any(|i| {
+            let writes = || i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
+            match i.enc {
+                Enc::Flat => writes(),
+                // (Bound by the plan: its range is on the write lists.)
+                Enc::Global | Enc::Mubuf | Enc::Mtbuf => !plan.inst_res.contains_key(&i.pc) && writes(),
+                _ => false,
+            }
+        })
+}
+
+/// Loads through computed addresses alone are no writes; each way to store there is one.
+#[test]
+fn only_stores_at_computed_addresses_are_unbound_writes() {
+    let of = |words: &[u32], first: &str| {
+        let code = rdna::decode_program(words).unwrap();
+        assert_eq!(code[0].name(), Some(first));
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        assert!(translate::guest_access(&code, &plan), "{first} reaches guest memory");
+        writes_unbound(&code, &plan)
+    };
+    assert!(!of(&[0xdc308010, 0x027d0000, 0xbf810000], "global_load_dword"));
+    assert!(!of(&[0xdc300000, 0x057d0000, 0xbf810000], "flat_load_dword"));
+    // s_load_dword s6, s[4:5] of unknown contents.
+    assert!(!of(&[0xf4000182, 0xfa000008, 0xbf810000], "s_load_dword"));
+    assert!(of(&[0xdc708000, 0x007d0200, 0xbf810000], "global_store_dword"));
+    assert!(of(&[0xdcc98000, 0x047d0200, 0xbf810000], "global_atomic_add"));
+    assert!(of(&[0xdc700000, 0x007d0200, 0xbf810000], "flat_store_dword"));
+}
+
 /// A translation's record: its output, plan, key and the resources its
 /// atomics use.
 fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, key_spec: Spec) -> Translated {
@@ -6718,7 +6758,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     } else {
         0
     };
-    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: writes_unbound(insts, plan), spec: key_spec, packed, spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
