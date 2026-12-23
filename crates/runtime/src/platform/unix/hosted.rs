@@ -31,7 +31,7 @@
 //! hold goes to the service thread too, which takes the arm lock the hold holds.
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering, AtomicU32};
 
 pub const HOLD_RUNS: usize = 1024;
 const PAGE: u64 = 4096;
@@ -86,16 +86,24 @@ static HELD_NOW: AtomicU64 = AtomicU64::new(0);
 /// finding it set leaves the fault to the service thread.
 static HOLD_GATE: AtomicU64 = AtomicU64::new(0);
 const HOLDING: u64 = 1 << 63;
-/// Held-page faults waiting for their release (`serve_held`), and the requests posted for the
-/// release thread (`take_held`).
+/// Requests posted by the fault service thread (`serve_held`, the fallback path).
 static HELD_REQS: parking_lot::Mutex<Vec<HeldRequest>> = parking_lot::Mutex::new(Vec::new());
-static HELD_POSTED: parking_lot::Condvar = parking_lot::Condvar::new();
-/// Releases so far (a waiter looks again at each).
-static RELEASES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-static RELEASED: parking_lot::Condvar = parking_lot::Condvar::new();
+/// Releases so far: a futex word the waiting faults sleep on (`wait_in_handler`, `serve_held`).
+static RELEASE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Requests posted so far: a futex word the release thread sleeps on (`wait_held`).
+static POST_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Held-page faults posted from the signal handler (async-signal-safe): page | write | 2 per
+/// slot (0: free), with its rip and time; claimed in order by `HQ_HEAD`, taken by `take_held`.
+const HQ: usize = 4096;
+static HQ_PAGES: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
+static HQ_RIPS: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
+static HQ_STAMPS: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
+static HQ_HEAD: AtomicU64 = AtomicU64::new(0);
+static HQ_TAIL: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 /// [held-page faults served, their wait in ns, the longest, releases, pages released, holds
-/// refused (a page's armed bit gone), pages held].
-pub static HELD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// refused (a page's armed bit gone), pages held, faults served by the service thread instead
+/// of in their own handler].
+pub static HELD_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Held pages a disarm or mapping change ended without their words put back.
 pub static HELD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -528,9 +536,13 @@ pub fn linux_fault(addr: u64, write: bool, rip: u64) -> bool {
         return false;
     }
     // (A held page, or a hold under way: the service thread's, `serve_held` / `service_fault`.)
-    if HOLD_GATE.fetch_add(1, Ordering::AcqRel) & HOLDING != 0 || page_held(addr) {
+    if HOLD_GATE.fetch_add(1, Ordering::AcqRel) & HOLDING != 0 {
         HOLD_GATE.fetch_sub(1, Ordering::AcqRel);
         return false;
+    }
+    if page_held(addr) {
+        HOLD_GATE.fetch_sub(1, Ordering::AcqRel);
+        return wait_in_handler(addr, write, rip);
     }
     let ok = linux_fault_gated(addr, write, rip);
     HOLD_GATE.fetch_sub(1, Ordering::AcqRel);
@@ -600,56 +612,131 @@ pub fn service_fault(addr: u64, write: bool, rip: u64) -> bool {
     ok
 }
 
-/// The fault service thread's path for a held page: a request posted for the release thread,
-/// then a wait until the page is no longer held (true), or 20 s (false: the fault unrecovered).
+/// A held page's fault, in the faulting thread's own signal handler (async-signal-safe): a
+/// request posted for the release thread (`take_held`), then a sleep until the page is no longer
+/// held. Only this thread waits, as a suspended one does on Windows; the fault service thread is
+/// left to every other fault. False after 20 s, or with the queue full: then the service thread
+/// tries (`serve_held`).
+fn wait_in_handler(addr: u64, write: bool, rip: u64) -> bool {
+    let page = addr & !(PAGE - 1);
+    let t0 = now_ns();
+    if !post_held(page, write, rip, t0) {
+        return false;
+    }
+    let ok = wait_released(page, t0);
+    if ok {
+        let ns = now_ns() - t0;
+        HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        HELD_STATS[1].fetch_add(ns, Ordering::Relaxed);
+        HELD_STATS[2].fetch_max(ns, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Posts a held page's fault for the release thread (async-signal-safe); false if its slot stayed
+/// taken for 20 s.
+fn post_held(page: u64, write: bool, rip: u64, t0: u64) -> bool {
+    let h = HQ_HEAD.fetch_add(1, Ordering::AcqRel);
+    let i = (h % HQ as u64) as usize;
+    // (The slot is free unless 4096 faults wait at once: then the release thread frees it, taking
+    // slots in claim order. Rip and time are written while the slot is still ours.)
+    while HQ_PAGES[i].load(Ordering::Acquire) != 0 {
+        if now_ns() - t0 > 20_000_000_000 {
+            return false;
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 100_000 };
+        unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+    }
+    HQ_RIPS[i].store(rip, Ordering::Relaxed);
+    HQ_STAMPS[i].store(t0, Ordering::Relaxed);
+    HQ_PAGES[i].store(page | write as u64 | 2, Ordering::Release);
+    POST_SEQ.fetch_add(1, Ordering::AcqRel);
+    unsafe { crate::platform::sys::futex_wake(POST_SEQ.as_ptr().cast(), true) };
+    true
+}
+
+/// Sleeps until `page` is no longer held (true) or 20 s from `t0` have passed (async-signal-safe).
+fn wait_released(page: u64, t0: u64) -> bool {
+    loop {
+        let seq = RELEASE_SEQ.load(Ordering::Acquire);
+        if !page_held(page) {
+            return true;
+        }
+        if now_ns() - t0 > 20_000_000_000 {
+            return false;
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+        unsafe { crate::platform::sys::futex_wait(RELEASE_SEQ.as_ptr().cast(), seq, Some(&ts)) };
+    }
+}
+
+/// The fault service thread's path for a held page (the handler could not wait: the queue full
+/// or its 20 s passed): a request posted, then the same wait.
 pub fn serve_held(addr: u64, write: bool, rip: u64) -> bool {
     let page = addr & !(PAGE - 1);
     if !page_held(page) {
         return false;
     }
-    let t = std::time::Instant::now();
-    let mut seen = *RELEASES.lock();
-    {
-        let mut q = HELD_REQS.lock();
-        q.push(HeldRequest { page, write, suspended: false, rip, tid: 0, stamp: now_ns() as i64 });
-        HELD_POSTED.notify_all();
+    let t0 = now_ns();
+    HELD_REQS.lock().push(HeldRequest { page, write, suspended: false, rip, tid: 0, stamp: t0 as i64 });
+    POST_SEQ.fetch_add(1, Ordering::AcqRel);
+    unsafe { crate::platform::sys::futex_wake(POST_SEQ.as_ptr().cast(), true) };
+    if !wait_released(page, t0) {
+        crate::error!("hosted: held page {page:#x} not released in 20 s (rip {rip:#x})");
+        return false;
     }
-    let mut r = RELEASES.lock();
-    while page_held(page) {
-        if t.elapsed() > std::time::Duration::from_secs(20) {
-            crate::error!("hosted: held page {page:#x} not released in 20 s (rip {rip:#x})");
-            return false;
-        }
-        if *r == seen {
-            RELEASED.wait_for(&mut r, std::time::Duration::from_millis(5));
-        }
-        seen = *r;
-    }
-    let ns = t.elapsed().as_nanos() as u64;
+    let ns = now_ns() - t0;
     HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
     HELD_STATS[1].fetch_add(ns, Ordering::Relaxed);
     HELD_STATS[2].fetch_max(ns, Ordering::Relaxed);
+    HELD_STATS[7].fetch_add(1, Ordering::Relaxed);
     true
 }
 
 fn note_release() {
-    let mut r = RELEASES.lock();
-    *r += 1;
-    RELEASED.notify_all();
+    RELEASE_SEQ.fetch_add(1, Ordering::AcqRel);
+    unsafe { crate::platform::sys::futex_wake(RELEASE_SEQ.as_ptr().cast(), true) };
 }
 
-/// The requests posted since the last call.
+/// The requests posted since the last call: the handlers' in claim order (a slot claimed but
+/// not yet filled ends the take; it comes in the next), then the service thread's.
 pub fn take_held(out: &mut Vec<HeldRequest>) {
+    let mut tail = HQ_TAIL.lock();
+    let head = HQ_HEAD.load(Ordering::Acquire);
+    while *tail < head {
+        let i = (*tail % HQ as u64) as usize;
+        let v = HQ_PAGES[i].load(Ordering::Acquire);
+        if v == 0 {
+            break;
+        }
+        out.push(HeldRequest {
+            page: v & !(PAGE - 1),
+            write: v & 1 != 0,
+            suspended: false,
+            rip: HQ_RIPS[i].load(Ordering::Relaxed),
+            tid: 0,
+            stamp: HQ_STAMPS[i].load(Ordering::Relaxed) as i64,
+        });
+        HQ_PAGES[i].store(0, Ordering::Release);
+        *tail += 1;
+    }
+    drop(tail);
     out.append(&mut HELD_REQS.lock());
+}
+
+fn held_pending() -> bool {
+    *HQ_TAIL.lock() < HQ_HEAD.load(Ordering::Acquire) || !HELD_REQS.lock().is_empty()
 }
 
 /// Waits up to `ms` for a request (true: one is there).
 pub fn wait_held(ms: u32) -> bool {
-    let mut q = HELD_REQS.lock();
-    if q.is_empty() {
-        HELD_POSTED.wait_for(&mut q, std::time::Duration::from_millis(ms as u64));
+    let seq = POST_SEQ.load(Ordering::Acquire);
+    if held_pending() {
+        return true;
     }
-    !q.is_empty()
+    let ts = libc::timespec { tv_sec: (ms / 1000) as i64, tv_nsec: (ms % 1000) as i64 * 1_000_000 };
+    unsafe { crate::platform::sys::futex_wait(POST_SEQ.as_ptr().cast(), seq, Some(&ts)) };
+    held_pending()
 }
 
 /// The held pages of guest [base, base+len) have their newest words in guest memory (put
@@ -730,8 +817,8 @@ pub fn held_line() -> String {
         return String::new();
     }
     format!(
-        "Linux held pages: {} now, {} held in all ({} runs refused); {} faults served ({:.1} us each, longest {:.1} ms); {} releases, {} pages; {} dropped by disarms or mapping changes",
-        held_pages(), v[6], v[5], v[0], v[1] as f64 / 1e3 / v[0].max(1) as f64, v[2] as f64 / 1e6, v[3], v[4], HELD_DROPPED.load(Ordering::Relaxed)
+        "Linux held pages: {} now, {} held in all ({} runs refused); {} faults served ({:.1} us each, longest {:.1} ms; {} by the service thread); {} releases, {} pages; {} dropped by disarms or mapping changes",
+        held_pages(), v[6], v[5], v[0], v[1] as f64 / 1e3 / v[0].max(1) as f64, v[2] as f64 / 1e6, v[7], v[3], v[4], HELD_DROPPED.load(Ordering::Relaxed)
     )
 }
 
@@ -815,5 +902,21 @@ mod held_tests {
             assert_eq!(std::slice::from_raw_parts(p as *const u8, 8), b"prism5c4");
             libc::munmap(p, PAGE as usize);
         }
+    }
+
+    /// Faults posted from handlers come out of `take_held` in order, with their details, and
+    /// their slots are free again.
+    #[test]
+    fn held_faults_are_taken_in_order() {
+        let mut out = Vec::new();
+        take_held(&mut out);
+        out.clear();
+        assert!(post_held(0x5_0000_1000, true, 0x1234, now_ns()));
+        assert!(post_held(0x5_0000_3000, false, 0x5678, now_ns()));
+        assert!(wait_held(1));
+        take_held(&mut out);
+        assert_eq!(out.iter().map(|r| (r.page, r.write, r.rip)).collect::<Vec<_>>(), vec![(0x5_0000_1000, true, 0x1234), (0x5_0000_3000, false, 0x5678)]);
+        assert!(!wait_held(1));
+        assert!(HQ_PAGES.iter().all(|x| x.load(Ordering::Relaxed) == 0));
     }
 }
