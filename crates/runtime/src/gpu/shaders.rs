@@ -7838,6 +7838,11 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     type Calls = std::rc::Rc<Vec<(u32, Prov, Prov)>>;
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
+        // (This thread's copies of `NOTED` and `LINKED`, asked at every preparation of a program
+        // with calls: the shared locks only for what this thread hasn't seen. The linked key covers
+        // the callees' code, so new code at an address is a new key.)
+        static NOTED_HERE: RefCell<std::collections::HashSet<(u64, u64)>> = RefCell::new(Default::default());
+        static LINKED_HERE: RefCell<HashMap<u64, Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
     }
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
@@ -7875,20 +7880,25 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         let Some(words) = code_slice(target) else { continue };
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+        if NOTED_HERE.with(|n| n.borrow_mut().insert((addr, target))) && NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
         }
     }
     if parts.is_empty() {
         return (insts, code_hash);
     }
+    if let Some(p) = LINKED_HERE.with(|l| l.borrow().get(&key).cloned()) {
+        return (Arc::new(Local(p)), key);
+    }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+        LINKED_HERE.with(|l| l.borrow_mut().insert(key, p.clone()));
         return (Arc::new(Local(p)), key);
     }
     match rdna::pcflow::link(&insts, &parts) {
         Ok(v) => {
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            LINKED_HERE.with(|l| l.borrow_mut().insert(key, v.clone()));
             (Arc::new(Local(v)), key)
         }
         Err(e) => {
@@ -7908,7 +7918,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if tracing {
         // (Named once each way: the profile's lines give programs by address.)
         static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());
-        if NAMED.lock().insert((addr, spec.bvh_hw, spec.bvh_miss)) {
+        thread_local! {
+            // (This thread's copy: the shared lock only for a way it hasn't named.)
+            static NAMED_HERE: std::cell::RefCell<std::collections::HashSet<(u64, bool, bool)>> = std::cell::RefCell::new(Default::default());
+        }
+        let way = (addr, spec.bvh_hw, spec.bvh_miss);
+        if NAMED_HERE.with(|n| n.borrow_mut().insert(way)) && NAMED.lock().insert(way) {
             crate::info!("gpu: {:?} program {addr:#x} (code {code_hash:#x}) tests rays: {}", spec.stage, if spec.bvh_miss { "not at all, nothing is hit" } else if spec.bvh_hw { "the card's instruction" } else { "in arithmetic" });
         }
     }
@@ -8219,14 +8234,20 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     _ => false,
                 });
+                // (Named once per program: each thread asks its own set first, the shared lock
+                // only for a program it hasn't named, not at every preparation.)
                 static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-                let mut seen = SEEN.lock();
-                if !seen.contains(&addr) {
-                    seen.push(addr);
-                    let levels: Vec<u32> = entries.iter().flatten().map(|t: &Tsharp| t.base_level).collect();
-                    crate::info!("shaders: {addr:#x} writes image table {i}: {:#x} {}x{} format {}, levels {levels:?} of {named} entries named", t0.base, t0.width, t0.height, t0.format);
+                thread_local! {
+                    static SEEN_HERE: std::cell::RefCell<std::collections::HashSet<u64>> = std::cell::RefCell::new(Default::default());
                 }
-                drop(seen);
+                if SEEN_HERE.with(|s| s.borrow_mut().insert(addr)) {
+                    let mut seen = SEEN.lock();
+                    if !seen.contains(&addr) {
+                        seen.push(addr);
+                        let levels: Vec<u32> = entries.iter().flatten().map(|t: &Tsharp| t.base_level).collect();
+                        crate::info!("shaders: {addr:#x} writes image table {i}: {:#x} {}x{} format {}, levels {levels:?} of {named} entries named", t0.base, t0.width, t0.height, t0.format);
+                    }
+                }
                 spec.resources.push(ResSpec::Image { dim, class: num_class(t0.format), depth: false, order: super::images::shader_order(t0.format, t0.dst_sel) });
                 resources.push(Resolved::ImageTable(entries));
                 picks.push((i, at));
