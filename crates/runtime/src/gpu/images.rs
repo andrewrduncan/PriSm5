@@ -21042,3 +21042,33 @@ mod export_lease_tests {
     }
 
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod cmask_gen_tests {
+    use super::*;
+
+    /// A draw's 'no' for a CMASK (`Exec::expand_cmasks`) holds until `CMASK_GEN` moves: it moves
+    /// whenever `cmask_to_expand` can turn from no to yes. (Only moves are asserted: other tests
+    /// may move the shared generation too.)
+    #[test]
+    fn every_way_a_cmask_needs_marking_again_moves_the_generation() {
+        let g = || CMASK_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let meta = 0x5a5a_0000;
+        assert!(!im.cmask_to_expand(meta), "not a CMASK yet");
+        let g0 = g();
+        im.name_test_cmask(meta);
+        assert!(g() > g0, "named a target's CMASK");
+        assert!(im.cmask_to_expand(meta) && !im.cmask_to_expand(meta), "marked once");
+        let g1 = g();
+        im.cmask_cleared(meta);
+        assert!(g() > g1, "cleared");
+        assert!(im.cmask_to_expand(meta), "marked again after the clear");
+        if cmask_rearm() {
+            let g2 = g();
+            im.cmask_written_over(meta, 64);
+            assert!(g() > g2, "written over");
+            assert!(im.cmask_to_expand(meta), "marked again after being written over");
+        }
+    }
+}
