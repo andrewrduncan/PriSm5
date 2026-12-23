@@ -1111,7 +1111,7 @@ pub fn status() -> String {
         ) + &{
             let h = |i: usize| super::exec::HELD_EFFECTS[i].load(Ordering::Relaxed);
             format!("    CP effects without a memory write carried past runs and label waits (`DS_HELD_EFFECTS`): {} carried, {} batches submitted with some, {} dropped with their stretch\n", h(0), h(1), h(2))
-        }
+        } + &effect_stops_line()
     } else {
         String::new()
     };
@@ -1166,4 +1166,19 @@ pub fn status() -> String {
                 )
             }
         }
+}
+
+/// Stops of recording past a run at a CP effect, by the packet's opcode and whether the effect
+/// writes guest memory [none, a range] (`Cp::effect`): which effects a held stretch would have to
+/// carry to go on past them.
+pub static EFFECT_STOPS: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+
+fn effect_stops_line() -> String {
+    let mut v: Vec<(usize, u64, u64)> = (0..256).map(|i| (i, EFFECT_STOPS[i][0].load(Ordering::Relaxed), EFFECT_STOPS[i][1].load(Ordering::Relaxed))).filter(|t| t.1 + t.2 > 0).collect();
+    if v.is_empty() {
+        return String::new();
+    }
+    v.sort_by_key(|t| std::cmp::Reverse(t.1 + t.2));
+    let parts: Vec<String> = v.iter().map(|(op, none, range)| format!("{op:#x} {none}/{range}")).collect();
+    format!("    stops at CP effects by opcode (without a memory write / with one): {}\n", parts.join(", "))
 }
