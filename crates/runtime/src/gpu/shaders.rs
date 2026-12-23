@@ -5388,7 +5388,10 @@ pub fn gs_mesh_on() -> bool {
 /// where the input is read).
 fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
     let addr = with_layer(ctx(SPI_PS_INPUT_ADDR));
-    if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr }
+    // (Diagnosis, to go again: DS_FRONT_FACE_BITS=0 keeps the +1.0 / -1.0 form.)
+    static BITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bits = *BITS.get_or_init(|| std::env::var("DS_FRONT_FACE_BITS").ok().as_deref() != Some("0"));
+    if bits && addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr }
 }
 
 /// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
