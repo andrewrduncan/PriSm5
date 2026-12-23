@@ -25,12 +25,30 @@ static FOUND_N: AtomicU64 = AtomicU64::new(0);
 /// status line).
 pub static HOLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Notes made (`FOUND`'s generation: each thread's copy holds while it stands).
+static NOTES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's copy of `FOUND` and the `NOTES` it was taken at: every stage preparation and
+    /// every cut binding asks, on all threads, so the shared map's lock is taken only when a
+    /// note has been made since.
+    static COPY: std::cell::RefCell<(u64, HashMap<u64, u64>)> = std::cell::RefCell::new((0, HashMap::new()));
+}
+
 /// Resources of program `addr` read through the page table (`Spec::gpu_res`).
 pub fn bits(addr: u64) -> u64 {
     if FOUND_N.load(Ordering::Relaxed) == 0 {
         return 0;
     }
-    FOUND.lock().as_ref().and_then(|m| m.get(&addr).copied()).unwrap_or(0)
+    let n = NOTES.load(Ordering::Acquire);
+    COPY.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != n {
+            // (The count before the copy: a note made during it is taken in again next time.)
+            *c = (n, FOUND.lock().clone().unwrap_or_default());
+        }
+        c.1.get(&addr).copied().unwrap_or(0)
+    })
 }
 
 /// Whether resource `r` of program `addr` is known already.
@@ -54,6 +72,7 @@ pub fn note(addr: u64, r: usize, paged: bool) {
             return;
         }
         *e |= 1 << r;
+        NOTES.fetch_add(1, Ordering::Release);
         first
     };
     if first {
@@ -85,16 +104,18 @@ pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64,
 }
 
 thread_local! {
-    /// The last `mapped_extent`: (base, size, mapping generation) -> its result.
-    static EXTENT: std::cell::Cell<((u64, u64, (u64, u64)), u64)> = const { std::cell::Cell::new(((0, 0, (u64::MAX, 0)), 0)) };
+    /// `mapped_extent`'s results by (base, size) while the mappings (`generation`) stand: one per
+    /// table a thread binds, not only the last (a draw binds several, each a miss in turn).
+    static EXTENT: std::cell::RefCell<((u64, u64), HashMap<(u64, u64), u64>)> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
 }
 
 /// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
 /// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
 pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
-    let key = (base, size, generation);
-    let (k, v) = EXTENT.with(|c| c.get());
-    if k == key {
+    if let Some(v) = EXTENT.with(|c| {
+        let c = c.borrow();
+        if c.0 == generation { c.1.get(&(base, size)).copied() } else { None }
+    }) {
         return v;
     }
     use crate::mem::VmaKind;
@@ -103,7 +124,13 @@ pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
     let first = st.find(base).map(usable);
     let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
     drop(st);
-    EXTENT.with(|c| c.set((key, n)));
+    EXTENT.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation || c.1.len() >= 4096 {
+            *c = (generation, HashMap::new());
+        }
+        c.1.insert((base, size), n);
+    });
     n
 }
 
@@ -129,6 +156,27 @@ mod tests {
 
     /// A title's table: committed pieces with a 64 KiB reservation between them, a slot read
     /// behind it.
+    /// A thread's copy of the found programs takes in a note made after it was taken, on that
+    /// thread and on another that asked before.
+    #[test]
+    fn a_note_reaches_every_threads_copy() {
+        let (a, b) = (0x7e57_0000_1000u64, 0x7e57_0000_2000u64);
+        note(a, 3, true);
+        assert_eq!(bits(a) & (1 << 3), 1 << 3);
+        let other = std::thread::spawn(move || {
+            let before = bits(b);
+            std::thread::park();
+            (before, bits(b))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        note(b, 5, false);
+        other.thread().unpark();
+        let (before, after) = other.join().unwrap();
+        assert_eq!(before & (1 << 5), 0);
+        assert_eq!(after & (1 << 5), 1 << 5);
+        assert_eq!(bits(b) & (1 << 5), 1 << 5);
+    }
+
     #[test]
     fn memory_behind_a_hole_is_found() {
         let base = 0x87f_0000_0000u64;
