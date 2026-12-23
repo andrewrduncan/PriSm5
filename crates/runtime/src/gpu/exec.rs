@@ -8930,6 +8930,44 @@ fn a_read_of_a_label_held_back_is_seen() {
     assert!(!late_label_in(&held, &[(0xFF0, 0x10), (0x1004, 4), (0x2010, 8)]) && !late_label_in(&held, &[]) && !late_label_in(&[], &[(0, u64::MAX)]));
 }
 
+/// The values each label keeps of those written over while it was held back (`replace_late`).
+const PASSED_KEEP: usize = 8;
+
+/// Gives the label held back at `i` its next value `v`. A queue that comes to wait for the label
+/// after this must still learn of the one it had (the console's writes each reach memory, and a
+/// queue waiting there for "equal" sees every one): it goes to `passed`, the last `PASSED_KEEP`
+/// of each label.
+fn replace_late(labels: &mut Vec<(u64, u64, u8)>, i: usize, v: u64, passed: &mut Vec<(u64, u64, u8)>) {
+    let (a, old, bytes) = labels.remove(i);
+    labels.push((a, v, bytes));
+    if old == v {
+        return;
+    }
+    let same = |p: &(u64, u64, u8)| p.0 == a && p.2 == bytes;
+    if passed.iter().filter(|p| same(p)).count() >= PASSED_KEEP {
+        if let Some(first) = passed.iter().position(same) {
+            passed.remove(first);
+        }
+    }
+    passed.push((a, old, bytes));
+}
+
+#[test]
+fn a_label_written_over_keeps_the_values_it_had() {
+    let (mut held, mut passed) = (vec![(0x630, 0x11b, 8u8), (0x640, 5, 4)], Vec::new());
+    replace_late(&mut held, 0, 0x11f, &mut passed);
+    assert_eq!((&held[..], &passed[..]), (&[(0x640, 5, 4), (0x630, 0x11f, 8)][..], &[(0x630, 0x11b, 8)][..]));
+    // The same value again is no step.
+    replace_late(&mut held, 0, 5, &mut passed);
+    assert_eq!(passed.len(), 1);
+    // The last ones of each label.
+    for v in 0x120..0x130 {
+        let i = held.iter().position(|l| l.0 == 0x630).unwrap();
+        replace_late(&mut held, i, v, &mut passed);
+    }
+    assert_eq!(passed.iter().map(|p| p.1).collect::<Vec<_>>(), (0x127..0x12f).collect::<Vec<_>>());
+}
+
 /// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
 /// each written in its place, ending the run).
 pub fn late_labels_on() -> bool {
@@ -15625,6 +15663,8 @@ pub struct Exec {
     pending_promises: Vec<(u64, u64, u8)>,
     /// Plain labels not written yet (`late_label`): address, value, bytes.
     late_labels: Vec<(u64, u64, u8)>,
+    /// Values those labels had before they were written again (`replace_late`).
+    passed_labels: Vec<(u64, u64, u8)>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
@@ -17645,6 +17685,7 @@ impl Exec {
                 begun_usage: [0; 4],
                 pending_promises: Vec::new(),
                 late_labels: Vec::new(),
+                passed_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
                 pending: Default::default(),
@@ -18590,7 +18631,10 @@ impl Exec {
             return;
         }
         let commands = self.batch_shaders.len();
-        let gpu_labels = self.pending_promises.clone();
+        // (The values written over first, as the title wrote them: at the batch's completion they
+        // release who waits for them, `cp::gpu_label_written`.)
+        let mut gpu_labels = std::mem::take(&mut self.passed_labels);
+        gpu_labels.extend_from_slice(&self.pending_promises);
         note_copy_waits(xpre.is_some(), copy_wait);
         let on_c = self.batch_c;
         let reset = self.slot_reset(i);
@@ -18781,6 +18825,7 @@ impl Exec {
         self.actions.clear();
         self.raises = 0;
         self.late_labels.clear();
+        self.passed_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -23525,15 +23570,20 @@ impl Exec {
     /// before a later label, CP write or wait of this queue that it must come before
     /// (`write_late_labels`). Nothing the title records orders later work after such a write, and
     /// the hardware may take as long as it likes over it, so a value written again before then is
-    /// never written: engines leave a trail of them for crash reports (Wolverine about 1,500 a
+    /// not written, only recorded (`replace_late`): engines leave a trail of them for crash reports (Wolverine about 1,500 a
     /// frame into eight words), each of which ended a render pass here. False: write it now.
     pub fn late_label(&mut self, a: u64, v: u64, bytes: u8) -> bool {
         if !self.recording || !self.actions.is_empty() || !late_labels_on() {
             return false;
         }
         if let Some(i) = self.late_labels.iter().position(|l| l.0 == a && l.2 == bytes) {
-            self.late_labels.remove(i);
-            self.late_labels.push((a, v, bytes));
+            // A queue has come to wait for it since: both values are written, in order. (Found by
+            // reading; no run has shown a value lost here.)
+            if super::cp::cp_waited(a) {
+                self.write_late_labels();
+                return false;
+            }
+            replace_late(&mut self.late_labels, i, v, &mut self.passed_labels);
             LATE_LABELS[1].fetch_add(1, Ordering::Relaxed);
             return true;
         }
