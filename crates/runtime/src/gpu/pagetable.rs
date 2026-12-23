@@ -921,12 +921,73 @@ const PAGE_IN_MAX: u64 = 32 << 20;
 /// Once a flip: the guest memory shaders read through the table without a mapping, imported
 /// (`exec::import_missed`): programs that compute guest addresses (`Output::guest_reads`) find
 /// memory no buffer binding imported from then on. A read before that gave 0.
+///
+/// On a thread of its own. The flip's holds the display's lock, and an import may wait for the GPU:
+/// the GPU waited for the CP effects of a batch, those probably for that lock, and nothing moved
+/// again (NBA 2K27 loading a match, 2026-12-23). While one pass runs the slots stay as they are for a
+/// later flip.
 pub fn page_in_misses() {
     if misses().0 == 0 {
         return;
     }
+    static ONE: Alone = Alone::new();
+    let Some(pass) = ONE.enter() else { return };
+    let addresses = take_misses();
+    if addresses.is_empty() {
+        return;
+    }
+    let run = move || {
+        let _pass = pass;
+        page_in(addresses);
+    };
+    if let Err(e) = std::thread::Builder::new().name("gpu-page-in".into()).spawn(run) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::warn!("gpu: guest page table: no thread to import missed pages on: {e}"));
+    }
+}
+
+/// Lets one pass in at a time; it ends when what `enter` gave is dropped.
+struct Alone(std::sync::atomic::AtomicBool);
+
+struct Pass(&'static Alone);
+
+impl Alone {
+    const fn new() -> Alone {
+        Alone(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn enter(&'static self) -> Option<Pass> {
+        (!self.0.swap(true, Ordering::AcqRel)).then(|| Pass(self))
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_pass_at_a_time() {
+    static ONE: Alone = Alone::new();
+    let first = ONE.enter();
+    assert!(first.is_some() && ONE.enter().is_none());
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let _pass = first;
+        wait.recv().ok();
+    });
+    assert!(ONE.enter().is_none(), "it runs on another thread");
+    go.send(()).unwrap();
+    t.join().unwrap();
+    assert!(ONE.enter().is_some());
+}
+
+/// Imports what lies at the guest addresses shaders missed.
+fn page_in(addresses: Vec<u64>) {
     let mut room = PAGE_IN_MAX;
-    for at in take_misses() {
+    for at in addresses {
         // (What is left is read again, and reported again.)
         if room == 0 {
             break;
