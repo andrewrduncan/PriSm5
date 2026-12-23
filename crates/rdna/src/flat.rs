@@ -307,6 +307,9 @@ mod tests {
         // A load of two words next to it, and one of four over it.
         assert_eq!(find(&vertex(0xF_FFFF, |a| a.raw(&[0xf404_0604, 0xfa00_0000]), none), f), Some(UserField { word: 18, shift: 0 })); // s_load_dwordx2 s[24:25], s[8:9]
         assert_eq!(find(&vertex(0xF_FFFF, |a| a.raw(&[0xf408_0604, 0xfa00_0000]), none), f), None); // s_load_dwordx4 s[24:27], s[8:9]
+        // A typed load of two components after it: next to it, and over it.
+        assert_eq!(find(&vertex(0xF_FFFF, none, |a| a.raw(&[0xe9f1_1000, 0x8001_0c04])), f), Some(UserField { word: 18, shift: 0 })); // tbuffer_load_format_xy v12, v4, s[4:7]
+        assert_eq!(find(&vertex(0xF_FFFF, none, |a| a.raw(&[0xe9f1_1000, 0x8001_0e04])), f), None); // the same to v14
         // The other part may reach into the field.
         assert_eq!(find(&vertex(0x1F_FFFF, none, none), f), None);
         // Written again for some of the lanes.
