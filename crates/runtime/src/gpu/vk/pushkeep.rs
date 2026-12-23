@@ -137,7 +137,7 @@ mod tests {
     fn pushed_bases_stay_valid_until_another_push_or_a_new_begin() {
         let a = vk::CommandBuffer::from_raw(0x5eed_0001);
         let b = vk::CommandBuffer::from_raw(0x5eed_0002);
-        activate();
+        activate([0; 24], vk::ShaderStageFlags::COMPUTE, 32, 56);
         set_valid(a);
         set_valid(b);
         assert!(valid(a) && valid(b));
