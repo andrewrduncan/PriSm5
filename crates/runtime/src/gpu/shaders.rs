@@ -8381,6 +8381,8 @@ mod call_table_tests {
 
 /// Callees that do not decode, by their code, linked as functions that return at once (status line).
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Callees decoded by their flow alone, their words not one run (`pcflow::decode_reachable`).
+pub static CALLEES_BY_FLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `s_setpc_b64 s[k:k+1]`, by k: a callee that returns at once to a call that left its return
 /// address there.
@@ -8402,7 +8404,20 @@ fn callee_error(hash: u64, words: &[u32]) -> Option<std::rc::Rc<str>> {
     thread_local! {
         static READ: RefCell<HashMap<u64, Option<std::rc::Rc<str>>>> = RefCell::new(HashMap::new());
     }
-    READ.with(|r| r.borrow_mut().entry(hash).or_insert_with(|| rdna::pcflow::decode_callee(words).err().map(|e| e.0.to_string().into())).clone())
+    READ.with(|r| {
+        let mut r = r.borrow_mut();
+        r.entry(hash)
+            .or_insert_with(|| {
+                rdna::decode_program(words).err()?;
+                let e = rdna::pcflow::decode_callee(words).err();
+                static BY_FLOW: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+                if e.is_none() && BY_FLOW.lock().get_or_insert_with(Default::default).insert(hash) {
+                    CALLEES_BY_FLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                e.map(|e| e.0.into())
+            })
+            .clone()
+    })
 }
 
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),

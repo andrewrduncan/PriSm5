@@ -160,12 +160,17 @@ fn inline_int(op: u16) -> Option<u32> {
 
 /// The instructions a function's flow reaches from its first word: fall-through and branch
 /// targets, ending at returns and jumps (`s_setpc_b64`, `s_branch`) and program ends, in address
-/// order. None when a reached word does not decode or a target lies outside `words`.
+/// order; a jump to an address made from `s_getpc_b64` is followed too (`static_target`; one
+/// through a table is not). None when a reached word does not decode, a branch's target lies
+/// outside `words`, or the flow runs past their end.
 pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
     let mut seen = std::collections::BTreeMap::new();
     let mut todo = vec![0usize];
     while let Some(mut i) = todo.pop() {
-        while i < words.len() && !seen.contains_key(&i) {
+        while !seen.contains_key(&i) {
+            if i >= words.len() {
+                return None;
+            }
             let inst = crate::decode(words, i).ok()?;
             let next = i + inst.len as usize;
             if let Some(t) = inst.branch_target() {
@@ -177,8 +182,14 @@ pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
                 todo.push(t);
             }
             let name = inst.name();
+            let computed = name == Some("s_setpc_b64");
             let stop = matches!(name, Some("s_setpc_b64" | "s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
             seen.insert(i, inst);
+            if computed {
+                let before: Vec<Inst> = seen.range(i.saturating_sub(24)..=i).map(|(_, x)| x.clone()).collect();
+                let t = static_target(&before, before.len() - 1).map(|t| t as usize / 4);
+                todo.extend(t.filter(|&t| t < words.len()));
+            }
             if stop {
                 break;
             }
@@ -289,6 +300,14 @@ mod tests {
         assert!(decode_program(&looped).is_err());
         let pcs: Vec<u32> = decode_callee(&looped).unwrap().iter().map(|i| i.pc).collect();
         assert_eq!(pcs, [0, 4, 8, 12, 20]);
+        // 0: s_cbranch_scc0 to 24 ; 4: s_getpc_b64 s[2:3] ; 8: s_add_u32 s2, s2, 20 ;
+        // 12: s_addc_u32 s3, s3, 0 ; 16: s_setpc_b64 s[2:3] (to 28) ; 20: data ;
+        // 24, 28: s_setpc_b64 s[30:31]: the jump's target is followed.
+        let jumped = [0xBF84_0005, 0xBE82_1F00, 0x8002_9402, 0x8203_8003, 0xBE80_2002, 0xE403_0010, 0xBE80_201E, 0xBE80_201E];
+        let pcs: Vec<u32> = decode_reachable(&jumped).unwrap().iter().map(|i| i.pc).collect();
+        assert_eq!(pcs, [0, 4, 8, 12, 16, 24, 28]);
+        // Running past the end is no function.
+        assert!(decode_reachable(&[0xBF80_0000]).is_none());
     }
 
     #[test]

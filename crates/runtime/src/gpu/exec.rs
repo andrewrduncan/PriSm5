@@ -29802,9 +29802,9 @@ fn tess_line() -> String {
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
 fn callees_line() -> String {
-    match super::shaders::CALLEES_EMPTY.load(Ordering::Relaxed) {
-        0 => String::new(),
-        n => format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing)\n"),
+    match (super::shaders::CALLEES_EMPTY.load(Ordering::Relaxed), super::shaders::CALLEES_BY_FLOW.load(Ordering::Relaxed)) {
+        (0, 0) => String::new(),
+        (n, flow) => format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing), decoded by their flow: {flow}\n"),
     }
 }
 
