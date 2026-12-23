@@ -781,7 +781,8 @@ struct Span {
     start: u64,
     end: u64,
     /// The distance of the alias views it was imported through from the guest range
-    /// (`sections::alias_of(0, slot)`; 0: imported at the guest addresses).
+    /// (`sections::alias_of(0, slot)`; 0: imported at the guest addresses, or its memory holds
+    /// the pages themselves, `hal::holds_pages`, and needs no address of theirs any more).
     alias: u64,
     buffer: hal::Buffer,
     mem: hal::Memory,
@@ -1006,16 +1007,23 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     }
     drop(gy);
     let Some(f) = FREEING.try_lock() else { return true };
-    f.iter().any(|&(s, e)| s < end && base < e)
+    f.iter().any(|&(s, e, _)| s < end && base < e)
+}
+
+/// Whether one of the imports `(start, end, alias)` uses the alias views of guest [base, end)
+/// that lie `alias` from it (`Span::alias`).
+fn holds_alias(mut imports: impl Iterator<Item = (u64, u64, u64)>, base: u64, end: u64, alias: u64) -> bool {
+    imports.any(|(s, e, a)| a == alias && s < end && base < e)
 }
 
 /// `imports_may_cover` for the imports made through alias slot `slot` alone (a mapping made
 /// again over the range takes another slot, and its import holds that one: Madden 27's
-/// transient heap, mapped again at each scene change, held every slot so).
+/// transient heap, mapped again at each scene change, held every slot so). An import whose
+/// memory holds the pages themselves keeps no slot once it is made.
 pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
     let end = base.saturating_add(len);
     let alias = crate::sections::alias_of(0, slot);
-    // (Imports in progress and those being freed: their slot is not kept, any counts.)
+    // (Imports in progress: their slot is not kept, any counts.)
     {
         let Some(m) = IMPORTING.try_lock() else { return true };
         if m.iter().any(|x| x.start < end && base < x.end) {
@@ -1023,22 +1031,22 @@ pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
         }
     }
     let Some(g) = SPANS.try_read() else { return true };
-    if g.iter().any(|s| s.alias == alias && s.start < end && base < s.end) {
+    if holds_alias(g.iter().map(|s| (s.start, s.end, s.alias)), base, end, alias) {
         return true;
     }
     drop(g);
     let Some(gy) = GRAVEYARD.try_lock() else { return true };
-    if gy.iter().any(|d| d.span.alias == alias && d.span.start < end && base < d.span.end) {
+    if holds_alias(gy.iter().map(|d| (d.span.start, d.span.end, d.span.alias)), base, end, alias) {
         return true;
     }
     drop(gy);
     let Some(f) = FREEING.try_lock() else { return true };
-    f.iter().any(|&(s, e)| s < end && base < e)
+    holds_alias(f.iter().copied(), base, end, alias)
 }
 
 /// Dropped imports being freed outside the graveyard's lock (`reap_dead_spans`):
-/// their guest ranges, pinned until then.
-static FREEING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// their guest ranges, pinned until then, and `Span::alias`.
+static FREEING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Frees dropped imports and images no batch can use any more (completion
 /// thread), evicts images when video memory runs short, then decommits the
@@ -1224,7 +1232,7 @@ fn reap_dead_spans() {
         }
         GRAVEYARD_LEN.store(g.len() as u64, Ordering::Release);
         if !out.is_empty() {
-            FREEING.lock().extend(out.iter().map(|s| (s.start, s.end)));
+            FREEING.lock().extend(out.iter().map(|s| (s.start, s.end, s.alias)));
         }
         out
     };
@@ -1241,7 +1249,7 @@ fn reap_dead_spans() {
         SPANS_FREED[0].fetch_add(1, Ordering::Relaxed);
         SPANS_FREED[1].fetch_add(span.end - span.start, Ordering::Relaxed);
         let mut f = FREEING.lock();
-        if let Some(k) = f.iter().position(|&r| r == (span.start, span.end)) {
+        if let Some(k) = f.iter().position(|&r| r == (span.start, span.end, span.alias)) {
             f.swap_remove(k);
         }
     }
@@ -4842,6 +4850,8 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     match imported {
         Ok((buffer, mem, va)) => {
             let ns = t0.elapsed().as_nanos() as u64;
+            // (Asked before the list's lock: a chunk being made holds the chunks' own.)
+            let alias = if hal::holds_pages(mem) { 0 } else { alias };
             let mut g = spans_write();
             if me.0.stale.load(Ordering::SeqCst) {
                 // No batch saw it: freed now.
@@ -6475,6 +6485,23 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
 #[cfg(test)]
 mod raise_order_tests {
     use super::writes_from_cpu;
+
+    /// Guest memory mapped again at the same addresses: the new import holds its own alias
+    /// slot, not the old mapping's, and one that holds the pages themselves holds none.
+    #[test]
+    fn an_import_holds_its_own_alias_slot_alone() {
+        let slot = |n| crate::sections::alias_of(0, n);
+        let (a, e) = (0x11_8080_0000, 0x11_8100_0000);
+        let held = |imports: &[(u64, u64, u64)], n| holds_alias(imports.iter().copied(), a, e, slot(n));
+        // Imported again over a wider range through slot 1: slot 0 is free.
+        let again = [(0x11_8000_0000, 0x11_8400_0000, slot(1))];
+        assert!(held(&again, 1) && !held(&again, 0));
+        // Its memory holds the pages (`hal::holds_pages`): no slot is.
+        let pages = [(a, e, 0)];
+        assert!((0..crate::sections::alias_slots() as u8).all(|n| !held(&pages, n)));
+        // Beside the range, in the same slot.
+        assert!(!held(&[(e, e + 0x1000, slot(0)), (a - 0x1000, a, slot(0))], 0));
+    }
 
     #[test]
     fn only_interrupts_leave_later_gpu_writes_free() {
