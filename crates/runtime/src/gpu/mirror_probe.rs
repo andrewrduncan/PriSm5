@@ -392,6 +392,7 @@ mod win {
             c.limits.sparse_address_space_size >> 30,
             c.families
         ));
+        say(&format!("device: {}", c.buffer_limits()));
         match super::super::resident::make_for_fe2_noted(&say) {
             Ok(s) => {
                 say(&format!("made: {s}"));

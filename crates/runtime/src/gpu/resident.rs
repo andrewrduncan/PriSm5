@@ -1795,14 +1795,16 @@ pub fn make_for_fe2() -> Result<String, String> {
 pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
     if MIRROR.get().is_none() {
         note("mirror: making the sparse buffer");
-        let m = make_mirror()?;
+        let m = make_mirror(note)?;
         note(&format!("mirror: made, {} GiB", rdna::translate::block_zero() >> 30));
         let _ = MIRROR.set(m);
     }
     let m = MIRROR.get().ok_or("no mirror")?;
     let at = held_end() - m.page;
     let data: Vec<u8> = (0..m.page).map(|i| (i * 7 + 3) as u8).collect();
-    note("mirror: binding its last page, writing it");
+    note("mirror: binding its last page");
+    back(at, m.page)?;
+    note("mirror: bound; writing it");
     upload_now(at, &data)?;
     note("mirror: reading it back");
     if readback_now(at, m.page)? != data {
@@ -2429,7 +2431,7 @@ static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
 /// The block with its mirror, in the larger of the two sizes the driver makes
 /// (`rdna::translate::mirror_offset`); `DS_BLOCK_GIB=42`: the small one alone, on any driver.
 #[cfg(gpu_vulkan)]
-fn make_mirror() -> Result<Mirror, String> {
+fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     if !ctx().sparse_buffers {
         return Err("sparse buffers not enabled".into());
     }
@@ -2440,7 +2442,7 @@ fn make_mirror() -> Result<Mirror, String> {
     let mut why = String::new();
     for &packed in block_sizes(std::env::var("DS_BLOCK_GIB").ok().as_deref()) {
         rdna::translate::set_block_packed(packed);
-        match make_mirror_sized() {
+        match make_mirror_sized(note) {
             Ok(m) => return Ok(m),
             Err(e) => {
                 crate::warn!("resident: no mirror of {} GiB: {e}", rdna::translate::block_zero() >> 30);
@@ -2464,7 +2466,7 @@ fn block_sizes(asked: Option<&str>) -> &'static [bool] {
 
 /// The mirror in the size the session's block has now.
 #[cfg(gpu_vulkan)]
-fn make_mirror_sized() -> Result<Mirror, String> {
+fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let c = ctx();
     let held = rdna::translate::block_zero();
     // (Behind the mirror the zero page and the page table, reached from its address: `block`.)
@@ -2487,8 +2489,11 @@ fn make_mirror_sized() -> Result<Mirror, String> {
     // (Named before the call: a driver that fails or stops in it leaves this as the last line,
     // issue #7.)
     crate::info!("resident: making the mirror: a sparse buffer of {} GiB, at the address the driver gives", size >> 30);
+    note(&format!("mirror: creating a sparse buffer of {} MiB, usage {:#x}", size >> 20, c.addressable(usage).as_raw()));
     let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?;
+    note("mirror: created; asking what memory it needs");
     let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
+    note(&format!("mirror: pages of {} KiB, memory types {:#x}; asking for its address", req.alignment >> 10, req.memory_type_bits));
     let Some(mem_type) = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err("no device-local memory type for the mirror".into());
@@ -2510,7 +2515,8 @@ fn make_mirror_sized() -> Result<Mirror, String> {
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
     let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() };
-    if let Err(e) = back_tail(&m, va) {
+    note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
+    if let Err(e) = back_tail(&m, va, note) {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err(e);
     }
@@ -2522,7 +2528,7 @@ fn make_mirror_sized() -> Result<Mirror, String> {
 /// within 2 MiB, so that the card can map it by large pages as it does an ordinary buffer's: every
 /// lookup reads it. `va`: the mirror's device address.
 #[cfg(gpu_vulkan)]
-fn back_tail(m: &Mirror, va: u64) -> Result<(), String> {
+fn back_tail(m: &Mirror, va: u64, note: &dyn Fn(&str)) -> Result<(), String> {
     use super::block;
     let c = ctx();
     let t = block::tail_binds(va, m.page);
@@ -2534,12 +2540,15 @@ fn back_tail(m: &Mirror, va: u64) -> Result<(), String> {
         format!("vkAllocateMemory (page table, {} MiB): {e}", t.bytes >> 20)
     })?;
     super::vk::track_mem(mem, Some("the page table"), std::panic::Location::caller(), t.bytes, c.is_local(m.mem_type));
+    note(&format!("mirror: {} MiB allocated from memory type {}; binding them", t.bytes >> 20, m.mem_type));
     let binds = t.binds.map(|(at, off, n)| vk::SparseMemoryBind::default().resource_offset(at).size(n).memory(mem).memory_offset(off));
     bind_pages_now(m, &binds, &[], " (page table)").inspect_err(|_| free_block_now(mem))
 }
 
+/// The mirror as a Metal placement-sparse buffer (pages of `SPARSE_PAGE`), its pages mapped to
+/// placement heaps of BLOCK bytes (`alloc_block_now`).
 #[cfg(gpu_metal)]
-fn make_mirror() -> Result<Mirror, String> {
+fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let size = MIRROR_END - MIRROR_BASE;
     let page = hal::metal::backend::SPARSE_PAGE;
     let buf = hal::metal::backend::sparse_buffer(size)?;
@@ -3367,7 +3376,7 @@ pub fn init() {
     if !wanted() || MIRROR.get().is_some() {
         return;
     }
-    match make_mirror() {
+    match make_mirror(&|_| {}) {
         Ok(m) => {
             let _ = MIRROR.set(m);
         }

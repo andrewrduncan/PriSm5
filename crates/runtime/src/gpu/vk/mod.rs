@@ -3028,6 +3028,22 @@ pub fn checkpoint_report() -> String {
 }
 
 impl Ctx {
+    /// What bounds a large buffer here, in words: the driver's version, the largest buffer it
+    /// names, and the video memory the CPU can reach (256 MiB: no Resizable BAR).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn buffer_limits(&self) -> String {
+        let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+        let v = unsafe {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
+            self.instance.get_physical_device_properties2(self.pdev, &mut p2);
+            p2.properties.driver_version
+        };
+        let both = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let p = &self.mem_props;
+        let seen = p.memory_types_as_slice().iter().filter(|t| t.property_flags.contains(both)).map(|t| p.memory_heaps[t.heap_index as usize].size).max().unwrap_or(0);
+        format!("driver {}.{}.{} ({v:#x}), largest buffer {} MiB, video memory the CPU can reach {} MiB", v >> 22, (v >> 12) & 0x3ff, v & 0xfff, m4.max_buffer_size >> 20, seen >> 20)
+    }
+
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
