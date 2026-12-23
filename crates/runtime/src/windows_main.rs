@@ -829,6 +829,10 @@ fn main() {
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
+    // Front end 2's choice, settled here, before the game's threads start (R2): on AMD's Windows
+    // driver it may ask a separate process first and set DS_FE2 for this start
+    // (`gpu::mirror_probe`), and everything after reads the settled answer.
+    let _ = gpu::fe2::wanted();
     // Under front end 2 (the default) and with `--host` this process only
     // hosts prism5 (its debugger; `hosted::wants_host`).
     if hosted::wants_host() {

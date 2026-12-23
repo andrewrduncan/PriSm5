@@ -22,6 +22,8 @@ pub const REFUSED: u32 = 3;
 pub const TIMED_OUT: u32 = 4;
 /// Its own limit; the start waits a little longer.
 pub const PROBE_SECS: u64 = 20;
+/// STATUS_STACK_BUFFER_OVERRUN: a fail-fast, our own aborts' way out.
+pub const FAST_FAIL: u32 = 0xC000_0409;
 /// The answer, for the processes a start starts (the hosted game): "yes" or "no", a tab, the line.
 pub const SAID_ENV: &str = "DS_MIRROR_PROBE_SAID";
 
@@ -71,6 +73,9 @@ pub fn verdict(end: &End, mode: Mode) -> (bool, bool) {
     let keep = !matches!(mode, Mode::Crash);
     match end {
         End::Ended(c) if *c == MADE => (true, keep),
+        // (A fast fail, 0xC0000409, is how our own aborts end too, a panic among them: not
+        // kept as the driver's answer, R2.)
+        End::Faulted(FAST_FAIL) => (false, false),
         End::Ended(_) | End::Faulted(_) => (false, keep),
         End::Other(_) => (false, false),
     }
@@ -364,6 +369,7 @@ mod tests {
         assert_eq!(verdict(&End::Faulted(0xC000_0005), Mode::Default), (false, true));
         assert_eq!(verdict(&End::Other("did not end within 20 s".into()), Mode::Default), (false, false));
         assert_eq!(verdict(&End::Faulted(0xC000_0005), Mode::Crash), (false, false));
+        assert_eq!(verdict(&End::Faulted(FAST_FAIL), Mode::Default), (false, false));
         // The log's line names how it ended, its last line, and what follows.
         let l = line(&End::Faulted(0xC000_0005), Mode::Default, 1.5, "1.234 s mirror: making a sparse buffer of 84 GiB");
         assert!(l.contains("faulted (code 0xc0000005) in 1.50 s") && l.contains("'1.234 s mirror: making") && l.contains("front end 2 off for this device, driver and build"), "{l}");
