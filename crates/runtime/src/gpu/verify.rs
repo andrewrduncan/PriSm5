@@ -190,26 +190,44 @@ fn is_fill(p: &Prepared) -> bool {
 /// `v_mov_b32` of an inline 0 or -1 and one `buffer_store_format_x` of it at that index through
 /// the V# in s[0:3]. Star Wars Galactic Racer clears its display buffers' CMASK so every frame
 /// (cs 0x107f04fb00, 2026-12-15): not known, each clear was read back after a GPU drain.
+///
+/// The same kernel takes its word from the user SGPR after the V#, s4 (Madden 27's cs 0x1120003100,
+/// 38 dispatches a frame: it clears depth by HTILE 0xfffc000f, "nothing cleared", and zeros over
+/// the depth itself. Not known, the zeros never reached the depth image: every pose the players had
+/// been in stayed in it, and whatever moved away from the camera failed the depth test).
 const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
 
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
 fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
-    if p.user.len() < 4 || !matches(&p.insts, CONST_FILL) {
+    if p.user.len() < 4 {
         return None;
     }
-    let (ix, mov, st) = (&p.insts[0], &p.insts[1], &p.insts[2]);
-    let v = match mov.src(0) {
-        128 => 0,
-        193 => u32::MAX,
-        _ => return None,
-    };
-    if st.vdst() != mov.vdst() || st.buf_vaddr() != ix.vdst() || st.buf_srsrc() != 0 || !st.buf_idxen() {
-        return None;
-    }
+    let v = const_fill_word(&p.insts, &p.user)?;
     let d = Vsharp::decode(&p.user[0..4]);
     (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
+}
+
+/// The word `const_fill_value`'s kernel stores, when its code is that kernel: an inline 0 or -1, or
+/// the user SGPR of `user` it moves (past the V# in s[0:3]; one the dispatch does not set is not
+/// known), stored through s[0:3] at the index it computed.
+fn const_fill_word(insts: &[rdna::Inst], user: &[u32]) -> Option<u32> {
+    if !matches(insts, CONST_FILL) {
+        return None;
+    }
+    let (ix, mov, st) = (&insts[0], &insts[1], &insts[2]);
+    // (The index must survive the move: computed into the register the word goes to, it would be
+    // overwritten before the store uses it.)
+    if st.vdst() != mov.vdst() || st.buf_vaddr() != ix.vdst() || mov.vdst() == ix.vdst() || st.buf_srsrc() != 0 || !st.buf_idxen() {
+        return None;
+    }
+    match mov.src(0) {
+        128 => Some(0),
+        193 => Some(u32::MAX),
+        s @ 4..=31 => user.get(s as usize).copied(),
+        _ => None,
+    }
 }
 
 /// The constant-buffer fill kernel: the element index (`v_lshl_add_u32`, as the fill kernel's),
@@ -685,6 +703,33 @@ mod tests {
 
     fn decode(code: &[u32]) -> Vec<rdna::Inst> {
         rdna::decode_program(code).expect("decodes")
+    }
+
+    /// v1 = (s5 << 6) + v0; v2 = s4; s[0:3][v1] = v2 (assembled here).
+    const REG_FILL_CODE: [u32; 6] = [0xd746_0001, 0x0401_0c05, 0x7e04_0204, 0xe010_2000, 0x8000_0201, 0xbf81_0000];
+
+    #[test]
+    fn the_fill_with_its_word_in_a_user_register_is_known() {
+        let word = |code: &[u32], user: &[u32]| const_fill_word(&decode(code), user);
+        let user = [0, 0, 0, 0, 0xfffc_000f];
+        assert_eq!(word(&REG_FILL_CODE, &user), Some(0xfffc_000f));
+        // A register the dispatch does not set, and one of the V#'s own.
+        assert_eq!(word(&REG_FILL_CODE, &user[..4]), None);
+        let mut code = REG_FILL_CODE;
+        code[2] = 0x7e04_0203;
+        assert_eq!(word(&code, &user), None);
+        // The inline words as before.
+        code[2] = 0x7e04_0280;
+        assert_eq!(word(&code, &user), Some(0));
+        code[2] = 0x7e04_02c1;
+        assert_eq!(word(&code, &user), Some(u32::MAX));
+        // The word moved over the index, and another resource stored through.
+        let mut code = REG_FILL_CODE;
+        (code[2], code[4]) = (0x7e02_0204, 0x8000_0101);
+        assert_eq!(word(&code, &user), None);
+        let mut code = REG_FILL_CODE;
+        code[4] |= 1 << 16;
+        assert_eq!(word(&code, &user), None);
     }
 
     #[test]
