@@ -1266,8 +1266,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// tracks guest writes (Windows' host, Linux's userfaultfd write watch). macOS has no write
 /// tracking (`platform::macos::write_watch`): front end 2 cannot learn which pages stayed clean
 /// and copies them again (Demon's Souls on Metal: ~2.9 TB uploaded in 110 s, median frame 63 ms
-/// against 36 ms without it), so there the old front end is the default. `DS_FE2=0` / `=1`
-/// chooses. Read once: shader specs follow it, so the pipelines precompiled at a session's start
+/// against 36 ms without it), so there the old front end is the default. Off too where the player
+/// turned the graphics address range off (`resident::range`). `DS_FE2=0` / `=1` chooses. Read once: shader specs follow it, so the pipelines precompiled at a session's start
 /// match.
 pub fn wanted() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1276,6 +1276,10 @@ pub fn wanted() -> bool {
         Some("1") => true,
         // (Where a separate process of ours made the mirror first, on AMD's Windows driver:
         // `mirror_probe`, issue #7.)
+        _ if super::resident::range() == dsconfig::address_range::AddressRange::Off => {
+            super::resident::note_range(true);
+            false
+        }
         _ => cfg!(not(target_os = "macos")) && super::mirror_probe::allows(),
     })
 }
@@ -6202,10 +6206,12 @@ pub fn init() {
     let made = match super::resident::make_for_fe2() {
         Ok(s) => s,
         Err(e) => {
-            crate::error!("fe2: no mirror: {e}; front end 2 off");
+            crate::error!("fe2: no mirror: {e}; front end 2 off ({})", super::mirror_probe::advice(super::resident::range()));
+            super::resident::note_range(false);
             return;
         }
     };
+    super::resident::note_range(true);
     if super::pagetable::address() == 0 {
         crate::error!("fe2: no guest page table (device addresses); front end 2 off");
         return;

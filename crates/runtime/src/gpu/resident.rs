@@ -59,6 +59,7 @@ use crate::gpu::vk::FreeTracked as _;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
+use dsconfig::address_range::AddressRange;
 use parking_lot::Mutex;
 use crate::platform::guestvm as vm;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -2428,8 +2429,24 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 
 static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
 
-/// The block with its mirror, in the larger of the two sizes the driver makes
-/// (`rdna::translate::mirror_offset`); `DS_BLOCK_GIB=42`: the small one alone, on any driver.
+/// The size this start asks for, the only one: the player's choice (`dsconfig::address_range`), or
+/// `DS_BLOCK_GIB` (84, 42 or off) over it. Read once: the separate check (`mirror_probe`), shader
+/// specs and the mirror itself all go by it.
+pub fn range() -> AddressRange {
+    static R: std::sync::OnceLock<AddressRange> = std::sync::OnceLock::new();
+    *R.get_or_init(|| range_of(std::env::var("DS_BLOCK_GIB").ok().as_deref(), || dsconfig::address_range::read(&dsconfig::paths::Paths::current())))
+}
+
+fn range_of(switch: Option<&str>, setting: impl Fn() -> AddressRange) -> AddressRange {
+    switch.and_then(AddressRange::from_key).unwrap_or_else(setting)
+}
+
+/// Leaves word for PriSm5 OS whether this start got its range (`dsconfig::address_range::fell_back`).
+pub fn note_range(got: bool) {
+    dsconfig::address_range::note_fallback(&dsconfig::paths::Paths::current(), (!got).then(range));
+}
+
+/// The block with its mirror, in the start's size ([`range`], `rdna::translate::mirror_offset`).
 #[cfg(gpu_vulkan)]
 fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     if !ctx().sparse_buffers {
@@ -2439,29 +2456,8 @@ fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     if super::block::settled() {
         return Err("the zero page and the page table were made before the mirror".into());
     }
-    let mut why = String::new();
-    for &packed in block_sizes(std::env::var("DS_BLOCK_GIB").ok().as_deref()) {
-        rdna::translate::set_block_packed(packed);
-        match make_mirror_sized(note) {
-            Ok(m) => return Ok(m),
-            Err(e) => {
-                crate::warn!("resident: no mirror of {} GiB: {e}", rdna::translate::block_zero() >> 30);
-                why = e;
-            }
-        }
-    }
-    rdna::translate::set_block_packed(false);
-    Err(why)
-}
-
-/// The sizes to ask for in turn (whether packed), by `DS_BLOCK_GIB`.
-#[cfg(gpu_vulkan)]
-fn block_sizes(asked: Option<&str>) -> &'static [bool] {
-    match asked {
-        Some("42") => &[true],
-        Some("84") => &[false],
-        _ => &[false, true],
-    }
+    rdna::translate::set_block_packed(range() == AddressRange::Small);
+    make_mirror_sized(note).inspect_err(|_| rdna::translate::set_block_packed(false))
 }
 
 /// The mirror in the size the session's block has now.
@@ -5395,6 +5391,17 @@ pub fn one_off_now(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+
+    /// A start asks for one size: the player's, `DS_BLOCK_GIB` over it, and a value that isn't one
+    /// changes nothing. (Only the small one packs the block.)
+    #[test]
+    fn a_start_asks_for_the_players_size_alone() {
+        use AddressRange::*;
+        for set in [Large, Small, Off] {
+            assert_eq!((range_of(None, || set), range_of(Some("63"), || set)), (set, set));
+            assert_eq!((range_of(Some("84"), || set), range_of(Some("42"), || set), range_of(Some("off"), || set)), (Large, Small, Off));
+        }
+    }
 
     /// Pages of the mirror's blocks in system memory are taken after every free page in video
     /// memory, whatever the order they were freed in.
