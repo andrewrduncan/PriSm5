@@ -15623,6 +15623,8 @@ pub struct Exec {
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
     reported: HashMap<String, u64>,
+    /// Programs whose work was left out (`lost`).
+    lost: super::lost::Lost,
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
     name: String,
@@ -17614,6 +17616,7 @@ impl Exec {
                 args_read: false,
                 dispatched: false,
                 reported: HashMap::new(),
+                lost: Default::default(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
                 ballast_kind: ballast_kind(name),
@@ -17783,6 +17786,17 @@ impl Exec {
                 eager_action: None,
                 batch_count: 0,
             })
+        }
+    }
+
+    /// Work of the title left out for `why`: an error line, once per program (`lost`).
+    fn lose(&mut self, cp: &Cp, work: super::lost::Work, programs: [u64; 2], why: &str) {
+        // (Left out on purpose, and counted apart: `async_line`.)
+        if why == ASYNC_PENDING {
+            return;
+        }
+        if let Some(m) = self.lost.note(work, programs, cp.packet_address(), why) {
+            crate::error!("gpu[{}]: {m}", self.name);
         }
     }
 
@@ -26791,6 +26805,7 @@ impl Exec {
         if let Err(e) = r {
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
+                self.lose(cp, super::lost::Work::Dispatch, [cs_addr(cp), 0], &e);
                 self.report(e);
             }
         } else if sync_mode_on(&self.name, false) || (!self.deferred && sync_cs(cs_addr(cp))) {
@@ -27574,6 +27589,7 @@ impl Exec {
         if let Err(e) = r {
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
+                self.lose(cp, super::lost::Work::Dispatch, [cs_addr(cp), 0], &e);
                 self.report(e);
             }
         } else if sync_mode_on(&self.name, true) {

@@ -3133,6 +3133,8 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
 pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
     exec::imports_may_cover_in(base, len, slot)
 }
+/// Work of the title left out, told as an error.
+mod lost;
 #[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]
@@ -4600,6 +4602,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
     s.push_str(&zk::status_line());
+    s.push_str(&lost::status_line());
     {
         let k = images::Images::keyed_views();
         if k[0] + k[1] > 0 {
