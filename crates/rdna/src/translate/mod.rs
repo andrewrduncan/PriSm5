@@ -1679,6 +1679,18 @@ fn scalar_reads() -> bool {
     ASKED.get_or_init(|| std::env::var("DS_SCALAR_READS").ok().map(|v| v == "1")).unwrap_or(addressed)
 }
 
+/// Programs translated [with scalar reads, long ones without them] (`T::scalar_reads_here`).
+pub static SCALAR_PROGRAMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The status line's words for scalar reads: none where they're off.
+pub fn scalar_reads_line() -> String {
+    if !scalar_reads() {
+        return String::new();
+    }
+    let n = |i: usize| SCALAR_PROGRAMS[i].load(std::sync::atomic::Ordering::Relaxed);
+    format!("scalar reads in {} programs, {} long ones without (their bases from the header)", n(0), n(1))
+}
+
 /// Whether long programs check the addresses they load from though the table's, the mirror's and the
 /// zero page's stand in them (`DS_ADDRESS_CHECKS=0`: not).
 fn address_checks() -> bool {
@@ -3266,12 +3278,20 @@ impl<'a> T<'a> {
         self.global_var(pt, StorageClass::StorageBuffer)
     }
 
+    /// Whether this program declares its reads read-only ([`scalar_reads`]): not a long program
+    /// that reads the bases from its header where the others are handed them (RADV's split,
+    /// `uses_pushed_bases`): there the addresses lie in scalar registers and more of them spill
+    /// (R2's condition, 2026-12-23).
+    fn scalar_reads_here(&self) -> bool {
+        scalar_reads() && !(fixed_addresses().is_none() && base_push().is_some() && !uses_pushed_bases(self))
+    }
+
     /// The variable a scalar load reads buffer variable `var` through: with [`scalar_reads`] one of
     /// the same binding that is said not to be written. (A driver takes every buffer of a program
     /// that stores to any, be it our own watchdog's record, for written: RADV then makes vector
     /// loads of scalar ones, as behind pointers.)
     pub fn scalar_view(&mut self, var: Word) -> Word {
-        if !scalar_reads() {
+        if !self.scalar_reads_here() {
             return var;
         }
         if let Some(&v) = self.buffer_views.get(&(var, SCALAR_VIEW)) {
@@ -3290,7 +3310,7 @@ impl<'a> T<'a> {
     /// [`scalar_reads`] it is the member of a block decorated NonWritable.
     pub fn read_ptr(&mut self, ty: Word, at: Word) -> R<Word> {
         let sc = StorageClass::PhysicalStorageBuffer;
-        if !scalar_reads() {
+        if !self.scalar_reads_here() {
             let pt = self.b.type_pointer(None, sc, ty);
             return e(self.b.convert_u_to_ptr(pt, None, at));
         }
@@ -6305,6 +6325,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
+    // (Counted: programs with scalar reads, and the long ones left without them, `scalar_reads_line`.)
+    if scalar_reads() {
+        SCALAR_PROGRAMS[usize::from(!tr.scalar_reads_here())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, pair_waves: tr.pair, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
 }
 
