@@ -518,7 +518,7 @@ fn run() -> Result<(), String> {
     gpu::precompile::pipelines_ahead();
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
-    info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
+    info!("Linux recording quick wins: tsc={}", gpu::record_opts::tsc());
     if offscreen { gpu::tune::set("headless_present", 0); }
     if (headless || load_only) && std::env::var("DS_BACKEND").ok().as_deref() == Some("native") {
         eprintln!("DS_BACKEND=native: needs the GPU (not --headless or a load-only run)");

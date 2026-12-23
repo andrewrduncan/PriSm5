@@ -26717,13 +26717,13 @@ impl Exec {
         if found.tr.atomic64_fallbacks != [0; 3] {
             super::shaders::note_atomic64_run();
         }
-        let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
+        let facts = found.tr.binding_facts;
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
             self.note_kinds(2, found.reads.len());
         }
         super::images::BINDING_SHADER.with(|s| s.set(p.addr));
-        let res_info = facts.map_or_else(|| rdna::translate::res_info_offset(&found.tr.plan) as usize, |f| f.res_info);
+        let res_info = facts.res_info;
         let nb = found.tr.out.bindings.len();
         // A recycled binding's vectors keep their capacity (`recycle`).
         let mut bound = self.bound_pool.pop().unwrap_or_default();
@@ -26742,13 +26742,13 @@ impl Exec {
         {
             // Address-mode translations: the zero page in the address block's
             // header (`Spec::addresses`).
-            let addr_at = facts.map_or_else(|| rdna::translate::addr_info_offset(&found.tr.plan) as usize, |f| f.addr_info);
-            let has_marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
+            let addr_at = facts.addr_info;
+            let has_marks = facts.marks;
             // (Every address-mode or GPU-resolved stage reads it: a GPU-resolved scalar load
             // outside the guest span reads the zero page, buffers or none. Before 2026-11-18 only
             // stages with address-mode buffers had it, and a block's dwords start at zero.)
             let spec = &found.tr.spec;
-            if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || found.tr.out.guest_reads || facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Address(_))), |f| f.address) {
+            if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || found.tr.out.guest_reads || facts.address {
                 p.sgpr_data[addr_at] = fx.zero_va as u32;
                 p.sgpr_data[addr_at + 1] = (fx.zero_va >> 32) as u32;
             }
@@ -27107,7 +27107,7 @@ impl Exec {
                                 let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                 bound.writes.push((base, size));
                                 if write_journal_on() {
-                                    let marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
+                                    let marks = facts.marks;
                                     journal_write(base, size, &self.name, p.addr, i as u32, if from_mirror.is_some() { "mirrored" } else { "home" }, marks && from_mirror.is_some());
                                 }
                                 if super::xwait::on() {
@@ -27115,7 +27115,7 @@ impl Exec {
                                 }
                                 if matches!(*res_i, Resolved::Buffer(_)) {
                                     bound.sized_writes.push((base, size));
-                                    if from_mirror.is_some() && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks) {
+                                    if from_mirror.is_some() && facts.marks {
                                         bound.marked_writes.push((base, size));
                                     }
                                 }
@@ -27567,7 +27567,7 @@ impl Exec {
         }
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
-        if self.held && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_))), |f| f.storage_image) {
+        if self.held && facts.storage_image {
             self.stop("storage image");
             return Err(STOPPED.into());
         }
@@ -27827,7 +27827,7 @@ impl Exec {
         let Some((ring, ring_ptr)) = self.slots[self.cur].rings[which] else { return Err("no SGPR data ring".into()) };
         // A uniform buffer (`Spec::sgpr_ubo`) is bound at its alignment, with
         // the translation's whole uvec4 array (16-byte rounding).
-        let ubo = if super::record_opts::static_bind() { p.tr.binding_facts.uniform } else { p.tr.out.bindings.iter().any(|b| b.kind == BindingKind::SgprUniform) };
+        let ubo = p.tr.binding_facts.uniform;
         let pc = p.tr.out.sgpr_pc;
         // A batched translation's uniform window of the ring (`Spec::sgpr_ubo`
         // 3): its data placed as for a storage buffer.

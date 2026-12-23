@@ -7,18 +7,6 @@ pub fn tsc() -> bool {
     *ON.get_or_init(|| std::env::var("DS_RECORD_TSC").ok().as_deref() == Some("1"))
 }
 
-/// A stage's binding facts come from its translation (`BindingFacts`, made with it), not from a
-/// scan of its bindings at each bind. On by default since 2026-12-23 on both systems; was opt-in
-/// on Linux only, from the start of the history (squashed, so no reason is recorded). The facts
-/// are made in one place (`shaders::translated`) from the same bindings and plan the translation
-/// keeps, and nothing changes those afterwards, so both ways give the same answers.
-/// `DS_RECORD_STATIC_BIND=0`: the scan, until the DeS texture-streaming and Madden gates (R2) pass
-/// and the scan goes.
-pub fn static_bind() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RECORD_STATIC_BIND").ok().as_deref() != Some("0"))
-}
-
 /// A default-off switch read once (`DS_REC_*=1`).
 macro_rules! rec_switch {
     ($(#[$m:meta])* $name:ident, $var:literal) => {
@@ -85,7 +73,11 @@ fn ticks_elapsed(start: u64, end: u64, ns_per_tick: f64) -> Duration {
     Duration::from_nanos((end.saturating_sub(start) as f64 * ns_per_tick) as u64)
 }
 
-/// Facts derived only from an immutable translation/plan, never from a guest descriptor.
+/// Facts derived only from an immutable translation/plan, never from a guest descriptor. Made in
+/// one place (`shaders::translated`) from the bindings and plan the translation keeps, which
+/// nothing changes afterwards: binding a stage reads them here (the scan of its bindings at each
+/// bind, `DS_RECORD_STATIC_BIND=0`, went once DeS's texture streaming and Madden passed with
+/// them, 2026-12-2x).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingFacts {
     pub res_info: usize, pub addr_info: usize,
