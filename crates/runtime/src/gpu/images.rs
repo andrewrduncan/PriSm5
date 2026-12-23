@@ -1679,6 +1679,9 @@ pub fn note_depth16(base: u64, yes: bool) {
 /// surface last drawn in `depth` both cover reads the depth: drawn in the same frame or later
 /// (`lookup`). Frames, not draws: in one frame the depth goes first, a depth view being what the
 /// texture asks for.
+/// `lookup`'s ties won by the depth where the colour image was first drawn after it in the frame.
+pub static LATER_COLOUR_TIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn depth_is_newer(colour: Option<u64>, depth: Option<u64>) -> bool {
     depth.is_some_and(|d| d >= colour.unwrap_or(0))
 }
@@ -3421,11 +3424,16 @@ pub struct UseStamp(&'static Stamps);
 pub struct Stamps {
     used: std::sync::atomic::AtomicU64,
     drawn: std::sync::atomic::AtomicU64,
+    /// `DRAW_ORDER` at its first draw in its last drawn frame (for a count only: `lookup`'s ties).
+    order: std::sync::atomic::AtomicU64,
 }
+
+/// Images' first draws in a frame, in recording order (`Stamps::order`).
+static DRAW_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -3454,6 +3462,14 @@ impl UseStamp {
             _ => 1,
         };
         self.0.drawn.store(frame << 16 | (mask & 0xFFFF), std::sync::atomic::Ordering::Relaxed);
+        if last != frame {
+            self.0.order.store(DRAW_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `DRAW_ORDER` at the image's first draw in its last drawn frame (0: never drawn).
+    pub fn first_draw_order(&self) -> u64 {
+        self.0.order.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The last frame GPU work wrote the image (draws to it as an attachment, a binding as a
@@ -12769,6 +12785,13 @@ impl Images {
                 // patches over the scene, 2026-12-23.)
                 let drawn = |k: &ImageKey| self.map.get(k).and_then(|i| i.used.last_drawn());
                 if let Some(d) = depth.filter(|d| depth_is_newer(drawn(&k), drawn(d))) {
+                    // (R2: a tie the colour image's first draw of the frame came after the depth's,
+                    // counted and said once; a title drawing colour over its depth's memory within
+                    // a frame would show here.)
+                    let order = |k: &ImageKey| self.map.get(k).map_or(0, |i| i.used.first_draw_order());
+                    if drawn(&k) == drawn(&d) && order(&k) > order(&d) && LATER_COLOUR_TIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        crate::info!("images: {:#x}: depth {:?} read over colour {:?} first drawn after it in the same frame (flip {:?}; counted on the status line)", key.base, d.format, k.format, drawn(&d));
+                    }
                     return Some((d, depth_of));
                 }
                 return Some((k, "alias"));
@@ -17263,11 +17286,16 @@ impl Images {
             .zip(&REMAP_UPLOADS)
             .map(|(what, s)| format!("{what} {} ({} unchanged, {} partial, {} ms)", s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed) / 1_000_000))
             .collect();
-        let query_savings = if remap_candidate_queries() {
+        let mut query_savings = if remap_candidate_queries() {
             format!("; remap part residency checks skipped {}", REMAP_PART_QUERIES_SAVED.load(Relaxed))
         } else {
             String::new()
         };
+        // (`lookup`'s ties against the drawing order, R2: 0 expected.)
+        let ties = LATER_COLOUR_TIES.load(Relaxed);
+        if ties != 0 {
+            query_savings.push_str(&format!("; depth read over a colour image first drawn after it in the same frame {ties}"));
+        }
         let supersede = if remap_supersede() {
             let [skipped, coalesced, no_copy] = REMAP_SUPERSEDE.each_ref().map(|v| v.load(Relaxed));
             format!("; remap supersede: {skipped} skipped, {coalesced} coalesced, {no_copy} no-copy fast exits")
