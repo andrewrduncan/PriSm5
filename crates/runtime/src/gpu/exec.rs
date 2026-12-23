@@ -21556,7 +21556,8 @@ impl Exec {
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
             if depth {
-                occlusion::clear_seen(occlusion::ClearSeen::Gated, g.key.base);
+                let whole = g.views.len() as u32 == g.key.layers * g.key.levels;
+                self.occlusion_cleared_by_gpu(g.key.base, (g.key.width, g.key.height), whole, buf, region * i as u64 + 4 * CLEAR_OPEN_AT as u64);
             }
             for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
                 cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));

@@ -72,7 +72,11 @@ struct LeftOutDepth {
     /// The aspects in doubt (`DEPTH`, `STENCIL`), and those cleared once since.
     aspects: u8,
     cleared: u8,
+    /// Which left-out draw was its last, of all there were (`NOTES`).
+    noted: u64,
 }
+/// Left-out draws noted so far, of any target: a number never comes twice.
+static NOTES: AtomicU64 = AtomicU64::new(0);
 pub(super) const DEPTH: u8 = 1;
 pub(super) const STENCIL: u8 = 2;
 static LEFT_OUT: Mutex<Option<LeftOutDepths>> = Mutex::new(None);
@@ -100,8 +104,8 @@ const CLEAR_NAMES: [&str; 6] = ["whole, in order", "in a chunk or held", "some l
 static UNTESTED: AtomicU64 = AtomicU64::new(0);
 
 /// `Doubt::Depth` by what it was.
-static DEPTH_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-const DEPTH_NAMES: [&str; 7] = ["tested by the title, none bound here", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible"];
+static DEPTH_WHY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const DEPTH_NAMES: [&str; 10] = ["tested by the title, none bound here", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible", "the title does not count it", "a sample mask", "alpha to mask"];
 
 /// A clear of the depth target at `base` was recorded.
 pub(super) fn clear_seen(kind: ClearSeen, base: u64) {
@@ -117,6 +121,16 @@ impl LeftOutDepths {
         e.size = (e.size.0.max(size.0), e.size.1.max(size.1));
         e.aspects |= aspects;
         e.cleared = 0;
+        e.noted = NOTES.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+
+    /// The card's answer to a clear it decided itself is known. It counts as one recorded in order,
+    /// unless a draw was left out since it was recorded.
+    fn cleared_late(&mut self, c: &LateClear, open: [bool; 2]) {
+        if self.0.get(&c.base).is_some_and(|e| e.noted == c.noted) {
+            let aspects = if open[0] { DEPTH } else { 0 } | if open[1] { STENCIL } else { 0 };
+            self.cleared(c.base, c.size, aspects);
+        }
     }
 
     /// `aspects` of the whole target were cleared. The second such clear lifts the doubt: the first
@@ -133,6 +147,50 @@ impl LeftOutDepths {
             self.0.remove(&base);
         }
     }
+}
+
+/// A fast clear of a whole depth target in doubt that the card decides (`Exec::clear_on_gpu`).
+/// Whether it cleared is copied to host memory and read once its batch is done, so it lifts the
+/// doubt for what is recorded after that, a frame or two late.
+#[derive(Clone, Copy, Debug)]
+struct LateClear {
+    /// Its two words in `LATE`'s buffer: depth cleared, stencil cleared.
+    slot: u32,
+    base: u64,
+    size: (u32, u32),
+    /// The target's `noted` when it was recorded.
+    noted: u64,
+}
+const LATE_SLOTS: u32 = 256;
+
+/// The host buffer (and its address), its free slots, and the clears of batches handed over.
+struct Late {
+    buf: hal::Buffer,
+    ptr: usize,
+    free: Vec<u32>,
+    waiting: Vec<(u64, LateClear)>,
+}
+static LATE: Mutex<Option<Late>> = Mutex::new(None);
+
+/// Counts the answers of the clears whose batch is done.
+fn settle_late() {
+    let mut g = LATE.lock();
+    let Some(l) = g.as_mut().filter(|l| !l.waiting.is_empty()) else { return };
+    let done = done_seq();
+    let mut targets = LEFT_OUT.lock();
+    let Late { ptr, free, waiting, .. } = l;
+    waiting.retain(|(seq, c)| {
+        if *seq > done {
+            return true;
+        }
+        // SAFETY: the slot lies in the buffer, mapped for good; the batch that wrote it is done.
+        let words = unsafe { std::ptr::read_volatile((*ptr as *const [u32; 2]).add(c.slot as usize)) };
+        if let Some(t) = targets.as_mut() {
+            t.cleared_late(c, words.map(|w| w == 1));
+        }
+        free.push(c.slot);
+        false
+    });
 }
 
 /// A query being recorded.
@@ -187,6 +245,8 @@ pub(super) struct Queries {
     cut: Option<u64>,
     /// The draw being recorded draws nothing on the console either (`draws_nothing`).
     nothing: bool,
+    /// The batch's clears the card decides, of targets in doubt.
+    late: Vec<LateClear>,
 }
 
 impl Queries {
@@ -265,6 +325,15 @@ impl Queries {
     pub(super) fn submitted(&mut self, seq: u64) {
         self.counted.clear();
         self.used = 0;
+        if !self.late.is_empty() {
+            if let Some(l) = LATE.lock().as_mut() {
+                match seq {
+                    // (Dropped: never cleared.)
+                    0 => l.free.extend(self.late.drain(..).map(|c| c.slot)),
+                    _ => l.waiting.extend(self.late.drain(..).map(|c| (seq, c))),
+                }
+            }
+        }
         if !self.blocks.is_empty() {
             if let Some(p) = POOL.lock().as_mut() {
                 p.free.extend(self.blocks.drain(..).map(|b| (b, seq)));
@@ -447,6 +516,31 @@ impl Exec {
         }
     }
 
+    /// The card decides here whether the depth target at `base` is cleared (`whole`: all its layers
+    /// and levels): 1 in `from` at `at` when its depth is, in the dword after when its stencil is.
+    pub(super) fn occlusion_cleared_by_gpu(&mut self, base: u64, size: (u32, u32), whole: bool, from: hal::Buffer, at: u64) {
+        clear_seen(ClearSeen::Gated, base);
+        if !on() || !whole || self.occlusion_unsure() {
+            return;
+        }
+        let Some(noted) = LEFT_OUT.lock().as_ref().and_then(|l| l.0.get(&base).map(|e| e.noted)) else { return };
+        let (to, slot) = {
+            let mut g = LATE.lock();
+            if g.is_none() {
+                let Ok((buf, _, ptr)) = hal::host_buffer(8 * LATE_SLOTS as u64, hal::BufUsage::TRANSFER_DST) else { return };
+                *g = Some(Late { buf, ptr: ptr as usize, free: (0..LATE_SLOTS).collect(), waiting: Vec::new() });
+            }
+            let Some(l) = g.as_mut() else { return };
+            let Some(slot) = l.free.pop() else { return };
+            (l.buf, slot)
+        };
+        let cmd = hal::Cmd::raw(self.cmd());
+        cmd.copy_buffer(from, to, &[hal::BufferCopy { src_offset: at, dst_offset: 8 * slot as u64, size: 8 }]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+        cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+        self.occ.late.push(LateClear { slot, base, size, noted });
+    }
+
     /// A draw of the title is about to be recorded in the current rendering instance (`depth`:
     /// why its depth test may not count what the title's would): the open query begins with the first.
     pub(super) fn occlusion_draw(&mut self, depth: Option<Doubt>) {
@@ -486,6 +580,16 @@ impl Exec {
         if draw::ctx_reg(cp, 0x28BE0) & 7 != 0 {
             return depth(3);
         }
+        // DB_COUNT_CONTROL, PA_SC_AA_MASK_*, DB_ALPHA_TO_MASK (the last two are not applied here).
+        if !counts(draw::ctx_reg(cp, 0x28004)) {
+            return depth(7);
+        }
+        if !first_sample_on([draw::ctx_reg(cp, 0x28C38), draw::ctx_reg(cp, 0x28C3C)]) {
+            return depth(8);
+        }
+        if draw::ctx_reg(cp, 0x28B70) & 1 != 0 {
+            return depth(9);
+        }
         // DB_DEPTH_CONTROL, DB_RENDER_CONTROL, DB_Z_INFO, DB_STENCIL_INFO.
         if tests_nothing(draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000), draw::ctx_reg(cp, 0x28040), draw::ctx_reg(cp, 0x28044)) {
             UNTESTED.fetch_add(1, Ordering::Relaxed);
@@ -493,6 +597,7 @@ impl Exec {
         }
         let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return depth(0) };
         let surface = draw::depth_surface(cp);
+        settle_late();
         if surface.as_ref().is_some_and(|s| LEFT_OUT.lock().as_ref().is_some_and(|l| l.0.contains_key(&s.base))) {
             return Some(Doubt::DepthLeftOut);
         }
@@ -544,6 +649,17 @@ pub(super) fn line() -> String {
     )
 }
 
+/// Whether the title's counters count a draw's samples: DB_COUNT_CONTROL has ZPASS_ENABLE (bits
+/// 8-11) and not ZPASS_INCREMENT_DISABLE (bit 0).
+fn counts(count_control: u32) -> bool {
+    count_control & 1 == 0 && count_control & 0xF00 != 0
+}
+
+/// Whether PA_SC_AA_MASK_X0Y0_X1Y0 and _X0Y1_X1Y1 keep the first sample of all four pixels of a quad.
+fn first_sample_on(masks: [u32; 2]) -> bool {
+    masks.iter().all(|m| m & 0x0001_0001 == 0x0001_0001)
+}
+
 /// Whether no sample of a draw can fail a depth, depth bounds or stencil test: each is off in
 /// DB_DEPTH_CONTROL or has no surface (DB_Z_INFO, DB_STENCIL_INFO with format 0). Every sample its
 /// program keeps then passes, on the console as here, whatever target is bound and whatever it holds.
@@ -572,6 +688,39 @@ mod tests {
         assert!(!stencil_writes(0, [0x00FF_FF01; 2], 0x30), "the test is off");
         assert!(!stencil_writes(1, [0xFF00_FF01; 2], 0x30), "no write mask");
         assert!(!stencil_writes(1, [0x00FF_FF01; 2], 0), "keep everywhere");
+    }
+
+    #[test]
+    fn a_clear_the_card_decided_counts_once_it_is_known() {
+        let mut l = LeftOutDepths::default();
+        let clear = |l: &LeftOutDepths| LateClear { slot: 0, base: 0x1000, size: (64, 64), noted: l.0[&0x1000].noted };
+        l.note(0x1000, (64, 64), DEPTH);
+        let early = clear(&l);
+        l.cleared_late(&early, [false, true]);
+        l.cleared_late(&early, [true, false]);
+        assert!(l.0.contains_key(&0x1000), "the first may be from before the draw, and one that did not clear is none");
+        l.cleared_late(&early, [true, false]);
+        assert!(l.0.is_empty(), "the second lifts it");
+        // Left out again: what was recorded before does not count.
+        l.note(0x1000, (64, 64), DEPTH);
+        l.cleared_late(&early, [true, false]);
+        l.cleared_late(&early, [true, false]);
+        assert!(l.0.contains_key(&0x1000), "recorded before the last left-out draw");
+        let now = clear(&l);
+        l.cleared_late(&LateClear { size: (32, 64), ..now }, [true, true]);
+        l.cleared_late(&now, [true, true]);
+        assert!(l.0.contains_key(&0x1000), "a smaller one is none");
+        l.cleared_late(&now, [true, true]);
+        assert!(l.0.is_empty());
+    }
+
+    #[test]
+    fn a_draw_counts_when_the_title_counts_it() {
+        assert!(counts(0x1100_0102));
+        assert!(!counts(0), "no counter enabled");
+        assert!(!counts(0x1100_0103), "increments off");
+        assert!(first_sample_on([u32::MAX; 2]) && first_sample_on([0x0001_0001; 2]));
+        assert!(!first_sample_on([u32::MAX, 0xFFFF_FFFE]) && !first_sample_on([0x0000_FFFF, u32::MAX]));
     }
 
     #[test]
