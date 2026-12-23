@@ -151,9 +151,10 @@ mod tests {
         // A command buffer begun anew has none.
         unsafe { begin_command_buffer(b, std::ptr::null()) };
         assert!(!valid(b));
-        // A step recorded by another function table forgets them (`defer::external`).
+        // A step recorded by another function table forgets them (`defer::external`, run at once
+        // for a command buffer no thread claimed), so the next translated push carries them.
         set_valid(a);
-        forget(a);
+        super::super::defer::external(a, Box::new(|_| {}));
         assert!(!valid(a));
         // Two handles in one slot: the later one holds it, the earlier pushes again; forgetting
         // the earlier leaves the later.
