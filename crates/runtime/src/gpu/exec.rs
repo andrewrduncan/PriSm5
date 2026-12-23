@@ -28539,8 +28539,8 @@ impl Exec {
             }
         }
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
-        // images written back.)
-        let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
+        // images written back, stores through a V# only known when the program runs.)
+        let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty() || super::shaders::runtime_writes(&p.tr.plan);
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
@@ -29290,6 +29290,17 @@ pub fn pool_chain_line() -> String {
     )
 }
 
+/// `shaders::refused`'s translations with writes through a V# only known when the program runs:
+/// run, and refused for their atomics.
+fn runtime_writes_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [run, refused] = [0, 1].map(|i| super::shaders::RUNTIME_WRITES[i].load(Relaxed));
+    if run + refused == 0 {
+        return String::new();
+    }
+    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused for their atomics\n")
+}
+
 /// Status line of the buffers over a whole heap read through the guest page table
 /// (`rdna::translate::HEAP_WINDOWS`), empty without any.
 fn heap_window_line() -> String {
@@ -29311,7 +29322,7 @@ fn own_lane_line() -> String {
 }
 
 pub fn status() -> String {
-    own_lane_line() + &heap_window_line() + &format!(
+    own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
