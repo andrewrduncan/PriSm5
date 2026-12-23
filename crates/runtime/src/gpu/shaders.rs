@@ -8408,6 +8408,8 @@ mod call_table_tests {
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Callees decoded by their flow alone, their words not one run (`pcflow::decode_reachable`).
 pub static CALLEES_BY_FLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Callees met in a table once and forgotten: no longer in it, and their words no code.
+pub static CALLEES_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `s_setpc_b64 s[k:k+1]`, by k: a callee that returns at once to a call that left its return
 /// address there.
@@ -8494,6 +8496,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     for (pc, lo, hi, table) in calls.iter() {
         // (The address in the user data or a constant; else every one in the table the program
         // reads it from at a run-time offset: a material function per hit, `CallTable`.)
+        let mut in_table: Vec<u64> = Vec::new();
         let targets = match (eval(lo), eval(hi), table) {
             (Some(l), Some(h), _) => vec![l as u64 | (h as u64) << 32],
             (_, _, Some(t)) => {
@@ -8506,6 +8509,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 let mut g = SEEN.lock();
                 let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
                 merge_seen(seen, &found, 64);
+                in_table = found;
                 seen.clone()
             }
             _ => continue,
@@ -8521,6 +8525,16 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         let back = insts.iter().find(|i| i.pc == *pc).map_or(0, |i| i.sdst());
         let (words, hash) = match callee_error(hash, words) {
             None => (words, hash),
+            // (Met earlier and no longer in the table: the title has put something else there
+            // since, Spider-Man 2 at a change of scene. No callee any more.)
+            Some(_) if !from.is_empty() && !in_table.contains(&target) => {
+                if let Some(seen) = SEEN.lock().as_mut().and_then(|g| g.get_mut(&(addr, code_hash, *pc))) {
+                    seen.retain(|&t| t != target);
+                }
+                CALLEES_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("{:?} shader {addr:#x}: callee {target:#x} is gone (not in the table, its words are no code now)", spec.stage);
+                continue;
+            }
             Some(why) => {
                 if STUBBED.lock().get_or_insert_with(Default::default).insert(hash) {
                     CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
