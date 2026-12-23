@@ -585,7 +585,7 @@ mod tests {
     /// GT7's start-up calls get the answers its callers read as "nothing attached, nothing
     /// shared, no touch": success, and every count or state word they read written as 0.
     #[test]
-    fn gt7_start_calls_report_nothing_attached() {
+    fn start_up_calls_report_nothing_attached() {
         unsafe {
             assert_eq!(super::device_service_changes(1), 0);
             let (mut count, mut other) = (7u32, 9u32);
