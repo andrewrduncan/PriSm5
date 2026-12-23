@@ -58,6 +58,57 @@ sysv! {
         0
     }
     fn sceCoredumpUnregisterCoredumpHandler() -> i32 { 0 }
+
+    // What a title's crash handler adds to its core dump. As the handler never runs here, the
+    // calls only valid inside one answer that they were not made there, after their arguments are
+    // checked; nothing is recorded. (Imported by Demon's Souls, Galactic Racer, GT7, GTA VI,
+    // NBA 2K27, Ratchet & Clank, SAROS, Spider-Man 2, Silent Hill f, Wolverine and Ghost of Yōtei;
+    // none called them in the logs of 2026-12-13..23.)
+    fn sceCoredumpWriteUserData(data: u64, size: u64) -> i64 {
+        if data == 0 || size > i32::MAX as u64 { COREDUMP_ERROR_INVALID_ARGUMENT as i64 } else { COREDUMP_ERROR_NOT_IN_HANDLER as i64 }
+    }
+    /// (slot 0..15, text, length up to 256): a short labelled string; accepted and dropped.
+    fn sceCoredumpWriteUserString(slot: u32, text: u64, len: i32) -> i32 {
+        if text == 0 || slot > 15 || !(0..=256).contains(&len) { COREDUMP_ERROR_INVALID_ARGUMENT } else { 0 }
+    }
+    fn sceCoredumpSetUserDataType(kind: i32) -> i32 { 0 }
+    /// (a stop-information block of 8 or 16 bytes)
+    fn sceCoredumpGetStopInfoCpu(info: u64, size: u64) -> i32 {
+        if info == 0 || (size != 8 && size != 16) { COREDUMP_ERROR_INVALID_ARGUMENT } else { COREDUMP_ERROR_NOT_IN_HANDLER }
+    }
+    fn sceCoredumpGetStopInfoGpu_Agc(info: u64, size: u64) -> i32 {
+        if info == 0 { COREDUMP_ERROR_INVALID_ARGUMENT } else { COREDUMP_ERROR_NOT_IN_HANDLER }
+    }
+    fn sceCoredumpAttachMemoryRegion(user: u32, mem: u64, size: i32) -> i32 { COREDUMP_ERROR_NOT_IN_HANDLER }
+    fn sceCoredumpAttachUserMemoryFile(user: u32, mem: u64, size: i32) -> i32 { COREDUMP_ERROR_NOT_IN_HANDLER }
+    fn sceCoredumpAttachUserFile(user: u32, path: u64) -> i32 {
+        if path == 0 { COREDUMP_ERROR_INVALID_ARGUMENT } else { COREDUMP_ERROR_NOT_IN_HANDLER }
+    }
+    fn sceCoredumpAttachMemoryRegionAsUserFile(user: u32, mem: u64, size: i32, name: u64) -> i32 {
+        if name == 0 { COREDUMP_ERROR_INVALID_ARGUMENT } else { COREDUMP_ERROR_NOT_IN_HANDLER }
+    }
+    /// (text, length): the title's own debug text, to the log (a final newline dropped, the text
+    /// ending at a NUL before its length).
+    fn sceCoredumpDebugTextOut(text: *const u8, len: i32) {
+        if let Some(t) = coredump_text(text, len) {
+            crate::info!("coredump text: {t}");
+        }
+    }
+}
+
+const COREDUMP_ERROR_INVALID_ARGUMENT: i32 = 0x8118_0000u32 as i32;
+/// A call only valid in the title's crash handler, made outside one.
+const COREDUMP_ERROR_NOT_IN_HANDLER: i32 = 0x8118_0003u32 as i32;
+
+/// `sceCoredumpDebugTextOut`'s text: at most `len` bytes, to a NUL, without a final newline.
+unsafe fn coredump_text(text: *const u8, len: i32) -> Option<String> {
+    if text.is_null() || len <= 0 {
+        return None;
+    }
+    let b = std::slice::from_raw_parts(text, len as usize);
+    let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    Some(String::from_utf8_lossy(b).into_owned())
 }
 
 pub fn register(r: &mut Registry) {
@@ -65,5 +116,40 @@ pub fn register(r: &mut Registry) {
         sceKernelGetGPI, sceKernelGetOperationMode, sceKernelSetPrtAperture, sceKernelGetPrtAperture,
         sceKernelUuidCreate,
     ]);
-    reg!(r, "libSceCoredump", [sceCoredumpRegisterCoredumpHandler, sceCoredumpUnregisterCoredumpHandler]);
+    reg!(r, "libSceCoredump", [
+        sceCoredumpRegisterCoredumpHandler, sceCoredumpUnregisterCoredumpHandler, sceCoredumpWriteUserData,
+        sceCoredumpWriteUserString, sceCoredumpSetUserDataType, sceCoredumpGetStopInfoCpu, sceCoredumpGetStopInfoGpu_Agc,
+        sceCoredumpAttachMemoryRegion, sceCoredumpAttachUserMemoryFile, sceCoredumpAttachUserFile,
+        sceCoredumpAttachMemoryRegionAsUserFile, sceCoredumpDebugTextOut,
+    ]);
+}
+
+#[cfg(test)]
+mod coredump_tests {
+    use super::*;
+
+    #[test]
+    fn calls_for_the_crash_handler_check_their_arguments_then_say_they_were_made_outside_it() {
+        unsafe {
+            assert_eq!(sceCoredumpWriteUserData(0, 4), COREDUMP_ERROR_INVALID_ARGUMENT as i64);
+            assert_eq!(sceCoredumpWriteUserData(0x1000, 1 << 31), COREDUMP_ERROR_INVALID_ARGUMENT as i64);
+            assert_eq!(sceCoredumpWriteUserData(0x1000, 4), COREDUMP_ERROR_NOT_IN_HANDLER as i64);
+            assert_eq!(sceCoredumpGetStopInfoCpu(0x1000, 12), COREDUMP_ERROR_INVALID_ARGUMENT);
+            assert_eq!(sceCoredumpGetStopInfoCpu(0x1000, 16), COREDUMP_ERROR_NOT_IN_HANDLER);
+            assert_eq!(sceCoredumpWriteUserString(16, 0x1000, 4), COREDUMP_ERROR_INVALID_ARGUMENT);
+            assert_eq!(sceCoredumpWriteUserString(15, 0x1000, 256), 0);
+            assert_eq!(sceCoredumpAttachUserFile(0, 0), COREDUMP_ERROR_INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn debug_text_ends_at_its_length_a_nul_or_a_final_newline() {
+        unsafe {
+            assert_eq!(coredump_text(b"abc\ndef".as_ptr(), 4).as_deref(), Some("abc"));
+            assert_eq!(coredump_text(b"ab\0cd".as_ptr(), 5).as_deref(), Some("ab"));
+            assert_eq!(coredump_text(b"abcd".as_ptr(), 2).as_deref(), Some("ab"));
+            assert_eq!(coredump_text(b"x".as_ptr(), 0), None);
+            assert_eq!(coredump_text(std::ptr::null(), 3), None);
+        }
+    }
 }
