@@ -4615,6 +4615,17 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
         if e.params != params {
             // (The user data of an NGG program starts at SGPR 8, `ngg_spec`.)
             e.places = plan.flats.iter().zip(&params).map(|(f, p)| rdna::flat::exported(&insts, vs_users, 8, (*p)?, *f)).collect();
+            // (Each thread and each change of the parameters' order comes here again: 64 lines.)
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            for ((f, p), _) in plan.flats.iter().zip(&params).zip(&e.places).filter(|(_, place)| place.is_none()) {
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 64 {
+                    break;
+                }
+                crate::warn!(
+                    "Vertex shader {addr:#x} ({vs_users} user words): where bits {}+{} of parameter {p:?}.{} come from is not known; the pixel shader at {:#x} needs them before the draw",
+                    f.shift, f.width, f.chan, ((cp.sh(PS_PGM_LO) as u64) | (cp.sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32) << 8
+                );
+            }
             e.params = params;
         }
         for (i, (f, place)) in plan.flats.iter().zip(&e.places).enumerate() {
