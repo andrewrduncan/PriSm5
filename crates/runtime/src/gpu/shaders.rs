@@ -4101,7 +4101,9 @@ fn pair_waves_change_a_key_only_where_they_can_be_made() {
         s.hash(&mut h);
         h.finish()
     };
-    let mut spec = compute_spec(0x1000, 0, 0, [64, 1, 1], true, Vec::new(), false);
+    // (Not `compute_spec`: it asks the device, and the tests run without one.)
+    let mut spec = rdna::translate::Spec::compute([64, 1, 1]);
+    spec.wave64 = true;
     // A device with subgroups of 64 (they can be required 32 as well): the key of before the flag.
     (spec.wave_sg64, spec.pair_waves) = (true, false);
     let before = words(&spec);
