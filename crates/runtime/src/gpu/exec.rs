@@ -10935,7 +10935,9 @@ const XR_LABEL: usize = 1;
 const XR_UPLOAD: usize = 2;
 const XR_INDIRECT: usize = 3;
 const XR_OWN: usize = 4;
-const XR_N: usize = 5;
+/// An image made again in program order (`Exec::xq_need_latest`).
+const XR_IMAGE: usize = 5;
+const XR_N: usize = 6;
 /// The census (`xq_line`): [compute batches, their uploaded pages, of them
 /// with image-cache work, main-queue batches, of them with a dependency,
 /// dependencies by reason (XR_*), compute prologues that waited for a
@@ -11150,9 +11152,9 @@ pub fn xq_line() -> String {
         return String::new();
     }
     format!(
-        "    ordered async compute{}: {} compute batches ({} pages uploaded, {} with image-cache work, {} closed for it; {} prologues after an unfinished compute batch on the main queue, {} on the compute queue ({} of them after one)), {} main-queue batches, {} of them after an unfinished compute batch (label waits passed on its promise {}, labels read from memory it writes {}, uploads into pages it writes {}, indirect arguments it writes {}, its compute queue's batch before {})\n",
+        "    ordered async compute{}: {} compute batches ({} pages uploaded, {} with image-cache work, {} closed for it; {} prologues after an unfinished compute batch on the main queue, {} on the compute queue ({} of them after one)), {} main-queue batches, {} of them after an unfinished compute batch (label waits passed on its promise {}, labels read from memory it writes {}, uploads into pages it writes {}, indirect arguments it writes {}, its compute queue's batch before {}, an image made again {})\n",
         if super::tune::async_compute() == 1 { "'s census" } else { "" },
-        v[0], v[1], v[2], v[XS_IMAGE_CLOSES], v[XS_PRE_WAITS], v[XS_PRE_C], v[XS_PRE_C_UNDO], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
+        v[0], v[1], v[2], v[XS_IMAGE_CLOSES], v[XS_PRE_WAITS], v[XS_PRE_C], v[XS_PRE_C_UNDO], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]
     )
 }
 
@@ -22044,6 +22046,8 @@ impl Exec {
                 let fam = super::images::Images::depth_family(k.format);
                 if fam.is_empty() {
                     let Some(old) = super::images::color_to_merge(&k) else { continue };
+                    // (Another executor may have made it again in a batch still open, `Exec::grow_target`.)
+                    self.await_fixes(&[old]);
                     self.end_rendering();
                     self.flush_for("array merge");
                     if self.stopped {
@@ -22055,6 +22059,8 @@ impl Exec {
                     continue;
                 }
                 let Some(old) = super::images::depth_to_grow(k.base, k.width, k.height, k.format, k.layers) else { continue };
+                // (Another executor may have made it again in a batch still open, `Exec::grow_target`.)
+                self.await_fixes(&[old]);
                 self.end_rendering();
                 self.flush_for("depth growth");
                 if self.stopped {
@@ -22804,6 +22810,14 @@ impl Exec {
         }
         self.xq_dep = self.xq_dep.max(seq);
         self.xq_why |= 1 << why;
+    }
+
+    /// `xq_need` for the newest compute batch of any compute queue: work that must follow
+    /// everything queued before it, whatever it wrote.
+    fn xq_need_latest(&mut self) {
+        if xq_tracking() {
+            self.xq_need(XQ_LAST.iter().map(|s| s.load(Ordering::Acquire)).max().unwrap_or(0), XR_IMAGE);
+        }
     }
 
     /// Ordered async compute: a label wait passed on the value `v` in memory

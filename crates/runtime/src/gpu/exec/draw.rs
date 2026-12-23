@@ -3313,6 +3313,40 @@ impl Exec {
         self.barrier();
     }
 
+    /// Gives target image `old` `layers` layers (`Images::grow_layers`) before the draw that binds
+    /// a later one. The copy is recorded in program order in this batch: waiting for the batches
+    /// before it and then for the copy cost 15 to 20 ms each time an array was drawn layer by
+    /// layer into memory just reused. Waited for as before where another queue could not be told
+    /// that the new image's contents are still in an open batch (`fixed_here`).
+    fn grow_target(&mut self, old: images::ImageKey, layers: u32, why: &'static str) -> Result<(), String> {
+        if self.deferred || self.held || !super::fixes_open() {
+            self.end_rendering();
+            self.flush_for(why);
+            if self.stopped {
+                return Err(super::STOPPED.into());
+            }
+            return images::with(|im| im.grow_layers(old, layers)).map(|_| ());
+        }
+        self.xq_image_work();
+        self.begin();
+        // (A compute queue may have written the image last, and its image writes are not all
+        // noted by address: the batch waits on the GPU for the newest compute batch.)
+        self.xq_need_latest();
+        self.end_rendering_then_barrier();
+        // Before the new image can be found in the cache: whoever finds it asks for this batch.
+        let key = images::ImageKey { layers, ..old };
+        self.fixed_here(std::iter::once(key), why);
+        let cmd = self.cmd();
+        let grown = images::with(|im| im.grow_layers_in(Some(cmd), old, layers))?;
+        if grown != key {
+            // (Another queue could then use it before this batch is queued: never expected.)
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("images: {old:?} was made again as {grown:?}, announced as {key:?}"));
+        }
+        self.barrier();
+        Ok(())
+    }
+
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
@@ -4140,12 +4174,7 @@ impl Exec {
                     // looked up: growing replaces the image.
                     for s in surfs.iter().flatten() {
                         let Some(old) = images::color_to_grow(s) else { continue };
-                        self.end_rendering();
-                        self.flush_for("array growth");
-                        if self.stopped {
-                            return Err(super::STOPPED.into());
-                        }
-                        images::with(|im| im.grow_layers(old, s.layers))?;
+                        self.grow_target(old, s.layers, "array growth")?;
                     }
                     for i in 0..MAX_RT as u32 {
                         let m = (target_mask >> (4 * i)) & 0xF;
@@ -4227,12 +4256,7 @@ impl Exec {
                     // (after the work that used it) instead of a separate image.
                     let s = dsurf.as_ref().unwrap();
                     if let Some(old) = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers) {
-                        self.end_rendering();
-                        self.flush_for("depth growth");
-                        if self.stopped {
-                            return Err(super::STOPPED.into());
-                        }
-                        images::with(|im| im.grow_layers(old, s.layers))?;
+                        self.grow_target(old, s.layers, "depth growth")?;
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };

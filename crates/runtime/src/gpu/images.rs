@@ -12268,6 +12268,15 @@ impl Images {
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
+        self.grow_layers_in(None, old, layers)
+    }
+
+    /// `grow_layers`, its copy recorded into `into` when given: the caller's batch on the graphics
+    /// queue, open, outside rendering, with a barrier before and one to follow. Nothing is waited
+    /// for: the new image's first clear goes ahead of that batch (`to_general_as`), the work that
+    /// used `old` is before the copy in queue order, and `old` is destroyed once no batch can name
+    /// it (`bury_images`).
+    pub fn grow_layers_in(&mut self, into: Option<hal::CmdBuffer>, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("grow involves native image work".into()); }
         let new_key = ImageKey { layers, ..old };
@@ -12275,7 +12284,7 @@ impl Images {
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let aspect = aspects(old.format);
-        self.one_shot(|cmd| {
+        let copy = |cmd: hal::CmdBuffer| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let regions: Vec<hal::ImageCopy> = (0..old.levels)
@@ -12287,7 +12296,11 @@ impl Images {
             hal::Cmd::raw(cmd).copy_image(prev.image, hal::Layout::General, image, hal::Layout::General, &regions);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-        });
+        };
+        match into {
+            Some(cmd) => copy(cmd),
+            None => self.one_shot(copy),
+        }
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
