@@ -100,7 +100,46 @@ pub enum Ptr {
     /// Pointer whose low and high dwords the program computes, each a value known when the draw is
     /// prepared: the address of a material that lies in the draw's own data or, by a number there,
     /// in a list (NBA 2K27). Only in a plan made with `Plan::words`.
-    Words(Shared<[Prov; 2]>),
+    Words(Shared<Words>),
+}
+
+/// `Ptr::Words`' two computed words with their structural hash, taken once when the plan is
+/// made. It stands for them in `Hash` and is compared before them: the words are expression
+/// trees, and hashing them each time a draw's preparation looked a pointer up was 57% of NBA
+/// 2K27's graphics command processor in play (2026-12-23).
+#[derive(Clone, Debug, Eq)]
+pub struct Words {
+    pub words: [Prov; 2],
+    pub hash: u64,
+}
+
+impl Words {
+    pub fn new(lo: Prov, hi: Prov) -> Words {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        lo.hash(&mut h);
+        hi.hash(&mut h);
+        Words { words: [lo, hi], hash: h.finish() }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [Prov; 2];
+    fn deref(&self) -> &[Prov; 2] {
+        &self.words
+    }
+}
+
+impl PartialEq for Words {
+    fn eq(&self, other: &Words) -> bool {
+        self.hash == other.hash && self.words == other.words
+    }
+}
+
+impl std::hash::Hash for Words {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 /// Structural equality with a chain's offset compared before the chain it
@@ -1334,7 +1373,7 @@ impl State {
             (lo, hi) if self.thorough => {
                 let made = || {
                     let known = |p: &Prov| as_expr(p).is_some() && !of_record(p);
-                    (self.words.is_some() && known(&lo) && known(&hi)).then(|| Ptr::Words(Shared::new([lo.clone(), hi.clone()])))
+                    (self.words.is_some() && known(&lo) && known(&hi)).then(|| Ptr::Words(Shared::new(Words::new(lo.clone(), hi.clone()))))
                 };
                 self.moved_ptr(&lo, &hi).or_else(made).map(|p| (p, 0))
             }
@@ -1355,7 +1394,7 @@ fn buffer_base(v: &[Prov], words: bool) -> Option<Ptr> {
         // (The stride and other fields above the address cleared.)
         (lo, hi) if words && as_expr(lo).is_some() => {
             let hi = sop2_expr("s_and_b32", hi, &Prov::Const(0xFFFF)).map(|e| expr_within(e, true))?;
-            (hi != Prov::Unknown).then(|| Ptr::Words(Shared::new([lo.clone(), hi])))
+            (hi != Prov::Unknown).then(|| Ptr::Words(Shared::new(Words::new(lo.clone(), hi))))
         }
         _ => None,
     }
@@ -4064,4 +4103,23 @@ mod tests {
         let plan = analyze(&code, 32, 0);
         assert_eq!((plan.errors.len(), plan.absent), (0, 1), "{:?}", plan.errors);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn computed_words_hash_once_and_compare_by_their_hash_first() {
+    use std::hash::{Hash, Hasher};
+    let hash_of = |p: &Ptr| {
+        let mut h = std::hash::DefaultHasher::new();
+        p.hash(&mut h);
+        h.finish()
+    };
+    let a = Ptr::Words(Shared::new(Words::new(Prov::User(4), Prov::Const(0x10))));
+    let b = Ptr::Words(Shared::new(Words::new(Prov::User(4), Prov::Const(0x10))));
+    let c = Ptr::Words(Shared::new(Words::new(Prov::User(4), Prov::Const(0x11))));
+    assert_eq!(a, b);
+    assert_eq!(hash_of(&a), hash_of(&b));
+    assert_ne!(a, c);
+    let Ptr::Words(w) = &a else { unreachable!() };
+    assert_eq!(w[1], Prov::Const(0x10), "the words read as before");
 }
