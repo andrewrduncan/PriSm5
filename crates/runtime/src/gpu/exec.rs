@@ -6893,6 +6893,24 @@ pub(crate) mod replay_completion {
     }
 }
 
+/// Whether a batch's first barrier may be marked for cutting at a seam. Not where it also stands
+/// for one the title asked for (`barrier_wanted`): a compute queue's run holds the title's flushes,
+/// and one between two of its chunks is the first thing in the later chunk (`cp`'s `par_event`; it
+/// ends a run on the graphics queue, where what sets `barrier_wanted` inside one, the title's
+/// timestamps, orders nothing). An indirect dispatch and its clamp rely on it (`clamp_place`).
+/// Compute workers record into lists only with `DS_RECORD_DEFER`'s bit 8, off by default.
+fn lead_may_be_cut(compute_queue: bool, wanted: bool) -> bool {
+    !(compute_queue && wanted)
+}
+
+#[test]
+fn a_barrier_the_title_asked_for_is_not_cut() {
+    assert!(!lead_may_be_cut(true, true));
+    assert!(lead_may_be_cut(true, false));
+    assert!(lead_may_be_cut(false, true));
+    assert!(lead_may_be_cut(false, false));
+}
+
 /// Whether a batch can share a submission with others.
 fn plain(s: &SubmitSpec) -> bool {
     s.xpre.is_none() && !s.on_c && s.cpu_wait == 0
@@ -9651,7 +9669,9 @@ mod unseen_tests {
 
     /// Each function that records a copy or fill into guest memory lists its range for the clamps,
     /// and every function that copies an image into a buffer is known here: a new one is to be
-    /// looked at (does its buffer lie over guest memory or the mirror?) and added.
+    /// looked at (does its buffer lie over guest memory or the mirror?) and added. It reads this
+    /// file's text: a new copy from a buffer into guest memory is not caught, nor one in another
+    /// file (`images`' copies out of images go to staging buffers of ours).
     #[test]
     fn copies_into_guest_memory_are_listed() {
         let source = include_str!("exec.rs");
@@ -18719,7 +18739,7 @@ impl Exec {
         if super::tune::skip_barriers() & 64 == 0 {
             // (Seamless chunks: the barrier's ops marked;
             // not when the touched list's fill above needs its order.)
-            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps();
+            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps() && lead_may_be_cut(self.compute_cp, self.barrier_wanted);
             if mark {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, true);
             }
