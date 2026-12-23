@@ -17475,6 +17475,16 @@ mod promote_tests {
                 assert!(!im.promote_image(k).unwrap(), "a batch is open");
                 assert!(im.map[&k].image == image);
                 open.store(u64::MAX, SeqCst);
+                // Lent to another owner: neither chosen nor moved.
+                assert_eq!(im.written_to_promote(0, u64::MAX), Some(k));
+                #[cfg(target_os = "linux")]
+                {
+                    let lent = lease::Reservation::new(lease::Footprint { keys: vec![k], images: vec![image], planes: vec![(k.base, size)], metadata: Vec::new() }).unwrap();
+                    assert_eq!(im.written_to_promote(0, u64::MAX), None, "lent");
+                    assert!(!im.promote_image(k).unwrap(), "lent");
+                    assert!(im.map[&k].image == image);
+                    drop(lent);
+                }
                 let gens = (LOOKUP_GEN.load(SeqCst), GPU_IMAGES_GEN.load(SeqCst));
                 let buried = super::super::exec::buried_images();
                 assert!(im.promote_image(k).unwrap(), "moved");
