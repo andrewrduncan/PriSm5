@@ -97,6 +97,10 @@ pub enum Ptr {
     /// program's first instruction, resolved with the address of the copy
     /// that runs (the title loads the same program at several addresses).
     Pc(u64),
+    /// Pointer whose low and high dwords the program computes, each a value known when the draw is
+    /// prepared: the address of a material that lies in the draw's own data or, by a number there,
+    /// in a list (NBA 2K27). Only in a plan made with `Plan::words`.
+    Words(Shared<[Prov; 2]>),
 }
 
 /// Structural equality with a chain's offset compared before the chain it
@@ -111,6 +115,7 @@ impl PartialEq for Ptr {
             (Ptr::Base(pa, oa), Ptr::Base(pb, ob)) => oa == ob && pa == pb,
             (Ptr::Pc(a), Ptr::Pc(b)) => a == b,
             (Ptr::Pair(a, b, m), Ptr::Pair(c, d, n)) => a == c && b == d && m == n,
+            (Ptr::Words(a), Ptr::Words(b)) => a == b,
             _ => false,
         }
     }
@@ -643,6 +648,13 @@ pub struct Plan {
     /// `s_swappc_b64` calls: pc and the provenance of the target address's low and high
     /// dwords (resolved at draw time to link the callee: `crate::pcflow::link`).
     pub calls: Vec<(u32, Prov, Prov)>,
+    /// Made by the last of the analysis's runs (`analyze_opts`): pointers may be `Ptr::Words`, and
+    /// user data past the program's own may stand for `flats`.
+    pub words: bool,
+    /// Parts of the vertex program's outputs that are the same all over a draw (`crate::flat`), as
+    /// further user data: `Prov::User(user_sgprs + i)` is `flats[i]`. Whoever resolves the plan
+    /// gets their values from the vertex program and its user data, or leaves them out.
+    pub flats: Vec<crate::flat::FlatField>,
 }
 
 impl Plan {
@@ -752,6 +764,39 @@ struct State {
     full: bool,
     /// SGPR pairs holding EXEC saved while `full`.
     saved: Vec<u16>,
+    /// For the run that follows pointers made of computed words (`Plan::words`).
+    words: Option<std::sync::Arc<WordsRun>>,
+}
+
+/// What that run knows of the program from the start.
+#[derive(PartialEq)]
+struct WordsRun {
+    /// The v_readfirstlane_b32s of a pixel input's value at the first vertex, by pc
+    /// (`crate::flat::flat_reads`). What they give is a `Prov::Table` of their own pc, a value only
+    /// the running program knows, until the program takes a field out of it (`flat_field`).
+    reads: HashMap<u32, (u8, u8)>,
+    user_sgprs: u16,
+}
+
+/// The user data that stands for the bits of a pixel input which `s_lshr_b32` or `s_bfe_u32` by a
+/// constant takes out of it (`Plan::flats`).
+fn flat_field(run: &WordsRun, plan: &mut Plan, name: &str, a: &Prov, b: &Prov) -> Option<Prov> {
+    let (Prov::Table(pc, 0), Prov::Const(k)) = (a, b) else { return None };
+    let &(attr, chan) = run.reads.get(pc)?;
+    let shift = (k & 31) as u8;
+    let width = match name {
+        "s_lshr_b32" => 32 - shift,
+        "s_bfe_u32" => (k >> 16 & 0x7F).min(32 - shift as u32) as u8,
+        _ => return None,
+    };
+    let f = crate::flat::FlatField { attr, chan, shift, width };
+    let i = plan.flats.iter().position(|x| *x == f).unwrap_or_else(|| {
+        plan.flats.push(f);
+        plan.flats.len() - 1
+    });
+    let at = run.user_sgprs + i as u16;
+    // (As much user data as a stage has.)
+    (width > 0 && at < 32).then_some(Prov::User(at))
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -1202,20 +1247,32 @@ impl State {
             (Prov::User(a), Prov::User(b)) if b == a + 1 => Some((Ptr::User(a), 0)),
             (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Shared::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
-            (lo, hi) if self.thorough => self.moved_ptr(&lo, &hi).map(|p| (p, 0)),
+            (lo, hi) if self.thorough => {
+                let made = || {
+                    let known = |p: &Prov| as_expr(p).is_some() && !of_record(p);
+                    (self.words.is_some() && known(&lo) && known(&hi)).then(|| Ptr::Words(Shared::new([lo.clone(), hi.clone()])))
+                };
+                self.moved_ptr(&lo, &hi).or_else(made).map(|p| (p, 0))
+            }
             _ => None,
         }
     }
 }
 
 /// The address of a V# whose words come from user data or memory, its size known there too.
-fn buffer_base(v: &[Prov]) -> Option<Ptr> {
+/// `words`: also of one put together from computed words (`Plan::words`).
+fn buffer_base(v: &[Prov], words: bool) -> Option<Ptr> {
     if as_expr(&v[2]).is_none() || v.iter().any(of_record) {
         return None;
     }
     match (&v[0], &v[1]) {
         (Prov::User(a), Prov::User(b)) => Some(Ptr::Pair(*a, *b, 0)),
         (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Some(Ptr::Base(Shared::new(p.clone()), *o)),
+        // (The stride and other fields above the address cleared.)
+        (lo, hi) if words && as_expr(lo).is_some() => {
+            let hi = sop2_expr("s_and_b32", hi, &Prov::Const(0xFFFF)).map(|e| expr_within(e, true))?;
+            (hi != Prov::Unknown).then(|| Ptr::Words(Shared::new([lo.clone(), hi])))
+        }
         _ => None,
     }
 }
@@ -1223,8 +1280,8 @@ fn buffer_base(v: &[Prov]) -> Option<Ptr> {
 /// The `n` dwords an s_buffer_load reads at constant offset `off`, or at its immediate offset
 /// `imm` plus `reg` (an expression), through the V# `v`; None when the V#'s address is not read
 /// from user data or memory.
-fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u32) -> Option<Vec<Prov>> {
-    let base = buffer_base(v)?;
+fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u32, words: bool) -> Option<Vec<Prov>> {
+    let base = buffer_base(v, words)?;
     match (off, reg) {
         (Some(o), _) => Some((0..n).map(|k| Prov::Mem(base.clone(), o.wrapping_add(4 * k))).collect()),
         (None, Some(reg)) => {
@@ -1341,11 +1398,11 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     };
     let unresolved = |p: &Plan| p.errors.len() + p.resources.iter().filter(|r| r.runtime).count();
     let mut thorough = false;
-    let mut plan = run(code, user_sgprs, user_base, &HashSet::new(), false, false);
+    let mut plan = run(code, user_sgprs, user_base, &HashSet::new(), false, false, false);
     // Again, following values through joins, for a program with a descriptor not resolved: the
     // plans of the others stay as they are.
     if unresolved(&plan) > 0 {
-        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, false);
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, false, false);
         if unresolved(&p) < unresolved(&plan) {
             (plan, thorough) = (p, true);
         }
@@ -1359,9 +1416,18 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     let mut follow = false;
     // (Or with a descriptor still not resolved: a T# that both sides of a branch load from a list.)
     if tables(&plan) > 0 || written(&plan) > 0 || !plan.errors.is_empty() {
-        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true);
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, false);
         if (tables(&p) < tables(&plan) || written(&p) < written(&plan) || p.errors.len() < plan.errors.len()) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
+        }
+    }
+    // Last, for a program that would be refused: pointers made of computed words, and what the
+    // vertex program hands over for a whole draw.
+    let mut words = false;
+    if !plan.errors.is_empty() {
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, true);
+        if p.errors.is_empty() && unresolved(&p) < unresolved(&plan) {
+            (plan, thorough, follow, words) = (p, true, true, true);
         }
     }
     if !gpu_data_loads || plan.loads.is_empty() {
@@ -1376,7 +1442,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     }
     // (A length loaded by the program is unknown to the analysis: thorough ones leave it open.)
     let thorough = thorough || lengths;
-    let p2 = run(code, user_sgprs, user_base, &force, thorough, follow);
+    let p2 = run(code, user_sgprs, user_base, &force, thorough, follow, words);
     if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
     }
@@ -1515,6 +1581,10 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
             refs.push(((**inner).clone(), off + 4));
             walk_ptr(inner, refs);
         }
+        if let Ptr::Words(w) = p {
+            walk_prov(&w[0], refs);
+            walk_prov(&w[1], refs);
+        }
     }
     fn walk_prov(p: &Prov, refs: &mut Vec<(Ptr, u32)>) {
         match p {
@@ -1554,7 +1624,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool, words: bool) -> Plan {
     let mut defaulted: Vec<u16> = if follow { code.iter().filter(|i| constant_move(i).is_some()).map(|i| i.vdst()).collect() } else { Vec::new() };
     defaulted.sort_unstable();
     defaulted.dedup();
@@ -1562,7 +1632,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1658,7 +1728,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), ..Plan::default() };
+        scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -1718,7 +1788,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
     }
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan::default();
+    let mut plan = Plan { words, flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
@@ -1996,7 +2066,7 @@ fn step_same(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>) -> Optio
 /// The VGPRs an instruction may write: `vgpr_defs`, which takes four registers for any load, with
 /// the count of the plain loads and samples known (a load into v10 leaves the index in v11).
 /// (It goes by the instruction's name: `run` asks once an instruction, not at every visit.)
-fn written_vgprs(ins: &Inst) -> std::ops::Range<u16> {
+pub(crate) fn written_vgprs(ins: &Inst) -> std::ops::Range<u16> {
     let Some((defs, _)) = crate::translate::vgpr_defs(ins) else { return 0..0 };
     let name = ins.base_name().unwrap_or("");
     let n = match ins.enc {
@@ -2083,7 +2153,7 @@ fn step_records(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>) -> Op
     let step = if idxen { 0 } else { 4 };
     let first = if idxen { first } else { Prov::Const(0) };
     let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
-    let base = buffer_base(&v)?;
+    let base = buffer_base(&v, false)?;
     let part = st.lanes(ins);
     for k in 0..dwords {
         let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step, from: Prov::Const(0), first: first.clone() };
@@ -2102,7 +2172,7 @@ fn list_word(plan: &Plan, p: Prov) -> Prov {
     if v.len() != 4 {
         return p;
     }
-    let Some(base) = buffer_base(v) else { return p };
+    let Some(base) = buffer_base(v, false) else { return p };
     // (The hardware reads whole dwords.)
     let step = if multiple >= 4 && multiple % 4 == 0 { multiple } else { 4 };
     let (from, step) = plan.table_sums.get(&pc).cloned().unwrap_or((Prov::Const(0), step));
@@ -2314,7 +2384,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             if name == "s_add_u32" {
                 st.carry = as_expr(&a).zip(as_expr(&b));
             }
+            let field = st.words.clone().and_then(|w| flat_field(&w, plan, name, &a, &b));
             let result = match (name, &a, &b) {
+                _ if field.is_some() => field.unwrap_or(Prov::Unknown),
                 // s_add_u32 lo, ptr_lo, const (pointer arithmetic, paired with s_addc_u32)
                 ("s_add_u32", _, Prov::Const(c)) => match st.ptr(ins.ssrc0()) {
                     Some((p, bias)) => Prov::PtrLo(p, bias.wrapping_add(*c)),
@@ -2570,7 +2642,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     Some(s) => plan.table_sums.insert(ins.pc, (s.1.clone(), s.2)),
                     None => plan.table_sums.remove(&ins.pc),
                 };
-                match buffer_words(&dwords, off, ins.smem_offset() as u32, off_expr, n) {
+                match buffer_words(&dwords, off, ins.smem_offset() as u32, off_expr, n, st.words.is_some()) {
                     Some(w) => plan.buffer_words.insert(ins.pc, w),
                     None => plan.buffer_words.remove(&ins.pc),
                 };
@@ -2665,7 +2737,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             };
             plan.inst_res.insert(ins.pc, (img, samp));
         }
-        Enc::Vop1 if name == "v_readfirstlane_b32" => st.set(ins.vdst(), Prov::Unknown),
+        Enc::Vop1 if name == "v_readfirstlane_b32" => {
+            let input = st.words.as_ref().is_some_and(|w| w.reads.contains_key(&ins.pc));
+            st.set(ins.vdst(), if input { Prov::Table(ins.pc, 0) } else { Prov::Unknown });
+        }
         Enc::Vop3 => {
             if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc {
                 // Compare result: SGPR pair in the VDST field (gfx10 v_cmpx:
@@ -3344,6 +3419,10 @@ mod tests {
                 }
                 Ptr::Base(inner, off) => self.ptr(&Ptr::Mem(inner.clone(), *off)).map(|v| v & 0xFFFF_FFFF_FFFF),
                 Ptr::Pc(_) => None,
+                Ptr::Words(w) => {
+                    let mut m = Mem { user: self.user, mem: self.mem };
+                    Some(m.leaf(&w[0])? as u64 | (m.leaf(&w[1])? as u64) << 32)
+                }
             }
         }
     }
@@ -3354,6 +3433,7 @@ mod tests {
                 Prov::Const(c) => Some(*c),
                 Prov::Mem(ptr, off) => self.mem.get(&(self.ptr(ptr)? + *off as u64)).copied(),
                 Prov::PtrLo(ptr, bias) => Some((self.ptr(ptr)? + *bias as u64) as u32),
+                Prov::Expr(e) => e.eval(self),
                 _ => None,
             }
         }
@@ -3612,4 +3692,68 @@ mod tests {
         assert_eq!(expr_prov(c), Prov::Const(48));
     }
 
+    /// A pixel program whose material lies at an address in its user data (s0, s1) or, when a field
+    /// of s4 says so, at one in a list (s2, s3) under a number that the vertex program puts into the
+    /// upper bits of a pixel input (NBA 2K27: 92 programs were refused, a quarter of a menu
+    /// frame's draws).
+    fn material_program() -> Vec<u32> {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.raw(&[0xc80e_0002]); // v_interp_mov_f32 v3, p0, attr0.x
+        a.vop1("v_readfirstlane_b32", 6, V(3));
+        a.sop2("s_bfe_u32", 5, S(4), L(0x7_0018));
+        a.sopc("s_cmp_ge_u32", S(5), I(12));
+        let mut list = Asm::new();
+        list.sop2("s_lshr_b32", 7, S(6), I(20));
+        list.sop2("s_bfe_u32", 5, S(4), L(0x8_0010));
+        list.sop2("s_mul_i32", 7, S(7), S(5));
+        list.sop2("s_and_b32", 9, S(3), L(0xFFFF));
+        list.sop2("s_or_b32", 9, S(9), L(0x1_0000));
+        list.sop1("s_mov_b32", 8, S(2));
+        list.sop1("s_mov_b32", 10, I(-1));
+        list.sop1("s_mov_b32", 11, L(0x3000_5004));
+        list.raw(&[0xf424_0004, 0x0e00_0004]); // s_buffer_load_dwordx2 s[0:1], s[8:11], s7 + 4
+        let mut own = Asm::new();
+        own.sop2("s_and_b32", 1, S(1), L(0xFFFF));
+        list.sopp("s_branch", own.words().len() as u16);
+        a.sopp("s_cbranch_scc0", list.words().len() as u16);
+        a.raw(&list.words());
+        a.raw(&own.words());
+        a.sop1("s_bitset1_b32", 1, I(11));
+        a.raw(&[0xf40c_0400, 0xfa00_0010]); // s_load_dwordx8 s[16:23], s[0:1], 0x10
+        a.raw(&[0xf408_0600, 0xfa00_0050]); // s_load_dwordx4 s[24:27], s[0:1], 0x50
+        a.raw(&[0xf09c_0108, 0x00c4_070c]); // image_sample_lz v7, [v12], s[16:23], s[24:27]
+        a.end();
+        a.words()
+    }
+
+    #[test]
+    fn a_material_in_the_draw_or_in_a_list() {
+        let code = crate::decode_program(&material_program()).unwrap();
+        let field = crate::flat::FlatField { attr: 0, chan: 0, shift: 20, width: 12 };
+        for data_loads in [false, true] {
+            let plan = analyze_opts(&code, 5, 0, data_loads, data_loads);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert!(plan.words);
+            assert_eq!(plan.flats, [field]);
+            let image = &plan.resources.iter().find(|r| r.kind == ResKind::Image).unwrap().dwords;
+            let sampler = &plan.resources.iter().find(|r| r.kind == ResKind::Sampler).unwrap().dwords;
+            // The list's entry 3 of 24 bytes, its address at byte 4; the materials' first words.
+            let mem: HashMap<u64, u32> = [(0x9_0000_1000 + 3 * 24 + 4, 0x5000), (0x9_0000_1000 + 3 * 24 + 8, 0x7), (0x807_0000_5010, 0x11), (0x807_0000_5050, 0x12), (0x801_0000_4010, 0x21), (0x801_0000_4050, 0x22)].into_iter().collect();
+            let words = |user: &[u32]| {
+                let mut m = Mem { user, mem: &mem };
+                (m.leaf(&image[0]), m.leaf(&sampler[0]))
+            };
+            // (Words above the addresses: other data of the draw.)
+            let own = [0x4000, 0xABCD_0001, 0x1000, 0xABCD_0009, 11 << 24 | 24 << 16];
+            let list = [0x4000, 0xABCD_0001, 0x1000, 0xABCD_0009, 12 << 24 | 24 << 16, 3];
+            // The draw's own needs no number, and none is made up for the list.
+            assert_eq!(words(&own), (Some(0x21), Some(0x22)));
+            let mut high = list;
+            high[1] = 0;
+            assert_eq!((words(&high[..5]), words(&list)), ((None, None), (Some(0x11), Some(0x12))));
+        }
+        // No room for the number behind the user data: refused, as before.
+        assert!(!analyze(&code, 32, 0).errors.is_empty());
+    }
 }

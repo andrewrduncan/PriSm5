@@ -21,6 +21,7 @@ pub mod conformance;
 pub mod coverage;
 pub mod emu;
 pub mod format;
+pub mod flat;
 mod laneloop;
 pub mod kernels;
 pub mod pcflow;
