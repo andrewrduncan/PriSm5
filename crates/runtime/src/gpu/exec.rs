@@ -6375,6 +6375,29 @@ fn cpu_wait_hold() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CPU_WAIT_HOLD").ok().as_deref() == Some("1"))
 }
 
+/// Whether a batch with `actions` CPU actions, `raises` of them interrupts that write nothing,
+/// changes guest memory from the CPU at its completion: later CP writes by the GPU follow those
+/// changes (`Exec::order_after_cpu`). `fallback`: the CPU stores its write-back.
+fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
+    fallback || actions > raises
+}
+
+#[cfg(test)]
+mod raise_order_tests {
+    use super::writes_from_cpu;
+
+    #[test]
+    fn only_interrupts_leave_later_gpu_writes_free() {
+        // An interrupt alone changes no memory: the card must not wait for the CPU to raise it.
+        assert!(!writes_from_cpu(1, 1, false));
+        assert!(!writes_from_cpu(0, 0, false));
+        // A CP write by the CPU in the same batch, or a write-back it stores, still orders them.
+        assert!(writes_from_cpu(2, 1, false));
+        assert!(writes_from_cpu(1, 0, false));
+        assert!(writes_from_cpu(1, 1, true));
+    }
+}
+
 std::thread_local! {
     /// This thread is the submission thread (`submitter_thread`): only there may a batch's
     /// submission wait on the CPU (`hold_cpu_wait`); inline submissions hold `BATCHES`.
@@ -15571,6 +15594,9 @@ pub struct Exec {
     /// this queue's own, and another queue's whose promised label a wait
     /// passed on. CP writes the GPU performs are submitted after those ran.
     cpu_action_seq: u64,
+    /// Of the recording batch's `actions`, those that only raise an interrupt
+    /// (`raise_after_gpu`).
+    raises: usize,
     cpu_dep_seq: u64,
     /// The recording batch's GPU-performed CP writes follow the deferred
     /// effects of this batch: it waits for them on the GPU (`order_after_cpu`).
@@ -17570,6 +17596,7 @@ impl Exec {
                 gpu_writes_open: false,
                 last_gpu_write_seq: 0,
                 cpu_action_seq: 0,
+                raises: 0,
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
@@ -18437,6 +18464,7 @@ impl Exec {
         st.mark(4);
         let actions = std::mem::take(&mut self.actions);
         let has_actions = !actions.is_empty();
+        let raises = std::mem::take(&mut self.raises);
         let name = self.name.clone();
         if profiling() {
             // The GPU ran out of work before this batch: how long, and how
@@ -18533,6 +18561,7 @@ impl Exec {
             actions.insert(0, Box::new(move || super::fe2::store_fallback(f)));
             id
         });
+        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some());
         let has_actions = has_actions || fb_id.is_some();
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
@@ -18653,6 +18682,8 @@ impl Exec {
         self.last_seq = seq;
         if has_actions {
             self.last_action_seq = seq;
+        }
+        if from_cpu {
             self.cpu_action_seq = seq;
         }
         self.recording = false;
@@ -18684,6 +18715,7 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        self.raises = 0;
         self.late_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
@@ -22354,6 +22386,14 @@ impl Exec {
         !self.actions.is_empty() || self.last_action_seq > done_seq() || self.gpu_writes_open || self.last_gpu_write_seq > done_seq()
     }
 
+    /// `after_gpu` for an end-of-pipe interrupt that writes nothing. The batch it ends completes
+    /// before `f` raises it, but no later write waits for that: Astro Bot raises some 350 a frame,
+    /// each followed by a label the GPU writes, and the card stood idle at each (~58 us, 8 ms a
+    /// frame) until the completion thread had raised the one before.
+    pub fn raise_after_gpu(&mut self, f: Action) -> Option<u64> {
+        self.act_after_gpu(f, None, false, true)
+    }
+
     /// Performs `f` after this queue's GPU work recorded so far and its
     /// earlier deferred effects, or now when nothing is outstanding. `write`
     /// is the guest range it writes; `ordered`: later GPU work binding that
@@ -22361,6 +22401,11 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        self.act_after_gpu(f, write, ordered, false)
+    }
+
+    /// `after_gpu`; `raise`: `f` only raises an interrupt (`raise_after_gpu`).
+    fn act_after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool, raise: bool) -> Option<u64> {
         self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
@@ -22385,6 +22430,7 @@ impl Exec {
         }
         if self.recording {
             self.actions.push(f);
+            self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
@@ -22405,7 +22451,9 @@ impl Exec {
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            self.cpu_action_seq = seq;
+            if writes_from_cpu(1, raise as usize, false) {
+                self.cpu_action_seq = seq;
+            }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(seq, w);

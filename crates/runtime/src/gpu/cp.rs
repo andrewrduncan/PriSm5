@@ -6510,7 +6510,11 @@ impl Cp {
                     }
                     _ => f,
                 };
-                let seq = e.after_gpu(f, write, !end_of_pipe);
+                let seq = if write.is_none() && end_of_pipe && self.cur_opcode as u32 == op::RELEASE_MEM as u32 {
+                    e.raise_after_gpu(f)
+                } else {
+                    e.after_gpu(f, write, !end_of_pipe)
+                };
                 if let (Some(s), Some(w)) = (seq, write) {
                     super::exec::name_cp_write(s, self.cur_opcode as u32, w);
                 }
