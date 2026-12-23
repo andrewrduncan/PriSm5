@@ -1659,20 +1659,24 @@ pub fn fixed_addresses() -> Option<FixedAddresses> {
     FIXED_ADDRESSES.get().copied()
 }
 
-/// Scalar reads (on where the addresses are fixed; `DS_SCALAR_READS=0`: not): what a program only reads, through pointers, is said to be read only: the
+/// Scalar reads (on where the addresses are fixed or handed in as start values; `DS_SCALAR_READS=0`: not): what a program only reads, through pointers, is said to be read only: the
 /// page table's entries, and the guest memory its scalar loads read ([`T::read_ptr`]). RADV reads
 /// at one address for all lanes by scalar loads only then; else by vector loads, whose results lie
 /// in vector registers, and with them all that is computed from them: the address of the next
 /// lookup, its checks, the V# it gives.
 fn scalar_reads() -> bool {
-    // (A given set: only with the fixed addresses. Alone it moves the addresses into scalar
-    // registers and more of them spill, 2,921 in one program.)
+    // (A given set: only with the addresses fixed or handed in. With header reads alone it moves
+    // the addresses into scalar registers and more of them spill, 2,921 in one program; the tie
+    // was register pressure, not correctness (R2, 2026-12-23): what a program only reads is read
+    // only wherever its base came from.)
+    let addressed = fixed_addresses().is_some() || base_push().is_some();
     if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
-        return v && fixed_addresses().is_some();
+        return v && addressed;
     }
-    // (On where the addresses are fixed, `DS_SCALAR_READS=0`: not; `=1` also without them.)
+    // (On where the addresses are fixed or handed in, `DS_SCALAR_READS=0`: not; `=1` also
+    // without them.)
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| std::env::var("DS_SCALAR_READS").ok().map(|v| v == "1")).unwrap_or_else(|| fixed_addresses().is_some())
+    ASKED.get_or_init(|| std::env::var("DS_SCALAR_READS").ok().map(|v| v == "1")).unwrap_or(addressed)
 }
 
 /// Whether long programs check the addresses they load from though the table's, the mirror's and the
