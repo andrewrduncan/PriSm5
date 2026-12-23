@@ -46,4 +46,4 @@ The port's own settings panel (frame rate limit, render scale, window mode, upsc
 | Apply the changes | Cross / A | Enter (Space, E), the Apply button |
 | Close (drops changes not applied) | Circle / B | Esc (Backspace), the Close button, right click |
 
-While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux. On macOS, the system may take the PS button for itself (System Settings, Game Controllers); holding View and Menu always works.
+While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux. On macOS, the system may take the PS button for itself (System Settings, Game Controllers); holding View and Menu always works. On Windows, the Guide button is read through XInput's own extended call; if the Xbox Game Bar is set to open with it (Settings, Gaming, Xbox Game Bar), Windows takes the press first: switch that off, or hold View and Menu.

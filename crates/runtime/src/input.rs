@@ -385,6 +385,16 @@ fn pad_busy(g: &XINPUT_GAMEPAD) -> bool {
 }
 
 /// `g` into the merged pad `m`: its buttons, each trigger's and each stick's strongest.
+/// A pad's state by `ex` (Windows: XInputGetStateEx, with the Guide button) where there is one,
+/// else by `public` (XInputGetState, without it).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn state_by(ex: Option<impl Fn(u32, *mut XINPUT_STATE) -> u32>, public: impl Fn(u32, *mut XINPUT_STATE) -> u32, index: u32, out: *mut XINPUT_STATE) -> u32 {
+    match ex {
+        Some(f) => f(index, out),
+        None => public(index, out),
+    }
+}
+
 fn pad_merge(m: &mut XINPUT_GAMEPAD, g: &XINPUT_GAMEPAD) {
     m.wButtons |= g.wButtons;
     m.bLeftTrigger = m.bLeftTrigger.max(g.bLeftTrigger);
@@ -1365,4 +1375,25 @@ mod tests {
         assert_eq!(key_code("LAlt"), Some(0xA4));
         assert_eq!(parse_src("shift+G"), Some((Src::Key(b'G'), MOD_SHIFT)));
     }
+}
+
+#[test]
+fn the_guide_button_comes_through_where_the_extended_state_is_offered() {
+    let guide = crate::panel::XINPUT_GUIDE;
+    let ex = |_: u32, o: *mut XINPUT_STATE| unsafe {
+        (*o).Gamepad.wButtons = guide | 0x1000;
+        0
+    };
+    let public = |_: u32, o: *mut XINPUT_STATE| unsafe {
+        (*o).Gamepad.wButtons = 0x1000;
+        0
+    };
+    let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    assert_eq!(state_by(Some(ex), public, 0, &mut s), 0);
+    let mut m: XINPUT_GAMEPAD = unsafe { std::mem::zeroed() };
+    pad_merge(&mut m, &s.Gamepad);
+    assert_eq!(m.wButtons & guide, guide, "the extended state's Guide bit is kept through the merge");
+    let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    state_by(None::<fn(u32, *mut XINPUT_STATE) -> u32>, public, 0, &mut s);
+    assert_eq!(s.Gamepad.wButtons, 0x1000, "without it, the public state");
 }
