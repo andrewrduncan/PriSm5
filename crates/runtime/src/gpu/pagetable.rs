@@ -818,6 +818,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
         // still be on its way into the mirror.)
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        hal::checkpoint(cmd, hal::mark::OWN, hal::mark::OWN_PAGE_TABLE);
         let pools: Vec<hal::Buffer> = LEAVES.lock().pools.iter().map(|p| p.0).collect();
         if !whole.is_empty() {
             hal::Cmd::raw(cmd).copy_buffer(staging, t.buf, &whole);

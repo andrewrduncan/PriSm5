@@ -85,15 +85,6 @@ pub enum ImageDim {
     D3,
 }
 
-/// The use that caused the guest cache allocation; its supported usage flags
-/// still cover later translated binds of the same image.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum GuestImageUse {
-    Target,
-    Texture,
-    Storage,
-}
-
 /// An image: always optimally tiled and single-sampled.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ImageDesc {
@@ -292,10 +283,6 @@ pub trait Backend: Sized + 'static {
     /// images before their first write; GPU memory reused without clearing showed old contents,
     /// e.g. half floats reading as infinity). The backend clears it before any work that can use it.
     fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String>;
-    /// Guest cache images may use backend-specific shared backing when opted in.
-    fn create_guest_image(d: &ImageDesc, system_first: bool, _purpose: GuestImageUse) -> Result<(Self::Image, Self::ImageMemory, u64), String> {
-        Self::create_image(d, system_first)
-    }
     fn destroy_image(image: Self::Image, memory: Self::ImageMemory);
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
     /// out of video memory under pressure); false where there is one pool.

@@ -24,7 +24,9 @@ mod built_from_tests {
     }
 }
 #[macro_use]
-mod log;
+extern crate prism_util;
+#[allow(unused_imports)]
+use prism_util::{debug, error, info, log, trace, warn};
 mod runs;
 mod ehframe;
 mod control;
@@ -56,8 +58,8 @@ mod pspad;
 mod pspad;
 mod mem;
 mod vm_observer;
-#[cfg(target_os = "linux")]
-mod native_vm;
+mod pagetrack;
+mod remapgate;
 mod memlock;
 mod sections;
 mod spatial;

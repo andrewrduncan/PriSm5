@@ -380,7 +380,7 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
-    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
+    /// `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
     packed: Option<Arc<[u8]>>,
     /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
     spirv_words: usize,
@@ -412,21 +412,17 @@ impl Translated {
     }
 }
 
-/// On by default (`DS_SPIRV_PACKED=0` to opt out): translations keep their SPIR-V deflated,
-/// inflated for each pipeline build (the modules held all session were ~650 MB of the heap in
-/// play, 2026-12-11; packed, ~200 MB, with no fps or pipeline-build cost). Lossless.
-pub(crate) fn spirv_packed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").map_or(true, |v| v.trim() != "0"))
-}
+// Translations keep their SPIR-V deflated, inflated for each pipeline build (the modules held
+// all session were ~650 MB of the heap in play, 2026-12-11; packed, ~200 MB, with no fps or
+// pipeline-build cost). Lossless.
 
 /// Packed SPIR-V: [modules packed, words before, bytes after, inflations].
 pub(crate) static SPIRV_PACK_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 pub(crate) static SPIRV_INFLATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied, when `spirv_packed`.
+/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied.
 fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
-    if !spirv_packed() || out.spirv.is_empty() {
+    if out.spirv.is_empty() {
         return None;
     }
     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -474,7 +470,7 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
     let plan = &p.tr.plan;
     let mut rd = Reader::new(p.addr);
-    let free = if gpu_lengths() { &plan.load_lengths } else { &plan.load_data };
+    let free = &plan.load_lengths;
     let data = plan.loads.iter().zip(free).filter(|&(l, &free)| free && rd.ptr(&l.ptr, &p.user).is_some_and(|b| hit(b + l.offset as u64, 4 * l.dwords as u64))).count();
     // (The loads, data or not, that read it.)
     let loads = read_sources(p).iter().filter(|(_, a, n)| hit(*a, *n)).count();
@@ -506,17 +502,14 @@ pub(crate) fn plan_mode(code: u64) -> u64 {
     if gpu_data_loads(code) { loads_salt() } else { 0 }
 }
 
-/// (Another with `gpu_lengths`: other plans.)
+/// (The salt of plans made with `GPU_LENGTHS`; 0x9e37_79b9_7f4a_7c15 was the one without.)
 fn loads_salt() -> u64 {
-    if gpu_lengths() { 0xd6e8_feb8_6659_fd93 } else { 0x9e37_79b9_7f4a_7c15 }
+    0xd6e8_feb8_6659_fd93
 }
 
-/// Whether programs that read their data on the GPU also leave it the lengths of buffers earlier
-/// GPU work counted (`rdna::analysis::analyze_opts`). `DS_GPU_LENGTHS=0`: not.
-pub(crate) fn gpu_lengths() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_GPU_LENGTHS").ok().as_deref() != Some("0"))
-}
+/// Programs that read their data on the GPU also leave it the lengths of buffers earlier GPU work
+/// counted (`rdna::analysis::analyze_opts`' last argument, always true now).
+pub(crate) const GPU_LENGTHS: bool = true;
 
 /// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
 /// program can be found waiting between the two).
@@ -2668,7 +2661,13 @@ static BATCHABLE: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomi
 /// compiled at its next dispatch: 1-2's Gatehouse froze 684 ms on 2026-11-01
 /// night (cs 0x138a5ab900, 661 ms on queue 0x28, the graphics CP waiting on
 /// its label).
-static PENDING_BATCHED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+///
+/// Refused jobs retain their slots to prevent retries. Galactic Racer had
+/// 75 addresses but only 57 active programs. Give refusals room without
+/// enlarging the active table scanned on every dispatch.
+const PENDING_BATCH_CAPACITY: usize = 96;
+static PENDING_BATCHED: [std::sync::atomic::AtomicU64; PENDING_BATCH_CAPACITY] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
 
 thread_local! {
     /// The program a compile worker prepares batched (`compile::submit_batched`).
@@ -2719,7 +2718,22 @@ pub fn with_batched<T>(addr: u64, f: impl FnOnce() -> T) -> T {
 /// Whether program `addr` was marked batchable (batched, or waiting for its
 /// batched pipeline).
 pub fn batch_marked(addr: u64) -> bool {
-    batchable(addr) || PENDING_BATCHED.iter().any(|a| a.load(std::sync::atomic::Ordering::Relaxed) == addr)
+    batchable(addr) || pending_contains(&PENDING_BATCHED, addr)
+}
+
+fn pending_contains(slots: &[std::sync::atomic::AtomicU64], addr: u64) -> bool {
+    // claim_batch fills in order and never clears a slot. A concurrent
+    // claim missed here is checked again by compare_exchange.
+    for slot in slots {
+        let value = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if value == addr {
+            return true;
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    false
 }
 
 // tessellation-morph-interior/cs_main_70fc2a2e.csdr. Its batches dominate the
@@ -2797,8 +2811,52 @@ fn batch_hash_lists() -> &'static (Vec<u64>, Option<Vec<u64>>) {
     })
 }
 
-pub fn mark_batchable(addr: u64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum BatchAction {
+    AlreadyPending,
+    Queue,
+    MarkNow,
+}
+
+fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored: impl FnOnce(usize) -> bool) -> BatchAction {
     use std::sync::atomic::Ordering;
+    for (index, slot) in slots.iter().enumerate() {
+        match slot.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+            // Only the winner inspects the store. A failed worker keeps
+            // its slot so another streak cannot override its refusal.
+            Ok(_) => return if prefer_stored(index + 1) { BatchAction::MarkNow } else { BatchAction::Queue },
+            Err(existing) if existing == addr => return BatchAction::AlreadyPending,
+            Err(_) => {}
+        }
+    }
+    // When the pending table fills, preserve immediate batching.
+    BatchAction::MarkNow
+}
+
+#[test]
+fn refused_jobs_leave_room_for_late_batch_requests() {
+    use std::sync::atomic::AtomicU64;
+    let slots = [const { AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
+    // The first 18 requests remain pending after worker refusal. The
+    // next 57 should still reach workers even with no stored batch.
+    for addr in 1..=75 {
+        assert!(!pending_contains(&slots, addr));
+        assert_eq!(claim_batch(&slots, addr, |_| false), BatchAction::Queue);
+        assert!(pending_contains(&slots, addr));
+    }
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("refused")), BatchAction::AlreadyPending);
+}
+
+#[test]
+fn pending_or_refused_batch_does_not_probe_the_store_again() {
+    let slots = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+    assert_eq!(claim_batch(&slots, 1, |used| { assert_eq!(used, 1); false }), BatchAction::Queue);
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("duplicate probe")), BatchAction::AlreadyPending);
+    assert_eq!(claim_batch(&slots, 2, |used| { assert_eq!(used, slots.len()); true }), BatchAction::MarkNow);
+    assert_eq!(claim_batch(&slots, 3, |_| panic!("full table")), BatchAction::MarkNow);
+}
+
+pub fn mark_batchable(addr: u64) -> bool {
     if batch_marked(addr) {
         return false;
     }
@@ -2823,13 +2881,22 @@ pub fn mark_batchable(addr: u64) -> bool {
     // culling ~0.2 s in a first 1-1 walk); unbatched until its batched pipeline is made, a
     // dispatch takes the stored form.)
     if super::compile::enabled() {
-        for a in &PENDING_BATCHED {
-            if a.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        match claim_batch(&PENDING_BATCHED, addr, |used| {
+            // Slots never clear. Only the final successful claim reports saturation.
+            if used == PENDING_BATCHED.len() {
+                crate::info!("gpu: pending batch table full ({used} slots), later programs batch immediately");
+            }
+            let stored = hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h));
+            if stored {
+                crate::info!("gpu: stored batch preferred at slot {used} for cs {addr:#x} (hash {:#x})", hash.unwrap_or(0));
+            }
+            stored
+        }) {
+            BatchAction::AlreadyPending => return false,
+            BatchAction::MarkNow => {}
+            BatchAction::Queue => {
                 crate::info!("gpu: cs {addr:#x} (hash {:#x}) batched once its batched pipeline is made (runs of consecutive dispatches)", hash.unwrap_or(0));
                 return true;
-            }
-            if a.load(Ordering::Acquire) == addr {
-                return false;
             }
         }
     }
@@ -4484,11 +4551,9 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
 
 /// What the title promises of the depth a pixel program exports (`Spec::depth_side`:
 /// DB_SHADER_CONTROL bit 0 Z_EXPORT_ENABLE, bits 13-14 CONSERVATIVE_Z_EXPORT).
-/// `DS_DEPTH_SIDE=0`: nothing, as before it was passed on.
 fn depth_side(ctx: &dyn Fn(u32) -> u32) -> translate::DepthSide {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let dsc = ctx(DB_SHADER_CONTROL);
-    if dsc & 1 == 0 || !*ON.get_or_init(|| std::env::var("DS_DEPTH_SIDE").ok().as_deref() != Some("0")) {
+    if dsc & 1 == 0 {
         return translate::DepthSide::Any;
     }
     translate::DepthSide::of(dsc >> 13 & 3)
@@ -4528,7 +4593,9 @@ fn tr_set_in_force() -> u32 {
     let asked = super::tune::tr_set();
     let mut set = asked;
     if set & bit::GIVEN == 0 {
-        return 0;
+        // (Ray walks' paths stand alone: `tr_set 4096` against 0 compares them, everything else
+        // as the environment says, `rdna::translate::walk_paths_on`.)
+        return set & bit::WALK_PATHS;
     }
     if !rdna::translate::has_fixed_addresses() {
         set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
@@ -7252,7 +7319,7 @@ fn a_translations_kept_key_follows_from_its_own() {
     let spec = Spec { user_sgprs: 13, user_base: 8, ..Spec::compute([8, 8, 1]) };
     let code = [0xBF81_0000u32]; // s_endpgm
     let insts = rdna::decode_program(&code).expect("decodes");
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), gpu_lengths()));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), GPU_LENGTHS));
     let out = translate::translate(&insts, &plan, &spec).expect("translates");
     let (plan_key, spec_hash) = (0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321);
     let t = translated(&insts, out, &plan, plan_key, spec_hash, spec);
@@ -7274,7 +7341,7 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
         return Err("stored code does not match its hash".into());
     }
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths());
+    let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), GPU_LENGTHS);
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -7347,7 +7414,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
+            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), GPU_LENGTHS));
             insts = Some(i);
             p
         }
@@ -7397,7 +7464,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
-        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths())),
+        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), GPU_LENGTHS)),
     };
     if let Some(why) = refused(&plan) {
         return Err(why);
@@ -8386,7 +8453,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
-                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), GPU_LENGTHS);
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {
                     crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());

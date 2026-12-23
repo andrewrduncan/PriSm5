@@ -1528,7 +1528,6 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
         stencil_base: 0,
         planes: [None; 2],
         meta,
-        meta_extent: None, // Until the guest DCC topology has been qualified.
         cmask,
         clear: [r(0x2C), r(0x30)],
     }))
@@ -1599,7 +1598,6 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR (its [7:0]) with
         // STENCIL_INFO.TILE_STENCIL_DISABLE in bit 31: the HTILE layout (`images::htile_clears`).
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
-        meta_extent: None,
         cmask: false,
         clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
     })
@@ -2979,8 +2977,20 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
+        // (The draw's vertex and instance indices, for pointers bound by their arithmetic; not
+        // when the GPU gives the counts or the start instance comes in through a user word.)
+        set_draw_span((args.gpu.is_none() && args.base_inst.is_none()).then(|| DrawSpan {
+            count: args.count,
+            instances: args.instances,
+            first_instance: args.first_instance,
+            base_vertex: args.base_vertex.unwrap_or_else(|| indx_offset(cp)),
+            index: args.index,
+        }));
+        let outer = self.open_gen.work_begins();
         let r = self.draw_inner(cp, &args, false);
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         set_snap_verts(None);
+        set_draw_span(None);
         self.ui_sub = None;
         self.ui_job = None;
         self.up_plan = None;
@@ -3383,6 +3393,10 @@ impl Exec {
         let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 }, layers: colors.iter().chain([&depth]).flatten().map(|t| t.layers).min().unwrap_or(1) };
         super::note_vk(super::VK_RENDER_PASSES);
         hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
+        if super::super::vk::defer::checking() {
+            let images = colors.iter().chain([&depth]).flatten().map(|t| hal::AsRaw::as_raw(t.image));
+            super::super::vk::defer::note_named(images, self.open_gen.shared.load(Ordering::Relaxed));
+        }
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
@@ -4214,6 +4228,16 @@ impl Exec {
                 (f, since(t0))
             }
             None => {
+                // Arrays sampled with more layers than rendered so far. Before any target is looked
+                // up: it may replace the image a target of this draw is in, which then would be
+                // drawn into after it was dropped.
+                match &ps {
+                    Some(p) => self.grow_sampled_depth(&[&vs, p]),
+                    None => self.grow_sampled_depth(&[&vs]),
+                }
+                if self.stopped {
+                    return Err(super::STOPPED.into());
+                }
                 let lookup_gen = images::LOOKUP_GEN.load(Ordering::Acquire);
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
@@ -4559,11 +4583,6 @@ impl Exec {
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
                 // ns, pending, resolve ns]).
                 let hz_t = profiling().then(std::time::Instant::now);
-                // Depth arrays sampled with more layers than rendered so far.
-                match &ps {
-                    Some(p) => self.grow_sampled_depth(&[&vs, p]),
-                    None => self.grow_sampled_depth(&[&vs]),
-                }
                 let hz_t1 = hz_t.map(|_| std::time::Instant::now());
                 // A fast clear pending on a bound target's metadata under another image is this
                 // target's (`Exec::claim_meta`: the title reuses metadata blocks between targets).

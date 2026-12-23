@@ -627,7 +627,7 @@ static INPUTS: Mutex<Option<Inputs>> = Mutex::new(None);
 /// reread a guest per-frame allocation after the CPU has recycled it.
 pub fn read_constants(user: u64, size: (u32,u32)) -> Result<FrameConstants, String> {
     let words = |addr: u64, bytes: u64| -> Result<Vec<u32>,String> {
-        if addr == 0 || addr & 3 != 0 || !crate::gpu::cp::guest_readable(addr, bytes) {
+        if addr == 0 || addr & 3 != 0 || !crate::mem::guest_readable(addr, bytes) {
             return Err(format!("unreadable FG constants {addr:#x}+{bytes:#x}"));
         }
         Ok((0..bytes/4).map(|i| unsafe { ((addr+4*i) as *const u32).read_volatile() }).collect())

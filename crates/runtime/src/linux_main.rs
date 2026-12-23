@@ -2,8 +2,7 @@
 static PATHS: std::sync::OnceLock<dsconfig::paths::Paths> = std::sync::OnceLock::new();
 pub fn paths() -> &'static dsconfig::paths::Paths { PATHS.get().expect("paths initialized") }
 
-static RUN_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-pub fn run_dir() -> Option<&'static std::path::Path> { RUN_DIR.get().map(|p| p.as_path()) }
+pub use prism_util::run::run_dir;
 
 fn utc_stamp() -> String { dsconfig::utc_stamp() }
 
@@ -414,7 +413,9 @@ fn run() -> Result<(), String> {
         prepplay::setup_linux(stage, paths, &shaders, expected, prepare_threads, prepare_chunk)?;
     }
     log::init(&run_dir.join("prism5.log")).map_err(|e| e.to_string())?;
-    RUN_DIR.set(run_dir.clone()).ok();
+    prism_util::run::set_run_dir(run_dir.clone());
+    #[cfg(target_os = "linux")]
+    crate::gpu::backend::removed::check_environment();
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");
     heapsites::start();
@@ -464,7 +465,7 @@ fn run() -> Result<(), String> {
     }
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
-    gpu::resident::init_linux_faults();
+    crate::pagetrack::init_linux_faults();
     hosted::init();
     tls::init_slot()?;
     let crash = std::fs::OpenOptions::new().create(true).append(true).open(run_dir.join("crash.log")).map_err(|e| e.to_string())?;
@@ -532,13 +533,10 @@ fn run() -> Result<(), String> {
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         crate::gpu::hal::init()?;
-        #[cfg(target_os = "linux")]
-        crate::native_vm::init();
         let backend = std::env::var("DS_BACKEND").ok();
         let harness = run_dispatch.is_some() || conformance || e2_spec.is_some() || compile_bench.is_some() || pb_check.is_some();
         if harness && backend.as_deref() == Some("native") {
-            // (These run through the Vulkan executor directly; the native harness is `--e2-spec`
-            // with DS_E2_NATIVE=1.)
+            // (These run through the Vulkan executor directly.)
             eprintln!("DS_BACKEND=native: not for --run-dispatch, --conformance, --e2-spec, --compile-bench or the pipeline check");
             std::process::exit(3);
         }
@@ -679,8 +677,8 @@ fn run() -> Result<(), String> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(15));
                 if let Some(l) = session_stalled() { warn!("{l}"); }
-                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
-                info!("{}", gpu::resident::linux_fault_timing());
+                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), crate::pagetrack::status(), gpu::fe2::status(), gpu::present::stats_line());
+                info!("{}", crate::pagetrack::linux_fault_timing());
                 #[cfg(gpu_vulkan)]
                 if let Some(l) = gpu::vk::combined_line() { info!("{l}"); }
                 if hosted::on() { info!("{}", hosted::status()); }
@@ -785,11 +783,11 @@ fn run() -> Result<(), String> {
             use std::sync::atomic::Ordering::Relaxed;
             let [upload_bytes, writeback_bytes, upload_runs] = gpu::fe2::traffic_counters();
             let [uffd_takes, uffd_scans, uffd_pages, uffd_ns, _, uffd_errors, _] = platform::write_watch::counters();
-            let [dirty_pages, unarmable_pages] = gpu::resident::dirty_counters();
+            let [dirty_pages, unarmable_pages] = crate::pagetrack::dirty_counters();
             let [kernel_read_shorts, kernel_read_eof, kernel_read_errors] = mem::KERNEL_READ_STATUS.each_ref().map(|v| v.load(Relaxed));
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
-                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
+                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), crate::remapgate::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), crate::remapgate::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
             #[cfg(all(target_os = "macos", feature = "metal-native"))]
             gpu::backend::metal::log_status("work status");
             // The player's position (the gameplay camera's copy, while it takes stick input
@@ -885,8 +883,8 @@ pub fn play_counters() -> Vec<(&'static str, u64)> {
     let [pb_hits, pb_refused, pb_missing, pb_source_calls, pb_source_ns, pb_active] = gpu::pcache::play_counters();
     let [ww_samples, ww_mapping_ns, ww_lock_ns, ww_work_ns, ww_regions, ww_journal, ww_writers] = platform::write_watch::detail();
     let [texture_zero_parts, texture_missing_parts, texture_gpu_upload_bytes, texture_upload_ns, texture_remaps] = gpu::images::play_counters();
-    let rs = gpu::resident::REMAP_STATS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
-    let aw = gpu::resident::ARM_WAITS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let rs = crate::remapgate::REMAP_STATS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let aw = crate::remapgate::ARM_WAITS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
     vec![("fg_generated", fg_generated), ("fg_dispatches", fg_dispatches), ("fg_ns", fg_ns), ("fg_pace_ns", fg_pace_ns), ("fg_retired", fg_retired),
         ("fg_pool_deferred", fg_pool_deferred), ("fg_failed", fg_failed), ("pb_hits", pb_hits), ("pb_refused", pb_refused), ("pb_missing", pb_missing),
         ("pb_source_calls", pb_source_calls), ("pb_source_ns", pb_source_ns), ("pb_active", pb_active), ("ww_samples", ww_samples),
@@ -895,8 +893,8 @@ pub fn play_counters() -> Vec<(&'static str, u64)> {
         ("texture_gpu_upload_bytes", texture_gpu_upload_bytes), ("texture_upload_ns", texture_upload_ns), ("texture_remaps", texture_remaps),
         ("remaps", rs[0]), ("remap_held_us", rs[1]), ("remap_wait_us", rs[2]), ("remap_max_us", rs[3]),
         ("arm_waits", aw[0]), ("arm_wait_us", aw[1]), ("arm_wait_max_us", aw[2]),
-        ("arm_waits_all", gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed)),
-        ("arm_wait_all_us", gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed))]
+        ("arm_waits_all", crate::remapgate::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed)),
+        ("arm_wait_all_us", crate::remapgate::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed))]
 }
 
 /// A few of the "Linux heartbeat:" counters (the RPC server's `status`).

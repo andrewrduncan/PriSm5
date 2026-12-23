@@ -19,7 +19,7 @@ pub fn replace_placeholder_watched(at: u64, size: u64) -> Result<(), u32> {
 #[cfg(unix)]
 #[inline]
 pub fn query(a: u64) -> Option<Region> {
-    ::platform::vm::query(a, crate::gpu::resident::linux_protection_span)
+    ::platform::vm::query(a, crate::pagetrack::linux_protection_span)
 }
 
 #[cfg(test)]

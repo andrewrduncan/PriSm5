@@ -985,6 +985,9 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::bvh::arith_paths`] on: the one bit that counts in a set not given too, so that
+    /// 4096 against 0 compares it alone.
+    pub const WALK_PATHS: u32 = 4096;
 }
 
 thread_local! {
@@ -1064,6 +1067,15 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Whether programs that test rays in arithmetic take the walk paths ([`bvh::arith_paths`]): with
+/// [`tr_set::WALK_PATHS`] in the set in force, given or not; not in a given set without it;
+/// otherwise `DS_RT_PATHS_ARITH=1`.
+pub(crate) fn walk_paths_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let s = tr_set_now();
+    s & tr_set::WALK_PATHS != 0 || (s & tr_set::GIVEN == 0 && *ENV.get_or_init(|| std::env::var("DS_RT_PATHS_ARITH").ok().as_deref() == Some("1")))
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1273,6 +1285,10 @@ impl Spec {
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
             bvh::paths().hash(state);
+        } else if bvh::arith_paths() != 0 {
+            // (The spec does not say whether a program tests rays, so the choice is in every key;
+            // none leaves the keys as they were.)
+            (0x5254_5041u32, bvh::arith_paths()).hash(state);
         }
         if bvh::list_end(self) {
             0x4256_4C45u32.hash(state);
@@ -2305,6 +2321,8 @@ pub(crate) struct T<'a> {
     pub page_runs: HashMap<u32, mem::Member>,
     /// Reads of a tree's leaf lists ([`bvh::list_reads`]; empty without [`bvh::list_end`]).
     pub bvh_lists: crate::HashSet<u32>,
+    /// Whether the program tests rays ([`bvh::tests_rays`]; [`bvh::walk_paths`]).
+    pub tests_rays: bool,
     pub page_spans: HashMap<u32, mem::Span>,
     bitcasts: HashMap<Word, Word>,
     /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
@@ -5602,6 +5620,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         bvh_fn: None,
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
+        tests_rays: bvh::tests_rays(code),
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
@@ -11218,6 +11237,58 @@ pub(crate) mod tests {
         let tests = module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands[0] == set);
         assert_eq!(tests.map(|i| i.operands.len()).collect::<Vec<_>>(), [2 + 6; 4]);
         assert_eq!(module.functions.len(), 2);
+    }
+
+    /// A FLAT access in a program that tests rays skips the page table where every lane's address
+    /// is in an aperture (a walk's stack; `DS_RT_PATHS` 1, `bvh::walk_paths`) with the arithmetic
+    /// test as with the card's: the access adds as many branches to the module either way, more
+    /// than it adds to a program that tests no rays.
+    #[test]
+    fn stack_access_of_a_walk() {
+        // flat_load_dword v2, v[0:1]; scratch_load_dword v3, v0, off (scratch then has an
+        // aperture); image_bvh64_intersect_ray v[0:3], v[16:27], s[28:31]; s_endpgm.
+        let flat = [0x37 << 26 | (crate::asm::opcode(crate::tables::FLAT, "flat_load_dword") as u32) << 18, 2 << 24 | 0x7D << 16];
+        let scratch = [0x37 << 26 | (crate::asm::opcode(crate::tables::SCRATCH, "scratch_load_dword") as u32) << 18 | 1 << 14, 3 << 24 | 0x7D << 16];
+        let bvh = [0x3C << 26 | (0xE7 & 0x7F) << 18 | 1 << 12 | 0xF << 8 | 1, 7 << 16 | 16];
+        let branches = |parts: &[&[u32]], spec: &Spec| {
+            let mut words: Vec<u32> = parts.concat();
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::BranchConditional).count()
+        };
+        let (arith, hw) = (cs_spec([32, 1, 1]), Spec { bvh_hw: true, ..cs_spec([32, 1, 1]) });
+        let key = |spec: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            h.finish()
+        };
+        let walk = || branches(&[&flat, &scratch, &bvh], &arith) - branches(&[&scratch, &bvh], &arith);
+        bvh::ARITH_PATHS.set(Some(0));
+        let (walk_off, key_off) = (walk(), key(&arith));
+        bvh::ARITH_PATHS.set(Some(3));
+        let (walk_arith, key_on) = (walk(), key(&arith));
+        assert_ne!(key_off, key_on);
+        let walk_hw = branches(&[&flat, &scratch, &bvh], &hw) - branches(&[&scratch, &bvh], &hw);
+        let plain = branches(&[&flat, &scratch], &arith) - branches(&[&scratch], &arith);
+        assert_eq!(walk_arith, walk_hw);
+        assert!(walk_arith > plain, "{walk_arith} {plain}");
+        assert_eq!(walk_off, plain, "switched off, as a program without rays");
+        // The live switch: tr_set 4096 alone turns them on, a given set without the bit off.
+        bvh::ARITH_PATHS.set(None);
+        let alone = Spec { tr_set: tr_set::WALK_PATHS, ..cs_spec([32, 1, 1]) };
+        let given_off = Spec { tr_set: tr_set::GIVEN, ..cs_spec([32, 1, 1]) };
+        let given_on = Spec { tr_set: tr_set::GIVEN | tr_set::WALK_PATHS, ..cs_spec([32, 1, 1]) };
+        let walk_of = |spec: &Spec| branches(&[&flat, &scratch, &bvh], spec) - branches(&[&scratch, &bvh], spec);
+        assert_eq!(walk_of(&alone), walk_hw);
+        assert_eq!(walk_of(&given_on), walk_hw);
+        assert_eq!(walk_of(&given_off), plain);
+        assert_ne!(key(&alone), key(&Spec { tr_set: 0, ..cs_spec([32, 1, 1]) }));
     }
 
     /// Reads of leaf lists are the 64-bit loads without an offset between a loop's start and end

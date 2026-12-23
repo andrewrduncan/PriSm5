@@ -1286,11 +1286,9 @@ thread_local! {
 /// Mappings cached per thread (`vma_bounds`).
 const VMA_CACHED: usize = 256;
 
-/// `vma_bounds`' cache carried over mapping changes (`tune map_ranges`; `DS_VMA_REVALIDATE=0`:
-/// emptied at every change, as before 2026-12-03).
+/// `vma_bounds`' cache carried over mapping changes (`tune map_ranges`).
 pub fn vma_revalidate(observer: &impl VmObserver) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_VMA_REVALIDATE").ok().as_deref() != Some("0")) && observer.mapping_range_cache()
+    observer.mapping_range_cache()
 }
 
 /// `vma_bounds`: [cache hits, lookups under the mapping table's lock].

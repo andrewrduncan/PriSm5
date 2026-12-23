@@ -304,11 +304,11 @@ mod tests {
             generation: None,
             seq: None,
         };
-        assert!(!dead.submissions_complete(u64::MAX, 3, 2));
+        assert!(!dead.submissions_complete(&GraveView { oldest_open: u64::MAX, next: 3, done: 2 }));
         dead.generation = Some(5);
-        assert!(!dead.submissions_complete(4, 3, 2)); // old batch still open
-        assert!(!dead.submissions_complete(5, 4, 2)); // submitted as sequence 3
-        assert!(dead.submissions_complete(6, 8, 3)); // later work can remain in flight
+        assert!(!dead.submissions_complete(&GraveView { oldest_open: 4, next: 3, done: 2 })); // old batch still open
+        assert!(!dead.submissions_complete(&GraveView { oldest_open: 5, next: 4, done: 2 })); // submitted as sequence 3
+        assert!(dead.submissions_complete(&GraveView { oldest_open: 6, next: 8, done: 3 })); // later work can remain in flight
     }
 
     #[test]

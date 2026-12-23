@@ -144,7 +144,7 @@ fn out_of_space_census(buf: u64, n: u32, why: &str) {
     let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     let mut a = bottom;
     let mut bad = 0u64;
-    while a + 4 <= up && crate::gpu::cp::guest_readable(a, 4) {
+    while a + 4 <= up && crate::mem::guest_readable(a, 4) {
         let h = unsafe { rd32(a) };
         let size = if h >> 30 == 3 { ((h >> 16) & 0x3FFF) as u64 + 2 } else { 1 };
         let key = if h >> 30 != 3 {
@@ -186,17 +186,6 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 
 // ---------------------------------------------------------------------------
 // Register defaults
-
-/// ShaderRegister offset convention: dword index within the register's
-/// space (context 0x28000, SH 0xB000, uconfig 0x30000).
-pub fn reg_index(addr: u32) -> u32 {
-    match addr {
-        0x28000..=0x2FFFF => (addr - 0x28000) / 4,
-        0xB000..=0xBFFF => (addr - 0xB000) / 4,
-        0x30000..=0x3FFFF => (addr - 0x30000) / 4,
-        _ => addr / 4,
-    }
-}
 
 /// Builds a RegisterDefaults structure in guest memory mirroring the system
 /// library's shape: {tbl0..tbl3: ShaderRegister**, u32 counts[4],
@@ -619,13 +608,8 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
-                    let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
                     let instance_slot = instance_offset_slot_of(h, stage);
-                    if !crate::gpu::backend::register_shader_code(addr, extent, || {
-                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
-                    }) {
-                        return ERR_INVALID_SHADER_PROGRAM;
-                    }
+                    guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }
