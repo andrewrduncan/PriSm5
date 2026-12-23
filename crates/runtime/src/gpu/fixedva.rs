@@ -54,7 +54,14 @@ pub fn init() {
 /// How the bases are pushed on a driver: long programs keep their header reads anew on RADV, whose
 /// compiler may spill a start value and can't make it anew (the fault `FRESH_HEADER_INSTS` avoids).
 fn base_push_for(radv: bool) -> rdna::translate::BasePush {
-    rdna::translate::BasePush { long_from_header: radv }
+    rdna::translate::BasePush { long_from_header: radv && long_header_wanted() }
+}
+
+/// `DS_LONG_HEADER=0`: long programs take the start values too on RADV (a test of whether the
+/// fault `FRESH_HEADER_INSTS` avoids is still there, ARCH-IR 2026-12-23; part of every key).
+fn long_header_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LONG_HEADER").ok().as_deref() != Some("0"))
 }
 
 /// Whether [`init`] has run: from then on a spec's key is what it stays (how programs reach the
