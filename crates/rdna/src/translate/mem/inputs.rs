@@ -355,6 +355,18 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     Ok(())
 }
 
+/// Patch `g` of a tessellated draw as (the patch within its instance, the instance): itself and 0
+/// without instances (`Tess::instanced`).
+fn tess_patch_of(tr: &mut T, t: crate::translate::tess::Tess, g: Word) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    let z = tr.u(0);
+    let Some(s) = t.per_instance_sgpr() else { return Ok((g, z)) };
+    let n = tr.sreg(s)?;
+    let patch = e(tr.b.u_mod(u, None, g, n))?;
+    let instance = e(tr.b.u_div(u, None, g, n))?;
+    Ok((patch, instance))
+}
+
 /// `Spec::tess` HS pass ([`crate::translate::tess`]): the merged LS-HS stage's registers for
 /// thread `idx` of workgroup `wg` (the pass's threadgroup `wg.x`), from the pass's parameter
 /// SGPRs (first patch, patches, index buffer address low/high, base vertex): s2 = the
@@ -362,7 +374,7 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
 /// threads in [15:8], the wave in [27:24], the waves in [31:28]), s4 = its tessellation factors'
 /// offset, s5 = 0; HS thread t: v0 = patch id, v1 = relative patch [7:0] | control point
 /// [12:8]; LS thread t: v2 = vertex id (the index of input control point t, plus the base
-/// vertex), v3 = t (relative auto id), v4 = 0, v5 = instance 0.
+/// vertex), v3 = t (relative auto id), v4 = 0, v5 = the instance.
 pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translate::tess::Tess) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let p = t.param_sgpr;
@@ -417,6 +429,7 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
     let rel = e(tr.b.u_div(u, None, idx, kout))?;
     let cp = e(tr.b.u_mod(u, None, idx, kout))?;
     let pid = e(tr.b.i_add(u, None, tg_first, rel))?;
+    let (pid, _) = tess_patch_of(tr, t, pid)?;
     tr.set_vreg_raw(0, pid)?;
     let cp8 = e(tr.b.shift_left_logical(u, None, cp, k8))?;
     let v1 = e(tr.b.bitwise_or(u, None, rel, cp8))?;
@@ -425,6 +438,7 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
     let lrel = e(tr.b.u_div(u, None, idx, kin))?;
     let lcp = e(tr.b.u_mod(u, None, idx, kin))?;
     let lp = e(tr.b.i_add(u, None, tg_first, lrel))?;
+    let (lp, instance) = tess_patch_of(tr, t, lp)?;
     let k = e(tr.b.i_mul(u, None, lp, kin))?;
     let k = e(tr.b.i_add(u, None, k, lcp))?;
     let vid = if t.index_size == 2 || t.index_size == 4 {
@@ -460,7 +474,7 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
     tr.set_vreg_raw(2, vid)?;
     tr.set_vreg_raw(3, idx)?;
     tr.set_vreg_raw(4, z)?;
-    tr.set_vreg_raw(5, z)?;
+    tr.set_vreg_raw(5, instance)?;
     Ok(())
 }
 
@@ -527,6 +541,7 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let rel = e(tr.b.u_mod(u, None, pi, kppt))?;
     tr.set_vreg_raw(7, rel)?;
     let pid = e(tr.b.i_add(u, None, first, pi))?;
+    let (pid, _) = tess_patch_of(tr, t, pid)?;
     tr.set_vreg_raw(8, pid)?;
     let ks = tr.u(t.slot_log2);
     let s4 = e(tr.b.shift_left_logical(u, None, tgx, ks))?;

@@ -6901,13 +6901,15 @@ impl Cp {
         let hs_rsrc2 = self.reg(Space::Sh, 0x10B);
         let hs_user = user_n(hs_rsrc2);
         let ds_user = user_n(self.reg(Space::Sh, 0x8B));
+        let instanced = args.instances > 1;
+        let of_instances = if instanced { tess::INSTANCE_PARAMS } else { 0 };
         let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
             Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
         } else if args.gpu.is_some() {
             Some("indirect arguments".into())
         } else if domain == tess::DOMAIN_ISOLINE {
             Some("isoline domain".into())
-        } else if hs_user + tess::HS_PARAMS > 16 || ds_user + tess::DS_PARAMS > 32 {
+        } else if hs_user + tess::HS_PARAMS + of_instances > 16 || ds_user + tess::DS_PARAMS + of_instances > 32 {
             Some(format!("user SGPRs: HS {hs_user}, DS {ds_user}"))
         } else {
             None
@@ -6920,29 +6922,25 @@ impl Cp {
             }
             return;
         }
-        let patches = args.count / in_cp;
+        // (Numbered through all instances, as the console fills its threadgroups.)
+        let per_instance = args.count / in_cp;
+        let patches = per_instance.saturating_mul(args.instances.max(1));
         if patches == 0 {
             return;
         }
-        if args.instances > 1 {
-            static LOGGED: AtomicU64 = AtomicU64::new(0);
-            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn", self.name, args.instances);
-            }
-        }
         let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
         let slot_log2 = tess_slot_log2();
-        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false };
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false, instanced };
         let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
         // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
         // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
         let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
-        let cull = ring != 0 && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
+        let cull = ring != 0 && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS + of_instances <= 32 && tess_cull();
         let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, ..base };
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn at tessellation factor 1 (the patch corners only: pictures and timings with DS_TESS=1 are of that; without it the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches ({per_instance} an instance) of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn at tessellation factor 1 (the patch corners only: pictures and timings with DS_TESS=1 are of that; without it the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
@@ -7000,7 +6998,7 @@ impl Cp {
             for i in 0..hs_user {
                 self.set_reg(Space::Sh, 0x240 + i, self.reg(Space::Sh, 0x10C + i));
             }
-            for (k, v) in [first, n, index_lo, index_hi, base_vertex as u32].into_iter().enumerate() {
+            for (k, v) in [first, n, index_lo, index_hi, base_vertex as u32, per_instance].into_iter().take(hs.params() as usize).enumerate() {
                 self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
             }
             let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
@@ -7013,6 +7011,9 @@ impl Cp {
             // The DS over the pass's patches.
             for (k, v) in [first, ring as u32, (ring >> 32) as u32].into_iter().take(saved_ds.len()).enumerate() {
                 self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
+            }
+            if instanced {
+                self.set_reg(Space::Sh, ds_param_reg + ds.params() - 1, per_instance);
             }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
