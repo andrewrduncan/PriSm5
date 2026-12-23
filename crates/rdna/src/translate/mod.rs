@@ -11302,6 +11302,37 @@ pub(crate) mod tests {
         assert_ne!(with_base_push(radv, || key(&spec)), ka);
     }
 
+    /// The ray function is a function of its own: with pushed bases it uses no value the program's
+    /// function loaded, only its parameters and what it loads itself.
+    #[test]
+    fn the_ray_function_uses_no_pushed_base_of_the_programs_function() {
+        // image_bvh_intersect_ray v[0:3], v[16:26], s[28:31]; s_endpgm
+        let words = [0x3C << 26 | (0xE6 & 0x7F) << 18 | 1 << 12 | 0xF << 8 | 1, 7 << 16 | 16, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].name(), Some("image_bvh_intersect_ray"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(mirror_pages());
+        for bvh_hw in [false, true] {
+            let spec = Spec { bvh_hw, ..cs_spec([64, 1, 1]) };
+            let out = with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap();
+            assert_eq!(push_offsets(&out.spirv).len(), 1);
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            assert_eq!(m.functions.len(), 2);
+            let ids = |f: &rspirv::dr::Function| f.all_inst_iter().filter_map(|i| i.result_id).collect::<std::collections::HashSet<_>>();
+            for (one, other) in [(0, 1), (1, 0)] {
+                let theirs = ids(&m.functions[other]);
+                for i in m.functions[one].blocks.iter().flat_map(|b| &b.instructions).filter(|i| i.class.opcode != spirv::Op::FunctionCall) {
+                    let foreign = i.operands.iter().filter_map(|o| o.id_ref_any()).find(|id| theirs.contains(id));
+                    assert_eq!(foreign, None, "hw {bvh_hw}: function {one}: {i:?}");
+                }
+            }
+            // (The device's ray instructions are unknown to spirv-val.)
+            if !bvh_hw {
+                spirv_val(&out.spirv).unwrap();
+            }
+        }
+    }
+
     /// A mesh stage with pushed bases keeps one push block, the draw's words at 16-31 and the
     /// bases at 32-55, and stays valid.
     #[test]

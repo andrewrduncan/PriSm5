@@ -321,6 +321,8 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
     let result = tr.b.variable(p_v4u, None, StorageClass::Function, Some(nothing));
     // (Values the program's function loaded do not exist here: these come as parameters.)
     (tr.pt_addr, tr.zero_addr) = (Some(pt), Some(zero));
+    // (Pushed bases too; the mirror's address is then read behind the table's entries.)
+    tr.bases = None;
     if super::mirror_pages() {
         tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
     }
