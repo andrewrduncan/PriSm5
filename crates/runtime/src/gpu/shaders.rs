@@ -7965,7 +7965,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
             ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
             ResKind::Global => ResSpec::Global,
             ResKind::Sampler => ResSpec::Sampler,
-            ResKind::Image | ResKind::ImageTable => {
+            ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => {
                 let dim = insts
                     .iter()
                     .find(|i| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r))
@@ -7973,6 +7973,9 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                         0 => ImageDim::D1,
                         1 => ImageDim::D2,
                         2 if !res.written && res.kind == ResKind::Image => ImageDim::D3OrD2,
+                        // (The heap's classes: 1D and multisampled read as 2D.)
+                        0 | 6 if res.kind == ResKind::RuntimeImage => ImageDim::D2,
+                        4 | 7 if res.kind == ResKind::RuntimeImage => ImageDim::D2Array,
                         2 => ImageDim::D3,
                         3 => ImageDim::Cube,
                         4 => ImageDim::D1Array,
@@ -7984,7 +7987,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                 // As `prepare` decides: images keep depth views without
                 // comparison emulation, else only the compared ones.
                 let depth = match res.kind {
-                    ResKind::ImageTable => false,
+                    ResKind::ImageTable | ResKind::RuntimeImage => false,
                     _ if !super::tune::cmp_emulate() => true,
                     _ => r < 64 && cmp & (1 << r) != 0,
                 };
@@ -9120,6 +9123,19 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             // (Fixed for a plan: comparing the dwords' expressions cost each draw more than the read.)
             rec.get_mut().map(|r| *r.whole.get_or_insert_with(|| plan.resources.iter().enumerate().filter(|(_, r)| picked_whole(&r.dwords)).fold(0, |m, (k, _)| m | low_bit(k))) & low_bit(i) != 0)
         };
+        // (A run-time image's T# is read by the program itself, from the heap: `rtimages`.)
+        if res.kind == ResKind::RuntimeImage {
+            let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
+            let dim = match dim {
+                5 => ImageDim::D2Array,
+                2 => ImageDim::D3,
+                3 => ImageDim::Cube,
+                _ => ImageDim::D2,
+            };
+            spec.resources.push(ResSpec::Image { dim, class: guess_image_class(&insts, &plan, i), depth: false, order: 0 });
+            resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+            continue;
+        }
         if !block {
             if let Err(k) = resource_words(&mut rd, &plan, i, whole, user, &mut w) {
                 // (The values first: the expression can fill a line of its own.)
@@ -9127,6 +9143,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
         match res.kind {
+            // (Taken before its words are read, above.)
+            ResKind::RuntimeImage => return Err(format!("{:?} shader {addr:#x}: run-time image {i} reached the resolved ones", spec.stage)),
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
                 if res.picked {
