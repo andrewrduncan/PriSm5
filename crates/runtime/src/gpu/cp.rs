@@ -7334,6 +7334,8 @@ impl Cp {
             self.list_dump_after(addr, size);
         }
         self.depth += 1;
+        // (`DS_RUN_CENSUS`: the buffer as entered, read again once it has run.)
+        let entered = (addr, size);
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         if self.depth == 1 {
@@ -7768,6 +7770,10 @@ impl Cp {
         if self.depth == 0 {
             if let Some(c) = &mut self.ir_check {
                 c.seal(super::ircheck::Seal::BufferEnd);
+            }
+            // (Left for good: not to be entered again by a rewind.)
+            if super::runcensus::on() && self.is_main_gfx() && self.rewind.is_none() && self.rewind_sub.is_none() {
+                super::runcensus::buffer(entered.0, entered.1);
             }
         }
         if self.depth == 0 {
@@ -9583,6 +9589,9 @@ impl Cp {
         } else if super::tune::flip_async() {
             if super::itemcensus::on() && self.is_main_gfx() {
                 super::itemcensus::flip();
+            }
+            if super::runcensus::on() && self.is_main_gfx() {
+                super::runcensus::flip();
             }
             label_event(&self.name, b'F', 0, self.sub_index, 0, at);
             if self.is_main_gfx() {

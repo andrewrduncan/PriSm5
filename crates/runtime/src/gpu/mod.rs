@@ -3102,6 +3102,7 @@ pub(crate) mod markers;
 pub mod gpures;
 pub mod drawcensus;
 pub mod itemcensus;
+pub mod runcensus;
 pub mod particles;
 pub mod forward;
 pub mod hscensus;
