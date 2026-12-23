@@ -35,7 +35,7 @@ pub(super) enum Doubt {
     NoRoom,
 }
 const DOUBTS: usize = 7;
-const NAMES: [&str; DOUBTS] = ["the pass ended between", "dumps apart", "overlapped", "a draw left out", "no draw", "depth target", "no query free"];
+const NAMES: [&str; DOUBTS] = ["the pass ended between", "dumps apart", "overlapped", "a draw left out", "no draw", "depth target (none, not whole, multisampled, work waiting)", "no query free"];
 
 /// Pairs given their count, and those left visible by reason.
 static REAL: AtomicU64 = AtomicU64::new(0);
@@ -57,8 +57,9 @@ static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 struct Open {
     /// Where its first dump goes.
     a: u64,
-    /// Its query, begun in the current rendering instance.
+    /// Its query, begun in the current rendering instance, and the command buffer it began in.
     query: Option<u32>,
+    cmd: hal::CmdBuffer,
     /// Draws of the title since that dump, and those of them recorded.
     asked: u32,
     drawn: u32,
@@ -210,9 +211,12 @@ impl Exec {
         }
         let first_held = |s: &Self, a: u64| s.late_counters.iter().any(|&(b, _)| b == a);
         match self.occ.open {
-            Some(o) if o.a + 8 == a => {
+            Some(mut o) if o.a + 8 == a => {
                 self.occ.open = None;
                 self.occlusion_stop(&o);
+                if self.occlusion_unsure() || (o.query.is_some() && o.cmd != self.cmd()) {
+                    o.doubt(Doubt::Split);
+                }
                 match o.answer(first_held(self, o.a)) {
                     Ok(q) => {
                         REAL.fetch_add(1, Ordering::Relaxed);
@@ -234,9 +238,7 @@ impl Exec {
                     KEPT[Doubt::Overlapped as usize].fetch_add(1, Ordering::Relaxed);
                     o.doubt(Doubt::Overlapped);
                 }
-                if self.deferred || self.held {
-                    // (A parallel chunk's or a held stretch's commands may be dropped and
-                    // recorded again.)
+                if self.occlusion_unsure() {
                     o.doubt(Doubt::Split);
                 }
                 self.occ.open = Some(o);
@@ -244,10 +246,16 @@ impl Exec {
         }
     }
 
-    /// Ends `o`'s query where it is active.
+    /// Whether what is recorded now may be dropped and recorded again (a parallel chunk, a held
+    /// stretch): no query begins there, and one open before it stays visible.
+    fn occlusion_unsure(&self) -> bool {
+        self.deferred || self.held
+    }
+
+    /// Ends `o`'s query where it is active: in the command buffer it began in, or not at all.
     fn occlusion_stop(&mut self, o: &Open) {
         #[cfg(gpu_vulkan)]
-        if let (Some(q), Some(p)) = (o.query, pool()) {
+        if let (Some(q), Some(p)) = (o.query.filter(|_| o.cmd == self.cmd()), pool()) {
             crate::gpu::vk::occlusion_end(self.cmd(), p, q);
         }
         #[cfg(not(gpu_vulkan))]
@@ -272,6 +280,11 @@ impl Exec {
         if !trusted {
             o.doubt(Doubt::Depth);
         }
+        if self.occlusion_unsure() || (o.query.is_some() && o.cmd != self.cmd()) {
+            self.occlusion_stop(&o);
+            o.query = None;
+            o.doubt(Doubt::Split);
+        }
         if o.query.is_none() && o.doubt.is_none() {
             match self.occ.next() {
                 Some(q) => {
@@ -279,7 +292,7 @@ impl Exec {
                     if let Some(p) = pool() {
                         crate::gpu::vk::occlusion_begin(self.cmd(), p, q);
                     }
-                    o.query = Some(q);
+                    (o.query, o.cmd) = (Some(q), self.cmd());
                 }
                 None => o.doubt(Doubt::NoRoom),
             }
@@ -321,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_doubtful_query_stays_visible() {
-        let sound = Open { a: 0x1000, query: Some(7), asked: 2, drawn: 2, doubt: None };
+        let sound = Open { a: 0x1000, query: Some(7), asked: 2, drawn: 2, ..Default::default() };
         assert_eq!(sound.answer(true), Ok(7));
         assert_eq!(sound.answer(false), Err(Doubt::Split));
         assert_eq!(Open { drawn: 1, ..sound }.answer(true), Err(Doubt::LeftOut));
