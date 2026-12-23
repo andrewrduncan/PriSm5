@@ -2071,10 +2071,10 @@ pub(crate) fn written_vgprs(ins: &Inst) -> std::ops::Range<u16> {
     let name = ins.base_name().unwrap_or("");
     let n = match ins.enc {
         // (TFE adds a status; D16 packs two components to a register.)
-        Enc::Mubuf if ins.w1 >> 23 & 1 == 0 => match name {
-            "buffer_load_dword" | "buffer_load_format_x" => 1,
-            "buffer_load_dwordx2" | "buffer_load_format_xy" => 2,
-            "buffer_load_dwordx3" | "buffer_load_format_xyz" => 3,
+        Enc::Mubuf | Enc::Mtbuf if ins.w1 >> 23 & 1 == 0 => match name {
+            "buffer_load_dword" | "buffer_load_format_x" | "tbuffer_load_format_x" => 1,
+            "buffer_load_dwordx2" | "buffer_load_format_xy" | "tbuffer_load_format_xy" => 2,
+            "buffer_load_dwordx3" | "buffer_load_format_xyz" | "tbuffer_load_format_xyz" => 3,
             _ => 4,
         },
         Enc::Global => match name {
