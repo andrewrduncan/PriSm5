@@ -146,12 +146,14 @@ pub fn init_bench() {
 pub fn init() {
     init_inner();
     // (Where the addresses aren't fixed: handed to programs as start values, when asked.)
+    // (Not on Metal until someone has run it there.)
+    #[cfg(not(gpu_vulkan))]
+    if base_push_wanted() {
+        crate::warn!("gpu: DS_BASE_PUSH=1 is for Vulkan alone so far: not taken");
+    }
+    #[cfg(gpu_vulkan)]
     if base_push_wanted() && !rdna::translate::has_fixed_addresses() {
-        #[cfg(gpu_vulkan)]
-        let radv = super::vk::driver_radv();
-        #[cfg(not(gpu_vulkan))]
-        let radv = false;
-        let b = base_push_for(radv);
+        let b = base_push_for(super::vk::driver_radv());
         crate::info!("gpu: programs take the base addresses as start values (DS_BASE_PUSH=1){}", if b.long_from_header { "; long programs read them anew from their header (RADV)" } else { "" });
         rdna::translate::set_base_push(b);
     }
