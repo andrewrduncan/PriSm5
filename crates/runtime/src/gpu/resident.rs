@@ -207,12 +207,16 @@ impl Backing {
 /// block with the most pages bound, so that blocks with few run empty and go back to the driver
 /// (`unback_cold`): taken in the order they were freed, they kept nearly every block in use, 3.3
 /// of the mirror's 5.1 GB empty in Astro Bot's Sky Garden, 2026-12-23.
+/// Within a block the lowest page comes first, so that a claim of neighbouring pages takes runs
+/// of the block: the driver binds a run as one range, and each range costs it some 45 us. Taken
+/// last freed first, the runs came backwards and no two pages joined: one bind of 2,256 pages
+/// held a recording thread for 100 ms in every Sky Garden launch, 2,480 pages of new blocks 9 ms.
 #[derive(Default)]
-struct FreePages(std::collections::BTreeMap<usize, Vec<u64>>);
+struct FreePages(std::collections::BTreeMap<usize, std::collections::BTreeSet<u64>>);
 
 impl FreePages {
     fn give(&mut self, b: usize, off: u64) {
-        self.0.entry(b).or_default().push(off);
+        self.0.entry(b).or_default().insert(off);
     }
 
     /// The next page: of blocks in system memory only once video memory has none, then of the
@@ -220,7 +224,7 @@ impl FreePages {
     fn take(&mut self, used: &[u32], system: &[usize]) -> Option<(usize, u64)> {
         let b = *self.0.keys().max_by_key(|&&b| (!system.contains(&b), used[b], std::cmp::Reverse(b)))?;
         let pages = self.0.get_mut(&b)?;
-        let off = pages.pop()?;
+        let off = pages.pop_first()?;
         if pages.is_empty() {
             self.0.remove(&b);
         }
@@ -3323,6 +3327,18 @@ mod tests {
         assert_eq!(taken, [2, 0, 0]);
         free.forget(1);
         assert_eq!(free.take(&used, &[]), None);
+    }
+
+    #[test]
+    fn free_pages_of_a_block_come_in_runs() {
+        // Freed in the order of their addresses, or in any other: taken in runs of the block.
+        let mut free = FreePages::default();
+        for off in [0, 64, 128, 512, 448, 320] {
+            free.give(0, off);
+        }
+        let taken: Vec<u64> = (0..6).map(|k| free.take(&[k], &[]).unwrap().1).collect();
+        assert_eq!(taken, [0, 64, 128, 320, 448, 512]);
+        assert!(free.is_empty());
     }
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
