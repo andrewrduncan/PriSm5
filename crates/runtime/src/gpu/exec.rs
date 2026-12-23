@@ -26118,19 +26118,30 @@ impl Exec {
                         // mirror goes the way of one mapping changes met on every try, home first, so
                         // that the path's stores are seen reaching guest memory in a game that runs.)
                         let forced = raced_home_test() && sized && span.is_some() && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written;
-                        if forced {
-                            span = None;
-                        }
+                        let kept = if forced { span.take() } else { None };
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written && (forced || import_miss_over(base, size) == Some(ImportMiss::Raced)) {
                             if !forced {
                                 span = patient_import(base, size);
                             }
                             // Still none: a video-memory home of its range (copied in, written back
                             // after the batch, `homes`), as R2 2026-12-23: never zeros for mapped memory.
-                            if span.is_none() && super::homes::create(base, size) {
+                            let created = span.is_none() && super::homes::create(base, size);
+                            if created {
                                 home = self.home_bind(base, size, true, if sized { HomeUse::Sized } else { HomeUse::Unbounded }).map(|h| (h.0, h.1, h.2));
                                 if home.is_some() {
                                     RACED_HOMES.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            // (`DS_RACED_HOME=1`: a refused home keeps the import it set aside, so
+                            // that only the homes' write-back is under test; which step refused, told.)
+                            if home.is_none() && kept.is_some() {
+                                span = kept;
+                                // (Why: [made, binding refused], [overlap], [over MAX], [budget or a pending write].)
+                                static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+                                let why = if created { 0 } else if super::homes::overlaps(base & !0xFFF, (base + size).next_multiple_of(0x1000) - (base & !0xFFF)) { 1 } else if size > super::homes::MAX { 2 } else { 3 };
+                                let n = REFUSED[why].fetch_add(1, Ordering::Relaxed);
+                                if n < 16 {
+                                    crate::warn!("gpu: DS_RACED_HOME: written buffer {base:#x}+{size:#x}: home {} (import kept; {} such)", ["made, its binding refused", "refused: overlaps a home", "refused: over the size limit", "refused: budget or a pending write"][why], n + 1);
                                 }
                             }
                             // (The last fallback: zeros for a written buffer the title expects to
