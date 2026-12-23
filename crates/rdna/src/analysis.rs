@@ -787,18 +787,34 @@ pub fn may_loop(code: &[Inst]) -> bool {
     code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc) || i.base_name().is_some_and(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")))
 }
 
+/// Whether a pointer is numbered for a preparation's memo (`Plan::number_chains`): those whose
+/// value takes a lookup (loaded from memory, a V#'s base, computed words). Until 2026-12-23 only
+/// those loaded from memory: NBA 2K27's materials (`Words`) were looked up again for each
+/// texture of each draw.
+fn numbered(p: &Ptr) -> bool {
+    matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(..))
+}
+
+#[cfg(test)]
+#[test]
+fn chains_that_take_a_lookup_are_numbered() {
+    let user = Shared::new(Ptr::User(0));
+    assert!(numbered(&Ptr::Mem(user.clone(), 8)));
+    assert!(numbered(&Ptr::Base(user, 8)));
+    assert!(numbered(&Ptr::Words(Shared::new(Words::new(Prov::User(2), Prov::Const(0))))));
+    assert!(!numbered(&Ptr::User(0)) && !numbered(&Ptr::Pc(4)) && !numbered(&Ptr::Pair(0, 1, 0)));
+}
+
 impl Plan {
     /// Numbers the pointer chains of the loads and resources (`chain_ids`).
     fn number_chains(&mut self) {
         let mut ids: HashMap<Ptr, u32> = HashMap::default();
         let mut id_of = |p: &Ptr| -> u32 {
-            match p {
-                Ptr::Mem(..) => {
-                    let n = ids.len() as u32;
-                    *ids.entry(p.clone()).or_insert(n)
-                }
-                _ => u32::MAX,
+            if !numbered(p) {
+                return u32::MAX;
             }
+            let n = ids.len() as u32;
+            *ids.entry(p.clone()).or_insert(n)
         };
         let mut v = Vec::with_capacity(self.loads.len() + self.resources.len());
         for l in &self.loads {
