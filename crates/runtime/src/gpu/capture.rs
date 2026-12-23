@@ -1234,6 +1234,53 @@ fn zero_stats() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CAPTURE_ZEROS").ok().as_deref() != Some("0"))
 }
 
+/// Diagnosis, not for main: the card's own copy (front end 2's mirror) of guest [base, base + n),
+/// and which of its pages front end 2 holds valid (1) or not (0). None outside the mirror, or when a
+/// page has no memory there.
+fn card_copy(base: u64, n: u64) -> Option<(Vec<u8>, String)> {
+    use super::resident::{MIRROR_BASE, MIRROR_END, PAGE};
+    let lo = base & !(PAGE - 1);
+    let hi = (base + n).next_multiple_of(PAGE);
+    if !super::exec::enabled() || lo < MIRROR_BASE || hi > MIRROR_END {
+        return None;
+    }
+    let pages: Vec<u64> = (lo..hi).step_by(PAGE as usize).collect();
+    if !pages.iter().all(|&p| super::resident::backed_now(p, PAGE)) {
+        return None;
+    }
+    let all = super::resident::readback_pages(&pages).ok()?;
+    let valid = pages.iter().map(|&p| if super::fe2::page_valid(p) { '1' } else { '0' }).collect();
+    let at = (base - lo) as usize;
+    Some((all[at..at + n as usize].to_vec(), valid))
+}
+
+/// The runs of dwords, as guest addresses from `base`, in which `a` and `b` differ.
+fn differing_runs(a: &[u8], b: &[u8], base: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (k, (x, y)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        if x == y {
+            continue;
+        }
+        let at = base + 4 * k as u64;
+        match out.last_mut() {
+            Some(l) if l.1 == at => l.1 = at + 4,
+            _ => out.push((at, at + 4)),
+        }
+    }
+    out
+}
+
+#[test]
+fn differing_dwords_are_told_as_runs() {
+    let a = [0u8; 24];
+    let mut b = a;
+    assert!(differing_runs(&a, &b, 0x1000).is_empty());
+    b[4] = 1;
+    b[11] = 1;
+    b[20] = 1;
+    assert_eq!(differing_runs(&a, &b, 0x1000), vec![(0x1004, 0x100c), (0x1014, 0x1018)]);
+}
+
 /// Records one dispatch.
 pub fn dispatch(cp: &Cp, what: &str) {
     let mut g = ACTIVE.lock();
@@ -1279,6 +1326,12 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     let nz = bytes.iter().filter(|&&b| b != 0).count();
                     let _ = std::fs::write(dir.join(&name), bytes);
                     let _ = writeln!(s, "      buffer after dispatch: {name} ({n} bytes, {nz} non-zero)");
+                    if let Some((card, pages)) = card_copy(v.base, n) {
+                        let runs = differing_runs(bytes, &card, v.base);
+                        let _ = std::fs::write(dir.join(name.replace(".bin", "_card.bin")), &card);
+                        let list: Vec<String> = runs.iter().take(12).map(|&(a, e)| format!("{a:#x}..{e:#x}")).collect();
+                        let _ = writeln!(s, "      the card's copy: {} runs of dwords differ from guest memory: {}; pages (valid): {pages}", runs.len(), list.join(", "));
+                    }
                 }
             }
             let watched = *WATCH_PIXEL.lock();
