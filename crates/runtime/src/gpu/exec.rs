@@ -22723,7 +22723,8 @@ impl Exec {
     }
 
     /// Brings the color views of depth planes that `p` (a dispatch) has as storage images up to
-    /// their depth images (`Images::depth_copy_back`), clears waiting for those made first.
+    /// their depth images (`Images::depth_copy_back`), clears waiting for those made first; and
+    /// R8 uint views of stencil planes to their stencil (`Images::stencil_copy_back`).
     fn sync_depth_feeds(&mut self, p: &Prepared) {
         if !super::tune::depth_views() {
             return;
@@ -22733,8 +22734,9 @@ impl Exec {
             if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
                 continue;
             }
-            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM)) else { continue };
-            let Some((copy, clear)) = super::images::with(|im| im.depth_copy_back(&feed)) else { continue };
+            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)) else { continue };
+            let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(&feed) } else { im.depth_copy_back(&feed) };
+            let Some((copy, clear)) = super::images::with(back) else { continue };
             if self.deferred || self.held {
                 // (In program order, as the copies the other way.)
                 self.stop("depth copy");
@@ -22756,9 +22758,9 @@ impl Exec {
         }
     }
 
-    /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
+    /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`;
+    /// of the stencil aspect for a stencil plane's copies (`DepthCopy::stencil`).
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
-        let (from, to) = if back { (hal::Aspects::DEPTH, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, hal::Aspects::DEPTH) };
         self.xq_image_work();
         let Some((buf, va)) = depth_copy_buffer() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -22771,6 +22773,8 @@ impl Exec {
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
         for d in copies {
+            let plane = if d.stencil.is_some() { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
+            let (from, to) = if back { (plane, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, plane) };
             // (16-bit depth held as floats: the buffer's first third takes the unorm texels, the
             // rest the floats, and a dispatch converts between them.)
             let pipe = match d.convert.then(depth16_pipe) {
@@ -22833,13 +22837,14 @@ impl Exec {
             }
             DEPTH_COPIES.fetch_add(1, Ordering::Relaxed);
             static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
-            if SEEN.lock().get_or_insert_with(HashSet::new).insert((d.key.base, back)) {
+            if SEEN.lock().get_or_insert_with(HashSet::new).insert((d.stencil.unwrap_or(d.key.base), back)) {
                 crate::info!(
-                    "images: {:#x} {}x{} {:?}: depth plane copied {} its GPU-written {}-byte color view (logged once; each write of that view)",
+                    "images: {:#x} {}x{} {:?}: {} plane copied {} its GPU-written {}-byte color view (logged once; each write of that view)",
                     d.key.base,
                     d.width,
                     d.height,
                     d.key.format,
+                    if d.stencil.is_some() { "stencil" } else { "depth" },
                     if back { "back to" } else { "in from" },
                     d.texel
                 );

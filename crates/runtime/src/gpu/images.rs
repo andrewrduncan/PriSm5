@@ -1633,7 +1633,7 @@ pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
     }
     let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let cands: Vec<u64> = asked().collect();
-    let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.depth_feeds.contains(b)).collect());
+    let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.depth_feeds.contains(b) || im.stencil_fed(*b)).collect());
     tls(|m| {
         if m.lookup_gen == g {
             for (b, f) in cands.iter().zip(&flags) {
@@ -1658,6 +1658,8 @@ pub struct DepthCopy {
     /// The depth image holds 16-bit depth as 32-bit floats (`is_depth16`): converted on the way.
     pub convert: bool,
     pub seq: u64,
+    /// A stencil plane's copy (stencil aspect and its R8 uint view, at this address), not depth.
+    pub stencil: Option<u64>,
 }
 
 /// How a guest colour layout is held in a host format. The gfx10 names list components from
@@ -5333,6 +5335,12 @@ pub struct Images {
     /// Bases of R32 float / R16 unorm images bound as storage: compute
     /// views of a depth plane (`depth_copies`).
     depth_feeds: super::fx::Set<u64>,
+    /// Stencil plane addresses (`stencil_of`) bound as R8 uint storage images: GPU work stores
+    /// to the stencil through a color view (`newer_stencil`, `stencil_copy_back`, `depth_copies`).
+    stencil_feeds: super::fx::Set<u64>,
+    /// Of a depth image with stencil: the write generation of its stencil view last copied in, or
+    /// copied out to the view (the stencil's counterpart of `Image::block_gen`).
+    stencil_gens: HashMap<ImageKey, u64>,
     /// CMASK metadata addresses (`Surface::cmask`) and those set to "every quad drawn" since
     /// their last fast clear (`Exec::expand_cmasks`).
     cmask_meta: super::fx::Set<u64>,
@@ -7485,7 +7493,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_feeds: Default::default(), stencil_gens: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -9694,6 +9702,9 @@ impl Images {
                 if let Some(k) = self.newer_depth(key) {
                     return Some((k, "depth of"));
                 }
+                if let Some(k) = self.newer_stencil(key) {
+                    return Some((k, "stencil of"));
+                }
             }
             return Some((*key, "exact"));
         }
@@ -9728,6 +9739,74 @@ impl Images {
             .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
             .max_by_key(|i| i.block_gen)
             .map(|i| i.key)
+    }
+
+    /// The depth image reads of stencil view `key` (R8 uint over a stencil plane that GPU work
+    /// stored to, `stencil_feeds`) take: the depth image, when it holds the view's last stores
+    /// (`stencil_gens`: every draw that uses it takes them first); else the view itself. On the
+    /// hardware both are the same memory. A deferred renderer's class pass binds the stencil
+    /// read-write: the view became an image of its own, every later lookup found it 'exact', and
+    /// the lighting passes read it, never the stencil the G-buffer draws wrote (all one material).
+    fn newer_stencil(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.format != hal::Format::R8_UINT || key.ty3d || !self.stencil_feeds.contains(&key.base) || !super::tune::depth_views() {
+            return None;
+        }
+        let f = self.map.get(key)?;
+        let d = self.depth_alias(key)?;
+        (self.stencil_gens.get(&d).copied().unwrap_or(0) >= f.write_gen).then_some(d)
+    }
+
+    /// Whether the depth image at `base` has a stencil plane GPU work stored to (`stencil_feeds`).
+    fn stencil_fed(&self, base: u64) -> bool {
+        !self.stencil_feeds.is_empty() && self.stencil_of.iter().any(|(s, k)| k.base == base && self.stencil_feeds.contains(s))
+    }
+
+    /// The stencil copies into the depth images among `keys` (`depth_copies`): from the stencil
+    /// view GPU work stored to since the depth image last took it.
+    fn stencil_copies(&self, keys: &[ImageKey], out: &mut Vec<DepthCopy>) {
+        if self.stencil_feeds.is_empty() {
+            return;
+        }
+        for k in keys {
+            if k.ty3d || !has_stencil(k.format) || out.iter().any(|c| c.key == *k && c.stencil.is_some()) {
+                continue;
+            }
+            let Some(dst) = self.map.get(k) else { continue };
+            let gen = self.stencil_gens.get(k).copied().unwrap_or(0);
+            for (&s, _) in self.stencil_of.iter().filter(|(s, v)| **v == *k && self.stencil_feeds.contains(*s)) {
+                let view = ImageKey { base: s, format: hal::Format::R8_UINT, width: k.width, height: k.height, layers: k.layers, levels: 1, ty3d: false, cube: false };
+                let src = self
+                    .by_base
+                    .get(&s)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|kk| self.map.get(kk))
+                    .filter(|i| i.gpu_written && i.key.format == view.format && !i.key.ty3d && i.key.width == k.width && i.key.height == k.height && i.write_gen > gen)
+                    .max_by_key(|i| i.write_gen);
+                let Some(src) = src else { continue };
+                out.push(DepthCopy { key: *k, dst: dst.image, src: src.image, width: k.width, height: k.height, layers: k.layers.min(src.key.layers).max(1), texel: 1, convert: false, seq: src.write_gen, stencil: Some(s) });
+            }
+        }
+    }
+
+    /// The copy of the stencil plane into its R8 uint view `feed` before GPU work binds the view
+    /// as storage (`depth_copy_back`'s counterpart): when the depth image holds the view's last
+    /// stores, or a clear of known value waits for it. The class pass reads the stencil through
+    /// the view it stores to.
+    pub fn stencil_copy_back(&self, feed: &ImageKey) -> Option<(DepthCopy, bool)> {
+        if feed.ty3d || feed.format != hal::Format::R8_UINT || !super::tune::depth_views() {
+            return None;
+        }
+        let f = self.map.get(feed).filter(|i| i.gpu_written)?;
+        let dk = self.depth_alias(feed)?;
+        let d = self.map.get(&dk)?;
+        let pending = self.pending_clears.get(&dk);
+        let known = pending.is_some_and(|p| p.1.is_some());
+        if f.write_gen > self.stencil_gens.get(&dk).copied().unwrap_or(0) && !known {
+            return None;
+        }
+        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
+        Some((copy, pending.is_some()))
     }
 
     /// Block copies pending for the block-compressed textures among `keys`:
@@ -9927,8 +10006,10 @@ impl Images {
                 texel: if feed == hal::Format::R32_SFLOAT { 4 } else { 2 },
                 convert: feed == hal::Format::R16_UNORM && k.format == hal::Format::D32_SFLOAT_S8_UINT,
                 seq: src.write_gen,
+                stencil: None,
             });
         }
+        self.stencil_copies(keys, &mut out);
         out
     }
 
@@ -9960,12 +10041,18 @@ impl Images {
         if f.write_gen > d.block_gen && !known {
             return None;
         }
-        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen };
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
         Some((copy, pending.is_some()))
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
     pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+        if let Some(s) = c.stencil {
+            let g = self.stencil_gens.entry(c.key).or_insert(0);
+            *g = (*g).max(c.seq);
+            depth_side_changed(s);
+            return;
+        }
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
         }
@@ -9976,7 +10063,12 @@ impl Images {
         let out = self.depth_copies(keys);
         for c in &out {
             if traced_image(c.key.base) {
-                trace_image_event(&c.key, format_args!("depth copy into it"));
+                trace_image_event(&c.key, format_args!("{} copy into it", if c.stencil.is_some() { "stencil" } else { "depth" }));
+            }
+            if let Some(s) = c.stencil {
+                self.stencil_gens.insert(c.key, c.seq);
+                depth_side_changed(s);
+                continue;
             }
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
@@ -11654,6 +11746,7 @@ impl Images {
         self.pending_clears.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
+        self.stencil_gens.remove(k);
         self.planes.drop_image(k);
         self.meta_of.retain(|_, v| v.0 != *k);
         self.meta_now.remove(k);
@@ -13733,9 +13826,15 @@ impl Images {
         if traced_image(key.base) {
             trace_image_event(&key, format_args!("{} by shader {:#x} (level {}, {} levels, layers {}+{})", if storage { "stored to" } else { "sampled" }, BINDING_SHADER.with(|s| s.get()), t.base_level, levels, base_layer, layer_count));
         }
-        if storage && self.newer_depth(&key).is_some() {
+        if storage && (self.newer_depth(&key).is_some() || self.newer_stencil(&key).is_some()) {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
+        }
+        if storage && key.format == hal::Format::R8_UINT && !key.ty3d && self.stencil_of.contains_key(&key.base) && self.stencil_feeds.insert(key.base) {
+            // A stencil plane's view stored to: draws with its depth image take the stores
+            // (`depth_copies_possible` memos see it from now on), reads choose (`newer_stencil`).
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            crate::info!("images: stencil plane {:#x} stored to through an R8 uint view (shader {:#x}): kept in step with its depth image", key.base, BINDING_SHADER.with(|s| s.get()));
         }
         if storage && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
             // A possible compute view of a depth plane: memos of
@@ -14226,3 +14325,72 @@ pub(super) fn overwritten_by(base: u64) -> String {
 /// bytes the CPU wrote (not GPU-written): the twin does not have them (R3's N2 on 5fc0fed2).
 pub(super) static TWIN_READ_CPU_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static PLACE_REFUSED: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32, u32), [u64; 3]>>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+mod stencil_view_tests {
+    use super::*;
+
+    #[cfg(gpu_vulkan)]
+    fn test_memory() -> hal::ImageMemory {
+        super::super::slab::Mem::test_empty()
+    }
+    #[cfg(gpu_metal)]
+    fn test_memory() -> hal::ImageMemory {
+        Default::default()
+    }
+
+    fn put(im: &mut Images, key: ImageKey, write_gen: u64) {
+        im.map.insert(key, Image {
+            key, image: hal::Image::default(), views: Default::default(), gpu_written: true, source: None,
+            hashes: Some([0; SLICES]), checked_frame: 0, write_gen, block_gen: 0,
+            gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false,
+            writer: 0, source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+        });
+        im.by_base.entry(key.base).or_default().push(key);
+        im.gpu_bases.insert(key.base);
+    }
+
+    /// A stencil plane's R8 uint view that a dispatch stored to: reads take the stencil while the
+    /// depth image holds the view's last stores, the view after a newer store; the next draw with
+    /// the depth image takes the view's stores in (a stencil copy), a store binding the stencil
+    /// out first; neither when the other side is newer.
+    #[test]
+    fn a_stored_stencil_view_stays_in_step_with_its_depth_image() {
+        const DEPTH: u64 = 0x5_0028_7000;
+        const PLANE: u64 = 0x5_0048_5000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
+        put(&mut im, depth, 0);
+        put(&mut im, view, 0);
+        im.stencil_of.insert(PLANE, depth);
+        // Never stored to: the 'exact' view (a plain texture's rule), no copies.
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert!(!im.stencil_fed(DEPTH) && im.depth_copies(&[depth]).is_empty());
+        // Stored to (generation 5): reads take the view, the depth image's next draw the stores.
+        im.stencil_feeds.insert(PLANE);
+        im.map.get_mut(&view).unwrap().write_gen = 5;
+        assert!(im.stencil_fed(DEPTH));
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert!(im.stencil_copy_back(&view).is_none());
+        let copies = im.take_depth_copies(&[depth]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].stencil, copies[0].texel, copies[0].seq, copies[0].convert), (Some(PLANE), 1, 5, false));
+        // Taken: reads are of the stencil, nothing more to copy in, and a store binding copies
+        // the stencil out to the view first.
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        assert_eq!(im.lookup(&view, true), Some((view, "exact")));
+        assert!(im.depth_copies(&[depth]).is_empty());
+        let (back, clear) = im.stencil_copy_back(&view).unwrap();
+        assert_eq!((back.key, back.stencil, back.seq, clear), (depth, Some(PLANE), 5, false));
+        im.depth_copied_back(&back);
+        // The binding stores again (generation 6): the view is the newer side once more.
+        im.map.get_mut(&view).unwrap().write_gen = 6;
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert_eq!(im.depth_copies(&[depth]).len(), 1);
+        // A view of another size is not the stencil's.
+        let other = ImageKey { width: 32, ..view };
+        put(&mut im, other, 7);
+        assert!(im.newer_stencil(&other).is_none() && im.stencil_copy_back(&other).is_none());
+    }
+}
