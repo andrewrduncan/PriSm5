@@ -155,7 +155,7 @@ static HASH_ADDR: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 /// a buffer, an image's dimension, class or depth view, another resource,
 /// another field; translations after the first; specs learned, specs
 /// loaded].
-static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 const OBJECTS: usize = 0;
 const FIRSTS: usize = 1;
 const WITH_OBJECT: usize = 2;
@@ -175,6 +175,10 @@ const LOADED: usize = 17;
 const CODES_LOADED: usize = 18;
 const CODES_KEPT: usize = 19;
 const EARLY: usize = 20;
+/// First translations whose guess equals their run-time variant (`shaders::run_time_spec`): the
+/// guess makes formatted buffers read their format at run time (`FORMAT_RT`), the variant a
+/// dispatch missing its specialized key takes (`shaders::fmt_run_time`), so it is usable as made.
+const RT_EQUAL: usize = 21;
 /// Dispatch modifier bit 15 against the wave64 of first translations:
 /// [set and wave64, set and wave32] (the rest: clear).
 static MODIFIER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1768,6 +1772,14 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
         STATS[EQUAL].fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // (Compared from here with what the guess stands for: the run-time variant where the
+    // dispatch's key has formatted buffers.)
+    let rt = super::shaders::run_time_spec(actual);
+    if rt.as_ref() == Some(&guess) {
+        STATS[RT_EQUAL].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let actual = rt.as_ref().unwrap_or(actual);
     for (g, a) in guess.resources.iter().zip(actual.resources.iter()) {
         if let (ResSpec::Buffer { format: 0, dst_sel: 0xFAC }, ResSpec::Buffer { format, dst_sel }) = (g, a) {
             *FORMATS.lock().get_or_insert_with(HashMap::new).entry((*format, *dst_sel)).or_insert(0) += 1;
@@ -1785,7 +1797,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
     if *TRACE.get_or_init(|| std::env::var("DS_GUESS_TRACE").ok().as_deref() == Some("1")) {
         crate::info!("guess trace: cs {addr:#x} code {code_hash:#018x} first differs in {}; fields: {}", DIFF_NAMES[why], super::exec::spec_diff(&guess, actual));
     } else if n < 2 {
-        crate::info!("gpu: precompile guess for cs {addr:#x} differs in {}: guess resources {:?}; actual {:?}", DIFF_NAMES[why], guess.resources, actual.resources);
+        crate::info!("gpu: precompile guess for cs {addr:#x} differs in {}: guess resources {:?}; actual {:?}; fields: {}", DIFF_NAMES[why], guess.resources, actual.resources, super::exec::spec_diff(&guess, actual));
     }
 }
 
@@ -2234,7 +2246,7 @@ pub fn status() -> String {
     f.sort_by(|a, b| b.1.cmp(&a.1));
     let f: Vec<String> = f.iter().take(12).map(|((fm, ds), n)| format!("{fm}/{ds:#x} {n}")).collect();
     format!(
-        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
+        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal to the run-time variant {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
         s[OBJECTS],
         s[LOADED],
         s[LEARNT],
@@ -2253,6 +2265,7 @@ pub fn status() -> String {
         s[LATER],
         s[WITH_OBJECT],
         s[EQUAL],
+        s[RT_EQUAL],
         s[UNKNOWN_FORMAT],
         f.join(", "),
         (DIFF..DIFF + 10).map(|k| s[k]).sum::<u64>(),
