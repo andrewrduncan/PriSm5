@@ -4650,6 +4650,9 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
+/// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
+pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `Images::cmask_written_over` on: macOS by default, `DS_CMASK_REARM=1|0` chooses.
 fn cmask_rearm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -10293,6 +10296,7 @@ impl Images {
         let before = self.cmask_expanded.len();
         self.cmask_expanded.retain(|&m| !(m >= base && m < end));
         if self.cmask_expanded.len() != before {
+            CMASK_AGAIN.fetch_add((before - self.cmask_expanded.len()) as u64, std::sync::atomic::Ordering::Relaxed);
             static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap();
             if seen.len() < 32 && !seen.contains(&base) {
