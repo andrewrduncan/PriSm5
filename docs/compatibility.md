@@ -61,7 +61,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
 - **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16, and again on 2026-12-23; 57 to 60 read from a .zar archive, 2026-12-17) and about 39 fps on the Radeon 8060S (2026-12-17). With the limit off it reached 88 fps on the RX 9070 XT (2026-12-13). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
 - **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). In some launches the plants in the passage are missing. The light in the first tunnel spreads wider than on a PS5. The graphics card was lost at the game's start in rare runs; the cause is not known. More are in [known issues](known-issues.md).
-- **Memory:** the picture corruption seen with a simulated 8 GB graphics memory limit in v0.3.0 is fixed in `main` (`1f162087`). Two short gameplay runs passed at that limit; a third lost the graphics device. One 26-minute run passed with 11,800 MiB graphics memory and 15,900 MiB host graphics memory caps (2026-12-19). A real card at those limits has yet to be tested.
+- **Memory:** the 0.1.0 release includes a fix for picture corruption under a simulated 8 GB graphics memory limit (`1f162087`). Two short gameplay runs passed at that limit; a third lost the graphics device. One 26-minute run passed with 11,800 MiB graphics memory and 15,900 MiB host graphics memory caps (2026-12-19). A real card at those limits has yet to be tested.
 - **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
 - **Windows:** current builds have not been tested on Windows hardware.
 
@@ -101,7 +101,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps.
 - **Frame rate:** 29 to 32 fps in that street on the RX 9070 XT, with ray tracing running (2026-12-23), up from 21 to 25 a week earlier.
-- **Known problems:** the character can fall through some floors and walk through some stairs; the cause is not known. Some characters and the ground are too dark. Some finely shaped surfaces are left out, because drawing them is still too slow. Version 0.3.0 and `main` before 2026-12-23 could freeze while loading, about 25 seconds in, with too many open files; that is fixed (`1f34632e`). Ray traced reflections stay empty ([GPU coverage](gpu-coverage.md#hardware-features)).
+- **Known problems:** the character can fall through some floors and walk through some stairs; the cause is not known. Some characters and the ground are too dark. Some finely shaped surfaces are left out, because drawing them is still too slow. The 0.1.0 release predates the fix for a freeze about 25 seconds into loading, caused by too many open files (`1f34632e`). Ray traced reflections stay empty ([GPU coverage](gpu-coverage.md#hardware-features)).
 - **Build:** `aa5b925c`, the program that is in `main` as `1f34632e`.
 
 ### Marvel's Wolverine
@@ -117,7 +117,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 <img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400"> <img src="images/games/gta-6-3.jpg" alt="Grand Theft Auto VI: a boat on open water, with ray tracing" width="400">
 
-The support is in `main` and in version 0.3.0. Its speed, pictures and checks below are from a development branch that is ahead of both, which have not been measured with this game themselves.
+The 0.1.0 release includes support for GTA VI. The timings, pictures and checks below come from a separate development branch. We have no measurements for the 0.1.0 package itself.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in the development branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
