@@ -77,6 +77,9 @@ struct LeftOutDepth {
     cleared: u8,
     /// Which left-out draw was its last, of all there were (`NOTES`).
     noted: u64,
+    /// Draws left out by recorders whose place in the stream is not reached yet (`Unjoined`): the
+    /// clears recorded meanwhile may come before them.
+    unjoined: u32,
 }
 /// Left-out draws noted so far, of any target: a number never comes twice.
 static NOTES: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +130,22 @@ impl LeftOutDepths {
         e.noted = NOTES.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
+    /// A recorder ahead of its place left out a draw of the noted target at `base`.
+    fn ahead(&mut self, base: u64) {
+        if let Some(e) = self.0.get_mut(&base) {
+            e.unjoined += 1;
+        }
+    }
+
+    /// Its batch has its place now, or was dropped: only clears recorded from here on count.
+    fn joined(&mut self, base: u64) {
+        if let Some(e) = self.0.get_mut(&base) {
+            e.unjoined = e.unjoined.saturating_sub(1);
+            e.cleared = 0;
+            e.noted = NOTES.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+    }
+
     /// The card's answer to a clear it decided itself is known. It counts as one recorded in order,
     /// unless a draw was left out since it was recorded.
     fn cleared_late(&mut self, c: &LateClear, open: [bool; 2]) {
@@ -140,7 +159,7 @@ impl LeftOutDepths {
     /// recorded may be one the title asked for before the draw (a fast clear waits for its
     /// target's next use; a target has one waiting at most).
     fn cleared(&mut self, base: u64, size: (u32, u32), aspects: u8) {
-        let Some(e) = self.0.get_mut(&base) else { return };
+        let Some(e) = self.0.get_mut(&base).filter(|e| e.unjoined == 0) else { return };
         if size.0 < e.size.0 || size.1 < e.size.1 {
             return;
         }
@@ -148,6 +167,22 @@ impl LeftOutDepths {
         e.cleared |= aspects;
         if e.aspects == 0 {
             self.0.remove(&base);
+        }
+    }
+}
+
+/// The targets of the draws a parallel chunk or a held stretch left out. It goes with the batch
+/// being recorded then, and lets go of them when that is submitted or dropped, whichever way.
+#[derive(Default)]
+pub(super) struct Unjoined(Vec<u64>);
+
+impl Drop for Unjoined {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Some(l) = LEFT_OUT.lock().as_mut() {
+            self.0.iter().for_each(|&base| l.joined(base));
         }
     }
 }
@@ -250,6 +285,8 @@ pub(super) struct Queries {
     nothing: bool,
     /// The batch's clears the card decides, of targets in doubt.
     late: Vec<LateClear>,
+    /// The batch's left-out draws, recorded ahead of their place.
+    pub(super) unjoined: Unjoined,
 }
 
 impl Queries {
@@ -328,6 +365,7 @@ impl Queries {
     pub(super) fn submitted(&mut self, seq: u64) {
         self.counted.clear();
         self.used = 0;
+        self.unjoined = Unjoined::default();
         if !self.late.is_empty() {
             if let Some(l) = LATE.lock().as_mut() {
                 match seq {
@@ -489,7 +527,7 @@ impl Exec {
     }
 
     /// A draw of the title that writes depth or stencil by its registers was left out.
-    pub(super) fn occlusion_left_out(&self, cp: &crate::gpu::cp::Cp) {
+    pub(super) fn occlusion_left_out(&mut self, cp: &crate::gpu::cp::Cp) {
         // (Stopped: the command processor draws it again after the chunks before.)
         if !on() || self.stopped {
             return;
@@ -503,7 +541,13 @@ impl Exec {
         if let Some(s) = draw::depth_surface(cp).filter(|_| aspects != 0) {
             let aspects = if s.format == hal::Format::D32_SFLOAT_S8_UINT { aspects } else { aspects & DEPTH };
             if aspects != 0 {
-                LEFT_OUT.lock().get_or_insert_with(Default::default).note(s.base, (s.width, s.height), aspects);
+                let mut g = LEFT_OUT.lock();
+                let l = g.get_or_insert_with(Default::default);
+                l.note(s.base, (s.width, s.height), aspects);
+                if self.occlusion_unsure() {
+                    l.ahead(s.base);
+                    self.occ.unjoined.0.push(s.base);
+                }
             }
         }
     }
@@ -535,6 +579,9 @@ impl Exec {
             }
             let Some(l) = g.as_mut() else { return };
             let Some(slot) = l.free.pop() else { return };
+            // SAFETY: the slot lies in the buffer, mapped for good, and no batch uses it. (Not
+            // cleared, should its batch count as done without having run.)
+            unsafe { std::ptr::write_volatile((l.ptr as *mut [u32; 2]).add(slot as usize), [0; 2]) };
             (l.buf, slot)
         };
         let cmd = hal::Cmd::raw(self.cmd());
@@ -703,6 +750,24 @@ mod tests {
         assert!(!stencil_writes(0, [0x00FF_FF01; 2], 0x30), "the test is off");
         assert!(!stencil_writes(1, [0xFF00_FF01; 2], 0x30), "no write mask");
         assert!(!stencil_writes(1, [0x00FF_FF01; 2], 0), "keep everywhere");
+    }
+
+    #[test]
+    fn a_draw_left_out_ahead_of_its_place_keeps_the_doubt_until_it_is_reached() {
+        let mut l = LeftOutDepths::default();
+        l.note(0x1000, (64, 64), DEPTH);
+        l.ahead(0x1000);
+        let early = LateClear { slot: 0, base: 0x1000, size: (64, 64), noted: l.0[&0x1000].noted };
+        for _ in 0..3 {
+            l.cleared(0x1000, (64, 64), DEPTH);
+            l.cleared_late(&early, [true, false]);
+        }
+        l.joined(0x1000);
+        l.cleared_late(&early, [true, false]);
+        l.cleared(0x1000, (64, 64), DEPTH);
+        assert!(l.0.contains_key(&0x1000), "only what is recorded after it counts");
+        l.cleared(0x1000, (64, 64), DEPTH);
+        assert!(l.0.is_empty());
     }
 
     #[test]
