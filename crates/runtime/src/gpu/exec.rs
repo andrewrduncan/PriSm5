@@ -15659,6 +15659,9 @@ pub struct Exec {
     fe2_mine: super::fx::Set<u64>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
+    /// `DS_UPLOAD_HAZARD=1`: the pages of the placement being made that its own `gpu_wrote` just
+    /// marked as the card's (`fe2::upload_over_ours` leaves them out).
+    fresh_ours: Vec<u64>,
     fe2_marked: bool,
     /// Written ranges this batch placed whose import failed, each with the repage sequence at
     /// its placement: copied out after the batch's last write-back (`fallback`) and stored by the
@@ -17718,6 +17721,7 @@ impl Exec {
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
                 fe2_claimed: Vec::new(),
+                fresh_ours: Vec::new(),
                 fe2_marked: false,
                 unimported: Vec::new(),
                 fallback: None,
@@ -19960,9 +19964,14 @@ impl Exec {
         let mine_any = !mine.is_empty() || run.0 != 0;
         let m1 = rd();
         let pe = pt();
+        self.fresh_ours.clear();
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
         super::fe2::probe_ns(super::fe2::P_ENSURE_NS, pe);
         if written {
+            if upload_hazard_on() {
+                // (Pages this placement marks now are not the card's yet: `fe2::upload_over_ours`.)
+                self.fresh_ours = super::fe2::not_ours(lo, hi);
+            }
             super::fe2::gpu_wrote(lo, hi);
         }
         // Past a label wait the CPU may write the pages it rewrites every
@@ -19993,6 +20002,7 @@ impl Exec {
                 }
             }
         }
+        self.fresh_ours.clear();
         let t3 = tsc();
         let m2 = rd();
         if watch_range().is_some() {
@@ -20277,7 +20287,7 @@ impl Exec {
         }
         if upload_hazard_on() {
             self.note_upload_hazard(a, b);
-            super::fe2::upload_over_ours(a, b, &self.name);
+            super::fe2::upload_over_ours(a, b, &self.name, &self.fresh_ours);
         }
         let _ = self.open_pre();
         let run = self.fe2_share();
@@ -20831,13 +20841,11 @@ impl Exec {
         true
     }
 
-    /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
-    /// into the batch's staging and records their copies into the mirror.
     /// The prologue's copies into the mirror, recorded so that none replaces a dword the card
     /// wrote and has not stored back yet (`rdna::kernels::upload_unmarked`: one whose written bit
     /// is set in either map). A copy of guest memory is right there only once the card's words
-    /// reached guest memory, which queue order alone does not promise: a write-back can be left
-    /// to a later batch. The order it changes: a CPU write to a dword after the card's unstored
+    /// reached guest memory, which only queue order promises today (nothing checks it at the
+    /// upload). The order it changes: a CPU write to a dword after the card's unstored
     /// write to it now loses to the card's (the write-back would have stored the card's over it
     /// all the same). Not covered: card-written dwords without a written bit (their page is not
     /// told apart here). The other copies stay in `pre_copies`, those into the mirror counted.
@@ -20871,6 +20879,8 @@ impl Exec {
         self.slots[self.cur].up_tables.push(table);
     }
 
+    /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
+    /// into the batch's staging and records their copies into the mirror.
     fn mirror_stage_runs(&mut self, mbuf: hal::Buffer, pg: u64, runs: &[(u32, u32)]) -> bool {
         use super::resident as res;
         let bytes: u64 = runs.iter().map(|r| 4 * r.1 as u64).sum();

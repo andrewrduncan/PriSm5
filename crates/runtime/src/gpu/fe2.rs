@@ -872,31 +872,46 @@ pub fn over_ours_on() -> bool {
 /// Uploads over pages the card wrote (`over_ours_on`): [uploads, pages].
 pub static OVER_OURS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The pages of [lo, hi) not marked as the card's (`Chunk::ours`).
+pub fn not_ours(lo: u64, hi: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut x = lo & !(PAGE - 1);
+    while x < hi {
+        if !chunk(x, false).is_some_and(|c| c.ours[idx(x) / 64].load(Ordering::Relaxed) >> (idx(x) % 64) & 1 != 0) {
+            out.push(x);
+        }
+        x += PAGE;
+    }
+    out
+}
+
 /// Counts and logs an upload of [a, b) over pages the card wrote with no CPU write found since
-/// (`over_ours_on`); `who`: the uploading batch.
-pub fn upload_over_ours(a: u64, b: u64, who: &str) {
-    let (mut n, mut first) = (0u64, 0u64);
+/// (`over_ours_on`), except `fresh` (marked by the placement making this upload: nothing of the
+/// card's on them yet); `who`: the uploading batch. A line is a loss only where the write-back
+/// had not stored the card's words: its pages are to be compared with a write-back audit's.
+pub fn upload_over_ours(a: u64, b: u64, who: &str, fresh: &[u64]) {
+    let mut pages: Vec<u64> = Vec::new();
     let mut x = a & !(PAGE - 1);
     while x < b {
         if let Some(c) = chunk(x, false) {
             let i = idx(x);
-            if c.ours[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 {
-                if n == 0 {
-                    first = x;
-                }
-                n += 1;
+            if c.ours[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 && !fresh.contains(&x) {
+                pages.push(x);
             }
         }
         x += PAGE;
     }
-    if n == 0 {
+    if pages.is_empty() {
         return;
     }
-    OVER_OURS[1].fetch_add(n, Ordering::Relaxed);
+    OVER_OURS[1].fetch_add(pages.len() as u64, Ordering::Relaxed);
     if OVER_OURS[0].fetch_add(1, Ordering::Relaxed) < 64 {
         let (caller, kind) = (CALLER.with(|c| c.get()), UP_KIND.with(|c| c.get()));
+        let first: Vec<String> = pages.iter().take(4).map(|p| format!("{p:#x}")).collect();
         crate::info!(
-            "fe2: {who} uploads {a:#x}..{b:#x} into the mirror over {n} pages the card wrote with no CPU write found since (first {first:#x}); caller {}, path {}, flip {}",
+            "fe2: {who} uploads {a:#x}..{b:#x} into the mirror over {} pages the card wrote with no CPU write found since ({}); caller {}, path {}, flip {}",
+            pages.len(),
+            first.join(" "),
             CALLER_NAMES.get(caller).copied().unwrap_or("?"),
             UP_KINDS.get(kind).copied().unwrap_or("?"),
             super::FRAMES.load(Ordering::Relaxed)
@@ -8819,4 +8834,25 @@ fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
         super::exec::import_diag(p)
     );
     crate::warn!("fe2 audit: page {p:#x} through its imports: {}", super::exec::import_contents(p));
+}
+
+#[cfg(test)]
+mod over_ours_tests {
+    use super::*;
+
+    /// Pages the card wrote are counted, except those the uploading placement itself just
+    /// marked; pages it never wrote are not.
+    #[test]
+    fn uploads_over_the_cards_pages_are_counted_but_not_fresh_ones() {
+        // (A span of its own, far from other tests' pages.)
+        let base = MIRROR_BASE + (77u64 << 30);
+        chunk(base, true).expect("inside the span");
+        gpu_wrote(base, base + 2 * PAGE);
+        let fresh = not_ours(base, base + 4 * PAGE);
+        assert_eq!(fresh, vec![base + 2 * PAGE, base + 3 * PAGE]);
+        gpu_wrote(base + 2 * PAGE, base + 3 * PAGE);
+        let n0 = OVER_OURS[1].load(Ordering::Relaxed);
+        upload_over_ours(base, base + 4 * PAGE, "test", &fresh);
+        assert_eq!(OVER_OURS[1].load(Ordering::Relaxed) - n0, 2, "the two pages written before, not the fresh one or the untouched one");
+    }
 }
