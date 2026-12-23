@@ -8549,7 +8549,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
-            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked", spec.stage, words.len());
+            // (Its code saved with the programs', as they are: a callee's effect on its caller's
+            // registers is read from its own code.)
+            let saved = super::capture::save_program(target).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
+            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked{saved}", spec.stage, words.len());
         }
         }
     }
