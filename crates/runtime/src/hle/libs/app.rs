@@ -198,8 +198,12 @@ sysv! {
         *kb = area_dir("/temp0").and_then(|p| free_kib(&p)).unwrap_or(1 << 20);
         0
     }
-    /// Empties the downloadable data area.
-    fn sceAppContentDownloadDataFormat(mount_point: *const u8) -> i32 { format_area("/download0") }
+    /// Formatting the downloadable data area: nothing is deleted. All titles share one /download0
+    /// here, and what another title keeps in it must stay.
+    fn sceAppContentDownloadDataFormat(mount_point: *const u8) -> i32 {
+        crate::info!("app: the title formats /download0: left as it is");
+        0
+    }
     /// Free space for downloadable data, KiB: the free space of the host volume holding the
     /// runtime's directories.
     fn sceAppContentDownloadDataGetAvailableSpaceKb(mount_point: *const u8, kb: *mut u64) -> i32 {
@@ -587,7 +591,8 @@ fn free_kib(path: &std::path::Path) -> Option<u64> {
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             return None;
         }
-        Some(st.f_bavail as u64 * st.f_frsize as u64 / 1024)
+        // (At most 2 TiB: a title may keep the number in 32 signed bits.)
+        Some((st.f_bavail as u64 * st.f_frsize as u64 / 1024).min(i32::MAX as u64))
     }
     #[cfg(not(unix))]
     {
