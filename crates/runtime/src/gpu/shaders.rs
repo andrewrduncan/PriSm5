@@ -6956,6 +6956,13 @@ fn a_program_with_calls_and_empty_textures_is_left_out() {
     assert!(refused(&plan).is_some_and(|w| w.contains("DS_STANDIN_CALLS")));
     plan.absent = 0;
     assert!(refused(&plan).is_none());
+    // (The same with run-time images in the stand-ins' place, and nothing said against those
+    // without calls.)
+    let image = rdna::analysis::Resource { kind: ResKind::RuntimeImage, dwords: vec![Prov::Unknown; 8], written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: Default::default(), dim: 1, runtime: false, open: false, picked: false };
+    plan.resources.push(image);
+    assert!(refused(&plan).is_some_and(|w| w.contains("DS_STANDIN_CALLS")));
+    plan.calls.clear();
+    assert!(refused(&plan).is_none());
 }
 
 fn refused_text(all: &HashMap<(Stage, u64), u64>) -> String {
@@ -6997,12 +7004,14 @@ fn refused(plan: &Plan) -> Option<String> {
         return Some(plan.errors.join("; "));
     }
     // `DS_STANDIN_CALLS=1` (development): programs run that call functions and read textures as
-    // empty. Spider-Man 2's first ray program to do so took pointers out of registers that held
+    // empty, or through the heap of run-time images (`ResKind::RuntimeImage`: turning those on must
+    // not let the program back in). Spider-Man 2's first ray program to do so took pointers out of registers that held
     // vectors (50 million reads of unmapped addresses in one dispatch) and the driver took the card
     // away after 2 s (2026-12-23): left out until that is understood.
     static STANDIN_CALLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if plan.absent > 0 && !plan.calls.is_empty() && !*STANDIN_CALLS.get_or_init(|| std::env::var("DS_STANDIN_CALLS").is_ok_and(|v| v == "1")) {
-        return Some(format!("{} of its textures are only known as it runs, and it calls functions (DS_STANDIN_CALLS)", plan.absent));
+    let unknown = plan.absent + plan.resources.iter().filter(|r| r.kind == ResKind::RuntimeImage).count();
+    if unknown > 0 && !plan.calls.is_empty() && !*STANDIN_CALLS.get_or_init(|| std::env::var("DS_STANDIN_CALLS").is_ok_and(|v| v == "1")) {
+        return Some(format!("{} of its textures are only known as it runs, and it calls functions (DS_STANDIN_CALLS)", unknown));
     }
     // `DS_PICKED_WRITES=1` (GTA VI): programs run that write a buffer whose V# they pick from a
     // list, through the first one only, the stores through any other dropped
