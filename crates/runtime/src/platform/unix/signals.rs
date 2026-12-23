@@ -7,7 +7,7 @@ use super::vm;
 mod report;
 #[path = "fault_report.rs"]
 mod fault_report;
-pub use report::{CompileNote, compiler_crash_file};
+pub use report::{CompileMarker, CompileNote, compiler_crash_file, end_compiles, inflight_slot, inflight_table};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -601,7 +601,59 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
 /// Install once, before spawning guest threads. fd must remain open for the process lifetime.
 pub fn install(fd: i32) -> std::io::Result<()> {
     REPORT_FD.store(fd, Ordering::Relaxed);
-    ensure_installed()
+    ensure_installed()?;
+    // (`asked_to_end`'s deadline; an ignored one is inherited.)
+    unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // (Ignored, as under nohup, or another's already: left so.)
+        if action.sa_sigaction != libc::SIG_DFL {
+            continue;
+        }
+        action.sa_sigaction = asked_to_end as *const () as usize;
+        action.sa_flags = libc::SA_ONSTACK | libc::SA_RESTART | libc::SA_RESETHAND;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// How long a quit asked for from outside may take before SIGALRM's default action ends the
+/// process: more than the 10 s `quit::wait_for_saves` waits at most.
+const QUIT_SECONDS: u32 = if cfg!(test) { 1 } else { 30 };
+
+/// The main loop runs and looks at `quit::REQUESTED`.
+static LOOP_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn main_loop_runs() {
+    LOOP_RUNS.store(true, Ordering::SeqCst);
+}
+
+/// A polite end from outside (SIGTERM: a desktop logout, the launcher or a task manager; SIGINT;
+/// SIGHUP). It is no compile's doing. With the main loop running it is the player's quit, saves
+/// waited for; before that, and at a second one, the process ends at once as by default.
+///
+/// SDL turns SIGTERM and SIGINT into a window close, but only while nobody else handles them,
+/// from its start on and with a window: this one is there first, so it must quit as cleanly.
+extern "C" fn asked_to_end(signal: i32) {
+    let errno = unsafe { crate::platform::sys::errno() };
+    let saved = unsafe { *errno };
+    end_compiles(0);
+    if LOOP_RUNS.load(Ordering::SeqCst) {
+        crate::quit::REQUESTED.store(true, Ordering::SeqCst);
+        // (A main thread that is stuck takes no quit up: a hung run ended by `timeout` would stay,
+        // and keep the GPU's lock.)
+        unsafe { libc::alarm(QUIT_SECONDS) };
+    } else {
+        // (SA_RESETHAND: the default action is back; it comes as this handler returns.)
+        unsafe { libc::raise(signal) };
+    }
+    unsafe { *errno = saved };
 }
 
 pub fn ensure_installed() -> std::io::Result<()> {
