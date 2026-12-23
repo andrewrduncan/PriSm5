@@ -940,7 +940,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     } else if arg == "dispatches" {
                         gpu::capture::set_dispatch_dumps(true);
                     } else if let Some(p) = arg.strip_prefix("pixel=") {
-                        // ... reporting the cb0 value of that pixel per draw.
+                        // ... reporting that pixel in every colour target and the depth, per draw.
                         let xy: Vec<u32> = p.split(',').filter_map(|v| v.parse().ok()).collect();
                         gpu::capture::set_watch_pixel((xy.len() == 2).then(|| (xy[0], xy[1])));
                     } else if let Some(list) = arg.strip_prefix("ps=") {
