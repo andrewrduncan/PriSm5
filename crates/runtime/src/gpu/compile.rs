@@ -786,13 +786,15 @@ pub const BIG_COMPILE_WORDS: usize = 300_000;
 
 /// Memory a compile is taken to need, bytes per SPIR-V word. On RADV the process grew by up to
 /// 1,056 MiB from before a burst to its height, ten or eleven programs of ~450k words under way:
-/// ~226 a word, what the finished ones left included (Wolverine, 2026-12-23, the kernel's
-/// high-water mark read and reset every second; it stood no higher than the growth that stayed).
-/// Taken as twice that: a compile is let in once, and nothing looks again.
+/// ~226 a word, what the finished ones left included (2026-12-23, the kernel's high-water mark
+/// read and reset every second; it stood no higher than the growth that stayed). Eight at once of
+/// another title's, up to 862k words, behind a still picture: 7.0M words under way and 0.8 GiB
+/// more in all, ~300 a word against the mean under way.
+/// Taken as about twice that: a compile is let in once, and nothing looks again.
 const BIG_BYTES_PER_WORD: u64 = 512;
 /// The largest programs that was measured on. A compiler's memory for one very large function need
-/// not grow in step, so larger ones (GTA VI has 640k-780k) go two at a time, as on other drivers.
-const BIG_MEASURED_WORDS: usize = 500_000;
+/// not grow in step, so larger ones go two at a time, as on other drivers.
+const BIG_MEASURED_WORDS: usize = 862_000;
 /// Memory left alone by them.
 const BIG_SPARE: u64 = 4 << 30;
 /// Whether the driver in use is the one that was measured on. On others two run at a time.
@@ -938,7 +940,7 @@ mod compile_limit_tests {
         // No reading, or a driver that wasn't measured.
         assert_eq!(fit(None, 16), 2);
         // Nor does a program larger than the measured ones go by the memory.
-        assert_eq!([450_000, BIG_MEASURED_WORDS, BIG_MEASURED_WORDS + 1, 780_000].map(|w| by_memory(w, true)), [true, true, false, false]);
+        assert_eq!([450_000, 861_835, BIG_MEASURED_WORDS, BIG_MEASURED_WORDS + 1, 1_500_000].map(|w| by_memory(w, true)), [true, true, true, false, false]);
         assert!(!by_memory(450_000, false));
 
         let gate = BigGate::new();
