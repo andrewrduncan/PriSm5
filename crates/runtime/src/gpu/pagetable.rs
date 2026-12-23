@@ -55,6 +55,27 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
+/// Whether programs were found to read some of guest [start, end) through the table's span (not told
+/// of addresses outside it: their entries carry no flags).
+pub fn known_in(start: u64, end: u64) -> bool {
+    let (start, end) = (start.max(PT_BASE), end.min(PT_END));
+    start < end && ((start - PT_BASE) >> PT_REGION_SHIFT..=(end - 1 - PT_BASE) >> PT_REGION_SHIFT).any(|r| known(r * REGION_PAGES))
+}
+
+#[cfg(test)]
+#[test]
+fn a_known_region_is_found_by_address() {
+    // (The span's last regions: no other test's.)
+    let (size, r) = (1u64 << PT_REGION_SHIFT, REGIONS as u64 - 3);
+    let at = PT_BASE + r * size;
+    assert!(!known_in(at - size, at + 2 * size));
+    KNOWN[r as usize / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    assert!(known_in(at, at + 1) && known_in(at - size, at + size) && known_in(at + size - 1, at + 2 * size));
+    assert!(!known_in(at - size, at) && !known_in(at + size, at + 2 * size));
+    assert!(!known_in(0x1000, 0x2000) && !known_in(PT_END, PT_END + size), "outside the span");
+    KNOWN[r as usize / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+}
+
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
 /// their pages are checked and read in the mirror (`point_at_mirror`).
 pub fn note_regions() {

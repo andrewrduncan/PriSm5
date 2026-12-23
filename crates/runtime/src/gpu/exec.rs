@@ -3672,8 +3672,11 @@ pub static KEPT_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// however much it is read, and without one those reads give 0 until a miss is reported: dropped
 /// for its age, it came back a frame or more later, again and again (NBA 2K27: 30 windows a
 /// second, its cloth and crowd missing in the frames between). So it goes only when memory is
-/// short.
+/// short. In the table's span the first read itself says so (`pagetable::known_in`), before any drop.
 fn read_through_table(start: u64, end: u64) -> bool {
+    if super::pagetable::known_in(start, end) {
+        return true;
+    }
     let Some(bits) = WIN_READ.get() else { return false };
     windows_over(start, end).into_iter().flatten().any(|i| bits[(i / 64) as usize].load(Ordering::Relaxed) >> (i % 64) & 1 != 0)
 }
