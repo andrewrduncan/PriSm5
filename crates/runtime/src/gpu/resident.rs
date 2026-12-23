@@ -2397,6 +2397,9 @@ fn make_mirror() -> Result<Mirror, String> {
         let bi = if at.is_some() { bi.flags(bi.flags | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY).push_next(&mut info) } else { bi };
         unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))
     };
+    // (Named before the call: a driver that fails or stops in it leaves this as the last line,
+    // issue #7.)
+    crate::info!("resident: making the mirror: a sparse buffer of {} GiB, {}", size >> 30, if super::fixedva::replay() { "at its kept address (capture and replay)" } else { "at the address the driver gives" });
     let buf = if super::fixedva::replay() {
         use super::fixedva::{Slot, got, want};
         let buf = create(Some(want(Slot::Mirror).1)).or_else(|e| {

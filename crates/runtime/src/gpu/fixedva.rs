@@ -46,6 +46,33 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").ok().as_deref() != Some("0"))
 }
 
+/// Whether capture and replay of device addresses is asked for on this system and driver
+/// (`driver`: `vk::DriverId`, raw), with fixed addresses `wanted` and `DS_FIXED_ADDRS=1` `asked`.
+/// Not by default on AMD's own driver under Windows: making the mirror's 84 GiB sparse buffer with
+/// it failed there (issue #7). The driver then picks the three buffers' addresses at each start
+/// and programs read them from their data's header, as with `DS_FIXED_ADDRS=0`; `DS_FIXED_ADDRS=1`
+/// still asks for it. Every other system and driver as before.
+pub fn replay_for(windows: bool, driver: i32, wanted: bool, asked: bool) -> bool {
+    wanted && (asked || !(windows && driver == AMD_PROPRIETARY))
+}
+
+/// `vk::DriverId::AMD_PROPRIETARY`.
+const AMD_PROPRIETARY: i32 = 1;
+
+/// [`replay_for`] for this session: the system it runs on, `driver` and the environment.
+pub fn replay_wanted(driver: i32) -> bool {
+    let on = replay_for(cfg!(windows), driver, wanted(), asked());
+    let why = if on {
+        "asked for (fixed addresses)"
+    } else if wanted() {
+        "not asked for on AMD's Windows driver (issue #7; DS_FIXED_ADDRS=1 asks for it): programs load their addresses"
+    } else {
+        "not asked for (DS_FIXED_ADDRS=0)"
+    };
+    crate::info!("gpu: capture and replay of device addresses {why}");
+    on
+}
+
 /// Whether the environment asks for them by name (their absence is then worth a warning).
 fn asked() -> bool {
     std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "1")
@@ -168,6 +195,21 @@ fn init_inner() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_and_replay_is_off_by_default_on_amds_windows_driver_alone() {
+        let (amd, radv, nvidia) = (AMD_PROPRIETARY, ash::vk::DriverId::MESA_RADV.as_raw(), ash::vk::DriverId::NVIDIA_PROPRIETARY.as_raw());
+        assert_eq!(amd, ash::vk::DriverId::AMD_PROPRIETARY.as_raw());
+        // Windows, AMD's driver: off, unless DS_FIXED_ADDRS=1.
+        assert!(!replay_for(true, amd, true, false));
+        assert!(replay_for(true, amd, true, true));
+        // Everything else as before.
+        assert!(replay_for(false, radv, true, false));
+        assert!(replay_for(false, amd, true, false));
+        assert!(replay_for(true, nvidia, true, false));
+        // DS_FIXED_ADDRS=0: off everywhere.
+        assert!(!replay_for(false, radv, false, false));
+    }
 
     #[test]
     fn kept_addresses_read_back() {
