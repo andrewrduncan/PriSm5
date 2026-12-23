@@ -10,9 +10,13 @@
 //!
 //! Here the merged LS-HS program runs as a compute stage ([`MODE_HS`]: one workgroup per
 //! threadgroup of `ppt` patches, with the merged stage's registers: s2/s3/s4, v0-v5), then the
-//! domain program as the vertex stage of a non-indexed triangle list ([`MODE_DS`]): each patch is
-//! drawn at tessellation factor 1 (a quad as two triangles, a triangle as itself), its vertex
-//! index giving the patch and the corner. The pass's parameters reach both stages in user
+//! domain program as the vertex stage of a non-indexed triangle list ([`MODE_DS`]), its vertex
+//! index giving the patch, the cell and the corner. A quad patch is drawn as a grid of cells of two
+//! triangles each, as many a side as the hull stage's factors ask for, up to [`Tess::level`]: the
+//! draw has the vertices of a full grid, those past the patch's own are points without area. Both
+//! edges of a direction and its inside get the largest of their three factors, rounded up. A
+//! triangle patch is drawn as itself (factor 1).
+//! The pass's parameters reach both stages in user
 //! SGPRs after the program's own ([`Tess::param_sgpr`]): HS first patch, patches, the index
 //! buffer's address (low, high) and the base vertex; DS the first patch and the factor ring's
 //! address / 256. A draw of several instances numbers its patches through all of them, as the console
@@ -81,6 +85,9 @@ pub struct Tess {
     pub cull: bool,
     /// The draw has several instances ([`INSTANCE_PARAMS`]).
     pub instanced: bool,
+    /// Domain pass of quads: the most cells a side of a patch is split into; 0 or 1: one cell,
+    /// whatever the factors say. Above 1 needs the ring's address (`cull`).
+    pub level: u32,
 }
 
 impl Tess {
@@ -97,6 +104,7 @@ impl Tess {
             | (self.ccw as u64) << 43
             | (self.cull as u64) << 44
             | (self.instanced as u64) << 45
+            | (self.level as u64 & 0x3F) << 46
     }
 
     pub fn unpack(v: u64) -> Option<Tess> {
@@ -113,6 +121,7 @@ impl Tess {
             ccw: (v >> 43) & 1 != 0,
             cull: (v >> 44) & 1 != 0,
             instanced: (v >> 45) & 1 != 0,
+            level: ((v >> 46) & 0x3F) as u32,
         };
         (matches!(t.mode, MODE_HS | MODE_DS) && t.ppt > 0 && t.in_cp > 0 && t.out_cp > 0).then_some(t)
     }
@@ -135,9 +144,14 @@ impl Tess {
         if self.domain == DOMAIN_TRI { 3 } else { 4 }
     }
 
-    /// Vertices drawn per patch at factor 1: a triangle's three, a quad's two triangles.
+    /// Cells a side of a patch in the domain pass's grid.
+    pub fn side(&self) -> u32 {
+        if self.domain == DOMAIN_QUAD && self.cull { self.level.max(1) } else { 1 }
+    }
+
+    /// Vertices drawn per patch: a triangle's three, two triangles for each cell of a quad's grid.
     pub fn verts_per_patch(&self) -> u32 {
-        if self.domain == DOMAIN_TRI { 3 } else { 6 }
+        if self.domain == DOMAIN_TRI { 3 } else { 6 * self.side() * self.side() }
     }
 
     /// Threads of a threadgroup: the larger of its LS (input control points) and HS (output
@@ -169,7 +183,7 @@ mod tests {
 
     #[test]
     fn pack_round_trip() {
-        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false, instanced: false };
+        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false, instanced: false, level: 0 };
         assert_eq!(Tess::unpack(t.pack()), Some(t));
         let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, cull: true, ..t };
         assert_eq!(Tess::unpack(d.pack()), Some(d));
@@ -180,6 +194,8 @@ mod tests {
         assert_eq!(ti.pack() ^ t.pack(), 1 << 45);
         assert_eq!((ti.params(), di.params()), (6, 2));
         assert_eq!((t.per_instance_sgpr(), ti.per_instance_sgpr(), di.per_instance_sgpr()), (None, Some(22), None));
+        let l = Tess { level: 9, ..di };
+        assert_eq!((Tess::unpack(l.pack()), l.pack() ^ di.pack()), (Some(l), 9 << 46));
         assert_eq!(Tess::unpack(0), None);
     }
 
@@ -196,6 +212,10 @@ mod tests {
     fn corners_and_threads() {
         let q = Tess { mode: MODE_DS, ppt: 4, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, ccw: true, ..Default::default() };
         assert_eq!(q.verts_per_patch(), 6);
+        // A grid only for a quad whose factors can be read.
+        assert_eq!(Tess { level: 9, cull: true, ..q }.verts_per_patch(), 486);
+        assert_eq!(Tess { level: 9, ..q }.verts_per_patch(), 6);
+        assert_eq!(Tess { level: 9, cull: true, domain: DOMAIN_TRI, ..q }.verts_per_patch(), 3);
         assert_eq!(q.corners()[..3], [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
         let cw = Tess { ccw: false, ..q };
         assert_eq!(cw.corners()[..3], [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)]);

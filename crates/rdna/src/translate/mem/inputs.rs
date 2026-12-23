@@ -488,7 +488,18 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let kv = tr.u(t.verts_per_patch());
     let pi = e(tr.b.u_div(u, None, vid, kv))?;
     let c = e(tr.b.u_mod(u, None, vid, kv))?;
-    // (A patch the hull stage discarded: all its vertices at one corner, triangles without area.)
+    // The cell of the patch's grid and the corner in it.
+    let side = t.side();
+    let (cell, c) = if side > 1 {
+        let k6 = tr.u(6);
+        (Some(e(tr.b.u_div(u, None, c, k6))?), e(tr.b.u_mod(u, None, c, k6))?)
+    } else {
+        (None, c)
+    };
+    // The cells (column, row) and how many a side the patch has, with a grid.
+    let mut grid: Option<[Word; 4]> = None;
+    // (A patch the hull stage discarded, or a cell past the patch's own: all its vertices at one
+    // corner, triangles without area.)
     let c = if t.cull {
         // (The ring's address / 256.)
         let ring = tr.sreg(t.param_sgpr + 1)?;
@@ -501,14 +512,19 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
         let off = e(tr.b.u_convert(u64t, None, off))?;
         let rec = e(tr.b.i_add(u64t, None, base, off))?;
         let zero = tr.f(0.0);
-        let mut kept: Option<Word> = None;
-        for k in 0..t.outer_factors() {
+        let outer = t.outer_factors();
+        let mut factors = Vec::new();
+        // (A quad's record: the edges u = 0, v = 0, u = 1, v = 1, then the inside along u and v.)
+        for k in 0..outer + if side > 1 { 2 } else { 0 } {
             let ko = tr.u64c(4 * k as u64);
             let a = e(tr.b.i_add(u64t, None, rec, ko))?;
             let (ptr, _) = global::guest_ptr(tr, a, u)?;
             let (ma, ops) = access::aligned(4);
             let w = e(tr.b.load(u, None, ptr, ma, ops))?;
-            let w = e(tr.b.bitcast(f, None, w))?;
+            factors.push(e(tr.b.bitcast(f, None, w))?);
+        }
+        let mut kept: Option<Word> = None;
+        for &w in &factors[..outer as usize] {
             // (Ordered: a NaN discards too.)
             let on = e(tr.b.f_ord_greater_than(b, None, w, zero))?;
             kept = Some(match kept {
@@ -516,9 +532,36 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
                 None => on,
             });
         }
+        if let Some(cell) = cell {
+            let ks = tr.u(side);
+            let (one, most) = (tr.f(1.0), tr.f(side as f32));
+            let at = [e(tr.b.u_mod(u, None, cell, ks))?, e(tr.b.u_div(u, None, cell, ks))?];
+            let mut sides = [0; 2];
+            // Along u: the edges v = 0 and v = 1 and the inside's first; along v the others.
+            for (d, [x, y, z]) in [[1, 3, 4], [0, 2, 5]].into_iter().enumerate() {
+                let op = |tr: &mut T, op: rspirv::spirv::GlslStd450Op, a: &[Word]| e(tr.b.ext_inst(f, None, tr.glsl, op as u32, a.iter().map(|&w| Operand::IdRef(w)).collect::<Vec<_>>()));
+                use rspirv::spirv::GlslStd450Op as GLOp;
+                let m = op(tr, GLOp::NMax, &[factors[x], factors[y]])?;
+                let m = op(tr, GLOp::NMax, &[m, factors[z]])?;
+                let m = op(tr, GLOp::Ceil, &[m])?;
+                let m = op(tr, GLOp::NClamp, &[m, one, most])?;
+                sides[d] = e(tr.b.convert_f_to_u(u, None, m))?;
+                let own = e(tr.b.u_less_than(b, None, at[d], sides[d]))?;
+                kept = Some(e(tr.b.logical_and(b, None, kept.unwrap(), own))?);
+            }
+            grid = Some([at[0], at[1], sides[0], sides[1]]);
+        }
         let z = tr.u(0);
         match kept {
-            Some(k) => e(tr.b.select(u, None, k, c, z))?,
+            Some(k) => {
+                // (Its cell too: all of them at the patch's first corner.)
+                if let Some(g) = &mut grid {
+                    for w in &mut g[..2] {
+                        *w = e(tr.b.select(u, None, k, *w, z))?;
+                    }
+                }
+                e(tr.b.select(u, None, k, c, z))?
+            }
             None => c,
         }
     } else {
@@ -533,6 +576,15 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
         let fy = tr.f(y);
         cu = e(tr.b.select(f, None, is, fx, cu))?;
         cv = e(tr.b.select(f, None, is, fy, cv))?;
+    }
+    if let Some([col, row, nu, nv]) = grid {
+        // (Both cells beside a line of the grid divide the same two numbers: no gaps.)
+        for (w, at, n) in [(&mut cu, col, nu), (&mut cv, row, nv)] {
+            let at = e(tr.b.convert_u_to_f(f, None, at))?;
+            let n = e(tr.b.convert_u_to_f(f, None, n))?;
+            let sum = e(tr.b.f_add(f, None, at, *w))?;
+            *w = e(tr.b.f_div(f, None, sum, n))?;
+        }
     }
     let cu = tr.to_u(cu)?;
     let cv = tr.to_u(cv)?;

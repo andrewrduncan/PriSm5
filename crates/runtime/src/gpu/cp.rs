@@ -6936,17 +6936,19 @@ impl Cp {
         }
         let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
         let slot_log2 = tess_slot_log2();
-        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false, instanced };
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false, instanced, level: 0 };
         let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
         // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
         // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
         let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
         let cull = tess::ds_ring(ring).is_some() && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
-        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, ..base };
+        // (The title's own bound on the factors, VGT_HOS_MAX_TESS_LEVEL, a float; NaN as 1.)
+        let level = if cull { f32::from_bits(self.reg(Space::Ctx, 0x286)).ceil().max(1.0).min(tess_level() as f32) as u32 } else { 1 };
+        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, level, ..base };
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::info!("gpu[{}]: tessellated draw: {patches} patches ({per_instance} an instance) of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn at tessellation factor 1 (the patch corners only: pictures and timings with DS_TESS=1 are of that; without it the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches ({per_instance} an instance) of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn with at most {} cells a side (VGT_HOS_MAX_TESS_LEVEL {}, `DS_TESS_LEVEL`; triangle patches as they are; without DS_TESS=1 the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, ds.side(), f32::from_bits(self.reg(Space::Ctx, 0x286)), self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
@@ -10867,6 +10869,13 @@ fn tess_on() -> bool {
 fn tess_cull() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TESS_CULL").ok().as_deref() != Some("0"))
+}
+
+/// The most cells a side of a quad patch is split into, whatever its factors ask for
+/// (`DS_TESS_LEVEL`, 1 to 63): every patch is drawn with the vertices of the full grid, 486 at 9.
+fn tess_level() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9).clamp(1, 63))
 }
 
 /// log2 of the hull stage's off-chip slot (`DS_TESS_SLOT_LOG2`, default 15: 32 KiB, where
