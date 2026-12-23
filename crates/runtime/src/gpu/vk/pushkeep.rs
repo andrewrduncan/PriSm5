@@ -67,7 +67,11 @@ pub fn activate(bases: [u8; 24], stages: vk::ShaderStageFlags, offset: u32, size
     if let Some(d) = DEVICE.get() {
         REPLAY.get_or_init(|| {
             let range = [vk::PushConstantRange { stage_flags: stages, offset: 0, size }];
-            let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.unwrap_or_default();
+            let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.unwrap_or_else(|e| {
+                // (Then replay can't push them where its order breaks: said, as it may show as faults.)
+                crate::warn!("gpu: no layout for replay to push the start values with ({e:?}): spliced or cut lists may read stale bases");
+                vk::PipelineLayout::null()
+            });
             Replay { layout, stages, offset, bases }
         });
     }

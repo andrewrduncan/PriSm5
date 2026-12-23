@@ -956,6 +956,32 @@ fn narrow_barriers(l: &mut List, cuts: &[(u32, u32, bool)]) {
 
 /// `play_list` without the ops of `cuts` ([begin, end), an attachment-only
 /// barrier in their place when marked so: seamless chunks).
+/// Where replay pushes the start values again (`pushkeep::replay_bases`): before the first op
+/// played after the list's start (past its Begin), after a cut, after an external step.
+struct Rebase(bool);
+
+impl Default for Rebase {
+    fn default() -> Self {
+        Rebase(true)
+    }
+}
+
+impl Rebase {
+    /// Before an op (a Begin, or one in a cut): whether to push the bases first.
+    fn before(&mut self, begin: bool, cut: bool) -> bool {
+        let push = self.0 && !begin && !cut;
+        if push {
+            self.0 = false;
+        }
+        push
+    }
+
+    /// The recorded order broke here (a cut, an external step).
+    fn broken(&mut self) {
+        self.0 = true;
+    }
+}
+
 unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(u32, u32, bool)]) {
     // (macOS: device memory is not freed while commands are encoded, `super::EncodeGuard`.)
     let _encoding = super::EncodeGuard::enter();
@@ -987,13 +1013,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let _write_back = PassWriteBack(cb, &in_pass as *const bool);
     // (Start values: pushed again where the recorded order breaks, `pushkeep::replay_bases`: the
     // list's start, after its Begin if it has one; after a cut; after an external step.)
-    #[cfg(gpu_vulkan)]
-    let mut rebase = true;
+    let mut rebase = Rebase::default();
     for (k, op) in l.ops.iter().enumerate() {
-        #[cfg(gpu_vulkan)]
-        if rebase && !matches!(op, Op::Begin(..)) && !cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1) {
+        if rebase.before(matches!(op, Op::Begin(..)), cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1)) {
             super::pushkeep::replay_bases(cb);
-            rebase = false;
         }
         #[cfg(target_os = "macos")]
         {
@@ -1017,10 +1040,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 if c.2 && k == c.0 {
                     unsafe { light_barrier(cb) };
                 }
-                #[cfg(gpu_vulkan)]
-                {
-                    rebase = true;
-                }
+                rebase.broken();
                 continue;
             }
         }
@@ -1153,10 +1173,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     if let Some(f) = l.externals.get_mut(i as usize).and_then(Option::take) {
                         f(cb);
                     }
-                    #[cfg(gpu_vulkan)]
-                    {
-                        rebase = true;
-                    }
+                    rebase.broken();
                 }
             }
         }
@@ -1849,6 +1866,25 @@ mod tests {
         full(&mut l);
         narrow_barriers(&mut l, &[]);
         assert_eq!(wide(&mut l), [(true, true), (true, true)]);
+    }
+
+    #[test]
+    fn start_values_are_pushed_again_where_the_recorded_order_breaks() {
+        // Ops: Begin, draw, draw, [cut: two], draw, external, draw, draw.
+        let mut r = Rebase::default();
+        let mut at = Vec::new();
+        for (k, (begin, cut)) in [(true, false), (false, false), (false, false), (false, true), (false, true), (false, false), (false, false), (false, false), (false, false)].into_iter().enumerate() {
+            if r.before(begin, cut) {
+                at.push(k);
+            }
+            if cut {
+                r.broken();
+            }
+            if k == 6 {
+                r.broken(); // the external step
+            }
+        }
+        assert_eq!(at, [1, 5, 7], "after the Begin, after the cut, after the external step");
     }
 
     #[test]
