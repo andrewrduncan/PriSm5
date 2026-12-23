@@ -8743,22 +8743,21 @@ mod call_table_tests {
         assert_eq!(list(&seen), [5, 7, 8]);
     }
 
-    /// A callee that does not decode is told apart once, and the code in its place returns through
-    /// the pair the call wrote.
+    /// A callee that does not decode is told apart once; a table with one good and one bad
+    /// callee names the bad one, so its program keeps its calls unlinked.
     #[test]
-    fn a_callee_that_does_not_decode_returns_at_once() {
-        // Spider-Man 2's word at 0x5bc of a callee; s_setpc_b64 s[14:15].
-        let bad = [0xBF80_0000, 0xE403_0010, 0, 0xBF81_0000];
+    fn a_table_with_a_callee_that_does_not_decode_keeps_its_program_unlinked() {
+        // A word that is no instruction (0xd31e2c38, Wolverine's at 0x334 of a callee) before an
+        // s_setpc_b64 s[14:15]; a callee that returns at once.
+        let bad = [0xBF80_0000, 0xD31E_2C38, 0, 0xBE80_200E];
         let good = [0xBE80_200E];
         for _ in 0..2 {
             assert!(callee_error(hash_words(&bad), &bad).is_some());
             assert!(callee_error(hash_words(&good), &good).is_none());
         }
-        assert_eq!(RETURNS[14], good);
-        // s_swappc_b64 s[14:15], s[0:1]; s_endpgm
-        let main = rdna::decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap();
-        let linked = rdna::pcflow::link(&main, &[(0x100, &RETURNS[main[0].sdst() as usize][..])]).unwrap();
-        assert_eq!((linked.len(), linked[2].name(), linked[2].ssrc0()), (3, Some("s_setpc_b64"), 14));
+        let table = [(0x1000, &good[..], hash_words(&good)), (0x2000, &bad[..], hash_words(&bad))];
+        assert_eq!(first_undecodable(&table).map(|x| x.0), Some(0x2000));
+        assert_eq!(first_undecodable(&table[..1]), None);
     }
 
     /// Spider-Man 2's shape: a V# loaded from user data, a record read at a run-time offset (the
@@ -8777,8 +8776,10 @@ mod call_table_tests {
     }
 }
 
-/// Callees that do not decode, by their code, linked as functions that return at once (status line).
+/// Callees in reach that do not decode, by program and address (status line).
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Programs whose calls are not linked for such a callee (`first_undecodable`).
+pub static PROGRAMS_UNLINKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Callees decoded by their flow alone, their words not one run (`pcflow::decode_reachable`).
 pub static CALLEES_BY_FLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The most callees of a table left out at once for lack of room (`MOST_CALLEES`).
@@ -8786,17 +8787,11 @@ pub static CALLEES_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Callees met in a table once and forgotten: no longer in it, and their words no code.
 pub static CALLEES_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `s_setpc_b64 s[k:k+1]`, by k: a callee that returns at once to a call that left its return
-/// address there.
-static RETURNS: [[u32; 1]; 128] = {
-    let mut v = [[0; 1]; 128];
-    let mut k = 0;
-    while k < 128 {
-        v[k][0] = 0xBE80_2000 | k as u32;
-        k += 1;
-    }
-    v
-};
+/// The first callee of `reach` (address, words, their hash) that does not decode, with why:
+/// one is enough for its program to keep its calls unlinked.
+fn first_undecodable(reach: &[(u64, &[u32], u64)]) -> Option<(u64, std::rc::Rc<str>)> {
+    reach.iter().find_map(|&(t, w, h)| callee_error(h, w).map(|why| (t, why)))
+}
 
 /// Why a callee's code (`hash` of its `words`) does not decode, found once per code and thread.
 /// One such callee kept every other one from being linked, and was tried again at every dispatch
@@ -8836,7 +8831,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     static UNREAD: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
-    static STUBBED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    static UNLINKED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     // Every callee a table call has met lately, by program, code and call: linked as one set that
     // grows (`merge_seen`): a program is linked again only for a callee new to it. (Linked from
     // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
@@ -8866,6 +8861,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         _ => None,
     };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    // Every callee in reach: (address, words, hash).
+    let mut reach: Vec<(u64, &'static [u32], u64)> = Vec::new();
     let mut key = code_hash;
     let mut rd = Reader::new(addr);
     for (pc, lo, hi, table) in calls.iter() {
@@ -8900,9 +8897,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         }
         let Some(words) = callee_slice(target) else { continue };
         let hash = hash_words(words);
-        let back = insts.iter().find(|i| i.pc == *pc).map_or(0, |i| i.sdst());
-        let (words, hash) = match callee_error(hash, words) {
-            None => (words, hash),
+        match callee_error(hash, words) {
+            None => {}
             // (Met earlier and no longer in the table: the title has put something else there
             // since, Spider-Man 2 at a change of scene. No callee any more.)
             Some(_) if !from.is_empty() && !in_table.contains(&target) => {
@@ -8913,17 +8909,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 crate::info!("{:?} shader {addr:#x}: callee {target:#x} is gone (not in the table, its words are no code now)", spec.stage);
                 continue;
             }
-            Some(why) => {
-                if STUBBED.lock().get_or_insert_with(Default::default).insert(hash) {
-                    CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
-                    crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): it returns at once instead", spec.stage);
-                }
-                let w = &RETURNS[back as usize & 127][..];
-                (w, hash_words(w))
-            }
-        };
+            // (In reach and not code we read: the whole program stays unlinked, below.)
+            Some(_) => {}
+        }
+        reach.push((target, words, hash));
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
@@ -8935,6 +8924,20 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         }
     }
     if parts.is_empty() {
+        return (insts, code_hash);
+    }
+    // A callee in reach that does not decode: the program as it is, its calls not linked (as on
+    // main). A callee in its place that returns at once leaves its outputs unset, and the caller
+    // takes whatever its registers held: a loop bound that never ends (Wolverine's ray program
+    // hung the card, rig run 131822) or a pointer (1.3 million unmapped reads there).
+    if let Some((target, why)) = first_undecodable(&reach) {
+        if UNLINKED.lock().get_or_insert_with(Default::default).insert(addr) {
+            PROGRAMS_UNLINKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+            CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): the program's calls are not linked", spec.stage);
+        }
         return (insts, code_hash);
     }
     // (A compute program's next version is made beside the game, the one before it runs meanwhile.)
