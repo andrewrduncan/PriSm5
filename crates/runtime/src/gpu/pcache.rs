@@ -930,6 +930,8 @@ fn inflight() -> Option<&'static Inflight> {
             header[..n].copy_from_slice(&id.as_bytes()[..n]);
             f.seek_write(&header, 0).ok()?;
             f.set_len(INFLIGHT_HEADER + INFLIGHT_SLOTS as u64 * INFLIGHT_SLOT).ok()?;
+            #[cfg(unix)]
+            crate::platform::signals::inflight_table(std::os::fd::AsRawFd::as_raw_fd(&f), INFLIGHT_HEADER as i32, INFLIGHT_SLOT as i32);
             Some(Inflight { file: f, next: std::sync::atomic::AtomicU32::new(0) })
         })
         .as_ref()
@@ -955,6 +957,8 @@ fn inflight_mark(what: Option<(char, u64)>) {
         b[8..16].copy_from_slice(&key.to_le_bytes());
     }
     let _ = f.file.seek_write(&b, INFLIGHT_HEADER + slot as u64 * INFLIGHT_SLOT);
+    #[cfg(unix)]
+    crate::platform::signals::inflight_slot(slot, what.is_some());
 }
 
 /// The compiles a dead session's `inflight-<pid>.bin` holds: its cache id and the pipelines, each
@@ -1058,6 +1062,26 @@ fn background_thread() -> bool {
 }
 /// Background compiles left out for a pipeline that crashed the driver (status).
 pub static CRASH_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_CLEAR_QUARANTINE=1`: what earlier sessions held against pipelines is forgotten. How many
+/// markers and lines of the crash list went.
+#[cfg(unix)]
+fn clear_quarantine(dir: &Path) -> (usize, usize) {
+    let files = |d: &str| std::fs::read_dir(dir.join(d)).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let markers = files("compile-pending").iter().filter(|p| p.extension().is_some_and(|x| x == "pending") && std::fs::remove_file(p).is_ok()).count();
+    for p in files("inflight") {
+        // (A session running beside this one keeps its own.)
+        let pid = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("inflight-")).and_then(|s| s.parse::<u32>().ok());
+        if pid.is_some_and(|pid| pid != std::process::id() && !process_alive(pid)) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("crash-suspect.txt"));
+    let list = dir.join("crashed.txt");
+    let lines = std::fs::read_to_string(&list).map_or(0, |t| t.lines().count());
+    let _ = std::fs::remove_file(list);
+    (markers, lines)
+}
 
 fn crashed_file() -> Option<PathBuf> {
     DIR.get().map(|d| d.join("crashed.txt"))
@@ -1218,6 +1242,18 @@ mod crash_tests {
         assert!(path.exists()); // The live session is never claimed.
         drop(crumb);
         assert!(super::inflight_left(&path).unwrap().1.is_empty());
+        // The process ends by itself during a compile, and one more begins meanwhile.
+        let _under_way = super::Crumb::set(|| "compute pipeline c00000000deadbee1".into(), Vec::new);
+        assert_eq!(super::inflight_left(&path).unwrap().1.len(), 1);
+        crate::platform::signals::end_compiles(0);
+        assert!(super::inflight_left(&path).unwrap().1.is_empty());
+        let _late = super::Crumb::set(|| "compute pipeline c00000000deadbee2".into(), Vec::new);
+        assert!(super::inflight_left(&path).unwrap().1.is_empty());
+        // The switch: markers and the list go.
+        std::fs::create_dir_all(dir.join("compile-pending")).unwrap();
+        std::fs::write(dir.join("compile-pending/a.pending"), "x").unwrap();
+        assert_eq!(super::clear_quarantine(&dir), (1, 1));
+        assert!(!dir.join("crashed.txt").exists() && !dir.join("compile-pending/a.pending").exists());
         super::clear_crash_suspects_keep_inflight();
         assert!(path.exists());
         super::clear_crash_suspects();
@@ -2289,6 +2325,10 @@ pub fn set_identity(device: &str, cache_id: &str) {
     let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
     #[cfg(unix)]
     if !READ_ONLY.load(Ordering::Relaxed) {
+        if std::env::var("DS_CLEAR_QUARANTINE").is_ok_and(|v| v == "1") && let Some(dir) = DIR.get() {
+            let (markers, lines) = clear_quarantine(dir);
+            crate::info!("pipeline cache: DS_CLEAR_QUARANTINE=1: {markers} markers of interrupted compiles and {lines} lines of crashed.txt removed; every pipeline is tried again");
+        }
         if let Some(path) = crashed_file() { crate::platform::signals::compiler_crash_file(&path); }
     }
 }
