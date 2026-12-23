@@ -6967,9 +6967,9 @@ impl Cp {
         let hs_rsrc2 = self.reg(Space::Sh, 0x10B);
         let hs_user = user_n(hs_rsrc2);
         let ds_user = user_n(self.reg(Space::Sh, 0x8B));
+        let per_instance = args.count.checked_div(in_cp).unwrap_or(0);
         // (No room for the parameter among the user SGPRs: the first instance alone is drawn.)
-        let instanced = args.instances > 1 && hs_user + tess::HS_PARAMS + tess::INSTANCE_PARAMS <= 16 && ds_user + tess::DS_PARAMS + tess::INSTANCE_PARAMS <= 32;
-        let of_instances = if instanced { tess::INSTANCE_PARAMS } else { 0 };
+        let instanced = args.instances > 1 && hs_user + tess::HS_PARAMS + tess::INSTANCE_PARAMS <= 16 && ds_user + tess::DS_PARAMS <= 32 && per_instance <= tess::MOST_PER_INSTANCE;
         let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
             Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
         } else if args.gpu.is_some() {
@@ -6990,11 +6990,10 @@ impl Cp {
             return;
         }
         // (Numbered through all instances, as the console fills its threadgroups.)
-        let per_instance = args.count / in_cp;
         if args.instances > 1 && !instanced {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn (user SGPRs: HS {hs_user}, DS {ds_user})", self.name, args.instances);
+                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn (user SGPRs: HS {hs_user}, DS {ds_user}; {per_instance} patches an instance)", self.name, args.instances);
             }
         }
         let patches = if instanced { per_instance.saturating_mul(args.instances) } else { per_instance };
@@ -7008,7 +7007,7 @@ impl Cp {
         // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
         // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
         let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
-        let cull = ring != 0 && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS + of_instances <= 32 && tess_cull();
+        let cull = tess::ds_ring(ring).is_some() && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
         let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, ..base };
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -7017,6 +7016,8 @@ impl Cp {
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        TESS_INSTANCED.fetch_add(instanced as u64, Ordering::Relaxed);
+        TESS_UNCULLED.fetch_add(!cull as u64, Ordering::Relaxed);
         // (`DS_TESS_TRACE=1`, diagnosis: the hull stage's user data in its registers and at
         // USER_DATA_ADDR_HS, which a fused back half reloads its user SGPRs from.)
         if std::env::var_os("DS_TESS_TRACE").is_some() {
@@ -7082,11 +7083,9 @@ impl Cp {
                 self.set_reg(Space::Sh, *r, *v);
             }
             // The DS over the pass's patches.
-            for (k, v) in [first, ring as u32, (ring >> 32) as u32].into_iter().take(saved_ds.len()).enumerate() {
+            let ds_params = [tess::ds_first(first, instanced.then_some(per_instance)), tess::ds_ring(ring).unwrap_or(0)];
+            for (k, v) in ds_params.into_iter().take(saved_ds.len()).enumerate() {
                 self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
-            }
-            if instanced {
-                self.set_reg(Space::Sh, ds_param_reg + ds.params() - 1, per_instance);
             }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
@@ -10987,6 +10986,9 @@ mod ir_check_tests {
 /// Tessellated draws drawn (`Cp::draw_tess`) and refused.
 pub static TESS_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Of the draws: with several instances; without the hull stage's discarded patches left out.
+pub static TESS_INSTANCED: AtomicU64 = AtomicU64::new(0);
+pub static TESS_UNCULLED: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_TESS=1`: tessellated draws are drawn (`Cp::draw_tess`); otherwise skipped. Opt-in while
 /// the domain pass's positions are wrong (GT7's race, 2026-12-20: patches come out as huge quads
