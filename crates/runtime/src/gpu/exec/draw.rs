@@ -603,9 +603,40 @@ pub(super) fn delta_line() -> String {
         String::new()
     };
     empty + &format!(
-        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}; {} with the instance begun again); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
-        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], DELTA_AGAIN.load(Relaxed), b[0], b[1]
+        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}; {} with the instance begun again); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}{}\n",
+        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], DELTA_AGAIN.load(Relaxed), b[0], b[1], keep_refused_line()
     )
+}
+
+/// Full draws no buffer-delta draw could follow (`DS_PROFILE_GPU` only), by the first reason
+/// (`keep_refused`): frame generation's composite, buffer-delta draws off, a batched draw, a
+/// GPU-resolved pair, its images and samplers not comparable, its stages write memory, its image
+/// hazards were pending, a depth or stencil clear, a target it renders to sampled or stored in
+/// the instance, redone (an upscaler's composite).
+pub static KEEP_REFUSED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `KEEP_REFUSED`'s index for a draw that was not kept: the first reason in its order.
+#[allow(clippy::too_many_arguments)]
+fn keep_refused(fg: bool, off: bool, batched: bool, pair: bool, sig: bool, writes: bool, hazard: bool, clear: bool, touches: bool, redone: bool) -> usize {
+    [fg, off, batched, pair, !sig, writes, hazard, clear, touches, redone].iter().position(|&x| x).unwrap_or(9)
+}
+
+#[cfg(test)]
+#[test]
+fn a_draw_not_kept_is_counted_by_its_first_reason() {
+    assert_eq!(keep_refused(false, false, false, false, true, true, true, false, false, false), 5, "writes before hazards");
+    assert_eq!(keep_refused(false, false, true, true, false, false, false, false, false, false), 2, "batched before the pair");
+    assert_eq!(keep_refused(false, false, false, false, true, false, false, false, true, false), 8);
+    assert_eq!(keep_refused(false, false, false, false, false, false, false, false, false, false), 4, "no signature");
+}
+
+/// Status line part: `KEEP_REFUSED`, when profiled.
+fn keep_refused_line() -> String {
+    let k = KEEP_REFUSED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if k.iter().sum::<u64>() == 0 {
+        return String::new();
+    }
+    format!("; full draws none could follow (`DS_PROFILE_GPU`): frame generation {}, off {}, batched {}, GPU-resolved pair {}, images or samplers {}, stages write memory {}, hazards pending {}, depth or stencil clear {}, a target sampled or stored {}, redone {}", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9])
 }
 
 /// An indexed indirect draw whose arguments the CPU read, drawn in
@@ -5285,6 +5316,10 @@ impl Exec {
             std::mem::swap(&mut d.images, &mut sig);
             (d.keys, d.index, d.fixed) = (keys, a.index.is_some(), Some(fixed));
             d.at = Some(self.last_draw_end);
+        } else if profiling() {
+            // (Diagnosis: why no buffer-delta draw can follow this one.)
+            let why = keep_refused(fg_composite, delta_mode == 0, batched, gpu_pair.is_some(), has_sig, fixed.writes, fixed.hazard, clear_z || clear_s, touches, redone);
+            KEEP_REFUSED[why].fetch_add(1, Ordering::Relaxed);
         }
         self.delta_sig = sig;
         if let Some(r) = self.draw_run.as_mut().filter(|r| r.batch == self.batch_count && r.fresh) {
