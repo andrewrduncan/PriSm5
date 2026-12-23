@@ -4572,7 +4572,11 @@ pub fn status_ex(with_stacks: bool) -> String {
     {
         let (b, h) = (exec::BASE_PUSHES[0].load(Ordering::Relaxed), exec::BASE_PUSHES[1].load(Ordering::Relaxed));
         if b + h > 0 {
-            s.push_str(&format!("    start values: pushed {b} times with the bases, {h} times heads alone\n"));
+            #[cfg(gpu_vulkan)]
+            let r = vk::pushkeep::REPLAYED.load(Ordering::Relaxed);
+            #[cfg(not(gpu_vulkan))]
+            let r = 0;
+            s.push_str(&format!("    start values: pushed {b} times with the bases, {h} times heads alone; {r} times again at replay (list starts, cuts, external steps)\n"));
         }
         let sr = rdna::translate::scalar_reads_line();
         if !sr.is_empty() {

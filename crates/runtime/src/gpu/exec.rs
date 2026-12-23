@@ -2325,9 +2325,10 @@ pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
     Some(BYTES.get_or_init(|| {
         let a = [zero_page_address(), super::pagetable::address(), super::resident::mirror_address()];
         crate::info!("gpu: base addresses pushed to programs: zero page {:#x}, page table {:#x}, mirror {:#x}", a[0], a[1], a[2]);
+        let b = bases_bytes(a);
         #[cfg(gpu_vulkan)]
-        super::vk::pushkeep::activate();
-        bases_bytes(a)
+        super::vk::pushkeep::activate(b, shared_stages(), rdna::translate::BASE_PUSH_OFFSET, rdna::translate::PUSH_BYTES_WITH_BASES);
+        b
     }))
 }
 

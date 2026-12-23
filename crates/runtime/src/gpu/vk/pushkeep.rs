@@ -5,20 +5,45 @@
 //! changed the push-constant state: a push through another layout (our own kernels, the
 //! presenter, the upscalers), or the command buffer beginning anew. This module sees both at the
 //! device's own functions (`install`, outermost, above deferred recording), so no caller can
-//! forget it. Before the first pushed bases (`activate`) it only passes the calls on.
+//! forget it. Steps recorded by another function table (the vendor upscalers, through
+//! `defer::external`) forget it there (`forget`). Before the first pushed bases (`activate`) it
+//! only passes the calls on.
+//!
+//! Replayed lists (`defer`) are spliced into one command buffer and cut at seams; the order the
+//! record saw isn't the order played. So replay pushes the bases itself (`replay_bases`, bytes
+//! from the bases' offset only, the heads untouched) where that order breaks: at each list's
+//! start, after each cut and after each step recorded by another function table (R2).
+//!
+//! The record is a table of atomics by the command buffer's handle, no lock in the draw path (R2:
+//! a shared lock on the parallel recorders cost NBA dearly today): a slot holds the handle whose
+//! bases are valid; two handles in one slot only push once more than needed.
 
 use ash::vk;
 use ash::vk::Handle;
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_PUSH: OnceLock<vk::PFN_vkCmdPushConstants> = OnceLock::new();
 static NEXT_BEGIN: OnceLock<vk::PFN_vkBeginCommandBuffer> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Command buffers whose pushed bases are valid now.
-static VALID: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
+static DEVICE: OnceLock<ash::Device> = OnceLock::new();
+
+/// What replay pushes: a layout of the shared range alone, its stages, the bases' offset and bytes.
+struct Replay {
+    layout: vk::PipelineLayout,
+    stages: vk::ShaderStageFlags,
+    offset: u32,
+    bases: [u8; 24],
+}
+static REPLAY: OnceLock<Replay> = OnceLock::new();
+/// Command buffers whose pushed bases are valid now, by a hash of the handle.
+const SLOTS: usize = 4096;
+static VALID: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+fn slot(raw: u64) -> &'static AtomicU64 {
+    &VALID[((raw ^ (raw >> 17) ^ (raw >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize % SLOTS]
+}
 
 thread_local! {
     /// A translated push in progress (`ours`): it doesn't disturb the bases.
@@ -27,6 +52,7 @@ thread_local! {
 
 /// The device's push and begin functions noted here, the rest as they are.
 pub fn install(device: ash::Device) -> ash::Device {
+    let _ = DEVICE.set(device.clone());
     let mut f0 = device.fp_v1_0().clone();
     let _ = NEXT_PUSH.set(f0.cmd_push_constants);
     let _ = NEXT_BEGIN.set(f0.begin_command_buffer);
@@ -35,24 +61,51 @@ pub fn install(device: ash::Device) -> ash::Device {
     ash::Device::from_parts_1_3(device.handle(), f0, device.fp_v1_1().clone(), device.fp_v1_2().clone(), device.fp_v1_3().clone())
 }
 
-/// From the first pushed bases on, pushes and begins are noted.
-pub fn activate() {
+/// From the first pushed bases on, pushes and begins are noted; replay gets a layout of the shared
+/// range (`stages`, bytes 0..`size`) to push `bases` at `offset` with.
+pub fn activate(bases: [u8; 24], stages: vk::ShaderStageFlags, offset: u32, size: u32) {
+    if let Some(d) = DEVICE.get() {
+        REPLAY.get_or_init(|| {
+            let range = [vk::PushConstantRange { stage_flags: stages, offset: 0, size }];
+            let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.unwrap_or_default();
+            Replay { layout, stages, offset, bases }
+        });
+    }
     ACTIVE.store(true, Ordering::Release);
 }
 
+/// Replay's push of the bases into `cb` (`defer`), straight to the driver, where the recorded
+/// order breaks: a list's start, after a cut, after another table's step.
+pub fn replay_bases(cb: vk::CommandBuffer) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(r) = REPLAY.get().filter(|r| r.layout != vk::PipelineLayout::null()) {
+        REPLAYED.fetch_add(1, Ordering::Relaxed);
+        unsafe { (NEXT_PUSH.get().expect("installed"))(cb, r.layout, r.stages, r.offset, 24, r.bases.as_ptr().cast()) };
+    }
+}
+
+/// Replay's pushes of the bases (the status line).
+pub static REPLAYED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether `cmd`'s pushed bases are valid now.
 pub fn valid(cmd: vk::CommandBuffer) -> bool {
-    VALID.lock().as_ref().is_some_and(|s| s.contains(&cmd.as_raw()))
+    let raw = cmd.as_raw();
+    raw != 0 && slot(raw).load(Ordering::Acquire) == raw
 }
 
 /// `cmd`'s bases were just pushed.
 pub fn set_valid(cmd: vk::CommandBuffer) {
-    VALID.lock().get_or_insert_with(HashSet::new).insert(cmd.as_raw());
+    slot(cmd.as_raw()).store(cmd.as_raw(), Ordering::Release);
 }
 
-fn forget(cmd: vk::CommandBuffer) {
-    if let Some(s) = VALID.lock().as_mut() {
-        s.remove(&cmd.as_raw());
+/// `cmd`'s bases are no longer valid (another layout's push, a new begin, a step recorded by
+/// another function table).
+pub fn forget(cmd: vk::CommandBuffer) {
+    if ACTIVE.load(Ordering::Relaxed) {
+        let raw = cmd.as_raw();
+        let _ = slot(raw).compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
 
@@ -65,16 +118,14 @@ pub fn ours<R>(f: impl FnOnce() -> R) -> R {
 }
 
 unsafe extern "system" fn push_constants(cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, size: u32, p: *const std::ffi::c_void) {
-    if ACTIVE.load(Ordering::Relaxed) && !OURS.with(|o| o.get()) {
+    if !OURS.with(|o| o.get()) {
         forget(cb);
     }
     unsafe { (NEXT_PUSH.get().expect("installed"))(cb, layout, stages, off, size, p) }
 }
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
-    if ACTIVE.load(Ordering::Relaxed) {
-        forget(cb);
-    }
+    forget(cb);
     unsafe { (NEXT_BEGIN.get().expect("installed"))(cb, info) }
 }
 
@@ -100,6 +151,18 @@ mod tests {
         // A command buffer begun anew has none.
         unsafe { begin_command_buffer(b, std::ptr::null()) };
         assert!(!valid(b));
+        // A step recorded by another function table forgets them (`defer::external`).
+        set_valid(a);
+        forget(a);
+        assert!(!valid(a));
+        // Two handles in one slot: the later one holds it, the earlier pushes again; forgetting
+        // the earlier leaves the later.
+        let c = (1..u64::MAX).map(vk::CommandBuffer::from_raw).find(|&c| c != a && std::ptr::eq(slot(c.as_raw()), slot(a.as_raw()))).unwrap();
+        set_valid(a);
+        set_valid(c);
+        assert!(!valid(a) && valid(c));
+        forget(a);
+        assert!(valid(c));
     }
 
     unsafe extern "system" fn noop_push(_: vk::CommandBuffer, _: vk::PipelineLayout, _: vk::ShaderStageFlags, _: u32, _: u32, _: *const std::ffi::c_void) {}

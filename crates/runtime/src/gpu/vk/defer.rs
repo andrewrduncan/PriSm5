@@ -985,7 +985,16 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let mut in_pass = PASS_OPEN.lock().get(&vk::Handle::as_raw(cb)).copied().unwrap_or(false);
     #[cfg(target_os = "macos")]
     let _write_back = PassWriteBack(cb, &in_pass as *const bool);
+    // (Start values: pushed again where the recorded order breaks, `pushkeep::replay_bases`: the
+    // list's start, after its Begin if it has one; after a cut; after an external step.)
+    #[cfg(gpu_vulkan)]
+    let mut rebase = true;
     for (k, op) in l.ops.iter().enumerate() {
+        #[cfg(gpu_vulkan)]
+        if rebase && !matches!(op, Op::Begin(..)) && !cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1) {
+            super::pushkeep::replay_bases(cb);
+            rebase = false;
+        }
         #[cfg(target_os = "macos")]
         {
             match op {
@@ -1007,6 +1016,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
             if let Some(c) = cuts.iter().find(|c| k >= c.0 && k < c.1) {
                 if c.2 && k == c.0 {
                     unsafe { light_barrier(cb) };
+                }
+                #[cfg(gpu_vulkan)]
+                {
+                    rebase = true;
                 }
                 continue;
             }
@@ -1140,6 +1153,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     if let Some(f) = l.externals.get_mut(i as usize).and_then(Option::take) {
                         f(cb);
                     }
+                    #[cfg(gpu_vulkan)]
+                    {
+                        rebase = true;
+                    }
                 }
             }
         }
@@ -1158,6 +1175,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
 /// Host code that records into `cb` itself (a library given the command buffer): kept in
 /// `cb`'s list when this thread claimed it, run at replay in the commands' order; else run now.
 pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
+    // (Its step records with another function table, unseen by `pushkeep`: the start values
+    // pushed before it are not trusted after it, R3.)
+    super::pushkeep::forget(cb);
     // The direct callback owns its captures. A diagnostic scratch list must
     // never take ownership of it before the genuine direct invocation.
     if claimed(cb).is_none() {
