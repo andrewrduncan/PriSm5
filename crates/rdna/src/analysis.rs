@@ -504,7 +504,7 @@ pub struct Resource {
     pub extent: Option<u32>,
     /// Image tables: where the entries lie in the table and which one a load picks.
     pub layout: TableLayout,
-    /// Image tables, and images of whose T# nothing is known: the DIM field of the instructions
+    /// Image tables, and images whose T# only the running program knows: the DIM field of the instructions
     /// that read it. A table read as 2D and as cubes is a resource for each: a binding holds images
     /// of one dimension. 0 for the others.
     pub dim: u8,
@@ -709,7 +709,7 @@ impl Plan {
 
     /// An empty image, which reads 0, in place of each image table whose own V# or pointer the
     /// analysis could not follow (the materials' textures that called functions load), and of each
-    /// image of whose T# it knows nothing, one for all of a dimension. Without it the whole program
+    /// image whose T# only the running program knows (`at_run_time`), one for all of a dimension. Without it the whole program
     /// is refused and its pass missing: with it the pass runs with those textures black. Only
     /// images that are read, and only where nothing else is unresolved. A T# known in part is an
     /// image the program does have, for the analysis to find: it stays refused.
@@ -718,7 +718,7 @@ impl Plan {
             !r.written
                 && match r.kind {
                     ResKind::ImageTable => r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))),
-                    ResKind::Image => r.dwords.iter().all(|p| *p == Prov::Unknown),
+                    ResKind::Image => at_run_time(&r.dwords),
                     _ => false,
                 }
         };
@@ -1437,6 +1437,15 @@ impl Joins {
             }
         }
     }
+}
+
+/// Whether a T# is one only the running program knows: its address words come from data or from a
+/// table at a run-time offset, and none of its words from a place the analysis can name (one that
+/// has such a word is a T# of the program's own, of which the analysis lost a part). Constants
+/// among them are those of a T# the program builds, or the upper half of a 128-bit one (R128).
+fn at_run_time(tsharp: &[Prov]) -> bool {
+    let loaded = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..));
+    tsharp[..2].iter().all(loaded) && tsharp.iter().all(|p| loaded(p) || matches!(p, Prov::Const(_)))
 }
 
 fn src_operand(st: &State, ins: &Inst, op: u16) -> Prov {
@@ -2891,8 +2900,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let img = match table {
                 Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, dim: ins.mimg_dim() as u8, runtime: false, open: false, picked: false }),
                 None => {
-                    // (Nothing known of the T#: the same words do not make the same image.)
-                    let dim = if dwords.iter().all(|p| *p == Prov::Unknown) { ins.mimg_dim() as u8 } else { 0 };
+                    // (The same unknown words do not make the same image.)
+                    let dim = if at_run_time(&dwords) { ins.mimg_dim() as u8 } else { 0 };
                     plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim, runtime: false, open: false, picked: false })
                 }
             };
@@ -3155,6 +3164,13 @@ mod tests {
         let plan = own(&[0xf000_0708, 0x0007_1e26, 0xf000_0718, 0x0007_1e26]);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!((plan.absent, plan.resources.iter().filter(|r| r.kind == ResKind::Image).count()), (4, 2));
+        // And one of four such words (R128, bit 15).
+        let plan = own(&[0xf000_8708, 0x0007_1e26]);
+        assert_eq!((plan.errors.len(), plan.absent), (0, 3), "{:?}", plan.errors);
+        // And one of four words out of a table at a run-time offset, with constants for the others:
+        // s_buffer_load_dwordx4 s[28:31], s[4:7], s12 ; image_load v30, [v38], s[28:35] R128
+        let plan = own(&[0xf428_0702, 0x1800_0000, 0xf000_8708, 0x0007_1e26]);
+        assert_eq!((plan.errors.len(), plan.absent), (0, 3), "{:?} {:?}", plan.errors, plan.resources);
         // One known in part, or written, keeps the program refused:
         // s_mov_b32 s28, 0 ; image_load v30, [v38], s[28:35]
         let plan = own(&[0xbe9c_0380, 0xf000_0708, 0x0007_1e26]);
