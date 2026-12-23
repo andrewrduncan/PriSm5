@@ -8020,7 +8020,12 @@ impl Cp {
         match node.op {
             Op::Nop => {}
             Op::State(state) => self.state_node(&state, h, at, p),
-            Op::Unmodelled => self.note(if opcode == op::SET_CONFIG_REG { "SET_CONFIG_REG ignored" } else { "SET_SH_REG_OFFSET ignored" }),
+            Op::Unmodelled => self.note(match opcode {
+                op::SET_CONFIG_REG => "SET_CONFIG_REG ignored",
+                op::PRIME_UTCL2 => "PRIME_UTCL2 ignored (a translation prefetch)",
+                op::ATOMIC_GDS => "ATOMIC_GDS ignored (no global data share)",
+                _ => "SET_SH_REG_OFFSET ignored",
+            }),
             Op::Sync(IrSync::PfpSyncMe) => {}
             // Partial flushes, cache actions and acquires order later work
             // after earlier work: GPU work is already ordered by barriers, so
