@@ -171,7 +171,7 @@ pub fn observe_cs(queue: &str, addr: u64, plan: &Plan, indirect: bool) {
                 ResKind::Image if r.written => 3,
                 ResKind::Image => 2,
                 ResKind::Sampler => 4,
-                ResKind::ImageTable => 5,
+                ResKind::ImageTable | ResKind::RuntimeImage => 5,
                 ResKind::Global => 6,
             };
             kinds[k] += 1;
@@ -243,7 +243,7 @@ fn reach(p: &Pair) -> [u32; 6] {
                 ResKind::Buffer => 0,
                 ResKind::Image => 2,
                 ResKind::Sampler => 3,
-                ResKind::ImageTable => 4,
+                ResKind::ImageTable | ResKind::RuntimeImage => 4,
                 ResKind::Global => 5,
             };
             n[k] += 1;
