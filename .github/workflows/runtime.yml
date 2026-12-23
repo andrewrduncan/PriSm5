@@ -9,10 +9,10 @@
 name: Runtime check
 
 on:
-  # (main and v* tags: inside the release workflow, release.yml, which tests the commit it
-  # builds and publishes nothing unless these pass.)
-  push:
-    branches-ignore: [main]
+  # Not on branch pushes: the checks run on main and v* tags only, inside the release workflow
+  # (release.yml), which tests the commit it builds and publishes nothing unless these pass.
+  # A branch is tested on its author's machine before it is merged; workflow_dispatch runs
+  # these on a branch by hand.
   workflow_dispatch:
   workflow_call:
     inputs:
