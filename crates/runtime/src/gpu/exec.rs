@@ -20996,7 +20996,11 @@ impl Exec {
             let marked = self.fill_in_place(meta, len, super::images::HTILE_EXPANDED);
             if !matches!(marked, Ok(true)) {
                 HTILE_MARKS[4].fetch_add(1, Ordering::Relaxed);
-                super::images::with(|im| im.htile_not_marked(key, (meta, len)));
+                // (Only what the next draw can do better: no buffer over the range, or one of the
+                // title's memory in a home, stays so, and would be tried at every draw.)
+                if !self.recording {
+                    super::images::with(|im| im.htile_not_marked(key, (meta, len)));
+                }
             }
             match marked {
                 Ok(true) => {
@@ -29035,7 +29039,7 @@ fn note_clear_resolve(rendering: bool) {
 fn htile_line() -> String {
     let n = |i: usize| HTILE_MARKS[i].load(Ordering::Relaxed);
     format!(
-        "    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} tries not recorded; {} fills with their word in a user register\n",
+        "    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} not recorded; {} fills with their word in a user register\n",
         n(0),
         n(1),
         n(2),
