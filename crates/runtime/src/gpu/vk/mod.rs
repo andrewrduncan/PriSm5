@@ -634,6 +634,9 @@ fn init_inner() -> Result<(), String> {
             props.device_id,
             if checked { "on: a design they were checked on" } else { "off: not checked on this design, every compute program in the portable translation" }
         );
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver));
+        crate::gpu::compile::BIG_MEASURED.store(driver.driver_id == vk::DriverId::MESA_RADV, std::sync::atomic::Ordering::Relaxed);
         // (The driver's version and pipeline cache id: players' logs are compared by them.)
         let driver_desc = {
             let v = props.driver_version;

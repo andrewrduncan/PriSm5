@@ -193,14 +193,21 @@ pub fn want_back() -> bool {
             return w;
         }
     }
-    let (total, avail) = (ahead::meminfo("MemTotal:"), ahead::meminfo("MemAvailable:"));
-    let (limit, room) = match cgroup_memory() {
-        Some((max, cur)) => (total.min(max), avail.min(max.saturating_sub(cur))),
-        None => (total, avail),
-    };
+    let (limit, room) = memory_room();
     let w = limit < ahead::SMALL_MACHINE || room < ahead::SPARE;
     *l = Some((std::time::Instant::now(), w));
     w
+}
+
+/// The memory this process may have and what is left of it now, bytes: the machine's, or its
+/// cgroup's when that is less.
+#[cfg(target_os = "linux")]
+pub fn memory_room() -> (u64, u64) {
+    let (total, avail) = (ahead::meminfo("MemTotal:"), ahead::meminfo("MemAvailable:"));
+    match cgroup_memory() {
+        Some((max, cur)) => (total.min(max), avail.min(max.saturating_sub(cur))),
+        None => (total, avail),
+    }
 }
 
 /// This process's cgroup v2 memory limit and use, bytes, when it has a limit.
