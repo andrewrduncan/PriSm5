@@ -9538,15 +9538,6 @@ impl Unseen {
         *self = Unseen::default();
     }
 
-    /// Such work is about to be recorded; barriers may still come before it.
-    fn coming(&mut self, why: u8) {
-        if why == 0 {
-            return;
-        }
-        self.why |= why;
-        self.in_batch = true;
-    }
-
     /// Such work was recorded: after every barrier that comes before it.
     /// (0: it was none, nothing changes.)
     fn recorded(&mut self, why: u8) {
@@ -9606,23 +9597,16 @@ mod unseen_tests {
         assert_eq!(place(u), ClampPlace::InPlace);
     }
 
-    /// The work's own barrier, recorded before it, does not order it.
+    /// Work that is unseen itself and reads clamped arguments: what it writes comes after its clamp,
+    /// so only what was recorded before it bars the prologue. (Marked before its clamp was placed,
+    /// it kept its own clamp out.)
     #[test]
-    fn its_own_barrier_comes_before_it() {
+    fn its_own_writes_do_not_bar_its_own_clamp() {
         let mut u = begun();
-        u.coming(unseen::COMPUTED);
-        u.barrier();
-        u.recorded(unseen::DRAW);
-        assert_eq!(place(u), ClampPlace::AfterBarrier);
-    }
-
-    /// Work that is unseen itself, reading clamped arguments: its clamp is in place, no writer
-    /// having come before it.
-    #[test]
-    fn its_own_clamp_needs_no_barrier() {
-        let mut u = begun();
-        u.coming(unseen::COMPUTED);
-        assert_eq!(place(u), ClampPlace::InPlace);
+        for own in [ClampPlace::Prologue, ClampPlace::AfterBarrier] {
+            assert_eq!(place(u), own);
+            u.recorded(unseen::COMPUTED);
+        }
     }
 
     /// More unseen work after the barrier (a draw into a new rendering instance, one more command
@@ -9688,7 +9672,7 @@ mod unseen_tests {
         let mut u = begun();
         u.recorded(unseen::DRAW);
         u.barrier();
-        u.coming(unseen::COMPUTED);
+        u.recorded(unseen::COMPUTED);
         assert_eq!(u.why, unseen::DRAW | unseen::COMPUTED);
         u.batch_begins();
         assert_eq!(u.why, 0);
@@ -9703,7 +9687,6 @@ mod unseen_tests {
         let stores = unseen_kinds(false, false, false, false, true);
         for why in [stores, unseen_draw([0, 0]), unseen_draw([0, stores]), unseen_draw([])] {
             let mut u = begun();
-            u.coming(why);
             u.recorded(why);
             assert_eq!(place(u), ClampPlace::Prologue);
             assert_eq!(place_among(u), ClampPlace::InPlace);
@@ -29037,9 +29020,8 @@ impl Exec {
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
         // images written back.)
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
-        // (Marked again once it is recorded: its own barriers come before it.)
+        // (Marked once it is recorded: its own clamp comes before it, wherever it goes.)
         let why = unseen_by(&p.tr, &bound);
-        self.unseen.coming(why);
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
