@@ -513,6 +513,8 @@ mod clear_tests {
         // Packed anew (generation 6, its guest bytes noted again): the blocks may be the new
         // texture's.
         assert_eq!(pack_verdict(&packed, &new, 6, || 7), None);
+        // The same memory sampled as sRGB: the same texture.
+        assert_eq!(pack_verdict(&packed, &ImageKey { format: hal::Format::BC7_SRGB_BLOCK, ..old }, 5, || 7), None);
         let fresh = Pack { into: None, ..packed };
         assert_eq!(pack_verdict(&fresh, &new, 5, || 7), None);
         assert_eq!(pack_verdict(&fresh, &new, 5, || 9), Some("the CPU wrote there since the GPU packed them"));
@@ -2872,6 +2874,9 @@ struct PackRefusal {
 
 /// Block copies refused (`Images::take_block_copies`), all launch: the first 32 are logged.
 pub static PACK_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Possible block views' guest bytes noted (`Images::mark_pack`), all launch: times, and ns.
+static PACK_MARKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A block view whose blocks were copied into a texture of the same size (`Images::copied`): from
 /// its next store on it can be a view of that texture, once the copy is behind that store.
@@ -5440,13 +5445,25 @@ struct Pack {
 /// if so (`Pack`); `guest_now`:
 /// the sampled hash of the view's guest bytes now, asked only when there is one to compare.
 fn pack_verdict(p: &Pack, k: &ImageKey, view_gen: u64, guest_now: impl FnOnce() -> u64) -> Option<&'static str> {
-    if p.into.is_some_and(|(i, g)| g >= view_gen && i != (k.format, k.width, k.height)) {
+    if p.into.is_some_and(|((f, w, h), g)| g >= view_gen && (unorm_of(f), w, h) != (unorm_of(k.format), k.width, k.height)) {
         return Some("its blocks were made for another texture");
     }
     if p.guest.is_some_and(|g| guest_now() != g) {
         return Some("the CPU wrote there since the GPU packed them");
     }
     None
+}
+
+/// UNORM equivalent of an sRGB format, block-compressed ones too (`storage_format`): an sRGB and a
+/// UNORM key of one memory are one texture's (`pack_verdict`).
+fn unorm_of(f: hal::Format) -> hal::Format {
+    match f {
+        hal::Format::BC1_RGBA_SRGB_BLOCK => hal::Format::BC1_RGBA_UNORM_BLOCK,
+        hal::Format::BC2_SRGB_BLOCK => hal::Format::BC2_UNORM_BLOCK,
+        hal::Format::BC3_SRGB_BLOCK => hal::Format::BC3_UNORM_BLOCK,
+        hal::Format::BC7_SRGB_BLOCK => hal::Format::BC7_UNORM_BLOCK,
+        x => storage_format(x),
+    }
 }
 
 /// Whether storage image `k` (described by `t`) can be a block view (`Images::block_copies`): one
@@ -13056,10 +13073,13 @@ impl Images {
         if p.guest.is_some() && p.frame == frame {
             return;
         }
+        let t0 = std::time::Instant::now();
         let size = guest_size(t).unwrap_or(k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64).max(1);
         p.guest = Some(sampled_hash(k.base, size));
         p.size = size;
         p.frame = frame;
+        PACK_MARKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PACK_MARKS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Why view `src`'s blocks are not texture `k`'s (`Pack`), if they aren't.
@@ -17265,7 +17285,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}; block views' guest bytes noted {} times ({} ms), block copies refused {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[0].load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, PACK_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
         } else {
             gpu
         };
