@@ -6953,8 +6953,11 @@ impl Cp {
         let per_instance = args.count.checked_div(in_cp).unwrap_or(0);
         // (More patches an instance than the domain pass can be told, `tess::ds_first`: the first instance alone is drawn.)
         let instanced = args.instances > 1 && per_instance <= tess::MOST_PER_INSTANCE;
+        let patches = if instanced { per_instance.saturating_mul(args.instances) } else { per_instance };
         let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
             Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
+        } else if tess_too_long(patches, ppt, tess_tgs()) {
+            Some(format!("{patches} patches, {ppt} a threadgroup: more than {TESS_MOST_PASSES} passes"))
         } else if args.gpu.is_some() {
             Some("indirect arguments".into())
         } else if domain == tess::DOMAIN_ISOLINE {
@@ -6983,7 +6986,6 @@ impl Cp {
                 crate::warn!("gpu[{}]: tessellated draw of {} instances: the first alone is drawn ({per_instance} patches an instance, {} at most)", self.name, args.instances, tess::MOST_PER_INSTANCE);
             }
         }
-        let patches = if instanced { per_instance.saturating_mul(args.instances) } else { per_instance };
         if patches == 0 {
             return;
         }
@@ -11015,6 +11017,15 @@ fn tess_ppt() -> u32 {
     *V.get_or_init(|| std::env::var("DS_TESS_PPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// The most passes one tessellated draw is recorded as: its patches come from the title's count
+/// times its instances, and a wild one would record passes for minutes.
+const TESS_MOST_PASSES: u32 = 4096;
+
+/// Whether a draw of so many patches takes more passes than that (it is left out and counted).
+fn tess_too_long(patches: u32, ppt: u32, tgs: u32) -> bool {
+    patches.div_ceil(ppt.max(1)).div_ceil(tgs.max(1)) > TESS_MOST_PASSES
+}
+
 /// Patches a workgroup of the hull pass: the threadgroup's, at most `cap` where it is not 0.
 fn group_patches(hw: u32, cap: u32) -> u32 {
     if cap == 0 { hw } else { hw.min(cap) }
@@ -11059,7 +11070,17 @@ fn tess_fit(front: u64, back: u64, hw: u32, out_cp: u32, slot: u64) -> Option<u3
 
 #[cfg(test)]
 mod tess_group_tests {
-    use super::group_patches;
+    use super::{group_patches, tess_too_long};
+
+    /// A wild count is left out; the largest the passes hold is drawn, one patch a threadgroup too.
+    #[test]
+    fn a_wild_patch_count_is_left_out() {
+        assert!(!tess_too_long(0, 63, 128));
+        assert!(!tess_too_long(10_000, 63, 128));
+        assert!(!tess_too_long(4096 * 128, 1, 128));
+        assert!(tess_too_long(4096 * 128 + 1, 1, 128));
+        assert!(tess_too_long(u32::MAX, 63, 128));
+    }
 
     #[test]
     fn a_workgroup_holds_the_threadgroups_patches_or_fewer() {
