@@ -163,7 +163,7 @@ struct Backing {
     /// left with none is freed (`unback_cold`).
     block_used: Vec<u32>,
     /// Pages of blocks the mirror unbound, taken first (`take_page`).
-    free: Vec<(usize, u64)>,
+    free: FreePages,
     /// Each mirror page bound or being bound: its block and offset.
     page_mem: std::collections::HashMap<u64, (usize, u64)>,
     /// Cold words whose backed bits a sweep cleared, still bound
@@ -177,9 +177,9 @@ struct Backing {
 }
 
 impl Backing {
-    /// The free page at the list's end: its memory, offset and block.
+    /// A free page (`FreePages::take`): its memory, offset and block.
     fn take_free(&mut self) -> Option<(PageMem, u64, usize)> {
-        let (b, off) = self.free.pop()?;
+        let (b, off) = self.free.take(&self.block_used, &self.system)?;
         self.block_used[b] += 1;
         Some((self.mems[b], off, b))
     }
@@ -191,23 +191,54 @@ impl Backing {
         self.mems.push(mem);
         self.block_used.push(0);
         self.system.push(b);
-        self.free.splice(0..0, (0..block() / page).rev().map(|i| (b, i * page)));
+        for i in (0..block() / page).rev() {
+            self.free.give(b, i * page);
+        }
     }
 
     /// Page `off` of block `b`, unbound: free again.
     fn give_page(&mut self, b: usize, off: u64) {
         self.block_used[b] -= 1;
-        free_page(&mut self.free, &self.system, b, off);
+        self.free.give(b, off);
     }
 }
 
-/// Puts a page on the free list, whose end is taken first (`take_page`): the pages of blocks in
-/// system memory at its start, so that video memory is used first and those blocks run empty.
-fn free_page(free: &mut Vec<(usize, u64)>, system: &[usize], b: usize, off: u64) {
-    if system.contains(&b) {
-        free.insert(0, (b, off));
-    } else {
-        free.push((b, off));
+/// The free pages of the mirror's blocks, by block (none empty). The next page comes from the
+/// block with the most pages bound, so that blocks with few run empty and go back to the driver
+/// (`unback_cold`): taken in the order they were freed, they kept nearly every block in use, 3.3
+/// of the mirror's 5.1 GB empty in Astro Bot's Sky Garden, 2026-12-23.
+#[derive(Default)]
+struct FreePages(std::collections::BTreeMap<usize, Vec<u64>>);
+
+impl FreePages {
+    fn give(&mut self, b: usize, off: u64) {
+        self.0.entry(b).or_default().push(off);
+    }
+
+    /// The next page: of blocks in system memory only once video memory has none, then of the
+    /// block with the most pages bound (`used`), the older of two alike.
+    fn take(&mut self, used: &[u32], system: &[usize]) -> Option<(usize, u64)> {
+        let b = *self.0.keys().max_by_key(|&&b| (!system.contains(&b), used[b], std::cmp::Reverse(b)))?;
+        let pages = self.0.get_mut(&b)?;
+        let off = pages.pop()?;
+        if pages.is_empty() {
+            self.0.remove(&b);
+        }
+        Some((b, off))
+    }
+
+    /// Whether a block in video memory has a free page.
+    fn any_local(&self, system: &[usize]) -> bool {
+        self.0.keys().any(|b| !system.contains(b))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Block `b` is freed: its pages are gone.
+    fn forget(&mut self, b: usize) {
+        self.0.remove(&b);
     }
 }
 
@@ -346,9 +377,8 @@ type PageMem = vk::DeviceMemory;
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
 fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
-    // (Free pages of blocks in system memory, at the list's start, only once video memory has
-    // none: below.)
-    if !marks && g.free.last().is_some_and(|f| !g.system.contains(&f.0)) {
+    // (Free pages of blocks in system memory only once video memory has none: below.)
+    if !marks && g.free.any_local(&g.system) {
         if let Some(p) = g.take_free() {
             return Ok(p);
         }
@@ -643,7 +673,7 @@ fn make_mirror() -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, size, None);
     Ok(Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
@@ -659,7 +689,7 @@ fn make_mirror() -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
@@ -1280,7 +1310,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             // the maps' blocks stay bound).
             for b in 0..g.mems.len() {
                 if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != PageMem::default() {
-                    g.free.retain(|&(fb, _)| fb != b);
+                    g.free.forget(b);
                     free_block_now(g.mems[b]);
                     if let Some(i) = g.system.iter().position(|&x| x == b) {
                         g.system.swap_remove(i);
@@ -3262,15 +3292,37 @@ mod tests {
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
 
     /// Pages of the mirror's blocks in system memory are taken after every free page in video
-    /// memory, whatever the order they were freed in.
+    /// memory, whatever the order they were freed in and however full those blocks are.
     #[test]
     fn system_memory_pages_are_taken_last() {
-        let mut free = Vec::new();
+        let mut free = FreePages::default();
         for (b, off) in [(0, 0), (2, 0), (1, 64), (2, 64), (0, 64)] {
-            free_page(&mut free, &[2], b, off);
+            free.give(b, off);
         }
-        let taken: Vec<usize> = std::iter::from_fn(|| free.pop()).map(|(b, _)| b).collect();
-        assert_eq!(taken, [0, 1, 0, 2, 2]);
+        assert!(free.any_local(&[2]));
+        let taken: Vec<usize> = std::iter::from_fn(|| free.take(&[1, 1, 9], &[2])).map(|(b, _)| b).collect();
+        assert_eq!(taken, [0, 0, 1, 2, 2]);
+        assert!(free.is_empty());
+    }
+
+    /// The fullest block's pages go first, so that a block with one page bound is left alone and
+    /// runs empty; a freed block's pages are never handed out.
+    #[test]
+    fn free_pages_come_from_the_fullest_block() {
+        let mut free = FreePages::default();
+        let mut used = [3u32, 1, 7];
+        for (b, off) in [(2, 0), (0, 0), (0, 64), (1, 0), (1, 64)] {
+            free.give(b, off);
+        }
+        let mut taken = Vec::new();
+        for _ in 0..3 {
+            let (b, _) = free.take(&used, &[]).unwrap();
+            used[b] += 1;
+            taken.push(b);
+        }
+        assert_eq!(taken, [2, 0, 0]);
+        free.forget(1);
+        assert_eq!(free.take(&used, &[]), None);
     }
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
