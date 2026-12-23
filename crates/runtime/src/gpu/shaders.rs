@@ -7772,21 +7772,37 @@ static LOAD_REUSE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 
 /// The ranges a preparation read, by address, with the position of their first word in
 /// `Reader::words` (`Reader::reads` is in reading order, adjacent reads merged).
+/// (The vector is this thread's, kept between preparations: no allocation per preparation.)
 struct ReadIndex(Vec<(u64, u64, usize)>, bool);
+
+thread_local! {
+    static READ_INDEX: std::cell::Cell<Vec<(u64, u64, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl Drop for ReadIndex {
+    fn drop(&mut self) {
+        if self.1 {
+            let mut v = std::mem::take(&mut self.0);
+            v.clear();
+            READ_INDEX.with(|c| c.set(v));
+        }
+    }
+}
 
 impl ReadIndex {
     fn new(rd: &Reader, on: bool) -> ReadIndex {
         if !on {
             return ReadIndex(Vec::new(), false);
         }
-        let mut v = Vec::with_capacity(rd.reads.len());
+        let mut v = READ_INDEX.with(|c| c.take());
+        v.clear();
         let mut w = 0usize;
         for &(a, n) in &rd.reads {
             v.push((a, n, w));
             w += (n / 4) as usize;
         }
         // (A range read twice keeps its first words: either has the same.)
-        v.sort_by_key(|e| e.0);
+        v.sort_unstable_by_key(|e| (e.0, e.2));
         ReadIndex(v, true)
     }
 
