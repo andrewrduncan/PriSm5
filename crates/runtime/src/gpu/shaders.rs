@@ -8879,7 +8879,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         return (linked, key);
     }
     let plan = plan_of(spec.stage, addr, &linked, key, spec.user_sgprs, spec.user_base);
-    if let Some(n) = calls_guard(&plan) {
+    // (Only where unlinked it passes the same rule: one refused either way stays as it was,
+    // refused linked. GT7's 28 table-call programs read a run-time texture of their own.)
+    let alone = || plan_of(spec.stage, addr, &insts, code_hash, spec.user_sgprs, spec.user_base);
+    if let Some(n) = calls_guard(&plan).filter(|_| calls_guard(&alone()).is_none()) {
         static NAMED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         if NAMED.lock().get_or_insert_with(Default::default).insert(addr) {
             UNLINKED_FOR_TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
