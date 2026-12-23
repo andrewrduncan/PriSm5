@@ -923,6 +923,8 @@ static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Per executor, SPAN_GEN when its oldest batch not yet submitted began
 /// (u64::MAX: none). Imports are looked up only while a batch records, so a
 /// batch that began after an import was dropped cannot use it.
+// (Lock order: `zk`'s warm-up takes its WARM lock, then this one (`zk_view`). Nothing may hold
+// this one and call into `zk`.)
 static EXEC_GENS: Mutex<Vec<std::sync::Arc<AtomicU64>>> = Mutex::new(Vec::new());
 /// The executors' names in EXEC_GENS's order (`backlog_watch`).
 static EXEC_GEN_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
