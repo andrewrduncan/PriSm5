@@ -21009,6 +21009,31 @@ impl Exec {
         }
     }
 
+    /// Marks the HTILE of depth target `key` "expanded" once after each clear applied to its
+    /// image, before a draw to it: the hardware rewrites a tile's HTILE as it draws there, images
+    /// here hold their depth themselves. Titles rewrite HTILE after a pass (Madden 27's cs
+    /// 0x81602ff00 on its scene's depth); with the clear's code left in it, that write read as a
+    /// second clear and the scene drawn before it was lost (only sky and fog, 2026-12-23).
+    pub(crate) fn expand_htile(&mut self, key: super::images::ImageKey) {
+        for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
+            // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
+            self.barrier_wanted = true;
+            match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
+                Ok(true) => {
+                    self.note_write(meta, len);
+                    self.barrier_wanted = true;
+                }
+                Ok(false) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::warn!("images: HTILE {meta:#x}+{len:#x} not marked expanded: no fill in place (recording {})", self.recording);
+                    }
+                }
+                Err(e) => self.report(format!("images: HTILE {meta:#x} not marked expanded: {e}")),
+            }
+        }
+    }
+
     fn fill_in_place(&mut self, base: u64, len: u64, v: u32) -> Result<bool, String> {
         self.fill_in_place_parts(base, len, v, None)
     }
@@ -21547,7 +21572,14 @@ impl Exec {
             }
         }
         for (c, run) in runs {
+            // (A fill of other data over a colour image's old metadata, its memory another's now,
+            // is no clear code, as in a block read below: Madden 27 fills a depth plane with 1.0.)
+            let other = |v: u32| !super::images::is_depth(c.key.format) && super::images::uniform_word(&[v]).is_none();
             let v = match c.known {
+                Some(v) if other(v) => match c.kept {
+                    Some(before) => before,
+                    None => continue,
+                },
                 Some(v) => {
                     FAST_CLEARS_KNOWN.fetch_add(1, Ordering::Relaxed);
                     // (Every layer of a layered run: its own block's first dword.)
@@ -21670,6 +21702,7 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
+                super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
