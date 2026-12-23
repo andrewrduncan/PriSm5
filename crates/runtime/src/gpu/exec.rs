@@ -26759,6 +26759,8 @@ impl Exec {
 
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
     pub fn dispatch(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
+        // (Until it is recorded or appended below: every exit before that leaves it out.)
+        self.dispatch_refused = true;
         // `DS_SKIP_CS=<hex program address>,...` (diagnosis): those programs' dispatches are
         // dropped (what reads their output then sees what was there before).
         static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
@@ -26810,7 +26812,6 @@ impl Exec {
     }
 
     fn dispatch_in(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
-        self.dispatch_refused = false;
         // (No buffer-delta draw after a dispatch.)
         self.delta.at = None;
         self.pair_ring_n = 0;
@@ -26824,6 +26825,7 @@ impl Exec {
         }
         let t_prog = prog_census().then(std::time::Instant::now);
         if matches!(super::tune::gpu_chains(), 1 | 2) && shaders::tess_pass() == 0 && self.gpu_append(cp, groups, initiator) {
+            self.dispatch_refused = false;
             if let Some(t) = t_prog {
                 prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
             }
