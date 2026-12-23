@@ -392,7 +392,10 @@ impl Exec {
         // DB_DEPTH_CONTROL: stencil on, depth test on, depth write; DB_RENDER_CONTROL: clears.
         let (dctl, render) = (draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000));
         let depth = dctl & 6 == 6 || render & 1 != 0;
-        let stencil = dctl & 1 != 0 || render & 2 != 0;
+        // (The stencil test writes with a write mask in DB_STENCILREFMASK of either face and an
+        // operation other than keep in DB_STENCIL_CONTROL, as in `draw`.)
+        let masks = draw::ctx_reg(cp, 0x28430) | draw::ctx_reg(cp, 0x28434);
+        let stencil = dctl & 1 != 0 && masks & 0x00FF_0000 != 0 && draw::ctx_reg(cp, 0x2842C) & 0xFF_FFFF != 0 || render & 2 != 0;
         let aspects = if depth { DEPTH } else { 0 } | if stencil { STENCIL } else { 0 };
         if let Some(s) = draw::depth_surface(cp).filter(|_| aspects != 0) {
             let aspects = if s.format == hal::Format::D32_SFLOAT_S8_UINT { aspects } else { aspects & DEPTH };
