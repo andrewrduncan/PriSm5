@@ -332,13 +332,17 @@ fn step(st: &mut State, ins: &Inst) {
 }
 
 /// Per resource of `plan` that is a pointer only read: the reach of each of its loads, when every
-/// one of them has a bound. `user_sgprs`: the user SGPRs the program starts with; `vertex`: a
-/// vertex program, whose v5 and v8 hold the vertex and instance index (`translate`'s inputs).
-pub fn bounds(code: &[Inst], plan: &Plan, user_sgprs: u32, vertex: bool) -> HashMap<usize, Vec<PtrBound>> {
+/// one of them has a bound. User-data word `k` (of `user_sgprs`) starts in SGPR `user_base + k`
+/// (as `analysis::analyze`: 8 in merged and NGG stages); `vertex`: a vertex program, whose v5 and
+/// v8 hold the vertex and instance index (`translate`'s inputs).
+pub fn bounds(code: &[Inst], plan: &Plan, user_sgprs: u32, user_base: u32, vertex: bool) -> HashMap<usize, Vec<PtrBound>> {
     let mut entry = vec![Val::Top; REGS];
-    for k in 0..user_sgprs.min(VCC as u32) {
-        let u = Lin { user: Some((k as u8, 1)), ..Lin::default() };
-        entry[k as usize] = Val::B(u, u);
+    for k in 0..user_sgprs {
+        let r = (user_base + k) as usize;
+        if r < VCC {
+            let u = Lin { user: Some((k as u8, 1)), ..Lin::default() };
+            entry[r] = Val::B(u, u);
+        }
     }
     if vertex {
         let v = Lin { vertex: 1, ..Lin::default() };
@@ -421,7 +425,7 @@ mod tests {
         let code = crate::decode_program(&a.words()).unwrap();
         let plan = crate::analysis::analyze(&code, user as u16, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-        bounds(&code, &plan, user, true)
+        bounds(&code, &plan, user, 0, true)
     }
 
     /// A vertex's 48-byte record and an instance's 16-byte one, 8 bytes in: the reach per draw.

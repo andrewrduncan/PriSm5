@@ -2614,10 +2614,20 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
+        // (The draw's vertex and instance indices, for pointers bound by their arithmetic; not
+        // when the GPU gives the counts or the start instance comes in through a user word.)
+        set_draw_span((args.gpu.is_none() && args.base_inst.is_none()).then(|| DrawSpan {
+            count: args.count,
+            instances: args.instances,
+            first_instance: args.first_instance,
+            base_vertex: args.base_vertex.unwrap_or_else(|| indx_offset(cp)),
+            index: args.index,
+        }));
         let outer = self.open_gen.work_begins();
         let r = self.draw_inner(cp, &args, false);
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         set_snap_verts(None);
+        set_draw_span(None);
         self.ui_sub = None;
         self.ui_job = None;
         self.up_plan = None;

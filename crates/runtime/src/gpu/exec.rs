@@ -9357,6 +9357,153 @@ fn note_large_binding(queue: &str, p: &Prepared, i: usize, base: u64, size: u64,
     crate::info!("gpu[{queue}]: large binding: {:?} shader {:#x} (code {:#x}) resource {i} {base:#x}+{size:#x} ({what}; {}), written {}, readable run {map}", p.stage, p.addr, p.code_hash, if sized_by { "sized by its descriptor" } else { "to its mapping's end" }, p.tr.plan.resources[i].written);
 }
 
+/// `DS_PTR_BOUND`: vertex programs' pointers read at computed offsets bound by their own address
+/// arithmetic (`rdna::ptrbound`): 1 bound, 2 check (worked out, counted and logged, not applied),
+/// 0 off. Off by default until its pair is measured; then on for every game and the switch goes.
+fn ptr_bound_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_PTR_BOUND").ok().and_then(|v| v.trim().parse::<u8>().ok()).filter(|&m| m <= 2).unwrap_or(0))
+}
+
+/// Per translation: its pointers' load reaches (`rdna::ptrbound::bounds`), worked out once.
+type PtrBounds = std::sync::Arc<rdna::HashMap<usize, Vec<rdna::ptrbound::PtrBound>>>;
+static PTR_BOUNDS: Mutex<Option<HashMap<u64, PtrBounds>>> = Mutex::new(None);
+
+/// [bound, bytes before, bytes after, no bound in the program, no range of the draw, refused for
+/// this draw (a step may wrap, or user data missing)].
+static PTR_BOUND_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The draw being recorded, for the vertex and instance indices its pointers' bounds need
+/// (`exec/draw.rs` sets it around the draw; None: not a draw, or its arguments are the GPU's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DrawSpan {
+    pub count: u32,
+    pub instances: u32,
+    pub first_instance: u32,
+    pub base_vertex: i32,
+    pub index: Option<(u64, u32)>,
+}
+
+thread_local! {
+    /// The draw and, once worked out, its largest vertex and instance index.
+    static DRAW_SPAN: std::cell::Cell<Option<(DrawSpan, Option<Option<(u64, u64)>>)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn set_draw_span(s: Option<DrawSpan>) {
+    DRAW_SPAN.with(|c| c.set(s.map(|s| (s, None))));
+}
+
+/// The largest vertex index (as the vertex stage's v5 holds it) and instance index of the draw
+/// being recorded; None when not known exactly: no draw, no vertices, a negative vertex offset, or
+/// indices the GPU writes, too many or ending in the restart value (which may or may not count).
+fn draw_max() -> Option<(u64, u64)> {
+    DRAW_SPAN.with(|c| {
+        let (s, memo) = c.get()?;
+        if let Some(m) = memo {
+            return m;
+        }
+        let m = span_max(&s);
+        c.set(Some((s, Some(m))));
+        m
+    })
+}
+
+fn span_max(s: &DrawSpan) -> Option<(u64, u64)> {
+    if s.count == 0 || s.instances == 0 || s.base_vertex < 0 {
+        return None;
+    }
+    let inst = s.first_instance as u64 + s.instances as u64 - 1;
+    let most = match s.index {
+        None => s.count as u64 - 1,
+        Some((a, sz)) => {
+            let len = s.count as u64 * sz as u64;
+            if !matches!(sz, 2 | 4) || s.count > 1 << 22 || !super::fe2::on() || super::fe2::any_gpu_written(a, len) || pending_writes(a, len).is_some() || !super::cp::valid(a, len) || !crate::mem::host_readable(a, len) {
+                return None;
+            }
+            // (Guest memory is the host's at the same address; read after the checks above.)
+            let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) };
+            let m = match sz {
+                2 => bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).max()?,
+                _ => bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).max()?,
+            };
+            if m == if sz == 2 { 0xFFFF } else { u32::MAX } {
+                return None;
+            }
+            m as u64
+        }
+    };
+    Some((s.base_vertex as u64 + most, inst))
+}
+
+/// The bytes from `base` that pointer resource `i` of vertex program `p` reads in the draw being
+/// recorded, when its loads have exact bounds and the draw's indices are known; counted. Under
+/// `DS_PTR_BOUND=2` logged once per program and resource beside what is bound.
+fn ptr_reach(p: &Prepared, found: &super::shaders::Found, i: usize, base: u64, size: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = found.tr.key;
+    let all = {
+        let g = PTR_BOUNDS.lock();
+        g.as_ref().and_then(|m| m.get(&key).cloned())
+    };
+    let all = all.unwrap_or_else(|| {
+        let b: PtrBounds = std::sync::Arc::new(rdna::ptrbound::bounds(&found.insts.0, &found.tr.plan, p.user.words().len() as u32, 8, true));
+        PTR_BOUNDS.lock().get_or_insert_with(HashMap::new).insert(key, b.clone());
+        b
+    });
+    let Some(loads) = all.get(&i) else {
+        PTR_BOUND_STATS[3].fetch_add(1, Relaxed);
+        return None;
+    };
+    let Some((v, inst)) = draw_max() else {
+        PTR_BOUND_STATS[4].fetch_add(1, Relaxed);
+        return None;
+    };
+    let Some(n) = rdna::ptrbound::reach(loads, v, inst, p.user.words()) else {
+        PTR_BOUND_STATS[5].fetch_add(1, Relaxed);
+        return None;
+    };
+    let n = n.min(size);
+    PTR_BOUND_STATS[0].fetch_add(1, Relaxed);
+    PTR_BOUND_STATS[1].fetch_add(size, Relaxed);
+    PTR_BOUND_STATS[2].fetch_add(n, Relaxed);
+    if ptr_bound_mode() == 2 {
+        static SEEN: Mutex<Option<HashSet<(u64, usize)>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(HashSet::new).insert((p.addr, i)) {
+            crate::info!("pointer bound: vs {:#x} (code {:#x}) resource {i} {base:#x}: {n:#x} of {size:#x} bytes for the draw's vertex {v} and instance {inst} ({} loads: {loads:?})", p.addr, p.code_hash, loads.len());
+        }
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+#[test]
+fn a_draws_last_vertex_and_instance_are_known_without_indices_only_from_a_whole_offset() {
+    let d = DrawSpan { count: 36, instances: 4, first_instance: 2, base_vertex: 100, index: None };
+    assert_eq!(span_max(&d), Some((135, 5)));
+    assert_eq!(span_max(&DrawSpan { base_vertex: -1, ..d }), None);
+    assert_eq!(span_max(&DrawSpan { count: 0, ..d }), None);
+    assert_eq!(span_max(&DrawSpan { instances: 0, ..d }), None);
+}
+
+/// For the status (`DS_PTR_BOUND` on).
+fn ptr_bound_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ptr_bound_mode() == 0 {
+        return String::new();
+    }
+    let s: Vec<u64> = PTR_BOUND_STATS.iter().map(|a| a.load(Relaxed)).collect();
+    format!(
+        "    vertex programs' pointers bound by their address arithmetic ({}): {} bindings, {} MiB to {} MiB; not bound: no exact bound in the program {}, the draw's indices not known {}, refused for the draw {}\n",
+        if ptr_bound_mode() == 1 { "applied" } else { "check only" },
+        s[0],
+        s[1] >> 20,
+        s[2] >> 20,
+        s[3],
+        s[4],
+        s[5]
+    )
+}
+
 /// What the binding memos' sampled views hold for (`images::view_hit`):
 /// the image cache's lookups, the write tracker's generation, the frame.
 fn bind_gens() -> [u64; 3] {
@@ -25368,6 +25515,16 @@ impl Exec {
                                 None => en::unb_count(en::UNB_LEFT, 1),
                             }
                         }
+                        // A vertex program's pointer read at computed offsets: as far as its own
+                        // address arithmetic reaches for this draw (`rdna::ptrbound`), not to the
+                        // mapping's end (Astro Bot: 97 such programs, 256 MiB placed each).
+                        if !sized_by && size > 0 && p.stage == rdna::translate::Stage::Vertex && matches!(res_i, Resolved::Global(..)) && ptr_bound_mode() != 0 {
+                            if let Some(n) = ptr_reach(p, &found, i, base, size) {
+                                if ptr_bound_mode() == 1 {
+                                    size = n;
+                                }
+                            }
+                        }
                         if size >= 16 << 20 && trace_large() {
                             note_large_binding(&self.name, p, i, base, size, sized_by);
                         }
@@ -28749,7 +28906,7 @@ pub fn pool_chain_line() -> String {
 }
 
 pub fn status() -> String {
-    format!(
+    ptr_bound_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

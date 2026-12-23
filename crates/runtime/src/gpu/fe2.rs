@@ -1173,6 +1173,22 @@ const QUIET_FLIPS: u64 = 300;
 /// Per caller: [takes, ns, quiet takes, their ns] (`quiet_census_on`).
 static QUIET_TAKES: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
 
+/// Whether any page of [a, a+len) is marked GPU-written (a written binding placed over it, this
+/// batch's included): its bytes in guest memory may not be the GPU's.
+pub fn any_gpu_written(a: u64, len: u64) -> bool {
+    let mut x = a & !(PAGE - 1);
+    while x < a + len {
+        if let Some(c) = chunk(x, false) {
+            let i = idx(x);
+            if c.gpu[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 {
+                return true;
+            }
+        }
+        x += PAGE;
+    }
+    false
+}
+
 /// Whether every page of [a, b) is GPU-written and quiet (`QUIET_FLIPS`).
 fn quiet_range(a: u64, b: u64, frame: u64) -> bool {
     let mut x = a;
