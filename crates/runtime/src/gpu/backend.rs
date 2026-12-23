@@ -188,6 +188,8 @@ impl Backend for VulkanBackend {
         super::homes::cpu_written(range.start, range.size);
         super::resident::host_write_end(range.start, range.size);
         super::fe2::host_write_end(range.start, range.size);
+        // (The runtime's own stores into guest memory: zero-known pages under them stored again.)
+        super::zk::cpu_dirty_range(range.start, range.size);
     }
 
     fn remapped(&self, range: GuestRange, kind: RemapKind) {

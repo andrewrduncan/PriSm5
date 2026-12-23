@@ -16,8 +16,9 @@
 //! homes' write-backs (`clear`). CPU writes and mapping changes: the pages any write-watch take
 //! finds written (`cpu_written`), the pages whose mapping changed (`cpu_dirty_range`) and a
 //! query of the fill's pages when it is recorded have their bits cleared before the store
-//! (`record_store`). The bits are set only for fills of the render-target pool's memory
-//! (`eligible`), so the clears are recorded only where a bit may be set (`TRACKED`).
+//! (`record_store`); the runtime's own host writes mark their pages the same way
+//! (`cpu_dirty_range`). The bits are set only for fills `eligible` accepts, and the clears are
+//! recorded only where a bit may be set (`TRACKED`).
 //!
 //! `tune zk` (`DS_ZK`, default 1): 0 stores every fill whole as before. `DS_ZK_AUDIT=1`
 //! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
@@ -121,47 +122,53 @@ pub fn address() -> u64 {
     get().map_or(0, |z| z.bits_addr)
 }
 
-/// The render-target pool's engine allocator (`crate::engine`), looked up once it is known.
-fn rt_owner() -> Option<u8> {
-    static ID: AtomicU64 = AtomicU64::new(u64::MAX);
-    match ID.load(Ordering::Relaxed) {
-        u64::MAX => {
-            let id = crate::engine::allocators().into_iter().find(|a| a.name == "RTSharedAllocator")?.id;
-            ID.store(id as u64, Ordering::Relaxed);
-            Some(id)
-        }
-        v => Some(v as u8),
-    }
-}
+/// Smallest zero fill whose guest stores are checked page by page (smaller ones are stored
+/// whole: the store kernel and its barriers would cost more than the bytes).
+pub const MIN_FILL: u64 = 256 << 10;
 
-/// A zero fill of [base, base + len) whose guest stores may be left out where known zero: front
-/// end 2's span, the render-target pool's memory (every MiB), at most 1 GiB.
+/// A zero fill of [base, base + len) whose guest stores may be left out where known zero: inside
+/// front end 2's span, from `MIN_FILL` to 1 GiB, front end 2 on, and every MiB of it seen in such
+/// a fill in an earlier flip (`seen_ready`; this call marks the MiBs it sees first).
 pub fn eligible(base: u64, len: u64) -> bool {
-    if len == 0 || len > 1 << 30 || base < MIRROR_BASE || base + len > MIRROR_END || !super::fe2::on() {
-        return false;
-    }
-    let Some(rt) = rt_owner() else { return false };
-    let mut m = base >> 20;
-    while m <= (base + len - 1) >> 20 {
-        if crate::engine::owner(m << 20) != rt {
-            return false;
-        }
-        m += 1;
-    }
-    true
+    eligible_by(base, len, super::fe2::on()) && seen_ready(&SEEN, base, len, super::FRAMES.load(Ordering::Relaxed))
 }
 
-/// Whether any MiB of [lo, hi) is the render-target pool's (where zero stores set bits).
-fn rt_touched(lo: u64, hi: u64) -> bool {
-    let Some(rt) = rt_owner() else { return false };
-    let mut m = lo >> 20;
-    while m <= (hi - 1) >> 20 {
-        if crate::engine::owner(m << 20) == rt {
-            return true;
+/// `eligible`'s size and span test, front end 2's state given. Any memory qualifies, not only
+/// one title's render-target pool (until 2026-12-23 an engine allocator lookup that only Demon's
+/// Souls answers kept every other game out): every writer of guest memory clears the bits it
+/// stores over (module comment), the runtime's own host writes included (`backend::host_wrote`).
+fn eligible_by(base: u64, len: u64, fe2_on: bool) -> bool {
+    fe2_on && (MIN_FILL..=1 << 30).contains(&len) && base >= MIRROR_BASE && base.checked_add(len).is_some_and(|e| e <= MIRROR_END)
+}
+
+const MIBS: usize = ((MIRROR_END - MIRROR_BASE) >> 20) as usize;
+
+/// Per MiB of the span: 0, never in an eligible-sized zero fill; else the flip it was first seen
+/// in, plus one. Writers clear bits wherever a MiB was seen (`clear_if`), tracked or not.
+static SEEN: [std::sync::atomic::AtomicU32; MIBS] = [const { std::sync::atomic::AtomicU32::new(0) }; MIBS];
+
+/// Whether every MiB of [base, base + len) was seen in an earlier flip than `flip`; MiBs not seen
+/// yet are marked now. (Why a flip: from a MiB's marking on, every writer recorded over it clears
+/// its bits; one recorded on another thread before the marking may still run after a zero store
+/// of the same flip, but not after one recorded a flip later. The first fill of a MiB is stored
+/// whole.)
+fn seen_ready(seen: &[std::sync::atomic::AtomicU32], base: u64, len: u64, flip: u64) -> bool {
+    let (m0, m1) = (((base - MIRROR_BASE) >> 20) as usize, ((base + len - 1 - MIRROR_BASE) >> 20) as usize + 1);
+    let now = (flip as u32).saturating_add(1);
+    let mut ready = true;
+    for m in &seen[m0..m1.min(seen.len())] {
+        match m.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => ready = false,
+            Err(at) => ready &= at < now,
         }
-        m += 1;
     }
-    false
+    ready
+}
+
+/// Whether any MiB of [lo, hi) was seen in an eligible-sized zero fill (`SEEN`).
+fn seen_touched(lo: u64, hi: u64) -> bool {
+    let (m0, m1) = (((lo - MIRROR_BASE) >> 20) as usize, ((hi - 1 - MIRROR_BASE) >> 20) as usize + 1);
+    SEEN[m0..m1.min(MIBS)].iter().any(|m| m.load(Ordering::Relaxed) != 0)
 }
 
 fn page_of(a: u64) -> u64 {
@@ -202,9 +209,9 @@ fn clear_if(cmd: Option<hal::CmdBuffer>, base: u64, len: u64) -> bool {
     }
     let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
     let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
-    // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
-    // zero store of a word, before it marked the word tracked, still clears in GPU order.)
-    if !tracked(p0 / 32, p1.div_ceil(32)) && !rt_touched(lo, hi) {
+    // (Tracked words, and every MiB an eligible fill was seen in: a writer recorded beside the
+    // first zero store of a word, before it marked the word tracked, still clears in GPU order.)
+    if !tracked(p0 / 32, p1.div_ceil(32)) && !seen_touched(lo, hi) {
         return false;
     }
     if let Some(cmd) = cmd {
@@ -351,4 +358,34 @@ pub fn status_line() -> String {
         s[3],
         s[5]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_zero_fill_qualifies_by_size_and_span_alone() {
+        assert!(eligible_by(MIRROR_BASE, MIN_FILL, true));
+        assert!(eligible_by(MIRROR_END - (8 << 20), 8 << 20, true));
+        assert!(!eligible_by(MIRROR_BASE, MIN_FILL, false), "front end 2 off");
+        assert!(!eligible_by(MIRROR_BASE, MIN_FILL - 4, true), "too small");
+        assert!(!eligible_by(MIRROR_BASE, (1 << 30) + 4, true), "too large");
+        assert!(!eligible_by(MIRROR_BASE - 4096, MIN_FILL, true), "starts before the span");
+        assert!(!eligible_by(MIRROR_END - 4096, MIN_FILL, true), "ends after the span");
+        assert!(!eligible_by(u64::MAX - 4096, MIN_FILL, true), "wraps");
+    }
+
+    #[test]
+    fn a_mib_is_ready_from_the_flip_after_it_was_first_seen() {
+        let seen: Vec<AtomicU32> = (0..8).map(|_| AtomicU32::new(0)).collect();
+        let base = MIRROR_BASE + (2 << 20);
+        assert!(!seen_ready(&seen, base, 2 << 20, 10), "first sight: stored whole");
+        assert!(!seen_ready(&seen, base, 2 << 20, 10), "same flip: a writer recorded before the marking may still follow");
+        assert!(seen_ready(&seen, base, 2 << 20, 11));
+        assert!(!seen_ready(&seen, base, 3 << 20, 11), "one MiB new");
+        assert!(seen_ready(&seen, base, 3 << 20, 12));
+        assert_eq!(seen.iter().filter(|m| m.load(Ordering::Relaxed) != 0).count(), 3);
+    }
 }

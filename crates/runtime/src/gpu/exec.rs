@@ -21507,11 +21507,11 @@ impl Exec {
             self.barrier_wanted = false;
             self.dispatched = false;
         }
-        // (Zero fills of the render-target pool's memory: pages guest memory holds as zeros
-        // already left out, `zk`; any other store clears the pages' bits. Only on the main
-        // queue: the bits it sets and the clears recorded on both queues then meet in the
-        // title's own order, which the compute queue's batches keep with the main queue's.)
-        let zk = v == 0 && super::zk::on() && !self.batch_c && super::zk::eligible(base, len);
+        // (Large zero fills: pages guest memory holds as zeros already left out, `zk`; any
+        // other store clears the pages' bits. Only on the main queue's own recorder: the bits it
+        // sets and the clears recorded on both queues then meet in the title's own order, which
+        // the compute queue's batches keep with the main queue's.)
+        let zk = v == 0 && super::zk::on() && !self.batch_c && !self.par_worker && super::zk::eligible(base, len);
         let dst0 = if zk { hal::buffer_address(buffer) } else { 0 };
         let mut zk_pipe = None;
         let mut store = |x: u64, e: u64| {
@@ -21542,8 +21542,12 @@ impl Exec {
         } else if v == 0 && len >= FILL_SKIP_MIN {
             super::zk::note_plain();
         }
+        // (Counted before `seg_stamps`' barrier ends the guest part's segment, so the report files
+        // that segment as a buffer fill, not as barriers only.)
+        self.ops[OP_FILLS] += 1;
+        self.ops[OP_FILL_BYTES] += len;
         // (`DS_PROFILE_GPU_STAMPS=seg`: the guest and the mirror parts timed apart, as
-        // barrier-only segments by their sites.)
+        // segments by their sites.)
         if seg_stamps() {
             self.barrier();
         }
@@ -21563,8 +21567,6 @@ impl Exec {
             e[0] += 1;
             e[1] = v as u64;
         }
-        self.ops[OP_FILLS] += 1;
-        self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
         if !lazy_barriers() {
             self.barrier();
