@@ -2294,6 +2294,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     };
                     st.set(d, v);
                 }
+                // (A jump through a pair writes no SGPR: its destination field is unused, 0 in
+                // compiled code, and taking it as written lost s[0:1] at every return.)
+                "s_setpc_b64" | "s_rfe_b64" => {}
                 _ => {
                     st.set(d, Prov::Unknown);
                     if writes_pair(name) {

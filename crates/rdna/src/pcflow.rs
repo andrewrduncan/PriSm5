@@ -41,6 +41,9 @@ pub struct PcFlow {
     pub after_jumps: Vec<u32>,
     /// `s_setpc_b64` pcs whose target `s_getpc_b64` plus a constant gives.
     pub static_jumps: Vec<(u32, u32)>,
+    /// Returns: `s_setpc_b64` pcs in a linked callee through the pair its calls left the
+    /// return address in, which nothing in the callee writes, and the points after those calls.
+    pub returns_to: Vec<(u32, Vec<u32>)>,
 }
 
 impl PcFlow {
@@ -79,6 +82,28 @@ impl PcFlow {
                 }
             }
         }
+        // (A callee's code runs from its first instruction to the next callee's; one that keeps
+        // the pair its calls wrote returns through it to those calls only, rather than to
+        // every point a computed jump could reach, whose states would mix with its own.)
+        let bounds: Vec<usize> = code.iter().enumerate().filter(|(_, i)| f.regions.contains(&i.pc)).map(|(k, _)| k).chain([code.len()]).collect();
+        for w in bounds.windows(2) {
+            let body = &code[w[0]..w[1]];
+            for ins in body.iter().filter(|i| i.name() == Some("s_setpc_b64") && i.enc == Enc::Sop1) {
+                let pair = ins.ssrc0();
+                if f.static_jumps.iter().any(|(p, _)| *p == ins.pc) || body.iter().any(|i| may_write(i, pair) || may_write(i, pair + 1)) {
+                    continue;
+                }
+                let to: Vec<u32> = code
+                    .iter()
+                    .zip(code.iter().skip(1))
+                    .filter(|(c, n)| c.name() == Some("s_swappc_b64") && c.enc == Enc::Sop1 && c.sdst() == pair && n.pc == end_pc(c))
+                    .map(|(_, n)| n.pc)
+                    .collect();
+                if !to.is_empty() {
+                    f.returns_to.push((ins.pc, to));
+                }
+            }
+        }
         f.starts.retain(|s| code.iter().any(|i| i.pc == *s));
         Some(f)
     }
@@ -97,12 +122,29 @@ impl PcFlow {
             if self.regions.is_empty() { next.into_iter().collect() } else { self.regions.clone() }
         } else if let Some(&(_, t)) = self.static_jumps.iter().find(|(p, _)| *p == ins.pc) {
             vec![t]
+        } else if let Some((_, to)) = self.returns_to.iter().find(|(p, _)| *p == ins.pc) {
+            to.clone()
         } else {
             let mut v: Vec<u32> = self.returns.iter().chain(&self.after_jumps).copied().collect();
             v.sort_unstable();
             v.dedup();
             v
         })
+    }
+}
+
+/// Whether `ins` may write SGPR `r` (more often than it does: a scalar destination taken two
+/// wide, a load's as sixteen, a VOP3's either field).
+fn may_write(ins: &Inst, r: u16) -> bool {
+    let within = |d: u16, n: u16| (d..d + n).contains(&r);
+    match ins.enc {
+        Enc::Sop1 if matches!(ins.name(), Some("s_setpc_b64" | "s_rfe_b64")) => false,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => within(ins.sdst(), 2),
+        Enc::Smem => within(ins.sdst(), 16),
+        Enc::Vop3 | Enc::Vop3p => within(ins.vdst(), 2) || within(ins.sdst(), 2),
+        Enc::Vop1 => ins.name().is_some_and(|n| n.starts_with("v_readfirstlane")) && within(ins.vdst(), 1),
+        Enc::Vopc => within(crate::OP_VCC_LO, 2) || ins.sdwa_sdst().is_some_and(|d| within(d, 2)),
+        _ => false,
     }
 }
 
@@ -223,6 +265,62 @@ pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callee_keeping_its_return_pair_returns_to_its_calls_only() {
+        // Caller: 0: s_swappc_b64 s[14:15], s[14:15] ; 4: s_branch to 12 ; 8: s_endpgm (after a
+        // jump) ; 12: s_endpgm. Callee at 0x100: s_setpc_b64 s[14:15] (keeps the pair).
+        let main = decode_program(&[0xBE8E_210E, 0xBF82_0001, 0xBF81_0000, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        let f = PcFlow::of(&code).unwrap();
+        let ret = code.iter().find(|i| i.pc == 0x100).unwrap();
+        assert_eq!(f.successors(ret, None), Some(vec![4]));
+        // A callee writing the pair first (a computed jump) keeps every possible target.
+        let code = link(&main, &[(0x100, &[0xBE8E_0380, 0xBE80_200E][..])]).unwrap();
+        let f = PcFlow::of(&code).unwrap();
+        let jump = code.iter().find(|i| i.pc == 0x104).unwrap();
+        assert_eq!(f.successors(jump, None), Some(vec![4, 8, 12]));
+    }
+
+    #[test]
+    fn a_return_writes_no_sgpr() {
+        // s_mov_b32 s0, 7 ; s_swappc_b64 s[14:15], s[14:15] ; s_buffer_load_dword s4, s[0:3] ;
+        // s_endpgm, and a callee that returns at once (its destination field 0: "s0").
+        let main = decode_program(&[0xBE80_0387, 0xBE8E_210E, 0xF420_0100, 0xFA00_0000, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &[0xBE80_200E][..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let words: Vec<_> = plan.resources.iter().map(|r| r.dwords.clone()).collect();
+        assert!(words.iter().any(|d| d.first() == Some(&crate::analysis::Prov::Const(7))), "{words:?}");
+    }
+
+    /// Offline: `LINK_CALLER=<bin>`, `LINK_CALLEES=<bin>@<offset hex>,...`, `LINK_USERS=<n>`:
+    /// the analysis's resource errors for the caller alone and linked.
+    #[test]
+    #[ignore]
+    fn link_probe() {
+        let read = |p: &str| -> Vec<u32> { std::fs::read(p).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+        let caller = decode_program(&read(&std::env::var("LINK_CALLER").unwrap())).unwrap();
+        let users: u16 = std::env::var("LINK_USERS").map(|v| v.parse().unwrap()).unwrap_or(16);
+        let callees: Vec<(i64, Vec<u32>)> = std::env::var("LINK_CALLEES")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let (p, o) = s.split_once('@').unwrap();
+                (i64::from_str_radix(o.trim_start_matches("-0x").trim_start_matches("0x"), 16).unwrap() * if o.starts_with('-') { -1 } else { 1 }, read(p))
+            })
+            .collect();
+        let show = |what: &str, code: &[Inst]| {
+            let plan = crate::analysis::analyze(code, users, 0);
+            println!("== {what}: {} instructions, {} errors", code.len(), plan.errors.len());
+            for e in &plan.errors {
+                println!("  {e}");
+            }
+        };
+        show("alone", &caller);
+        let parts: Vec<(i64, &[u32])> = callees.iter().map(|(o, w)| (*o, &w[..])).collect();
+        show("linked", &link(&caller, &parts).unwrap());
+    }
 
     #[test]
     fn a_callee_with_data_after_its_return_links_by_its_flow() {
