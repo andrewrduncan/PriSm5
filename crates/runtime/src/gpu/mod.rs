@@ -3135,6 +3135,8 @@ pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
 }
 /// Work of the title left out, told as an error.
 mod lost;
+/// Commands whose pointers unfinished work still writes, prepared again after it.
+mod unread;
 #[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]

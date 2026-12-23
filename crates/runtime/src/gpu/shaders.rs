@@ -7905,6 +7905,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         };
         if !block {
             if let Err(k) = resource_words(&mut rd, &plan, i, whole, user, &mut w) {
+                super::unread::note(&rd.reads);
                 return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({:?})", spec.stage, res.dwords[k]));
             }
         }

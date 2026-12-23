@@ -3705,11 +3705,14 @@ impl Exec {
             }, prep_vs)?,
             None => prepare_vs(pre_vs)?,
         };
+        // (What was prepared ahead is taken once.)
         #[cfg(not(gpu_metal))]
-        let mut vs = prepare_vs(pre_vs)?;
+        let mut pre_vs = pre_vs;
+        #[cfg(not(gpu_metal))]
+        let mut vs = self.prepared(SYNC_DRAW_READS, || prepare_vs(pre_vs.take()))?;
         // (One prepared ahead does not know the draw.)
         if vs.tr.spec.ngg_mesh && !mesh_draw {
-            vs = prep_vs(cp)?;
+            vs = self.prepared(SYNC_DRAW_READS, || prep_vs(cp))?;
         }
         if let Some(slot) = base_slot {
             if shaders::uses_user_word(&vs, slot) {
@@ -3747,7 +3750,7 @@ impl Exec {
                 None => match pre_ps.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
                     Some(p) => Some(p),
                     None if memo => Some(shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Pixel, cp.packet_addr(), cp, memo_extra), || shaders::prepare_ps(cp))?),
-                    None => Some(shaders::prepare_ps(cp)?),
+                    None => Some(self.prepared(SYNC_DRAW_READS, || shaders::prepare_ps(cp))?),
                 },
             }
         } else {
@@ -3814,8 +3817,8 @@ impl Exec {
                 batched = false;
                 drop(batched_guard);
                 batched_guard = shaders::batched_draw(false);
-                vs = prep_vs(cp)?;
-                ps = Some(shaders::prepare_ps(cp)?);
+                vs = self.prepared(SYNC_DRAW_READS, || prep_vs(cp))?;
+                ps = Some(self.prepared(SYNC_DRAW_READS, || shaders::prepare_ps(cp))?);
             }
         }
         // A GPU-resolved pair's draw recorded in full (a run's first): what
@@ -3850,8 +3853,8 @@ impl Exec {
                 batched = false;
                 drop(batched_guard);
                 batched_guard = shaders::batched_draw(false);
-                vs = prep_vs(cp)?;
-                ps = Some(shaders::prepare_ps(cp)?);
+                vs = self.prepared(SYNC_DRAW_READS, || prep_vs(cp))?;
+                ps = Some(self.prepared(SYNC_DRAW_READS, || shaders::prepare_ps(cp))?);
             }
         }
         // LOD statistics in rotation (`tune lod_late` >= 2): a pixel program
@@ -3861,7 +3864,7 @@ impl Exec {
         let lod_rotated = ps.as_ref().is_some_and(shaders::lod_rotated);
         let lod_measure = lod_rotated && super::super::lodstats::rotate(&ps.as_ref().unwrap().resources);
         if lod_measure {
-            let p = shaders::with_lod_stats(|| shaders::prepare_ps(cp))?;
+            let p = self.prepared(SYNC_DRAW_READS, || shaders::with_lod_stats(|| shaders::prepare_ps(cp)))?;
             super::super::lodstats::bound(&p.resources);
             ps = Some(p);
         }
@@ -3893,11 +3896,11 @@ impl Exec {
                 self.draw_stage_cache.iter_mut().for_each(DrawStageCache::clear);
             }
             read_from = super::done_seq();
-            vs = prep_vs(cp)?;
+            vs = self.prepared(SYNC_DRAW_READS, || prep_vs(cp))?;
             ps = match ps_addr {
                 0 => None,
-                _ if lod_measure => Some(shaders::with_lod_stats(|| shaders::prepare_ps(cp))?),
-                _ => Some(shaders::prepare_ps(cp)?),
+                _ if lod_measure => Some(self.prepared(SYNC_DRAW_READS, || shaders::with_lod_stats(|| shaders::prepare_ps(cp)))?),
+                _ => Some(self.prepared(SYNC_DRAW_READS, || shaders::prepare_ps(cp))?),
             };
             if let Some(p) = ps.as_ref().filter(|_| lod_rotated) {
                 match lod_measure {

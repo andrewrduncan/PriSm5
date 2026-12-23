@@ -1,7 +1,6 @@
 //! Work of the title that is left out: a draw or dispatch whose pipeline, resources or memory
 //! failed. Nothing makes it up later. A pass that runs once at a level's load, and is lost, leaves
-//! its output empty for the whole session (Demon's Souls' plants, 2026-12-23: one dispatch
-//! refused in a loading screen, no plant drawn from then on), so each is an error line that says
+//! its output empty for the whole session, so each is an error line that says
 //! which program, queue and packet, once per program and queue. `status_line` counts them all.
 
 use std::collections::HashSet;
@@ -41,7 +40,8 @@ impl Lost {
 /// while their program compiles are counted by `exec::async_line`, not here.)
 pub fn status_line() -> String {
     let [d, w] = [0, 1].map(|k| LOST[k].load(Ordering::Relaxed));
-    format!("    work of the title lost (each program's first is an error line): {d} dispatches, {w} draws\n")
+    let [again, in_vain] = super::unread::again();
+    format!("    work of the title lost (each program's first is an error line): {d} dispatches, {w} draws; {again} preparations run again after a wait for a pointer still to be written ({in_vain} commands lost all the same)\n")
 }
 
 #[cfg(test)]

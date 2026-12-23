@@ -17789,6 +17789,31 @@ impl Exec {
         }
     }
 
+    /// A stage's preparation, again after a wait when it failed on a pointer that unfinished
+    /// work still writes (`unread`). Only the preparation runs again: the command has taken what
+    /// was prepared ahead of it and counted itself by then.
+    pub(super) fn prepared<T>(&mut self, why: usize, mut prepare: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let before = std::cell::Cell::new(done_seq());
+        super::unread::settled(
+            self,
+            SYNC_ROUNDS,
+            |_| {
+                before.set(done_seq());
+                prepare()
+            },
+            |e, reads| {
+                let waited = e.sync_for_stage(reads, why);
+                if e.stopped {
+                    return Err(STOPPED.into());
+                }
+                // (What was waited for is told with the stage's preparation, and there is none.)
+                (e.sync_culprit, e.waited_on) = (None, None);
+                // (Or the writer completed between the read and the look: `read_early`.)
+                Ok(waited || done_seq() != before.get())
+            },
+        )
+    }
+
     /// Work of the title left out for `why`: an error line, once per program (`lost`).
     fn lose(&mut self, cp: &Cp, work: super::lost::Work, programs: [u64; 2], why: &str) {
         // (Left out on purpose, and counted apart: `async_line`.)
@@ -27733,11 +27758,11 @@ impl Exec {
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
-            None => shaders::prepare_compute(cp, wave64)?,
+            None => self.prepared(SYNC_CS_READS, || shaders::prepare_compute(cp, wave64))?,
         };
         if sized && !p.tr.spec.partial {
             // (Prepared ahead, before the program was known to need it.)
-            p = shaders::prepare_compute(cp, wave64)?;
+            p = self.prepared(SYNC_CS_READS, || shaders::prepare_compute(cp, wave64))?;
         }
         taa_probe(&p);
         if super::passmap::armed() {
@@ -27896,7 +27921,7 @@ impl Exec {
         let lod_rotated = shaders::cs_lod_rotated(&p);
         let lod_measure = lod_rotated && super::lodstats::rotate_cs(&p.resources);
         if lod_measure {
-            let m = shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?;
+            let m = self.prepared(SYNC_CS_READS, || shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64)))?;
             // (The measuring variant measures once its pipeline is made: until then this dispatch
             // carries its textures' recent measurements and the variant is made in the
             // background, so no dispatch waits for its compile and the shader preparation leaves
@@ -27920,7 +27945,7 @@ impl Exec {
                 // in the mirror; else this command resolves them on the CPU.
                 if self.fe2_gpu_ranges(&p.found, p.addr, user).is_err() {
                     F3_PLACED[3].fetch_add(1, Ordering::Relaxed);
-                    p = shaders::without_gpu_chains(|| shaders::prepare_compute(cp, wave64))?;
+                    p = self.prepared(SYNC_CS_READS, || shaders::without_gpu_chains(|| shaders::prepare_compute(cp, wave64)))?;
                 }
             } else if p.tr.spec.gpu_res != 0 {
                 // A GPU-resolved command recorded in full (a run's first):
@@ -27958,8 +27983,8 @@ impl Exec {
             }
             read_from = done_seq();
             p = match lod_measure {
-                true => shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?,
-                false => shaders::prepare_compute(cp, wave64)?,
+                true => self.prepared(SYNC_CS_READS, || shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64)))?,
+                false => self.prepared(SYNC_CS_READS, || shaders::prepare_compute(cp, wave64))?,
             };
             if lod_rotated {
                 match lod_measure {
