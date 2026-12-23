@@ -2,7 +2,7 @@
 
 <h1 align="center">PriSm5</h1>
 
-PriSm5 is a passion project. We would like to see PS5 games playable on PC, Linux first, and one day on a Mac too, from one codebase instead of a separate port for each game. It is early. Some games run, one of them well enough to play, and many don't yet. The [games table](#games) says how far each one gets.
+PriSm5 is a passion project. We would like to see PS5 games playable on PC, Linux first, and one day on a Mac too, from one codebase instead of a separate port for each game. It is early. Some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
 
 It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so a game's own code runs directly, with no CPU emulation (on Apple silicon, Rosetta 2 translates it). The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
 
@@ -10,23 +10,36 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 
 **You need your own games.** PriSm5 contains no game data, no game code and no keys, and it decrypts nothing. You supply a dump of a game you own, with its executable and libraries decrypted. See the [install guide](docs/install.md).
 
+## The PriSm5 app
+
+<p align="center"><img src="docs/images/app/home.jpg" alt="The PriSm5 app's home screen: your games as a row of tiles over the chosen game's background picture" width="820"></p>
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/app/home-2.jpg" alt="The PriSm5 app with God of War Sons of Sparta chosen" width="400"><br>Each game brings its own art, read from your copy</td>
+<td align="center"><img src="docs/images/app/display-settings.jpg" alt="The PriSm5 app's display settings, with settings suggested for this computer" width="400"><br>Display settings, with suggestions for your computer</td>
+</tr>
+</table>
+
+All your games in one place, like a console's home screen. Point PriSm5 at your games folder and play with a controller or the keyboard.
+
+- **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
+- **Change settings while you play.** Press the PS / Guide button or F2 to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, and sharpening. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
+- **Updates itself.** PriSm5 checks for new builds and shows them on the home screen. Nothing is installed until you choose **Install and restart**. Pick the Developer channel for every change, or Stable for releases.
+- **Install a game as its own app**, or add it to Steam with its art.
+- **Prepare shaders ahead**, for less stutter the first time you play.
+- **Look after your saves:** back up, restore and import.
+- **Get suggested display settings** for your computer.
+
+[More about the app](docs/prism5-os.md)
+
 ## Games
 
-| Game | Title IDs | Version | Status | Best fps |
-|---|---|---|---|---|
-| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title | 88 with the limit off; 60 with it on |
-| God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight | 60 (the game's limit), Cyclops fight |
-| STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, with stutter at crashes | 60 (the game's limit) parked; about 48 driving |
-| Marvel's Wolverine | PPSA03671 | 01.001.005 | In game: the intro and the first fights | 14, Trask Outpost |
-| Grand Theft Auto VI | PPSA38500 | 01.002.001 | In game on a development branch: the prison opening, with menus, settings and cutscenes. Version 0.3.0 has the support but has not been tested with it; it [needs a setting](docs/compatibility.md#grand-theft-auto-vi) | With ray tracing, on a development branch: about 12 at the cell window, up to 15 moving around in the cell |
-| Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening | 60, opening scenes |
-| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions | About 25, city street |
-| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow | Up to 6 in the opening cutscene (Radeon 8060S); gameplay not reached |
-| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown | 60 at the language screen; gameplay not reached |
+**Playable so far:** Demon's Souls, God of War Sons of Sparta, STAR WARS: Galactic Racer and Astro Bot. Eight more reach gameplay.
 
-**Best fps** is the best frame rate measured so far in the scene named, not what to expect throughout. Unless it says otherwise, it is from a Ryzen 7 9800X3D with a Radeon RX 9070 XT on Linux with a 4K picture, between 2026-12-13 and 2026-12-19. Some games draw at a lower size and scale up themselves.
+**[See the full compatibility list](docs/compatibility.md)** for every game's status, best frame rate and known problems.
 
-Captured from PriSm5's own game window (more in the [compatibility list](docs/compatibility.md#details)):
+Captured from PriSm5's own game window:
 
 <table>
 <tr>
@@ -35,23 +48,41 @@ Captured from PriSm5's own game window (more in the [compatibility list](docs/co
 </tr>
 <tr>
 <td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
-<td align="center"><img src="docs/images/games/wolverine-1.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
+<td align="center"><img src="docs/images/games/astro-bot-1.jpg" alt="Astro Bot running in PriSm5" width="400"><br>Astro Bot</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/wolverine-3.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
+<td align="center"><img src="docs/images/games/spider-man-2-1.jpg" alt="Marvel's Spider-Man 2 running in PriSm5" width="400"><br>Marvel's Spider-Man 2</td>
 </tr>
 <tr>
 <td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br>Grand Theft Auto VI</td>
-<td align="center"><img src="docs/images/games/gta-6-3.jpg" alt="Grand Theft Auto VI, a boat on open water, running in PriSm5" width="400"><br>Grand Theft Auto VI (open water)</td>
+<td align="center"><img src="docs/images/games/gta-6-3.jpg" alt="Grand Theft Auto VI (open water) running in PriSm5" width="400"><br>Grand Theft Auto VI (open water)</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei running in PriSm5" width="400"><br>Ghost of Yōtei</td>
+<td align="center"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"><br>Gran Turismo 7</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/nba-2k27-1.jpg" alt="NBA 2K27 running in PriSm5" width="400"><br>NBA 2K27</td>
+<td align="center"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"><br>Madden NFL 27</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/ratchet-and-clank-1.jpg" alt="Ratchet &amp; Clank: Rift Apart running in PriSm5" width="400"><br>Ratchet &amp; Clank: Rift Apart</td>
+<td align="center"><img src="docs/images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message running in PriSm5" width="400"><br>SILENT HILL: The Short Message</td>
 </tr>
 </table>
 
-The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
+These are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. The newest ones (Marvel's Spider-Man 2, Ghost of Yōtei, Gran Turismo 7, NBA 2K27, Madden NFL 27 and SILENT HILL: The Short Message) are shown on development builds that are ahead of `main` and the current release.
 
-Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
+
+Only Demon's Souls has a profile of its own so far, and most of these games have only run on Linux. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
 
 ### Which games first
 
-We work first on PS5 exclusives and the biggest titles. As of December 2026, Demon's Souls, Astro Bot, Marvel's Wolverine, Ghost of Yōtei, SAROS and God of War Sons of Sparta have no official PC version, and Grand Theft Auto VI is out on consoles only so far. These games can't be had on a PC any other official way. They also use much of what makes the console special: ray tracing, the GPU's own instructions, its sound and its video decoding. The fixes they need go into the shared layer where possible, so they carry over to other games.
+We work first on PS5 exclusives and the biggest titles. As of December 2026, Demon's Souls, Astro Bot, Marvel's Wolverine, Ghost of Yōtei, SAROS, God of War Sons of Sparta and Gran Turismo 7 have no official PC version, and Grand Theft Auto VI is out on consoles only so far. These games can't be had on a PC any other official way. They also use much of what makes the console special: ray tracing, the GPU's own instructions, its sound and its video decoding. The fixes they need go into the shared layer where possible, so they carry over to other games.
 
-It is an order of work, not a limit. Galactic Racer and Ratchet & Clank: Rift Apart also have PC versions, and their PS5 releases are tested here too.
+It is an order of work, not a limit. Galactic Racer, Ratchet & Clank: Rift Apart, Marvel's Spider-Man 2 and Madden NFL 27 also have PC versions, and their PS5 releases are tested here too. Sports and racing games are part of the list because they use the console differently from action games, and each one shows us something new to fix.
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
