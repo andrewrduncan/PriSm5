@@ -4313,6 +4313,7 @@ impl Exec {
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {
                     let s = dsurf.as_ref().unwrap();
+                    images::depth_over_writes(s, |a, n| self.writes_unfinished(a, n));
                     Some(if layered { images::target_layers(s, s.layers.saturating_sub(s.slice))? } else { images::target(s)? })
                 } else {
                     None

@@ -11388,6 +11388,47 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
     INFLIGHT.latest(&r).max(CP_WRITES.latest(&r))
 }
 
+/// Guest ranges whose zero fills stored nothing there, the images over them being cleared instead
+/// (`tune fill_skip`, `fill_partial`), and nothing stored by a fill since: old bytes, also once
+/// those images are gone.
+static UNSTORED: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
+
+/// A fill of [base, base + len) that stored into `stored` of it alone.
+fn note_fill_stored(u: &mut super::ranges::Ranges, base: u64, len: u64, stored: &[(u64, u64)]) {
+    u.insert(base, len);
+    for &(a, b) in stored {
+        u.remove(a, b - a);
+    }
+}
+
+/// Why guest [a, a + n) may not hold the newest data of its addresses (no wait); None: it does, as
+/// far as submitted work goes (`Exec::writes_unfinished`: a recorder's own) and images aside
+/// (`Images::first_depth`). Not known here: stores through computed addresses still in flight.
+pub(super) fn guest_behind(a: u64, n: u64) -> Option<&'static str> {
+    if super::homes::any_stale(&[(a, n)]) {
+        Some("in a home")
+    } else if pending_writes(a, n).is_some() || super::fe2::fallback_over(a, a + n) != 0 {
+        Some("unfinished work writes it")
+    } else if super::resident::gpu_protected_or_dirty(a, n) {
+        Some("newer in the mirror")
+    } else if UNSTORED.lock().overlaps(a, n) {
+        Some("a fill left it out")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_fill_left_out_of_guest_memory_is_remembered_until_one_is_stored() {
+    let mut u = super::ranges::Ranges::new();
+    note_fill_stored(&mut u, 0x1000, 0x3000, &[(0x1000, 0x2000)]);
+    assert!(!u.overlaps(0x1000, 0x1000) && u.overlaps(0x2000, 4) && u.overlaps(0x3FFC, 4));
+    note_fill_stored(&mut u, 0x1000, 0x3000, &[]);
+    assert!(u.overlaps(0x1000, 4), "skipped as a whole");
+    note_fill_stored(&mut u, 0x1000, 0x3000, &[(0x1000, 0x4000)]);
+    assert!(u.is_empty(), "stored as a whole");
+}
+
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + max;
@@ -28215,6 +28256,8 @@ impl Exec {
                     None
                 };
                 if skip || self.fill_in_place_parts(base, len, v, parts.as_deref())? {
+                    let whole = [(base, base + len)];
+                    note_fill_stored(&mut UNSTORED.lock(), base, len, if skip { &[] } else { parts.as_deref().unwrap_or(&whole) });
                     let zeroed = if self.held {
                         self.held_fill(base, len, v)
                     } else {

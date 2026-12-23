@@ -1321,6 +1321,28 @@ pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
     with(|im| im.target_layers(s, layers))
 }
 
+/// Before a depth target is looked up: if that makes a new image, which of its planes' guest
+/// memory `unfinished(base, bytes)` says recorded or unfinished work writes, so that it does not
+/// start with that memory's word (`Images::first_depth`).
+pub fn depth_over_writes(s: &Surface, unfinished: impl Fn(u64, u64) -> bool) {
+    let k = surface_key(s);
+    if tls(|m| m.targets.contains_key(&k)) {
+        return;
+    }
+    with(|im| {
+        im.behind.clear();
+        if im.existing_surface_key(s).1.is_some() {
+            return;
+        }
+        for (base, t) in [s.base, s.stencil_base].into_iter().zip(s.planes) {
+            let Some(size) = t.filter(|_| base != 0).and_then(|t| Some(tiling::layout(t.sw, t.elem_log2, s.width, s.height, s.levels, false)?.size(s.layers))) else { continue };
+            if unfinished(base, size) {
+                im.behind.insert(base);
+            }
+        }
+    });
+}
+
 /// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
@@ -5414,6 +5436,9 @@ pub struct Images {
     /// Fills of blocks that no target known had as metadata, by address
     /// (`Images::unclaimed_fill`).
     loose_fills: super::fx::Map<u64, LooseFill>,
+    /// Planes of the depth target looked up next that recorded or unfinished work writes
+    /// (`depth_over_writes`).
+    behind: super::fx::Set<u64>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
@@ -8911,14 +8936,24 @@ fn only_plain_clears_reach_an_image_read() {
 /// all (`Images::first_depth`; `DS_DEPTH_FROM_GUEST=0`: never). Planes of at most 256 MiB whose
 /// memory is mapped and readable; the scan stops at the first other word. Zero is the default
 /// already, so None for it. A plane that is not uniform is noted (its first 64, logged): its
-/// contents start as zero here, the guest's on the console.
-fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: u32, layers: u32, stencil: bool) -> Option<(f32, u32)> {
+/// contents start as zero here, the guest's on the console. None too, and logged, where `newer`
+/// says why guest memory does not hold the newest data: its word is an old one then.
+fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: u32, layers: u32, stencil: bool, newer: impl FnOnce(u64, u64) -> Option<&'static str>) -> Option<(f32, u32)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS_DEPTH_FROM_GUEST").ok().as_deref() != Some("0")) || base == 0 {
         return None;
     }
     let size = tiling::layout(t.sw, t.elem_log2, width, height, levels, false)?.size(layers);
     if size < 4 || size % 4 != 0 || size > 256 << 20 || !crate::mem::host_readable(base, size) {
+        return None;
+    }
+    // (Before the scan: it may not read pages the GPU holds.)
+    if let Some(why) = newer(base, size) {
+        static NEWER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 32 || n % 256 == 0 {
+            crate::info!("images: new {} plane {base:#x} {width}x{height}: guest memory not asked, the card has newer data ({why}): the plane starts at zero (#{n})", if stencil { "stencil" } else { "depth" });
+        }
         return None;
     }
     let words = unsafe { std::slice::from_raw_parts(base as *const u32, (size / 4) as usize) };
@@ -8938,6 +8973,55 @@ fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: 
         return None;
     }
     super::planes::plane_value(stencil, t.elem_log2, first)
+}
+
+/// Whether one of `images` (base, bytes of guest memory, GPU-written) the GPU wrote lies over
+/// [base, base + size): such images are not written back, so what they hold is newer.
+fn written_image_over(base: u64, size: u64, mut images: impl Iterator<Item = (u64, u64, bool)>) -> bool {
+    images.any(|(b, n, written)| written && b < base.saturating_add(size) && base < b.saturating_add(n.max(1)))
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_word_under_newer_data_is_not_taken() {
+    // (Its own process: it reserves the guest's range.)
+    const CHILD: &str = "PRISM5_PLANE_WORD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(module_path!(), "::an_old_word_under_newer_data_is_not_taken");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("DS_DEPTH_FROM_GUEST")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed"), "the child did not run: {said}");
+        return;
+    }
+    use crate::mem::{MEM, MMAP_BASE as BASE, PAGE, PROT_CPU_READ, PROT_CPU_WRITE, VmaKind};
+    crate::mem::reserve_guest_range().unwrap();
+    // A 16-bit plane whose memory holds the far plane everywhere.
+    let t = PlaneTiling { sw: 0, elem_log2: 1 };
+    let size = tiling::layout(t.sw, t.elem_log2, 128, 128, 1, false).unwrap().size(1);
+    MEM.lock().map(BASE, size.next_multiple_of(PAGE), VmaKind::Internal, PROT_CPU_READ | PROT_CPU_WRITE, 0, 0, "plane word test").unwrap();
+    unsafe { std::ptr::write_bytes(BASE as *mut u8, 0xFF, size as usize) };
+    let word = |newer: Option<&'static str>| {
+        guest_plane_word(BASE, t, 128, 128, 1, 1, false, |a, n| {
+            assert_eq!((a, n), (BASE, size), "asked for the whole plane");
+            newer
+        })
+    };
+    assert_eq!(word(None), Some((1.0, 0)));
+    assert_eq!(word(Some("a fill left it out")), None, "the memory's word is from before it");
+}
+
+#[test]
+fn only_images_the_gpu_wrote_over_the_plane_count() {
+    let over = |b, n, written| written_image_over(0x10000, 0x1000, [(b, n, written)].into_iter());
+    assert!(over(0x10000, 0x1000, true) && over(0x0, 0x10001, true) && over(0x10FFF, 0, true));
+    assert!(!over(0x10000, 0x1000, false), "uploaded from that memory");
+    assert!(!over(0x0, 0x10000, true) && !over(0x11000, 0x1000, true), "beside it");
 }
 
 /// Whether the guest memory of T# `t`'s whole image is mapped and readable.
@@ -10463,7 +10547,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), behind: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -14229,8 +14313,18 @@ impl Images {
         // (No fill seen in the last frame: the guest memory's own word, where one word covers the
         // whole plane. The console's surface starts with what its memory holds; a title may fill
         // it once, long before, and never clear it: GT7's 4352^2 shadow maps, drawn with LESS
-        // and never cleared, read back as 0 and the race was black.)
-        let guest = |base: u64, i: usize| value(base, i).or_else(|| guest_plane_word(base, s.planes[i]?, s.width, s.height, s.levels, s.layers, i == 1));
+        // and never cleared, read back as 0 and the race was black. Not where the GPU holds newer
+        // data than that memory: the word would be from before it.)
+        let newer = |a: u64, n: u64| {
+            if self.behind.contains(&a) {
+                Some("recorded work writes it")
+            } else if written_image_over(a, n, self.map.iter().map(|(k, i)| (k.base, if i.span > 0 { i.span } else { i.bytes }, i.gpu_written))) {
+                Some("under an image the GPU wrote")
+            } else {
+                super::exec::guest_behind(a, n)
+            }
+        };
+        let guest = |base: u64, i: usize| value(base, i).or_else(|| guest_plane_word(base, s.planes[i]?, s.width, s.height, s.levels, s.layers, i == 1, newer));
         (guest(s.base, 0).map_or(0.0, |v| v.0), guest(s.stencil_base, 1).map_or(0, |v| v.1))
     }
 
@@ -15452,6 +15546,7 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
+            self.behind.clear();
             self.to_general_as(image, key.format, first);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
