@@ -9428,6 +9428,28 @@ fn counters_in(held: &[(u64, u64)], a: u64, n: u64) -> bool {
     held.iter().any(|&(c, _)| c < a + n && a < c + ZPASS_BYTES)
 }
 
+/// Whether what is held back must be written before a CP write of `to` (address, bytes): always
+/// before one that tells the title how far the GPU is (`tells`: a label, an end-of-pipe write) and
+/// while labels are held (`labels`); otherwise only when it touches a held occlusion-counter dump,
+/// by writing over one (the clear for the next query) or by copying from one (`copied`: its source).
+fn held_go_first(counters: &[(u64, u64)], labels: bool, tells: bool, to: (u64, u64), copied: Option<u64>) -> bool {
+    tells || labels || counters_in(counters, to.0, to.1) || copied.is_some_and(|from| counters_in(counters, from, to.1))
+}
+
+#[test]
+fn a_write_over_or_from_a_held_dump_comes_after_it() {
+    let held = [(0x1000, 1), (0x1008, 2)];
+    // The clear of the same query's words, whole or in part, and a copy of its result.
+    assert!(held_go_first(&held, false, false, (0x1000, ZPASS_BYTES + 8), None));
+    assert!(held_go_first(&held, false, false, (0x1008, 4), None));
+    assert!(held_go_first(&held, false, false, (0x9000, 16), Some(0x1000)));
+    // The clear of the next query, and a copy between other places, leave them held.
+    assert!(!held_go_first(&held, false, false, (0x1000 + ZPASS_BYTES + 8, ZPASS_BYTES), None));
+    assert!(!held_go_first(&held, false, false, (0x9000, 16), Some(0x8000)));
+    // A label tells the title that the dumps are done; held labels keep their order.
+    assert!(held_go_first(&held, false, true, (0x9000, 4), None) && held_go_first(&held, true, false, (0x9000, 4), None));
+}
+
 /// The dumps held back as single writes: a query's begin and end, 8 bytes apart, become one write
 /// of both (`(address, begin, Some(end))`).
 fn counter_pairs(held: &[(u64, u64)]) -> Vec<(u64, u64, Option<u64>)> {
@@ -24352,8 +24374,8 @@ impl Exec {
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
         // (A plain write elsewhere tells nobody that a counter dump before it is done: the dumps
         // held back stay so past it, the clear of the next query between two of them.)
-        let reads_held = matches!(what, CpData::Copy(src) if counters_in(&self.late_counters, src, bytes));
-        if self.counter_list.is_none() && (end_of_pipe || label.is_some() || !self.late_labels.is_empty() || reads_held || counters_in(&self.late_counters, a, bytes)) {
+        let copied = if let CpData::Copy(src) = what { Some(src) } else { None };
+        if self.counter_list.is_none() && held_go_first(&self.late_counters, !self.late_labels.is_empty(), end_of_pipe || label.is_some(), (a, bytes), copied) {
             self.write_late_labels();
         }
         let data = match what {
