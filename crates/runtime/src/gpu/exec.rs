@@ -520,6 +520,7 @@ pub fn watch_note(what: impl FnOnce() -> String, base: u64, size: u64) {
     // first parenthesis.)
     let key = what.split(" (").next().unwrap_or(&what).to_string();
     watch_ring_push(&key, format!("  flip {} {} {what} writes {base:#x}+{size:#x}", super::FRAMES.load(Ordering::Relaxed), crate::log::thread_name()));
+    watch_trip(lo, hi, &key);
     {
         let mut g = WATCH_PER.lock();
         let c = g.get_or_insert_with(HashMap::new).entry(key).or_insert(0);
@@ -537,6 +538,57 @@ pub fn watch_note(what: impl FnOnce() -> String, base: u64, size: u64) {
 /// past its cap), dumped once when a guarded draw record is read
 /// (`watch_dump`).
 static WATCH_RING: Mutex<Option<HashMap<String, std::collections::VecDeque<String>>>> = Mutex::new(None);
+
+/// Which of the watched range's records (of WATCH_REC bytes) held data in guest memory at the last
+/// note, as bits.
+static WATCH_FULL: Mutex<Option<u64>> = Mutex::new(None);
+const WATCH_REC: u64 = 160;
+
+/// The records of `now` that differ from `before`: (filled, emptied).
+fn watch_changes(before: u64, now: u64) -> (u64, u64) {
+    (now & !before, before & !now)
+}
+
+/// Diagnosis, not for main: at each watch note, whether a watched record went from zeros to data or
+/// back in guest memory (`watch_changes`). Each change is logged (the first 60), and a record going
+/// to zeros logs every writer's last notes with it: no cap a long run can use up before.
+fn watch_trip(lo: u64, hi: u64, by: &str) {
+    let n = ((hi - lo) / WATCH_REC).min(64);
+    let mut now = 0u64;
+    for k in 0..n {
+        let a = lo + k * WATCH_REC;
+        if super::cp::guest_readable(a, WATCH_REC) && (0..WATCH_REC / 4).any(|w| unsafe { std::ptr::read_volatile((a + 4 * w) as *const u32) } != 0) {
+            now |= 1 << k;
+        }
+    }
+    let (filled, emptied) = {
+        let mut g = WATCH_FULL.lock();
+        let before = g.replace(now);
+        watch_changes(before.unwrap_or(0), now)
+    };
+    if filled | emptied == 0 {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 60 {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    crate::info!("tripwire: flip {flip}, seen at a note of {by}: records with data now {now:#b} of {n} from {lo:#x} (filled {filled:#b}, emptied {emptied:#b})");
+    if emptied != 0 {
+        let mut lines: Vec<String> = WATCH_RING.lock().as_ref().map(|m| m.values().flat_map(|r| r.iter().cloned()).collect()).unwrap_or_default();
+        lines.sort_by_key(|l| l.trim_start().strip_prefix("flip ").and_then(|l| l.split(' ').next()).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0));
+        crate::info!("tripwire: every writer's last notes, by flip:\n{}", lines.join("\n"));
+    }
+}
+
+#[test]
+fn a_record_is_filled_or_emptied_once() {
+    assert_eq!(watch_changes(0, 0b11), (0b11, 0));
+    assert_eq!(watch_changes(0b11, 0b11), (0, 0));
+    assert_eq!(watch_changes(0b11, 0b01), (0, 0b10));
+    assert_eq!(watch_changes(0b01, 0b10), (0b10, 0b01));
+}
 
 fn watch_ring_push(key: &str, line: String) {
     let mut g = WATCH_RING.lock();
