@@ -600,7 +600,7 @@ fn a_chunk_without_windows_is_kept_for_the_next_one() {
     let list = |c: &mut Chunks, k: u64| {
         let key = (1, 1, k);
         c.by_mem.insert(k + 1, key);
-        c.by_key.insert(key, Chunk { mem: vk::Handle::from_raw(k + 1), ty: 0, refs: 0, len: 32 * M });
+        c.by_key.insert(key, Chunk { native_fd: None, mem: vk::Handle::from_raw(k + 1), ty: 0, refs: 0, len: 32 * M });
         c.hold(key);
     };
     for k in 0..4 {

@@ -6528,7 +6528,7 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
 
 #[cfg(test)]
 mod raise_order_tests {
-    use super::writes_from_cpu;
+    use super::{holds_alias, writes_from_cpu};
 
     /// Guest memory mapped again at the same addresses: the new import holds its own alias
     /// slot, not the old mapping's, and one that holds the pages themselves holds none.
