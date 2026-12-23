@@ -995,14 +995,15 @@ fn page_in(addresses: Vec<u64>) {
         let (what, bytes) = super::exec::import_missed(at);
         room = room.saturating_sub(bytes);
         PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
-        static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-        if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
+        if MISSED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
             let entry = if what == super::exec::Missed::Window { read_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
     }
 }
 
+/// The addresses looked at for reads that missed, by what came of each (`exec::Missed`).
+static MISSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Bytes imported for reads that missed (status).
 static PAGED_IN: AtomicU64 = AtomicU64::new(0);
 
@@ -1140,6 +1141,7 @@ pub fn status() -> String {
     }
     let (n, last) = misses();
     let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
+    let missed: [u64; 6] = std::array::from_fn(|k| MISSED[k].load(Ordering::Relaxed));
     let why = if n > 0 {
         let e = read_entry(last).map_or("unread".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
@@ -1148,7 +1150,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them (addresses looked at, by what came of it: imported, in a window already, unmapped, reserved, no access, failed {missed:?}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
