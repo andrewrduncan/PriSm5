@@ -817,6 +817,10 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// region read once is checked before each such command from then on.)
 pub const PT_REGION_SHIFT: u32 = 18;
 pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
+/// Byte offset into the feedback words of the pc of the instruction that reported the last read
+/// through an unmapped page, with bit 0 set (u32; 0: none yet). Two lanes at once may leave one's
+/// address beside the other's pc.
+pub const PT_MISS_PC: u64 = 16;
 /// Byte offset into the feedback words of the last guest address read unmapped in each of
 /// [`PT_MISS_SLOTS`] groups of 64 KiB blocks (u64; 0: none since the runtime took it). With the
 /// last address alone, a program that keeps reading where the title has no memory hid every page
@@ -10226,6 +10230,29 @@ pub(crate) mod tests {
         spec.pt_linear = true;
         let b = translate(&code, &plan, &spec).unwrap();
         assert_eq!(atomics(&a.spirv), atomics(&b.spirv) + 2, "with the table / linear");
+    }
+
+    /// A read through an unmapped page is reported with its instruction (`PT_MISS_PC`).
+    #[test]
+    fn a_missed_read_names_its_instruction() {
+        let (mut code, plan, spec) = gpu_resolved_load_program();
+        let has = |w: &[u32], v: u32| {
+            let mut i = 5;
+            while i < w.len() {
+                if w[i] & 0xFFFF == 43 && w.get(i + 3) == Some(&v) { // OpConstant
+                    return true;
+                }
+                i += (w[i] >> 16).max(1) as usize;
+            }
+            false
+        };
+        // (The whole program moved to a pc no other constant has.)
+        for i in code.iter_mut() {
+            i.pc += 0x7730;
+        }
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(has(&out.spirv, 0x7731));
     }
 
     /// The buffer load of `gpu_resolved_loads_report_misses_past_their_first_page` (`Spec::gpu_res`),

@@ -570,6 +570,13 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let lp = e(tr.b.convert_u_to_ptr(p64, None, la))?;
         let (ma, ops) = aligned(8);
         ok(tr.b.store(lp, guest, ma, ops))?;
+        // And the instruction (`PT_MISS_PC`).
+        let at = tr.u64c(crate::translate::PT_MISS_PC);
+        let la = e(tr.b.i_add(u64t, None, fb, at))?;
+        let lp = e(tr.b.convert_u_to_ptr(p32, None, la))?;
+        let pc = tr.u(tr.cur_pc | 1);
+        let (ma, ops) = aligned(4);
+        ok(tr.b.store(lp, pc, ma, ops))?;
         // Also in its block's slot (`PT_MISSES`).
         let sh = tr.u64c(crate::translate::PT_MISS_SHIFT as u64);
         let k = e(tr.b.shift_right_logical(u64t, None, guest, sh))?;

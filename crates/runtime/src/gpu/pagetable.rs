@@ -1112,6 +1112,16 @@ pub fn misses() -> (u32, u64) {
     }
 }
 
+/// The pc of the instruction that reported the last such read (`PT_MISS_PC`), for the log.
+fn miss_pc() -> String {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return String::new() };
+    // SAFETY: a host-visible word the shaders store into.
+    match unsafe { std::ptr::read_volatile(t.feedback.add(rdna::translate::PT_MISS_PC as usize / 4)) } {
+        0 => String::new(),
+        pc => format!(", the last by the instruction at pc {:#x}", pc & !1),
+    }
+}
+
 /// Where a ray tree began whose memory was gone when a ray walked it to `last` (GTA VI): its list
 /// of 8-byte entries read as zeros, without an end mark, up to the program's own limit of 65,535
 /// steps, 512 KiB on. (Trees lie on 64 KiB: 22 such addresses of two broken sessions, 2026-12-19,
@@ -1258,7 +1268,7 @@ fn page_in(addresses: Vec<u64>, n: u32) {
         room = room.saturating_sub(bytes);
         MISSED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if MISSED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
-            crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({n} such reads so far): {what:?}; {}{}; batch {} completed", crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
+            crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({n} such reads so far{}): {what:?}; {}{}; batch {} completed", miss_pc(), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
             if tracing() {
                 entries_aside([at].into_iter().chain(lost_tree(at)).collect(), |line| crate::info!("gpu: guest page table: {line}"));
             }
