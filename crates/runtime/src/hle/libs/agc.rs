@@ -392,6 +392,13 @@ fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
 
 /// Writes SPI_PS_INPUT_CNTL_0..31 for a GS/VS -> PS pair (identity for unused slots).
 unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
+    unsafe { interpolant_entries(regs, gs, ps, true) }
+}
+
+/// SPI_PS_INPUT_CNTL entries for a GS/VS -> PS pair at `regs`: one per pixel input, then (`tail`)
+/// identity entries up to 32. Without the tail (the Update forms) a pixel program with no inputs
+/// gets none: the title's array holds only as many.
+unsafe fn interpolant_entries(regs: u64, gs: u64, ps: u64, tail: bool) -> i32 {
     use shader::*;
     unsafe {
         let n_in = if ps != 0 { rd32(ps + 0x50) } else { 0 };
@@ -415,7 +422,8 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
                 crate::info!("agc: pixel program {:#x} input semantics [{}]", rd64(ps + CODE), words.join(" "));
             }
         }
-        for i in 0..32u32 {
+        let count = if tail { 32 } else if ins == 0 { 0 } else { n_in.min(32) };
+        for i in 0..count {
             let value = if i < n_in && ins != 0 {
                 let p = rd32(ins + 4 * i as u64);
                 let g = (0..n_out).map(|j| rd32(outs + 4 * j)).find(|&g| g & 0xFF == p & 0xFF);
@@ -430,12 +438,63 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
     0
 }
 
+/// The versions `sceAgcInit` (`ds_agc_init`) was called with: two slots, each with the context
+/// defaults (`sceAgcGetDefaultCxStateFlat`'s `instance`).
+static INIT_VERSIONS: parking_lot::Mutex<[Option<u32>; 2]> = parking_lot::Mutex::new([None, None]);
+
+/// Records `version` in the next free slot (again: nothing); a third version is refused.
+fn init_version(slots: &mut [Option<u32>; 2], version: u32) -> i32 {
+    if slots.contains(&Some(version)) {
+        return 0;
+    }
+    match slots.iter_mut().find(|s| s.is_none()) {
+        Some(s) => {
+            *s = Some(version);
+            0
+        }
+        None => 0x8A6C_0004u32 as i32,
+    }
+}
+
+/// The context registers' defaults by offset (both slots share them): the context table's
+/// entries of the public and internal defaults, the internal ones last.
+fn cx_defaults() -> &'static [Option<u32>; 1024] {
+    static T: std::sync::OnceLock<Box<[Option<u32>; 1024]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = Box::new([None; 1024]);
+        for d in super::agc_defaults::PUBLIC.iter().chain(super::agc_defaults::INTERNAL) {
+            if d.loc & 3 == 0 {
+                for &(r, v) in d.regs {
+                    if (r as usize) < 1024 {
+                        t[r as usize] = Some(v);
+                    }
+                }
+            }
+        }
+        t
+    })
+}
+
+/// `sceAgcGetDefaultCxStateFlat`'s values for context offsets [first, last): each default, 0 where
+/// there is none, and after the highest default one 0 more, then nothing.
+fn cx_state_flat(table: &[Option<u32>; 1024], first: u32, last: u32) -> Vec<u32> {
+    let Some(top) = table.iter().rposition(|v| v.is_some()) else { return Vec::new() };
+    let end = (last as usize).min(top + 2).min(1024);
+    (first as usize..end).map(|r| table[r].unwrap_or(0)).collect()
+}
+
+/// A GS asks for an 8-byte primitive payload when it sets SPI_SHADER_IDX_FORMAT (0x1C2) to two
+/// components, among its context registers ((offset, value) pairs).
+fn gs_prim_payload(cx: &[(u32, u32)]) -> u32 {
+    if cx.iter().any(|&(r, v)| r == 0x1C2 && v & 0xF == 2) { 8 } else { 0 }
+}
+
 sysv! {
     /// NID 23LRUSvYu1M (label "AgcInit" in public research; the plain
     /// `sceAgcInit` name does not hash to it). Called with (state, 13).
     fn ds_agc_init(state: u64, version: u32) -> i32 {
         crate::info!("agc: init(state {state:#x}, version {version})");
-        0
+        init_version(&mut INIT_VERSIONS.lock(), version)
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
@@ -537,6 +596,38 @@ sysv! {
     fn sceAgcCreateInterpolantMapping(regs: u64, gs: u64, ps: u64) -> i32 {
         if regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
         interpolant_mapping(regs, gs, ps)
+    }
+    /// Only the pixel program's inputs, none for none (DeS, GR, NBA, Ratchet, SAROS, SM2 the GS
+    /// form; Silent Hill the VS one).
+    fn sceAgcUpdateInterpolantMapping_10000(regs: u64, gs: u64, ps: u64) -> i32 {
+        if regs == 0 || ps == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        interpolant_entries(regs, gs, ps, false)
+    }
+    fn sceAgcUpdateInterpolantMapping_0100(regs: u64, vs: u64, ps: u64) -> i32 {
+        if regs == 0 || ps == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        interpolant_entries(regs, vs, ps, false)
+    }
+    /// (DeS, GR, NBA, Ratchet, SAROS, SM2.)
+    fn sceAgcGetGsPrimPayload(payload: *mut u32, gs: u64) -> i32 {
+        if payload.is_null() || gs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let n = *((gs + shader::NUM_CX) as *const u8) as usize;
+        let regs = rd64(gs + shader::CX_REGS);
+        if n > 0 && regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let cx: Vec<(u32, u32)> = (0..n as u64).map(|i| (rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect();
+        *payload = gs_prim_payload(&cx);
+        0
+    }
+    /// The context registers' defaults for offsets [first, last), as `sceAgcInit` set them up
+    /// (DeS, GR, NBA, Ratchet, SAROS, SM2, Silent Hill, Yotei).
+    fn sceAgcGetDefaultCxStateFlat(out: *mut u32, first: u32, last: u32, instance: u32) -> i32 {
+        if first >= last { return 0; }
+        if instance > 1 { return ERR_INVALID_SHADER_PROGRAM; }
+        if INIT_VERSIONS.lock()[instance as usize].is_none() { return 0; }
+        let v = cx_state_flat(cx_defaults(), first, last);
+        if v.is_empty() { return 0; }
+        if out.is_null() { return 0x8089_0001u32 as i32; }
+        std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
+        0
     }
     /// NID dbOlWdppb4o ("CreateInterpolantMapping2" in public research); the title
     /// passes (regs, gs, ps, flag) — the flag's meaning is not known yet.
@@ -743,6 +834,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAgc", [
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
+        sceAgcUpdateInterpolantMapping_10000, sceAgcUpdateInterpolantMapping_0100, sceAgcGetGsPrimPayload, sceAgcGetDefaultCxStateFlat,
         sceAgcGetGsOversubscription,
     ]);
 }
@@ -778,5 +870,62 @@ mod fuse_tests {
         assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6), 0x08B, 0x8B_0010]);
         // Two back halves are not a pair.
         assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn init_keeps_two_versions() {
+        let mut s = [None, None];
+        assert_eq!(init_version(&mut s, 13), 0);
+        assert_eq!(init_version(&mut s, 13), 0);
+        assert_eq!(init_version(&mut s, 10), 0);
+        assert_eq!(s, [Some(13), Some(10)]);
+        assert_eq!(init_version(&mut s, 11), 0x8A6C_0004u32 as i32);
+    }
+
+    #[test]
+    fn the_flat_state_stops_one_past_the_highest_default() {
+        let mut t = [None; 1024];
+        t[3] = Some(7);
+        t[5] = Some(9);
+        assert_eq!(cx_state_flat(&t, 2, 100), vec![0, 7, 0, 9, 0]);
+        assert_eq!(cx_state_flat(&t, 4, 6), vec![0, 9]);
+        assert!(cx_state_flat(&[None; 1024], 0, 10).is_empty());
+        // (The defaults hold context registers, PA_SU_SC_MODE_CNTL among them.)
+        assert_eq!(cx_defaults()[0x205], Some(0x240));
+    }
+
+    #[test]
+    fn a_two_component_index_format_asks_for_a_payload() {
+        assert_eq!(gs_prim_payload(&[(0x1C1, 2), (0x1C2, 0x12)]), 8);
+        assert_eq!(gs_prim_payload(&[(0x1C2, 1)]), 0);
+        assert_eq!(gs_prim_payload(&[]), 0);
+    }
+
+    #[test]
+    fn an_update_writes_only_the_pixel_inputs() {
+        // (Shader records: the pixel one with two inputs, the GS one with one matching output.)
+        let mut ps = vec![0u8; 0x60];
+        let mut gs = vec![0u8; 0x60];
+        let ins = [0x0000_0001u32, 0x0000_0002];
+        let outs = [0x0000_0301u32];
+        ps[shader::INPUT_SEMANTICS as usize..][..8].copy_from_slice(&(ins.as_ptr() as u64).to_le_bytes());
+        ps[0x50..0x54].copy_from_slice(&2u32.to_le_bytes());
+        gs[shader::OUTPUT_SEMANTICS as usize..][..8].copy_from_slice(&(outs.as_ptr() as u64).to_le_bytes());
+        gs[0x56..0x58].copy_from_slice(&1u16.to_le_bytes());
+        let mut regs = [0xEEEE_EEEEu32; 8];
+        let r = regs.as_mut_ptr() as u64;
+        unsafe { interpolant_entries(r, gs.as_ptr() as u64, ps.as_ptr() as u64, false) };
+        assert_eq!(&regs[..4], &[REG_SPI_PS_INPUT_CNTL_0, 3, REG_SPI_PS_INPUT_CNTL_0 + 1, 0x20]);
+        assert_eq!(&regs[4..], &[0xEEEE_EEEE; 4]);
+        // (No inputs: nothing written.)
+        ps[0x50..0x54].copy_from_slice(&0u32.to_le_bytes());
+        let mut none = [0xEEEE_EEEEu32; 2];
+        unsafe { interpolant_entries(none.as_mut_ptr() as u64, gs.as_ptr() as u64, ps.as_ptr() as u64, false) };
+        assert_eq!(none, [0xEEEE_EEEE; 2]);
     }
 }
