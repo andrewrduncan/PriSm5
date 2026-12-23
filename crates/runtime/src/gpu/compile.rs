@@ -852,10 +852,16 @@ impl Drop for BigPermit<'_> {
 
 static BIG_GATE: BigGate = BigGate::new();
 
-/// The memory free now, where the need of a compile of `words` words is known.
+/// Whether a compile of `words` words goes by the free memory: its need is known, by its size and
+/// the driver (`measured`). Others go two at a time.
+fn by_memory(words: usize, measured: bool) -> bool {
+    measured && words <= BIG_MEASURED_WORDS
+}
+
+/// The memory free now, for a compile that goes by it (`by_memory`).
 fn big_room(words: usize) -> Option<u64> {
     #[cfg(target_os = "linux")]
-    if words <= BIG_MEASURED_WORDS && BIG_MEASURED.load(Ordering::Relaxed) {
+    if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
         return Some(crate::sections::memory_room().1);
     }
     None
@@ -932,7 +938,8 @@ mod compile_limit_tests {
         // No reading, or a driver that wasn't measured.
         assert_eq!(fit(None, 16), 2);
         // Nor does a program larger than the measured ones go by the memory.
-        assert_eq!(big_room(BIG_MEASURED_WORDS + 1), None);
+        assert_eq!([450_000, BIG_MEASURED_WORDS, BIG_MEASURED_WORDS + 1, 780_000].map(|w| by_memory(w, true)), [true, true, false, false]);
+        assert!(!by_memory(450_000, false));
 
         let gate = BigGate::new();
         let room = || Some(BIG_SPARE + 3 * need);
