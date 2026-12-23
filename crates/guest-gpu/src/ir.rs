@@ -391,6 +391,9 @@ fn decode_op(opcode: u32, header: u32, n: u64, read: &impl Fn(u64) -> u32) -> Op
         op::LOAD_SH_REG_INDEX => load(Bank::Shader),
         op::LOAD_UCONFIG_REG => load(Bank::Uconfig),
         op::SET_CONFIG_REG | op::SET_SH_REG_OFFSET => Op::Unmodelled,
+        // (A translation prefetch hint; global data share atomics, which no title we run has been
+        // seen to depend on and we have no data share for: `sceAgcAcbAtomicGds_0900`.)
+        op::PRIME_UTCL2 | op::ATOMIC_GDS => Op::Unmodelled,
         op::CLEAR_STATE => Op::State(State::ClearContext),
         op::CONTEXT_CONTROL => Op::State(State::ContextControl),
         op::PFP_SYNC_ME => Op::Sync(Sync::PfpSyncMe),
@@ -499,7 +502,7 @@ fn private(operation: u32, n: u64, read: &impl Fn(u64) -> u32) -> Op {
     match operation {
         pop::FLIP => Op::Frame(Frame::Flip { handle: a(0) as i32, buffer: a(1) as i32, mode: a(2), argument: pair(read, 5) as i64 }),
         pop::WAIT_SAFE_FOR_RENDERING => Op::Frame(Frame::WaitSafe { handle: a(0) as i32, buffer: a(1) as i32 }),
-        pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => Op::Frame(Frame::Workload),
+        pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE | pop::WORKLOAD_INACTIVE => Op::Frame(Frame::Workload),
         pop::PUSH_MARKER => Op::Marker(Marker::Push { text: Body::rest(3, n) }),
         pop::SET_MARKER => Op::Marker(Marker::Set { text: Body::rest(3, n) }),
         pop::POP_MARKER => Op::Marker(Marker::Pop),
