@@ -5178,10 +5178,12 @@ impl Exec {
                     hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
                 }
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
+                self.batch_blind = true;
             } else {
                 // The batch's commands (its GPU time by kind: `note_batch_by`,
                 // the hitch reports; slow and lost batches name them).
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
+                self.batch_blind = true;
             }
         }
         #[cfg(unix)]
@@ -5865,6 +5867,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        self.batch_blind = true;
         stats[0].fetch_add(1, Ordering::Relaxed);
         DRAWN.fetch_add(1, Ordering::Relaxed);
         mark(4);

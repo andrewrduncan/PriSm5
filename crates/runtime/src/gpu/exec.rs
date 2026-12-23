@@ -9354,6 +9354,61 @@ fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Where an indirect dispatch's size clamp is recorded (`CLAMPED_HOW`'s index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClampPlace {
+    /// In the batch's prologue, before all of the batch's work.
+    Prologue = 0,
+    /// Among the batch's commands, with no barrier of its own before it.
+    InPlace = 1,
+    /// Among the batch's commands, behind a barrier of its own.
+    AfterBarrier = 2,
+}
+
+/// What the executor knows when placing a clamp (`clamp_place`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClampSeen {
+    /// `clamp_early()`: the prologue may be used at all (not on Metal).
+    pub early: bool,
+    /// The batch has a prologue to use (not held, not past a growth, not async compute).
+    pub prologue_ok: bool,
+    /// Since the batch began, work wrote where the lists cannot see (`batch_blind`).
+    pub blind: bool,
+    /// A write the batch's lists hold lies over the arguments.
+    pub listed: bool,
+    /// A write since the last barrier (or an open CP write) lies over the arguments.
+    pub since_barrier: bool,
+}
+
+/// The prologue runs before everything recorded in the batch so far, so a clamp goes there
+/// only if none of that can write its arguments: no listed write over them, and no write the
+/// lists cannot see (computed addresses, image stores, draws: Linux review of PR #6). Among
+/// the commands it needs a barrier of its own when work since the last barrier may write them,
+/// and after any unseen write it assumes so.
+pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
+    if s.early && s.prologue_ok && !s.blind && !s.listed && !s.since_barrier {
+        ClampPlace::Prologue
+    } else if !s.early || s.blind || s.since_barrier {
+        ClampPlace::AfterBarrier
+    } else {
+        ClampPlace::InPlace
+    }
+}
+
+#[test]
+fn clamp_after_unseen_writer() {
+    let clean = ClampSeen { early: true, prologue_ok: true, ..Default::default() };
+    assert_eq!(clamp_place(clean), ClampPlace::Prologue);
+    // An unknown writer earlier in the batch, then an indirect dispatch: the clamp comes after
+    // the writer, behind a barrier.
+    assert_eq!(clamp_place(ClampSeen { blind: true, ..clean }), ClampPlace::AfterBarrier);
+    assert_eq!(clamp_place(ClampSeen { since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
+    // Written before the batch's last barrier: in place, that barrier orders it.
+    assert_eq!(clamp_place(ClampSeen { listed: true, ..clean }), ClampPlace::InPlace);
+    // Metal (no prologue clamps): always behind a barrier.
+    assert_eq!(clamp_place(ClampSeen { early: false, ..clean }), ClampPlace::AfterBarrier);
+}
+
 /// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
 /// 2026-12-17.
 ///
@@ -16069,6 +16124,12 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// Since the batch began (not reset by barriers): work recorded that may write memory
+    /// `pending` does not list: a program that computes addresses, a dispatch storing to
+    /// images, a draw (its targets may lie over other data), commands appended without their
+    /// writes. An indirect dispatch's size clamp goes into the batch's prologue, before all of
+    /// it, only while this is false (`clamp_indirect`).
+    batch_blind: bool,
     /// `tune skip_free` as it was when the batch began (its lists are whole then): the title's
     /// barrier before a dispatch that touches nothing the work since the last full barrier wrote,
     /// and writes nothing it read (`dispatch_hazard`), is not recorded. It stays wanted: every
@@ -17864,6 +17925,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                batch_blind: false,
                 skip_free: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
@@ -18114,6 +18176,7 @@ impl Exec {
         // call, so a try costs nothing while memory is out.)
         self.pre_failed = false;
         self.label_open = false;
+        self.batch_blind = false;
         // Imports looked up from now on belong to this batch (`reap_spans`).
         if self.open_gen.load(Ordering::Relaxed) == u64::MAX {
             self.open_gen.store(SPAN_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -18322,6 +18385,7 @@ impl Exec {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
                 // (The barrier may be cut at a seam: what ran before it is not in the lists.)
                 self.since_unknown = true;
+                self.batch_blind = true;
             }
         }
         self.barrier_wanted = false;
@@ -20688,18 +20752,21 @@ impl Exec {
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
         let pc: Vec<u8> = [src, slot * 4, clamp_max_groups(), lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
-        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
+        let place = clamp_place(ClampSeen {
+            early: clamp_early(),
+            prologue_ok: !self.held && !self.past_grow && !self.batch_c,
+            blind: self.batch_blind,
+            listed: self.pending.overlaps_any(&r),
+            since_barrier: self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12),
+        });
+        CLAMPED_HOW[place as usize].fetch_add(1, Ordering::Relaxed);
+        if place == ClampPlace::Prologue {
             let _ = self.open_pre();
             self.pre_clamps.push((set, pc));
-            CLAMPED_HOW[0].fetch_add(1, Ordering::Relaxed);
         } else {
             let cmd = self.cmd();
-            // (Work since the last barrier may write the arguments.)
-            if !clamp_early() || self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12) {
+            if place == ClampPlace::AfterBarrier {
                 global_barrier(cmd);
-                CLAMPED_HOW[2].fetch_add(1, Ordering::Relaxed);
-            } else {
-                CLAMPED_HOW[1].fetch_add(1, Ordering::Relaxed);
             }
             record_clamp(cmd, pipe, set, &pc);
             self.dyncache.cs_pipeline = pipe.pipeline;
@@ -27535,6 +27602,7 @@ impl Exec {
         }
         let t4 = tsc();
         self.since_unknown = true;
+        self.batch_blind = true;
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -28497,6 +28565,7 @@ impl Exec {
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
         // images written back.)
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
+        self.batch_blind |= unknown || !bound.stored.is_empty();
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
