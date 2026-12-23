@@ -44,13 +44,19 @@ pub fn set_dir(shaders: PathBuf) {
 /// values, [`base_push_wanted`]).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| ways(std::env::var("DS_FIXED_ADDRS").ok().as_deref(), None).0)
+    *ON.get_or_init(|| ways(cfg!(gpu_vulkan), std::env::var("DS_FIXED_ADDRS").ok().as_deref(), None).0)
 }
 
 /// From `DS_FIXED_ADDRS` and `DS_BASE_PUSH`: (fixed addresses asked for, start values wanted).
-/// Start values by default, everywhere; fixed addresses only when asked by name.
-fn ways(fixed: Option<&str>, push: Option<&str>) -> (bool, bool) {
-    (fixed == Some("1"), push != Some("0"))
+/// Where Vulkan runs (`vulkan`): start values by default, fixed addresses only when asked by name.
+/// Elsewhere (Metal, which has no start values yet): fixed addresses unless `DS_FIXED_ADDRS=0`, as
+/// before.
+fn ways(vulkan: bool, fixed: Option<&str>, push: Option<&str>) -> (bool, bool) {
+    if vulkan {
+        (fixed == Some("1"), push != Some("0"))
+    } else {
+        (fixed != Some("0"), false)
+    }
 }
 
 /// Whether capture and replay of device addresses is asked for on this system and driver
@@ -175,7 +181,7 @@ pub fn init() {
 /// `rdna::translate::set_base_push`) instead of reading them from their data's header: no address
 /// in programs or their keys. By default on Vulkan; `DS_BASE_PUSH=0`: from their header.
 fn base_push_wanted() -> bool {
-    ways(None, std::env::var("DS_BASE_PUSH").ok().as_deref()).1
+    ways(cfg!(gpu_vulkan), None, std::env::var("DS_BASE_PUSH").ok().as_deref()).1
 }
 
 /// How the bases are pushed on a driver: long programs keep their header reads anew on RADV, whose
@@ -249,10 +255,13 @@ mod tests {
 
     #[test]
     fn start_values_are_the_default_and_fixed_addresses_are_asked_for_by_name() {
-        assert_eq!(ways(None, None), (false, true));
-        assert_eq!(ways(Some("1"), None), (true, true));
-        assert_eq!(ways(Some("0"), Some("0")), (false, false));
-        assert_eq!(ways(Some("bench"), Some("1")), (false, true));
+        assert_eq!(ways(true, None, None), (false, true));
+        assert_eq!(ways(true, Some("1"), None), (true, true));
+        assert_eq!(ways(true, Some("0"), Some("0")), (false, false));
+        assert_eq!(ways(true, Some("bench"), Some("1")), (false, true));
+        // Metal: fixed addresses as before, no start values.
+        assert_eq!(ways(false, None, None), (true, false));
+        assert_eq!(ways(false, Some("0"), Some("1")), (false, false));
     }
 
     #[test]
