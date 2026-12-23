@@ -588,6 +588,38 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
+/// Whether the loop with header `at` in the program at `addr` reads the clock (`s_memrealtime`,
+/// `s_memtime`): a wait for a time to pass. Per program and loop, once.
+pub fn clock_spin(addr: u64, at: u32) -> bool {
+    static SEEN: Mutex<Option<HashMap<(u64, u32), bool>>> = Mutex::new(None);
+    if let Some(&b) = SEEN.lock().as_ref().and_then(|m| m.get(&(addr, at))) {
+        return b;
+    }
+    let b = code_slice(addr).is_some_and(|w| loop_reads_clock(w, at));
+    SEEN.lock().get_or_insert_with(HashMap::new).insert((addr, at), b);
+    b
+}
+
+/// Whether the loop with header `at` in `words` (from it to its last branch back to it) reads the
+/// clock.
+fn loop_reads_clock(words: &[u32], at: u32) -> bool {
+    let Some(code) = rdna::decode_program(words).ok().or_else(|| rdna::pcflow::decode_reachable(words)) else { return false };
+    let Some(end) = code.iter().filter(|i| i.pc >= at && i.branch_target() == Some(at)).map(|i| i.pc).max() else { return false };
+    code.iter().filter(|i| (at..=end).contains(&i.pc)).any(|i| matches!(i.name(), Some("s_memrealtime" | "s_memtime")))
+}
+
+#[test]
+fn a_loop_waiting_on_the_clock_is_told_apart() {
+    // 0: s_memrealtime s[0:1] ; 8: s_waitcnt ; 12: s_cmp_lt_u32 s0, s2 ; 16: s_cbranch_scc1 0 ; s_endpgm
+    let clock = [0xF494_0000, 0xFA00_0000, 0xBF8C_C07F, 0xBF0A_0200, 0xBF85_FFFB, 0xBF81_0000];
+    assert!(loop_reads_clock(&clock, 0));
+    // 0: s_add_u32 s0, s0, 1 ; 4: s_cmp_lt_u32 s0, s2 ; 8: s_cbranch_scc1 0 ; s_endpgm
+    let count = [0x8000_8100, 0xBF0A_0200, 0xBF85_FFFD, 0xBF81_0000];
+    assert!(!loop_reads_clock(&count, 0));
+    // (No loop there.)
+    assert!(!loop_reads_clock(&clock, 8));
+}
+
 /// The words of the function called at `addr`, as far as its flow goes (`pcflow::callee_words`; all
 /// of `code_slice`'s where that does not decode). Kept per address while they are unchanged.
 fn callee_slice(addr: u64) -> Option<&'static [u32]> {

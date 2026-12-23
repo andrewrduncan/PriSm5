@@ -343,6 +343,16 @@ pub static ACTION_NS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_PTR: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// Invocations stopped by the loop watchdog (`rdna::translate::LOOP_LIMIT`).
 pub static WATCHDOG_STOPS: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones in a loop that reads the clock (`shaders::clock_spin`): a wait for a time
+/// to pass, which a stop only shortens. (Taken by the loop the record names, the last stopped
+/// invocation's, for all of a batch's stops.)
+pub static WATCHDOG_CLOCK_STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// The status line's watchdog count, clock spins apart.
+fn watchdog_text() -> String {
+    let (n, c) = (WATCHDOG_STOPS.load(Ordering::Relaxed), WATCHDOG_CLOCK_STOPS.load(Ordering::Relaxed));
+    if c == 0 { n.to_string() } else { format!("{n} ({c} of them in loops that wait on the clock)") }
+}
 /// Fast clears performed (metadata writes, see `Exec::resolve_fast_clears`).
 pub static FAST_CLEARS: AtomicU64 = AtomicU64::new(0);
 /// Fill-kernel dispatches recorded as buffer fills (`Exec::fill_in_place`).
@@ -12803,6 +12813,11 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
         return;
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
+    let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
+    if super::shaders::clock_spin(addr, at) {
+        WATCHDOG_CLOCK_STOPS.fetch_add(n as u64, Ordering::Relaxed);
+    }
     report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
 }
 
@@ -30078,7 +30093,7 @@ pub fn status() -> String {
         ARGS_WAR_BARRIERS.load(Ordering::Relaxed),
         draw::DRAW_NOOP.load(Ordering::Relaxed),
         draw::DRAW_SKIPPED.load(Ordering::Relaxed),
-        WATCHDOG_STOPS.load(Ordering::Relaxed),
+        watchdog_text(),
         FAST_CLEARS.load(Ordering::Relaxed),
         FAST_CLEARS_KNOWN.load(Ordering::Relaxed),
         if clear_check() { format!(" ({} layers checked against their metadata, {} differing)", FAST_CLEARS_CHECKED[0].load(Ordering::Relaxed), FAST_CLEARS_CHECKED[1].load(Ordering::Relaxed)) } else { String::new() },
