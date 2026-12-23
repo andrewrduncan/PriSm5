@@ -17501,7 +17501,7 @@ fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bo
 
 #[cfg(test)]
 mod htile_tests {
-    use super::htile_clears;
+    use super::{htile_clears, htile_code};
     #[test]
     fn a_word_neither_cleared_nor_expanded_is_no_htile_code() {
         // Words of a title's buffer over an old HTILE (flips of white figures, 2026-12-23).
