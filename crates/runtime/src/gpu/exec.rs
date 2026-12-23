@@ -22746,7 +22746,8 @@ impl Exec {
     /// frame) until the completion thread had raised the one before.
     pub fn raise_after_gpu(&mut self, f: Action) -> Option<u64> {
         self.write_late_labels();
-        self.raises = 1;
+        // (Added to interrupts a held stretch carried in this batch, `held_effect`.)
+        self.raises += 1;
         let seq = self.after_gpu(f, None, false);
         self.raises = 0;
         seq
@@ -25238,8 +25239,10 @@ impl Exec {
     /// batch being recorded and performed once it completed, after the run's chunks and the
     /// stretch's work before it (`past_commit` submits them in that order); dropped with the
     /// stretch (`past_drop`: the packet is met again). False: no batch to carry it (the stretch
-    /// stops there as before).
-    pub fn held_effect(&mut self, f: Action) -> bool {
+    /// stops there as before). `raise`: an end-of-pipe interrupt, counted as `raise_after_gpu`
+    /// counts it (the open batch that goes on after the commit does not make the card wait for
+    /// the CPU because of it).
+    pub fn held_effect(&mut self, f: Action, raise: bool) -> bool {
         if !self.can_carry() {
             return false;
         }
@@ -25249,6 +25252,12 @@ impl Exec {
         if !self.recording || self.stopped {
             return false;
         }
+        // The labels held back before it are written first, by the GPU while the action list is
+        // still empty, as `after_gpu` writes them. After the push a label would be left to the
+        // CPU behind the carried action, unordered against later GPU writes of it (R3's F1,
+        // 2026-12-23).
+        self.write_late_labels();
+        self.raises += raise as usize;
         self.actions.push(f);
         HELD_EFFECTS[0].fetch_add(1, Ordering::Relaxed);
         true
@@ -29993,6 +30002,28 @@ mod block_copy_line_tests {
         assert!(l.find("0x2000").unwrap() < l.find("0x1000").unwrap(), "{l}");
         assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
         *GPU_RELOAD_BY.lock() = None;
+    }
+}
+
+#[cfg(test)]
+mod held_effect_tests {
+    /// R3's F1: labels held back are written before the carried action joins the list, so that
+    /// they still go to the GPU.
+    #[test]
+    fn a_carried_effect_writes_the_labels_held_back_first() {
+        let src = include_str!("exec.rs");
+        let body = &src[src.find("pub fn held_effect(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let (w, p) = (body.find("self.write_late_labels()").expect("labels written"), body.find("self.actions.push(f)").unwrap());
+        assert!(w < p, "labels before the action");
+        assert!(body.contains("self.raises += raise as usize"), "counted as an interrupt");
+    }
+
+    /// N1: an interrupt alone in a batch does not make later GPU writes wait for the CPU.
+    #[test]
+    fn carried_interrupts_count_as_interrupts() {
+        assert!(!super::writes_from_cpu(2, 2, false, 2));
+        assert!(super::writes_from_cpu(2, 1, false, 2));
     }
 }
 

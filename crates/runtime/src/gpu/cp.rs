@@ -6536,7 +6536,8 @@ impl Cp {
             // An effect without a memory write (an interrupt) rides with the held stretch,
             // performed after its batch, dropped with it (`Exec::held_effect`).
             if write.is_none() && self.carries_effects() {
-                if self.exec.as_mut().is_some_and(|e| e.held_effect(f)) {
+                let raise = end_of_pipe && self.cur_opcode as u32 == op::RELEASE_MEM as u32;
+                if self.exec.as_mut().is_some_and(|e| e.held_effect(f, raise)) {
                     self.fence_pending = false;
                     return None;
                 }
