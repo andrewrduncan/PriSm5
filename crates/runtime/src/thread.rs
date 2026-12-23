@@ -361,8 +361,62 @@ pub fn current_stack() -> Option<(u64, u64)> {
         let size = libc::pthread_get_stacksize_np(me) as u64;
         Some((top - size, size))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // (Without it a title's scePthreadAttrGet read address 0: Unity's garbage collector, which
+    // takes a thread's stack base as address + size, then scanned no thread's stack for roots and
+    // swept objects still in use: God of War on Windows, a finalizer on a cleared object.)
+    // (The low end is the reservation's, which fibers leave alone; the top is the TEB's
+    // StackBase, which a running fiber replaces with its own: the thread's is kept then.)
+    #[cfg(windows)]
+    unsafe {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
+        let hi = crate::hle::libs::fiber::thread_stack_top().unwrap_or(hi as u64);
+        let lo = lo as u64;
+        if hi > lo { Some((lo, hi - lo)) } else { None }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     None
+}
+
+/// [`current_stack`] for a title, with one warning where it is unknown: a collector that takes
+/// its roots' range from it would then scan no stack (a silent None hid that on Windows).
+pub fn title_stack() -> Option<(u64, u64)> {
+    let s = current_stack();
+    if s.is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::warn!("a title asking its thread's stack gets none: a garbage collector would scan no stacks"));
+    }
+    s
+}
+
+#[cfg(test)]
+mod stack_tests {
+    /// The calling thread's stack is known on every system and holds the caller's locals: a
+    /// collector that takes it as its roots' range sees them.
+    #[test]
+    fn the_calling_threads_stack_holds_its_locals() {
+        let local = 0u64;
+        let at = std::hint::black_box(&local) as *const u64 as u64;
+        let (lo, size) = super::current_stack().expect("the calling thread's stack");
+        assert!(size > 0 && lo <= at && at < lo + size, "{at:#x} outside {lo:#x}+{size:#x}");
+        // (And a guest thread's, made by `spawn_guest` as `spawn` makes it.)
+        let host_stack = (64usize << 10).max(256 << 10) + (1 << 20);
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::spawn_guest(
+            "stack test",
+            host_stack,
+            Box::new(move || {
+                let local = 0u64;
+                let at = std::hint::black_box(&local) as *const u64 as u64;
+                let _ = tx.send((at, super::current_stack()));
+            }),
+        )
+        .unwrap();
+        let (at, stack) = rx.recv().unwrap();
+        let (lo, size) = stack.expect("a guest thread's stack");
+        assert!(lo <= at && at < lo + size, "{at:#x} outside {lo:#x}+{size:#x}");
+        assert!(size as usize >= host_stack, "{size:#x} < {host_stack:#x}");
+    }
 }
 
 /// Starts a host thread that runs a guest thread function.

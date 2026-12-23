@@ -10318,6 +10318,8 @@ mod span_lookup_tests {
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
     /// reach pages that belong to someone else by then.
+    /// (Linux: only there are section views handed to the card as dma-bufs, `section_pieces`.)
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn an_import_over_two_joined_views_is_dropped_with_either() {
