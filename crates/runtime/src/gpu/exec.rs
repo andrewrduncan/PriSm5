@@ -22473,6 +22473,11 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
+                if run.is_none() {
+                    let told = [(hal::Aspects::DEPTH, occlusion::DEPTH), (hal::Aspects::STENCIL, occlusion::STENCIL)];
+                    let told = told.iter().filter(|t| aspects.contains(t.0)).fold(0, |m, t| m | t.1);
+                    self.occlusion_cleared(k.base, (k.width, k.height), told);
+                }
                 // (A clear read from memory, or one a later write was noted over, tells nothing of
                 // how much of the block is still the title's fill: not marked.)
                 if super::tune::htile_marks() {
@@ -24249,7 +24254,7 @@ impl Exec {
                 return true;
             }
         }
-        self.occlusion_batch_ends();
+        self.occlusion_doubt(occlusion::Doubt::Split);
         self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false)
     }
 
@@ -24308,6 +24313,8 @@ impl Exec {
             return;
         }
         LATE_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        // (A query whose first dump is written here can't be counted any more.)
+        self.occlusion_doubt(occlusion::Doubt::Split);
         let mut behind = false;
         for (a, v, end) in counter_pairs(&std::mem::take(&mut self.late_counters)) {
             if self.recording && self.actions.is_empty() {

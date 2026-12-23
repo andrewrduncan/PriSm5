@@ -6950,6 +6950,7 @@ impl Cp {
         };
         if let Some(why) = why {
             TESS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            self.draw_refused();
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::warn!("gpu[{}]: tessellated draw skipped ({why}; LS_HS_CONFIG {ls_hs:#x}, TF_PARAM {tf:#x})", self.name);
@@ -6960,6 +6961,7 @@ impl Cp {
         if args.instances > 1 && !instanced {
             // (Its other instances are missing: counted with the draws left out.)
             TESS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            self.draw_refused();
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::warn!("gpu[{}]: tessellated draw of {} instances: the first alone is drawn ({per_instance} patches an instance, {} at most)", self.name, args.instances, tess::MOST_PER_INSTANCE);
@@ -7078,6 +7080,15 @@ impl Cp {
             }
             self.set_reg(Space::Uc, 0x242, saved_prim);
             tg += tgs;
+        }
+    }
+
+    /// A draw of the title that is not handed to the executor (its form refused, its arguments not
+    /// usable): the visibility queries are told that it is missing.
+    fn draw_refused(&mut self) {
+        if let Some(mut e) = self.exec.take() {
+            e.draw_refused(self);
+            self.exec = Some(e);
         }
     }
 
@@ -7435,12 +7446,14 @@ impl Cp {
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {
             self.note("draws with 8-bit indices are not rendered yet");
+            self.draw_refused();
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !valid(a, rec) {
+                self.draw_refused();
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
@@ -7450,7 +7463,10 @@ impl Cp {
             let w = if indexed {
                 match self.checked_index_args(a, w) {
                     Some(w) => w,
-                    None => continue,
+                    None => {
+                        self.draw_refused();
+                        continue;
+                    }
                 }
             } else {
                 w
@@ -8447,6 +8463,9 @@ impl Cp {
                     if let Some(a) = args.as_ref() {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
+                }
+                if args.is_none() && multi.is_none() {
+                    self.draw_refused();
                 }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
