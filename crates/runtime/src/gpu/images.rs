@@ -2161,6 +2161,31 @@ pub fn htile_clears(v: u32, z_only: bool) -> (bool, bool) {
     (depth, !z_only && v == 0)
 }
 
+/// The words read back from an HTILE that are taken for a depth clear, as (mask, value) pairs: ZMASK 0
+/// (`htile_clears`) with a depth range a clear leaves, at the bottom, at the top or at the clear value
+/// `depth`. `kept`: the word a fill put there, whatever its range. A word nobody is known to have
+/// filled may be other data the title keeps in the block by now, while it still reads the depth
+/// itself: a half-float ends in the digit 0 one time in 16, and as a NaN (0x7e00) always, and each
+/// time the depth was cleared (Madden NFL's exposure over a 960x540 depth's HTILE, 2026-12-23: the
+/// field dark, the rest white until the next cut).
+pub fn htile_clear_words(z_only: bool, depth: f32, kept: Option<u32>) -> Vec<(u32, u32)> {
+    // (The range's top: max Z, or with stencil the base, 14 bits at 18 in both layouts. Below it the
+    // min Z, or the delta at 12 and stencil state at 4.)
+    let at = (depth.clamp(0.0, 1.0) * 16383.0) as u32;
+    let mut v = vec![(if z_only { u32::MAX } else { 0xFFFF_F00F }, 0), (0xFFFC_000F, 0xFFFC_0000)];
+    for z in [at, at + 1] {
+        if z > 0 && z < 0x3FFF {
+            v.push((0xFFFC_000F, z << 18));
+        }
+    }
+    if let Some(k) = kept.filter(|k| k & 0xF == 0) {
+        if !v.iter().any(|&(m, x)| k & m == x) {
+            v.push((u32::MAX, k));
+        }
+    }
+    v
+}
+
 pub fn aspects(f: hal::Format) -> hal::Aspects {
     f.aspects()
 }
@@ -14143,6 +14168,34 @@ mod htile_tests {
         let mut w = [0xffff_fff0u32; 16];
         w[9] = 0xffff_ffff;
         assert_eq!(super::uniform_htile(&w), None);
+    }
+
+    /// A word read back is a clear where its range can be one's; the title's own numbers are not.
+    #[test]
+    fn a_number_in_a_depths_htile_is_no_clear() {
+        let clear = |w: u32, z_only, depth, kept| super::htile_clear_words(z_only, depth, kept).iter().any(|&(m, v)| w & m == v);
+        for z_only in [false, true] {
+            for depth in [0.0, 1.0] {
+                assert!(clear(0, z_only, depth, None));
+                assert!(clear(0xffff_fff0, z_only, depth, None));
+                assert!(!clear(u32::MAX, z_only, depth, None));
+                // Half-floats: a NaN, 0.0042, 320.
+                for w in [0x7e00, 0x1c50, 0x5d00] {
+                    assert!(htile_clears(w, z_only).0);
+                    assert!(!clear(w, z_only, depth, None));
+                }
+            }
+        }
+        // Stencil state beside a cleared depth.
+        assert!(clear(0x30, false, 0.0, None) && !clear(0x30, true, 0.0, None));
+        // A clear value between: its own range. And a fill's word, whatever it says.
+        assert!(clear(8191 << 18, false, 0.5, None) && !clear(8191 << 18, false, 0.0, None));
+        assert!(clear(0x7e00, false, 0.0, Some(0x7e00)));
+        // Each of a word's pairs is one conditional clear on the GPU: at most one may hold.
+        for w in [0, 0x30, 0xffff_fff0, 8191 << 18, 0x7e00] {
+            let n = super::htile_clear_words(false, 0.5, Some(0x7e00)).iter().filter(|&&(m, v)| w & m == v).count();
+            assert!(n <= 1, "{w:#x}");
+        }
     }
 }
 

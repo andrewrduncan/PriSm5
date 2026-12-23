@@ -22083,8 +22083,8 @@ impl Exec {
             .iter()
             .map(|g| {
                 if super::images::is_depth(g.key.format) {
-                    // (`images::htile_clears`.)
-                    let mut v = vec![(0xF, 0, ClearAttachment::Depth(f32::from_bits(g.clear[0])))];
+                    let depth = f32::from_bits(g.clear[0]);
+                    let mut v: Vec<_> = super::images::htile_clear_words(g.clear[1] >> 31 != 0, depth, g.kept).into_iter().map(|(m, w)| (m, w, ClearAttachment::Depth(depth))).collect();
                     if g.clear[1] >> 31 == 0 && super::images::has_stencil(g.key.format) {
                         v.push((u32::MAX, 0, ClearAttachment::Stencil(g.clear[1] & 0xFF)));
                     }
@@ -22349,7 +22349,13 @@ impl Exec {
             let full = hal::Subresources { aspects: super::images::aspects(k.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: first, layers: count };
             let what = if super::images::is_depth(k.format) {
                 // HTILE (`images::htile_clears`; the layout bit rides in the stencil clear word's bit 31).
-                let (zc, sc) = super::images::htile_clears(v, c.clear[1] >> 31 != 0);
+                let z_only = c.clear[1] >> 31 != 0;
+                let (mut zc, mut sc) = super::images::htile_clears(v, z_only);
+                // (Read back, not known from a fill: the title's other data may lie there.)
+                if zc && c.known.is_none() && !super::images::htile_clear_words(z_only, f32::from_bits(c.clear[0]), c.kept).iter().any(|&(m, w)| v & m == w) {
+                    self.report(format!("images: HTILE value {v:#x} of {:#x} is no clear's: other data in the block", k.base));
+                    (zc, sc) = (false, false);
+                }
                 if !zc && !sc {
                     if v & 0xF != 0xF {
                         self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", k.base));
