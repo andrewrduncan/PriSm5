@@ -711,6 +711,8 @@ pub fn pair_masks(code: &[Inst], wave64: bool) -> (HashSet<u32>, HashSet<u32>) {
     let held = |i: &Inst| {
         matches!(i.base_name(), Some("s_barrier" | "v_readlane_b32" | "v_readfirstlane_b32" | "v_writelane_b32"))
             || (i.enc == Enc::Ds && !i.ds_gds())
+            // (Of GDS: the ordered count takes the workgroup's barriers; global wave syncs.)
+            || i.base_name().is_some_and(|n| n.starts_with("ds_ordered_count") || n.starts_with("ds_gws"))
             || (i.enc == Enc::Mubuf && (i.w0 >> 16) & 1 != 0)
     };
     let ranges: Vec<(u32, u32, u32)> = code
