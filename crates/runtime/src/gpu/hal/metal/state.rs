@@ -195,4 +195,112 @@ mod tests {
         }
         assert_eq!(n, 15);
     }
+
+    /// A depth-compare sampler made here compares as Vulkan does (reference OP texel): a D16
+    /// texel of 0.5 with GreaterEqual passes for a reference of 0.6 and fails for 0.4, by
+    /// sample_compare and gather_compare, through a depth2d and through a texture2d cast to one
+    /// (spirv-cross's `spvDepthCast` for images declared without depth).
+    #[test]
+    fn compare_samplers_compare_reference_to_texel() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLBlitCommandEncoder, MTLResource, MTLTexture, MTLSamplerState, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLLibrary, MTLOrigin, MTLPixelFormat, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage};
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
+        let src = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void k(depth2d<float> d [[texture(0)]], texture2d<float> c [[texture(1)]], sampler s [[sampler(0)]], device float* o [[buffer(0)]], constant float& r [[buffer(1)]]) {
+    float2 uv = float2(0.5, 0.5);
+    o[0] = d.sample_compare(s, uv, r, level(0));
+    o[1] = d.gather_compare(s, uv, r).x;
+    o[2] = reinterpret_cast<thread const depth2d<float>&>(c).gather_compare(s, uv, r, int2(1, -1)).y;
+}"#;
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(src), None).expect("library");
+        let ps = dev.newComputePipelineStateWithFunction_error(&lib.newFunctionWithName(&NSString::from_str("k")).expect("function")).expect("pipeline");
+        let q = dev.newCommandQueue().expect("queue");
+        let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::Depth16Unorm, 8, 8, false) };
+        td.setUsage(MTLTextureUsage::ShaderRead);
+        td.setStorageMode(MTLStorageMode::Private);
+        let t = dev.newTextureWithDescriptor(&td).expect("texture");
+        let half: Vec<u8> = std::iter::repeat(0x8000u16.to_le_bytes()).take(64).flatten().collect();
+        let src_buf = unsafe { dev.newBufferWithBytes_length_options(std::ptr::NonNull::new(half.as_ptr() as *mut _).unwrap(), half.len(), MTLResourceOptions::StorageModeShared) }.expect("buffer");
+        let cb = q.commandBuffer().expect("command buffer");
+        let bl = cb.blitCommandEncoder().expect("blit");
+        unsafe {
+            bl.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(&src_buf, 0, 16, 128, MTLSize { width: 8, height: 8, depth: 1 }, &t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 });
+        }
+        bl.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let d = SamplerDesc {
+            mag: Filter::Linear,
+            min: Filter::Linear,
+            mip: Filter::Nearest,
+            address: [AddressMode::ClampToEdge; 3],
+            lod_bias: 0.0,
+            min_lod: 0.0,
+            max_lod: 15.0,
+            anisotropy: None,
+            compare: Some(CompareOp::GreaterOrEqual),
+            border: BorderColor::TransparentBlack,
+        };
+        let (smp, _) = sampler(&dev, &d).expect("sampler");
+        for (r, want) in [(0.6f32, 1.0f32), (0.4, 0.0)] {
+            let out = dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).expect("buffer");
+            let cb = q.commandBuffer().expect("command buffer");
+            let e = cb.computeCommandEncoder().expect("encoder");
+            e.setComputePipelineState(&ps);
+            unsafe {
+                e.setTexture_atIndex(Some(&t), 0);
+                e.setTexture_atIndex(Some(&t), 1);
+                e.setSamplerState_atIndex(Some(&smp), 0);
+                e.setBuffer_offset_atIndex(Some(&out), 0, 0);
+                e.setBytes_length_atIndex(std::ptr::NonNull::new(&r as *const f32 as *mut _).unwrap(), 4, 1);
+            }
+            let one = MTLSize { width: 1, height: 1, depth: 1 };
+            e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+            e.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let v = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, 3) };
+            assert_eq!(v, [want; 3], "reference {r} against texel 0.5 with GreaterEqual: [sample, gather, cast gather]");
+        }
+        // The same through an argument buffer holding the texture's and the sampler's resource
+        // IDs, as the translated shaders get them.
+        let src2 = r#"#include <metal_stdlib>
+using namespace metal;
+struct Set { texture2d<float> c [[id(0)]]; sampler s [[id(1)]]; };
+kernel void k(constant Set& set [[buffer(2)]], device float* o [[buffer(0)]], constant float& r [[buffer(1)]]) {
+    float2 uv = float2(0.5, 0.5);
+    texture2d<float> c = set.c;
+    o[0] = reinterpret_cast<thread const depth2d<float>&>(c).sample_compare(set.s, uv, r, level(0));
+    o[1] = reinterpret_cast<thread const depth2d<float>&>(c).gather_compare(set.s, uv, r).x;
+    o[2] = reinterpret_cast<thread const depth2d<float>&>(c).gather_compare(set.s, uv, r, int2(1, -1)).y;
+}"#;
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(src2), None).expect("library");
+        let ps = dev.newComputePipelineStateWithFunction_error(&lib.newFunctionWithName(&NSString::from_str("k")).expect("function")).expect("pipeline");
+        let ab = dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).expect("buffer");
+        unsafe {
+            let p = ab.contents().as_ptr() as *mut u64;
+            p.write(std::mem::transmute::<_, u64>(t.gpuResourceID()));
+            p.add(1).write(std::mem::transmute::<_, u64>(smp.gpuResourceID()));
+        }
+        for (r, want) in [(0.6f32, 1.0f32), (0.4, 0.0)] {
+            let out = dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).expect("buffer");
+            let cb = q.commandBuffer().expect("command buffer");
+            let e = cb.computeCommandEncoder().expect("encoder");
+            e.setComputePipelineState(&ps);
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&ab), 0, 2);
+                e.useResource_usage(objc2::runtime::ProtocolObject::from_ref(&*t), objc2_metal::MTLResourceUsage::Read);
+                e.setBuffer_offset_atIndex(Some(&out), 0, 0);
+                e.setBytes_length_atIndex(std::ptr::NonNull::new(&r as *const f32 as *mut _).unwrap(), 4, 1);
+            }
+            let one = MTLSize { width: 1, height: 1, depth: 1 };
+            e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+            e.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let v = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, 3) };
+            assert_eq!(v, [want; 3], "argument buffer: reference {r} against texel 0.5 with GreaterEqual: [sample, gather, offset gather]");
+        }
+    }
 }

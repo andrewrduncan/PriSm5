@@ -340,6 +340,51 @@ pub static FENCE_NS: AtomicU64 = AtomicU64::new(0);
 pub static ACTION_NS: AtomicU64 = AtomicU64::new(0);
 /// Watchdog record of `Fixed` (host visible; null before GPU execution starts).
 static WATCHDOG_PTR: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Diagnosis (`DS_CRUMBS=1`): after each dispatch a batch records serially, the GPU writes its
+/// position in the batch (from 1) into a host-visible slot of its queue, so a batch still running
+/// after 2 s names the dispatch the GPU had reached (`wait_release_done`). The batch log's
+/// "dispatch of cs X took N ms" is CPU recording time and cannot. Approximate where the device
+/// does not order the write after the dispatch's completion; off by default (one fill a dispatch).
+mod crumbs {
+    use std::sync::OnceLock;
+    pub const SLOTS: usize = 64;
+    struct Crumbs {
+        buf: super::hal::Buffer,
+        ptr: usize,
+    }
+    // (The buffer handle is only recorded into command buffers.)
+    unsafe impl Send for Crumbs {}
+    unsafe impl Sync for Crumbs {}
+    static C: OnceLock<Option<Crumbs>> = OnceLock::new();
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_CRUMBS").ok().as_deref() == Some("1"))
+    }
+    fn get() -> Option<&'static Crumbs> {
+        C.get_or_init(|| {
+            let usage = super::hal::BufUsage::STORAGE | super::hal::BufUsage::TRANSFER_DST;
+            let (buf, _, ptr) = super::hal::host_buffer(SLOTS as u64 * 4, usage).ok()?;
+            unsafe { std::ptr::write_bytes(ptr, 0, SLOTS * 4) };
+            Some(Crumbs { buf, ptr: ptr as usize })
+        })
+        .as_ref()
+    }
+    /// The slot of queue `name`.
+    pub fn slot(name: &str) -> usize {
+        name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % SLOTS
+    }
+    /// Records the write of `value` into `name`'s slot.
+    pub fn record(cmd: super::hal::CmdBuffer, name: &str, value: u32) {
+        if let Some(c) = get() {
+            super::hal::Cmd::raw(cmd).fill_buffer(c.buf, slot(name) as u64 * 4, 4, value);
+        }
+    }
+    /// What `name`'s slot holds now.
+    pub fn read(name: &str) -> Option<u32> {
+        get().map(|c| unsafe { std::ptr::read_volatile((c.ptr as *const u32).add(slot(name))) })
+    }
+}
 /// Invocations stopped by the loop watchdog (`rdna::translate::LOOP_LIMIT`).
 pub static WATCHDOG_STOPS: AtomicU64 = AtomicU64::new(0);
 /// Fast clears performed (metadata writes, see `Exec::resolve_fast_clears`).
@@ -7179,6 +7224,48 @@ pub(crate) mod replay_completion {
     }
 }
 
+/// Whether a batch's first barrier may be marked for cutting at a seam. Not where it also stands
+/// for one the title asked for (`barrier_wanted`): a compute queue's run holds the title's flushes,
+/// and one between two of its chunks is the first thing in the later chunk (`cp`'s `par_event`; it
+/// ends a run on the graphics queue, where what sets `barrier_wanted` inside one, the title's
+/// timestamps, orders nothing). An indirect dispatch and its clamp rely on it (`clamp_place`).
+/// Compute workers record into lists only with `DS_RECORD_DEFER`'s bit 8, off by default.
+fn lead_may_be_cut(compute_queue: bool, wanted: bool) -> bool {
+    !(compute_queue && wanted)
+}
+
+#[test]
+fn a_barrier_the_title_asked_for_is_not_cut() {
+    assert!(!lead_may_be_cut(true, true));
+    assert!(lead_may_be_cut(true, false));
+    assert!(lead_may_be_cut(false, true));
+    assert!(lead_may_be_cut(false, false));
+}
+
+/// Whether a batch can share a submission with others.
+fn plain(s: &SubmitSpec) -> bool {
+    s.xpre.is_none() && !s.on_c && s.cpu_wait == 0
+}
+
+/// Whether a batch can go behind another in one submission. Not one whose prologue reads what
+/// earlier batches write (`SubmitSpec::pre_reads`): a fused group's prologues all run first
+/// (`seamless_replay`), and its first barrier may be cut there. `clamp_place` relies on it.
+fn joins_group(s: &SubmitSpec) -> bool {
+    plain(s) && !s.pre_reads
+}
+
+#[test]
+fn a_batch_whose_prologue_reads_is_not_fused_behind_another() {
+    let spec = |pre_reads| SubmitSpec {
+        xpre: None, pre: None, cmd: hal::CmdBuffer::default(), lists: None, wait: 0, on_c: false, pre_on_c: false,
+        pre_reads, awaited: false, xwait: 0, cpu_wait: 0, name: String::new(),
+    };
+    assert!(joins_group(&spec(false)));
+    assert!(!joins_group(&spec(true)));
+    // (It can begin a group.)
+    assert!(plain(&spec(true)));
+}
+
 /// Submits batches in sequence order: consecutive ones on the main queue
 /// without a copy-queue part go to Vulkan in one call (`tune
 /// submit_coalesce`: at most that many; the GPU then starts each right
@@ -7195,7 +7282,6 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
         }
     };
-    let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
     // (A group signals once, after its last batch: a thread waiting for an earlier one went on
     // only when the others had run too, 1.5 to 2.7 ms later at Galactic Racer's command lists.)
     let ends_group = |(seq, s): &(u64, SubmitSpec)| {
@@ -7211,7 +7297,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j].1.pre_reads && !ends_group(&specs[j - 1]) {
+            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !ends_group(&specs[j - 1]) {
                 j += 1;
             }
         }
@@ -9202,7 +9288,58 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// the owning queue's submit request): a command processor about to block on
 /// one asks the owner to submit, which registers its promise.
 /// Plain labels [held back, written again before that, left to the CPU] (`Exec::late_label`).
-pub static LATE_LABELS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (The fourth: command processor reads that waited for one, `Cp::sync_reads`.)
+pub static LATE_LABELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Whether one of `labels` (address, value, bytes) lies in one of `reads` (address, bytes).
+fn late_label_in(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
+    labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r.saturating_add(n) && r < a + b as u64))
+}
+
+#[test]
+fn a_read_of_a_label_held_back_is_seen() {
+    let held = [(0x1000, 0, 4u8), (0x2008, 7, 8)];
+    assert!(late_label_in(&held, &[(0x1000, 4)]) && late_label_in(&held, &[(0xFF0, 0x11)]) && late_label_in(&held, &[(0x3000, 4), (0x200C, 4)]));
+    assert!(!late_label_in(&held, &[(0xFF0, 0x10), (0x1004, 4), (0x2010, 8)]) && !late_label_in(&held, &[]) && !late_label_in(&[], &[(0, u64::MAX)]));
+}
+
+/// The values each label keeps of those written over while it was held back (`replace_late`).
+const PASSED_KEEP: usize = 8;
+
+/// Gives the label held back at `i` its next value `v`. A queue that comes to wait for the label
+/// after this must still learn of the one it had (the console's writes each reach memory, and a
+/// queue waiting there for "equal" sees every one): it goes to `passed`, the last `PASSED_KEEP`
+/// of each label.
+fn replace_late(labels: &mut Vec<(u64, u64, u8)>, i: usize, v: u64, passed: &mut Vec<(u64, u64, u8)>) {
+    let (a, old, bytes) = labels.remove(i);
+    labels.push((a, v, bytes));
+    if old == v {
+        return;
+    }
+    let same = |p: &(u64, u64, u8)| p.0 == a && p.2 == bytes;
+    if passed.iter().filter(|p| same(p)).count() >= PASSED_KEEP {
+        if let Some(first) = passed.iter().position(same) {
+            passed.remove(first);
+        }
+    }
+    passed.push((a, old, bytes));
+}
+
+#[test]
+fn a_label_written_over_keeps_the_values_it_had() {
+    let (mut held, mut passed) = (vec![(0x630, 0x11b, 8u8), (0x640, 5, 4)], Vec::new());
+    replace_late(&mut held, 0, 0x11f, &mut passed);
+    assert_eq!((&held[..], &passed[..]), (&[(0x640, 5, 4), (0x630, 0x11f, 8)][..], &[(0x630, 0x11b, 8)][..]));
+    // The same value again is no step.
+    replace_late(&mut held, 0, 5, &mut passed);
+    assert_eq!(passed.len(), 1);
+    // The last ones of each label.
+    for v in 0x120..0x130 {
+        let i = held.iter().position(|l| l.0 == 0x630).unwrap();
+        replace_late(&mut held, i, v, &mut passed);
+    }
+    assert_eq!(passed.iter().map(|p| p.1).collect::<Vec<_>>(), (0x127..0x12f).collect::<Vec<_>>());
+}
+
 /// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
 /// each written in its place, ending the run).
 pub fn late_labels_on() -> bool {
@@ -9216,7 +9353,15 @@ fn late_labels_part() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU", v[0] + v[1], v[1], v[2])
+    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads waited for one", v[0] + v[1], v[1], v[2], v[3])
+}
+
+/// The status line's part for `images::CMASK_AGAIN` (empty while none was).
+fn cmask_again_part() -> String {
+    match super::images::CMASK_AGAIN.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("; CMASKs the title wrote over, marked drawn again {n}"),
+    }
 }
 
 static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
@@ -9577,6 +9722,18 @@ fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[
     hal::Cmd::raw(cmd).dispatch(1, 1, 1);
 }
 
+/// The barrier behind a clamp among the commands: its slot, for the dispatch's size and for a
+/// program that reads its size from its data (`Spec::partial`). It orders nothing else, so it does
+/// not count as a full barrier anywhere. (Metal: a full one, as before.)
+fn clamp_written(cmd: hal::CmdBuffer) {
+    if cfg!(gpu_metal) {
+        return global_barrier(cmd);
+    }
+    note_vk(VK_BARRIERS);
+    let mb = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ);
+    hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::DRAW_INDIRECT | hal::Stages::COMPUTE, &[mb], &[]);
+}
+
 /// Each copy of a home back into guest memory lists its range for the clamps (`Exec::copied`, or
 /// `note_write`), and the prologue's condition asks for it. (By this file's text: the recorders
 /// need a device.)
@@ -9589,21 +9746,443 @@ fn homes_copied_back_keep_clamps_of_their_words_out_of_the_prologue() {
         &source[at..at + end]
     };
     for name in ["homes_evict_all", "home_write_back"] {
-        assert!(body(name).contains("self.copied.insert(a, n)"), "{name} does not list its range");
+        assert!(body(name).contains("self.note_copied(a, n)"), "{name} does not list its range");
     }
     assert!(body("evict_watched_homes").contains("self.note_write("));
-    assert!(body("clamp_indirect").contains("!self.copied.overlaps_any(&r)"));
+    assert!(body("clamp_indirect").contains("self.copied.overlaps_any(&r)"));
 }
 
 /// Clamps of indirect arguments recorded [in a batch's prologue, among its dispatches with one
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Where an indirect dispatch's size clamp is recorded (`CLAMPED_HOW`'s index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClampPlace {
+    /// In the batch's prologue, before all of the batch's work.
+    Prologue = 0,
+    /// Among the batch's commands, with no barrier of its own before it.
+    InPlace = 1,
+    /// Among the batch's commands, behind a barrier of its own.
+    AfterBarrier = 2,
+}
+
+/// What the executor knows when placing a clamp (`clamp_place`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClampSeen {
+    /// `clamp_early()`: the prologue may be used at all (not on Metal).
+    pub early: bool,
+    /// The batch has a prologue to use (not held, not past a growth, not async compute).
+    pub prologue_ok: bool,
+    /// Since the batch began, work wrote where the lists cannot see (`Unseen::in_batch`).
+    pub blind: bool,
+    /// A write the batch's lists hold lies over the arguments.
+    pub listed: bool,
+    /// A write since the last barrier (or an open CP write) lies over the arguments.
+    pub since_barrier: bool,
+}
+
+/// The prologue runs before everything recorded in the batch so far, so a clamp goes there
+/// only if none of that can write its arguments: no listed write over them, and no write the
+/// lists cannot see (computed addresses, shadows, linear images: `unseen_by`).
+///
+/// Among the commands it reads the arguments where the dispatch itself would have, so it needs no
+/// more order than the dispatch has: the title's own barrier is recorded before it already, a full
+/// one (`dispatch_inner`, `barrier_wanted`), and where the title asked for none the dispatch's own
+/// read of the arguments is as unordered. A barrier of its own comes only before writes the lists
+/// know since the last full barrier: a write the title does order, by an open CP write's or a
+/// fill's, or one of our own copies the title does not know of. (Asked of the whole batch, and then
+/// of unseen work since the barrier, two thirds of a race's 850,000 clamps had two barriers.)
+pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
+    // (What ran before the batch's first barrier was submitted before it, and `end_pre` records a
+    // full barrier before the prologue's clamps. A batch with any is never fused behind another,
+    // `joins_group`, so that barrier is not cut and no earlier batch's commands come after its
+    // prologue.)
+    if s.early && s.prologue_ok && !s.blind && !s.listed && !s.since_barrier {
+        ClampPlace::Prologue
+    } else if !s.early || s.since_barrier {
+        ClampPlace::AfterBarrier
+    } else {
+        ClampPlace::InPlace
+    }
+}
+
+/// Work recorded that may write memory the write lists do not hold: a program that computes
+/// addresses or writes through shadows, commands appended without their writes (`unseen_by`; a
+/// draw or a store to an image as such is none of it). Whether any came since the batch began
+/// decides whether a clamp may go ahead of it all, into the prologue. (A clamp among the commands
+/// does not ask: `clamp_place`.)
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Unseen {
+    in_batch: bool,
+    /// What it was since the batch began (`unseen` bits, for `CLAMP_WHY`).
+    why: u8,
+    /// Counting only (`ClampRide`): whether any came since the last full barrier.
+    since_barrier: bool,
+    /// ... how many clamps were recorded among the commands since then.
+    clamps: u32,
+    /// ... and what the barrier the title asked for before the next clamp could have done for it.
+    ride: ClampRide,
+}
+
+/// Whether a clamp recorded among the commands could have gone before the barrier the title asked
+/// for ahead of its dispatch, which would then order the clamp's result as well: nothing written
+/// since the barrier before that one may reach its arguments. Counted (`CLAMP_RIDES`), not done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClampRide {
+    /// The title asked for no barrier there.
+    #[default]
+    NoBarrier = 0,
+    /// It could.
+    Could = 1,
+    /// The arguments were written since the barrier before.
+    Written = 2,
+    /// Unseen work was recorded since then.
+    Unseen = 3,
+}
+
+fn clamp_ride(written: bool, unseen: bool) -> ClampRide {
+    match (written, unseen) {
+        (true, _) => ClampRide::Written,
+        (_, true) => ClampRide::Unseen,
+        _ => ClampRide::Could,
+    }
+}
+
+/// By `ClampRide`.
+static CLAMP_RIDES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Stretches between two full barriers with 1, 2, 3 to 4, 5 to 8 and more clamps among their
+/// commands, and the clamps in them.
+static CLAMP_STRETCHES: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+fn stretch_bucket(clamps: u32) -> usize {
+    match clamps {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
+/// The kinds of unseen work (`Unseen::why`).
+pub(crate) mod unseen {
+    /// A draw one of whose programs is of the kinds below (on Metal: any draw).
+    pub const DRAW: u8 = 2;
+    /// A store to an image (on Metal only).
+    pub const IMAGE_STORE: u8 = 4;
+    /// A program that computes the addresses it writes (`shaders::writes_unbound`).
+    pub const COMPUTED: u8 = 8;
+    /// Loads or resources the card resolves.
+    pub const GPU_RESOLVED: u8 = 16;
+    /// Writes through a shadow copy, copied back after it.
+    pub const SHADOW: u8 = 32;
+    /// A linear image written back.
+    pub const LINEAR: u8 = 64;
+    /// Commands appended to an open run.
+    pub const APPENDED: u8 = 128;
+    /// By bit, from bit 1.
+    pub const NAMES: [&str; 7] = ["draw", "image store", "computed address", "resolved on the card", "shadow copy", "linear image", "appended commands"];
+}
+
+/// Whether an image may lie in guest memory or the mirror itself, so that a draw into it or a
+/// store to it writes what a clamp reads. Not on Vulkan: every image has memory of its own there
+/// (`hal::vulkan`'s images; no buffer lies over it), and what goes back to guest memory goes by
+/// copies: a linear image's after the batch's dispatches (`linear_write_back`, those dispatches
+/// count as `unseen::LINEAR`). A copy out of an image into guest memory or the mirror puts its
+/// range on a list the clamps ask (`Exec::note_copied`, or `note_write`): the test
+/// `copies_into_guest_memory_are_listed` holds the recorders there are.
+const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
+
+/// The kinds of unseen work a program is as bound (`unseen` bits; 0: all it writes is on the lists).
+/// One that only loads through addresses it computes is none (290,582 of a race's 959,000 clamps
+/// were kept out of the prologue for programs that reach such addresses, loads included).
+fn unseen_by(tr: &shaders::Translated, bound: &Bound) -> u8 {
+    unseen_kinds(tr.writes_unbound, tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
+}
+
+fn unseen_kinds(computed: bool, resolved: bool, shadows: bool, linear: bool, stores_images: bool) -> u8 {
+    [
+        (stores_images && IMAGES_IN_GUEST_MEMORY, unseen::IMAGE_STORE),
+        (computed, unseen::COMPUTED),
+        (resolved, unseen::GPU_RESOLVED),
+        (shadows, unseen::SHADOW),
+        (linear, unseen::LINEAR),
+    ]
+    .iter()
+    .filter(|k| k.0)
+    .fold(0, |a, k| a | k.1)
+}
+
+/// A draw's, of its programs' kinds: its targets and image stores write no guest memory, the
+/// buffers it writes are on the lists (`Exec::note_write` for each bound one), and what else its
+/// programs reach is asked as of a dispatch.
+fn unseen_draw(stages: impl IntoIterator<Item = u8>) -> u8 {
+    let any = stages.into_iter().fold(0, |a, k| a | k) != 0;
+    if any || IMAGES_IN_GUEST_MEMORY { unseen::DRAW } else { 0 }
+}
+
+/// Clamps kept out of the prologue by unseen work alone, by the kinds the batch had until then.
+static CLAMP_WHY: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Clamps kept out of it by something else too: not allowed here (Metal, a held stretch, a batch
+/// joined by another), its arguments written in the batch, or since the last barrier.
+static CLAMP_ELSE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Of clamps counted by the kinds their batch had, those that would go into the prologue if the
+/// kinds in `free` did not count.
+fn clamps_freed(by: &[u64; 256], free: u8) -> u64 {
+    by.iter().enumerate().filter(|&(k, _)| k as u8 & !free == 0).map(|(_, n)| n).sum()
+}
+
+/// Status lines of `CLAMP_WHY` and `CLAMP_ELSE`.
+fn clamp_why_lines() -> String {
+    use unseen::*;
+    let by: [u64; 256] = std::array::from_fn(|k| CLAMP_WHY[k].load(Ordering::Relaxed));
+    let e: [u64; 3] = std::array::from_fn(|k| CLAMP_ELSE[k].load(Ordering::Relaxed));
+    let has: Vec<String> = (1..8).map(|b| format!("{} {} ({} alone)", NAMES[b - 1], by.iter().enumerate().filter(|(k, _)| k >> b & 1 != 0).map(|(_, n)| n).sum::<u64>(), by[1 << b])).collect();
+    let mut top: Vec<(u64, usize)> = by.iter().copied().enumerate().map(|(k, n)| (n, k)).filter(|x| x.0 != 0).collect();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = top.iter().take(6).map(|(n, k)| format!("{k:#04x} {n}")).collect();
+    let r = CLAMP_RIDES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let st = CLAMP_STRETCHES.each_ref().map(|c| format!("{} with {}", c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed)));
+    let rides = format!(
+        "    clamps among the commands: before the title's own barrier {} could have gone; arguments written since the barrier before {}, unseen work since then {}, no title barrier there {}; stretches between barriers with 1, 2, 3-4, 5-8, more clamps: {}\n",
+        r[1], r[2], r[3], r[0], st.join(", ")
+    );
+    rides + &format!(
+        "    clamps kept out of the prologue: {} by unseen work alone; not allowed there {}, arguments written in the batch {}, since the last barrier {}\n    ... by the unseen work their batch had: {}; none named {}; most met together: {}\n    ... into the prologue if these did not count: draws {}, image stores {}, both {}\n",
+        by.iter().sum::<u64>(), e[0], e[1], e[2], has.join(", "), by[0], top.join(", "),
+        clamps_freed(&by, DRAW), clamps_freed(&by, IMAGE_STORE), clamps_freed(&by, DRAW | IMAGE_STORE),
+    )
+}
+
+impl Unseen {
+    /// A batch begins, on whichever recorder: it has written nothing.
+    fn batch_begins(&mut self) {
+        self.barrier();
+        *self = Unseen::default();
+    }
+
+    /// Such work was recorded.
+    /// (0: it was none, nothing changes.)
+    fn recorded(&mut self, why: u8) {
+        if why == 0 {
+            return;
+        }
+        *self = Unseen { in_batch: true, why: self.why | why, since_barrier: true, ..*self };
+    }
+
+    /// A clamp went among the commands.
+    fn clamp_among(&mut self) {
+        CLAMP_RIDES[std::mem::take(&mut self.ride) as usize].fetch_add(1, Ordering::Relaxed);
+        self.clamps += 1;
+    }
+
+    /// A full barrier: the stretch before it ends.
+    fn barrier(&mut self) {
+        self.since_barrier = false;
+        let n = std::mem::take(&mut self.clamps);
+        if n != 0 {
+            let b = &CLAMP_STRETCHES[stretch_bucket(n)];
+            b[0].fetch_add(1, Ordering::Relaxed);
+            b[1].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod unseen_tests {
+    use super::*;
+
+    /// Where a clamp goes with these marks, its arguments in no list.
+    fn place(u: Unseen) -> ClampPlace {
+        clamp_place(ClampSeen { early: true, prologue_ok: true, blind: u.in_batch, ..Default::default() })
+    }
+
+    /// The same where the prologue may not be used (a held stretch, a compute batch).
+    fn place_among(u: Unseen) -> ClampPlace {
+        clamp_place(ClampSeen { early: true, prologue_ok: false, blind: u.in_batch, ..Default::default() })
+    }
+
+    /// Unseen work bars the prologue for the rest of its batch and asks for no barrier of the
+    /// clamp's own: the dispatch would read its arguments there with the same order. The next
+    /// batch is open again.
+    #[test]
+    fn unseen_work_bars_the_prologue_alone() {
+        let mut u = Unseen::default();
+        assert_eq!((place(u), place_among(u)), (ClampPlace::Prologue, ClampPlace::InPlace));
+        u.recorded(unseen::COMPUTED);
+        assert_eq!((place(u), place_among(u)), (ClampPlace::InPlace, ClampPlace::InPlace));
+        u.batch_begins();
+        assert_eq!(place(u), ClampPlace::Prologue);
+    }
+
+    /// Work that is unseen itself and reads clamped arguments: what it writes comes after its clamp,
+    /// so only what was recorded before it bars the prologue. (Marked before its clamp was placed,
+    /// it kept its own clamp out.)
+    #[test]
+    fn its_own_writes_do_not_bar_its_own_clamp() {
+        let mut u = Unseen::default();
+        for own in [ClampPlace::Prologue, ClampPlace::InPlace] {
+            assert_eq!(place(u), own);
+            u.recorded(unseen::COMPUTED);
+        }
+    }
+
+    /// A clamp could go before the title's barrier only past work that cannot write its
+    /// arguments; a barrier starts that anew, the batch's marks stay.
+    #[test]
+    fn a_clamp_rides_only_past_work_that_leaves_its_arguments() {
+        assert_eq!(clamp_ride(false, false), ClampRide::Could);
+        assert_eq!(clamp_ride(true, false), ClampRide::Written);
+        assert_eq!(clamp_ride(true, true), ClampRide::Written);
+        assert_eq!(clamp_ride(false, true), ClampRide::Unseen);
+        let mut u = Unseen::default();
+        u.recorded(unseen::COMPUTED);
+        assert!(u.since_barrier);
+        u.barrier();
+        assert!(!u.since_barrier && u.in_batch);
+        assert_eq!([1, 2, 3, 4, 5, 8, 9, 100].map(stretch_bucket), [0, 1, 2, 2, 3, 3, 4, 4]);
+    }
+
+    /// The kinds add up over the batch, the next batch forgets them.
+    #[test]
+    fn a_batch_names_its_unseen_work() {
+        let mut u = Unseen::default();
+        u.recorded(unseen::DRAW);
+        u.recorded(unseen::COMPUTED);
+        assert_eq!(u.why, unseen::DRAW | unseen::COMPUTED);
+        u.batch_begins();
+        assert_eq!(u.why, 0);
+    }
+
+    /// A draw into images of their own and a dispatch storing to such leave the prologue open; a linear image's store, a computed address, a resource the
+    /// card resolves and a shadow bar it, in a dispatch and in either of a draw's programs.
+    #[test]
+    #[cfg(not(gpu_metal))]
+    fn images_of_their_own_are_not_unseen() {
+        let stores = unseen_kinds(false, false, false, false, true);
+        for why in [stores, unseen_draw([0, 0]), unseen_draw([0, stores]), unseen_draw([])] {
+            let mut u = Unseen::default();
+            u.recorded(why);
+            assert_eq!(place(u), ClampPlace::Prologue);
+        }
+        for k in 0..4 {
+            let why = unseen_kinds(k == 0, k == 1, k == 2, k == 3, true);
+            for why in [why, unseen_draw([why, 0]), unseen_draw([0, why])] {
+                let mut u = Unseen::default();
+                u.recorded(why);
+                assert_eq!(place(u), ClampPlace::InPlace, "kind {k}");
+            }
+        }
+    }
+
+    /// Nothing recorded does not clear the marks of what was.
+    #[test]
+    fn listed_work_leaves_the_marks() {
+        let mut u = Unseen::default();
+        u.recorded(unseen::COMPUTED);
+        u.recorded(0);
+        assert_eq!(place(u), ClampPlace::InPlace);
+        assert_eq!(u.why, unseen::COMPUTED);
+    }
+
+    /// A draw's own buffer store over the arguments: its range is on the batch's write list, which
+    /// bars the prologue though the draw is not unseen.
+    #[test]
+    fn a_draws_buffer_store_bars_the_prologue_through_the_list() {
+        let mut u = Unseen::default();
+        u.recorded(unseen_draw([0, 0]));
+        let mut pending = super::super::ranges::Ranges::default();
+        pending.insert(0x1000, 0x100);
+        let at = |a: u64| {
+            let listed = pending.overlaps_any(&[(a, 12)]);
+            clamp_place(ClampSeen { early: true, prologue_ok: true, blind: u.in_batch, listed, since_barrier: listed })
+        };
+        assert_eq!(at(0x10F8), ClampPlace::AfterBarrier);
+        #[cfg(not(gpu_metal))]
+        assert_eq!(at(0x1100), ClampPlace::Prologue);
+    }
+
+    /// Each function that records a copy or fill into guest memory lists its range for the clamps,
+    /// and every function that copies an image into a buffer is known here: a new one is to be
+    /// looked at (does its buffer lie over guest memory or the mirror?) and added. It reads this
+    /// file's text: a new copy from a buffer into guest memory is not caught, nor one in another
+    /// file (`images`' copies out of images go to staging buffers of ours).
+    #[test]
+    fn copies_into_guest_memory_are_listed() {
+        let source = include_str!("exec.rs");
+        let mut functions: Vec<(&str, String)> = Vec::new();
+        for l in source.lines() {
+            let t = l.trim_start();
+            let head = ["pub(super) fn ", "pub(crate) fn ", "pub fn ", "fn "].iter().find_map(|p| t.strip_prefix(p));
+            if let Some(name) = head.filter(|_| l.len() - t.len() <= 4).and_then(|h| h.split(['(', '<']).next()) {
+                functions.push((name, String::new()));
+            }
+            if let Some(f) = functions.last_mut() {
+                f.1.push_str(l);
+                f.1.push('\n');
+            }
+        }
+        let lists = |b: &str| b.contains("self.note_copied(") || b.contains("self.note_write(");
+        for name in ["homes_evict_all", "evict_watched_homes", "home_write_back", "linear_write_back", "fill_mirror_only", "fill_in_place_parts", "gpu_cp_store", "flush_resident"] {
+            let f = functions.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is gone"));
+            assert!(lists(&f.1), "{name} does not list its range");
+        }
+        // (`tap_cs`: a diagnosis's own buffer; `copy_depth_planes`: a staging buffer of ours.)
+        let copy = concat!(".copy_image_", "to_buffer(");
+        let from_images: Vec<&str> = functions.iter().filter(|f| f.1.contains(copy)).map(|f| f.0).collect();
+        assert_eq!(from_images, ["tap_cs", "linear_write_back", "copy_depth_planes"]);
+    }
+
+    /// A clamp is freed only when every kind its batch had is.
+    #[test]
+    fn a_clamp_is_freed_by_all_its_kinds() {
+        let mut by = [0u64; 256];
+        by[unseen::DRAW as usize] = 5;
+        by[(unseen::DRAW | unseen::IMAGE_STORE) as usize] = 7;
+        by[(unseen::DRAW | unseen::COMPUTED) as usize] = 11;
+        assert_eq!(clamps_freed(&by, unseen::DRAW), 5);
+        assert_eq!(clamps_freed(&by, unseen::IMAGE_STORE), 0);
+        assert_eq!(clamps_freed(&by, unseen::DRAW | unseen::IMAGE_STORE), 12);
+        assert_eq!(clamps_freed(&by, 255), 23);
+    }
+}
+
+
+#[test]
+fn clamp_after_unseen_writer() {
+    let clean = ClampSeen { early: true, prologue_ok: true, ..Default::default() };
+    assert_eq!(clamp_place(clean), ClampPlace::Prologue);
+    // An unknown writer earlier in the batch, then an indirect dispatch: the clamp comes after
+    // the writer, in the order the title gave the dispatch.
+    assert_eq!(clamp_place(ClampSeen { blind: true, ..clean }), ClampPlace::InPlace);
+    // A listed write since the barrier counts whatever the unseen ones did.
+    assert_eq!(clamp_place(ClampSeen { blind: true, since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
+    assert_eq!(clamp_place(ClampSeen { since_barrier: true, ..clean }), ClampPlace::AfterBarrier);
+    // Written before the batch's last barrier: in place, that barrier orders it.
+    assert_eq!(clamp_place(ClampSeen { listed: true, ..clean }), ClampPlace::InPlace);
+    // Metal (no prologue clamps): always behind a barrier.
+    assert_eq!(clamp_place(ClampSeen { early: false, ..clean }), ClampPlace::AfterBarrier);
+    assert_eq!(clamp_place(ClampSeen { early: false, blind: true, ..clean }), ClampPlace::AfterBarrier);
+}
+
 /// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
 /// 2026-12-17.
+///
+/// Not on Metal by default: there a batch's prologue is not ordered after the work of the
+/// batch before it, and a clamp in it read arguments that work was still writing. Madden 27
+/// (2026-12-23): a dispatch whose arguments the batch before had written read last frame's
+/// values ([0xFFFFFFFF; 3], [786432; 3], the data of programs that write over them later),
+/// none with the clamp in the batch behind its barrier. `DS_CLAMP_EARLY=1`: in the prologue there
+/// too.
 fn clamp_early() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLAMP_EARLY").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_CLAMP_EARLY").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !cfg!(gpu_metal),
+    })
 }
 
 fn clamp_pipe() -> Result<&'static MergePipe, String> {
@@ -9665,16 +10244,29 @@ const CLAMP_SLOTS: u32 = 4096;
 /// this its arguments are zeroed. 16M groups: far more than any full-screen pass at 4K (130,000
 /// groups of 8x8), and arguments the CPU reads past it go to the GPU to read (`cp`'s `absurd`).
 pub const CLAMP_MAX_GROUPS: u32 = 1 << 24;
+/// `DS_CLAMP_MAX=<groups>` (diagnosis): the GPU clamp zeroes indirect dispatches past this many
+/// workgroups instead of `CLAMP_MAX_GROUPS` (with `DS_INDIRECT_CLAMP=all`, every dispatch the GPU
+/// reads the size of: whether one too large for the title's data is what runs long).
+fn clamp_max_groups() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("DS_CLAMP_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(CLAMP_MAX_GROUPS))
+}
 
 /// `DS_INDIRECT_CLAMP`: which indirect dispatches the GPU reads go through
-/// `Exec::clamp_indirect`: `all`, `off`, or (default) those whose arguments guest memory shows
-/// absurd (over `CLAMP_MAX_GROUPS`, or y or z over 65,535) or cannot show.
+/// `Exec::clamp_indirect`: (default) `all`, `off`, or `absurd`: those whose arguments guest
+/// memory shows absurd (over `CLAMP_MAX_GROUPS`, or y or z over 65,535) or cannot show.
+///
+/// All by default: what guest memory shows when the dispatch is recorded is not what the GPU
+/// reads. Madden 27 (2026-12-23): arguments guest memory showed as [201, 1, 1] were read as
+/// [0xFFFFFFFF; 3], and [449, 1, 1] as [786432; 3], in memory a GPU-written image also covers;
+/// run as read, the batch ran past the driver's timeout and the device was lost after minutes of
+/// play. The clamp is one invocation before the dispatch.
 fn indirect_clamp_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("DS_INDIRECT_CLAMP").ok().as_deref() {
-        Some("all") => 2,
+        Some("absurd") => 1,
         Some("off") | Some("0") => 0,
-        _ => 1,
+        _ => 2,
     })
 }
 
@@ -9943,6 +10535,10 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
+            if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
+                let next = r.shaders.get(k as usize).map_or("none".to_string(), |a| format!("{a:#x}"));
+                crate::warn!("gpu[{}]: batch #{} crumbs: the GPU reached command {k} of {}; next is {next}", r.name, r.seq, r.shaders.len());
+            }
             log_batch_disp(&r.name, r.seq);
             for &a in &r.shaders {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
@@ -10672,6 +11268,8 @@ mod span_lookup_tests {
     /// (Linux: only there are section views handed to the card as dma-bufs, `section_pieces`.)
     #[cfg(target_os = "linux")]
     #[test]
+    // (Vulkan builds only: it opens the Vulkan device, which macOS builds do not have.)
+    #[cfg(gpu_vulkan)]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn an_import_over_two_joined_views_is_dropped_with_either() {
         use crate::mem::{MEM, PAGE, VmaKind};
@@ -12427,6 +13025,7 @@ fn report_release_fault(_queue: &str, report: impl FnOnce()) {
 /// Reports invocations the loop watchdog stopped (after each completed
 /// batch): once per program, which is saved for analysis.
 fn check_watchdog(queue: &str, shaders: &[u64]) {
+    gds_watch(queue, shaders);
     let p = WATCHDOG_PTR.load(Ordering::Acquire);
     if p.is_null() {
         return;
@@ -12438,6 +13037,23 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
     report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
+}
+
+/// Diagnosis (`DS_GDS_WATCH=1`): after each completed batch, GDS dwords 0 and 1 (a count a
+/// program leaves for the next, and the work counter that one takes items from: Madden 27's
+/// persistent list kernels), logged at each new maximum of either.
+fn gds_watch(queue: &str, shaders: &[u64]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_GDS_WATCH").ok().as_deref() == Some("1")) {
+        return;
+    }
+    static MAX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let g = gds_ptr() as *const u32;
+    let v = unsafe { [std::ptr::read_volatile(g), std::ptr::read_volatile(g.add(1))] };
+    if (0..2).any(|k| v[k] as u64 > MAX[k].fetch_max(v[k] as u64, Ordering::Relaxed)) {
+        let last: Vec<String> = shaders.iter().rev().take(4).map(|a| format!("{a:#x}")).collect();
+        crate::warn!("gpu[{queue}]: GDS watch: dword0 {} dword1 {} at flip {} (batch's last shaders {})", v[0], v[1], super::FRAMES.load(Ordering::Relaxed), last.join(" "));
+    }
 }
 
 #[cold]
@@ -15795,6 +16411,7 @@ pub fn shader_profile() -> String {
         ));
         let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
+        s.push_str(&clamp_why_lines());
         s.push_str(&format!("    submissions ended at a batch a thread waited for {} (`DS_SPLIT_AWAITED`)\n", SPLIT_AWAITED.load(Ordering::Relaxed)));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
@@ -15958,6 +16575,8 @@ pub struct Exec {
     pending_promises: Vec<(u64, u64, u8)>,
     /// Plain labels not written yet (`late_label`): address, value, bytes.
     late_labels: Vec<(u64, u64, u8)>,
+    /// Values those labels had before they were written again (`replace_late`).
+    passed_labels: Vec<(u64, u64, u8)>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
@@ -16151,9 +16770,10 @@ pub struct Exec {
     /// What the batch being recorded wrote by GPU-performed CP writes and
     /// the title's GPU timestamps (`only_effect_writes`).
     effect_writes: super::ranges::Ranges,
-    /// Guest ranges the batch being recorded copied homes' GPU-written parts back into: their data
-    /// may be an earlier batch's, so `pending` need not hold them. Asked by `clamp_indirect`
-    /// alone, whose prologue runs before those copies.
+    /// Guest ranges the batch being recorded wrote by copies and fills of our own (homes, shadows
+    /// and linear images copied back, fills in place): their data may be an earlier batch's, so
+    /// `pending` need not hold them. Asked by `clamp_indirect` alone, whose prologue runs before
+    /// them. Every new recorder of such a copy puts its range here (`note_copied`).
     copied: super::ranges::Ranges,
     /// The open batch's command buffers are claimed (`vk::defer`): its
     /// commands go to lists the submission thread replays into them just
@@ -16342,6 +16962,10 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// Work that may write memory `pending` and `since_barrier` do not list, in the batch and
+    /// since the last full barrier: where an indirect dispatch's size clamp goes
+    /// (`clamp_indirect`).
+    unseen: Unseen,
     /// `tune skip_free` as it was when the batch began (its lists are whole then): the title's
     /// barrier before a dispatch that touches nothing the work since the last full barrier wrote,
     /// and writes nothing it read (`dispatch_hazard`), is not recorded. It stays wanted: every
@@ -16427,7 +17051,8 @@ pub struct Exec {
     clamp_args: Option<(hal::Buffer, hal::Memory, *mut u8)>,
     clamp_next: u32,
     /// The program of each slot's last clamped dispatch (`clamp_indirect`'s zeroed report).
-    clamp_cs: Vec<u64>,
+    /// Per clamp slot: the program and its arguments' address.
+    clamp_cs: Vec<(u64, u64)>,
     /// Mirror mode: the placement in progress binds an unbounded pointer
     /// (statistics, `mm_place_line`).
     mm_unsized: bool,
@@ -17982,6 +18607,7 @@ impl Exec {
                 begun_usage: [0; 4],
                 pending_promises: Vec::new(),
                 late_labels: Vec::new(),
+                passed_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
                 pending: Default::default(),
@@ -18136,6 +18762,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                unseen: Unseen::default(),
                 skip_free: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
@@ -18386,6 +19013,7 @@ impl Exec {
         // call, so a try costs nothing while memory is out.)
         self.pre_failed = false;
         self.label_open = false;
+        self.unseen.batch_begins();
         // Imports looked up from now on belong to this batch (`reap_spans`).
         self.open_gen.open();
         if self.past && !self.past_grow && self.slots.get(self.cur).is_some_and(|s| s.seq == PENDING) {
@@ -18583,7 +19211,7 @@ impl Exec {
         if super::tune::skip_barriers() & 64 == 0 {
             // (Seamless chunks: the barrier's ops marked;
             // not when the touched list's fill above needs its order.)
-            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps();
+            let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps() && lead_may_be_cut(self.compute_cp, self.barrier_wanted);
             if mark {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, true);
             }
@@ -18927,7 +19555,10 @@ impl Exec {
             return;
         }
         let commands = self.batch_shaders.len();
-        let gpu_labels = self.pending_promises.clone();
+        // (The values written over first, as the title wrote them: at the batch's completion they
+        // release who waits for them, `cp::gpu_label_written`.)
+        let mut gpu_labels = std::mem::take(&mut self.passed_labels);
+        gpu_labels.extend_from_slice(&self.pending_promises);
         note_copy_waits(xpre.is_some(), copy_wait);
         let on_c = self.batch_c;
         let reset = self.slot_reset(i);
@@ -19118,6 +19749,7 @@ impl Exec {
         self.actions.clear();
         self.raises = 0;
         self.late_labels.clear();
+        self.passed_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -19346,7 +19978,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
-            self.copied.insert(a, n);
+            self.note_copied(a, n);
         }
         self.barrier();
         self.barrier_wanted = false;
@@ -19464,7 +20096,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
-            self.copied.insert(a, n);
+            self.note_copied(a, n);
         }
         self.barrier();
         super::homes::WRITE_BACKS.fetch_add(1, Ordering::Relaxed);
@@ -19529,6 +20161,7 @@ impl Exec {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(a - res::MIRROR_BASE)]);
                 }
             }
+            self.note_copied(a, ls.bytes);
             super::precache::invalidate_gpu(a, ls.bytes);
             LINEAR_WRITE_BACKS[0].fetch_add(1, Ordering::Relaxed);
             LINEAR_WRITE_BACKS[1].fetch_add(ls.bytes, Ordering::Relaxed);
@@ -20918,10 +21551,11 @@ impl Exec {
         if self.clamp_args.is_none() {
             // (Host-visible: the CPU reads a slot's zeroed flag when the slot comes round again,
             // its dispatch long complete.)
-            let (b, m, ptr) = hal::host_buffer((CLAMP_SLOTS as u64 + 1) * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
-            unsafe { std::ptr::write_bytes(ptr, 0, (CLAMP_SLOTS as usize + 1) * 16) };
+            // (Then per slot the arguments as the GPU read them, where no program reads its size.)
+            let (b, m, ptr) = hal::host_buffer(CLAMP_SLOTS as u64 * 32, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, CLAMP_SLOTS as usize * 32) };
             self.clamp_args = Some((b, m, ptr));
-            self.clamp_cs = vec![0; CLAMP_SLOTS as usize];
+            self.clamp_cs = vec![(0, 0); CLAMP_SLOTS as usize];
         }
         let (dst, _, ptr) = self.clamp_args.expect("made above");
         let slot = self.clamp_next % CLAMP_SLOTS;
@@ -20932,15 +21566,19 @@ impl Exec {
             unsafe { std::ptr::write_volatile((ptr as *mut u32).add(slot as usize * 4 + 3), 0) };
             if CLAMP_ZEROED.fetch_add(1, Ordering::Relaxed) < 16 {
                 let w: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add(slot as usize * 4 + k)) }).collect();
-                crate::info!("gpu[{}]: a clamped dispatch of cs {:#x} was zeroed on the GPU (its slot now {:?})", self.name, self.clamp_cs[slot as usize], w);
+                let (zcs, za) = self.clamp_cs[slot as usize];
+                // (Guest memory's words now: the GPU's own write of them may not have reached it.)
+                let read: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add((CLAMP_SLOTS + slot) as usize * 4 + k)) }).collect();
+                let g: Option<Vec<u32>> = super::cp::guest_readable(za, 12).then(|| (0..3).map(|k| unsafe { std::ptr::read_volatile((za as *const u32).add(k)) }).collect());
+                crate::info!("gpu[{}]: a clamped dispatch of cs {zcs:#x} was zeroed on the GPU (read as {read:?} (0s: a program's size slot); its slot now {:?}; arguments at {za:#x}, guest memory now {g:?}; images over them [{}]; written bindings over them (DS_WRITE_JOURNAL=1): [{}])", self.name, w, super::images::with(|im| im.covering_report(za, 12)), journal_for(za, 12));
             }
         }
-        self.clamp_cs[slot as usize] = cs;
+        self.clamp_cs[slot as usize] = (cs, a);
         let pipe = clamp_pipe()?;
         let align = hal::caps().min_storage_align.max(4);
         let base = off - off % align;
         let src = ((off - base) / 4) as u32;
-        let (lbuf, loff) = limit.unwrap_or((dst, CLAMP_SLOTS as u64 * 16));
+        let (lbuf, loff) = limit.unwrap_or((dst, (CLAMP_SLOTS + slot) as u64 * 16));
         let lbase = loff - loff % align;
         let set = self.alloc_set(pipe.set_layout)?;
         let writes = [
@@ -20950,24 +21588,41 @@ impl Exec {
         ];
         hal::write_set(set, &writes, &[]);
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
-        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let pc: Vec<u8> = [src, slot * 4, clamp_max_groups(), lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
-        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.copied.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
+        let seen = ClampSeen {
+            early: clamp_early(),
+            prologue_ok: !self.held && !self.past_grow && !self.batch_c,
+            blind: self.unseen.in_batch,
+            listed: self.pending.overlaps_any(&r) || self.copied.overlaps_any(&r),
+            since_barrier: self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12),
+        };
+        let place = clamp_place(seen);
+        if place != ClampPlace::Prologue {
+            let not_here = !seen.early || !seen.prologue_ok;
+            for (k, on) in [not_here, seen.listed, seen.since_barrier].into_iter().enumerate() {
+                CLAMP_ELSE[k].fetch_add(on as u64, Ordering::Relaxed);
+            }
+            if !not_here && !seen.listed && !seen.since_barrier {
+                CLAMP_WHY[self.unseen.why as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        CLAMPED_HOW[place as usize].fetch_add(1, Ordering::Relaxed);
+        if place == ClampPlace::Prologue {
             let _ = self.open_pre();
             self.pre_clamps.push((set, pc));
-            CLAMPED_HOW[0].fetch_add(1, Ordering::Relaxed);
         } else {
+            self.unseen.clamp_among();
             let cmd = self.cmd();
-            // (Work since the last barrier may write the arguments.)
-            if !clamp_early() || self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12) {
-                global_barrier(cmd);
-                CLAMPED_HOW[2].fetch_add(1, Ordering::Relaxed);
-            } else {
-                CLAMPED_HOW[1].fetch_add(1, Ordering::Relaxed);
+            if place == ClampPlace::AfterBarrier {
+                // (The executor's own: the lists since the last barrier start anew. Left as they
+                // were, the dispatch recorded one more for the arguments' writer, which it no
+                // longer reads after.)
+                self.barrier();
             }
             record_clamp(cmd, pipe, set, &pc);
             self.dyncache.cs_pipeline = pipe.pipeline;
-            global_barrier(cmd);
+            clamp_written(cmd);
         }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
         Ok((dst, slot as u64 * 16))
@@ -21425,6 +22080,31 @@ impl Exec {
         }
     }
 
+    /// Marks the HTILE of depth target `key` "expanded" once after each clear applied to its
+    /// image, before a draw to it: the hardware rewrites a tile's HTILE as it draws there, images
+    /// here hold their depth themselves. Titles rewrite HTILE after a pass (Madden 27's cs
+    /// 0x81602ff00 on its scene's depth); with the clear's code left in it, that write read as a
+    /// second clear and the scene drawn before it was lost (only sky and fog, 2026-12-23).
+    pub(crate) fn expand_htile(&mut self, key: super::images::ImageKey) {
+        for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
+            // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
+            self.barrier_wanted = true;
+            match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
+                Ok(true) => {
+                    self.note_write(meta, len);
+                    self.barrier_wanted = true;
+                }
+                Ok(false) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::warn!("images: HTILE {meta:#x}+{len:#x} not marked expanded: no fill in place (recording {})", self.recording);
+                    }
+                }
+                Err(e) => self.report(format!("images: HTILE {meta:#x} not marked expanded: {e}")),
+            }
+        }
+    }
+
     fn fill_in_place(&mut self, base: u64, len: u64, v: u32) -> Result<bool, String> {
         self.fill_in_place_parts(base, len, v, None)
     }
@@ -21454,6 +22134,7 @@ impl Exec {
         }
         hal::Cmd::raw(cmd).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
         super::fe2::gpu_wrote(base & !4095, (base + len).next_multiple_of(4096));
+        self.note_copied(base, len);
         if audit_ms() != 0 {
             note_mirror_only(base, len);
         }
@@ -21594,6 +22275,7 @@ impl Exec {
         self.ops[OP_FILLS] += 1;
         self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
+        self.note_copied(base, len);
         if !lazy_barriers() {
             self.barrier();
         }
@@ -21963,7 +22645,14 @@ impl Exec {
             }
         }
         for (c, run) in runs {
+            // (A fill of other data over a colour image's old metadata, its memory another's now,
+            // is no clear code, as in a block read below: Madden 27 fills a depth plane with 1.0.)
+            let other = |v: u32| !super::images::is_depth(c.key.format) && super::images::uniform_word(&[v]).is_none();
             let v = match c.known {
+                Some(v) if other(v) => match c.kept {
+                    Some(before) => before,
+                    None => continue,
+                },
                 Some(v) => {
                     FAST_CLEARS_KNOWN.fetch_add(1, Ordering::Relaxed);
                     // (Every layer of a layered run: its own block's first dword.)
@@ -22086,6 +22775,7 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
+                super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
@@ -23742,7 +24432,7 @@ impl Exec {
         if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
             return None;
         }
-        let late = self.late_labels.iter().any(|l| reads.iter().any(|&(a, n)| l.0 < a + n && a < l.0 + l.2 as u64));
+        let late = self.late_labels_overlap(reads);
         match own_narrow_wait(self.pending.overlaps_any(reads), late || self.closed_overlap(reads), self.inflight.latest(reads, done_seq())) {
             Ok(s) => Some(s),
             Err(k) => {
@@ -23813,10 +24503,11 @@ impl Exec {
     }
 
     /// Whether guest memory holds the final words of [src, src + bytes): readable, and written by
-    /// no GPU work of any queue that has not completed (nor by a forwarded copy's).
+    /// no GPU work of any queue that has not completed (nor by a forwarded copy's), nor by a label
+    /// held back (`late_label`), which no list of written ranges has yet.
     fn source_settled(&mut self, src: u64, bytes: u64) -> bool {
         let r = [(src, bytes)];
-        super::cp::guest_readable(src, bytes) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
+        super::cp::guest_readable(src, bytes) && !self.late_labels_overlap(&r) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
     }
 
     /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as
@@ -23847,15 +24538,20 @@ impl Exec {
     /// before a later label, CP write or wait of this queue that it must come before
     /// (`write_late_labels`). Nothing the title records orders later work after such a write, and
     /// the hardware may take as long as it likes over it, so a value written again before then is
-    /// never written: engines leave a trail of them for crash reports (Wolverine about 1,500 a
+    /// not written, only recorded (`replace_late`): engines leave a trail of them for crash reports (Wolverine about 1,500 a
     /// frame into eight words), each of which ended a render pass here. False: write it now.
     pub fn late_label(&mut self, a: u64, v: u64, bytes: u8) -> bool {
         if !self.recording || !self.actions.is_empty() || !late_labels_on() {
             return false;
         }
         if let Some(i) = self.late_labels.iter().position(|l| l.0 == a && l.2 == bytes) {
-            self.late_labels.remove(i);
-            self.late_labels.push((a, v, bytes));
+            // A queue has come to wait for it since: both values are written, in order. (Found by
+            // reading; no run has shown a value lost here.)
+            if super::cp::cp_waited(a) {
+                self.write_late_labels();
+                return false;
+            }
+            replace_late(&mut self.late_labels, i, v, &mut self.passed_labels);
             LATE_LABELS[1].fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -23903,7 +24599,7 @@ impl Exec {
 
     /// Whether a label held back (`late_label`) lies in one of `reads`.
     pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
-        self.late_labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
+        late_label_in(&self.late_labels, reads)
     }
 
     /// Whether a label at `a` is held back (`late_label`).
@@ -24448,6 +25144,9 @@ impl Exec {
         // Later work reads guest memory after the write-back (counted
         // before that barrier: `seg_stamps` names the segment by it).
         self.ops[OP_MERGES] += flush.len() as u64;
+        for sh in &flush {
+            self.note_copied(sh.guest, sh.range);
+        }
         self.barrier();
         self.barrier_wanted = false;
         self.dispatched = false;
@@ -24789,6 +25488,7 @@ impl Exec {
     fn barrier_noted(&mut self) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
         self.cpw_open.clear();
+        self.unseen.barrier();
         self.barrier_wanted = false;
         self.dispatched = false;
         self.args_read = false;
@@ -24873,6 +25573,11 @@ impl Exec {
             }
         }
         self.since_gds |= bound.gds;
+    }
+
+    /// A copy or fill of our own into guest [a, a + n) was recorded (`copied`).
+    fn note_copied(&mut self, a: u64, n: u64) {
+        self.copied.insert(a, n);
     }
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
@@ -27814,6 +28519,7 @@ impl Exec {
         }
         let t4 = tsc();
         self.since_unknown = true;
+        self.unseen.recorded(unseen::APPENDED);
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -28778,6 +29484,8 @@ impl Exec {
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
         // images written back.)
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
+        // (Marked once it is recorded: its own clamp comes before it, wherever it goes.)
+        let why = unseen_by(&p.tr, &bound);
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
@@ -28785,7 +29493,11 @@ impl Exec {
                 self.job_unknown.push(p.addr << 8 | reaches_computed(&p.tr.out) as u64 | ((p.tr.spec.gpu_loads != 0) as u64) << 1 | ((p.tr.spec.gpu_res != 0) as u64) << 2 | (!bound.shadows.is_empty() as u64) << 3 | (!bound.linear_stores.is_empty() as u64) << 4 | (!bound.images.is_empty() as u64) << 5 | (!bound.stored.is_empty() as u64) << 6);
             }
         }
+        self.unseen.ride = ClampRide::NoBarrier;
         if lazy_barriers() && self.barrier_wanted {
+            if let Some(a) = indirect {
+                self.unseen.ride = clamp_ride(self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12), self.unseen.since_barrier);
+            }
             let mut free = false;
             if profiling() || self.skip_free {
                 let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
@@ -29272,6 +29984,7 @@ impl Exec {
             #[cfg(unix)]
             self.capture_framegen_inputs(&p);
         }
+        self.unseen.recorded(why);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
         self.tap_recs(&p, &bound);
@@ -29400,6 +30113,9 @@ impl Exec {
         lap.mark(19);
         EXECUTED.fetch_add(1, Ordering::Relaxed);
         self.batch_shaders.push(p.addr);
+        if !batched && crumbs::on() {
+            crumbs::record(self.cmd(), &self.name, self.batch_shaders.len() as u32);
+        }
         let total = t_start.elapsed();
         if profiling() {
             note_phases(&CS_PHASES, [t_prep, t_pipe, t_bind, total]);
@@ -29670,7 +30386,7 @@ pub fn status() -> String {
             CPW_KINDS[1].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             cpw_fences(0),
             cpw_fences(1),
-            late_labels_part()
+            late_labels_part() + &cmask_again_part()
         )
         + &format!(
             "    shadows shared after their merge: {}, copies in from them {}; not shared: {} written in place meanwhile, {} CPU-written, {} no entry\n",

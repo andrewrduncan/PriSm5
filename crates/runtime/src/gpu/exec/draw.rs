@@ -3317,6 +3317,8 @@ impl Exec {
 
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
+        // (Its draws are asked one by one; the instance itself writes its targets alone.)
+        self.unseen.recorded(super::unseen_draw([]));
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
         let color_atts: Vec<Option<hal::ColorAttachment<hal::ImageView>>> = colors[..n].iter().map(|t| t.as_ref().map(|t| hal::ColorAttachment { view: t.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })).collect();
         let depth_att = depth.as_ref().map(|t| hal::DepthAttachment { view: t.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: t.format.aspects().contains(hal::Aspects::DEPTH), stencil: images::has_stencil(t.format) });
@@ -4496,6 +4498,9 @@ impl Exec {
                 // After its fast clears: a CMASK target's metadata marks every quad drawn (the
                 // image holds the clear colour itself, `record_fast_clears`).
                 self.expand_cmasks(&color_cmasks);
+                if super::super::images::htile_waits() && let Some(d) = &depth {
+                    self.expand_htile(d.key);
+                }
                 if let (Some(t0), Some(t1), Some(t2)) = (hz_t, hz_t1, hz_t2) {
                     let h = &super::HAZARD_STEPS[kind];
                     h[0].fetch_add(1, Ordering::Relaxed);
@@ -4945,7 +4950,7 @@ impl Exec {
                 } else {
                     None
                 };
-                // DS_TRACE_DEPTH_DRAWS=<hex depth base> (diagnosis): the first 400 draws into that
+                // DS_TRACE_DEPTH_DRAWS=<hex depth base or w<width>> (diagnosis): the first 400 draws into that
                 // depth surface, with their depth, cull, polygon offset, clip, clamp and
                 // conservative rasterization registers.
                 {
@@ -4959,13 +4964,21 @@ impl Exec {
                         let b = it.next().unwrap_or("");
                         let f = it.next().unwrap_or("0");
                         let m = it.next().and_then(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
-                        let bases: Vec<u64> = b.split([';', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
+                        // (`w<width>`: depth surfaces of that width, wherever they lie: a title's
+                        // render targets move between runs.)
+                        let bases: Vec<u64> = b
+                            .split([';', ','])
+                            .filter_map(|x| match x.trim().strip_prefix('w') {
+                                Some(w) => w.parse::<u64>().ok().map(|w| 1 << 63 | w),
+                                None => u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok(),
+                            })
+                            .collect();
                         (!bases.is_empty()).then(|| (bases, f.trim().parse().unwrap_or(0), m))
                     });
                     let flip_now = || crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1;
                     if let Some((ws, s)) = want.as_ref().filter(|(_, f, m)| flip_now() >= *f && m.is_none_or(|m| m == mode)).and_then(|(ws, _, _)| Some((ws, depth_surface(cp)?))) {
                         let db_render = reg(0x28000);
-                        if ws.contains(&s.base) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
+                        if (ws.contains(&s.base) || ws.contains(&(1 << 63 | s.width as u64))) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
                             crate::info!(
                                 "depth draw {:#x} flip {}: vs {vs_addr:#x} count {} instances {} indexed {} | depth control {dctl:#x} (test {z_test} write {z_write} func {}) clear {} | mode {mode:#x} (cull {:?} front {}) poly offset db fmt {:#x} clamp {} front {} x16 + {} back {} x16 + {} | clip {:#x} | db render {db_render:#x} override {:#x} override2 {:#x} | vport z [{}, {}] x {} {} y {} {} z scale {} offset {} vte {:#x} | cons raster {:#x} | aa config {:#x} | sc mode {:#x} | host viewport {:?} scissor {:?}",
                                 s.base,
@@ -5187,6 +5200,12 @@ impl Exec {
                 // the hitch reports; slow and lost batches name them).
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
             }
+            let why = super::unseen_draw([Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).map(|(p, b)| super::unseen_by(&p.tr, b)));
+            self.unseen.recorded(why);
+            // (The draws appended to its run use its programs and bindings.)
+            if let Some(r) = self.draw_run.as_mut().filter(|r| r.fresh) {
+                r.unseen = why;
+            }
         }
         #[cfg(unix)]
         if fg_hudless {
@@ -5385,6 +5404,8 @@ pub(crate) struct DrawRun {
     gpu: Option<Box<GpuDrawRun>>,
     /// Its number in the run log (`DS_GPU_CHECKPOINTS=1`, `RUN_LOG`); 0: none.
     seq: u64,
+    /// What its draws are to a clamp after them (`unseen_draw`, of its first draw).
+    unseen: u8,
 }
 
 /// `DS_GPU_CHECKPOINTS=1`: a GPU-resolved run as recorded (`RUN_LOG`): its draws' sizes and
@@ -5663,6 +5684,7 @@ impl Exec {
                 appendable,
                 gpu,
                 seq,
+                unseen: super::unseen::DRAW,
             });
         }
         BATCH_DRAWS[0].fetch_add(1, Ordering::Relaxed);
@@ -5869,6 +5891,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        self.unseen.recorded(r.unseen);
         stats[0].fetch_add(1, Ordering::Relaxed);
         DRAWN.fetch_add(1, Ordering::Relaxed);
         mark(4);
