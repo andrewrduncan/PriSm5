@@ -119,6 +119,28 @@ fn target(h: u64) -> Option<&'static GuestThread> {
     if h == 0 { thread::current() } else { thread::from_handle(h) }
 }
 
+/// [`target`] (`zero_is_self`) or [`thread::from_handle`], for the call `what`: a handle no thread
+/// has is told, the first few times, with what is known about it (the call then answers ESRCH, which
+/// titles may not expect of a thread they just made: Galactic Racer's PlayFab aborted on one).
+fn found(h: u64, zero_is_self: bool, what: &str) -> Option<&'static GuestThread> {
+    let t = if zero_is_self { target(h) } else { thread::from_handle(h) };
+    if t.is_none() {
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::error!("{}", unknown_handle_line(what, h, &thread::THREADS.lock().iter().map(|t| (t.handle(), t.id, t.magic == thread::THREAD_MAGIC, t.exited.lock().is_some())).collect::<Vec<_>>(), thread::current().map_or(0, |c| c.id)));
+        }
+    }
+    t
+}
+
+/// The line [`found`] tells: the call, the handle as passed, the table's size and the known handle
+/// nearest to it (`threads`: handle, id, magic right, exited).
+fn unknown_handle_line(what: &str, h: u64, threads: &[(u64, u64, bool, bool)], caller: u64) -> String {
+    let near = threads.iter().min_by_key(|t| t.0.abs_diff(h));
+    let near = near.map_or("none".to_string(), |&(a, id, ok, gone)| format!("{a:#x} (thread {id}{}{}, {} bytes away)", if ok { "" } else { ", bad magic" }, if gone { ", exited" } else { "" }, a.abs_diff(h)));
+    format!("{what}: no thread has handle {h:#x} (called by thread {caller}): ESRCH; {} threads known, the nearest handle {near}", threads.len())
+}
+
 // ---------------------------------------------------------------------------
 // Keys
 
@@ -301,43 +323,43 @@ sysv! {
     fn scePthreadYield() { std::thread::yield_now(); }
     fn scePthreadExit(value: u64) { thread::exit_current(value) }
     fn scePthreadJoin(t: u64, value: *mut u64) -> i32 {
-        let Some(t) = thread::from_handle(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, false, "scePthreadJoin") else { return sce(ESRCH) };
         let v = thread::join(t);
         if !value.is_null() { *value = v; }
         0
     }
     fn scePthreadDetach(t: u64) -> i32 {
-        let Some(t) = thread::from_handle(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, false, "scePthreadDetach") else { return sce(ESRCH) };
         t.detached.store(true, Ordering::Relaxed);
         0
     }
     fn scePthreadRename(t: u64, name: *const u8) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadRename") else { return sce(ESRCH) };
         *t.name.lock() = cstr(name).to_string();
         0
     }
     fn scePthreadGetname(t: u64, name: *mut u8) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadGetname") else { return sce(ESRCH) };
         crate::hle::write_cstr(name, 32, &t.name());
         0
     }
     fn scePthreadGetprio(t: u64, prio: *mut i32) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadGetprio") else { return sce(ESRCH) };
         *prio = t.priority.load(Ordering::Relaxed);
         0
     }
     fn scePthreadSetprio(t: u64, prio: i32) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadSetprio") else { return sce(ESRCH) };
         t.priority.store(prio, Ordering::Relaxed);
         0
     }
     fn scePthreadGetaffinity(t: u64, mask: *mut u64) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadGetaffinity") else { return sce(ESRCH) };
         *mask = t.affinity.load(Ordering::Relaxed);
         0
     }
     fn scePthreadSetaffinity(t: u64, mask: u64) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadSetaffinity") else { return sce(ESRCH) };
         t.affinity.store(mask, Ordering::Relaxed);
         0
     }
@@ -380,30 +402,30 @@ sysv! {
     /// POSIX scheduling parameters: the priority is recorded (as scePthreadSetprio);
     /// host scheduling is not changed.
     fn pthread_setschedparam(t: u64, policy: i32, param: *const i32) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_setschedparam") else { return ESRCH };
         if param.is_null() { return EINVAL; }
         t.priority.store(*param, Ordering::Relaxed);
         0
     }
     fn scePthreadSetschedparam(t: u64, policy: i32, param: *const i32) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadSetschedparam") else { return sce(ESRCH) };
         if param.is_null() { return sce(EINVAL); }
         t.priority.store(*param, Ordering::Relaxed);
         0
     }
     fn scePthreadGetschedparam(t: u64, policy: *mut i32, param: *mut i32) -> i32 {
-        let Some(t) = target(t) else { return sce(ESRCH) };
+        let Some(t) = found(t, true, "scePthreadGetschedparam") else { return sce(ESRCH) };
         if !policy.is_null() { *policy = 2; } // as pthread_getschedparam
         if !param.is_null() { *param = t.priority.load(Ordering::Relaxed); }
         0
     }
     fn pthread_setprio(t: u64, prio: i32) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_setprio") else { return ESRCH };
         t.priority.store(prio, Ordering::Relaxed);
         0
     }
     fn pthread_rename_np(t: u64, name: *const u8) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_rename_np") else { return ESRCH };
         if name.is_null() { return EINVAL; }
         *t.name.lock() = cstr(name).to_string();
         0
@@ -421,7 +443,7 @@ sysv! {
         match attr_ref(attr) { Some(a) if !size.is_null() => { *size = a.guard_size; 0 } _ => EINVAL }
     }
     fn pthread_getschedparam(t: u64, policy: *mut i32, param: *mut i32) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_getschedparam") else { return ESRCH };
         if !policy.is_null() { *policy = 2; } // SCHED_OTHER-like default (FIFO=1, OTHER=2, RR=3 on FreeBSD)
         if !param.is_null() { *param = t.priority.load(Ordering::Relaxed); }
         0
@@ -429,13 +451,13 @@ sysv! {
     fn pthread_equal(a: u64, b: u64) -> i32 { (a == b) as i32 }
     fn pthread_exit(value: u64) { thread::exit_current(value) }
     fn pthread_join(t: u64, value: *mut u64) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_join") else { return ESRCH };
         let v = thread::join(t);
         if !value.is_null() { *value = v; }
         0
     }
     fn pthread_detach(t: u64) -> i32 {
-        let Some(t) = target(t) else { return ESRCH };
+        let Some(t) = found(t, true, "pthread_detach") else { return ESRCH };
         t.detached.store(true, Ordering::Relaxed);
         0
     }
@@ -469,4 +491,13 @@ pub fn register(r: &mut Registry) {
         pthread_detach, pthread_once, pthread_key_create, pthread_key_delete, pthread_getspecific,
         pthread_setspecific, pthread_yield, sched_yield, pthread_create_name_np,
     ]);
+}
+
+#[test]
+fn a_handle_no_thread_has_is_told_with_its_nearest() {
+    let l = unknown_handle_line("scePthreadSetaffinity", 0x1010, &[(0x1000, 49, true, false), (0x5000, 50, true, true)], 1);
+    assert!(l.contains("scePthreadSetaffinity: no thread has handle 0x1010 (called by thread 1)") && l.contains("2 threads known") && l.contains("0x1000 (thread 49, 16 bytes away)"), "{l}");
+    let l = unknown_handle_line("scePthreadJoin", 0x4ff0, &[(0x1000, 49, true, false), (0x5000, 50, false, true)], 1);
+    assert!(l.contains("0x5000 (thread 50, bad magic, exited, 16 bytes away)"), "{l}");
+    assert!(unknown_handle_line("x", 1, &[], 2).contains("0 threads known, the nearest handle none"));
 }
