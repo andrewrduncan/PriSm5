@@ -8659,7 +8659,11 @@ impl Cp {
                     // again on the same inputs (determinism checks with
                     // DS_CAPTURE_DISPATCHES).
                     let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
-                    if opcode == op::DISPATCH_DIRECT && std::env::var("DS_REPEAT_CS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) == Some(cs) {
+                    // (Read once: before 2026-12-23 the environment was read, under its lock and
+                    // into a new string, at every direct dispatch.)
+                    static REPEAT_CS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+                    let repeat = *REPEAT_CS.get_or_init(|| std::env::var("DS_REPEAT_CS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()));
+                    if opcode == op::DISPATCH_DIRECT && repeat == Some(cs) {
                         self.dispatch([p(0), p(1), p(2)], p(3));
                         if let Some(e) = self.exec.as_mut() {
                             e.flush();

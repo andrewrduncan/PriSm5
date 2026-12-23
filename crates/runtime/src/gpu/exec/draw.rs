@@ -2144,7 +2144,8 @@ pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 /// The winding `gs::bary_tess` gives its triangle (`DS_BARY_TESS_CW=1`: clockwise).
 fn bary_tess_ccw() -> bool {
-    std::env::var("DS_BARY_TESS_CW").ok().as_deref() != Some("1")
+    static CCW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CCW.get_or_init(|| std::env::var("DS_BARY_TESS_CW").ok().as_deref() != Some("1"))
 }
 
 /// The barycentric geometry shader's generator version (`rdna::translate::gs::bary_gs`, in
