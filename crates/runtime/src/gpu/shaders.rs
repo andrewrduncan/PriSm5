@@ -6845,18 +6845,18 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 static REFUSED: Mutex<Option<HashMap<(Stage, u64), u64>>> = Mutex::new(None);
 
 /// The programs that run with an empty image for textures only known at run time (`Plan::absent`),
-/// by stage and address: how many image tables of each.
+/// by stage and address: how many images and image tables of each.
 static ABSENT: Mutex<Option<HashMap<(Stage, u64), usize>>> = Mutex::new(None);
 
 fn note_absent(stage: Stage, addr: u64, n: usize) {
     if ABSENT.lock().get_or_insert_with(HashMap::new).insert((stage, addr), n).is_none() {
-        crate::warn!("shaders: {stage:?} shader {addr:#x} runs with {n} image tables read as empty: where they lie is only known as it runs");
+        crate::warn!("shaders: {stage:?} shader {addr:#x} runs with {n} images or image tables read as empty: where they lie is only known as it runs");
     }
 }
 
 /// Status lines of [`REFUSED`] and [`ABSENT`], empty without any.
 pub fn refused_line() -> String {
-    let absent = ABSENT.lock().as_ref().map_or_else(String::new, |a| format!("    programs run with textures read as empty: {}, {} image tables in all\n", a.len(), a.values().sum::<usize>()));
+    let absent = ABSENT.lock().as_ref().map_or_else(String::new, |a| format!("    programs run with textures read as empty: {}, {} images and image tables in all\n", a.len(), a.values().sum::<usize>()));
     REFUSED.lock().as_ref().map_or_else(String::new, refused_text) + &absent
 }
 

@@ -504,8 +504,9 @@ pub struct Resource {
     pub extent: Option<u32>,
     /// Image tables: where the entries lie in the table and which one a load picks.
     pub layout: TableLayout,
-    /// Image tables: the DIM field of the instructions that read it. A table read as 2D and as
-    /// cubes is a resource for each: a binding holds images of one dimension. 0 for the others.
+    /// Image tables, and images of whose T# nothing is known: the DIM field of the instructions
+    /// that read it. A table read as 2D and as cubes is a resource for each: a binding holds images
+    /// of one dimension. 0 for the others.
     pub dim: u8,
     /// A buffer whose V# is only known when the program runs (one of an array of
     /// V#s, or of structures holding them, picked by a loop): `dwords` are zeros, and the
@@ -598,8 +599,8 @@ pub struct Plan {
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
     /// Native descriptor admission must not treat those words as proven constants.
     pub approximate_samplers: HashSet<usize>,
-    /// Image tables only read, at a place not known before the program runs, that an empty image
-    /// stands in for (`Plan::without_unknown_tables`): how many.
+    /// Images and image tables only read, whose place is not known before the program runs, that an
+    /// empty image stands in for (`Plan::without_unknown_images`): how many.
     pub absent: usize,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
@@ -707,19 +708,27 @@ impl Plan {
     }
 
     /// An empty image, which reads 0, in place of each image table whose own V# or pointer the
-    /// analysis could not follow (the materials' textures that called functions load), one for all
-    /// tables of a dimension. Without it the whole program is refused and its pass missing: with it
-    /// the pass runs with those textures black. Only tables that are read, and only where nothing
-    /// else is unresolved: a wrong image of the program's own could make it write nonsense.
-    fn without_unknown_tables(&mut self) {
-        let unknown = |r: &Resource| r.kind == ResKind::ImageTable && !r.written && r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)));
+    /// analysis could not follow (the materials' textures that called functions load), and of each
+    /// image of whose T# it knows nothing, one for all of a dimension. Without it the whole program
+    /// is refused and its pass missing: with it the pass runs with those textures black. Only
+    /// images that are read, and only where nothing else is unresolved. A T# known in part is an
+    /// image the program does have, for the analysis to find: it stays refused.
+    fn without_unknown_images(&mut self) {
+        let unknown = |r: &Resource| {
+            !r.written
+                && match r.kind {
+                    ResKind::ImageTable => r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))),
+                    ResKind::Image => r.dwords.iter().all(|p| *p == Prov::Unknown),
+                    _ => false,
+                }
+        };
         let n = self.resources.iter().filter(|r| unknown(r)).count();
         if n == 0 || self.errors.len() != n {
             return;
         }
         self.errors.clear();
         self.absent = n;
-        // Each resource's new number, the first of a dimension's tables standing for the others.
+        // Each resource's new number, the first of a dimension standing for the others.
         let mut first: HashMap<u8, usize> = HashMap::default();
         let mut number = Vec::with_capacity(self.resources.len());
         let mut keep = Vec::with_capacity(self.resources.len());
@@ -737,7 +746,7 @@ impl Plan {
             number.push(had.unwrap_or(next));
             next += had.is_none() as usize;
         }
-        // (A stand-in is used wherever one of its tables was.)
+        // (A stand-in is used wherever one of those it stands for was.)
         for (i, &to) in number.iter().enumerate() {
             if !keep[i] && !self.conditional[i] {
                 let head = (0..i).find(|&k| keep[k] && number[k] == to).unwrap();
@@ -1464,7 +1473,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// those become `Resource::open`.
 pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
     let with_data = |mut p: Plan| {
-        p.without_unknown_tables();
+        p.without_unknown_images();
         p.load_data = data_only_loads(&p);
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
@@ -2874,7 +2883,11 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             };
             let img = match table {
                 Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, dim: ins.mimg_dim() as u8, runtime: false, open: false, picked: false }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false }),
+                None => {
+                    // (Nothing known of the T#: the same words do not make the same image.)
+                    let dim = if dwords.iter().all(|p| *p == Prov::Unknown) { ins.mimg_dim() as u8 } else { 0 };
+                    plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim, runtime: false, open: false, picked: false })
+                }
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
@@ -3082,7 +3095,7 @@ mod tests {
     /// Textures from tables whose V#s come out of memory at a computed address: an empty image
     /// stands for them, one for both, and the other resources keep their instructions.
     #[test]
-    fn unknown_tables_read_as_empty() {
+    fn unknown_images_read_as_empty() {
         // s_buffer_load_dwordx8 s[20:27], s[SBASE], s12; image_load v30, [v38], s[20:27]
         let table = |sbase: u32, dim: u32| [0xf42c_0500 | sbase >> 1, 0x1800_0000, 0xf000_0700 | dim << 3, 0x0005_1e26];
         // v_readfirstlane_b32 s28 to s35, v0: V#s made of data.
@@ -3108,11 +3121,23 @@ mod tests {
         }
         let n = plan.resources.len();
         assert_eq!((plan.blocks.len(), plan.conditional.len(), plan.store_spans.len()), (n, n, n));
-        // Beside an image of the program's own that is not known, the program stays refused:
-        // image_load v30, [v38], s[28:35].
-        let mut own = words[..words.len() - 1].to_vec();
-        own.extend([0xf000_0708, 0x0007_1e26, 0xbf81_0000]);
-        let plan = analyze(&crate::decode_program(&own).unwrap(), 8, 0);
+        // So does an image made of data, here one read as 2D and as a cube: one empty image each.
+        // image_load v30, [v38], s[28:35] ; image_load with DIM cube
+        let own = |tail: &[u32]| {
+            let mut w = words[..words.len() - 1].to_vec();
+            w.extend(tail);
+            w.push(0xbf81_0000);
+            analyze(&crate::decode_program(&w).unwrap(), 8, 0)
+        };
+        let plan = own(&[0xf000_0708, 0x0007_1e26, 0xf000_0718, 0x0007_1e26]);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!((plan.absent, plan.resources.iter().filter(|r| r.kind == ResKind::Image).count()), (4, 2));
+        // One known in part, or written, keeps the program refused:
+        // s_mov_b32 s28, 0 ; image_load v30, [v38], s[28:35]
+        let plan = own(&[0xbe9c_0380, 0xf000_0708, 0x0007_1e26]);
+        assert!(!plan.errors.is_empty() && plan.absent == 0, "{:?}", plan.errors);
+        // image_store v30, [v38], s[28:35]
+        let plan = own(&[0xf020_0708, 0x0007_1e26]);
         assert!(!plan.errors.is_empty() && plan.absent == 0, "{:?}", plan.errors);
     }
 
@@ -3993,7 +4018,8 @@ mod tests {
             high[1] = 0;
             assert_eq!((words(&high[..5]), words(&list)), ((None, None), (Some(0x11), Some(0x12))));
         }
-        // No room for the number behind the user data: refused, as before.
-        assert!(!analyze(&code, 32, 0).errors.is_empty());
+        // No room for the number behind the user data: the texture reads as empty.
+        let plan = analyze(&code, 32, 0);
+        assert_eq!((plan.errors.len(), plan.absent), (0, 1), "{:?}", plan.errors);
     }
 }
