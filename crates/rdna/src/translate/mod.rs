@@ -11558,6 +11558,8 @@ pub(crate) mod tests {
         // Several instances: the factors read stay the same.
         assert_eq!(run(&domain, Stage::Vertex, Tess { instanced: true, ..ds }), 0);
         assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds }), 4);
+        // A grid of cells at the hull stage's factors.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, level: 9, ..ds }), 4);
     }
 
     #[test]
