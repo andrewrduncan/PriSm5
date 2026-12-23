@@ -33,6 +33,7 @@ mod control;
 mod achievements;
 mod audio;
 mod moviesync;
+mod video_decode;
 mod cpucheck;
 #[cfg_attr(unix, path = "platform/unix/exception.rs")]
 mod exception;
