@@ -5871,7 +5871,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         }
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
+        // (`DS_VS_DUMP`'s request stands where this switch asks for none; its first number is the
+        // workgroup then.)
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0])).or(spec.dump);
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
