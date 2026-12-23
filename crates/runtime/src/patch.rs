@@ -174,13 +174,9 @@ impl<'a> Patcher<'a> {
             return Err(format!("displacement {disp:#x} does not fit 32 bits"));
         }
         rewritten.set_memory_base(scratch);
-        // Absolute [disp32] decodes with an 8-byte displacement size in 64-bit
-        // mode; relative to a base register it is a sign-extended disp32.
-        rewritten.set_memory_displ_size(if disp == 0 { 0 } else { 4 });
-        // Linux cannot tolerate an unpatched FS access (FS belongs to libc). iced-x86's
-        // displacement size describes the address size here: 8 for a sign-extended disp32
-        // with a 64-bit base. Keep the existing Windows patch policy unchanged in this port.
-        #[cfg(unix)]
+        // iced-x86's displacement size is the address size here: 8 for a sign-extended disp32
+        // with a 64-bit base (4 is refused: 'Invalid memory_displ_size()'). On every system: with
+        // 4, Windows left all of libc's 164 `mov dword ptr fs:[28h], imm32` unpatched.
         rewritten.set_memory_displ_size(if disp == 0 { 0 } else { 8 });
         list.push(rewritten);
         list.push(e(Instruction::with1(Code::Pop_r64, scratch))?);
@@ -493,6 +489,34 @@ pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
         }
     }
     crate::info!("function {:#x}..{:#x} around {:#x}:\n{}", range.0, range.1, site, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// libc's error store, `mov dword ptr fs:[28h], imm32`, gets its trampoline on every system
+    /// (Windows builds once refused it: 'Invalid memory_displ_size()'), and the trampoline stores
+    /// the immediate at the guest thread pointer + 0x28.
+    #[test]
+    fn an_fs_relative_store_gets_its_trampoline_on_every_system() {
+        let original = [0x64, 0xc7, 0x04, 0x25, 0x28, 0, 0, 0, 7, 3, 2, 0xa0, 0xc3];
+        let mut image = original;
+        let mut tramp = [0u8; 256];
+        let (base, tramp_base) = (0x10000u64, 0x20000u64);
+        let mut p = Patcher { image: &mut image, base, tls_slot_disp: teb_tls_slot_offset(0), tramp_base, tramp: &mut tramp, tramp_used: 0 };
+        let mut stats = PatchStats::default();
+        p.patch_functions(&[(0, original.len() as u64)], &mut stats);
+        assert!(stats.fs_unknown.is_empty(), "{:?}", stats.fs_unknown);
+        assert_eq!(stats.fs_tramp, 1);
+        assert_eq!(image[0], 0xe9, "a jump to the trampoline");
+        let mut d = iced_x86::Decoder::with_ip(64, &tramp, tramp_base, iced_x86::DecoderOptions::NONE);
+        let store = d.iter().take(8).find(|i| i.mnemonic() == Mnemonic::Mov && i.op0_kind() == OpKind::Memory).expect("the store in the trampoline");
+        assert_eq!(store.segment_prefix(), Register::None);
+        assert_ne!(store.memory_base(), Register::None);
+        assert_eq!(store.memory_displacement64(), 0x28);
+        assert_eq!(store.immediate32(), 0xa0020307);
+    }
 }
 
 #[cfg(all(test, unix))]
