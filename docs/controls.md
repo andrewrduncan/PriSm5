@@ -46,4 +46,12 @@ The port's own settings panel (frame rate limit, render scale, window mode, upsc
 | Apply the changes | Cross / A | Enter (Space, E), the Apply button |
 | Close (drops changes not applied) | Circle / B | Esc (Backspace), the Close button, right click |
 
-While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux. On macOS, the system may take the PS button for itself (System Settings, Game Controllers); holding View and Menu always works.
+While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux.
+
+The PS / Guide button may also belong to the system:
+
+- **Steam** (Gaming Mode, Big Picture, or a game added to Steam): Steam's overlay opens on the same press. Choose **View + Menu only** (below), or turn off the Guide button chord in Steam's controller settings.
+- **Windows:** Xbox Game Bar may open on the same press. Turn that off in Settings, Gaming, Game Bar ("Allow your controller to open Game Bar"), or choose View + Menu only. An Xbox controller's Guide button needs XInput 1.4 (every Windows 10 and 11 PC has it); without it, hold View and Menu.
+- **macOS:** the system may take the PS button for itself (System Settings, Game Controllers).
+
+**Which buttons open the panel** is a choice in PriSm5 OS, Settings, **Open the in-game menu with**: PS / Guide or View + Menu (the default), PS / Guide button only, or View + Menu only. With PS / Guide button only, View and Menu held together reach the game as usual. Games started without PriSm5 OS use the default.

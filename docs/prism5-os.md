@@ -112,7 +112,7 @@ A failure at any step leaves the current PriSm5 as it was: nothing is replaced u
 | The update notice, when there is one | Down (home screen) | Down arrow |
 | Back | Circle (B) | Esc |
 
-The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)).
+The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button, or View and Menu held together, opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)). Settings, **Open the in-game menu with** keeps only one of the two, for example View + Menu only where Steam's overlay also takes the PS / Guide button.
 
 ## Command line
 

@@ -69,12 +69,8 @@ pub mod os { pub use windows_sys::*; pub use std::os::windows::ffi::OsStrExt; }
 pub mod os;
 
 #[cfg(windows)]
-pub mod controller {
-    pub use windows_sys::Win32::UI::Input::XboxController::*;
-    pub fn prompt_style() -> u8 { 2 }
-    pub fn poll_disconnected() -> bool { false }
-    pub fn initial_sample_active() -> bool { false }
-}
+#[path = "windows/controller.rs"]
+pub mod controller;
 #[cfg(unix)]
 #[path = "unix/controller.rs"]
 pub mod controller;

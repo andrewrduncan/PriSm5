@@ -24,6 +24,8 @@ pub struct Config {
     pub program: Option<PathBuf>,
     /// Games start fullscreen.
     pub fullscreen: bool,
+    /// The controller buttons that open a game's panel (handed to the game it starts).
+    pub panel_button: dsconfig::panel_button::PanelButton,
     /// The games last played, most recent first (their file names in the games folder).
     pub recent: Vec<String>,
     /// Updates: the channel followed, whether it is checked by itself, and the build the player
@@ -35,7 +37,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
+        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
     }
 }
 
@@ -58,6 +60,7 @@ impl Config {
             saves_before: dir("saves_before"),
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
+            panel_button: get("panel_button").and_then(dsconfig::panel_button::PanelButton::from_key).unwrap_or_default(),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
             update_channel: get("update_channel").and_then(crate::update::Channel::from_key).unwrap_or_default(),
             update_auto: get("update_auto") != Some("0"),
@@ -78,13 +81,15 @@ impl Config {
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside the app\n\
+             # panel_button: what opens a game's panel: either (PS / Guide or View + Menu), guide or combo (View + Menu)\n\
              # update_channel: dev (Developer) or stable; update_auto: 1 checks by itself; update_later: the build not offered again\n\
-             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
+             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
             p(&self.games),
             p(&self.saves),
             p(&self.saves_before),
             p(&self.program),
             self.fullscreen as u8,
+            self.panel_button.key(),
             self.recent.join(" | "),
             self.update_channel.key(),
             self.update_auto as u8,
@@ -200,7 +205,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }

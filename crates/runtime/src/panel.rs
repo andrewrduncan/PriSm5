@@ -7,8 +7,9 @@
 //!
 //! Opening and closing: the app menu's Settings… (⌘, on macOS), F2, the controller's PS / Guide
 //! button, or its View and Menu buttons (Create / Share and Options on a PlayStation pad) held
-//! together for a second. While it is open the game gets neutral input (as while the system
-//! text box is open) and keeps running.
+//! together for a second; PriSm5 OS's Settings may keep only one of the two
+//! (`dsconfig::panel_button`, `buttons`). While it is open the game gets neutral input (as while
+//! the system text box is open) and keeps running.
 //!
 //! Navigation: up and down choose a setting, left and right change its value, Cross / A (Enter)
 //! applies the changes, Circle / B (Esc) closes and drops changes not applied. The selected
@@ -25,6 +26,7 @@
 // and mouse below go unused there.)
 #![cfg_attr(windows, allow(dead_code))]
 
+use dsconfig::panel_button::PanelButton;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -465,7 +467,8 @@ fn commit(changes: Vec<Change>) {
 
 /// The pad's buttons held (bit i: `input::PAD_BUTTONS[i]`; bit `GUIDE_BIT`: the PS / Guide
 /// button) and its left stick (XInput's range, y up), each poll of the game's pad: opens and
-/// closes the panel (the Guide button; View and Menu held for `COMBO_HOLD`) and, while it is
+/// closes the panel (the Guide button; View and Menu held for `COMBO_HOLD`; either as `buttons`
+/// allows) and, while it is
 /// open, moves in it. True while the panel is open and at the poll that closes it (the game
 /// gets no input then).
 pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
@@ -501,7 +504,8 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     let was = LAST.swap(held, Relaxed);
     let pressed = held & !was;
     let now = Instant::now();
-    {
+    let choice = buttons();
+    if choice.combo() {
         let mut c = COMBO.lock();
         if held & (VIEW | MENU) == VIEW | MENU {
             // While both are held the game gets neutral input and neither button until it is
@@ -522,7 +526,7 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     // The PS / Guide button toggles the panel when it is let go after a tap, not when it goes
     // down: holding it is how a controller is switched off (and the pad then goes away without
     // a release), which must not open the panel.
-    if guide_tapped(was, held, &mut GUIDE_DOWN.lock(), now) {
+    if guide_tapped(was, held, &mut GUIDE_DOWN.lock(), now) && choice.guide() {
         toggle("PS / Guide button");
         return true;
     }
@@ -569,6 +573,18 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
         );
     }
     true
+}
+
+/// Which buttons open the panel: PriSm5 OS's choice (`dsconfig::panel_button::ENV`), read once.
+fn buttons() -> PanelButton {
+    static CHOICE: std::sync::OnceLock<PanelButton> = std::sync::OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let b = PanelButton::from_env();
+        if b != PanelButton::Either {
+            crate::info!("panel: opened by {} (PriSm5 OS's Settings)", b.label());
+        }
+        b
+    })
 }
 
 /// When the PS / Guide button went down (`pad_input`), and the longest press that still toggles

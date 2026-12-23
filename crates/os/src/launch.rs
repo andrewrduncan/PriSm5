@@ -50,6 +50,8 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
     // setting (and F11, Cmd+F) still changes it. (DS_FULLSCREEN, given until 2026-12-18, held
     // the mode for the whole run: Window Mode did nothing.)
     cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
+    // (Which controller buttons open the game's panel: Settings' choice, `panel::buttons`.)
+    cmd.env(dsconfig::panel_button::ENV, cfg.panel_button.key());
     // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
     if home_screen {
         cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
