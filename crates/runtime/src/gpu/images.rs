@@ -495,7 +495,7 @@ mod clear_tests {
         ImageKey { base, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false }
     }
 
-    /// A stale tail view (Demon's Souls on Windows): the 64x64 view of a title-screen texture's
+    /// A stale tail view (a title's on Windows): the 64x64 view of a title-screen texture's
     /// tail block, packed on the GPU and copied into that texture, is still at the address when a
     /// CPU-written BC6H texture of another size comes there. Its blocks are refused both for the
     /// other texture and once the CPU has written over the bytes; the texture it was made for, its
@@ -505,14 +505,18 @@ mod clear_tests {
         let tex = |format, w| ImageKey { base: 0x5000_0000, format, width: w, height: w, layers: 1, levels: 1, ty3d: false, cube: false };
         let old = tex(hal::Format::BC7_UNORM_BLOCK, 2048);
         let new = tex(hal::Format::BC6H_UFLOAT_BLOCK, 512);
-        let packed = Pack { guest: Some(7), size: 64 * 64 * 16, frame: 1, into: Some((old.format, old.width, old.height)) };
-        assert_eq!(pack_verdict(&packed, &old, || 7), None);
-        assert_eq!(pack_verdict(&packed, &new, || 7), Some("its blocks were made for another texture"));
-        assert_eq!(pack_verdict(&packed, &old, || 8), Some("the CPU wrote there since the GPU packed them"));
+        // Packed at generation 5 and copied into the old texture then.
+        let packed = Pack { guest: Some(7), size: 64 * 64 * 16, frame: 1, into: Some(((old.format, old.width, old.height), 5)) };
+        assert_eq!(pack_verdict(&packed, &old, 5, || 7), None);
+        assert_eq!(pack_verdict(&packed, &new, 5, || 7), Some("its blocks were made for another texture"));
+        assert_eq!(pack_verdict(&packed, &old, 5, || 8), Some("the CPU wrote there since the GPU packed them"));
+        // Packed anew (generation 6, its guest bytes noted again): the blocks may be the new
+        // texture's.
+        assert_eq!(pack_verdict(&packed, &new, 6, || 7), None);
         let fresh = Pack { into: None, ..packed };
-        assert_eq!(pack_verdict(&fresh, &new, || 7), None);
-        assert_eq!(pack_verdict(&fresh, &new, || 9), Some("the CPU wrote there since the GPU packed them"));
-        assert_eq!(pack_verdict(&Pack::default(), &new, || unreachable!()), None);
+        assert_eq!(pack_verdict(&fresh, &new, 5, || 7), None);
+        assert_eq!(pack_verdict(&fresh, &new, 5, || 9), Some("the CPU wrote there since the GPU packed them"));
+        assert_eq!(pack_verdict(&Pack::default(), &new, 5, || unreachable!()), None);
         // Only tiled 8- or 16-byte-texel 2D storage images are noted as possible block views.
         let mut t = Tsharp::decode(&[0; 8]);
         t.sw_mode = 9;
@@ -5417,8 +5421,9 @@ pub struct Images {
 /// - `guest`: a sampled hash of the view's guest bytes at its last storage write. Its blocks
 ///   never reach guest memory (tiled, not written back), so those bytes change only if the CPU
 ///   writes there: if they differ now, what lies there is newer than the GPU's blocks.
-/// - `into`: the format and size of the texture its blocks were last copied into. Blocks made
-///   for another format read as noise in this one (Demon's Souls on Windows: a title-screen
+/// - `into`: the format and size of the texture its blocks were last copied into, and the view's
+///   write generation then: while the view is not written again, its blocks are that texture's,
+///   and blocks made for another format read as noise in this one (a title's on Windows: a title-screen
 ///   texture's packed tail blocks copied into a later CPU-written BC6H texture at the same
 ///   address, saturated red and blue lines through the bloom).
 #[derive(Clone, Copy, Default)]
@@ -5428,13 +5433,14 @@ struct Pack {
     /// most once a frame).
     size: u64,
     frame: u64,
-    into: Option<(hal::Format, u32, u32)>,
+    into: Option<((hal::Format, u32, u32), u64)>,
 }
 
-/// Why a view in state `p` must not give its blocks to texture `k`, if so (`Pack`); `guest_now`:
+/// Why a view in state `p`, written last at `view_gen`, must not give its blocks to texture `k`,
+/// if so (`Pack`); `guest_now`:
 /// the sampled hash of the view's guest bytes now, asked only when there is one to compare.
-fn pack_verdict(p: &Pack, k: &ImageKey, guest_now: impl FnOnce() -> u64) -> Option<&'static str> {
-    if p.into.is_some_and(|i| i != (k.format, k.width, k.height)) {
+fn pack_verdict(p: &Pack, k: &ImageKey, view_gen: u64, guest_now: impl FnOnce() -> u64) -> Option<&'static str> {
+    if p.into.is_some_and(|(i, g)| g >= view_gen && i != (k.format, k.width, k.height)) {
         return Some("its blocks were made for another texture");
     }
     if p.guest.is_some_and(|g| guest_now() != g) {
@@ -12776,7 +12782,8 @@ impl Images {
             }
             // The views' blocks are this texture's from now on (`Pack::into`).
             for v in [c.from.filter(|_| !c.mips.is_empty()), c.tail_from].into_iter().flatten() {
-                self.packs.entry(v).or_default().into = Some((c.key.format, c.key.width, c.key.height));
+                let g = self.map.get(&v).map_or(0, |i| i.write_gen);
+                self.packs.entry(v).or_default().into = Some(((c.key.format, c.key.width, c.key.height), g));
             }
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
@@ -13058,7 +13065,7 @@ impl Images {
     /// Why view `src`'s blocks are not texture `k`'s (`Pack`), if they aren't.
     fn pack_refusal(&self, src: &Image, k: &ImageKey) -> Option<&'static str> {
         let p = self.packs.get(&src.key)?;
-        pack_verdict(p, k, || sampled_hash(src.key.base, p.size))
+        pack_verdict(p, k, src.write_gen, || sampled_hash(src.key.base, p.size))
     }
 
     /// Whether view `src`'s blocks may go into texture `k`; a refusal is added to `refused`.
@@ -13069,7 +13076,7 @@ impl Images {
         match self.pack_refusal(src, k) {
             None => true,
             Some(why) => {
-                refused.push(PackRefusal { key: *k, view: src.key, seq: src.write_gen, made_for: self.packs.get(&src.key).and_then(|p| p.into), why });
+                refused.push(PackRefusal { key: *k, view: src.key, seq: src.write_gen, made_for: self.packs.get(&src.key).and_then(|p| p.into).map(|i| i.0), why });
                 false
             }
         }
@@ -13141,7 +13148,7 @@ impl Images {
             let tail = tail.filter(|_| !tail_mips.is_empty()).map(|(_, img, _, r)| (img, r.into_iter().filter(|x| tail_mips.contains(&x.0)).collect::<Vec<_>>()));
             // (Said with the copy: the views' formats, and whether they were made for this
             // texture before or are copied in for the first time, `Pack`.)
-            let says = |v: Option<ImageKey>| v.map(|v| format!("{:?} view, {}", v.format, if self.packs.get(&v).is_some_and(|p| p.into.is_some()) { "made for this texture" } else { "first copied" }));
+            let says = |v: Option<ImageKey>| v.map(|v| format!("{:?} view, {}", v.format, if self.packs.get(&v).is_some_and(|p| p.into.is_some_and(|(_, g)| self.map.get(&v).is_some_and(|i| g >= i.write_gen))) { "made for this texture" } else { "first copied" }));
             let note = [says(src.filter(|_| !mips.is_empty()).map(|s| s.key)), says(tail_from).map(|t| format!("tail: {t}"))].into_iter().flatten().collect::<Vec<_>>().join("; ");
             out.push(BlockCopy {
                 key: *k,
