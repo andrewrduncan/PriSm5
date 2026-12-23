@@ -115,12 +115,19 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             let w = e(tr.b.f_div(tr.t.f32, None, one, c))?;
                             tr.to_u(w)?
                         }
+                        // FRONT_FACE: +1.0 / -1.0, or with SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS all bits /
+                        // none (a light-volume pass marking tiles from back faces tests it against 0).
                         12 => {
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            if addr & crate::translate::PS_FRONT_FACE_ALL_BITS != 0 {
+                                let (all, none) = (tr.u(u32::MAX), tr.u(0));
+                                e(tr.b.select(tr.t.u32, None, f, all, none))?
+                            } else {
+                                let one = tr.f(1.0);
+                                let m1 = tr.f(-1.0);
+                                let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
+                                tr.to_u(s)?
+                            }
                         }
                         // ANCILLARY: the render target's layer in [26:16] (Unreal's colour table: each
                         // layer's blue is worked out from it), one sample, no other part.

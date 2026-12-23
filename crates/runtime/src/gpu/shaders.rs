@@ -2201,7 +2201,7 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
-        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
+        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
         // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
@@ -4513,6 +4513,9 @@ const PS_RSRC2: u32 = 0x0B;
 const PS_USER_DATA: u32 = 0x0C;
 const SPI_PS_INPUT_CNTL_0: u32 = 0x28644;
 const SPI_PS_INPUT_ADDR: u32 = 0x286D0;
+/// SPI_BARYC_CNTL: FRONT_FACE_ALL_BITS (bit 24) changes what the front-face input reads
+/// (`translate::PS_FRONT_FACE_ALL_BITS`).
+const SPI_BARYC_CNTL: u32 = 0x2878C;
 const SPI_PS_IN_CONTROL: u32 = 0x286D8;
 /// DB_SHADER_CONTROL (bit 12 DEPTH_BEFORE_SHADER: `Spec::early_tests`;
 /// bits 0-2 depth and stencil exports, 6 KILL_ENABLE, 7-8 coverage
@@ -4820,7 +4823,10 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
         k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (0x1F << 2 | 7 << 8 | 3 << 11);
         n += 1;
     }
-    for a in [SPI_PS_INPUT_ADDR, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
+    // (SPI_PS_INPUT_ADDR as the spec takes it, with SPI_BARYC_CNTL's front-face form.)
+    k[n] = ps_input_addr(&|a| cp.ctx(a));
+    n += 1;
+    for a in [DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
         k[n] = cp.ctx(a);
         n += 1;
     }
@@ -5021,7 +5027,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: with_layer(ctx(SPI_PS_INPUT_ADDR)),
+        ps_input_addr: ps_input_addr(ctx),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -5349,6 +5355,14 @@ pub fn geometry_stage(stages: u32) -> bool {
 pub fn gs_mesh_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader)
+}
+
+/// `Spec::ps_input_addr` from the context registers: SPI_PS_INPUT_ADDR with the marks beside it
+/// (the layer, [`with_layer`]; the front-face input's form, `translate::PS_FRONT_FACE_ALL_BITS`,
+/// where the input is read).
+fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
+    let addr = with_layer(ctx(SPI_PS_INPUT_ADDR));
+    if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr }
 }
 
 /// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer

@@ -740,6 +740,11 @@ pub const POS_LAYER: u32 = 1 << 26;
 /// drawn into (0 without the mark, as before 2026-12-22: no draw had chosen one).
 pub const PS_LAYER: u32 = 1 << 31;
 
+/// `Spec::ps_input_addr` beside the register's bits: SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS, so the
+/// front-face input (bit 12) reads 0xFFFFFFFF for a front face and 0 for a back face, rather than
+/// +1.0 and -1.0. Programs test it as an integer then (`v_cmp_eq_u32 0`: back).
+pub const PS_FRONT_FACE_ALL_BITS: u32 = 1 << 30;
+
 /// [`POS_LAYER`] and the vector it lies in, as PA_CL_VS_OUT_CNTL has them (0: no layer chosen).
 pub fn layer_bits(vs_out_cntl: u32) -> u32 {
     if vs_out_cntl >> 18 & 1 != 0 && vs_out_cntl >> 21 & 1 != 0 { POS_LAYER | 1 << 29 } else { 0 }
@@ -12013,6 +12018,28 @@ pub(crate) mod tests {
             n
         };
         assert_eq!((has_layer(0x2020 | PS_LAYER), has_layer(0x2020), has_layer(0x20 | PS_LAYER)), (1, 0, 0));
+    }
+
+    /// The front-face input reads +1.0 / -1.0, or all bits / none with SPI_BARYC_CNTL's
+    /// FRONT_FACE_ALL_BITS (`PS_FRONT_FACE_ALL_BITS`): a program testing it against 0 for a back
+    /// face (a light-volume pass marking tiles) sees one then.
+    #[test]
+    fn the_front_face_input_takes_its_form_from_the_register() {
+        // exp mrt0 v2, v2, v2, v2 done; s_endpgm (PERSP_CENTER v0-v1, FRONT_FACE v2)
+        let code = crate::decode_program(&[0xF800_080F, 0x0202_0202, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let minus_one = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            // OpConstant %float -1.0
+            out.spirv.windows(4).any(|w| w[0] & 0xFFFF == 43 && w[0] >> 16 == 4 && w[3] == 0xBF80_0000)
+        };
+        assert!(minus_one(0x1002));
+        assert!(!minus_one(0x1002 | PS_FRONT_FACE_ALL_BITS));
     }
 
     /// The passes of a tessellated draw: the hull pass reads the draw's indices, the domain pass
