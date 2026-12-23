@@ -262,8 +262,12 @@ pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
         let leaf = unsafe { &*p };
         let i = (g % per) as usize;
         let (w, b) = (i / 64, 1u64 << (i % 64));
-        if leaf.ok[w].load(Ordering::Acquire) & b != 0 {
-            a = ge;
+        // (Whole readable granules a word at a time: the run of `ok` bits from this one on. A
+        // 256 MiB buffer is 4,096 granules, asked at every placement over it: Astro's recorders
+        // spent ~8 % of their time here granule by granule, 2026-12-23.)
+        let run = u64::from((!(leaf.ok[w].load(Ordering::Acquire) >> (i % 64))).trailing_zeros());
+        if run > 0 {
+            a = ((g + run) << RG_SHIFT).min(end);
             continue;
         }
         if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {

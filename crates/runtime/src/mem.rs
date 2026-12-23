@@ -599,6 +599,24 @@ fn a_readable_end_is_found_by_granules_and_pages() {
 }
 
 #[test]
+fn a_long_readable_run_is_found_across_bitmap_words() {
+    if !VM_OBSERVER.readability_map() {
+        return;
+    }
+    // 200 granules from the middle of a bitmap word, over three words, then one unreadable; far
+    // from what other tests map.
+    let g = (0x7f2_0000_0000u64 >> RG_SHIFT) + 37;
+    let base = g << RG_SHIFT;
+    rg_set_range(g, g + 200, true, false);
+    assert_eq!(rg_readable_end(base + 0x10, base + 300 * RG_GRAN), Some(base + 200 * RG_GRAN), "to the first unreadable granule");
+    assert_eq!(rg_readable_end(base, base + 150 * RG_GRAN + 0x40), Some(base + 150 * RG_GRAN + 0x40), "an end inside the run");
+    assert_eq!(rg_readable_end(base + 64 * RG_GRAN, base + 200 * RG_GRAN), Some(base + 200 * RG_GRAN), "from a word's start to the run's end");
+    rg_set_range(g + 100, g + 101, false, false);
+    assert_eq!(rg_readable_end(base, base + 300 * RG_GRAN), Some(base + 100 * RG_GRAN), "a hole in the second word");
+    rg_set_range(g, g + 200, false, false);
+}
+
+#[test]
 fn a_granule_span_holds_the_read() {
     assert_eq!(rg_span(0x3_0001_0004, 8), (0x3_0001_0000, 0x3_0002_0000));
     assert_eq!(rg_span(0x3_0001_fffc, 8), (0x3_0001_0000, 0x3_0003_0000), "across two");
