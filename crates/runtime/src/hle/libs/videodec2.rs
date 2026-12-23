@@ -2,13 +2,14 @@
 //! (Ghost of Yotei parses its own raw H.264 movies, `.bsf`, on a "MovieDecoder" thread and
 //! hands each access unit to `sceVideodec2Decode`). On hardware the decoder runs on a compute
 //! queue the title allocates and writes each picture into a frame buffer the title gives with
-//! the call. Here openh264 decodes on the calling thread and the picture is written as linear
+//! the call. Here the host decoder runs on the calling thread and the picture is written as linear
 //! NV12 (luma rows `pitch` bytes apart, the interleaved chroma after the aligned luma height).
 //!
 //! The structures are the PS4 library's; Ghost of Yotei's calls fit them (config and memory
 //! info 0x48 bytes, compute memory info 0x18, compute config 0x10, output info read at 8, 0x10
 //! and 0x18). HEVC is not decoded: its decoder is refused at creation.
 
+use crate::video_decode::{Decoder as H264Decoder, Layout, Picture};
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use parking_lot::Mutex;
@@ -91,17 +92,9 @@ fn layout(width: u32, height: u32) -> (u32, u32, u64) {
     (pitch, rows, pitch as u64 * rows as u64 * 3 / 2)
 }
 
-/// A picture decoded and not yet handed out (pictures come out of the decoder later than
-/// their access units when frames are reordered).
-struct Picture {
-    width: u32,
-    height: u32,
-    nv12: Vec<u8>,
-}
-
 struct Decoder {
     codec: u32,
-    h264: openh264::decoder::Decoder,
+    h264: H264Decoder,
     ready: VecDeque<Picture>,
     errors: u64,
     /// Access units given, pictures decoded, pictures handed out, frame buffers refused.
@@ -111,9 +104,6 @@ struct Decoder {
     refused: u64,
 }
 
-// (openh264's decoder is used by one call at a time, under the decoder's lock.)
-unsafe impl Send for Decoder {}
-
 /// Decoders created and not deleted, by handle.
 static DECODERS: Mutex<Vec<(u64, std::sync::Arc<Mutex<Decoder>>)>> = Mutex::new(Vec::new());
 /// Compute queues handed out.
@@ -121,24 +111,6 @@ static QUEUES: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 fn decoder(h: u64) -> Option<std::sync::Arc<Mutex<Decoder>>> {
     DECODERS.lock().iter().find(|(x, _)| h != 0 && *x == h).map(|(_, d)| d.clone())
-}
-
-/// An H.264 decoder that keeps pictures for reordering until their turn (no forced flush after
-/// each access unit: forcing pictures out early breaks streams with B-frame pyramids, as Ghost
-/// of Yotei's movies have, eight B-frames deep). `Flush` drains what is left at the end.
-fn new_h264() -> Result<openh264::decoder::Decoder, String> {
-    use openh264::decoder::{Decoder, DecoderConfig, Flush};
-    let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-    Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("{e}"))
-}
-
-/// A decoded picture in the frame layout.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>) -> Picture {
-    use openh264::formats::YUVSource;
-    let (w, h) = yuv.dimensions();
-    let (pitch, rows, _) = layout(w as u32, h as u32);
-    let nv12 = super::avplayer::decode::nv12(yuv, w as u32, pitch, rows);
-    Picture { width: w as u32, height: h as u32, nv12 }
 }
 
 impl Decoder {
@@ -227,7 +199,7 @@ sysv! {
             crate::warn!("videodec2: a decoder for codec {codec:#x} (only H.264 is decoded): refused");
             return ERROR_CODEC_TYPE;
         }
-        let h264 = match new_h264() {
+        let h264 = match H264Decoder::new(Layout::VideoDec2) {
             Ok(d) => d,
             Err(e) => {
                 crate::warn!("videodec2: decoder: {e}");
@@ -261,16 +233,11 @@ sysv! {
         if size == 0 { return ERROR_ACCESS_UNIT_SIZE; }
         let mut g = d.lock();
         g.units += 1;
-        let decoded = match g.h264.decode(std::slice::from_raw_parts(au, size as usize)) {
-            Ok(p) => Ok(p.map(|yuv| picture(&yuv))),
-            Err(e) => Err(e.to_string()),
-        };
-        match decoded {
-            Ok(Some(p)) => {
-                g.decoded += 1;
-                g.ready.push_back(p);
+        match g.h264.decode(std::slice::from_raw_parts(au, size as usize)) {
+            Ok(pictures) => {
+                g.decoded += pictures.len() as u64;
+                g.ready.extend(pictures);
             }
-            Ok(None) => {}
             Err(e) => {
                 g.errors += 1;
                 if g.errors <= 4 {
@@ -288,11 +255,9 @@ sysv! {
         clear(fb, out);
         let mut g = d.lock();
         if g.ready.is_empty() {
-            let pics: Vec<Picture> = match g.h264.flush_remaining() {
-                Ok(frames) => frames.iter().map(picture).collect(),
-                Err(_) => Vec::new(),
-            };
-            g.ready.extend(pics);
+            if let Ok(pictures) = g.h264.drain() {
+                g.ready.extend(pictures);
+            }
         }
         g.hand_out(fb, out)
     }
@@ -302,7 +267,7 @@ sysv! {
         let Some(d) = decoder(h) else { return ERROR_DECODER_INSTANCE };
         let mut g = d.lock();
         g.ready.clear();
-        match new_h264() {
+        match H264Decoder::new(Layout::VideoDec2) {
             Ok(n) => {
                 g.h264 = n;
                 0
