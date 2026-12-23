@@ -23,6 +23,7 @@
 mod app;
 mod cli;
 mod config;
+mod discord;
 mod jobs;
 mod launch;
 mod library;

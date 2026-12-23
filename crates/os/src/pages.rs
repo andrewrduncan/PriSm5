@@ -530,6 +530,7 @@ impl App {
         rows.push(self.updates_row());
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
+        rows.push(Row::action("discord", "Join the Discord").value(crate::discord::shown()));
         rows.extend(self.windows_settings_rows());
         rows.push(Row::action("quit", "Quit PriSm5"));
         Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
@@ -858,6 +859,14 @@ impl App {
             }
             "computer" => self.go(Screen::Computer),
             "open-logs" => self.open_logs(),
+            "discord" => match crate::discord::choice(crate::discord::in_gaming_mode()) {
+                crate::discord::Choice::Open => {
+                    if let Err(e) = setup_core::open::open(crate::discord::URL) {
+                        self.toast(format!("Could not open the browser ({e}): the address is {}.", crate::discord::shown()));
+                    }
+                }
+                crate::discord::Choice::Tell(t) => self.toast(t),
+            },
             "rescan" => {
                 self.rescan(ctx);
                 self.screen = Screen::Home;
