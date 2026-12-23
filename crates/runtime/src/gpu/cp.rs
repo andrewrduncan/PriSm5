@@ -7024,6 +7024,7 @@ impl Cp {
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
         TESS_INSTANCED.fetch_add(instanced as u64, Ordering::Relaxed);
         TESS_UNCULLED.fetch_add(!cull as u64, Ordering::Relaxed);
+        TESS_APPENDED.fetch_add((hs.appended || ds.appended) as u64, Ordering::Relaxed);
         // (`DS_TESS_TRACE=1`, diagnosis: the hull stage's user data in its registers and at
         // USER_DATA_ADDR_HS, which a fused back half reloads its user SGPRs from.)
         if std::env::var_os("DS_TESS_TRACE").is_some() {
@@ -11000,6 +11001,8 @@ pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Of the draws: with several instances; without the hull stage's discarded patches left out.
 pub static TESS_INSTANCED: AtomicU64 = AtomicU64::new(0);
 pub static TESS_UNCULLED: AtomicU64 = AtomicU64::new(0);
+/// Tessellated draws with a pass whose parameters are appended to its data (`Tess::appended`).
+pub static TESS_APPENDED: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_TESS=1`: tessellated draws are drawn (`Cp::draw_tess`); otherwise skipped. Opt-in while
 /// the domain pass's positions are wrong (GT7's race, 2026-12-20: patches come out as huge quads
