@@ -6108,8 +6108,8 @@ pub(super) fn push_line() -> String {
         + &place_memo_cycles_line()
         + &super::fe2::work_parts_line()
         + &super::fe2::big_runs_line()
-        + &format!("    front end 2's placement memo: {} repeats answered, {} by the page memo, {} by the lean check, {} placements made; turned away for an invalidation since: {} repeats, {} page memo answers
-", PLACE_MEMO[0].load(Ordering::Relaxed), PLACE_MEMO[2].load(Ordering::Relaxed), PLACE_MEMO[3].load(Ordering::Relaxed), PLACE_MEMO[1].load(Ordering::Relaxed), MEMO_GEN_MISS[0].load(Ordering::Relaxed), MEMO_GEN_MISS[1].load(Ordering::Relaxed))
+        + &if !place_counts_on() { String::new() } else { format!("    front end 2's placement memo (`DS_PROFILE_GPU`, `DS_STEP_LAPS`): {} repeats answered, {} by the page memo, {} by the lean check, {} placements made; turned away for an invalidation since: {} repeats, {} page memo answers
+", PLACE_MEMO[0].load(Ordering::Relaxed), PLACE_MEMO[2].load(Ordering::Relaxed), PLACE_MEMO[3].load(Ordering::Relaxed), PLACE_MEMO[1].load(Ordering::Relaxed), MEMO_GEN_MISS[0].load(Ordering::Relaxed), MEMO_GEN_MISS[1].load(Ordering::Relaxed)) }
         + &if page_memo_check_on() {
             let c: Vec<u64> = PAGE_MEMO_CHECKS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
             format!("    page memo checked (`DS_PAGE_MEMO_CHECK`): {} answers, {} results differed, {} full placements had work to do; the placement memo's answers: {}, {} differed, {} with work; the lean check's answers: {}, {} differed, {} with work; the lean sync's answers: {}, {} where the full sync waited
@@ -14167,10 +14167,22 @@ thread_local! {
     static PLACE_MEMO_LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
+/// Whether placements are counted by how they were answered (`place_memo_count`): only when
+/// measured (`DS_PROFILE_GPU`, `DS_STEP_LAPS`) or for the diagnosis that names it
+/// (`DS_IMM_STATE`). The count cost ~1 % of the recorder threads' time in Astro's garden for a
+/// statistic (VULKAN's address sampler, 5ae38e83, 2026-12-23).
+fn place_counts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| laps() || imm_state_on())
+}
+
 /// Counts a placement by how it was answered (`PLACE_HOW`'s numbering: 0 the placement memo,
-/// 1 the page memo, 2 a full placement, 3 the lean check).
+/// 1 the page memo, 2 a full placement, 3 the lean check), when `place_counts_on`.
 #[inline]
 fn place_memo_count(how: u8) {
+    if !place_counts_on() {
+        return;
+    }
     PLACE_HOW.with(|c| c.set(how));
     PLACE_MEMO_LOCAL.with(|c| {
         let mut v = c.get();
@@ -14183,6 +14195,21 @@ fn place_memo_count(how: u8) {
         }
         c.set(v);
     });
+}
+
+#[cfg(test)]
+#[test]
+fn placements_are_counted_only_when_measured() {
+    let before = PLACE_MEMO_LOCAL.with(|c| c.get());
+    for how in [0, 1, 2, 3] {
+        place_memo_count(how);
+    }
+    let after = PLACE_MEMO_LOCAL.with(|c| c.get());
+    if place_counts_on() {
+        assert_eq!(after.iter().sum::<u64>() % 4096, (before.iter().sum::<u64>() + 4) % 4096);
+    } else {
+        assert_eq!(after, before, "nothing counted on the draw path");
+    }
 }
 
 /// The placement memo's answers timed (`DS_STEP_LAPS`): [hit cycles, hits, miss cycles, misses,
