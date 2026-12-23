@@ -149,6 +149,9 @@ enum Decoder {
     /// Multi-stream ATRAC9 (`at9_multi_config`): a mono decoder per stream,
     /// each stream's superframe `stream_sf` bytes; `info` describes the whole.
     At9Multi { handles: Vec<*mut c_void>, info: At9Info, stream_sf: usize },
+    /// ATRAC9 for a controller's vibration (channel configurations 6, mono, and 7, stereo), which
+    /// libatrac9 has no layout for: not decoded, its frames are taken and answered with rest.
+    At9Vibration { info: At9Info },
     Mp3 { handle: *mut c_void },
     Opus { handle: *mut c_void, channels: usize, hz: u32 },
     None,
@@ -187,7 +190,7 @@ impl Drop for Decoder {
                 Decoder::At9Multi { handles, .. } => handles.iter().for_each(|&h| Atrac9ReleaseHandle(h)),
                 Decoder::Mp3 { handle } => ds_mp3_free(*handle),
                 Decoder::Opus { handle, .. } => ds_opus_free(*handle),
-                Decoder::None => {}
+                Decoder::At9Vibration { .. } | Decoder::None => {}
             }
         }
     }
@@ -386,21 +389,21 @@ fn at9_multi_config(cfg: [u8; 4]) -> Option<(usize, [u8; 4])> {
 
 /// What the 4 configuration bytes of a standard ATRAC9 header say, without a decoder:
 /// sync byte 0xFE, 4 bits sample rate index, 3 bits channel configuration, a zero
-/// validation bit, 11 bits frame bytes - 1, 2 bits superframe index. The channel count
-/// is 0 for a configuration index the decoder has no layout for (6 and 7). The
+/// validation bit, 11 bits frame bytes - 1, 2 bits superframe index. Configurations
+/// 6 and 7 are vibration, one and two channels (`Decoder::At9Vibration`). The
 /// header parse of sceAjmDecAt9ParseConfigData: it only reads the fields, so it
 /// answers for configurations the decoder refuses to open.
 fn at9_header_info(cfg: [u8; 4]) -> Option<At9Info> {
     const RATES: [i32; 16] = [11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000];
     const FRAME_SAMPLES_POWER: [u32; 16] = [6, 6, 7, 7, 7, 8, 8, 8, 6, 6, 7, 7, 7, 8, 8, 8];
-    const CHANNELS: [i32; 6] = [1, 2, 2, 6, 8, 4];
+    const CHANNELS: [i32; 8] = [1, 2, 2, 6, 8, 4, 1, 2];
     let v = u32::from_be_bytes(cfg);
     if cfg[0] != 0xFE || (v >> 16) & 1 != 0 {
         return None;
     }
     let (rate, config_index, frame_bytes, sf_index) = ((v >> 20) & 0xf, ((v >> 17) & 7) as usize, ((v >> 5) & 0x7ff) as i32 + 1, (v >> 3) & 3);
     Some(At9Info {
-        channels: CHANNELS.get(config_index).copied().unwrap_or(0),
+        channels: CHANNELS[config_index],
         channel_config_index: config_index as i32,
         sampling_rate: RATES[rate as usize],
         superframe_size: frame_bytes << sf_index,
@@ -429,6 +432,11 @@ unsafe fn new_at9(cfg: [u8; 4]) -> Option<Decoder> {
         Some((h, info))
     };
     let Some((streams, mono)) = at9_multi_config(cfg) else {
+        if let Some(info) = at9_header_info(cfg).filter(|i| i.channel_config_index >= 6) {
+            static NOTED: std::sync::Once = std::sync::Once::new();
+            NOTED.call_once(|| crate::warn!("ajm: ATRAC9 vibration stream (configuration {cfg:02x?}, {} channel(s)): not decoded, answered with rest", info.channels));
+            return Some(Decoder::At9Vibration { info });
+        }
         return open(cfg).map(|(handle, info)| Decoder::At9 { handle, info });
     };
     let mut handles = Vec::with_capacity(streams);
@@ -597,6 +605,22 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                     pos += u.max(0) as usize;
                     pcm_f.extend(pcm.iter().map(|&s| s as f32 / 32768.0));
                 }
+                used = sf;
+            }
+            Decoder::At9Vibration { info } => {
+                let sf = info.superframe_size as usize;
+                channels = info.channels as usize;
+                if input.len() - o.consumed < sf {
+                    if o.frames == 0 {
+                        o.result |= RESULT_PARTIAL_INPUT;
+                    }
+                    break;
+                }
+                let samples = info.frames_in_superframe as usize * info.frame_samples as usize * channels;
+                if out_cap - o.produced < samples * bps {
+                    break;
+                }
+                pcm_f.resize(samples, 0.0);
                 used = sf;
             }
             Decoder::At9Multi { handles, info, stream_sf } => {
@@ -856,7 +880,7 @@ unsafe fn run_job(p: u64) -> i32 {
             let o = decode(inst, &input, out_cap, flags & FLAG_RUN_MULTIPLE_FRAMES != 0, &mut pcm);
             DECODE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let fmt = match &inst.decoder {
-                Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => (info.channels as u32, info.sampling_rate as u32),
+                Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } | Decoder::At9Vibration { info } => (info.channels as u32, info.sampling_rate as u32),
                 _ => inst.format,
             };
             (o, inst.codec, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
@@ -991,7 +1015,7 @@ unsafe fn control_job(p: u64) {
                     inst.skipped = 0;
                     CLEARS.fetch_add(1, Ordering::Relaxed);
                     match inst.decoder {
-                        Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => {
+                        Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } | Decoder::At9Vibration { info } => {
                             init_at9(inst, info.config);
                         }
                         Decoder::Mp3 { .. } => inst.decoder = initial_decoder(CODEC_MP3, 2),
@@ -1209,9 +1233,8 @@ sysv! {
         let info = {
             let _g = crate::platform::loader_hooks::ajm_lock(&INSTANCES);
             match new_at9(cfg) {
-                Some(Decoder::At9 { info, .. }) | Some(Decoder::At9Multi { info, .. }) => info,
-                // A header the decoder cannot open (a channel configuration it has no
-                // layout for) is still a header: a title that sizes its buffers from the
+                Some(Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } | Decoder::At9Vibration { info }) => info,
+                // A header the decoder cannot open is still a header: a title that sizes its buffers from the
                 // answer would otherwise divide by what it never got.
                 _ => match at9_header_info(cfg) {
                     Some(info) => info,
@@ -1418,16 +1441,31 @@ mod tests {
         assert_eq!(general_control_ops(0, 0, 0), [(0, 0, 0)]);
     }
 
-    /// Yotei's second stream gives a header the decoder refuses (channel configuration 7): the
-    /// parse still answers with the header's fields, a damaged header does not.
+    /// Yotei's second stream has a vibration header (channel configuration 7): the parse answers
+    /// with the header's fields, not for a damaged header.
     #[test]
     fn at9_header_without_a_decoder() {
         let info = at9_header_info([0xfe, 0x7e, 0x03, 0xf0]).expect("a header");
-        assert_eq!((info.channels, info.sampling_rate, info.frame_samples, info.frames_in_superframe, info.superframe_size), (0, 48000, 256, 4, 128));
+        assert_eq!((info.channels, info.sampling_rate, info.frame_samples, info.frames_in_superframe, info.superframe_size), (2, 48000, 256, 4, 128));
         let std = at9_header_info([0xfe, 0x70, 0x0b, 0xf0]).expect("the multi-stream mono header");
         assert_eq!((info.sampling_rate, std.channels, std.superframe_size), (48000, 1, 96 * 4));
         assert!(at9_header_info([0xfd, 0x70, 0x0b, 0xf0]).is_none(), "no sync byte");
         assert!(at9_header_info([0xfe, 0x71, 0x0b, 0xf0]).is_none(), "validation bit set");
+    }
+
+    /// SAROS' vibration jobs (832 bytes, room for 24,576): whole frames are taken and answered
+    /// with rest, as many as fit; what doesn't fill a frame is short input.
+    #[test]
+    fn a_vibration_stream_is_answered_with_rest() {
+        let mut inst = Instance { codec: CODEC_AT9, parse_riff: false, format: (2, 48000), encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+        assert!(unsafe { init_at9(&mut inst, [0xfe, 0x7e, 0x03, 0xe0]) });
+        let mut out = Vec::new();
+        let o = unsafe { decode(&mut inst, &[6u8; 832], 24576, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced, o.frames), (0, 24 * 32, 24576, 24));
+        assert!(out.len() == 24576 && out.iter().all(|&b| b == 0));
+        out.clear();
+        let o = unsafe { decode(&mut inst, &[6u8; 20], 24576, true, &mut out) };
+        assert_eq!((o.result, o.consumed, out.len()), (RESULT_PARTIAL_INPUT, 0, 0));
     }
 
     /// The title's multi-stream configurations (16-, 9- and 4-channel
