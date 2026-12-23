@@ -190,6 +190,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         lds_device: false,
         // RDNA_WAVE_SG64=1: the device gives compute subgroups of 64.
         wave_sg64: std::env::var("RDNA_WAVE_SG64").ok().as_deref() == Some("1") && u.stage == Stage::Compute,
+        pair_waves: std::env::var("RDNA_PAIR_WAVES").ok().as_deref() == Some("1") && u.stage == Stage::Compute,
         partial: false,
         outlier: None,
         pos_xform: 0,

@@ -330,6 +330,38 @@ fn blend_depth_stencil_cull_scissor() {
     assert_eq!(px(&b, w, 16, 16), [255, 0, 0, 255], "depth bias");
 }
 
+/// A constant depth bias counts in steps of the depth format, about as Vulkan's does (for D16,
+/// 1/65535): a flat triangle at 0.5 drawn with -5 lands 5 to 8 steps nearer (Apple GPUs: 7). (Madden 27's sun shadow map: D16
+/// with a constant of -5 and a slope of -2.5, PA_SU_POLY_OFFSET_DB_FMT_CNTL 0xf0.)
+#[test]
+fn constant_depth_bias_counts_in_depth_format_steps() {
+    let (w, h) = (8, 8);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let d16 = target(Format::D16_UNORM, w, h);
+    let p = draw_pipeline(&[f], &[no_blend()], d16.format);
+    let tri = vertices(&full(0.5, WHITE));
+    let depth_at = |bias: f32| -> u16 {
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, BLUE, Some((&d16, 1.0, 0)));
+            bind_draw(c, &p, &tri, w, h);
+            M::set_depth_test(c, true);
+            M::set_depth_write(c, true);
+            M::set_depth_compare(c, CompareOp::Always);
+            M::set_depth_bias_enable(c, bias != 0.0);
+            M::set_depth_bias(c, bias, 0.0, 0.0);
+            M::draw(c, 3, 1, 0, 0);
+            M::end_rendering(c);
+            out = Some(d16.read_back(c, Aspects::DEPTH, 2));
+        });
+        read::<u16>(&out.unwrap())[(4 * w + 4) as usize]
+    };
+    let (flat, biased) = (depth_at(0.0), depth_at(-5.0));
+    assert!((flat as i32 - 32768).abs() <= 1, "flat {flat}");
+    assert!((5..=8).contains(&(flat as i32 - biased as i32)), "bias -5 on D16: {flat} -> {biased}");
+}
+
 #[test]
 fn indexed_indirect_fan_and_instanced_draws() {
     let (w, h) = (32, 32);

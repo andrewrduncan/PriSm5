@@ -369,6 +369,8 @@ pub struct Translated {
     /// on buffers, through flat or global memory, on images); counted as they run
     /// (`note_atomic64_run`).
     pub atomic64_fallbacks: [u32; 3],
+    /// It may write guest memory that no binding of it lists (`writes_unbound`).
+    pub writes_unbound: bool,
     /// The specialization it was made for (program address zero unless
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
@@ -3891,6 +3893,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
@@ -4078,7 +4081,57 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // (A primitive shader made a mesh stage is a compute translation: the same, for its wrapped lane
     // reads alone, review C34; `rdna::translate::translate`.)
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
+    // Without them, where the device's compute subgroups are exactly 32: a wave64 needing whole
+    // masks as a pair of them (the translator decides per program, `Spec::pair_waves`).
+    // Asked for on Metal by default, on Vulkan only with `DS_PAIR_WAVES=1` where they would run
+    // (`pair_waves_here`); the choice is the spec's own, so stored translations made under the
+    // other one aren't read.
+    let t = crate::gpu::hal::translation();
+    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
+}
+
+/// `Spec::pair_waves` on a device whose compute subgroups can be exactly 32 lanes
+/// (`hal::Translation::compute_subgroups32`; our AMD cards too), as `pair_waves_wanted` decides.
+/// Off on Vulkan by default even where compute has 64-lane subgroups (`wave64_compute`), where the
+/// translator never pairs (`rdna::translate::real_waves_refusal`): the bit is in the spec's hash,
+/// and builds before pair waves never set it, so their stored translations keep their keys (R3).
+/// Said once where a Vulkan device would pair and goes without.
+fn pair_waves_here(subgroups32: bool, wave64_compute: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    subgroups32
+        && *ON.get_or_init(|| {
+            let on = pair_waves_wanted(cfg!(gpu_metal), std::env::var("DS_PAIR_WAVES").ok().as_deref());
+            if !on && !cfg!(gpu_metal) && !wave64_compute {
+                crate::info!("shaders: compute subgroups are 32 lanes and none of 64: pair waves would serve wave64 programs that need whole masks, off on Vulkan until shown on such a card (DS_PAIR_WAVES=1 asks for them)");
+            }
+            on
+        })
+}
+
+/// Pair waves (`rdna::translate::Spec::pair_waves`) by backend and `DS_PAIR_WAVES`: on Metal unless
+/// `=0`; on Vulkan only with `=1`. (Vulkan's 32-lane-only cards, NVIDIA's and Intel's, are not ones
+/// we run: there wave64 programs keep today's per-lane masks until the path is shown on one.)
+fn pair_waves_wanted(metal: bool, switch: Option<&str>) -> bool {
+    match switch {
+        Some("0") => false,
+        Some("1") => true,
+        _ => metal,
+    }
+}
+
+#[cfg(test)]
+mod pair_waves_tests {
+    /// Pair waves: off on Vulkan unless asked for, on on Metal unless refused, never on a device
+    /// without 32-lane compute subgroups.
+    #[test]
+    fn pair_waves_are_asked_for_on_metal_and_only_by_the_switch_on_vulkan() {
+        use super::pair_waves_wanted as w;
+        assert!(!w(false, None) && !w(false, Some("")) && !w(false, Some("0")) && w(false, Some("1")));
+        assert!(w(true, None) && w(true, Some("")) && !w(true, Some("0")) && w(true, Some("1")));
+        // (No 32-lane compute subgroups: never, whatever the switch.)
+        assert!(!super::pair_waves_here(false, false) && !super::pair_waves_here(false, true));
+    }
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
@@ -4744,6 +4797,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
@@ -5195,6 +5249,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
@@ -6668,6 +6723,52 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     Ok(t)
 }
 
+/// Whether a program may write guest memory that no binding lists: a store or an atomic through an
+/// address it computes, or through a V# known only when it runs. Loads there (`Output::guest_reads`
+/// is set for them too) write nothing. Decided from the program each time, not kept with stored
+/// translations. Programs with calls count as writing: what they call is not all in `insts`.
+/// Image stores are no part of it: on Vulkan an image has memory of its own
+/// (`exec::IMAGES_IN_GUEST_MEMORY`), elsewhere they are a kind of unseen work of their own.
+fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
+    use rdna::Enc;
+    !plan.calls.is_empty()
+        || plan.resources.iter().any(|r| r.runtime && r.written)
+        || insts.iter().any(|i| {
+            let writes = || i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
+            match i.enc {
+                Enc::Flat => writes(),
+                // (Bound by the plan: its range is on the write lists.)
+                Enc::Global | Enc::Mubuf | Enc::Mtbuf | Enc::Smem => !plan.inst_res.contains_key(&i.pc) && writes(),
+                _ => false,
+            }
+        })
+}
+
+/// Loads through computed addresses alone are no writes; each way to store there is one.
+#[test]
+fn only_stores_at_computed_addresses_are_unbound_writes() {
+    let of = |words: &[u32], first: &str| {
+        let code = rdna::decode_program(words).unwrap();
+        assert_eq!(code[0].name(), Some(first));
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        assert!(translate::guest_access(&code, &plan), "{first} reaches guest memory");
+        writes_unbound(&code, &plan)
+    };
+    // s_store_dword s6, s[4:5] and s_atomic_add (opcodes 0x10 and 0x82): scalar writes.
+    for op in [0x10u32, 0x82] {
+        let code = rdna::decode_program(&[0xf4000182 | op << 18, 0xfa000008, 0xbf810000]).unwrap();
+        assert!(code[0].enc == rdna::Enc::Smem);
+        assert!(writes_unbound(&code, &rdna::analysis::analyze(&code, 0, 0)), "{:?}", code[0].name());
+    }
+    assert!(!of(&[0xdc308010, 0x027d0000, 0xbf810000], "global_load_dword"));
+    assert!(!of(&[0xdc300000, 0x057d0000, 0xbf810000], "flat_load_dword"));
+    // s_load_dword s6, s[4:5] of unknown contents.
+    assert!(!of(&[0xf4000182, 0xfa000008, 0xbf810000], "s_load_dword"));
+    assert!(of(&[0xdc708000, 0x007d0200, 0xbf810000], "global_store_dword"));
+    assert!(of(&[0xdcc98000, 0x047d0200, 0xbf810000], "global_atomic_add"));
+    assert!(of(&[0xdc700000, 0x007d0200, 0xbf810000], "flat_store_dword"));
+}
+
 /// A translation's record: its output, plan, key and the resources its
 /// atomics use.
 fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, key_spec: Spec) -> Translated {
@@ -6712,7 +6813,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     } else {
         0
     };
-    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: writes_unbound(insts, plan), spec: key_spec, packed, spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
@@ -7397,6 +7498,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
@@ -7469,6 +7571,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
@@ -7560,6 +7663,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,

@@ -221,6 +221,12 @@ pub struct Translation {
     /// Compute pipelines can run in subgroups of 64 lanes, each a wave, with maximal
     /// reconvergence (`rdna::translate::Spec::wave_sg64`).
     pub wave64_compute: bool,
+    /// Compute pipelines run in subgroups of exactly 32 lanes, each 32 consecutive invocations
+    /// of the workgroup, with ballots and shuffles (Metal's SIMD groups; Vulkan where compute is
+    /// required 32 lanes or the device has no other size). Decided once with the device; the
+    /// translator then runs a wave64 that needs whole masks as a pair of them where 64 is
+    /// missing (`rdna::translate::Spec::pair_waves`).
+    pub compute_subgroups32: bool,
     /// The device runs the console's ray-node test as its own instruction, on nodes in the
     /// console's format (`rdna::translate::Spec::bvh_hw`).
     pub bvh_intersect_ray: bool,
