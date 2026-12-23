@@ -9503,7 +9503,7 @@ const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
 /// One that only loads through addresses it computes is none (290,582 of a race's 959,000 clamps
 /// were kept out of the prologue for programs that reach such addresses, loads included).
 fn unseen_by(tr: &shaders::Translated, bound: &Bound) -> u8 {
-    unseen_kinds(tr.writes_unbound && reaches_computed(&tr.out), tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
+    unseen_kinds(tr.writes_unbound, tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
 }
 
 fn unseen_kinds(computed: bool, resolved: bool, shadows: bool, linear: bool, stores_images: bool) -> u8 {

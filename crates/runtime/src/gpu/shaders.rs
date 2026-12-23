@@ -6680,6 +6680,8 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
 /// address it computes, or through a V# known only when it runs. Loads there (`Output::guest_reads`
 /// is set for them too) write nothing. Decided from the program each time, not kept with stored
 /// translations. Programs with calls count as writing: what they call is not all in `insts`.
+/// Image stores are no part of it: on Vulkan an image has memory of its own
+/// (`exec::IMAGES_IN_GUEST_MEMORY`), elsewhere they are a kind of unseen work of their own.
 fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
     use rdna::Enc;
     !plan.calls.is_empty()
@@ -6689,7 +6691,7 @@ fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
             match i.enc {
                 Enc::Flat => writes(),
                 // (Bound by the plan: its range is on the write lists.)
-                Enc::Global | Enc::Mubuf | Enc::Mtbuf => !plan.inst_res.contains_key(&i.pc) && writes(),
+                Enc::Global | Enc::Mubuf | Enc::Mtbuf | Enc::Smem => !plan.inst_res.contains_key(&i.pc) && writes(),
                 _ => false,
             }
         })
@@ -6705,6 +6707,12 @@ fn only_stores_at_computed_addresses_are_unbound_writes() {
         assert!(translate::guest_access(&code, &plan), "{first} reaches guest memory");
         writes_unbound(&code, &plan)
     };
+    // s_store_dword s6, s[4:5] and s_atomic_add (opcodes 0x10 and 0x82): scalar writes.
+    for op in [0x10u32, 0x82] {
+        let code = rdna::decode_program(&[0xf4000182 | op << 18, 0xfa000008, 0xbf810000]).unwrap();
+        assert!(code[0].enc == rdna::Enc::Smem);
+        assert!(writes_unbound(&code, &rdna::analysis::analyze(&code, 0, 0)), "{:?}", code[0].name());
+    }
     assert!(!of(&[0xdc308010, 0x027d0000, 0xbf810000], "global_load_dword"));
     assert!(!of(&[0xdc300000, 0x057d0000, 0xbf810000], "flat_load_dword"));
     // s_load_dword s6, s[4:5] of unknown contents.
