@@ -417,7 +417,7 @@ pub fn line() -> String {
     }
     let used: u32 = HEAP.lock().as_ref().map_or(0, |h| h.next.iter().map(|n| n - 1).sum());
     format!(
-        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned, {} records torn, {} views made again; {used} views in the heap\n",
+        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned, {} records torn or noted over by another T#, {} views made again; {used} views in the heap\n",
         READ.load(Ordering::Relaxed),
         LEARNED.load(Ordering::Relaxed),
         FAILED.load(Ordering::Relaxed),
