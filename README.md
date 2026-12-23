@@ -90,8 +90,6 @@ We work first on PS5 exclusives and the biggest titles. As of December 2026, Dem
 
 It is an order of work, not a limit. Galactic Racer, Ratchet & Clank: Rift Apart, Marvel's Spider-Man 2 and Madden NFL 27 also have PC versions, and their PS5 releases are tested here too. Sports and racing games are part of the list because they use the console differently from action games, and each one shows us something new to fix.
 
-PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
-
 PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment or any game's developer, publisher or other rights holder. Game names are trademarks of their owners.
 
 ## Platform status
@@ -108,7 +106,7 @@ Linux leads, and Windows shares its Vulkan engine. The Mac has an engine of its 
 
 PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). In a simulation of an 8 GB card in a PC with 16 GB of memory its picture was badly broken (2026-12-19). Version 0.3.0 has this fault; `main` has a fix since then, which has not been confirmed on a real card with 12 GB or less. The figures on this page come from our two cards unless they say otherwise.
 
-**NVIDIA and Intel cards have not been tested with PriSm5's current work.** The projects it builds on did run Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
+**NVIDIA and Intel cards have not been tested with PriSm5's current work.** Earlier builds ran Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
 
 **We are looking for feedback from NVIDIA users.** Please open a [compatibility report](https://github.com/andrewrduncan/PriSm5/issues/new?template=compatibility_report.yml) or a [bug report](https://github.com/andrewrduncan/PriSm5/issues/new?template=bug_report.yml) with your card, its driver version and the log file. Reports that a game works are just as useful.
 
@@ -134,7 +132,7 @@ In progress:
 
 ### Windows (Vulkan)
 
-Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. The build started from Regaliant's mature Windows port: NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
+Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. It has NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
 
 ### macOS (Metal): experimental
 
@@ -175,7 +173,7 @@ What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how m
 
 ## Performance
 
-Each platform's current figures are in [Platform status](#platform-status). On Windows (Regaliant's figures), the game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
+Each platform's current figures are in [Platform status](#platform-status). Windows has not been measured with the current builds yet. The processor's single-core speed matters most.
 
 Shader preparation happens once: a game's **Prepare shaders** in PriSm5 compiles its shaders in the background, and on Linux and macOS it can also play the game's levels by itself, hidden and silent, to learn the rest (about an hour on a fast PC, longer on others). After a graphics driver or port update it only compiles them again, without the self-play.
 
@@ -187,7 +185,7 @@ On all platforms:
 - Online features are not available. The game plays offline.
 - Shaders the preparation did not meet (rare effects, spells) still compile on first sight, and a level's first arrival can pause briefly.
 
-On Windows (from Regaliant's testing):
+On Windows (from earlier builds, not yet retested):
 
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
 - AMD and Intel graphics cards, HDR screens and 16 GB of memory have not been tested.
@@ -236,5 +234,9 @@ PriSm5 is free software under the GNU General Public License version 3 or later,
 ## Credits
 
 PriSm5's reader of PS5 packages (`crates/ps5pkg`) is a Rust port of the package engine of [Packwright](https://github.com/itsmemac/Packwright) by itsmemac (GPL-3.0), a modified version of [PS5 PKG Tool](https://github.com/pearlxcore/PS5PkgTool) by pearlxcore (GPL-3.0). It builds on the format work and source of [LibProsperoPKG](https://github.com/SvenGDK/LibProsperoPKG) by SvenGDK (GPL-3.0-or-later), which contains code derived from [LibOrbisPkg](https://github.com/maxton/LibOrbisPkg) by maxton (GPL-3.0). Its Kraken decoder follows [ooz](https://github.com/powzix/ooz) by Powzix (GPL-3.0). The other third-party components and their licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Thank you
+
+To the projects that inspired PriSm5 and helped guide its progress by example: [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and its contributors, where PriSm5 started out before it was rebuilt, [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [AnyPS5](https://github.com/boykopovar/AnyPS5).
 
 Please don't share game files, keys, decrypted files or download links in this project's issues or on the Discord.

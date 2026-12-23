@@ -63,7 +63,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). In some launches the plants in the passage are missing. The light in the first tunnel spreads wider than on a PS5. The graphics card was lost at the game's start in rare runs; the cause is not known. More are in [known issues](known-issues.md).
 - **Memory:** the picture corruption seen with a simulated 8 GB graphics memory limit in v0.3.0 is fixed in `main` (`1f162087`). Two short gameplay runs passed at that limit; a third lost the graphics device. One 26-minute run passed with 11,800 MiB graphics memory and 15,900 MiB host graphics memory caps (2026-12-19). A real card at those limits has yet to be tested.
 - **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
-- **Windows:** inherited from Regaliant. PriSm5's own changes have not been tested on Windows hardware.
+- **Windows:** current builds have not been tested on Windows hardware.
 
 ### God of War Sons of Sparta
 
