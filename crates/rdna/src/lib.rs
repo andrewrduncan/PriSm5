@@ -24,6 +24,7 @@ pub mod format;
 pub mod flat;
 mod laneloop;
 pub mod kernels;
+pub mod offchip;
 pub mod pcflow;
 pub mod ptrbound;
 pub mod reenc;
