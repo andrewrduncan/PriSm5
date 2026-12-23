@@ -21846,8 +21846,19 @@ impl Exec {
             let other = |v: u32| if depth { !super::images::htile_code(v) } else { super::images::uniform_word(&[v]).is_none() };
             let v = match c.known {
                 Some(v) if other(v) => match c.kept {
-                    Some(before) => before,
-                    None => continue,
+                    Some(before) => {
+                        if depth {
+                            self.report(format!("images: HTILE value {v:#x} of {:#x} is other data: the clear before it ({before:#x}) stands", c.key.base));
+                        }
+                        before
+                    }
+                    None => {
+                        // (Said as before this case was other data, so a log still names it.)
+                        if depth {
+                            self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", c.key.base));
+                        }
+                        continue;
+                    }
                 },
                 Some(v) => {
                     FAST_CLEARS_KNOWN.fetch_add(1, Ordering::Relaxed);
@@ -21898,8 +21909,20 @@ impl Exec {
                     // leaves it standing, a later clear of one code replaces it.)
                     let before = c.kept;
                     let read = &words[..n as usize / 4];
-                    let one = if depth { super::images::uniform_htile(read).filter(|&v| super::images::htile_code(v)) } else { super::images::uniform_word(read) };
-                    if let Some(first) = one {
+                    let one = if depth { super::images::uniform_htile(read) } else { super::images::uniform_word(read) };
+                    if let Some(w) = one.filter(|&w| depth && !super::images::htile_code(w)) {
+                        // (Equal words no fill leaves in an HTILE: other data, as a known fill's above.)
+                        match before {
+                            Some(b) => {
+                                self.report(format!("images: HTILE value {w:#x} of {:#x} is other data: the clear before it ({b:#x}) stands", c.key.base));
+                                b
+                            }
+                            None => {
+                                self.report(format!("images: HTILE value {w:#x} of {:#x} not interpreted (no clear)", c.key.base));
+                                continue;
+                            }
+                        }
+                    } else if let Some(first) = one {
                         first
                     } else if let Some(v) = before {
                         FAST_CLEARS_NOT_UNIFORM[1].fetch_add(1, Ordering::Relaxed);
