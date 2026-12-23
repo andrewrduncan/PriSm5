@@ -21110,7 +21110,10 @@ impl Exec {
         } else {
             let cmd = self.cmd();
             if place == ClampPlace::AfterBarrier {
-                global_barrier(cmd);
+                // (The executor's own: the lists since the last barrier start anew. Left as they
+                // were, the dispatch recorded one more for the arguments' writer, which it no
+                // longer reads after.)
+                self.barrier();
             }
             record_clamp(cmd, pipe, set, &pc);
             self.dyncache.cs_pipeline = pipe.pipeline;
