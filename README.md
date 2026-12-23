@@ -29,10 +29,12 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 </tr>
 </table>
 
+<p align="center"><img src="docs/images/app/in-game-panel.jpg" alt="PriSm5's settings panel open over Astro Bot, with frame rate limit, render scale, window mode, anti-aliasing, sharpening and texture memory" width="820"><br>Change settings without leaving the game</p>
+
 Boot up, grab your controller and pick a game, like on a console. Point PriSm5 at your games folder once and they're all there, each with its own art.
 
 - **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
-- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, and sharpening. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
+- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, sharpening and texture memory. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
 - **Updates itself.** PriSm5 checks for new builds and shows them on the home screen. Nothing is installed until you choose **Install and restart**. Pick the Developer channel for every change, or Stable for releases.
 - **Install a game as its own app**, or add it to Steam with its art.
 - **Prepare shaders ahead**, for less stutter the first time you play.
