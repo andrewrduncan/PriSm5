@@ -784,10 +784,15 @@ pub fn driver_permit() -> CompilePermit<'static> {
 /// machine ran out of it (2026-12-18; most of that was the kept translations, `release_unused`).
 pub const BIG_COMPILE_WORDS: usize = 300_000;
 
-/// Memory a compile is taken to need, bytes per SPIR-V word. On RADV the process grew by at most
-/// ~75 a word with ten of ~450k words under way (Wolverine, 2026-12-23, read once a second); the
-/// rest is margin for peaks between the readings.
-const BIG_BYTES_PER_WORD: u64 = 256;
+/// Memory a compile is taken to need, bytes per SPIR-V word. On RADV the process grew by up to
+/// 1,056 MiB from before a burst to its height, ten or eleven programs of ~450k words under way:
+/// ~226 a word, what the finished ones left included (Wolverine, 2026-12-23, the kernel's
+/// high-water mark read and reset every second; it stood no higher than the growth that stayed).
+/// Taken as twice that: a compile is let in once, and nothing looks again.
+const BIG_BYTES_PER_WORD: u64 = 512;
+/// The largest programs that was measured on. A compiler's memory for one very large function need
+/// not grow in step, so larger ones (GTA VI has 640k-780k) go two at a time, as on other drivers.
+const BIG_MEASURED_WORDS: usize = 500_000;
 /// Memory left alone by them.
 const BIG_SPARE: u64 = 4 << 30;
 /// Whether the driver in use is the one that was measured on. On others two run at a time.
@@ -847,10 +852,10 @@ impl Drop for BigPermit<'_> {
 
 static BIG_GATE: BigGate = BigGate::new();
 
-/// The memory free now, where the driver's need is known.
-fn big_room() -> Option<u64> {
+/// The memory free now, where the need of a compile of `words` words is known.
+fn big_room(words: usize) -> Option<u64> {
     #[cfg(target_os = "linux")]
-    if BIG_MEASURED.load(Ordering::Relaxed) {
+    if words <= BIG_MEASURED_WORDS && BIG_MEASURED.load(Ordering::Relaxed) {
         return Some(crate::sections::memory_room().1);
     }
     None
@@ -863,13 +868,18 @@ pub fn big_permit(words: usize) -> BigPermit<'static> {
     if words < BIG_COMPILE_WORDS {
         return BigPermit(None);
     }
-    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let need = words as u64 * BIG_BYTES_PER_WORD;
-    match *FIXED.get_or_init(|| std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n.min(16))) {
+    match big_fixed() {
         Some(n) => BIG_GATE.enter(need, n, || Some(u64::MAX)),
-        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), big_room),
+        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), || big_room(words)),
     }
+}
+
+/// `DS_BIG_COMPILES`.
+fn big_fixed() -> Option<usize> {
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n.min(16)))
 }
 
 /// One status line ("" before any large compile).
@@ -878,7 +888,12 @@ fn big_status() -> String {
     if most == 0 {
         return String::new();
     }
-    format!("    large driver compiles (over {BIG_COMPILE_WORDS} words): at most {most} at once, {waits} waited for their turn ({} ms)\n", ns / 1_000_000)
+    let rule = match big_fixed() {
+        Some(n) => format!("{n} at a time by DS_BIG_COMPILES"),
+        None if big_room(BIG_COMPILE_WORDS).is_some() => format!("by the free memory, two at a time over {BIG_MEASURED_WORDS} words"),
+        None => "two at a time".into(),
+    };
+    format!("    large driver compiles (over {BIG_COMPILE_WORDS} words; {rule}): at most {most} at once, {waits} waited for their turn ({} ms)\n", ns / 1_000_000)
 }
 
 #[cfg(test)]
@@ -916,6 +931,8 @@ mod compile_limit_tests {
         assert_eq!((fit(Some(BIG_SPARE), 16), fit(Some(0), 16)), (1, 1));
         // No reading, or a driver that wasn't measured.
         assert_eq!(fit(None, 16), 2);
+        // Nor does a program larger than the measured ones go by the memory.
+        assert_eq!(big_room(BIG_MEASURED_WORDS + 1), None);
 
         let gate = BigGate::new();
         let room = || Some(BIG_SPARE + 3 * need);
