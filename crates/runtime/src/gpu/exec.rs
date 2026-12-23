@@ -12050,6 +12050,11 @@ static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static SUBMITTED: Mutex<u64> = Mutex::new(0);
 static SUBMITTED_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
+/// Every batch up to this sequence was handed to the driver (they are, in sequence order).
+pub fn handed_to_driver() -> u64 {
+    *SUBMITTED.lock()
+}
+
 fn note_submitted(seq: u64) {
     let mut g = SUBMITTED.lock();
     if *g < seq {

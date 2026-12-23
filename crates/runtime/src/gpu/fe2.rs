@@ -7088,7 +7088,7 @@ static C4_ALL: AtomicBool = AtomicBool::new(false);
 static C4_SYNC: parking_lot::Mutex<Vec<(u64, u64, bool, std::sync::Arc<AtomicBool>)>> = parking_lot::Mutex::new(Vec::new());
 
 /// C4's counts (since boot).
-static C4X: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+static C4X: [AtomicU64; C4X_N] = [const { AtomicU64::new(0) }; C4X_N];
 const X_HELD: usize = 0;
 const X_RUNS: usize = 1;
 const X_FAILED: usize = 2;
@@ -7118,6 +7118,9 @@ const X_UNDONE: usize = 25;
 /// those armed.
 const X_ARM_TRIED: usize = 26;
 const X_ARM_DONE: usize = 27;
+/// Releases that found a writer batch not handed to the driver yet, so did not wait for it.
+const X_UNSUBMITTED: usize = 28;
+const C4X_N: usize = 29;
 
 thread_local! {
     /// The release thread (it never waits for itself).
@@ -7915,6 +7918,25 @@ fn c4_release_thread() {
     }
 }
 
+/// Whether a release waits for writer batch `seq` (`c4_release_pages`): only one the driver has
+/// (every batch up to `handed` was submitted, in order).
+fn writer_to_wait_for(seq: u64, handed: u64) -> bool {
+    if seq > handed {
+        C4X[X_UNSUBMITTED].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn a_writer_the_driver_has_not_got_is_not_waited_for() {
+    let was = C4X[X_UNSUBMITTED].load(Ordering::Relaxed);
+    assert!(writer_to_wait_for(10, 10) && writer_to_wait_for(9, 10));
+    assert!(!writer_to_wait_for(11, 10));
+    assert_eq!(C4X[X_UNSUBMITTED].load(Ordering::Relaxed), was + 1);
+}
+
 /// Releases held `pages` (sorted, at most 16,384): see the section's head.
 /// A held page's mirror copy is whole and current (it was valid and armed
 /// when held, and no CPU write reached it since), so the release copies whole
@@ -7941,9 +7963,15 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     // that the release goes on beside it: exact unless that writer's
     // write-back stores a dword of the page between this copy's read and
     // its store of it (a microsecond window on the other queue; counted).
+    // A writer not handed to the driver yet is not waited for at all: the
+    // CPU reads the page before that work could have run, which on the
+    // console gives the words from before it; its marks, set when it runs,
+    // are stored by its write-back, the page no longer held (Wolverine's
+    // 175 ms fault at a load waited on a batch held up on the CPU,
+    // 2026-12-23).
     let gate = loop {
         let g = super::exec::NOTE_GATE.write();
-        if let Some(seq) = super::exec::inflight_latest(&ranges) {
+        if let Some(seq) = super::exec::inflight_latest(&ranges).filter(|&s| writer_to_wait_for(s, super::exec::handed_to_driver())) {
             drop(g);
             let t = std::time::Instant::now();
             C4X[X_WAITS].fetch_add(1, Ordering::Relaxed);
@@ -7981,6 +8009,18 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         }
+        // (The pages' mask words cleared before the pages are copied: their dwords are in the
+        // copies. A writer on another queue meanwhile (released beside) stores a dword before it
+        // marks it, `rdna`'s `mark_dwords`: a store before the copies is in them, a mark after the
+        // clear stays for its write-back. Cleared after the copies, a store between the two lost
+        // its mark and was never stored.)
+        for &m in &maps {
+            for &p in pages {
+                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
+            }
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         // (Whole pages into their windows, a copy per window.)
         let mut by_buf: Vec<(hal::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
         for (i, &p) in pages.iter().enumerate() {
@@ -8004,12 +8044,6 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         if let Some((sbuf, _, _)) = &staged {
             let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
             hal::Cmd::raw(cmd).copy_buffer(mbuf, *sbuf, &regions);
-        }
-        // (The pages' mask words cleared: their dwords are stored.)
-        for &m in &maps {
-            for &p in pages {
-                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
-            }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ | hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
@@ -8585,16 +8619,16 @@ fn c4_line() -> String {
     if !c4_on() || HELD_MAP.get().is_none() {
         return String::new();
     }
-    static LAST: parking_lot::Mutex<(u64, [u64; 28], u64, u64, u64)> = parking_lot::Mutex::new((0, [0; 28], 0, 0, 0));
+    static LAST: parking_lot::Mutex<(u64, [u64; C4X_N], u64, u64, u64)> = parking_lot::Mutex::new((0, [0; C4X_N], 0, 0, 0));
     let frame = super::FRAMES.load(Ordering::Relaxed);
-    let now: [u64; 28] = std::array::from_fn(|k| C4X[k].load(Ordering::Relaxed));
+    let now: [u64; C4X_N] = std::array::from_fn(|k| C4X[k].load(Ordering::Relaxed));
     let (dw, pg, all) = (WB64[2].load(Ordering::Relaxed), WB64[3].load(Ordering::Relaxed), WB64[1].load(Ordering::Relaxed));
     let mut l = LAST.lock();
     let flips = frame.saturating_sub(l.0).max(1) as f64;
     let d = |k: usize| now[k].saturating_sub(l.1[k]);
     let (ddw, dpg, dall) = (dw.saturating_sub(l.2), pg.saturating_sub(l.3), all.saturating_sub(l.4));
     let line = format!(
-        "    front end 4's held pages (C4{}{}, over {flips:.0} flips): {} held now ({} held in {} runs, {} runs failed, {} refused by the host, {} candidates seen); the write-back left out {:.3} M dwords and {:.0} pages a flip ({:.1}% of the dwords it would have stored); releases on faults: the title {} reads / {} writes, ours {} / {}, other code {} / {}; synchronous releases {} ({} late), pages released {} in {} rounds ({:.0} us of take a round; {} through host memory, {:.0} us suspended), plain {}; writer waits {} ({} ms, {} past 50 ms); dropped by mapping changes {}; uploads that left out held pages {}; failed takes {}; pages never held {}\n",
+        "    front end 4's held pages (C4{}{}, over {flips:.0} flips): {} held now ({} held in {} runs, {} runs failed, {} refused by the host, {} candidates seen); the write-back left out {:.3} M dwords and {:.0} pages a flip ({:.1}% of the dwords it would have stored); releases on faults: the title {} reads / {} writes, ours {} / {}, other code {} / {}; synchronous releases {} ({} late), pages released {} in {} rounds ({:.0} us of take a round; {} through host memory, {:.0} us suspended), plain {}; writer waits {} ({} ms, {} past 50 ms; {} writers not handed to the driver yet, not waited for); dropped by mapping changes {}; uploads that left out held pages {}; failed takes {}; pages never held {}\n",
         if C4_OFF.load(Ordering::Relaxed) { ", off" } else { "" },
         if !c5_wanted() {
             String::new()
@@ -8633,6 +8667,7 @@ fn c4_line() -> String {
         d(X_WAITS),
         d(X_WAIT_MS),
         d(X_WAIT_TIMEOUTS),
+        d(X_UNSUBMITTED),
         d(X_DROPPED),
         d(X_UP_SKIPPED),
         d(X_FAILED_TAKES),
