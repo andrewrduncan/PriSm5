@@ -6844,9 +6844,20 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 /// Spider-Man 2 went missing from every frame unnoticed, 2026-12-23.)
 static REFUSED: Mutex<Option<HashMap<(Stage, u64), u64>>> = Mutex::new(None);
 
-/// Status line of [`REFUSED`], empty without any.
+/// The programs that run with an empty image for textures only known at run time (`Plan::absent`),
+/// by stage and address: how many image tables of each.
+static ABSENT: Mutex<Option<HashMap<(Stage, u64), usize>>> = Mutex::new(None);
+
+fn note_absent(stage: Stage, addr: u64, n: usize) {
+    if ABSENT.lock().get_or_insert_with(HashMap::new).insert((stage, addr), n).is_none() {
+        crate::warn!("shaders: {stage:?} shader {addr:#x} runs with {n} image tables read as empty: where they lie is only known as it runs");
+    }
+}
+
+/// Status lines of [`REFUSED`] and [`ABSENT`], empty without any.
 pub fn refused_line() -> String {
-    REFUSED.lock().as_ref().map_or_else(String::new, refused_text)
+    let absent = ABSENT.lock().as_ref().map_or_else(String::new, |a| format!("    programs run with textures read as empty: {}, {} image tables in all\n", a.len(), a.values().sum::<usize>()));
+    REFUSED.lock().as_ref().map_or_else(String::new, refused_text) + &absent
 }
 
 fn refused_text(all: &HashMap<(Stage, u64), u64>) -> String {
@@ -8863,6 +8874,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         if r.plan.is_none() {
             r.plan = Some(plan.clone());
         }
+    }
+    if plan.absent > 0 {
+        note_absent(spec.stage, addr, plan.absent);
     }
     if let Some(why) = refused(&plan) {
         *REFUSED.lock().get_or_insert_with(HashMap::new).entry((spec.stage, addr)).or_insert(0) += 1;

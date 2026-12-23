@@ -598,6 +598,9 @@ pub struct Plan {
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
     /// Native descriptor admission must not treat those words as proven constants.
     pub approximate_samplers: HashSet<usize>,
+    /// Image tables only read, at a place not known before the program runs, that an empty image
+    /// stands in for (`Plan::without_unknown_tables`): how many.
+    pub absent: usize,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
@@ -701,6 +704,59 @@ impl Plan {
         }
         self.chain_count = ids.len() as u32;
         self.chain_ids = v;
+    }
+
+    /// An empty image, which reads 0, in place of each image table whose own V# or pointer the
+    /// analysis could not follow (the materials' textures that called functions load), one for all
+    /// tables of a dimension. Without it the whole program is refused and its pass missing: with it
+    /// the pass runs with those textures black. Only tables that are read, and only where nothing
+    /// else is unresolved: a wrong image of the program's own could make it write nonsense.
+    fn without_unknown_tables(&mut self) {
+        let unknown = |r: &Resource| r.kind == ResKind::ImageTable && !r.written && r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)));
+        let n = self.resources.iter().filter(|r| unknown(r)).count();
+        if n == 0 || self.errors.len() != n {
+            return;
+        }
+        self.errors.clear();
+        self.absent = n;
+        // Each resource's new number, the first of a dimension's tables standing for the others.
+        let mut first: HashMap<u8, usize> = HashMap::default();
+        let mut number = Vec::with_capacity(self.resources.len());
+        let mut keep = Vec::with_capacity(self.resources.len());
+        let mut next = 0;
+        for r in &mut self.resources {
+            let had = if unknown(r) {
+                let had = first.get(&r.dim).copied();
+                first.entry(r.dim).or_insert(next);
+                (r.kind, r.dwords, r.table, r.layout, r.extent) = (ResKind::Image, vec![Prov::Const(0); 8], None, TableLayout::default(), None);
+                had
+            } else {
+                None
+            };
+            keep.push(had.is_none());
+            number.push(had.unwrap_or(next));
+            next += had.is_none() as usize;
+        }
+        // (A stand-in is used wherever one of its tables was.)
+        for (i, &to) in number.iter().enumerate() {
+            if !keep[i] && !self.conditional[i] {
+                let head = (0..i).find(|&k| keep[k] && number[k] == to).unwrap();
+                self.conditional[head] = false;
+            }
+        }
+        fn kept<T>(v: &mut Vec<T>, keep: &[bool]) {
+            let mut k = keep.iter();
+            v.retain(|_| *k.next().unwrap());
+        }
+        kept(&mut self.resources, &keep);
+        kept(&mut self.blocks, &keep);
+        kept(&mut self.conditional, &keep);
+        kept(&mut self.store_spans, &keep);
+        for (r, s) in self.inst_res.values_mut() {
+            *r = number[*r];
+            *s = s.map(|s| number[s]);
+        }
+        self.approximate_samplers = self.approximate_samplers.iter().map(|&i| number[i]).collect();
     }
 
     fn resource(&mut self, mut r: Resource) -> usize {
@@ -1408,6 +1464,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// those become `Resource::open`.
 pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
     let with_data = |mut p: Plan| {
+        p.without_unknown_tables();
         p.load_data = data_only_loads(&p);
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
@@ -3020,6 +3077,43 @@ mod tests {
         lane.extend(&words[2..]);
         let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    /// Textures from tables whose V#s come out of memory at a computed address: an empty image
+    /// stands for them, one for both, and the other resources keep their instructions.
+    #[test]
+    fn unknown_tables_read_as_empty() {
+        // s_buffer_load_dwordx8 s[20:27], s[SBASE], s12; image_load v30, [v38], s[20:27]
+        let table = |sbase: u32, dim: u32| [0xf42c_0500 | sbase >> 1, 0x1800_0000, 0xf000_0700 | dim << 3, 0x0005_1e26];
+        // v_readfirstlane_b32 s28 to s35, v0: V#s made of data.
+        let mut words: Vec<u32> = (28..36).map(|d| 0x7e00_0500 | d << 17).collect();
+        words.extend(table(28, 1));
+        words.extend(table(32, 1));
+        // buffer_store_dword v30, v1, s[0:3], 0 idxen; s_endpgm
+        words.extend([0xe070_2000, 0x8000_1e01, 0xbf81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.absent, 2);
+        let empty: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Image).collect();
+        assert_eq!(empty.len(), 1, "{:?}", plan.resources);
+        assert_eq!(empty[0].dwords, vec![Prov::Const(0); 8]);
+        for i in &code {
+            let kind = plan.inst_res.get(&i.pc).map(|&(r, _)| plan.resources[r].kind);
+            match i.enc {
+                Enc::Mimg => assert_eq!(kind, Some(ResKind::Image)),
+                Enc::Mubuf => assert_eq!(kind, Some(ResKind::Buffer)),
+                _ => {}
+            }
+        }
+        let n = plan.resources.len();
+        assert_eq!((plan.blocks.len(), plan.conditional.len(), plan.store_spans.len()), (n, n, n));
+        // Beside an image of the program's own that is not known, the program stays refused:
+        // image_load v30, [v38], s[28:35].
+        let mut own = words[..words.len() - 1].to_vec();
+        own.extend([0xf000_0708, 0x0007_1e26, 0xbf81_0000]);
+        let plan = analyze(&crate::decode_program(&own).unwrap(), 8, 0);
+        assert!(!plan.errors.is_empty() && plan.absent == 0, "{:?}", plan.errors);
     }
 
     /// The texture of an instance's material, the instance known by pixel alone: the table stays,
