@@ -4737,6 +4737,9 @@ fn ps_full_take(slot: usize, addr: u64, tkey: u64, user: &[u32; 32]) -> Option<P
         Ok(_) => return None,
         Err(k) => {
             ps_full_stat(k, 1);
+            if share_census_on() {
+                share_note(&key, false);
+            }
             if k == 2 && ps_partial() > 0 && ps_partial_parts() & 2 != 0 {
                 // (The same stage's most recently used way, and the user words that differ.)
                 PS_FULL.with(|c| {
@@ -4808,6 +4811,9 @@ fn ps_full_put(slot: usize, addr: u64, tkey: u64, user: &[u32; 32], p: &Prepared
     }
     let bytes = ps_full_bytes(p);
     let key = PsFullKey::now(addr, tkey, user);
+    if share_census_on() {
+        share_note(&key, true);
+    }
     PS_FULL.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() < PS_TMPL_SLOTS * PS_FULL_WAYS {
@@ -5049,6 +5055,81 @@ fn ps_full_census(key: &PsFullKey) {
     }
 }
 
+/// `DS_PS_SHARE_CENSUS=1` (ORDER.md A3, sharing kept preparations across recording workers):
+/// counts how many of a thread's misses are of a key another thread kept, and how lately. The
+/// kept preparations are per thread (`PS_FULL`) and the parallel workers take draws as they
+/// come, so a stage one worker prepared is prepared again by the next; this says what sharing
+/// could save before any is written.
+fn share_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PS_SHARE_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// The last thread to keep each key hashed here (`share_pack`), every thread's.
+const SHARE_SLOTS: usize = 1 << 16;
+static SHARE_KEYS: [std::sync::atomic::AtomicU64; SHARE_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; SHARE_SLOTS];
+/// [misses looked up, kept by another thread in the same flip, in the flip before, earlier,
+/// kept by this thread (gone from its ways since)].
+static SHARE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A slot's entry: the key hash's high half, the keeping thread's tag and the flip (low 24 bits).
+fn share_pack(h: u64, tag: u64, flip: u64) -> u64 {
+    (h >> 32) << 32 | (tag & 0xFF) << 24 | (flip & 0xFF_FFFF)
+}
+
+/// What a miss of key hash `h` on thread `me` at `flip` finds in its slot's `entry`:
+/// `SHARE_STATS`' index, None when no thread kept it there.
+fn share_class(entry: u64, h: u64, me: u64, flip: u64) -> Option<usize> {
+    if entry == 0 || entry >> 32 != h >> 32 {
+        return None;
+    }
+    if (entry >> 24) & 0xFF == me & 0xFF {
+        return Some(4);
+    }
+    Some(match flip.wrapping_sub(entry) & 0xFF_FFFF {
+        0 => 1,
+        1 => 2,
+        _ => 3,
+    })
+}
+
+/// Notes `key` kept by this thread (`put`) or missed by it (`share_census_on`).
+fn share_note(key: &PsFullKey, put: bool) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread_local! {
+        static TAG: u64 = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut hs = super::fx::FxHasher::default();
+    (key.addr, key.tkey, key.tune_gen, key.regs, key.fmt_gen, key.user).hash(&mut hs);
+    let h = hs.finish();
+    let me = TAG.with(|t| *t);
+    let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let slot = &SHARE_KEYS[h as usize % SHARE_SLOTS];
+    if put {
+        slot.store(share_pack(h, me, flip), std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    SHARE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(i) = share_class(slot.load(std::sync::atomic::Ordering::Relaxed), h, me, flip) {
+        SHARE_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_miss_is_counted_by_which_thread_kept_its_key_and_when() {
+    let h = 0xABCD_1234_5555_0001u64;
+    let e = share_pack(h, 3, 100);
+    assert_eq!(share_class(0, h, 3, 100), None);
+    assert_eq!(share_class(e, h ^ 1 << 40, 4, 100), None);
+    assert_eq!(share_class(e, h, 3, 100), Some(4));
+    assert_eq!(share_class(e, h, 4, 100), Some(1));
+    assert_eq!(share_class(e, h, 4, 101), Some(2));
+    assert_eq!(share_class(e, h, 4, 150), Some(3));
+    // The flip's low 24 bits wrap.
+    assert_eq!(share_class(share_pack(h, 3, 0xFF_FFFF), h, 4, 0x100_0000), Some(2));
+}
+
 fn ps_full_census_add(i: usize) {
     PS_FULL_CENSUS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -5090,6 +5171,12 @@ fn ps_full_line(hz: f64) -> String {
     };
     let c: Vec<u64> = PS_FULL_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     let census = if c[0] == 0 { String::new() } else { format!("; keys looked up {}, seen before in the same flip on the thread {}, seen in the flip before only {}", c[0], c[1], c[2]) };
+    let sh: Vec<u64> = SHARE_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let census = if sh[0] == 0 {
+        census
+    } else {
+        census + &format!("; misses another thread had kept (`DS_PS_SHARE_CENSUS`): {} of {} looked up, in the same flip {}, the flip before {}, earlier {}; kept by the same thread before {}", sh[1] + sh[2] + sh[3], sh[0], sh[1], sh[2], sh[3], sh[4])
+    };
     format!(
         "    pixel full preparations taken again (`DS_PS_CACHE`, {PS_FULL_WAYS} ways a template slot): {} hits ({:.0} ns each); misses: first sight {}, the same stage with other user data {}, another stage {}, words changed {}, depth views changed {}; not kept {} (unread ranges {}, probes {}, learned tables {}); entries hold {:.1} MiB{partial}{census}\n",
         v[0], per_hit, v[1], v[2], v[3], v[4], v[5], v[6], r[0], r[1], r[2], PS_FULL_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1 << 20) as f64
