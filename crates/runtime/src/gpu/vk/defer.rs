@@ -1013,9 +1013,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let _write_back = PassWriteBack(cb, &in_pass as *const bool);
     // (Start values: pushed again where the recorded order breaks, `pushkeep::replay_bases`: the
     // list's start, after its Begin if it has one; after a cut; after an external step.)
-    let mut rebase = Rebase::default();
+    let mut order = Rebase::default();
     for (k, op) in l.ops.iter().enumerate() {
-        if rebase.before(matches!(op, Op::Begin(..)), cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1)) {
+        if order.before(matches!(op, Op::Begin(..)), cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1)) {
             super::pushkeep::replay_bases(cb);
         }
         #[cfg(target_os = "macos")]
@@ -1040,7 +1040,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 if c.2 && k == c.0 {
                     unsafe { light_barrier(cb) };
                 }
-                rebase.broken();
+                order.broken();
                 continue;
             }
         }
@@ -1173,7 +1173,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     if let Some(f) = l.externals.get_mut(i as usize).and_then(Option::take) {
                         f(cb);
                     }
-                    rebase.broken();
+                    order.broken();
                 }
             }
         }

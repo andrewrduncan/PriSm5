@@ -2332,7 +2332,7 @@ pub(super) fn pushed_bases() -> Option<&'static BaseBytes> {
         crate::info!("gpu: one base address handed to programs: {base:#x} (zero page {zero:#x}, page table {table:#x}, mirror {:#x})", super::resident::mirror_address());
         let b = base.to_le_bytes();
         #[cfg(gpu_vulkan)]
-        super::vk::pushkeep::activate(b, shared_stages(), rdna::translate::BASE_PUSH_OFFSET, rdna::translate::PUSH_BYTES_WITH_BASES);
+        super::vk::pushkeep::activate(b, hal::vulkan_gpu::shader_stages(shared_stages()), rdna::translate::BASE_PUSH_OFFSET, rdna::translate::PUSH_BYTES_WITH_BASES);
         b
     }))
 }
@@ -3247,7 +3247,7 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
             // it; none marked: GPU writes that set no marks, or marks cleared
             // without their stores).
             let marks = {
-                let off = p - base;
+                let off = p - super::resident::MIRROR_BASE;
                 let dword_at = off / 128;
                 let page = off / 4096;
                 let page_word_at = (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32) * 4;

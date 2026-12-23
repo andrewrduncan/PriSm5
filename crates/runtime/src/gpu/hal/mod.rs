@@ -59,7 +59,7 @@ pub use sync::*;
 #[cfg(gpu_vulkan)]
 pub mod vulkan;
 #[cfg(gpu_vulkan)]
-mod vulkan_gpu;
+pub(in crate::gpu) mod vulkan_gpu;
 #[cfg(all(unix, gpu_vulkan))]
 pub(crate) mod gfx_replay;
 
