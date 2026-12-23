@@ -2502,7 +2502,12 @@ pub(super) fn import_missed(a: u64) -> (Missed, u64) {
     }
     let lo = a & !(STEP - 1);
     let Some((s, e, _)) = mapping_run(a, lo, lo + STEP) else { return (Missed::Unmapped, 0) };
-    if e > s && import_span(s, e - s).is_some() { (Missed::Imported, e - s) } else { (Missed::Failed, 0) }
+    if e > s && import_span(s, e - s).is_some() {
+        note_table_read(s, e);
+        (Missed::Imported, e - s)
+    } else {
+        (Missed::Failed, 0)
+    }
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -2633,7 +2638,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             // use, as after a failed re-import. Until 2026-11-22 every dropped window was imported
             // again at once, the old and the new pinned together at a level load: ~12 GB here for
             // a moment, more than a 16 GB PC's graphics share of memory.)
-            if (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open) {
+            if (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open) && !(remapped && read_through_table(r.start, r.end)) {
                 if remapped {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -3618,6 +3623,47 @@ fn win_use() -> &'static [std::sync::atomic::AtomicU32] {
     WIN_USE.get_or_init(|| (0..((crate::mem::GUEST_END - crate::mem::GUEST_BASE) / window_bytes())).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
 }
 
+/// Import windows shaders were found to read through the guest page table (`import_missed`): no
+/// binding stamps such a use (`win_use`). A bit each.
+static WIN_READ: std::sync::OnceLock<Vec<AtomicU64>> = std::sync::OnceLock::new();
+
+/// The import windows over guest [start, end), if it is guest memory.
+fn windows_over(start: u64, end: u64) -> Option<std::ops::RangeInclusive<u64>> {
+    use crate::mem::{GUEST_BASE, GUEST_END};
+    let w = window_bytes();
+    (start >= GUEST_BASE && end <= GUEST_END && start < end).then(|| (start - GUEST_BASE) / w..=(end - 1 - GUEST_BASE) / w)
+}
+
+fn note_table_read(start: u64, end: u64) {
+    let bits = WIN_READ.get_or_init(|| (0..((crate::mem::GUEST_END - crate::mem::GUEST_BASE) / window_bytes()).div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+    for i in windows_over(start, end).into_iter().flatten() {
+        bits[(i / 64) as usize].fetch_or(1 << (i % 64), Ordering::Relaxed);
+    }
+}
+
+/// Whether shaders read some of guest [start, end) through the page table. Its import looks unused
+/// however much it is read, and without one those reads give 0 until a miss is reported: dropped
+/// for its age, it came back a frame or more later, again and again (NBA 2K27: 30 windows a
+/// second, its cloth and crowd missing in the frames between). So it goes only when memory is
+/// short.
+fn read_through_table(start: u64, end: u64) -> bool {
+    let Some(bits) = WIN_READ.get() else { return false };
+    windows_over(start, end).into_iter().flatten().any(|i| bits[(i / 64) as usize].load(Ordering::Relaxed) >> (i % 64) & 1 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn windows_read_through_the_table_are_known() {
+    // (Windows no other test's memory is in.)
+    let (at, w) = (crate::mem::GUEST_END - 8 * window_bytes(), window_bytes());
+    assert!(!read_through_table(at, at + 4 * w));
+    note_table_read(at + w + 0x1000, at + w + 0x2000);
+    assert!(read_through_table(at + w, at + 2 * w) && read_through_table(at, at + 4 * w));
+    assert!(!read_through_table(at, at + w) && !read_through_table(at + 2 * w, at + 4 * w));
+    note_table_read(0x1000, 0x2000);
+    assert!(!read_through_table(0x1000, 0x2000), "not guest memory");
+}
+
 /// A dropped window's re-import is left to its next use when every import window over it went
 /// unused this many flips (`reimport_dropped`); windows left so (`REIMPORTS_SKIPPED`).
 const REIMPORT_COLD_FLIPS: u32 = 600;
@@ -3954,7 +4000,7 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
-    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
+    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !(trimming && read_through_table(s.start, s.end)) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
     let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {
