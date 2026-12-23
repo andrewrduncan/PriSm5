@@ -1016,6 +1016,28 @@ fn holds_alias(mut imports: impl Iterator<Item = (u64, u64, u64)>, base: u64, en
     imports.any(|(s, e, a)| a == alias && s < end && base < e)
 }
 
+#[cfg(test)]
+mod alias_slot_tests {
+    use super::holds_alias;
+
+    /// Guest memory mapped again at the same addresses: the new import holds its own alias
+    /// slot, not the old mapping's, and one that holds the pages themselves holds none.
+    #[test]
+    fn an_import_holds_its_own_alias_slot_alone() {
+        let slot = |n| crate::sections::alias_of(0, n);
+        let (a, e) = (0x11_8080_0000, 0x11_8100_0000);
+        let held = |imports: &[(u64, u64, u64)], n| holds_alias(imports.iter().copied(), a, e, slot(n));
+        // Imported again over a wider range through slot 1: slot 0 is free.
+        let again = [(0x11_8000_0000, 0x11_8400_0000, slot(1))];
+        assert!(held(&again, 1) && !held(&again, 0));
+        // Its memory holds the pages (`hal::holds_pages`): no slot is.
+        let pages = [(a, e, 0)];
+        assert!((0..crate::sections::alias_slots() as u8).all(|n| !held(&pages, n)));
+        // Beside the range, in the same slot.
+        assert!(!held(&[(e, e + 0x1000, slot(0)), (a - 0x1000, a, slot(0))], 0));
+    }
+}
+
 /// `imports_may_cover` for the imports made through alias slot `slot` alone (a mapping made
 /// again over the range takes another slot, and its import holds that one: Madden 27's
 /// transient heap, mapped again at each scene change, held every slot so). An import whose
@@ -6485,23 +6507,6 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
 #[cfg(test)]
 mod raise_order_tests {
     use super::writes_from_cpu;
-
-    /// Guest memory mapped again at the same addresses: the new import holds its own alias
-    /// slot, not the old mapping's, and one that holds the pages themselves holds none.
-    #[test]
-    fn an_import_holds_its_own_alias_slot_alone() {
-        let slot = |n| crate::sections::alias_of(0, n);
-        let (a, e) = (0x11_8080_0000, 0x11_8100_0000);
-        let held = |imports: &[(u64, u64, u64)], n| holds_alias(imports.iter().copied(), a, e, slot(n));
-        // Imported again over a wider range through slot 1: slot 0 is free.
-        let again = [(0x11_8000_0000, 0x11_8400_0000, slot(1))];
-        assert!(held(&again, 1) && !held(&again, 0));
-        // Its memory holds the pages (`hal::holds_pages`): no slot is.
-        let pages = [(a, e, 0)];
-        assert!((0..crate::sections::alias_slots() as u8).all(|n| !held(&pages, n)));
-        // Beside the range, in the same slot.
-        assert!(!held(&[(e, e + 0x1000, slot(0)), (a - 0x1000, a, slot(0))], 0));
-    }
 
     #[test]
     fn only_interrupts_leave_later_gpu_writes_free() {
