@@ -8345,6 +8345,24 @@ mod call_table_tests {
         assert_eq!(seen, vec![3, 1, 2, 5]);
     }
 
+    /// A callee that does not decode is told apart once, and the code in its place returns through
+    /// the pair the call wrote.
+    #[test]
+    fn a_callee_that_does_not_decode_returns_at_once() {
+        // Spider-Man 2's word at 0x5bc of a callee; s_setpc_b64 s[14:15].
+        let bad = [0xBF80_0000, 0xE403_0010, 0, 0xBF81_0000];
+        let good = [0xBE80_200E];
+        for _ in 0..2 {
+            assert!(callee_error(hash_words(&bad), &bad).is_some());
+            assert!(callee_error(hash_words(&good), &good).is_none());
+        }
+        assert_eq!(RETURNS[14], good);
+        // s_swappc_b64 s[14:15], s[0:1]; s_endpgm
+        let main = rdna::decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap();
+        let linked = rdna::pcflow::link(&main, &[(0x100, &RETURNS[main[0].sdst() as usize][..])]).unwrap();
+        assert_eq!((linked.len(), linked[2].name(), linked[2].ssrc0()), (3, Some("s_setpc_b64"), 14));
+    }
+
     /// Spider-Man 2's shape: a V# loaded from user data, a record read at a run-time offset (the
     /// material << 4), its first two words the called address. The call's address is the table's
     /// words 0 and 1, read 16 bytes apart.
@@ -8361,8 +8379,32 @@ mod call_table_tests {
     }
 }
 
-/// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
-/// which the plan's latest translation is checked against (`PlanRec`).
+/// Callees that do not decode, linked as functions that return at once (status line).
+pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `s_setpc_b64 s[k:k+1]`, by k: a callee that returns at once to a call that left its return
+/// address there.
+static RETURNS: [[u32; 1]; 128] = {
+    let mut v = [[0; 1]; 128];
+    let mut k = 0;
+    while k < 128 {
+        v[k][0] = 0xBE80_2000 | k as u32;
+        k += 1;
+    }
+    v
+};
+
+/// Why a callee's code (`hash` of its `words`) does not decode, found once per code and thread.
+/// One such callee kept every other one from being linked, and was tried again at every dispatch
+/// (Spider-Man 2's ray programs, 7,066 times in run 063033).
+fn callee_error(hash: u64, words: &[u32]) -> Option<std::rc::Rc<str>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static READ: RefCell<HashMap<u64, Option<std::rc::Rc<str>>>> = RefCell::new(HashMap::new());
+    }
+    READ.with(|r| r.borrow_mut().entry(hash).or_insert_with(|| rdna::decode_program(words).err().map(|e| e.0.to_string().into())).clone())
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
 /// where a call's target address comes from the user data (or constants) and is code within
 /// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
@@ -8376,6 +8418,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    static UNREAD: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     // Every callee a table call has met, by program, code and call: linked as one set that only
     // grows (`merge_seen`), so a program is linked again only for a callee new to it. (Linked from
     // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
@@ -8433,8 +8476,21 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             continue;
         }
         let Some(words) = code_slice(target) else { continue };
+        let hash = hash_words(words);
+        let back = insts.iter().find(|i| i.pc == *pc).map_or(0, |i| i.sdst());
+        let (words, hash) = match callee_error(hash, words) {
+            None => (words, hash),
+            Some(why) => {
+                if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+                    CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): it returns at once instead", spec.stage);
+                }
+                let w = &RETURNS[back as usize & 127][..];
+                (w, hash_words(w))
+            }
+        };
         parts.push((off, words));
-        key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        key = key.rotate_left(7) ^ target ^ hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked", spec.stage, words.len());
         }
@@ -8459,6 +8515,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
 }
 
+/// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
+/// which the plan's latest translation is checked against (`PlanRec`).
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)

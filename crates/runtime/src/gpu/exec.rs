@@ -29800,8 +29800,16 @@ fn tess_line() -> String {
     format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too), {refused} skipped\n")
 }
 
+/// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
+fn callees_line() -> String {
+    match super::shaders::CALLEES_EMPTY.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("    shader calls: {n} callee(s) not readable, returned from at once\n"),
+    }
+}
+
 pub fn status() -> String {
-    tess_line() + &runtime_writes_line() + &ptr_bound_line() + &format!(
+    callees_line() + &tess_line() + &runtime_writes_line() + &ptr_bound_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

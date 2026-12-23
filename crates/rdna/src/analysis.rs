@@ -1789,6 +1789,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     // when the block's turn comes, once for all of them. (Made at each predecessor it took the square
     // of their number: every return of a linked callee may go to every return point, and Spider-Man
     // 2's ray programs, with their hit programs linked in, 41,000 instructions, took 10 s.)
+    // (Never a join's: a block `joins` knows gets its entry from its sides or not at all, below.)
     let mut stale = vec![false; starts.len()];
     // Blocks to go through again whether or not their entry changed.
     let mut again = vec![false; starts.len()];
