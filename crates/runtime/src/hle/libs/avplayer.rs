@@ -882,6 +882,22 @@ fn player(h: u64) -> Option<Arc<Player>> {
     PLAYERS.lock().unwrap().iter().find(|(x, _)| h != 0 && *x == h).map(|(_, p)| p.clone())
 }
 
+/// `player`, for the call `name`: the first of each a title still makes to a player whose stream has
+/// ended is logged, with its thread (SAROS stays black after its prologue film, whose player it
+/// never closes: what does it wait for?).
+fn player_for(h: u64, name: &'static str) -> Option<Arc<Player>> {
+    static SEEN: Mutex<Option<HashSet<(u64, &'static str)>>> = Mutex::new(None);
+    let p = player(h)?;
+    let over = {
+        let g = p.inner.lock().unwrap();
+        (g.state == State::Ended).then(|| g.clock.elapsed(now_us()) / 1000)
+    };
+    if let Some(ms) = over && SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((h, name)) {
+        crate::info!("avplayer: player {h:#x}: {name} after its end (clock {ms} ms)");
+    }
+    Some(p)
+}
+
 guest! {
 /// A player's event thread (a guest thread, as on hardware, so the callback runs with guest TLS
 /// and may call back into the player): delivers queued events in order, and ends the stream when
@@ -909,7 +925,7 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
         drop(g);
         match ev {
             Some(ev) => {
-                crate::debug!("avplayer: event {ev:#x} to {:#x}", p.callback);
+                crate::info!("avplayer: event {ev:#x} to {:#x}", p.callback);
                 if ev & 0x8000_0000 != 0 {
                     // (The code stays where the callback reads it for the whole call.)
                     let code = Box::new(ev);
@@ -1095,7 +1111,7 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
     if info.is_null() {
         return false;
     }
-    let Some(p) = player(h) else { return false };
+    let Some(p) = player_for(h, "GetVideoData") else { return false };
     let Some((buf, stamp, media, picture)) = p.frame(0) else { return false };
     let Some(v) = &media.video else { return false };
     if let Some(f) = picture {
@@ -1203,14 +1219,14 @@ sysv! {
     fn sceAvPlayerSetLogCallback(callback: u64, object: u64) -> i32 { 0 }
     /// Streaming bandwidth for network sources: files only here, accepted.
     fn sceAvPlayerSetAvailableBandwidth(h: u64, bandwidth: u32) -> i32 {
-        if player(h).is_some() { 0 } else { ERROR_INVALID_PARAMS }
+        if player_for(h, "sceAvPlayerSetAvailableBandwidth").is_some() { 0 } else { ERROR_INVALID_PARAMS }
     }
     fn sceAvPlayerPostInit(h: u64, data: *const u8) -> i32 {
-        if player(h).is_none() { return ERROR_INVALID_PARAMS; }
+        if player_for(h, "sceAvPlayerPostInit").is_none() { return ERROR_INVALID_PARAMS; }
         0
     }
     fn sceAvPlayerAddSource(h: u64, path: *const u8) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerAddSource") else { return ERROR_INVALID_PARAMS };
         if path.is_null() { return ERROR_INVALID_PARAMS; }
         let s = cstr(path).to_string();
         let media = read_media(&p, &s);
@@ -1286,13 +1302,13 @@ sysv! {
         0
     }
     fn sceAvPlayerIsActive(h: u64) -> bool {
-        player(h).is_some_and(|p| matches!(p.inner.lock().unwrap().state, State::Playing | State::Paused))
+        player_for(h, "sceAvPlayerIsActive").is_some_and(|p| matches!(p.inner.lock().unwrap().state, State::Playing | State::Paused))
     }
     fn sceAvPlayerGetVideoDataEx(h: u64, info: *mut u8) -> bool { get_video(h, info, true) }
     fn sceAvPlayerGetVideoData(h: u64, info: *mut u8) -> bool { get_video(h, info, false) }
     fn sceAvPlayerGetAudioData(h: u64, info: *mut u8) -> bool {
         if info.is_null() { return false; }
-        let Some(p) = player(h) else { return false };
+        let Some(p) = player_for(h, "sceAvPlayerGetAudioData") else { return false };
         let Some((buf, stamp, media, _)) = p.frame(1) else { return false };
         let Some(a) = &media.audio else { return false };
         unsafe {
@@ -1308,12 +1324,12 @@ sysv! {
         true
     }
     fn sceAvPlayerStreamCount(h: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerStreamCount") else { return ERROR_INVALID_PARAMS };
         let g = p.inner.lock().unwrap();
         g.media.as_ref().map_or(0, |m| Player::streams(m).len() as i32)
     }
     fn sceAvPlayerGetStreamInfo(h: u64, stream: u32, info: *mut u8) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerGetStreamInfo") else { return ERROR_INVALID_PARAMS };
         if info.is_null() { return ERROR_INVALID_PARAMS; }
         let g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
@@ -1334,7 +1350,7 @@ sysv! {
     /// 0x10 (as `details`, and for video the frame rate as a double at 0x40), the duration in
     /// milliseconds at 0x60. Unity reads those to size its video texture and count frames.
     fn sceAvPlayerGetStreamInfoEx(h: u64, stream: u32, info: *mut u8) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerGetStreamInfoEx") else { return ERROR_INVALID_PARAMS };
         if info.is_null() { return ERROR_INVALID_PARAMS; }
         let g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
@@ -1354,7 +1370,7 @@ sysv! {
     /// Switches from one stream to another of the same kind: the source's streams are one video
     /// and one audio, so there is no other to switch to; a valid pair is accepted.
     fn sceAvPlayerChangeStream(h: u64, old: u32, new: u32) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerChangeStream") else { return ERROR_INVALID_PARAMS };
         let g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
         let s = Player::streams(m);
@@ -1362,7 +1378,7 @@ sysv! {
         0
     }
     fn sceAvPlayerEnableStream(h: u64, stream: u32) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerEnableStream") else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
         let Some(&kind) = Player::streams(m).get(stream as usize) else { return ERROR_INVALID_PARAMS };
@@ -1370,7 +1386,7 @@ sysv! {
         0
     }
     fn sceAvPlayerDisableStream(h: u64, stream: u32) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerDisableStream") else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
         let Some(&kind) = Player::streams(m).get(stream as usize) else { return ERROR_INVALID_PARAMS };
@@ -1378,16 +1394,16 @@ sysv! {
         0
     }
     fn sceAvPlayerStart(h: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerStart") else { return ERROR_INVALID_PARAMS };
         p.start()
     }
     fn sceAvPlayerStop(h: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerStop") else { return ERROR_INVALID_PARAMS };
         p.stop(State::Idle, "stop");
         0
     }
     fn sceAvPlayerPause(h: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerPause") else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
         if g.state == State::Playing {
             g.clock.pause(now_us());
@@ -1397,7 +1413,7 @@ sysv! {
         0
     }
     fn sceAvPlayerResume(h: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerResume") else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
         if g.state == State::Paused {
             g.clock.resume(now_us());
@@ -1408,22 +1424,22 @@ sysv! {
         0
     }
     fn sceAvPlayerSetLooping(h: u64, on: u32) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerSetLooping") else { return ERROR_INVALID_PARAMS };
         p.inner.lock().unwrap().looping = on & 0xFF != 0;
         p.cv.notify_one();
         0
     }
-    fn sceAvPlayerSetTrickSpeed(h: u64, speed: i32) -> i32 { if player(h).is_some() { 0 } else { ERROR_INVALID_PARAMS } }
+    fn sceAvPlayerSetTrickSpeed(h: u64, speed: i32) -> i32 { if player_for(h, "sceAvPlayerSetTrickSpeed").is_some() { 0 } else { ERROR_INVALID_PARAMS } }
     /// Where playback is, in milliseconds of the source (Silent Hill: The Short Message makes 100 ns
     /// units of it).
     fn sceAvPlayerCurrentTime(h: u64) -> u64 {
-        let Some(p) = player(h) else { return 0 };
+        let Some(p) = player_for(h, "sceAvPlayerCurrentTime") else { return 0 };
         let g = p.inner.lock().unwrap();
         let Some(m) = &g.media else { return 0 };
         position_ms(g.clock.elapsed(now_us()), m.duration_us, g.looping)
     }
     fn sceAvPlayerJumpToTime(h: u64, ms: u64) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerJumpToTime") else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();
         let Some(m) = g.media.clone() else { return ERROR_OPERATION_FAILED };
         let to = ms.saturating_mul(1000).min(m.duration_us);
@@ -1439,7 +1455,7 @@ sysv! {
         0
     }
     fn sceAvPlayerSetAvSyncMode(h: u64, mode: u32) -> i32 {
-        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let Some(p) = player_for(h, "sceAvPlayerSetAvSyncMode") else { return ERROR_INVALID_PARAMS };
         p.inner.lock().unwrap().title_syncs = mode == 1;
         0
     }
