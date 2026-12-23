@@ -1,5 +1,6 @@
 // The program icon (`link_icon`), shared with the launcher's build script.
 include!("../icon_res.rs");
+include!("../rdna/source_hash.rs");
 
 fn main() {
     use std::hash::{Hash, Hasher};
@@ -19,7 +20,7 @@ fn main() {
         "src/gpu/pcache.rs",
     ] {
         println!("cargo:rerun-if-changed={path}");
-        std::fs::read(path).expect("graphics replay contract source").hash(&mut graphics_contract);
+        without_cr(std::fs::read(path).expect("graphics replay contract source")).hash(&mut graphics_contract);
     }
     println!("cargo:rustc-env=PRISM5_GFX_CONTRACT={:016x}", graphics_contract.finish());
 
