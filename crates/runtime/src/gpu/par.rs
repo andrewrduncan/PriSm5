@@ -1110,7 +1110,7 @@ pub fn status() -> String {
             list(&PAST_STOPS)
         ) + &{
             let h = |i: usize| super::exec::HELD_EFFECTS[i].load(Ordering::Relaxed);
-            format!("    CP effects without a memory write carried past runs and label waits (`DS_HELD_EFFECTS`): {} carried, {} batches submitted with some, {} dropped with their stretch\n", h(0), h(1), h(2))
+            format!("    CP effects without a memory write carried past runs and label waits (`DS_HELD_EFFECTS`): {} carried, {} batches submitted with some, {} dropped with their stretch (their interrupts also count among the retire census's dropped items, met again and registered anew, not lost)\n", h(0), h(1), h(2))
         } + &effect_stops_line()
     } else {
         String::new()
