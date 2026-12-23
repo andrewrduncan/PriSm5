@@ -1018,8 +1018,8 @@ fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, 
     (out, cw, ch)
 }
 
-/// Screenshots being converted, encoded and written on threads of their own
-/// (`maybe_screenshot`); `wait_shots` waits for them at shutdown.
+/// Screenshots being converted, encoded and written on the writers' threads (`ShotWriters`;
+/// `maybe_screenshot`); `wait_shots` waits for them at shutdown.
 static SHOTS_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Covers GPU readback as well as conversion/encoding. Transfer this guard to the
@@ -1035,6 +1035,76 @@ impl Drop for PendingShot {
 #[cfg(unix)]
 pub fn shots_idle() -> bool {
     SHOT_REQUEST.lock().is_none() && SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0
+}
+
+type ShotJob = Box<dyn FnOnce() + Send>;
+
+/// The threads that convert, encode and write screenshots: a few that stay, taking turns, made at
+/// the first one. A thread for each picture left 11 to 16 MB of the process's memory behind every
+/// time (its buffers of tens of MB, the heap's own once the thread was gone): 1,257 pictures of a
+/// filmed stretch came to 20 GB of commit in Windows, 2026-12-23.
+struct ShotWriters(std::sync::mpsc::SyncSender<ShotJob>);
+
+impl ShotWriters {
+    const THREADS: usize = 3;
+    /// Pictures waiting for a writer; the next one waits with its flip, rather than memory filling
+    /// up with frames of 32 MB.
+    const WAITING: usize = 3;
+
+    fn new() -> std::io::Result<ShotWriters> {
+        let (to, from) = std::sync::mpsc::sync_channel::<ShotJob>(Self::WAITING);
+        let from = std::sync::Arc::new(Mutex::new(from));
+        for _ in 0..Self::THREADS {
+            let from = from.clone();
+            std::thread::Builder::new().name("shot-write".into()).spawn(move || loop {
+                let job = from.lock().recv();
+                let Ok(job) = job else { return };
+                // (One picture's failure is not the next one's.)
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            })?;
+        }
+        Ok(ShotWriters(to))
+    }
+
+    fn give(&self, job: ShotJob) -> Result<(), String> {
+        self.0.send(job).map_err(|_| "its writers are gone".to_string())
+    }
+}
+
+/// `job` on one of the writers' threads.
+fn write_shot(job: ShotJob) -> Result<(), String> {
+    static WRITERS: std::sync::OnceLock<Result<ShotWriters, String>> = std::sync::OnceLock::new();
+    WRITERS.get_or_init(|| ShotWriters::new().map_err(|e| format!("no writer thread ({e})"))).as_ref().map_err(String::clone)?.give(job)
+}
+
+#[cfg(test)]
+mod shot_writer_tests {
+    use super::*;
+
+    /// Many pictures run on the same few threads, all of them, one that panics between them too.
+    #[test]
+    fn pictures_share_a_few_threads() {
+        let w = ShotWriters::new().unwrap();
+        let seen = std::sync::Arc::new(Mutex::new((0, std::collections::HashSet::new())));
+        for i in 0..60 {
+            let seen = seen.clone();
+            w.give(Box::new(move || {
+                let mut g = seen.lock();
+                g.0 += 1;
+                g.1.insert(std::thread::current().id());
+                drop(g);
+                assert!(i != 7, "one picture fails");
+            }))
+            .unwrap();
+        }
+        let t = std::time::Instant::now();
+        while seen.lock().0 < 60 && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let g = seen.lock();
+        assert_eq!(g.0, 60);
+        assert!(g.1.len() <= ShotWriters::THREADS);
+    }
 }
 
 /// Waits (at most 10 s) for the screenshots still being written.
@@ -1155,7 +1225,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
     let pending = pending.unwrap_or_else(PendingShot::new);
     // The buffer is read back here (as flipped); its conversion, PNG encoding
-    // and write run on a thread of their own: on this thread they held the
+    // and write run on other threads (`ShotWriters`): on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
@@ -1190,8 +1260,8 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
                     Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
                 }
             };
-            if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
-                crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
+            if let Err(e) = write_shot(Box::new(write)) {
+                crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}");
             }
         }
         Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
