@@ -50,7 +50,7 @@ While the panel is open the game keeps running and gets no input. Clicking in it
 
 The PS / Guide button may also belong to the system:
 
-- **Steam** (Gaming Mode, Big Picture, or a game added to Steam): Steam's overlay opens on the same press. Choose **View + Menu only** (below), or turn off the Guide button chord in Steam's controller settings.
+- **Steam** (Gaming Mode, Big Picture, or a game added to Steam): Steam's overlay opens on the same press. Choose **View + Menu only** (below). In desktop Steam, Settings, Controller, **Guide Button Focuses Steam** can also be turned off; in Gaming Mode the button stays Steam's.
 - **Windows:** Xbox Game Bar may open on the same press. Turn that off in Settings, Gaming, Game Bar ("Allow your controller to open Game Bar"), or choose View + Menu only. An Xbox controller's Guide button needs XInput 1.4 (every Windows 10 and 11 PC has it); without it, hold View and Menu.
 - **macOS:** the system may take the PS button for itself (System Settings, Game Controllers).
 
