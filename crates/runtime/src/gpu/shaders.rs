@@ -2098,7 +2098,7 @@ pub enum StageKind {
 /// SH registers (dword indices) and context registers (byte addresses) the
 /// preparation of a stage kind reads (`prepare_ngg`, `prepare_ps`,
 /// `prepare_compute`; keep in step with them).
-fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
+pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
         let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
