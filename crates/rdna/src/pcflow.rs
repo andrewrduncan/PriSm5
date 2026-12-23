@@ -403,6 +403,15 @@ mod tests {
         assert_eq!(f.successors(ret, None), Some(vec![4]));
         // (Not a call: the analysis lists the caller's one only.)
         assert_eq!(crate::analysis::analyze(&code, 16, 0).calls.len(), 1);
+        // A tail jump through a pair loaded from a table (s_load_dwordx2 s[14:15], s[0:1], 0 ;
+        // s_waitcnt ; s_swappc_b64 null, s[14:15]) is no return to anyone's call: it keeps
+        // every possible target.
+        let tail = [0xF404_0380, 0xFA00_0000, 0xBF8C_C07F, 0xBEFD_210E];
+        let code = link(&main, &[(0x100, &tail[..])]).unwrap();
+        let f = PcFlow::of(&code).unwrap();
+        let jump = code.iter().find(|i| i.pc == 0x10c).unwrap();
+        assert!(is_swap_jump(jump));
+        assert_eq!(f.successors(jump, None), Some(vec![4, 8, 12]));
     }
 
     #[test]
