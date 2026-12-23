@@ -2,6 +2,8 @@
 
 <h1 align="center">PriSm5</h1>
 
+<p align="center"><b>Boot up and grab your controller.</b></p>
+
 PriSm5 is a passion project. We would like to see PS5 games playable on PC, Linux first, and one day on a Mac too, from one codebase instead of a separate port for each game. It is early. Some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
 
 It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so a game's own code runs directly, with no CPU emulation (on Apple silicon, Rosetta 2 translates it). The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
@@ -21,7 +23,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 </tr>
 </table>
 
-All your games in one place, like a console's home screen. Point PriSm5 at your games folder, pick up your controller and play.
+Boot up, grab your controller and pick a game, like on a console. Point PriSm5 at your games folder once and they're all there, each with its own art.
 
 - **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
 - **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, and sharpening. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
