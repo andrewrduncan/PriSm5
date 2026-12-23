@@ -258,7 +258,7 @@ impl Host for Guest {
             },
             _ => return Item::None,
         };
-        Item::Number(retire::sink().item(self.queue, effect).into_sequence())
+        Item::Number(retire::sink().item_at(self.queue, effect, node.source.address).into_sequence())
     }
     fn start_instance_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)

@@ -35,6 +35,38 @@ pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static AGES: [[AtomicU64; AGE_BOUNDS_MS.len() + 1]; 2] = [const { [const { AtomicU64::new(0) }; AGE_BOUNDS_MS.len() + 1] }; 2];
 static AGE_MAX_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Dropped interrupts whose packet the same queue registered again ([within 1 ms, 5 ms, 34 ms,
+/// later]): a stretch recorded again meets its packets again, so such a drop is a duplicate and
+/// nothing is lost; a title reusing its command memory brings the address back a frame or more
+/// later. `DROPPED` less these sums are never met again (VULKAN, 2026-12-23).
+static AGAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Dropped interrupts by (queue, packet address): when (`AGAIN`).
+static RECENT_DROPS: Mutex<Option<HashMap<(QueueId, u64), std::time::Instant>>> = Mutex::new(None);
+
+fn note_registered(queue: QueueId, packet: u64) {
+    let dropped = {
+        let mut g = RECENT_DROPS.lock();
+        match g.as_mut() {
+            Some(m) if !m.is_empty() => m.remove(&(queue, packet)),
+            _ => None,
+        }
+    };
+    if let Some(t) = dropped {
+        let us = t.elapsed().as_micros() as u64;
+        let k = [1_000, 5_000, 34_000].iter().position(|&b| us < b).unwrap_or(3);
+        AGAIN[k].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn note_dropped(queue: QueueId, packet: u64) {
+    let mut g = RECENT_DROPS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= 1 << 14 {
+        m.clear();
+    }
+    m.insert((queue, packet), std::time::Instant::now());
+}
+
 /// Of `DROPPED`, those raised after all (`raise_dropped`).
 static RAISED_LATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -65,6 +97,8 @@ pub fn eop_line() -> String {
         parts.push(format!("longer {}", n[AGE_BOUNDS_MS.len()]));
         s += &format!("; {name}: {}, longest {} us, dropped with their work {} (raised after all at the next fence {})", parts.join(", "), AGE_MAX_US[q].load(Ordering::Relaxed), DROPPED[q].load(Ordering::Relaxed), RAISED_LATE[q].load(Ordering::Relaxed));
     }
+    let a = AGAIN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    s += &format!("; dropped ones whose packet the queue registered again: within 1 ms {}, 5 ms {}, 34 ms {}, later {}", a[0], a[1], a[2], a[3]);
     s += "\n";
     s
 }
@@ -72,7 +106,7 @@ pub fn eop_line() -> String {
 pub struct Retire {
     next: AtomicU64,
     /// (With when it was registered: the census's age.)
-    waiting: Mutex<HashMap<(QueueId, u64), (Effect, std::time::Instant)>>,
+    waiting: Mutex<HashMap<(QueueId, u64), (Effect, std::time::Instant, u64)>>,
     /// Interrupts dropped with their work, in order, to raise at their queue's next item
     /// (`raise_dropped`).
     orphans: Mutex<Vec<(QueueId, Effect)>>,
@@ -99,8 +133,16 @@ impl Retire {
 
     /// Registers the effect of the packet `queue`'s command processor is at.
     pub fn item(&'static self, queue: QueueId, effect: Effect) -> Item {
+        self.item_at(queue, effect, 0)
+    }
+
+    /// `item`, naming the packet's guest address (the census of dropped interrupts, `AGAIN`).
+    pub fn item_at(&'static self, queue: QueueId, effect: Effect, packet: u64) -> Item {
+        if packet != 0 {
+            note_registered(queue, packet);
+        }
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
-        self.waiting.lock().insert((queue, seq), (effect, std::time::Instant::now()));
+        self.waiting.lock().insert((queue, seq), (effect, std::time::Instant::now(), packet));
         Item { retire: self, queue, seq }
     }
 }
@@ -110,7 +152,7 @@ impl CompletionSink for Retire {
         // (The sender's lock is held from before the item is taken: items go to the retire thread in
         // the order they are reported, whichever threads report them.)
         let thread = self.thread.as_ref().map(|t| t.lock());
-        let Some((effect, met)) = self.waiting.lock().remove(&(queue, item)) else { return };
+        let Some((effect, met, _)) = self.waiting.lock().remove(&(queue, item)) else { return };
         if matches!(effect, Effect::Interrupt { .. }) {
             note_age(queue, met.elapsed().as_micros() as u64);
         }
@@ -169,8 +211,11 @@ impl Drop for Item {
     fn drop(&mut self) {
         // (Reached: nothing is left to remove.)
         let gone = self.retire.waiting.lock().remove(&(self.queue, self.seq));
-        if let Some((effect @ Effect::Interrupt { .. }, _)) = gone {
+        if let Some((effect @ Effect::Interrupt { .. }, _, packet)) = gone {
             DROPPED[(self.queue.0 != 0) as usize].fetch_add(1, Ordering::Relaxed);
+            if packet != 0 {
+                note_dropped(self.queue, packet);
+            }
             if self.retire.raise_dropped {
                 self.retire.orphans.lock().push((self.queue, effect));
             }
@@ -262,6 +307,22 @@ mod tests {
         r.item(q, Effect::Interrupt { context: 4 }).reached();
         assert_eq!(of(q.0).len(), 4, "raised once");
         assert!(r.orphans.lock().is_empty());
+    }
+
+    /// A dropped interrupt whose packet its queue registers again is counted once, by how soon;
+    /// another queue's or another packet's registration doesn't count.
+    #[test]
+    fn a_dropped_interrupt_registered_again_is_counted() {
+        let r = retire(false);
+        let (q, other) = (QueueId(0x941), QueueId(0x942));
+        let before = AGAIN.each_ref().map(|c| c.load(Ordering::Relaxed)).iter().sum::<u64>();
+        drop(r.item_at(q, Effect::Interrupt { context: 1 }, 0x5000));
+        r.item_at(other, Effect::Interrupt { context: 2 }, 0x5000).reached();
+        r.item_at(q, Effect::Interrupt { context: 3 }, 0x5008).reached();
+        r.item_at(q, Effect::Interrupt { context: 4 }, 0x5000).reached();
+        r.item_at(q, Effect::Interrupt { context: 5 }, 0x5000).reached();
+        let after = AGAIN.each_ref().map(|c| c.load(Ordering::Relaxed)).iter().sum::<u64>();
+        assert_eq!(after - before, 1);
     }
 
     #[test]
