@@ -2128,7 +2128,7 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
-        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
+        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
         // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
@@ -4298,6 +4298,9 @@ const PS_RSRC2: u32 = 0x0B;
 const PS_USER_DATA: u32 = 0x0C;
 const SPI_PS_INPUT_CNTL_0: u32 = 0x28644;
 const SPI_PS_INPUT_ADDR: u32 = 0x286D0;
+/// SPI_BARYC_CNTL: FRONT_FACE_ALL_BITS (bit 24) changes what the front-face input reads
+/// (`translate::PS_FRONT_FACE_ALL_BITS`). (0x286E0; 0x2878C is CB_BLEND3_CONTROL.)
+const SPI_BARYC_CNTL: u32 = 0x286E0;
 const SPI_PS_IN_CONTROL: u32 = 0x286D8;
 /// DB_SHADER_CONTROL (bit 12 DEPTH_BEFORE_SHADER: `Spec::early_tests`;
 /// bits 0-2 depth and stencil exports, 6 KILL_ENABLE, 7-8 coverage
@@ -4605,7 +4608,10 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
         k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (0x1F << 2 | 7 << 8 | 3 << 11);
         n += 1;
     }
-    for a in [SPI_PS_INPUT_ADDR, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
+    // (SPI_PS_INPUT_ADDR as the spec takes it, with SPI_BARYC_CNTL's front-face form.)
+    k[n] = ps_input_addr(&|a| cp.ctx(a));
+    n += 1;
+    for a in [DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
         k[n] = cp.ctx(a);
         n += 1;
     }
@@ -4806,7 +4812,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ctx(SPI_PS_INPUT_ADDR),
+        ps_input_addr: ps_input_addr(ctx),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -8779,4 +8785,30 @@ fn a_vertex_snapshot_holds_what_its_preparation_reads() {
         assert_eq!(r.ctx(a), a);
     }
     assert!(!r.missed.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// `Spec::ps_input_addr` from the context registers: SPI_PS_INPUT_ADDR with the front-face input's
+/// form beside it (`translate::PS_FRONT_FACE_ALL_BITS`), where the input is read.
+fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
+    let addr = ctx(SPI_PS_INPUT_ADDR);
+    if addr & 1 << 12 != 0 && ctx(SPI_BARYC_CNTL) & 1 << 24 != 0 { addr | translate::PS_FRONT_FACE_ALL_BITS } else { addr }
+}
+
+#[cfg(test)]
+mod front_face_tests {
+    use super::*;
+
+    /// The register by its number: at another (0x2878C, CB_BLEND3_CONTROL) the mark never came.
+    #[test]
+    fn all_bits_come_from_spi_baryc_cntl() {
+        let regs = |reads: u32, baryc: u32| move |a: u32| match a {
+            0x286D0 => reads,
+            0x286E0 => baryc,
+            _ => 0,
+        };
+        let marked = |reads, baryc| ps_input_addr(&regs(reads, baryc)) & translate::PS_FRONT_FACE_ALL_BITS != 0;
+        assert!(marked(0x1702, 1 << 24));
+        assert!(!marked(0x1702, 0));
+        assert!(!marked(0x0702, 1 << 24), "the input isn't read");
+    }
 }

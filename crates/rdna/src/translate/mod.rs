@@ -781,6 +781,11 @@ pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
 pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
+/// `Spec::ps_input_addr` beside the register's bits: SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS, so the
+/// front-face input (bit 12) reads 0xFFFFFFFF for a front face and 0 for a back face, rather than
+/// +1.0 and -1.0. Programs test it as an integer then (`v_cmp_eq_u32 0`: back).
+pub const PS_FRONT_FACE_ALL_BITS: u32 = 1 << 30;
+
 /// Byte offset into the feedback words of the record of a read below [`PT_NULL_BELOW`] (a load
 /// through a pointer that read 0), written only under `DS_TRACE_PT_NULL=1` ([`null_reads_traced`]):
 /// u32 claimed (0: free; the first such read sets 1 and writes the rest), u32 the program's
@@ -9737,6 +9742,28 @@ pub(crate) mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// The front-face input reads +1.0 / -1.0, or all bits / none with SPI_BARYC_CNTL's
+    /// FRONT_FACE_ALL_BITS (`PS_FRONT_FACE_ALL_BITS`): a program testing it against 0 for a back
+    /// face (a light-volume pass marking tiles) sees one then.
+    #[test]
+    fn the_front_face_input_takes_its_form_from_the_register() {
+        // exp mrt0 v2, v2, v2, v2 done; s_endpgm (PERSP_CENTER v0-v1, FRONT_FACE v2)
+        let code = crate::decode_program(&[0xF800_080F, 0x0202_0202, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let minus_one = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            // OpConstant %float -1.0
+            out.spirv.windows(4).any(|w| w[0] & 0xFFFF == 43 && w[0] >> 16 == 4 && w[3] == 0xBF80_0000)
+        };
+        assert!(minus_one(0x1002));
+        assert!(!minus_one(0x1002 | PS_FRONT_FACE_ALL_BITS));
     }
 
     /// A GPU-resolved buffer's load (`Spec::gpu_res`) and its store, for the tests below: code and spec.
