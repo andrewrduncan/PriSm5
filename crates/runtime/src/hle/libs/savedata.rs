@@ -446,24 +446,27 @@ fn descriptor_error(has_buf: bool, size: u64, offset: i64, slot_size: u64) -> Op
     }
 }
 
-/// Writes save data memory descriptors (a buffer, `None` for a null one, and an offset) into the
-/// slot file `path`, all or none: every descriptor is checked against the file's size before the
-/// first write, so a bad one leaves the save as it was (R3, 2026-12-23: a bad second descriptor
-/// failed the call after the first was written, a half-updated save). `io` does each positioned
-/// write (`kernel_io` for guest buffers).
-fn memory_write_all(path: &Path, parts: &[(Option<&[u8]>, i64)], mut io: impl FnMut(&[u8], &mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize>) -> Result<(), MemoryWriteError> {
+/// Writes save data memory descriptors (`(buffer, size, offset)` as the title gave them) into
+/// the slot file `path`, all or none: every descriptor's raw values are checked against the
+/// file's size before the first write, so a bad one leaves the save as it was (R3, 2026-12-23: a
+/// bad second descriptor failed the call after the first was written, a half-updated save), and
+/// no buffer is taken as a slice before its size is known to be within the slot. `io` does each
+/// positioned write (`kernel_io` for guest buffers).
+///
+/// Safety: a descriptor's buffer within the slot's size must be readable for its size.
+unsafe fn memory_write_all(path: &Path, descs: &[(*const u8, u64, i64)], mut io: impl FnMut(&[u8], &mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize>) -> Result<(), MemoryWriteError> {
     use crate::platform::files::FileExt;
     let f = std::fs::OpenOptions::new().write(true).open(path).map_err(MemoryWriteError::NotOpened)?;
     let slot_size = f.metadata().map_err(MemoryWriteError::NotOpened)?.len();
-    for (i, (buf, offset)) in parts.iter().enumerate() {
-        let size = buf.map_or(0, |b| b.len() as u64);
-        if let Some(why) = descriptor_error(buf.is_some(), size, *offset, slot_size) {
+    for (i, &(buf, size, offset)) in descs.iter().enumerate() {
+        if let Some(why) = descriptor_error(!buf.is_null(), size, offset, slot_size) {
             return Err(MemoryWriteError::Refused(i, why));
         }
     }
-    for (i, (buf, offset)) in parts.iter().enumerate() {
-        let bytes = buf.expect("checked above");
-        io(bytes, &mut || write_fully(bytes, *offset as u64, |b, at| f.seek_write(b, at))).map_err(|e| MemoryWriteError::Failed(i, e))?;
+    for (i, &(buf, size, offset)) in descs.iter().enumerate() {
+        // (Within the slot's size: checked above.)
+        let bytes = unsafe { std::slice::from_raw_parts(buf, size as usize) };
+        io(bytes, &mut || write_fully(bytes, offset as u64, |b, at| f.seek_write(b, at))).map_err(|e| MemoryWriteError::Failed(i, e))?;
     }
     Ok(())
 }
@@ -483,12 +486,11 @@ enum MemoryWriteError {
 unsafe fn memory_write(user: i32, slot: u32, descs: &[(*const u8, u64, i64)]) -> i32 {
     let path = memory_slot_file(user, slot);
     if let Some(d) = path.parent() { backup_once(d); }
-    let parts: Vec<(Option<&[u8]>, i64)> = descs.iter().map(|&(buf, size, offset)| ((!buf.is_null()).then(|| unsafe { std::slice::from_raw_parts(buf, size as usize) }), offset)).collect();
     let io = |b: &[u8], w: &mut dyn FnMut() -> std::io::Result<usize>| {
         let what = || format!("save data memory write [{:#x} bytes] from {:#x}", b.len(), b.as_ptr() as u64);
         crate::mem::kernel_io(&what, b.as_ptr() as u64, b.len() as u64, false, w)
     };
-    match memory_write_all(&path, &parts, io) {
+    match unsafe { memory_write_all(&path, descs, io) } {
         Ok(()) => {
             for &(_, size, offset) in descs {
                 note_memory_write(user, slot, size, offset);
@@ -1577,17 +1579,20 @@ mod tests {
         memory_file_setup(&f, 0x100).unwrap();
         let direct = |_: &[u8], w: &mut dyn FnMut() -> std::io::Result<usize>| w();
         let (a, b) = ([0xaau8; 0x10], [0xbbu8; 0x20]);
-        for (bad, offset) in [(Some(&b[..]), 0xf0), (Some(&b[..]), -4), (None, 0x40)] {
-            match memory_write_all(&f, &[(Some(&a[..]), 0), (bad, offset)], direct) {
+        let (a, b) = ((a.as_ptr(), 0x10u64), (b.as_ptr(), 0x20u64));
+        // (Past the end, a negative offset, no buffer, and a size no buffer could have: refused
+        // from the raw values, never taken as a slice.)
+        for bad in [(b.0, b.1, 0xf0), (b.0, b.1, -4), (std::ptr::null(), 0, 0x40), (b.0, 1u64 << 63, 0)] {
+            match unsafe { memory_write_all(&f, &[(a.0, a.1, 0), bad], direct) } {
                 Err(MemoryWriteError::Refused(1, _)) => {}
-                r => panic!("{offset:#x}: {r:?}"),
+                r => panic!("{bad:?}: {r:?}"),
             }
-            assert_eq!(std::fs::read(&f).unwrap(), vec![0u8; 0x100], "{offset:#x}: unchanged");
+            assert_eq!(std::fs::read(&f).unwrap(), vec![0u8; 0x100], "{bad:?}: unchanged");
         }
-        memory_write_all(&f, &[(Some(&a[..]), 0), (Some(&b[..]), 0xe0)], direct).unwrap();
+        unsafe { memory_write_all(&f, &[(a.0, a.1, 0), (b.0, b.1, 0xe0)], direct) }.unwrap();
         let after = std::fs::read(&f).unwrap();
         assert_eq!((after.len(), after[0], after[0x10], after[0xe0], after[0xff]), (0x100, 0xaa, 0, 0xbb, 0xbb));
-        assert!(matches!(memory_write_all(&base.join("none.dat"), &[(Some(&a[..]), 0)], direct), Err(MemoryWriteError::NotOpened(_))));
+        assert!(matches!(unsafe { memory_write_all(&base.join("none.dat"), &[(a.0, a.1, 0)], direct) }, Err(MemoryWriteError::NotOpened(_))));
         let _ = std::fs::remove_dir_all(&base);
     }
 
