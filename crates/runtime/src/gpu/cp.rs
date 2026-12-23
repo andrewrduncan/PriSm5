@@ -6224,7 +6224,11 @@ impl Cp {
                 // passed (they end synchronization-free runs).
                 // (Those a run holds, `run_pass`, `run_multi`, leave it open.)
                 Op::Release(_) | Op::Wait(_) if self.run_pass_here(&node.op).is_some() => {}
-                Op::Draw(Draw::IndirectMulti { .. }) if self.run_multi(opcode) => {}
+                Op::Draw(Draw::IndirectMulti { .. }) if !want_gfx && (whole || self.run_multi(opcode)) => {}
+                Op::Draw(Draw::IndirectMulti { .. }) if !want_gfx => {
+                    why = opcode as usize;
+                    break;
+                }
                 Op::Sync(IrSync::Event { .. } | IrSync::Acquire { .. }) | Op::Release(_) | Op::Wait(_) | Op::Memory(Memory::Write { .. }) => sync = true,
                 // (A copy by the command processor and its wait for the ones before change no
                 // state the scan keeps.)
@@ -6260,7 +6264,40 @@ impl Cp {
                         st.write(bank, (o & 0xFFFF) as usize, val);
                     }
                 }
-                Op::Draw(draw @ (Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { .. })) => {
+                Op::Draw(draw @ (Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { .. } | Draw::IndirectMulti { .. })) => {
+                    // (A multi-draw packet's draws share their programs and state: one command,
+                    // with its first record's registers; the commands after it see the last's, as
+                    // `draw_indirect_multi` leaves them. Wolverine draws most of its scene so.)
+                    let mut last = None;
+                    if let Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride } = draw {
+                        let count = match count_address {
+                            Some(a) if !guest_readable(a, 4) => 0,
+                            Some(a) => max_count.min(unsafe { rd32(a) }),
+                            None => max_count,
+                        }
+                        .min(1 << 16) as u64;
+                        let rec = Draw::record_bytes(indexed);
+                        let stride = if stride != 0 { stride as u64 } else { rec };
+                        let first = st.control.draw_indirect_base + offset as u64;
+                        if count == 0 {
+                            cur = next;
+                            continue;
+                        }
+                        if !guest_readable(first, (count - 1) * stride + rec) {
+                            why = END_ARGS;
+                            break;
+                        }
+                        let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
+                        let registers = move |i: u64| {
+                            let a = first + i * stride + if indexed { 12 } else { 8 };
+                            let (bv, si) = unsafe { (rd32(a), rd32(a + 4)) };
+                            [(locations.base_vertex, bv), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
+                        };
+                        for (loc, v) in registers(0).into_iter().filter(|r| r.0 != 0) {
+                            st.write(Bank::Shader, loc as usize, v);
+                        }
+                        last = Some(registers(count - 1));
+                    }
                     if let Draw::Indirect { indexed, offset, locations } = draw {
                         // As `packet` does: the base vertex and start instance
                         // go to the user SGPRs the packet names.
@@ -6291,6 +6328,9 @@ impl Cp {
                     ]);
                     if want_gfx {
                         gfx = Some(super::exec::GfxRegs::capture(&|a| st.ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0), st.prim).with_base_inst(base_inst));
+                    }
+                    for (loc, v) in last.into_iter().flatten().filter(|r| r.0 != 0) {
+                        st.write(Bank::Shader, loc as usize, v);
                     }
                 }
                 Op::Dispatch(dispatch) => {
@@ -10575,6 +10615,31 @@ mod scan_path_tests {
         assert!(found.len() <= 1025 && found.iter().all(|&x| x == rd[0]) && why != super::super::ahead::END_BUFFER);
         put(5, &[jump(base + (1 << 30), 64, false)]);
         assert_eq!(scan(&cp, at(5), at(5) + 16, true), (vec![], super::super::ahead::END_JUMP));
+
+        // A multi-draw packet of three records is one command with the first's base vertex, start
+        // instance and number; the draw after it finds the last's. One of no records is none.
+        let records = at(8);
+        for i in 0..3u32 {
+            for (k, v) in [30, 1, 0, 100 + i, 200 + i].into_iter().enumerate() {
+                unsafe { ((records + 20 * i as u64 + 4 * k as u64) as *mut u32).write(v) };
+            }
+        }
+        let multi = |count| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0x8C, 0x8D, 1 << 31 | 0x8E, count, 0, 0, 20, 0]);
+        let set_base = packet(op::SET_BASE, &[1, records as u32, (records >> 32) as u32]);
+        let (one, two, none) = (multi(3), packet(op::DRAW_INDEX_AUTO, &[3, 2]), multi(0));
+        let first = at(6) + 4 * (set_base.len() + none.len()) as u64;
+        let (g, _) = put(6, &[set_base, none, one.clone(), two]);
+        let gfx = Cp::new("test-scan-gfx", false);
+        let f = Fetched { base: at(6), words: Vec::new(), live: false };
+        let (cmds, _, _) = gfx.scan_commands(&f, at(6), end(6, g), Some(&|_, _| false), true);
+        let seen: Vec<_> = cmds
+            .iter()
+            .map(|c| {
+                let r = c.stages[0].as_ref().unwrap().regs();
+                (c.at, c.gfx.is_some(), [0x8C, 0x8D, 0x8E].map(|i| super::super::shaders::RegRead::sh(r, i)))
+            })
+            .collect();
+        assert_eq!(seen, [(first, true, [100, 200, 0]), (first + 4 * one.len() as u64, true, [102, 202, 2])]);
     }
 }
 
