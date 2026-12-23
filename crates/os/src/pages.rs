@@ -8,6 +8,7 @@ use crate::app::{App, Screen};
 use crate::config::saves_in_games;
 use crate::jobs;
 use crate::menu::{Kind, Page, Row};
+use dsconfig::panel_button::PanelButton;
 use eframe::egui;
 use setup_core::install::{self as inst, Format};
 use setup_core::saves as sv;
@@ -524,6 +525,9 @@ impl App {
             }
         }
         rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
+        let labels = PanelButton::ALL.iter().map(|b| b.label().to_string()).collect();
+        let at = PanelButton::ALL.iter().position(|b| *b == self.cfg.panel_button).unwrap_or(0);
+        rows.push(Row::choice("panel-button", "Open the in-game menu with", labels, at));
         rows.push(Row::action("display", "Display settings"));
         rows.push(Row::action("computer", this_computer()));
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
@@ -875,6 +879,12 @@ impl App {
     pub(crate) fn choose(&mut self, row: &Row, at: usize, ctx: &egui::Context) {
         match row.id {
             "update-channel" => self.update_choose_channel(at, ctx),
+            // (Steam's overlay and Xbox Game Bar may also take the PS / Guide button: View + Menu
+            // only keeps the game's panel off it.)
+            "panel-button" => {
+                self.cfg.panel_button = PanelButton::ALL[at.min(PanelButton::ALL.len() - 1)];
+                self.save_cfg();
+            }
             "install-format" => {
                 if let Some(d) = self.draft.as_mut() {
                     d.format = if at == 1 { Format::Folder } else { Format::Compact };

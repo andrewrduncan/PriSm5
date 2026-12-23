@@ -2,7 +2,9 @@
 
 [Back to the main page](../README.md)
 
-PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller or the keyboard, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
+<img src="images/app/home.jpg" alt="The PriSm5 app's home screen with Astro Bot chosen" width="820">
+
+PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Earlier builds called it PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
 
 There are two ways to play, and both use the same game check, the same settings and the same saves:
 
@@ -77,12 +79,14 @@ The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/s
 
 ## Updates
 
-PriSm5 updates itself from the project's GitHub releases. **Settings > Updates** shows the build that is running ("PriSm5 0.3.0-dev.812 (developer, a1b2c3d4)"), the channel, **Check automatically** (on by default) and **Check now**.
+The 0.1.0 release includes the updater. To follow published releases, select **Stable** in **Settings > Updates** and choose **Check now**. The version at the bottom of Settings is the base version. Open **Settings > Updates** for the full build and channel.
 
-- **Developer** (recommended for now): a build of every change to PriSm5. Its manifest is `https://github.com/andrewrduncan/PriSm5/releases/download/dev/dev.json`.
+PriSm5 updates itself from the project's GitHub releases. **Settings > Updates** shows the build that is running, the channel, **Check automatically** (on by default) and **Check now**.
+
+- **Developer** (default): tested builds from the main branch. Its manifest is `https://github.com/andrewrduncan/PriSm5/releases/download/dev/dev.json`.
 - **Stable**: the releases, `https://github.com/andrewrduncan/PriSm5/releases/latest/download/stable.json`.
 
-A packaged build checks a few seconds after the window opens and every six hours while it is open, in the background. A manifest that is not there (404: no stable release carries one yet, or a build is being published) means nothing new right now. A build is offered when the channel's package for this system has another commit and a higher build number, or comes from the other channel than the one this build was made for (a switch of channel can go back to an older build: the page says so). A build from source (no build number) never checks by itself; **Check now** shows what is available, but it cannot install it.
+A packaged build checks a few seconds after the window opens and every six hours while it is open, in the background. A manifest that is not there (HTTP 404) means nothing new right now. A build is offered when the channel's package for this system has another commit and a higher build number, or comes from the other channel than the one this build was made for (a switch of channel can go back to an older build: the page says so). A build from source (no build number) never checks by itself; **Check now** shows what is available, but it cannot install it.
 
 An offered build shows at the bottom of the home screen. Down (or a click) opens it: **Install and restart**, **What's new** (the build's notes) and **Later**, which hides that build until a newer one is found. Nothing is installed unless you choose Install. The notice is hidden while a game runs.
 
@@ -108,7 +112,7 @@ A failure at any step leaves the current PriSm5 as it was: nothing is replaced u
 | The update notice, when there is one | Down (home screen) | Down arrow |
 | Back | Circle (B) | Esc |
 
-The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)).
+The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button, or View and Menu held together, opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)). Under Steam, whose overlay also takes the PS / Guide button, only View and Menu open it; Settings, **Open the in-game menu with** changes which buttons do.
 
 ## Command line
 

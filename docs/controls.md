@@ -6,6 +6,8 @@ Xbox and other XInput controllers work like the PS5 pad, with their own button p
 
 ## Keyboard
 
+A controller is the way to play. The keyboard is a basic fallback: its default keys were laid out for Demon's Souls, some buttons have no key until you set one (R2 and L3 among them), and no other game's layout has been made or tested.
+
 The game reads no mouse: the PS5 game does not support one, so neither does the port. The mouse works only in the port's own Advanced Settings panel and save list.
 
 Defaults, Dark Souls III-style:
@@ -44,4 +46,21 @@ The port's own settings panel (frame rate limit, render scale, window mode, upsc
 | Apply the changes | Cross / A | Enter (Space, E), the Apply button |
 | Close (drops changes not applied) | Circle / B | Esc (Backspace), the Close button, right click |
 
-While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux. On macOS, the system may take the PS button for itself (System Settings, Game Controllers); holding View and Menu always works.
+While the panel is open the game keeps running and gets no input. Clicking in it works on macOS and Linux.
+
+The PS / Guide button may also belong to the system:
+
+- **Steam** (SteamOS's Gaming Mode, Big Picture, or a game started from Steam): Steam's overlay opens on the same press, so there the PS / Guide button is left to Steam and **holding View and Menu opens the panel** (the Automatic choice, below).
+- **Windows:** Xbox Game Bar may open on the same press. Turn that off in Settings, Gaming, Game Bar ("Allow your controller to open Game Bar"), or choose View + Menu only. An Xbox controller's Guide button needs XInput 1.4 (every Windows 10 and 11 PC has it); without it, hold View and Menu.
+- **macOS:** the system may take the PS button for itself (System Settings, Game Controllers).
+
+**Which buttons open the panel** is a choice in PriSm5 OS, Settings, **Open the in-game menu with**:
+
+| Choice | Opens the panel |
+|---|---|
+| Automatic (the default) | Under Steam: View + Menu held. Elsewhere: the PS / Guide button, or View + Menu held |
+| PS / Guide or View + Menu | Either, also under Steam |
+| PS / Guide button only | The PS / Guide button; View and Menu held together reach the game as usual |
+| View + Menu only | View + Menu held, everywhere |
+
+Games started without PriSm5 OS use Automatic.

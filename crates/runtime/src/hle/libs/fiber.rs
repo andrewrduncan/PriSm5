@@ -601,6 +601,18 @@ pub fn leave_fibers() {
     }
 }
 
+/// The thread's own stack top (its TEB StackBase before a fiber took the TEB's bounds), while
+/// a fiber runs on this thread; None on the thread's own stack. A title asking its thread's stack
+/// from a fiber gets the thread's, as the console's kernel (which knows no fibers) and Linux
+/// answer (`thread::current_stack`).
+pub fn thread_stack_top() -> Option<u64> {
+    if CURRENT.with(|c| c.get()) == 0 {
+        return None;
+    }
+    let (base, _) = THREAD_BOUNDS.with(|c| c.get());
+    (base != 0).then_some(base)
+}
+
 /// Lowest address of the stack of the fiber running on this thread, 0 when
 /// the thread runs on its own stack.
 #[inline]

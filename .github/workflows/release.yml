@@ -21,10 +21,12 @@
 #     the latest release, where PriSm5 OS looks.
 # - Tests gate everything: CI (ci.yml) and the runtime check (runtime.yml) run inside this
 #   workflow on the same commit, and nothing is published unless they pass.
-# - Runs on main do not interrupt each other: one builds, the newest push waits, and pushes in
-#   between are skipped (GitHub cancels a waiting run when a newer one arrives). Pushes come
-#   every few minutes and a build takes ~15, so a newer push cancelling the running build
-#   would leave the channel without builds; this way it is never more than two builds behind.
+# - Runs on main are interruptible: a newer push to main stops the running build and builds
+#   itself instead (a build superseded by the next commit is not finished). While pushes come
+#   faster than a build (~15 min), the channel waits for the first quiet stretch. Stopping one
+#   mid-publish is safe: ci-publish-dev.sh uploads the packages first and dev.json last, and
+#   never overwrites a package the published dev.json names. Tag builds and releases by hand
+#   (a tag given) are never stopped.
 # - A push of a v* tag builds the player builds (the dist profile) with complete third-party
 #   notices and makes a DRAFT release with the three packages; a person checks it
 #   and publishes it. Other runs build development
@@ -53,9 +55,10 @@ permissions:
   contents: read
 
 concurrency:
-  # (One run at a time per ref; a newer push replaces the one waiting, never the one running.)
+  # (One run at a time per ref; on main a newer push stops the running one. Tags and releases by
+  # hand run to the end.)
   group: release-${{ github.ref }}-${{ inputs.tag || 'dev' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' && !inputs.tag }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -153,6 +156,9 @@ jobs:
           name: windows
           path: dist/PriSm5-*.zip
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
 
   linux:
     needs: prepare
@@ -183,6 +189,9 @@ jobs:
           name: linux
           path: dist/PriSm5-*-linux-x86_64.tar.gz
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
 
   macos:
     # Self-hosted: never for pull requests (no such trigger above; checked again here), only in
@@ -232,6 +241,9 @@ jobs:
           name: macos
           path: dist/PriSm5-*-macos.dmg
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
       - name: Clean up the build output
         if: always()
         run: rm -rf target-package dist
@@ -284,7 +296,7 @@ jobs:
   publish-dev:
     # The developer channel: the packages of a push to main whose tests
     # passed, on the prerelease "dev", then dev.json, last, so PriSm5 OS never sees a manifest
-    # naming packages not yet uploaded. One publish at a time, never cancelled half-way; an
+    # naming packages not yet uploaded. One publish at a time (a newer push may stop it: safe, see above); an
     # older build never replaces a newer one (ci-manifest.py). Keeps only the packages
     # dev.json names: each build replaces the one before.
     if: >-

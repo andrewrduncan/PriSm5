@@ -13515,6 +13515,12 @@ impl Images {
         f.recent(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(f)
     }
 
+    /// Names `meta` a colour target's CMASK, as binding such a target does.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn name_test_cmask(&mut self, meta: u64) {
+        self.cmask_meta.insert(meta);
+    }
+
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
     pub fn is_cmask(&self, meta: u64) -> bool {
         self.cmask_meta.contains(&meta)

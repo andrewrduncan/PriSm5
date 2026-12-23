@@ -15,7 +15,7 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 | System | Package | Contents |
 | --- | --- | --- |
 | Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`; on a release `PriSm5-<version>-windows-x86_64.zip`) | `prism5-os.exe`, `prism5.exe`, `README.txt`, `upscalers\` |
-| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
+| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (arm64, Metal backend; games' code is recompiled, no Rosetta), `Contents/Resources/` README, LICENSE, notices |
 | Linux | `PriSm5-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `prism5-os`, `prism5`, `lib/libSDL3.so.0` (found by their `$ORIGIN/lib` rpath), README, LICENSE, notices |
 
 - The scripts take only an allowlist of files and refuse a program that names the build machine's folders (Rust paths remapped, C paths mapped with `-ffile-prefix-map`, debug information moved out and kept in `dist/symbols/`, never packaged).
@@ -25,12 +25,12 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 
 Workflows in `.github/workflows`:
 
-- **`ci.yml`** on every push to a branch other than `main` and on pull requests, on GitHub's runners only (Windows, Ubuntu 22.04, macOS): builds and tests the app (`crates/os`), `setup-core`, `dsconfig` and `ps5pkg`, and runs the app without a window (`--version`, `--list`, `--check` on an empty folder).
-- **`runtime.yml`** on every push to a branch other than `main`: the game compiles for Linux and Windows, and the tests of the crates that run without a GPU pass (see "Tests in CI").
+- **`ci.yml`** on `main` and `v*` tags (called by `release.yml`), on pull requests and by hand (`workflow_dispatch`), never on branch pushes; on GitHub's runners only (Windows, Ubuntu 22.04, macOS): builds and tests the app (`crates/os`), `setup-core`, `dsconfig` and `ps5pkg`, and runs the app without a window (`--version`, `--list`, `--check` on an empty folder).
+- **`runtime.yml`** on `main` and `v*` tags (called by `release.yml`) and by hand, never on branch pushes: the game compiles for Linux and Windows, and the tests of the crates that run without a GPU pass (see "Tests in CI").
 - **`release.yml`** on a push to `main`, on a push of a `v*` tag, and by hand. It runs `ci.yml` and `runtime.yml` on the commit it builds (so `main`'s commits are tested there, once), builds the three packages (the macOS one on the self-hosted Mac mini) and publishes them only when every test passed:
   - **Developer channel** (push to `main`, or by hand on `main`): version `<Cargo.toml version>-dev.<run number>`, published to the prerelease [`dev`](https://github.com/andrewrduncan/PriSm5/releases/tag/dev) with `dev.json`, the manifest PriSm5 OS updates from (`scripts/ci-publish-dev.sh`, `scripts/ci-manifest.py`). All three systems build on every run (the Mac on the Mac mini's runner, alongside GitHub's); if only the Mac's package fails, the others publish and `dev.json` keeps the last Mac build. The release holds only the packages `dev.json` names: each build replaces the one before.
   - **Stable channel** (a `v*` tag, or by hand with a tag): the player profile (`dist`) with complete notices, and a **draft** release with the three packages, `SHA256SUMS.txt` and `stable.json`; a person checks it and publishes it, and PriSm5 OS's stable channel then finds it as the latest release. By hand: Actions > Release packages > Run workflow, with **tag** `v<version>` (it must match the workspace version in `Cargo.toml`) and **ref** (default `main`).
-  - Runs on `main` do not stop each other: one builds while the newest push waits, and the pushes in between are skipped. (`main` takes a push every few minutes and a build takes about 15; if each push stopped the running build, the channel would rarely get one.) Branch runs of `ci.yml` and `runtime.yml` do stop: a newer push to the branch replaces the older run.
+  - Runs on `main` are interruptible: a newer push stops the running build and builds itself instead, so no time goes into a build the next commit replaces. While pushes keep coming faster than a build (about 15 minutes), the developer channel waits for the first quiet stretch. Stopping a run while it publishes is safe (the packages go up first, `dev.json` last). Tag builds and releases run by hand are never stopped. Branches get no CI runs: test a branch locally (the commands under "Tests in CI") before merging it into `main`, or run `ci.yml` / `runtime.yml` on it by hand.
 
 ### Tests in CI
 

@@ -2,13 +2,14 @@
 //! (`paths`), the game folder's checks (`game`), what the player
 //! owns (`owned`), the import of saves made elsewhere (`saves`), the game read in place from a
 //! `.zar` archive or `.pkg` package (`zar`) and the conversion of a folder or package into a
-//! `.zar` (`convert`).
+//! `.zar` (`convert`), and which controller buttons open the game's panel (`panel_button`).
 
 pub mod convert;
 pub mod display;
 pub mod game;
 pub mod gdeflate;
 pub mod owned;
+pub mod panel_button;
 pub mod paths;
 pub mod saves;
 pub mod self_file;

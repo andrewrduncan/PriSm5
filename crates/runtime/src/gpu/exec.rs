@@ -463,7 +463,7 @@ pub(super) fn reset_import_window() {
 pub(super) fn import_window_line() -> String {
     let v: Vec<u64> = IMPORT_WIN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {}; written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}\n",
+        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {} (imported then over the binding's own pages {}, met on every try {}, of those copied for the work {}, written ones imported after waiting {} and not {}, longest wait {} ms, not waited for as remembered {}, of those homed {}); written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}\n",
         v[0],
         v[1] >> 20,
         v[2] / 1_000_000,
@@ -472,6 +472,14 @@ pub(super) fn import_window_line() -> String {
         v[5] / 1_000_000,
         CACHE_GEN.load(Ordering::Relaxed).saturating_sub(CACHE_GEN_AT_RESET.load(Ordering::Relaxed)),
         IMPORTS_RACED.load(Ordering::Relaxed),
+        IMPORTS_NARROWED.load(Ordering::Relaxed),
+        IMPORTS_RACED_OUT.load(Ordering::Relaxed),
+        RACED_SNAPS.load(Ordering::Relaxed),
+        PATIENT[0].load(Ordering::Relaxed),
+        PATIENT[1].load(Ordering::Relaxed),
+        PATIENT[2].load(Ordering::Relaxed) / 1000,
+        PATIENT_SKIPPED.load(Ordering::Relaxed),
+        RACED_HOMES.load(Ordering::Relaxed),
         NARROW_IMPORTS[0].load(Ordering::Relaxed),
         NARROW_IMPORTS[1].load(Ordering::Relaxed),
         REFUSED_FAST.load(Ordering::Relaxed)
@@ -2342,7 +2350,10 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
+        let zero_va = hal::buffer_address(zero);
+        // (Two starts' logs say whether the driver gave the same address, issue #7.)
+        crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
+        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
     })
 }
 
@@ -2402,6 +2413,49 @@ fn absent_buffers_are_told_once_whatever_their_size() {
     assert_ne!(zeros_key(0x80a555f00, 2, 0x1000, 40), zeros_key(0x80a555f00, 2, 0x1000, 80));
 }
 
+/// A failed import's exit is told for the binding it was made for, on the thread that tried it.
+#[cfg(test)]
+#[test]
+fn a_range_that_ended_at_zeros_is_not_waited_for_again_for_a_while() {
+    let mut r = RefusedRanges::new();
+    assert!(r.wait_wanted(0x1000, 0x200, 10));
+    r.note(0x1000, 0x200, 10);
+    assert!(!r.wait_wanted(0x1000, 0x200, 11), "the same range right after: no wait");
+    assert!(r.wait_wanted(0x1000, 0x400, 11), "another size is another binding");
+    assert!(!r.wait_wanted(0x1000, 0x200, 10 + RefusedRanges::FLIPS - 1));
+    assert!(r.wait_wanted(0x1000, 0x200, 10 + RefusedRanges::FLIPS), "waited for again once its time is up");
+    for i in 0..RefusedRanges::MOST as u64 + 1 {
+        r.note(0x10_0000 + i * 0x1000, 0x100, 500);
+    }
+    assert_eq!(r.v.len(), RefusedRanges::MOST);
+    assert!(r.wait_wanted(0x10_0000, 0x100, 501), "the oldest went first");
+    assert!(!r.wait_wanted(0x10_0000 + RefusedRanges::MOST as u64 * 0x1000, 0x100, 501));
+}
+
+#[test]
+fn an_import_met_by_mapping_changes_is_tried_over_the_bindings_pages_then_copied() {
+    // Three tries over the window, then three over the binding's pages where the window is the
+    // default one; none over the binding's pages for residency's or a caller's own windows.
+    assert_eq!(import_tries(true).collect::<Vec<_>>(), [false, false, false, true, true, true]);
+    assert_eq!(import_tries(false).collect::<Vec<_>>(), [false, false, false]);
+    // Then a copy up to a snapshot's most for a raced binding (Galactic Racer's 0x17a34 bytes fit),
+    // the small constants' limit for the other exits.
+    assert!(unimportable_snap_limit(Some(ImportMiss::Raced)) >= 0x17a34);
+    assert_eq!(unimportable_snap_limit(Some(ImportMiss::Refused)), UNIMPORTABLE_SNAP_MAX);
+    assert_eq!(unimportable_snap_limit(None), UNIMPORTABLE_SNAP_MAX);
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_import_names_its_exit() {
+    note_import_miss(0x13bf760000, 0x17a34, ImportMiss::NoAliasSlot);
+    assert_eq!(import_miss_over(0x13bf760000, 0x17a34), Some(ImportMiss::NoAliasSlot));
+    assert_eq!(import_miss_over(0x13bf770000, 0x10), Some(ImportMiss::NoAliasSlot));
+    assert_eq!(import_miss_over(0x13bf780000, 0x10), None);
+    assert_eq!(std::thread::spawn(|| import_miss_over(0x13bf760000, 0x17a34)).join().unwrap(), None);
+    assert_eq!(ImportMiss::RunEnds(0x13bf770000).to_string(), "the run of mappings ends at 0x13bf770000, before the binding");
+}
+
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
     let st = crate::mem::mapping_read();
@@ -2414,7 +2468,11 @@ fn unmapped_reason(base: u64, size: u64) -> String {
             Some(v) => p = v.end(),
         }
     }
-    "mapped: the import failed".into()
+    // (Which exit, where this thread tried the import: `import_once`.)
+    match import_miss_over(base, size) {
+        Some(why) => format!("mapped: the import failed: {why}"),
+        None => "mapped: the import failed (no import tried for it on this thread)".into(),
+    }
 }
 
 /// Mapping changes of guest memory inside a live import (diagnostics of
@@ -4623,13 +4681,165 @@ static UNION_RETIRED: AtomicU64 = AtomicU64::new(0);
 /// `import_span` in windows of `window` bytes (0: the usual ones).
 #[track_caller]
 fn import_span_win(base: u64, size: u64, window: u64) -> Option<(hal::Buffer, u64, u64)> {
-    // (A mapping change met the import: made again, three times at most.)
-    for _ in 0..3 {
-        if let Some(r) = import_once(base, size, window) {
+    // (A mapping change met the import: made again, three times at most; then three times over
+    // the binding's own pages, where a change beside them no longer counts, `import_tries`.)
+    let default_window = window == 0 && !super::resident::mirror_mode() && !super::resident::enabled();
+    for narrow in import_tries(default_window) {
+        if let Some(r) = import_once(base, size, window, narrow) {
+            if narrow && r.is_some() {
+                IMPORTS_NARROWED.fetch_add(1, Ordering::Relaxed);
+            }
             return r;
         }
     }
+    IMPORTS_RACED_OUT.fetch_add(1, Ordering::Relaxed);
+    note_import_miss(base, size, ImportMiss::Raced);
     None
+}
+
+/// The tries of an import that mapping changes keep meeting: three over its window, then, where
+/// that window is the default wide one, three over the binding's own pages (true). A race load maps
+/// and unmaps beside a binding all the time, and a change anywhere in the window drops the import
+/// (`revalidate_spans`): Galactic Racer's race stood still on a compute program's buffer bound as
+/// zeros so, 2 races in 7 on Windows (2026-12-23). The narrow window still joins the listed
+/// windows it meets (`import_union`), so no two windows lie over the same pages.
+fn import_tries(default_window: bool) -> impl Iterator<Item = bool> {
+    std::iter::repeat_n(false, 3).chain(std::iter::repeat_n(true, if default_window { 3 } else { 0 }))
+}
+
+/// A written binding's import that mapping changes met on every try (`import_span_win`): tried
+/// again over its own pages with short pauses, [`PATIENT_BUDGET_MS`] in all. Counted, with the
+/// longest wait, on the status line.
+fn patient_import(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
+    let t = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(PATIENT_BUDGET_MS);
+    let mut got = None;
+    while got.is_none() && t.elapsed() < budget {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        revalidate_spans();
+        if let Some(r) = import_once(base, size, 0, true) {
+            got = r;
+            if got.is_none() {
+                // (Another exit than a race: no use waiting.)
+                break;
+            }
+        }
+    }
+    let us = t.elapsed().as_micros() as u64;
+    PATIENT[if got.is_some() { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    PATIENT[2].fetch_max(us, Ordering::Relaxed);
+    // (The first few: each dispatch over it would say it again.)
+    if got.is_none() && PATIENT[1].load(Ordering::Relaxed) <= 8 {
+        crate::warn!("gpu: a written buffer {base:#x}+{size:#x}: mapping changes met its import for {} ms (a home next, else zeros)", us / 1000);
+    }
+    got
+}
+
+const PATIENT_BUDGET_MS: u64 = 50;
+
+/// [`patient_import`]: got it, gave up, longest wait (us).
+static PATIENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Written bindings [`patient_import`] gave up on, homed instead (status line).
+static RACED_HOMES: AtomicU64 = AtomicU64::new(0);
+/// Written bindings left at zeros after every fallback (raced imports, no home): own status line.
+static RACED_ZEROS: AtomicU64 = AtomicU64::new(0);
+/// Patient waits left out for a range remembered in [`RACED_REFUSED`].
+static PATIENT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Written ranges whose raced binding ended at zeros (no import after waiting, home refused).
+static RACED_REFUSED: Mutex<RefusedRanges> = Mutex::new(RefusedRanges::new());
+
+/// Ranges whose raced binding ended at zeros, by the flip it did: for
+/// [`RefusedRanges::FLIPS`] flips after, the patient wait is left out for them (it would take its
+/// 50 ms at every binding for the same end; R3's F1). Bounded: the oldest go first.
+struct RefusedRanges {
+    v: Vec<(u64, u64, u64)>,
+}
+
+impl RefusedRanges {
+    const FLIPS: u64 = 120;
+    const MOST: usize = 64;
+
+    const fn new() -> Self {
+        RefusedRanges { v: Vec::new() }
+    }
+
+    /// Whether a binding of [base, base+size) at `flip` should wait for its import.
+    fn wait_wanted(&mut self, base: u64, size: u64, flip: u64) -> bool {
+        self.v.retain(|&(_, _, at)| flip.saturating_sub(at) < Self::FLIPS);
+        !self.v.iter().any(|&(b, n, _)| b == base && n == size)
+    }
+
+    fn note(&mut self, base: u64, size: u64, flip: u64) {
+        self.v.retain(|&(b, n, _)| !(b == base && n == size));
+        if self.v.len() == Self::MOST {
+            self.v.remove(0);
+        }
+        self.v.push((base, size, flip));
+    }
+}
+
+/// Imports that went through only over the binding's own pages, and those mapping changes met on
+/// every try (status line).
+static IMPORTS_NARROWED: AtomicU64 = AtomicU64::new(0);
+static IMPORTS_RACED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes of a binding no import could give that are copied for the work instead of read as
+/// zeros: read-only ones only (a copy would lose a program's stores). Beyond the small constants of
+/// memory the driver can't import (`UNIMPORTABLE_SNAP_MAX`), mapping changes that met every try
+/// allow a snapshot's most: mapped memory is never read as zeros for want of an import.
+fn unimportable_snap_limit(miss: Option<ImportMiss>) -> u64 {
+    match miss {
+        Some(ImportMiss::Raced) => SNAP_MOST,
+        _ => UNIMPORTABLE_SNAP_MAX,
+    }
+}
+
+/// Which way an import gave no buffer (`import_once`'s exits; diagnostics: `unmapped_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportMiss {
+    /// No run of guest mappings over the window (`mapping_run`).
+    NoRun,
+    /// The run of mappings ends before the binding does.
+    RunEnds(u64),
+    /// The run is narrower than the import alignment.
+    Unaligned,
+    /// Section-backed memory: no alias slot maps the views there (`ALIAS_MISSES`).
+    NoAliasSlot,
+    /// The driver refused the window lately and wasn't asked again (`refused_lately`).
+    RefusedLately,
+    /// The driver refused it now (its error is warned).
+    Refused,
+    /// A mapping change met the import three times (`IMPORTS_RACED`).
+    Raced,
+}
+
+impl std::fmt::Display for ImportMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ImportMiss::NoRun => write!(f, "no run of mappings over the window"),
+            ImportMiss::RunEnds(e) => write!(f, "the run of mappings ends at {e:#x}, before the binding"),
+            ImportMiss::Unaligned => write!(f, "the run of mappings is narrower than the import alignment"),
+            ImportMiss::NoAliasSlot => write!(f, "no alias slot maps the views there"),
+            ImportMiss::RefusedLately => write!(f, "the driver refused the window lately, not asked again"),
+            ImportMiss::Refused => write!(f, "the driver refused it"),
+            ImportMiss::Raced => write!(f, "a mapping change met the import three times"),
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's last import that gave no buffer: its binding and why.
+    static IMPORT_MISS: std::cell::Cell<Option<(u64, u64, ImportMiss)>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_import_miss(base: u64, size: u64, why: ImportMiss) {
+    IMPORT_MISS.with(|c| c.set(Some((base, size, why))));
+}
+
+/// Why this thread's import for guest [base, base+size) gave no buffer, if it tried one.
+fn import_miss_over(base: u64, size: u64) -> Option<ImportMiss> {
+    IMPORT_MISS.with(|c| c.get()).filter(|&(b, s, _)| b < base + size.max(1) && base < b + s.max(1)).map(|m| m.2)
 }
 
 /// The imports listed, dropped and in progress over guest [a, b), and the
@@ -4671,11 +4881,14 @@ fn import_overlaps(a: u64, b: u64) -> String {
 
 /// One `import_span`: None when a mapping change met the import.
 #[track_caller]
-fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer, u64, u64)>> {
+fn import_once(base: u64, size: u64, window: u64, narrow: bool) -> Option<Option<(hal::Buffer, u64, u64)>> {
     // Residency: smaller windows (their pages become host class).
     // Mirror mode: exact pages (imports are only for what the mirror cannot
     // hold: CP writes, host-class pages), so they cover no mirror page.
-    let window = if window != 0 {
+    let window = if narrow {
+        // (The binding's own pages: `import_tries`.)
+        fixed().import_align.max(4096)
+    } else if window != 0 {
         window
     } else if super::resident::mirror_mode() {
         4096
@@ -4690,7 +4903,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     // buffers to the GPU: a write through one and a read through the other in one command
     // buffer were not ordered by the barriers between them (Bink's decode on Apple GPUs read
     // stale block data, at random by which window each binding found first, 2026-12-08).
-    let union = import_union() && window == window_bytes();
+    let union = import_union() && (window == window_bytes() || narrow);
     if union {
         loop {
             let (l, h) = spans_read().iter().filter(|s| s.valid && s.start < hi && lo < s.end).fold((lo, hi), |(l, h), s| (l.min(s.start), h.max(s.end)));
@@ -4719,8 +4932,12 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         g.push(me.clone());
         break Registered(me);
     };
-    let Some((vs, ve, pieces)) = mapping_run(base, lo, hi) else { return Some(None) };
+    let Some((vs, ve, pieces)) = mapping_run(base, lo, hi) else {
+        note_import_miss(base, size, ImportMiss::NoRun);
+        return Some(None);
+    };
     if base + size > ve {
+        note_import_miss(base, size, ImportMiss::RunEnds(ve));
         return Some(None);
     }
     // Imported pages must never be protected: host class from now on
@@ -4745,6 +4962,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     let a = fixed().import_align;
     let (mut start, mut end) = (vs & !(a - 1), ve.next_multiple_of(a).min(ve));
     if start < vs || end <= start {
+        note_import_miss(base, size, ImportMiss::Unaligned);
         return Some(None);
     }
     // Section-backed memory: the import is of the alias views (contiguous in
@@ -4760,6 +4978,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         });
         let Some(slot) = slot else {
             ALIAS_MISSES.fetch_add(1, Ordering::Relaxed);
+            note_import_miss(base, size, ImportMiss::NoAliasSlot);
             return Some(None);
         };
         alias = crate::sections::alias_of(0, slot);
@@ -4767,6 +4986,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     // A window the driver refused lately fails at once (`REFUSED`).
     if !WRITTEN_IMPORT.with(|c| c.get()) && refused_lately(start, end) {
         REFUSED_FAST.fetch_add(1, Ordering::Relaxed);
+        note_import_miss(base, size, ImportMiss::RefusedLately);
         return Some(None);
     }
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT;
@@ -4872,6 +5092,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             }
             crate::warn!("gpu: importing guest {start:#x}..{end:#x} failed: {e}{heaps}");
             note_refused(start, end);
+            note_import_miss(base, size, ImportMiss::Refused);
             Some(None)
         }
     }
@@ -9403,6 +9624,24 @@ fn clamp_written(cmd: hal::CmdBuffer) {
     hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::DRAW_INDIRECT | hal::Stages::COMPUTE, &[mb], &[]);
 }
 
+/// Each copy of a home back into guest memory lists its range for the clamps (`Exec::copied`, or
+/// `note_write`), and the prologue's condition asks for it. (By this file's text: the recorders
+/// need a device.)
+#[test]
+fn homes_copied_back_keep_clamps_of_their_words_out_of_the_prologue() {
+    let source = include_str!("exec.rs");
+    let body = |name: &str| {
+        let at = source.find(&format!("fn {name}(&mut self")).unwrap_or_else(|| panic!("{name} is gone"));
+        let end = source[at..].find("\n    }\n").expect("its end");
+        &source[at..at + end]
+    };
+    for name in ["homes_evict_all", "home_write_back"] {
+        assert!(body(name).contains("self.note_copied(a, n)"), "{name} does not list its range");
+    }
+    assert!(body("evict_watched_homes").contains("self.note_write("));
+    assert!(body("clamp_indirect").contains("self.copied.overlaps_any(&r)"));
+}
+
 /// Clamps of indirect arguments recorded [in a batch's prologue, among its dispatches with one
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -10061,6 +10300,8 @@ fn slot_rotation_limits_by_command_processor() {
 /// Largest read-only binding of memory the driver cannot import that is
 /// copied by the CPU (`Exec::snapshot`) instead of bound as zeros.
 const UNIMPORTABLE_SNAP_MAX: u64 = 64 << 10;
+/// Bindings whose imports mapping changes met on every try, copied for the work (status line).
+static RACED_SNAPS: AtomicU64 = AtomicU64::new(0);
 /// Bindings served that way.
 static UNIMPORTABLE_SNAPS: AtomicU64 = AtomicU64::new(0);
 /// Bindings of buffers whose scalar loads go unchecked
@@ -10914,6 +11155,8 @@ mod span_lookup_tests {
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
     /// reach pages that belong to someone else by then.
+    /// (Linux: only there are section views handed to the card as dma-bufs, `section_pieces`.)
+    #[cfg(target_os = "linux")]
     #[test]
     // (Vulkan builds only: it opens the Vulkan device, which macOS builds do not have.)
     #[cfg(gpu_vulkan)]
@@ -10946,6 +11189,39 @@ mod span_lookup_tests {
             assert!(e <= gone || gone + half <= s, "{s:#x}..{e:#x} over the unmapped half");
             MEM.lock().unmap_range(kept, kept + half);
         }
+    }
+
+    /// A CMASK marked drawn (`Exec::expand_cmasks`) counts as written by the batch: a reader bound
+    /// after it is given no copy of guest memory taken now or at the batch's start, which would
+    /// hold the title's clear codes, and the mark is what the card leaves there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_cmask_marked_drawn_is_not_read_from_a_copy_made_before() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        // (What 3840x2160 takes: 4 bits a 8x8 tile, padded to 512x512 blocks.)
+        let len = 81920u64;
+        let size = len.next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, size, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let meta = crate::mem::MMAP_BASE + 0x7000_0000;
+        MEM.lock().map(meta, size, VmaKind::Direct, prot, phys, 0, "CMASK mark test").unwrap();
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0, len as usize) };
+        let mut exec = super::Exec::new("cmask-mark").unwrap();
+        exec.begin();
+        assert!(exec.pre_copy(meta, len).is_some(), "nothing writes it yet: a batch-start copy serves");
+        super::super::images::with(|im| im.name_test_cmask(meta));
+        exec.expand_cmasks(&[(meta, 3840, 2160)]);
+        assert!(exec.pre_copy(meta, len).is_none(), "a batch-start copy holds the codes from before the mark");
+        assert!(exec.snapshot(meta, 4096, 4096).is_none(), "a copy taken now holds the codes from before the mark");
+        exec.submit_for("CMASK mark test");
+        exec.wait_own();
+        let words = unsafe { std::slice::from_raw_parts(meta as *const u32, len as usize / 4) };
+        assert!(words.iter().all(|&w| w == u32::MAX), "every quad drawn");
+        MEM.lock().unmap_range(meta, meta + size);
     }
 
     #[test]
@@ -21671,15 +21947,20 @@ impl Exec {
             }
             match self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
                 // (A GPU write of this batch like the title's: a read-only binding of the CMASK
-                // recorded after is not copied from guest memory now (`snapshot_as`), when the fill
-                // has not run. Madden 27's tile pass bound its 24 KiB CMASK as such a snapshot,
-                // taken after the title's zeroing ran and before the fill: no quad drawn.)
-                Ok(true) if cfg!(gpu_metal) => {
+                // recorded after is not copied from guest memory now (`snapshot_as`) or at the
+                // batch's start (`pre_copy`), when the fill has not run. A title's tile pass bound
+                // its 24 KiB CMASK as such a snapshot, taken after the title's zeroing ran and
+                // before the fill; without front end 2 another's 80 KiB as a batch-start copy: no
+                // quad drawn, and the interface layer composited through those tiles was gone.)
+                Ok(true) => {
                     self.note_write(meta, len.next_multiple_of(4));
-                    self.barrier_wanted = true;
+                    // (Recorded before the target's first draw after its clear. Vulkan: the wait a
+                    // title puts between its draws and its CMASK's reader, for the bits the colour
+                    // block writes with them, comes after the fill and orders it too.)
+                    if cfg!(gpu_metal) {
+                        self.barrier_wanted = true;
+                    }
                 }
-                // (No barrier behind it: a clamp of arguments there records one.)
-                Ok(true) => self.note_since(meta, len.next_multiple_of(4)),
                 Ok(false) => {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -24051,6 +24332,12 @@ impl Exec {
     /// `overlaps_pending` without pruning (a shared borrow).
     fn overlaps_pending_ro(&self, reads: &[(u64, u64)]) -> bool {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
+    }
+
+    /// Whether work recorded here, or unfinished on any queue, writes into [a, a+n), or its
+    /// written words lie in a home and not in guest memory yet (no wait).
+    pub(super) fn writes_unfinished(&self, a: u64, n: u64) -> bool {
+        self.overlaps_pending_ro(&[(a, n)]) || pending_writes(a, n).is_some_and(|s| s > done_seq()) || super::homes::any_stale(&[(a, n)])
     }
 
     /// Whether recorded or unfinished work of this executor writes into `reads` (no wait).
@@ -26506,7 +26793,7 @@ impl Exec {
                             return Err(STOPPED.into());
                         }
                         // (A snapshot taken is what the buffer is bound from.)
-                        let home = if tiny.is_some() {
+                        let mut home = if tiny.is_some() {
                             None
                         } else {
                             from_mirror.or_else(|| {
@@ -26591,6 +26878,37 @@ impl Exec {
                                 if end > base {
                                     size = end - base;
                                     span = self::span(base, size);
+                                }
+                            }
+                        }
+                        // A written buffer whose import mapping changes met on every try can't be copied
+                        // (its stores would be lost): tried again over its own pages, bounded
+                        // (`patient_import`). A stutter once against a title waiting for ever.
+                        if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written && import_miss_over(base, size) == Some(ImportMiss::Raced) {
+                            // (Not again while the range is remembered as having ended at zeros
+                            // lately: each later binding would wait up to 50 ms for nothing, R3's F1.)
+                            let flip = super::FRAMES.load(Ordering::Relaxed);
+                            if RACED_REFUSED.lock().wait_wanted(base, size, flip) {
+                                span = patient_import(base, size);
+                            } else {
+                                PATIENT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Still none: a video-memory home of its range (copied in, written back
+                            // after the batch, `homes`), as R2 2026-12-23: never zeros for mapped memory.
+                            if span.is_none() && super::homes::create(base, size) {
+                                home = self.home_bind(base, size, true, if sized { HomeUse::Sized } else { HomeUse::Unbounded }).map(|h| (h.0, h.1, h.2));
+                                if home.is_some() {
+                                    RACED_HOMES.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            // (The last fallback: zeros for a written buffer the title expects to
+                            // see written. Loud, each range once: a standstill after it is named.)
+                            if span.is_none() && home.is_none() {
+                                RACED_ZEROS.fetch_add(1, Ordering::Relaxed);
+                                RACED_REFUSED.lock().note(base, size, flip);
+                                static TOLD: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+                                if TOLD.lock().get_or_insert_with(HashSet::new).insert((base, size)) {
+                                    crate::error!("gpu[{}]: {:?} shader {:#x}: written buffer {base:#x}+{size:#x}: no import (mapping changes met every try) and no home (refused: budget or overlap): bound as ZEROS, its stores are lost", self.name, p.stage, p.addr);
                                 }
                             }
                         }
@@ -26807,7 +27125,11 @@ impl Exec {
                                     // executable's read-only pages, which hold some
                                     // shaders' constants): small read-only ranges
                                     // are copied by the CPU instead of read as zeros.
-                                    let snap = if read_only { self.snapshot(base, size, UNIMPORTABLE_SNAP_MAX) } else { None };
+                                    let limit = unimportable_snap_limit(import_miss_over(base, size));
+                                    let snap = if read_only { self.snapshot(base, size, limit) } else { None };
+                                    if snap.is_some() && limit > UNIMPORTABLE_SNAP_MAX {
+                                        RACED_SNAPS.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     match snap {
                                         Some((sbuf, soff, sbias)) => {
                                             placement = Placement::Snapshot;
@@ -26856,7 +27178,7 @@ impl Exec {
                                                     }
                                                     _ => String::new(),
                                                 };
-                                                self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
+                                                self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}, {}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, if found.tr.plan.resources[i].written { "written" } else { "read" }, res_i, found.tr.plan.resources[i].dwords));
                                             }
                                         }
                                     }
@@ -28928,7 +29250,7 @@ impl Exec {
                 // are compiled meanwhile (`gpu::compile`).
                 let t = std::time::Instant::now();
                 if super::compile::at_first_uses() && !compute_pipe_known(&p) && !async_queued(&p) {
-                    cp.prefetch_compiles();
+                    cp.prefetch_compiles(&|a, n| self.writes_unfinished(a, n));
                 }
                 // A first use of a per-frame effect's program (`tune
                 // async_particles`; particle programs too with 1): its
@@ -30005,6 +30327,7 @@ pub fn status() -> String {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
+        + &format!("    written buffers left at zeros after raced imports and a refused home: {}\n", RACED_ZEROS.load(Ordering::Relaxed))
         + &format!(
             "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} further segments taken by batches that filled theirs), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
             SNAPS.load(Ordering::Relaxed),
