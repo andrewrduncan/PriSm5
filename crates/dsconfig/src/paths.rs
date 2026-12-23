@@ -276,9 +276,9 @@ impl Paths {
         self.user.join("display.txt")
     }
 
-    /// How large a range of addresses the graphics card is asked for (`address_range`).
-    pub fn address_range_file(&self) -> PathBuf {
-        self.user.join("address-range.txt")
+    /// The advanced settings the player chose (`advanced`).
+    pub fn advanced_file(&self) -> PathBuf {
+        self.user.join("advanced.txt")
     }
 
     /// Left by a start that didn't get that range (`address_range::fell_back`).
