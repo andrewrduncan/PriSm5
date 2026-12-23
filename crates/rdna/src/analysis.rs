@@ -2569,7 +2569,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
         return;
     }
     let name = ins.base_name().unwrap_or("");
-    if name == "s_swappc_b64" && !plan.calls.iter().any(|c| c.0 == ins.pc) {
+    if crate::pcflow::is_call(ins) && !plan.calls.iter().any(|c| c.0 == ins.pc) {
         let s = ins.ssrc0();
         plan.calls.push((ins.pc, st.get(s), st.get(s + 1)));
     }

@@ -30039,12 +30039,12 @@ fn tess_line() -> String {
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
 fn callees_line() -> String {
-    use super::shaders::{CALLEES_BY_FLOW, CALLEES_EMPTY, CALLEES_GONE, CALLEES_OVER, PROGRAMS_UNLINKED};
-    let [n, progs, flow, gone, over] = [&CALLEES_EMPTY, &PROGRAMS_UNLINKED, &CALLEES_BY_FLOW, &CALLEES_GONE, &CALLEES_OVER].map(|c| c.load(Ordering::Relaxed));
-    if n + flow + gone + over == 0 {
+    use super::shaders::{CALLEES_BY_FLOW, CALLEES_EMPTY, CALLEES_GONE, CALLEES_OVER, PROGRAMS_UNLINKED, UNLINKED_FOR_TEXTURES};
+    let [n, progs, tex, flow, gone, over] = [&CALLEES_EMPTY, &PROGRAMS_UNLINKED, &UNLINKED_FOR_TEXTURES, &CALLEES_BY_FLOW, &CALLEES_GONE, &CALLEES_OVER].map(|c| c.load(Ordering::Relaxed));
+    if n + tex + flow + gone + over == 0 {
         return String::new();
     }
-    format!("    callees not read: {n} (code that does not decode), {progs} programs keeping their calls unlinked for them (as on main), decoded by their flow: {flow}, forgotten as gone from their table: {gone}, left out for lack of room: {over} at most at once (a call to one ends the program for its wave)\n")
+    format!("    callees not read: {n} (code that does not decode), {progs} programs keeping their calls unlinked for them (as on main), {tex} unlinked because linked they'd read textures only known as they run (DS_STANDIN_CALLS), decoded by their flow: {flow}, forgotten as gone from their table: {gone}, left out for lack of room: {over} at most at once (a call to one ends the program for its wave)\n")
 }
 
 pub fn status() -> String {
