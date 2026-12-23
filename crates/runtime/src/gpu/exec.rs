@@ -2630,6 +2630,11 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                     continue;
                 }
             }
+            // (Taken away by the title, not mapped anew: what was read there is gone.)
+            let (lo, hi) = (r.start & !(window_bytes() - 1), r.end.next_multiple_of(window_bytes()));
+            if remapped && read_through_table(r.start, r.end) && !any_mapping(lo, hi) {
+                forget_table_reads(lo, hi);
+            }
             // (A window unused for `REIMPORT_COLD_FLIPS` and by every batch still open
             // (`window_cold`): its pages leave the table now and are imported again at their next
             // use, as after a failed re-import. Until 2026-11-22 every dropped window was imported
@@ -3638,6 +3643,28 @@ fn note_table_read(start: u64, end: u64) {
     }
 }
 
+/// Forgets reads of the windows that lie in guest [start, end) whole: their memory went, or its
+/// import was given up for want of room. A read after that says so again.
+fn forget_table_reads(start: u64, end: u64) {
+    let (Some(bits), w) = (WIN_READ.get(), window_bytes()) else { return };
+    for i in windows_over(start, end).into_iter().flatten() {
+        let at = crate::mem::GUEST_BASE + i * w;
+        if start <= at && at + w <= end {
+            bits[(i / 64) as usize].fetch_and(!(1 << (i % 64)), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether guest [start, end) has any memory of the title's now.
+fn any_mapping(start: u64, end: u64) -> bool {
+    let m = crate::mem::mapping_read();
+    let any = m.overlapping(start, end).any(|v| v.kind != crate::mem::VmaKind::Reserved);
+    any
+}
+
+/// Imports the last ageing pass left because shaders read them through the table: [windows, bytes].
+pub static KEPT_READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether shaders read some of guest [start, end) through the page table. Its import looks unused
 /// however much it is read, and without one those reads give 0 until a miss is reported: dropped
 /// for its age, it came back a frame or more later, again and again (NBA 2K27: 30 windows a
@@ -3659,6 +3686,10 @@ fn windows_read_through_the_table_are_known() {
     assert!(!read_through_table(at, at + w) && !read_through_table(at + 2 * w, at + 4 * w));
     note_table_read(0x1000, 0x2000);
     assert!(!read_through_table(0x1000, 0x2000), "not guest memory");
+    forget_table_reads(at + w, at + 2 * w - 0x1000);
+    assert!(read_through_table(at + w, at + 2 * w), "part of it");
+    forget_table_reads(at, at + 4 * w);
+    assert!(!read_through_table(at, at + 4 * w));
 }
 
 /// A dropped window's re-import is left to its next use when every import window over it went
@@ -4040,6 +4071,10 @@ fn evict_cold_imports() {
     // once the batches open now are submitted.)
     SPAN_GEN.fetch_add(1, Ordering::AcqRel);
     let oldest_open = oldest_open_gen();
+    if trimming {
+        let kept = spans_read().iter().filter(|s| s.valid && read_through_table(s.start, s.end) && window_cold(s.start, s.end, flips, oldest_open)).fold([0, 0], |[n, b], s| [n + 1, b + s.end - s.start]);
+        KEPT_READ.iter().zip(kept).for_each(|(k, v)| k.store(v, Ordering::Relaxed));
+    }
     // (Short of room, cold windows that free nothing are no help: see `freeable`. Looked for under
     // the read lock first: the list's write lock stops every lookup.)
     let least = if short && !trimming { EVICT_MIN_FLIPS.min(flips) } else { flips };
@@ -4134,6 +4169,11 @@ fn evict_cold_imports() {
     let bytes: u64 = if short || trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
     let n = dead.len() as u64;
     let counters = if short { &COLD_EVICTED } else if trimming { &TRIM_EVICTED } else { &COUNT_EVICTED };
+    if !trimming {
+        for d in &dead {
+            forget_table_reads(d.start & !(window_bytes() - 1), d.end.next_multiple_of(window_bytes()));
+        }
+    }
     if trimming {
         TRIMMED.lock().extend(dead.iter().map(|d| (d.start, d.end)));
     }
@@ -17896,9 +17936,14 @@ impl Exec {
             }
             return;
         }
-        let n = self.reported.entry(msg.clone()).or_insert(0);
+        // (A refused resource's values change from draw to draw: a few of them each.)
+        let (key, most) = msg.split_once(" unresolvable: ").map_or((&msg[..], 1), |(k, _)| (k, 4));
+        let n = match self.reported.get_mut(key) {
+            Some(n) => n,
+            None => self.reported.entry(key.to_string()).or_insert(0),
+        };
         *n += 1;
-        if *n == 1 {
+        if *n <= most {
             crate::warn!("gpu[{}]: {msg}", self.name);
         }
     }

@@ -1150,7 +1150,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them (addresses looked at, by what came of it: imported, in a window already, unmapped, reserved, no access, failed {missed:?}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes), as old but kept for shaders' reads through this table {} ({} MiB); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them (addresses looked at, by what came of it: imported, in a window already, unmapped, reserved, no access, failed {missed:?}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1165,6 +1165,8 @@ pub fn status() -> String {
         super::exec::TRIM_EVICTED[0].load(Ordering::Relaxed),
         super::exec::TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20,
         super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed),
+        super::exec::KEPT_READ[0].load(Ordering::Relaxed),
+        super::exec::KEPT_READ[1].load(Ordering::Relaxed) >> 20,
         KNOWN.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(),
         MIRROR_STATS[0].load(Ordering::Relaxed),
         MIRROR_STATS[7].load(Ordering::Relaxed),
