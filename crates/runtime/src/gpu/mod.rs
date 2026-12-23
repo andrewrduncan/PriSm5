@@ -3148,6 +3148,7 @@ pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]
 pub mod reconv;
 pub mod trcache;
+pub mod aside;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
