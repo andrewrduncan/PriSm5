@@ -10451,7 +10451,15 @@ enum CpData<'a> {
     Copy(u64),
     /// The GDS bytes at this offset (`gds_range`).
     Gds(u64),
+    /// An occlusion-counter dump: this value for each of `ZPASS_BACKENDS` render backends, 16 bytes
+    /// apart; the 8 bytes between them (the pair's other half) are left as they are.
+    Counters(u64),
 }
+
+/// The render backends an occlusion-counter dump has a counter of.
+pub(super) const ZPASS_BACKENDS: u64 = 16;
+/// The bytes from the first of a dump's counters to the last one's end.
+pub(super) const ZPASS_BYTES: u64 = 16 * (ZPASS_BACKENDS - 1) + 8;
 
 /// The timeline's record of the last deferred CP writes: batch, opcode, range.
 static CP_WRITE_NAMES: std::sync::Mutex<std::collections::VecDeque<(u64, u32, u64, u64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -23381,6 +23389,12 @@ impl Exec {
         bytes % 4 == 0 && super::fe2::on() && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
     }
 
+    /// An occlusion-counter dump of `v` at `a` that follows earlier GPU work, performed as
+    /// `gpu_cp_write`'s writes are. False: not possible here.
+    pub fn gpu_cp_counters(&mut self, a: u64, v: u64) -> bool {
+        self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false)
+    }
+
     /// Readers of `a` take `words`, which the GPU has just been recorded to store there
     /// (`gpu_cp_write`), without waiting for it (`forward::add_cp`).
     pub fn forward_cp_write(&mut self, a: u64, words: Vec<u32>) {
@@ -23471,7 +23485,7 @@ impl Exec {
         self.write_late_labels();
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) => &[],
+            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -23513,7 +23527,7 @@ impl Exec {
             return false;
         }
         let from = match what {
-            CpData::Words(_) | CpData::Fill(_) => None,
+            CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) => None,
             CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
@@ -23595,6 +23609,7 @@ impl Exec {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
+                CpData::Counters(v) => (0..ZPASS_BACKENDS).for_each(|rb| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * rb, &v.to_le_bytes())),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
@@ -29029,8 +29044,17 @@ pub fn pool_chain_line() -> String {
     )
 }
 
+/// Status line of the occlusion counters' dumps (`Cp::zpass_dump`), empty without any.
+fn zpass_line() -> String {
+    let [gpu, cpu] = [0, 1].map(|k| super::cp::ZPASS_DUMPS[k].load(Ordering::Relaxed));
+    if gpu + cpu == 0 {
+        return String::new();
+    }
+    format!("    occlusion counters: {gpu} dumps written by the GPU in order with its work, {cpu} by the CPU (every query reads visible)\n")
+}
+
 pub fn status() -> String {
-    format!(
+    zpass_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
