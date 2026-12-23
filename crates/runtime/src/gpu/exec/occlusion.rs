@@ -392,10 +392,8 @@ impl Exec {
         // DB_DEPTH_CONTROL: stencil on, depth test on, depth write; DB_RENDER_CONTROL: clears.
         let (dctl, render) = (draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000));
         let depth = dctl & 6 == 6 || render & 1 != 0;
-        // (The stencil test writes with a write mask in DB_STENCILREFMASK of either face and an
-        // operation other than keep in DB_STENCIL_CONTROL, as in `draw`.)
-        let masks = draw::ctx_reg(cp, 0x28430) | draw::ctx_reg(cp, 0x28434);
-        let stencil = dctl & 1 != 0 && masks & 0x00FF_0000 != 0 && draw::ctx_reg(cp, 0x2842C) & 0xFF_FFFF != 0 || render & 2 != 0;
+        let masks = [draw::ctx_reg(cp, 0x28430), draw::ctx_reg(cp, 0x28434)];
+        let stencil = stencil_writes(dctl, masks, draw::ctx_reg(cp, 0x2842C)) || render & 2 != 0;
         let aspects = if depth { DEPTH } else { 0 } | if stencil { STENCIL } else { 0 };
         if let Some(s) = draw::depth_surface(cp).filter(|_| aspects != 0) {
             let aspects = if s.format == hal::Format::D32_SFLOAT_S8_UINT { aspects } else { aspects & DEPTH };
@@ -478,9 +476,26 @@ pub(super) fn line() -> String {
     format!("; pairs with their real count {}, left visible: {}; open across command buffers {}", REAL.load(Ordering::Relaxed), kept.join(", "), STRAY.load(Ordering::Relaxed))
 }
 
+/// Whether a draw's stencil test can write: DB_DEPTH_CONTROL has it on, DB_STENCILREFMASK of
+/// either face has a write mask (bits 16-23), and DB_STENCIL_CONTROL an operation other than keep
+/// (0) in either face, as in `draw`.
+fn stencil_writes(depth_control: u32, ref_masks: [u32; 2], stencil_control: u32) -> bool {
+    depth_control & 1 != 0 && (ref_masks[0] | ref_masks[1]) & 0x00FF_0000 != 0 && stencil_control & 0xFF_FFFF != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stencil_test_writes_with_a_mask_and_an_operation() {
+        // DB_STENCILREFMASK: value 1, test mask 0xFF, write mask 0xFF; DB_STENCIL_CONTROL: replace on pass.
+        assert!(stencil_writes(1, [0x00FF_FF01, 0], 0x30));
+        assert!(stencil_writes(1, [0, 0x00FF_FF01], 0x3000), "the back face alone");
+        assert!(!stencil_writes(0, [0x00FF_FF01; 2], 0x30), "the test is off");
+        assert!(!stencil_writes(1, [0xFF00_FF01; 2], 0x30), "no write mask");
+        assert!(!stencil_writes(1, [0x00FF_FF01; 2], 0), "keep everywhere");
+    }
 
     #[test]
     fn a_doubtful_query_stays_visible() {
@@ -563,5 +578,194 @@ mod tests {
         l.note(0x1000, size, DEPTH);
         l.cleared(0x1000, size, DEPTH);
         assert!(l.0.contains_key(&0x1000));
+    }
+
+    /// A vertex program: a triangle over the whole viewport at the depth in the push constant.
+    #[cfg(gpu_vulkan)]
+    fn triangle() -> Vec<u32> {
+        use rspirv::binary::Assemble;
+        use rspirv::dr::{Builder, Operand};
+        use rspirv::spirv::{AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel, StorageClass};
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let (void, int, float) = (b.type_void(), b.type_int(32, 1), b.type_float(32, None));
+        let (vec4, block) = (b.type_vector(float, 4), b.type_struct([float]));
+        b.decorate(block, Decoration::Block, []);
+        b.member_decorate(block, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let (p_in, p_out) = (b.type_pointer(None, StorageClass::Input, int), b.type_pointer(None, StorageClass::Output, vec4));
+        let (p_block, p_float) = (b.type_pointer(None, StorageClass::PushConstant, block), b.type_pointer(None, StorageClass::PushConstant, float));
+        let index = b.variable(p_in, None, StorageClass::Input, None);
+        let position = b.variable(p_out, None, StorageClass::Output, None);
+        let push = b.variable(p_block, None, StorageClass::PushConstant, None);
+        b.decorate(index, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::VertexIndex)]);
+        b.decorate(position, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+        let [zero, one, two] = [0, 1, 2].map(|v| b.constant_bit32(int, v));
+        let [f_one, f_two] = [1f32, 2.0].map(|v| b.constant_bit32(float, v.to_bits()));
+        let main_type = b.type_function(void, []);
+        let main = b.begin_function(void, None, FunctionControl::NONE, main_type).unwrap();
+        b.begin_block(None).unwrap();
+        // x = (index << 1 & 2) * 2 - 1, y = (index & 2) * 2 - 1.
+        let i = b.load(int, None, index, None, []).unwrap();
+        let shifted = b.shift_left_logical(int, None, i, one).unwrap();
+        let [x, y] = [shifted, i].map(|v| {
+            let v = b.bitwise_and(int, None, v, two).unwrap();
+            let v = b.convert_s_to_f(float, None, v).unwrap();
+            let v = b.f_mul(float, None, v, f_two).unwrap();
+            b.f_sub(float, None, v, f_one).unwrap()
+        });
+        let at = b.access_chain(p_float, None, push, [zero]).unwrap();
+        let z = b.load(float, None, at, None, []).unwrap();
+        let v = b.composite_construct(vec4, None, [x, y, z, f_one]).unwrap();
+        b.store(position, v, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::Vertex, main, "main", [index, position]);
+        b.module().assemble()
+    }
+
+    /// The card's own counts, through the calls the executor uses: a draw in front of what is
+    /// there is counted, one behind it is 0, half of the target is half, and no draw is 0.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn the_card_counts_what_passes_the_depth_test() {
+        use crate::gpu::vk;
+        use ash::vk as avk;
+        const SIDE: u32 = 64;
+        const PAIR: u64 = 16 * ZPASS_BACKENDS as u64;
+        crate::hle::kernel::time::init();
+        vk::init().unwrap();
+        let c = vk::ctx();
+        let d = &c.device;
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (out, out_mem, host) = hal::host_buffer(4 * PAIR, usage).unwrap();
+        unsafe { std::ptr::write_bytes(host, 0xEE, 4 * PAIR as usize) };
+        let mut queries = Queries::default();
+        let q: [u32; 4] = std::array::from_fn(|_| queries.next().expect("precise queries, reset by the host"));
+        let pool = pool().unwrap();
+        let cmds = hal::create_cmd_pool(hal::Queue::Main, false).unwrap();
+        let cmd = hal::allocate_cmds(cmds, 1).unwrap()[0];
+        let fence = hal::create_fence(false).unwrap();
+        unsafe {
+            let format = avk::Format::D32_SFLOAT;
+            let image = d
+                .create_image(
+                    &avk::ImageCreateInfo::default()
+                        .image_type(avk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(avk::Extent3D { width: SIDE, height: SIDE, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(avk::SampleCountFlags::TYPE_1)
+                        .usage(avk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                    None,
+                )
+                .unwrap();
+            let need = d.get_image_memory_requirements(image);
+            let kind = c.memory_type(need.memory_type_bits, avk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+            let memory = d.allocate_memory(&avk::MemoryAllocateInfo::default().allocation_size(need.size).memory_type_index(kind), None).unwrap();
+            d.bind_image_memory(image, memory, 0).unwrap();
+            let range = avk::ImageSubresourceRange::default().aspect_mask(avk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1);
+            let view = d
+                .create_image_view(&avk::ImageViewCreateInfo::default().image(image).view_type(avk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)
+                .unwrap();
+            let push = [avk::PushConstantRange::default().stage_flags(avk::ShaderStageFlags::VERTEX).size(4)];
+            let layout = d.create_pipeline_layout(&avk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None).unwrap();
+            let code = triangle();
+            let module = d.create_shader_module(&avk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
+            let stages = [avk::PipelineShaderStageCreateInfo::default().stage(avk::ShaderStageFlags::VERTEX).module(module).name(c"main")];
+            let area = avk::Rect2D { offset: avk::Offset2D::default(), extent: avk::Extent2D { width: SIDE, height: SIDE } };
+            let viewports = [avk::Viewport { width: SIDE as f32, height: SIDE as f32, max_depth: 1.0, ..Default::default() }];
+            let vertex = avk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = avk::PipelineInputAssemblyStateCreateInfo::default().topology(avk::PrimitiveTopology::TRIANGLE_LIST);
+            let view_state = avk::PipelineViewportStateCreateInfo::default().viewports(&viewports).scissor_count(1);
+            let raster = avk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+            let samples = avk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(avk::SampleCountFlags::TYPE_1);
+            let depth = avk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_compare_op(avk::CompareOp::LESS);
+            let dynamic = [avk::DynamicState::SCISSOR, avk::DynamicState::DEPTH_WRITE_ENABLE];
+            let dynamic = avk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let mut rendering = avk::PipelineRenderingCreateInfo::default().depth_attachment_format(format);
+            let info = avk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex)
+                .input_assembly_state(&assembly)
+                .viewport_state(&view_state)
+                .rasterization_state(&raster)
+                .multisample_state(&samples)
+                .depth_stencil_state(&depth)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .push_next(&mut rendering);
+            let pipeline = d.create_graphics_pipelines(avk::PipelineCache::null(), &[info], None).unwrap()[0];
+
+            hal::begin(cmd, true).unwrap();
+            let attachment_layout = avk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            let tests = avk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | avk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+            let access = avk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | avk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            let to_depth = [avk::ImageMemoryBarrier::default()
+                .dst_access_mask(access)
+                .new_layout(attachment_layout)
+                .src_queue_family_index(avk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(avk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range)];
+            d.cmd_pipeline_barrier(cmd, avk::PipelineStageFlags::TOP_OF_PIPE, tests, avk::DependencyFlags::empty(), &[], &[], &to_depth);
+            let target = avk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(attachment_layout)
+                .load_op(avk::AttachmentLoadOp::CLEAR)
+                .store_op(avk::AttachmentStoreOp::STORE)
+                .clear_value(avk::ClearValue { depth_stencil: avk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+            d.cmd_begin_rendering(cmd, &avk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&target));
+            d.cmd_bind_pipeline(cmd, avk::PipelineBindPoint::GRAPHICS, pipeline);
+            let draw = |z: f32, width: u32, write: bool| {
+                d.cmd_set_scissor(cmd, 0, &[avk::Rect2D { extent: avk::Extent2D { width, height: SIDE }, ..area }]);
+                d.cmd_set_depth_write_enable(cmd, write);
+                d.cmd_push_constants(cmd, layout, avk::ShaderStageFlags::VERTEX, 0, &z.to_le_bytes());
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            };
+            draw(0.5, SIDE, true);
+            for (q, what) in q.iter().zip([Some((0.25, SIDE)), Some((0.75, SIDE)), Some((0.25, SIDE / 2)), None]) {
+                vk::occlusion_begin(cmd, pool, *q);
+                if let Some((z, width)) = what {
+                    draw(z, width, false);
+                }
+                vk::occlusion_end(cmd, pool, *q);
+            }
+            d.cmd_end_rendering(cmd);
+            for (k, q) in q.iter().enumerate() {
+                write_pair(cmd, out, k as u64 * PAIR, *q);
+            }
+            let to_host = [avk::MemoryBarrier::default().src_access_mask(avk::AccessFlags::TRANSFER_WRITE).dst_access_mask(avk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(cmd, avk::PipelineStageFlags::TRANSFER, avk::PipelineStageFlags::HOST, avk::DependencyFlags::empty(), &to_host, &[], &[]);
+            hal::end(cmd).unwrap();
+            hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).unwrap();
+            hal::wait_fence_done(fence, 2_000_000_000).unwrap();
+
+            // As a title reads a pair: the differences of the backends, each valid by bit 63.
+            let count = |k: u64| -> u64 {
+                (0..ZPASS_BACKENDS as u64)
+                    .map(|b| {
+                        let [first, second] = [0, 8].map(|o| (host.add((k * PAIR + b * 16 + o) as usize) as *const u64).read_volatile());
+                        assert!(first >> 63 == 1 && second >> 63 == 1, "pair {k}, backend {b}: {first:#x} {second:#x}");
+                        (second & !(1 << 63)) - (first & !(1 << 63))
+                    })
+                    .sum()
+            };
+            let all = (SIDE * SIDE) as u64;
+            assert_eq!([0, 1, 2, 3].map(count), [all, 0, all / 2, 0], "in front, behind, half of it in front, no draw");
+
+            d.destroy_pipeline(pipeline, None);
+            d.destroy_shader_module(module, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_image_view(view, None);
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+        }
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(cmds);
+        hal::free_buffer(out, out_mem);
     }
 }
