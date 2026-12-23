@@ -4470,7 +4470,7 @@ fn age_out(frame: u64, ms: u64, filling: bool) {
     let secs = set.unwrap_or(if filling { AGE_SECS } else if cfg!(target_os = "linux") { AGE_SECS_ROOMY } else { 0 });
     let age = if secs == 0 { None } else { super::exec::flips_in(secs).map(|f| f.max(EVICT_AGE)) };
     #[cfg(gpu_vulkan)]
-    let gtt = super::vk::gtt_short().filter(|_| hal::memory_stats().system_bytes > 0);
+    let gtt = super::vk::gtt_short().or_else(super::vk::system_full).filter(|_| hal::memory_stats().system_bytes > 0);
     #[cfg(not(gpu_vulkan))]
     let gtt: Option<u64> = None;
     if age.is_none() && gtt.is_none() {

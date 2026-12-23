@@ -1921,12 +1921,12 @@ const PIPE_VRAM_EACH: u64 = 180_000;
 /// (Linux has no commit limit to run out of: the kernel overcommits, and its free memory leaves
 /// out the page cache, so a guard on it would let pipelines go for nothing. None there.)
 #[cfg(unix)]
-fn commit_left() -> Option<(u64, u64)> {
+pub(super) fn commit_left() -> Option<(u64, u64)> {
     None
 }
 
 #[cfg(windows)]
-fn commit_left() -> Option<(u64, u64)> {
+pub(super) fn commit_left() -> Option<(u64, u64)> {
     let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
     let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0;

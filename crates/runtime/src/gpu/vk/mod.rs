@@ -1834,6 +1834,7 @@ impl Ctx {
         let sizes = d.map_or(0, |i| props.memory_heaps[i].size) + h.map_or(0, |i| props.memory_heaps[i].size);
         if let Some(i) = d {
             let l = limit::settle(gate_clock_ms(), props.memory_heaps[i].size.min(vram_cap()), budget.heap_budget[i].min(vram_cap()), sim_vram_limit());
+            free_at_start();
             limit::LEDGER.read(gate_clock_ms(), budget.heap_usage[i], before, l);
         }
         let most = vram_cap().min(sim_vram_limit().unwrap_or(u64::MAX)).min(match limit::now() { 0 => u64::MAX, l => l });
@@ -2890,6 +2891,35 @@ pub fn system_can_take(size: u64) -> bool {
 /// the imports alone held 9.3 of this PC's 15.5 GB budget, which left the old rule ~2 GB.
 const SYSTEM_CAP: u64 = 8 << 30;
 const SYSTEM_SPARE: u64 = 2 << 30;
+
+/// The PC's memory free when first asked, before the title has taken its own (0: not known).
+fn free_at_start() -> u64 {
+    static FREE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FREE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullAvailPhys } else { 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            let kb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()));
+            kb.unwrap_or(0) << 10
+        }
+    })
+}
+
+/// When the limit on the PC's memory last refused an image (`gate_clock_ms`; 0: never).
+static SYSTEM_FULL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Textures to drop from the PC's memory, bytes: 256 MiB a look while its limit refused an image
+/// in the last 2 s (`images::age_out`, the longest unused first).
+pub fn system_full() -> Option<u64> {
+    let at = SYSTEM_FULL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (at != 0 && gate_clock_ms() < at + 2000).then_some(256 << 20)
+}
 /// When the fallback last refused for want of room or a failed allocation (`gate_clock_ms`; 0:
 /// never) and the smallest size refused since: for `GATE_MS` after it requests of at least that
 /// size are refused with no driver call (`system_refusing`), smaller ones still tried.
@@ -3309,7 +3339,12 @@ impl Ctx {
             return None;
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
+        let class = if super::images::making_texture() { limit::Class::Texture } else { limit::Class::Frame };
         let mut room = held + size <= SYSTEM_CAP;
+        if limit::now() != 0 && !limit::system_takes(class, held, size, free_at_start(), SYSTEM_CAP, super::exec::commit_left().map(|c| c.0)) {
+            room = false;
+            SYSTEM_FULL_MS.store(gate_clock_ms(), Relaxed);
+        }
         // (`heap_budgets`: on Linux with what other processes hold of the GTT, which the driver's
         // budget leaves out. The spare is asked of the heap itself; of `combined`'s rest only that
         // the allocation fits, which has a margin of its own: both taken off, an 8 GB card with

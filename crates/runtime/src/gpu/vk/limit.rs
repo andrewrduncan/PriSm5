@@ -78,6 +78,24 @@ fn after(limit: u64, granted: u64) -> u64 {
     if granted == 0 { limit } else { limit.min(granted.saturating_sub(KEEP)) }
 }
 
+/// How much images may take of the PC's memory for want of video memory, of which `free` bytes
+/// were free at the start (0: not known): a quarter for textures, at least 1 GiB, at most `most`;
+/// what a frame cannot do without may go on to `most`.
+fn system_cap(free: u64, most: u64, class: Class) -> u64 {
+    match class {
+        Class::Texture if free != 0 => (free / 4).max(1 << 30).min(most),
+        _ => most,
+    }
+}
+
+/// Whether `size` more bytes may go to the PC's memory for `class`, with `held` there, `free` at
+/// the start, `commit` left of Windows' commit (None: no such limit).
+pub fn system_takes(class: Class, held: u64, size: u64, free: u64, most: u64, commit: Option<u64>) -> bool {
+    // (Windows ends the game's own allocations when the commit runs out: issue #38.)
+    const COMMIT_KEEPS: u64 = 4 << 30;
+    held.saturating_add(size) <= system_cap(free, most, class) && commit.is_none_or(|c| c >= COMMIT_KEEPS.saturating_add(size))
+}
+
 /// Where the image cache's clean-up starts and where it stops, for a limit (or a budget below it)
 /// of `limit` bytes: a little under the textures' line, so that room is made before a request is
 /// refused, and 4 % (at least 512 MiB) further down, so that it does not start again at once.
@@ -379,6 +397,19 @@ mod tests {
         }
         assert_eq!(l.held(), limit - DRIVER_KEEPS);
         assert!(!l.past(Class::Frame, m(100_000), 0), "no limit");
+    }
+
+    #[test]
+    fn the_pcs_memory_has_a_limit_too() {
+        let (gb, most) = (1u64 << 30, 8u64 << 30);
+        let takes = |class, held, free, commit| system_takes(class, held, m(64), free, most, commit);
+        assert!(takes(Class::Texture, 2 * gb, 12 * gb, None));
+        assert!(!takes(Class::Texture, 3 * gb, 12 * gb, None), "a quarter of what was free");
+        assert!(takes(Class::Frame, 3 * gb, 12 * gb, None), "a render target all the same");
+        assert!(!takes(Class::Frame, 8 * gb, 12 * gb, None));
+        assert!(takes(Class::Texture, 7 * gb, 60 * gb, None) && !takes(Class::Texture, 8 * gb, 60 * gb, None));
+        assert!(!takes(Class::Frame, 0, 12 * gb, Some(4 * gb)) && takes(Class::Frame, 0, 12 * gb, Some(5 * gb)), "the commit kept for the game");
+        assert!(takes(Class::Texture, 7 * gb, 0, None), "not known: as before");
     }
 
     #[test]
