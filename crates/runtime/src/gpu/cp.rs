@@ -6662,7 +6662,15 @@ impl Cp {
         // completed. (Madden 27 zeroes a GDS counter's save slot with one at a frame's end and
         // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
         // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
-        if cfg!(target_os = "macos") && self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) && self.held.is_none() {
+        // (A held stretch does not wait: it stops before this packet. The label may be written by
+        // the CPU after the batch, which no check of the GPU's writes sees.)
+        if self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) {
+            super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
+            if self.held.is_some() {
+                let at = self.cur_packet;
+                self.held_stop("a read of a label held back", at);
+                return false;
+            }
             if let Some(e) = self.exec.as_mut() {
                 e.write_late_labels();
             }

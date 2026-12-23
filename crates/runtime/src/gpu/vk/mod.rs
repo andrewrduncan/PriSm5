@@ -139,6 +139,9 @@ pub struct Ctx {
     /// device lets a compute stage be given that size, with maximal reconvergence and subgroup
     /// arithmetic (AMD RDNA). `DS_WAVE_SG64=0`: never.
     pub wave64_compute: bool,
+    /// Compute subgroups are exactly 32 lanes (`hal::Translation::compute_subgroups32`): the
+    /// device requires that size for compute here, or has no other, with ballots and shuffles.
+    pub compute_subgroups32: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -1034,7 +1037,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, wave64_fragment, wave64_compute, sg_note) = {
+        let (subgroup_size, subgroup32, wave64_fragment, wave64_compute, compute_subgroups32, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -1073,7 +1076,13 @@ fn init_inner() -> Result<(), String> {
                 stages,
                 if wave64 { "; 64 for wave64 pixel programs reading lanes across the wave" } else { "" }
             ) + if wave64c { "; 64 for single compute waves left out of lockstep (DS_WAVE_SG64=0: never)" } else { "" };
-            (p11.subgroup_size, stages, wave64, wave64c, note)
+            // (Exactly 32 for compute: required so, or the only size there is.)
+            let only32 = p11.subgroup_size == 32 && (f13s.subgroup_size_control == 0 || (p13.min_subgroup_size == 32 && p13.max_subgroup_size == 32));
+            let ballots = p11.subgroup_supported_operations.contains(vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE)
+                && p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
+            let sg32c = ballots && (stages.contains(vk::ShaderStageFlags::COMPUTE) || only32);
+            let note = note + if sg32c && !wave64c { "; wave64 compute needing whole masks as pairs of 32-lane subgroups" } else { "" };
+            (p11.subgroup_size, stages, wave64, wave64c, sg32c, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -1697,6 +1706,7 @@ fn init_inner() -> Result<(), String> {
             subgroup32,
             wave64_fragment,
             wave64_compute,
+            compute_subgroups32,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {
@@ -2778,6 +2788,11 @@ pub fn subgroup_partitioned() -> bool {
 /// (`Ctx::wave64_compute`).
 pub fn wave64_compute() -> bool {
     try_ctx().is_some_and(|c| c.wave64_compute)
+}
+
+/// Whether compute subgroups are exactly 32 lanes (`Ctx::compute_subgroups32`).
+pub fn compute_subgroups32() -> bool {
+    try_ctx().is_some_and(|c| c.compute_subgroups32)
 }
 
 /// RADV's experimental extension that gives shaders the hardware's ray-node test
