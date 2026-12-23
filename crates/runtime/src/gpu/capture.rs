@@ -601,7 +601,7 @@ fn vs_dump_env() -> Option<(u32, u32, u32)> {
     *V.get_or_init(|| {
         let s = std::env::var("DS_VS_DUMP").ok()?;
         let mut it = s.split(':');
-        // (`any`, positions only: every vertex, by its index's low bits.)
+        // (`any`: every vertex, by its index's low bits.)
         let first = it.next().map(str::trim).and_then(|x| if x == "any" { Some(u32::MAX) } else { x.parse().ok() })?;
         let inst = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
         let count = it.next().and_then(|x| x.trim().parse::<u32>().ok()).unwrap_or(1);
@@ -662,7 +662,7 @@ fn vs_dump_report(cp: &Cp, event: u64) -> Option<String> {
             continue;
         }
         n += 1;
-        let (inst, vtx) = (inst0 as usize + slot / per, first as usize + slot % per);
+        let (inst, vtx) = (inst0 as usize + slot / per, if first == u32::MAX { 0 } else { first as usize } + slot % per);
         if at_export {
             let pos: Vec<String> = (0..4).map(|k| format!("{}", f32::from_bits(r[exp.exp_src(k) as usize]))).collect();
             let _ = writeln!(out, "{inst} {vtx} {}", pos.join(" "));

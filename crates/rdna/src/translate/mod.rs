@@ -391,8 +391,8 @@ pub struct Spec {
     /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
     /// [`DUMP_POS`] in n, at a position export: only the exported position,
     /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384); there a first index of `u32::MAX` takes any vertex, its slot
-    /// the index's low bits.
+    /// instances, up to 16384). A first index of `u32::MAX` takes any vertex, its slot the
+    /// index's low bits.
     pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
@@ -9072,9 +9072,14 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
         (Some(buf), _, _, Some((vi, ii))) => {
             let count = g[2].clamp(1, DUMP_DWORDS / DUMP_STRIDE);
             let per = DUMP_DWORDS / DUMP_STRIDE / count;
-            let first = tr.u(g[0]);
-            let v = e(tr.b.i_sub(u, None, vi, first))?;
             let pn = tr.u(per);
+            let v = if g[0] == u32::MAX {
+                let low = tr.u((per + 1).next_power_of_two() / 2 - 1);
+                e(tr.b.bitwise_and(u, None, vi, low))?
+            } else {
+                let first = tr.u(g[0]);
+                e(tr.b.i_sub(u, None, vi, first))?
+            };
             let inside = e(tr.b.u_less_than(bt, None, v, pn))?;
             let inst = tr.u(g[1]);
             let k = e(tr.b.i_sub(u, None, ii, inst))?;
