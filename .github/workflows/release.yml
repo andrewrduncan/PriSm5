@@ -156,6 +156,9 @@ jobs:
           name: windows
           path: dist/PriSm5-*.zip
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
 
   linux:
     needs: prepare
@@ -186,6 +189,9 @@ jobs:
           name: linux
           path: dist/PriSm5-*-linux-x86_64.tar.gz
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
 
   macos:
     # Self-hosted: never for pull requests (no such trigger above; checked again here), only in
@@ -235,6 +241,9 @@ jobs:
           name: macos
           path: dist/PriSm5-*-macos.dmg
           if-no-files-found: error
+          # (Only the publish job and a person debugging a failed run use them; the
+          # releases keep what players download.)
+          retention-days: 3
       - name: Clean up the build output
         if: always()
         run: rm -rf target-package dist
