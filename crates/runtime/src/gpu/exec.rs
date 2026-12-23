@@ -18710,6 +18710,7 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        self.raises = 0;
         self.late_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
@@ -22336,11 +22337,7 @@ impl Exec {
     /// each followed by a label the GPU writes, and the card stood idle at each (~58 us, 8 ms a
     /// frame) until the completion thread had raised the one before.
     pub fn raise_after_gpu(&mut self, f: Action) -> Option<u64> {
-        self.write_late_labels();
-        self.raises = 1;
-        let seq = self.after_gpu(f, None, false);
-        self.raises = 0;
-        seq
+        self.act_after_gpu(f, None, false, true)
     }
 
     /// Performs `f` after this queue's GPU work recorded so far and its
@@ -22350,6 +22347,11 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        self.act_after_gpu(f, write, ordered, false)
+    }
+
+    /// `after_gpu`; `raise`: `f` only raises an interrupt (`raise_after_gpu`).
+    fn act_after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool, raise: bool) -> Option<u64> {
         self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
@@ -22374,6 +22376,7 @@ impl Exec {
         }
         if self.recording {
             self.actions.push(f);
+            self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
@@ -22394,7 +22397,7 @@ impl Exec {
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            if writes_from_cpu(1, std::mem::take(&mut self.raises), false, raise_order()) {
+            if writes_from_cpu(1, raise as usize, false, raise_order()) {
                 self.cpu_action_seq = seq;
             }
             if let Some(w) = write {
