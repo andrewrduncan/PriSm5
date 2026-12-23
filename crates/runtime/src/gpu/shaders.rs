@@ -4487,7 +4487,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// The pixel stage's registers its specialization depends on (`ps_spec`), in
 /// a fixed order (R2's template key): SPI_PS_IN_CONTROL, its inputs'
 /// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO formats,
-/// number types and component swaps, SPI_PS_INPUT_ADDR and `early_ok`'s depth and stencil state.
+/// number types and component swaps, SPI_PS_INPUT_ADDR, `early_ok`'s depth and stencil state
+/// and whether target 0's blend reads source 1.
 const PS_KEY_MAX: usize = 52;
 
 fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
@@ -4513,7 +4514,48 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
         k[n] = cp.ctx(a);
         n += 1;
     }
+    // Whether target 0's blend reads source 1 (`ps_spec`'s MRT1 export, `dual_source_on`): a
+    // program first drawn with a plain blend otherwise served a source-1 draw its plain
+    // template, MRT1 at location 1 (R3, 2026-12-23). The one bit, not the register, so blend
+    // states that leave source 1 alone share a template.
+    k[n] = source1_key(cp.ctx(CB_BLEND0_CONTROL), dual_source_on());
+    n += 1;
     n
+}
+
+/// `ps_key`'s word for target 0's blend: 1 where it reads source 1 and that is translated.
+fn source1_key(cb_blend0_control: u32, on: bool) -> u32 {
+    (on && MrtSpec::blend_reads_source1(cb_blend0_control)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn a_source1_blend_keys_the_pixel_template_apart() {
+    struct Regs(u32);
+    impl RegRead for Regs {
+        fn sh(&self, _: u32) -> u32 {
+            0
+        }
+        fn ctx(&self, a: u32) -> u32 {
+            if a == CB_BLEND0_CONTROL { self.0 } else { 0 }
+        }
+    }
+    // Blending on (bit 30), DST SRC1_ALPHA (17 at [12:8]), as a title's haze; and a plain
+    // SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend (4, 5), and the same with blending off.
+    let (source1, plain, off) = (1 << 30 | 17 << 8 | 1, 1 << 30 | 5 << 8 | 4, 17 << 8 | 1);
+    let key = |b: u32| {
+        let mut k = [0u32; PS_KEY_MAX];
+        let n = ps_key(&Regs(b), &mut k);
+        k[..n].to_vec()
+    };
+    assert_eq!(source1_key(source1, true), 1);
+    assert_eq!(source1_key(source1, false), 0, "untranslated: no reason to part");
+    assert_eq!(source1_key(plain, true), 0);
+    assert_eq!(source1_key(off, true), 0);
+    if dual_source_on() {
+        assert_ne!(key(source1), key(plain));
+    }
+    assert_eq!(key(plain), key(off), "blend states without source 1 share a template");
 }
 
 /// R2: a pixel stage's program and specialization template (`ps_spec`, its
