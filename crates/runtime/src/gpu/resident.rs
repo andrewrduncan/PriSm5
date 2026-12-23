@@ -3090,7 +3090,7 @@ pub fn maybe_unback() {
                 // them a sweep; the other PC's 12 GB card ran 2 GB over its budget with the mirror
                 // at 3.2 GB, 454 MiB of it cold, 2026-11-21. In time, not flips: 300 flips were
                 // 2.5 s at the tour's 120 a second or uncapped, the review of 2026-11-21 night.)
-                let pressure = super::images::under_pressure();
+                let pressure = short_of_room();
                 std::thread::sleep(std::time::Duration::from_millis(if pressure { PRESSURE_EVERY_MS } else { UNBACK_EVERY_MS }));
                 let (f, at) = (super::FRAMES.load(Ordering::Relaxed), std::time::Instant::now());
                 let dt = at.duration_since(last_at).as_secs_f64();
@@ -3114,14 +3114,14 @@ pub fn maybe_unback() {
                 let Some(factor) = factor else { continue };
                 let cold = cold.saturating_mul(factor);
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
-                let (flips, words) = if super::images::under_pressure() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
+                let (flips, words) = if short_of_room() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
                 let max_unbind = if cfg!(windows) { WINDOWS_UNBIND_WORDS } else { usize::MAX };
                 let mut started = words;
                 let sweep = std::time::Instant::now();
                 loop {
                     match unback_cold(flips, started, max_unbind) {
                         Ok(true) => {
-                            let pressure = super::images::under_pressure();
+                            let pressure = short_of_room();
                             if sweep.elapsed().as_millis() >= SWEEP_MS || factor_now(spare_memory(), pressure).is_none() {
                                 break;
                             }
@@ -3141,6 +3141,16 @@ pub fn maybe_unback() {
             crate::warn!("resident: no thread for the mirror's cold pages: {e}");
         }
     });
+}
+
+/// Whether the mirror gives its cold pages back sooner: video memory under pressure, or a block
+/// refused for this process's budget moments ago, which is no pressure on the images.
+fn short_of_room() -> bool {
+    #[cfg(gpu_vulkan)]
+    if super::vk::mirror_short() {
+        return true;
+    }
+    super::images::under_pressure()
 }
 
 /// Gives back the mirror's words of 64 pages that no placement covered in

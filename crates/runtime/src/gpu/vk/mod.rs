@@ -1921,41 +1921,39 @@ impl Ctx {
         ty < props.memory_type_count && Some(props.memory_types[ty as usize].heap_index) == main
     }
 
-    /// Whether an allocation of `size` bytes in memory type `ty` is refused before any driver
-    /// call: inside the refusal window (`gate_refuses`) or as on a card with less room
-    /// (`sim_alloc_fails`, noted as a failure). Other heaps' types are never refused here.
     /// Whether `size` more bytes of video memory would take this process past its budget
     /// (VK_EXT_memory_budget; counted). The mirror's blocks and the image slabs, which have a
     /// fallback (the guest memory's import, system memory), take that as a refusal instead of
     /// overcommitting the card: a driver lets an allocation past the budget succeed and pages the
     /// card's memory out meanwhile. Issue #27's 6 GB card used 6,924 MiB of its 5,994 MiB heap
-    /// (budget 5,226): its imports failed, then its device. A refusal here starts the refusal
-    /// window as a failed allocation does (`note_alloc_fail`).
+    /// (budget 5,226): its imports failed, then its device. A refusal here counts as pressure and
+    /// opens the budget's refusal window (`gate_refuses`).
+    #[track_caller]
     pub fn past_budget(&self, ty: u32, size: u64) -> bool {
-        if !self.in_main_heap(ty) {
-            return false;
-        }
-        // (The budget asked of the driver at most every 20 ms: under pressure every placement
-        // over pages not yet backed asks, 294,202 refusals in a 6 GB room's walk.)
-        static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static KNOWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-        use std::sync::atomic::Ordering::Relaxed;
-        let now = gate_clock_ms();
-        let (used, budget) = if now < AT.load(Relaxed) + 20 {
-            (KNOWN[0].load(Relaxed), KNOWN[1].load(Relaxed))
-        } else {
-            let Some((u, b)) = self.device_budget() else { return false };
-            KNOWN[0].store(u, Relaxed);
-            KNOWN[1].store(b, Relaxed);
-            AT.store(now, Relaxed);
-            (u, b)
-        };
-        let past = budget > 0 && used.saturating_add(size) > budget;
+        let past = self.in_main_heap(ty) && self.over_budget(size);
         if past {
-            PAST_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.open_gate(ty, size);
+            note_budget_refusal(std::panic::Location::caller());
+            BUDGET_GATE.open(size);
+            super::images::note_pressure();
         }
         past
+    }
+
+    /// Whether `size` more bytes of video memory would pass this process's budget, by its reading
+    /// (asked of the driver at most every `BUDGET_READ_MS`: under pressure every placement over
+    /// pages not yet backed asks, 294,202 refusals in a 6 GB room's walk) and what was allocated
+    /// since.
+    fn over_budget(&self, size: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = gate_clock_ms();
+        if now >= BUDGET_READ_AT.load(Relaxed) + BUDGET_READ_MS {
+            let Some((used, budget)) = self.device_budget() else { return false };
+            BUDGET_READ[0].store(used, Relaxed);
+            BUDGET_READ[1].store(budget, Relaxed);
+            BUDGET_SINCE.store(0, Relaxed);
+            BUDGET_READ_AT.store(now, Relaxed);
+        }
+        over([BUDGET_READ[0].load(Relaxed), BUDGET_READ[1].load(Relaxed), BUDGET_SINCE.load(Relaxed)], size)
     }
 
     /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
@@ -1964,33 +1962,46 @@ impl Ctx {
     /// owner's refusal for the budget alone does not refuse it, only the driver's (or
     /// `DS_SIM_VRAM_MIB`'s) own failure. GTA VI on a 16 GB card, 2026-12-19: 210 placements read
     /// as zeros at 14,615 of a budget of 14,624 MiB, the floor's 976 MiB beside it free.
+    /// Refused for the budget it stops nobody else and is no pressure on the images: the mirror
+    /// gives its own cold pages back sooner (`mirror_short`). Until 2026-12-23 each such refusal,
+    /// 18,266 in one race on a 16 GB card, and each block granted from the floor too, shut out
+    /// images that had room, and pressure never ended.
+    #[track_caller]
     pub fn mirror_refused(&self, ty: u32, size: u64) -> Option<&'static str> {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.in_main_heap(ty) {
             return None;
         }
-        let failed = GATE_FAILED_MS.load(Relaxed);
-        if failed != 0 && gate_clock_ms() < failed + GATE_MS && gate_refuses(size) {
+        if FAILURE_GATE.refuses(size) {
+            GATE_STATS[0].fetch_add(1, Relaxed);
             return Some("refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB");
         }
         if self.sim_alloc_fails(ty, size) {
             self.note_alloc_fail(ty, size);
             return Some("refused: DS_SIM_VRAM_MIB");
         }
-        if !self.past_budget(ty, size) {
+        if !self.over_budget(size) {
             return None;
         }
-        // (The heaps read anew: blocks granted since `past_budget`'s last reading, 20 ms at most,
-        // would not count, and a burst of them pass the heap itself.)
-        self.device_budget();
-        let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
-        if floor_holds(du, db, free, margin, size) {
-            MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
-            return None;
+        // (The heaps read anew: blocks granted since the last reading would not count, and a burst
+        // of them pass the heap itself. Without a margin there is no floor to ask for.)
+        if COMBINED[5].load(Relaxed) != 0 {
+            self.device_budget();
+            let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+            if floor_holds(du, db, free, margin, size) {
+                MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
+                return None;
+            }
         }
+        note_budget_refusal(std::panic::Location::caller());
+        MIRROR_SHORT_MS.store(gate_clock_ms(), Relaxed);
         Some("refused: past this process's video memory budget and its floor")
     }
 
+    /// Whether an allocation of `size` bytes in memory type `ty` is refused before any driver
+    /// call: inside a refusal window (`gate_refuses`) or as on a card with less room
+    /// (`sim_alloc_fails`, noted as a failure). Other heaps' types are never refused here.
+    #[track_caller]
     pub fn refuse_alloc(&self, ty: u32, size: u64) -> bool {
         if !self.in_main_heap(ty) {
             return false;
@@ -2008,29 +2019,19 @@ impl Ctx {
     /// A failed allocation of `size` bytes in memory type `ty`: in the largest device-local heap
     /// the refusal window begins (inside one, it takes the smaller size) and video memory counts
     /// as under pressure (`images::note_pressure`).
+    #[track_caller]
     pub fn note_alloc_fail(&self, ty: u32, size: u64) {
-        if self.in_main_heap(ty) {
-            GATE_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
-        }
-        self.open_gate(ty, size);
+        self.note_alloc_fail_at(std::panic::Location::caller(), ty, size);
     }
 
-    /// The refusal window opened, and pressure noted: for a failure (`note_alloc_fail`) or a
-    /// request past this process's budget (`past_budget`).
-    fn open_gate(&self, ty: u32, size: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
+    /// `note_alloc_fail` for the caller at `at`.
+    fn note_alloc_fail_at(&self, at: &'static std::panic::Location<'static>, ty: u32, size: u64) {
         if !self.in_main_heap(ty) {
             return;
         }
-        let now = gate_clock_ms();
-        let at = GATE_AT_MS.load(Relaxed);
-        if at == 0 || now >= at + GATE_MS {
-            GATE_SIZE.store(size, Relaxed);
-            GATE_AT_MS.store(now, Relaxed);
-        } else {
-            GATE_SIZE.fetch_min(size, Relaxed);
-        }
-        GATE_STATS[1].fetch_add(1, Relaxed);
+        FAILURE_GATE.open(size);
+        GATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_refused_by(at, 0);
         super::images::note_pressure();
     }
 
@@ -2101,6 +2102,9 @@ pub fn track_mem(mem: vk::DeviceMemory, name: Option<&'static str>, at: &'static
         Some(n) => (n, 0),
         None => (at.file(), at.line()),
     };
+    if local {
+        BUDGET_SINCE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    }
     TRACKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(vk::Handle::as_raw(mem), (tag, line, size, local));
     if mem_times() && size >= 1 << 20 {
         crate::info!("memtime: made {} KiB, {} for {tag}:{line}", size >> 10, if local { "card" } else { "host" });
@@ -2566,7 +2570,8 @@ pub fn sim_host_count_only() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SIM_HOST_COUNT").ok().as_deref() == Some("1"))
 }
 
-/// The mirror's blocks and image slabs refused for passing this process's budget (`past_budget`).
+/// Requests refused for passing this process's budget: the images' (`past_budget`) and the
+/// mirror's blocks (`mirror_refused`).
 pub static PAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Device-local allocations failed by `DS_SIM_VRAM_MIB`.
@@ -2583,30 +2588,149 @@ pub const SIM_OOM: vk::Result = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
 /// each a driver call, where a real failing vkAllocateMemory takes milliseconds while the system
 /// pages; that session ran at 4 frames a second until its device was lost.
 const GATE_MS: u64 = 250;
-/// When the window began (`gate_clock_ms` + 1; 0: never) and the smallest size failed in it.
-static GATE_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// When an allocation last failed itself (not refused for the budget; `Ctx::mirror_refused`).
-static GATE_FAILED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A refusal window: when it began (`gate_clock_ms`; 0: never) and the smallest size refused in it.
+struct Gate {
+    at: std::sync::atomic::AtomicU64,
+    size: std::sync::atomic::AtomicU64,
+}
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate { at: std::sync::atomic::AtomicU64::new(0), size: std::sync::atomic::AtomicU64::new(u64::MAX) }
+    }
+
+    fn open(&self, size: u64) {
+        self.open_at(gate_clock_ms(), size);
+    }
+
+    fn open_at(&self, now: u64, size: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.at.load(Relaxed);
+        if at == 0 || now >= at + GATE_MS {
+            self.size.store(size, Relaxed);
+            self.at.store(now, Relaxed);
+        } else {
+            self.size.fetch_min(size, Relaxed);
+        }
+    }
+
+    fn refuses(&self, size: u64) -> bool {
+        self.refuses_at(gate_clock_ms(), size)
+    }
+
+    fn refuses_at(&self, now: u64, size: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.at.load(Relaxed);
+        at != 0 && now < at + GATE_MS && size >= self.size.load(Relaxed)
+    }
+}
+
+/// The window after a failure, the driver's or `DS_SIM_VRAM_MIB`'s: refuses every such request.
+static FAILURE_GATE: Gate = Gate::new();
+/// The window after an image was refused for this process's budget (`Ctx::past_budget`): refuses
+/// what would pass the budget itself, never what fits.
+static BUDGET_GATE: Gate = Gate::new();
+
+/// How often the driver is asked for the budget (`Ctx::over_budget`), ms.
+const BUDGET_READ_MS: u64 = 20;
+/// Its last reading: when (`gate_clock_ms`), [used, budget], and video memory allocated since.
+static BUDGET_READ_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUDGET_READ: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static BUDGET_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `size` bytes pass the budget of a reading `[used, budget, allocated since]` (a budget
+/// of 0: none known, nothing passes it).
+fn over([used, budget, since]: [u64; 3], size: u64) -> bool {
+    budget > 0 && used.saturating_add(since).saturating_add(size) > budget
+}
+
+/// When a mirror block was last refused for the budget (`gate_clock_ms`; 0: never).
+static MIRROR_SHORT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the mirror gives its cold pages back sooner after that, as pressure holds.
+const MIRROR_SHORT_HOLD_MS: u64 = 10_000;
+
+/// Whether the mirror was refused a block for the budget in the last `MIRROR_SHORT_HOLD_MS`.
+pub fn mirror_short() -> bool {
+    let at = MIRROR_SHORT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && gate_clock_ms() < at + MIRROR_SHORT_HOLD_MS
+}
+
 /// The mirror's blocks granted out of video memory's floor (`Ctx::mirror_refused`).
 static MIRROR_IN_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static GATE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-/// [requests the window refused, failures noted (the driver's or `DS_SIM_VRAM_MIB`'s)].
+/// [requests the windows refused, failures noted (the driver's or `DS_SIM_VRAM_MIB`'s)].
 pub static GATE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Per place that asked for video memory: [failures, refusals for the budget].
+static REFUSED_BY: parking_lot::Mutex<std::collections::BTreeMap<(&'static str, u32), [u64; 2]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_refused_by(at: &'static std::panic::Location<'static>, kind: usize) {
+    REFUSED_BY.lock().entry((at.file(), at.line())).or_default()[kind] += 1;
+}
+
+fn note_budget_refusal(at: &'static std::panic::Location<'static>) {
+    PAST_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_refused_by(at, 1);
+}
+
+/// The three places refused most, for the status line.
+fn refused_by_line(by: &std::collections::BTreeMap<(&'static str, u32), [u64; 2]>) -> String {
+    let mut v: Vec<_> = by.iter().collect();
+    v.sort_by_key(|(_, n)| std::cmp::Reverse(n[0] + n[1]));
+    v.iter().take(3).map(|((f, l), n)| format!("{}:{l} {} failed, {} for the budget", f.rsplit(['/', '\\']).next().unwrap_or(f), n[0], n[1])).collect::<Vec<_>>().join("; ")
+}
 
 fn gate_clock_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// Whether the refusal window refuses a video-memory request of `size` bytes now (counted).
+/// Whether a refusal window refuses a video-memory request of `size` bytes now (counted): the one
+/// after a failure, or the budget's for a request that would pass the budget too.
 pub fn gate_refuses(size: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let at = GATE_AT_MS.load(Relaxed);
-    if at == 0 || size < GATE_SIZE.load(Relaxed) || gate_clock_ms() >= at + GATE_MS {
-        return false;
+    let refused = FAILURE_GATE.refuses(size) || (BUDGET_GATE.refuses(size) && CTX.get().is_some_and(|c| c.over_budget(size)));
+    if refused {
+        GATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    GATE_STATS[0].fetch_add(1, Relaxed);
-    true
+    refused
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// A request that fits is not refused for one that did not: a 64 MiB block past the budget
+    /// (18,266 of them in one race on a 16 GB card, 2026-12-23) left 4K images of 32 MiB without
+    /// video memory that was free.
+    #[test]
+    fn what_fits_the_budget_is_not_over_it() {
+        let m = |v: u64| v << 20;
+        let reading = [m(14_030), m(14_082), 0];
+        assert!(over(reading, m(64)));
+        assert!(!over(reading, m(32)));
+        assert!(over([m(14_030), m(14_082), m(32)], m(32)), "what was allocated since the reading counts");
+        assert!(!over([m(14_030), 0, 0], m(64)), "no budget known");
+    }
+
+    #[test]
+    fn a_window_refuses_its_least_size_and_up_until_it_ends() {
+        let g = Gate::new();
+        assert!(!g.refuses_at(1, u64::MAX), "never opened");
+        g.open_at(1000, 64);
+        assert!(g.refuses_at(1000, 64) && g.refuses_at(1000 + GATE_MS - 1, 65));
+        assert!(!g.refuses_at(1000, 63));
+        g.open_at(1100, 32);
+        assert!(g.refuses_at(1100, 32), "a smaller failure inside it");
+        assert!(!g.refuses_at(1000 + GATE_MS, 64), "over: it is not drawn out");
+        g.open_at(1000 + GATE_MS, 128);
+        assert!(!g.refuses_at(1000 + GATE_MS, 64), "a new one takes its own size");
+    }
+
+    #[test]
+    fn the_places_refused_most_are_named() {
+        let by = std::collections::BTreeMap::from([(("a/b/slab.rs", 1), [1, 0]), (("a\\resident.rs", 2), [0, 9]), (("x.rs", 3), [3, 1]), (("y.rs", 4), [0, 0])]);
+        assert_eq!(refused_by_line(&by), "resident.rs:2 0 failed, 9 for the budget; x.rs:3 3 failed, 1 for the budget; slab.rs:1 1 failed, 0 for the budget");
+    }
 }
 
 /// The status line of failed and refused video-memory requests ("" with none).
@@ -2614,7 +2738,8 @@ pub fn gate_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let (refused, failed) = (GATE_STATS[0].load(Relaxed), GATE_STATS[1].load(Relaxed));
     let host = SIM_HOST_FAILS.load(Relaxed);
-    if failed == 0 && host == 0 {
+    let past = PAST_BUDGET.load(Relaxed);
+    if failed == 0 && host == 0 && past == 0 {
         return String::new();
     }
     let host = match host {
@@ -2622,7 +2747,7 @@ pub fn gate_line() -> String {
         n if sim_host_count_only() => format!("; imports and fallback allocations that would have failed under DS_SIM_HOST_MIB {n} (counted only; by at most {} MiB)", SIM_HOST_OVER_MAX.load(Relaxed) >> 20),
         n => format!("; imports and fallback allocations failed by DS_SIM_HOST_MIB {n} (by at most {} MiB)", SIM_HOST_OVER_MAX.load(Relaxed) >> 20),
     };
-    format!("    video-memory allocations failed {failed} times ({} of them by DS_SIM_VRAM_MIB); {refused} requests refused with no driver call in the {GATE_MS} ms after a failure{host}\n", SIM_VRAM_FAILS.load(Relaxed))
+    format!("    video-memory allocations failed {failed} times ({} of them by DS_SIM_VRAM_MIB), refused for this process's budget {past} times (no driver call); {refused} more requests refused in the {GATE_MS} ms after either; most: {}{host}\n", SIM_VRAM_FAILS.load(Relaxed), refused_by_line(&REFUSED_BY.lock()))
 }
 
 pub fn vram_cap() -> u64 {
@@ -3175,8 +3300,9 @@ impl Ctx {
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         let t0 = std::time::Instant::now();
+        let at = std::panic::Location::caller();
         let r = unsafe { timed_alloc(&self.device, &ai) }.map_err(|e| {
-            self.note_alloc_fail(ty, req.size);
+            self.note_alloc_fail_at(at, ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
         note_alloc("memory", req.size, t0);
@@ -3200,8 +3326,9 @@ impl Ctx {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
         let t0 = std::time::Instant::now();
+        let at = std::panic::Location::caller();
         let r = unsafe { timed_alloc(&self.device, &ai) }.map_err(|e| {
-            self.note_alloc_fail(ty, req.size);
+            self.note_alloc_fail_at(at, ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
         note_alloc("buffer memory", req.size, t0);
