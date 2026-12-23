@@ -107,10 +107,41 @@ pub fn set_valid(cmd: vk::CommandBuffer) {
 /// `cmd`'s bases are no longer valid (another layout's push, a new begin, a step recorded by
 /// another function table).
 pub fn forget(cmd: vk::CommandBuffer) {
-    if ACTIVE.load(Ordering::Relaxed) {
-        let raw = cmd.as_raw();
-        let _ = slot(raw).compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed);
+    forget_by(cmd, EXTERNAL);
+}
+
+/// Forgets that dropped valid bases, by cause [another layout's push, a begin, an external step].
+pub static FORGOT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const PUSH: usize = 0;
+const BEGIN: usize = 1;
+const EXTERNAL: usize = 2;
+
+/// Pushes through another layout that dropped valid bases, by (graphics or compute stages, size in
+/// words): which of our kernels pushes between translated draws.
+pub static FOREIGN: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+
+fn forget_by(cmd: vk::CommandBuffer, cause: usize) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return false;
     }
+    let raw = cmd.as_raw();
+    let dropped = slot(raw).compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+    if dropped {
+        FORGOT[cause].fetch_add(1, Ordering::Relaxed);
+    }
+    dropped
+}
+
+/// The status line's words for what dropped the bases (empty before any).
+pub fn forgot_line() -> String {
+    let n = |i: usize| FORGOT[i].load(Ordering::Relaxed);
+    if n(PUSH) + n(BEGIN) + n(EXTERNAL) == 0 {
+        return String::new();
+    }
+    let mut top: Vec<(u64, usize)> = FOREIGN.iter().enumerate().map(|(k, c)| (c.load(Ordering::Relaxed), k)).filter(|c| c.0 > 0).collect();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = top.iter().take(4).map(|&(c, k)| format!("{} {} bytes {c}", if k >= 64 { "compute" } else { "graphics" }, 4 * (k % 64))).collect();
+    format!("start values dropped by: another layout's push {}, a begin {}, an external step {} (pushes: {})", n(PUSH), n(BEGIN), n(EXTERNAL), top.join(", "))
 }
 
 /// Runs a translated push (`f`): it leaves the bases as they are.
@@ -122,14 +153,15 @@ pub fn ours<R>(f: impl FnOnce() -> R) -> R {
 }
 
 unsafe extern "system" fn push_constants(cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, size: u32, p: *const std::ffi::c_void) {
-    if !OURS.with(|o| o.get()) {
-        forget(cb);
+    if !OURS.with(|o| o.get()) && forget_by(cb, PUSH) {
+        let compute = stages == vk::ShaderStageFlags::COMPUTE;
+        FOREIGN[usize::from(compute) * 64 + (size as usize / 4).min(63)].fetch_add(1, Ordering::Relaxed);
     }
     unsafe { (NEXT_PUSH.get().expect("installed"))(cb, layout, stages, off, size, p) }
 }
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
-    forget(cb);
+    forget_by(cb, BEGIN);
     unsafe { (NEXT_BEGIN.get().expect("installed"))(cb, info) }
 }
 

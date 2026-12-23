@@ -4578,6 +4578,13 @@ pub fn status_ex(with_stacks: bool) -> String {
             #[cfg(not(gpu_vulkan))]
             let r = 0;
             s.push_str(&format!("    start values: pushed {b} times with the bases, {h} times heads alone; {r} times again at replay (list starts, cuts, external steps)\n"));
+            #[cfg(gpu_vulkan)]
+            {
+                let f = vk::pushkeep::forgot_line();
+                if !f.is_empty() {
+                    s.push_str(&format!("    {f}\n"));
+                }
+            }
         }
         let sr = rdna::translate::scalar_reads_line();
         if !sr.is_empty() {
