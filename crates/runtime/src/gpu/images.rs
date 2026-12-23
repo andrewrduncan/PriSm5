@@ -2235,6 +2235,13 @@ pub fn has_stencil(f: hal::Format) -> bool {
 /// [17:4] min and [31:18] max Z) holds no stencil state, so its clears leave stencil as it is
 /// (Astro Bot fills 0xfffffff0: depth cleared, the range at its top); with stencil, a word of 0
 /// is both cleared. Any other ZMASK is data in the depth itself (all ones: expanded).
+/// Whether a word over a depth image's HTILE is one a fill leaves there: ZMASK 0 (cleared) or
+/// all ones (expanded). Other ZMASKs are compressed planes only the hardware writes, tile by tile;
+/// a fill or a block of equal words holding one is another resource's data over the old HTILE.
+pub fn htile_code(v: u32) -> bool {
+    matches!(v & 0xF, 0 | 0xF)
+}
+
 pub fn htile_clears(v: u32, z_only: bool) -> (bool, bool) {
     let depth = v & 0xF == 0;
     (depth, !z_only && v == 0)
@@ -17495,6 +17502,17 @@ fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bo
 #[cfg(test)]
 mod htile_tests {
     use super::htile_clears;
+    #[test]
+    fn a_word_neither_cleared_nor_expanded_is_no_htile_code() {
+        // Words of a title's buffer over an old HTILE (flips of white figures, 2026-12-23).
+        for v in [0x1581u32, 0x15e3, 0x7, 0xe] {
+            assert!(!htile_code(v), "{v:#x}");
+        }
+        for v in [0u32, 0xfffffff0, 0xffffffff, 0x3fff_c00f] {
+            assert!(htile_code(v), "{v:#x}");
+        }
+    }
+
     #[test]
     fn htile_clear_words_by_layout() {
         // Z-only: ZMASK 0 with the range at its top (a clear to 1.0), stencil untouched.

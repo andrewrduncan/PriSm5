@@ -21838,9 +21838,12 @@ impl Exec {
             }
         }
         for (c, run) in runs {
-            // (A fill of other data over a colour image's old metadata, its memory another's now,
-            // is no clear code, as in a block read below: Madden 27 fills a depth plane with 1.0.)
-            let other = |v: u32| !super::images::is_depth(c.key.format) && super::images::uniform_word(&[v]).is_none();
+            // (A fill of other data over an image's old metadata, its memory another's now, is no
+            // clear code, as in a block read below: a title fills a depth plane with 1.0 over old
+            // colour metadata, or writes a buffer's words over an old HTILE. The clear it replaced
+            // stands, if there was one.)
+            let depth = super::images::is_depth(c.key.format);
+            let other = |v: u32| if depth { !super::images::htile_code(v) } else { super::images::uniform_word(&[v]).is_none() };
             let v = match c.known {
                 Some(v) if other(v) => match c.kept {
                     Some(before) => before,
@@ -21895,7 +21898,7 @@ impl Exec {
                     // leaves it standing, a later clear of one code replaces it.)
                     let before = c.kept;
                     let read = &words[..n as usize / 4];
-                    let one = if super::images::is_depth(c.key.format) { super::images::uniform_htile(read) } else { super::images::uniform_word(read) };
+                    let one = if depth { super::images::uniform_htile(read).filter(|&v| super::images::htile_code(v)) } else { super::images::uniform_word(read) };
                     if let Some(first) = one {
                         first
                     } else if let Some(v) = before {
