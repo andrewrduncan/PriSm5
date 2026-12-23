@@ -96,9 +96,12 @@ pub(super) enum ClearSeen {
 static CLEARS_SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const CLEAR_NAMES: [&str; 6] = ["whole, in order", "in a chunk or held", "some layers", "by a draw, whole", "by a draw, a part", "decided on the GPU"];
 
+/// Draws of an open pair that test neither depth nor stencil (`tests_nothing`): counted as they are.
+static UNTESTED: AtomicU64 = AtomicU64::new(0);
+
 /// `Doubt::Depth` by what it was.
 static DEPTH_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-const DEPTH_NAMES: [&str; 7] = ["none bound", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible"];
+const DEPTH_NAMES: [&str; 7] = ["tested by the title, none bound here", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible"];
 
 /// A clear of the depth target at `base` was recorded.
 pub(super) fn clear_seen(kind: ClearSeen, base: u64) {
@@ -472,13 +475,22 @@ impl Exec {
     }
 
     /// Why the depth test of a draw in the current rendering instance may not pass the samples the
-    /// title's would. None: it is the whole of its depth target, with its sample count, nothing (a
+    /// title's would. None: the draw tests nothing, or it is the whole of its depth target, with its sample count, nothing (a
     /// clear, a reload, a copy from a view) is still to be done to it, and no draw is missing in it.
     pub(super) fn occlusion_depth_doubt(&self, cp: &crate::gpu::cp::Cp) -> Option<Doubt> {
         let depth = |why: usize| {
             DEPTH_WHY[why].fetch_add(1, Ordering::Relaxed);
             Some(Doubt::Depth)
         };
+        // (PA_SC_AA_CONFIG: more than one sample is rendered as one.)
+        if draw::ctx_reg(cp, 0x28BE0) & 7 != 0 {
+            return depth(3);
+        }
+        // DB_DEPTH_CONTROL, DB_RENDER_CONTROL, DB_Z_INFO, DB_STENCIL_INFO.
+        if tests_nothing(draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000), draw::ctx_reg(cp, 0x28040), draw::ctx_reg(cp, 0x28044)) {
+            UNTESTED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return depth(0) };
         let surface = draw::depth_surface(cp);
         if surface.as_ref().is_some_and(|s| LEFT_OUT.lock().as_ref().is_some_and(|l| l.0.contains_key(&s.base))) {
@@ -487,10 +499,6 @@ impl Exec {
         let Some(s) = surface else { return depth(1) };
         if (s.width, s.height) != (t.width, t.height) {
             return depth(2);
-        }
-        // (PA_SC_AA_CONFIG: more than one sample is rendered as one.)
-        if draw::ctx_reg(cp, 0x28BE0) & 7 != 0 {
-            return depth(3);
         }
         if pending_for(&[t.key]) {
             return depth(4);
@@ -526,13 +534,23 @@ pub(super) fn line() -> String {
     let named = |names: &[&str], counts: &[AtomicU64]| names.iter().zip(counts).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ");
     let targets = LEFT_OUT.lock().as_ref().map_or(0, |l| l.0.len());
     format!(
-        "; pairs with their real count {}, left visible: {}; open across command buffers {}; draws by why their depth target is in doubt: {}; {targets} targets in doubt for a draw left out, clears of such: {}",
+        "; pairs with their real count {}, left visible: {}; open across command buffers {}; draws that test nothing {}, others by why their depth target is in doubt: {}; {targets} targets in doubt for a draw left out, clears of such: {}",
         REAL.load(Ordering::Relaxed),
         kept.join(", "),
         STRAY.load(Ordering::Relaxed),
+        UNTESTED.load(Ordering::Relaxed),
         named(&DEPTH_NAMES, &DEPTH_WHY),
         named(&CLEAR_NAMES, &CLEARS_SEEN)
     )
+}
+
+/// Whether no sample of a draw can fail a depth, depth bounds or stencil test: each is off in
+/// DB_DEPTH_CONTROL or has no surface (DB_Z_INFO, DB_STENCIL_INFO with format 0). Every sample its
+/// program keeps then passes, on the console as here, whatever target is bound and whatever it holds.
+/// Not a draw that clears its target (DB_RENDER_CONTROL).
+fn tests_nothing(depth_control: u32, render_control: u32, z_info: u32, stencil_info: u32) -> bool {
+    let (stencil, depth) = (depth_control & 1 != 0, depth_control & 0xA != 0);
+    render_control & 3 == 0 && !(depth && z_info & 3 != 0) && !(stencil && stencil_info & 1 != 0)
 }
 
 /// Whether a draw's stencil test can write: DB_DEPTH_CONTROL has it on, DB_STENCILREFMASK of
@@ -554,6 +572,20 @@ mod tests {
         assert!(!stencil_writes(0, [0x00FF_FF01; 2], 0x30), "the test is off");
         assert!(!stencil_writes(1, [0xFF00_FF01; 2], 0x30), "no write mask");
         assert!(!stencil_writes(1, [0x00FF_FF01; 2], 0), "keep everywhere");
+    }
+
+    #[test]
+    fn a_draw_without_a_test_passes_every_sample() {
+        // DB_DEPTH_CONTROL: 1 stencil, 2 depth test, 4 depth write, 8 depth bounds.
+        assert!(tests_nothing(0, 0, 3, 1), "both off, both bound");
+        assert!(tests_nothing(0xF, 0, 0, 0), "both on, nothing bound");
+        assert!(tests_nothing(1, 0, 3, 0), "stencil on, only depth bound");
+        assert!(tests_nothing(2, 0, 0, 1), "depth on, only stencil bound");
+        assert!(!tests_nothing(2, 0, 3, 0), "a depth test");
+        assert!(!tests_nothing(8, 0, 3, 0), "a depth bounds test alone");
+        assert!(!tests_nothing(1, 0, 0, 1), "a stencil test");
+        assert!(!tests_nothing(2, 0, 2, 0), "a depth format we do not draw to is a surface still");
+        assert!(!tests_nothing(0, 1, 0, 0) && !tests_nothing(0, 2, 0, 0), "a clear");
     }
 
     #[test]
