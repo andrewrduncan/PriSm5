@@ -189,15 +189,16 @@ fn block_updates(read: &mut std::collections::HashMap<u64, (u32, bool)>, reports
             runs.push(Run::table(PT_DIR / 8 + b, 1, leaf | PT_BLOCK_READ));
         }
     }
-    // (Each at its own flip of `ASK_FLIPS`, so that a level's blocks are not all asked at once.)
-    for (&b, e) in read.iter_mut() {
+    // (Each at its own flip of `ASK_FLIPS`, so that a level's blocks are not all asked at once. A
+    // block whose leaf went is forgotten: nothing reads it through the table now.)
+    read.retain(|&b, e| {
+        let Some(leaf) = leaf_at(b) else { return false };
         if e.1 && now.wrapping_add(b as u32) % ASK_FLIPS == 0 && !reports.contains(&b) {
-            if let Some(leaf) = leaf_at(b) {
-                e.1 = false;
-                runs.push(Run::table(PT_DIR / 8 + b, 1, leaf));
-            }
+            e.1 = false;
+            runs.push(Run::table(PT_DIR / 8 + b, 1, leaf));
         }
-    }
+        true
+    });
     runs
 }
 
@@ -233,6 +234,7 @@ fn a_blocks_directory_entry_says_it_is_read_until_its_turn_to_be_asked_again() {
     assert_eq!(asked[0].dev, leaf(b).unwrap(), "asked again: the flag goes");
     assert!(!read[&b].1 && read[&b].0 == now + 1, "the stamp stays until a read reports");
     assert_eq!(block_updates(&mut read, &[b], turn + 3, leaf)[0].dev, leaf(b).unwrap() | PT_BLOCK_READ);
+    assert!(block_updates(&mut read, &[], turn + 4, |_| None).is_empty() && read.is_empty(), "its leaf gone: forgotten");
 }
 
 #[cfg(test)]
@@ -1620,7 +1622,8 @@ pub fn audit_outside() -> String {
     blocks.sort_unstable();
     for &(block, leaf) in &blocks {
         let (pool, k) = ((leaf / POOL_LEAVES) as usize, leaf % POOL_LEAVES);
-        if dir[block as usize] != pools[pool].1 + k * LEAF * 8 {
+        // (Its own flag aside, `PT_BLOCK_READ`.)
+        if dir[block as usize] & !PT_BLOCK_READ != pools[pool].1 + k * LEAF * 8 {
             lost += 1;
         }
         let at = block << PT_DIR_SHIFT;
