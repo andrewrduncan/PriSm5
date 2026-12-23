@@ -223,8 +223,28 @@ pub fn from_handle(h: u64) -> Option<&'static GuestThread> {
     threads.iter().copied().find(|t| t.handle() == h && t.magic == THREAD_MAGIC)
 }
 
+/// Puts a new thread's object, whose address is the handle the title gets, where it stays for good
+/// (nothing frees one: a stale handle names a thread that ended, not other memory). In the
+/// runtime's guest-visible memory, not the host heap: a title may take the handle for a number in
+/// text. A middleware library prints it with `%p`, which the console's libc writes as bare hex
+/// digits, and reads that back with `strtoull(.., 0)`: an address whose first digit is a letter
+/// reads as no number, the library throws, and the title ends in its start. The host heap gave
+/// such addresses now and then; here every address starts with 7 (`INTERNAL_BASE`).
+fn place(t: GuestThread) -> &'static GuestThread {
+    // (Unit tests may have no guest range: host memory stands in.)
+    if cfg!(test) && !crate::mem::guest_range_reserved() {
+        return Box::leak(Box::new(t));
+    }
+    let l = std::alloc::Layout::new::<GuestThread>();
+    let p = crate::mem::arena_alloc(l.size() as u64, l.align().max(16) as u64) as *mut GuestThread;
+    unsafe {
+        p.write(t);
+        &*p
+    }
+}
+
 pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i32) -> &'static GuestThread {
-    let t: &'static GuestThread = Box::leak(Box::new(GuestThread {
+    let t = place(GuestThread {
         magic: THREAD_MAGIC,
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name: Mutex::new(name.to_string()),
@@ -245,7 +265,7 @@ pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i
         exit_ms: AtomicU64::new(0),
         exc_pending: AtomicU64::new(0),
         wait_cv: Mutex::new(0),
-    }));
+    });
     let tp = crate::tls::alloc_thread_area(t.handle());
     t.tp.store(tp, Ordering::SeqCst);
     THREADS.lock().push(t);
@@ -460,4 +480,50 @@ pub fn join(t: &'static GuestThread) -> u64 {
         crate::hle::kernel::guest_exception::wait(&t.exit_cv, &mut g);
     }
     g.unwrap()
+}
+
+#[cfg(test)]
+mod handle_tests {
+    /// The number a title's libc reads back from a thread handle it printed with `%p`: hex digits
+    /// without a prefix, read by `strtoull(text, &end, 0)`; None where nothing was read.
+    fn read_back(handle: u64) -> Option<u64> {
+        let text = format!("{handle:x}");
+        let base = if text.starts_with('0') { 8 } else { 10 };
+        let n = text.find(|c: char| !c.is_digit(base)).unwrap_or(text.len());
+        if n == 0 { None } else { u64::from_str_radix(&text[..n], base).ok() }
+    }
+
+    /// Every thread handle, printed and read back as a number, gives one. In a process of its own,
+    /// for the guest range.
+    #[test]
+    fn a_thread_handle_printed_as_text_reads_back_as_a_number() {
+        // (What the host heap could give, and what a title then read.)
+        assert_eq!(read_back(0xfc87a10), None);
+        assert_eq!(read_back(0x7c9a1e0), Some(7));
+        // (The whole range the handles come from starts with a digit.)
+        assert!(read_back(crate::mem::INTERNAL_BASE).is_some() && read_back(crate::mem::GUEST_END - 1).is_some());
+        assert_eq!(crate::mem::INTERNAL_BASE >> 40, (crate::mem::GUEST_END - 1) >> 40);
+
+        const CHILD: &str = "PRISM5_THREAD_HANDLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "thread::handle_tests::a_thread_handle_printed_as_text_reads_back_as_a_number", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        let mut last = 0;
+        for i in 0..300 {
+            let t = super::new_thread("handle test", 0x1000 + i, i, 1 << 20, 700);
+            let h = t.handle();
+            assert!((crate::mem::INTERNAL_BASE..crate::mem::GUEST_END).contains(&h), "{h:#x}");
+            assert!(read_back(h).is_some(), "{h:#x}");
+            assert!(h != last && std::ptr::eq(super::from_handle(h).unwrap(), t) && t.entry == 0x1000 + i && t.name() == "handle test");
+            last = h;
+        }
+    }
 }

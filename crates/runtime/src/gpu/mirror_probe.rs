@@ -102,8 +102,8 @@ pub fn keep(text: &str, key: &str, on: bool, line: &str) -> String {
 /// What to do about a range the driver doesn't make, for the log.
 pub fn advice(size: AddressRange) -> &'static str {
     match size {
-        AddressRange::Large => "a smaller graphics address range can be chosen in PriSm5's Settings, under Advanced",
-        _ => "the graphics address range can be changed in PriSm5's Settings, under Advanced",
+        AddressRange::Large => "a smaller graphics address range exists as a setting",
+        _ => "the graphics address range is a setting",
     }
 }
 
@@ -390,7 +390,7 @@ mod tests {
         // setting; a smaller size is named only where there is one.
         let l = line(&fault, AddressRange::Large, false, true, Mode::Default, 1.5, "1.234 s mirror: creating a sparse buffer");
         assert!(l.contains("for 84 GiB faulted (code 0xc0000005) in 1.50 s") && l.contains("'1.234 s mirror: creating"), "{l}");
-        assert!(l.contains("front end 2 off for this size, device, driver and build") && l.contains("a smaller graphics address range can be chosen"), "{l}");
+        assert!(l.contains("front end 2 off for this size, device, driver and build") && l.contains("a smaller graphics address range exists as a setting"), "{l}");
         let l = line(&late, AddressRange::Small, false, false, Mode::Crash, 20.0, "");
         assert!(l.contains("for 42 GiB did not end") && l.contains("off for this start") && !l.contains("a smaller") && l.ends_with("(DS_MIRROR_PROBE=crash)"), "{l}");
         assert!(line(&made, AddressRange::Large, true, true, Mode::Default, 0.2, "").ends_with("front end 2 on"));
