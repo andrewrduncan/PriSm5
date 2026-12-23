@@ -24,7 +24,9 @@ fn translator_settings(dir: &std::path::Path, keys: &mut std::collections::BTree
                 }
             }
             for key in src.split('"') {
+                // (A prefix alone, "DS_" in a test of every switch, names none.)
                 if (key.starts_with("DS_") || key.starts_with("RDNA_"))
+                    && !matches!(key, "DS_" | "RDNA_")
                     && key.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
                 {
                     keys.insert(key.to_owned());

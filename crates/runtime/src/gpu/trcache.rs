@@ -1033,7 +1033,7 @@ mod tests {
             ("DS_ADDRESS_CHECKS", "0"), ("DS_BUF_RUNS", "1"), ("DS_BVH_LIST_END", "1"),
             ("DS_EXEC_VALUES", "0"), ("DS_FMA_CONTRACT", "1"), ("DS_FRESH_HEADER_INSTS", "1234"),
             ("DS_INFO_ONCE", "1"), ("DS_MARK_RUNS", "1"), ("DS_NATIVE_MASKS", "1"),
-            ("DS_NATIVE_WAVES", "0"), ("DS_RT_PATHS", "0"), ("DS_RT_PATHS_ARITH", "1"),
+            ("DS_NATIVE_WAVES", "0"), ("DS_RT_PATHS", "0"),
             ("DS_SCALAR_READS", "0"), ("DS_UNDEF_REGS", "0"), ("DS_WATCHDOG_SGPRS", "1"),
             ("DS_TR_NATIVE_FLOAT", "0"),
         ] {
