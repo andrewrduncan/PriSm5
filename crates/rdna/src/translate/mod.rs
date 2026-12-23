@@ -2441,6 +2441,9 @@ pub(crate) struct T<'a> {
     pub params: u32,
     pub mrt_mask: u32,
     pub pc_var: Word,
+    /// Where the call just made returns to, PC_EXIT after any other computed jump: a call to code
+    /// the program was not linked with goes on there (`emit_dispatch_loop`).
+    pub pc_back: Option<Word>,
     /// Probe value (see `Spec::probe`).
     pub probe_var: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
@@ -5627,6 +5630,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         params: 0,
         mrt_mask: 0,
         pc_var: 0,
+        pc_back: None,
         probe_var: None,
         watchdog: None,
         loop_ctr: None,
@@ -5971,6 +5975,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+    if code.iter().any(|i| i.name() == Some("s_swappc_b64")) {
+        let none = tr.u(PC_EXIT);
+        tr.pc_back = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(none)));
+    }
     if tr.spec.write_marks && tr.spec.marks_lean && !tr.spec.marks_part && !tr.spec.marks_untouched && mark_runs() {
         // (No map word and no page: the first store looks.)
         let none = tr.u(u32::MAX);
@@ -8674,12 +8682,21 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     let block_ids: Vec<(u32, Word)> = starts.iter().map(|&s| (s, tr.b.id())).collect();
     ok(tr.b.selection_merge(sw_merge, spirv::SelectionControl::NONE))?;
     let targets: Vec<(Operand, Word)> = block_ids.iter().map(|&(s, id)| (Operand::LiteralBit32(s), id)).collect();
-    // An address no block starts at (a computed jump outside the program's known code): the
-    // program ends.
+    // An address no block starts at (a computed jump outside the program's known code): after a
+    // call, the call has returned at once, so that only what the callee would have done is missing;
+    // else the program ends.
     let other = tr.b.id();
     ok(tr.b.switch(pc, other, targets))?;
     e(tr.b.begin_block(Some(other)))?;
-    let x = tr.u(PC_EXIT);
+    let none = tr.u(PC_EXIT);
+    let x = match tr.pc_back {
+        Some(v) => {
+            let back = e(tr.b.load(tr.t.u32, None, v, None, []))?;
+            ok(tr.b.store(v, none, None, []))?;
+            back
+        }
+        None => none,
+    };
     ok(tr.b.store(tr.pc_var, x, None, []))?;
     ok(tr.b.branch(sw_merge))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
@@ -8861,6 +8878,10 @@ fn emit_pc_jump(tr: &mut T, ins: &Inst) -> R<()> {
         let d = ins.sdst() as u32;
         tr.set_sreg(d, lo)?;
         tr.set_sreg(d + 1, hi)?;
+    }
+    if let Some(v) = tr.pc_back {
+        let back = tr.u(if name == "s_setpc_b64" { PC_EXIT } else { ins.pc.wrapping_add(4) });
+        ok(tr.b.store(v, back, None, []))?;
     }
     ok(tr.b.store(tr.pc_var, next, None, []))
 }
@@ -12856,6 +12877,26 @@ pub(crate) mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
         gaps_dump("calls.spv", &out);
+        // A call to code not linked goes on after it: the return address (4) goes into a variable
+        // that starts as "none", read once, where the dispatcher knows no block. (loads, stores of
+        // the constant 4) of it; None without such a variable.
+        let way_back = |code: &[Inst], plan: &crate::analysis::Plan| -> Option<(usize, usize)> {
+            let out = translate(code, plan, &cs_spec([64, 1, 1])).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let constant = |id: &Operand, v: u32| {
+                let Operand::IdRef(id) = id else { return false };
+                m.types_global_values.iter().any(|c| c.result_id == Some(*id) && c.class.opcode == spirv::Op::Constant && c.operands == [Operand::LiteralBit32(v)])
+            };
+            let all: Vec<_> = m.all_inst_iter().collect();
+            let var = all.iter().find(|i| i.class.opcode == spirv::Op::Variable && i.operands.get(1).is_some_and(|o| constant(o, PC_EXIT)))?.result_id?;
+            let of = |op: spirv::Op| all.iter().filter(move |i| i.class.opcode == op && i.operands[0] == Operand::IdRef(var));
+            Some((of(spirv::Op::Load).count(), of(spirv::Op::Store).filter(|i| constant(&i.operands[1], 4)).count()))
+        };
+        assert_eq!(way_back(&code, &plan), Some((1, 1)));
+        // A jump, no call: s_setpc_b64 s[0:1].
+        let jump = crate::decode_program(&[0xBE80_2000, 0x7E00_0202, 0xBF81_0000]).unwrap();
+        let jumped = crate::pcflow::link(&jump, &[(0x100, &callee)]).unwrap();
+        assert_eq!(way_back(&jumped, &crate::analysis::analyze(&jumped, 2, 0)), None);
     }
 
     /// The f16 unary math, f16 <-> 16-bit integer and norm conversions, the f16 literal
