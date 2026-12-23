@@ -1585,6 +1585,33 @@ fn trace_cs_list() -> &'static [u64] {
     L.get_or_init(|| std::env::var("DS_TRACE_CS").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
 }
 
+/// Whether the GPU writes the label of a RELEASE_MEM (`data_sel`, `int_sel`) itself, as the
+/// console's does, its interrupt too if it has one: the CPU then only raises that. (With the
+/// CPU writing a label for its interrupt's sake, every label after it waited on the card until
+/// the completion thread had been there: Astro Bot has 5 such packets a frame, and some 20
+/// submissions a frame waited, 65 us each.) `held`: in a stretch held back, which an interrupt
+/// ends, the packet then being met again. `hold`: labels wait for their waiters (`labelhold`),
+/// their interrupts with them.
+fn label_by_gpu(data_sel: u32, int_sel: u32, held: bool, hold: bool) -> bool {
+    let raises = !(int_sel == 0 || int_sel == 3);
+    matches!(data_sel, 1 | 2) && !(raises && (held || hold))
+}
+
+#[cfg(test)]
+#[test]
+fn a_label_with_an_interrupt_is_written_by_the_gpu() {
+    for data in [1, 2] {
+        for int in 0..4 {
+            assert!(label_by_gpu(data, int, false, false), "data {data} int {int}");
+        }
+        assert!(label_by_gpu(data, 0, true, true), "no interrupt: held stretches take it");
+        assert!(!label_by_gpu(data, 2, true, false), "the stretch ends first");
+        assert!(!label_by_gpu(data, 2, false, true), "held with its interrupt");
+    }
+    // No label: an interrupt alone, the clock.
+    assert!(!label_by_gpu(0, 1, false, false) && !label_by_gpu(3, 0, false, false));
+}
+
 /// The title's timestamp at `a` written now by the CPU (its page never
 /// held by front end 4; the store is a CPU write front end 2's takes find).
 /// Returns the value written; `Exec::title_stamp` has it replaced by the GPU's time.
@@ -9244,10 +9271,15 @@ impl Cp {
             return;
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
-        if matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) {
+        let mut write = write;
+        if label_by_gpu(data_sel, int_sel, self.held.is_some(), super::labelhold::hold_mode() != 0) {
             let (vals, label) = if data_sel == 1 { (vec![data as u32], (data & 0xFFFF_FFFF, 4u8)) } else { (vec![data as u32, (data >> 32) as u32], (data, 8u8)) };
             if self.gpu_cp_write(a, &vals, Some(label), true) {
-                return;
+                if int_sel == 0 || int_sel == 3 {
+                    return;
+                }
+                // The interrupt is left, raised once the batch holding the label completed.
+                write = false;
             }
         }
         // Neither a write nor an interrupt: nothing the CPU would do after the
@@ -9302,7 +9334,8 @@ impl Cp {
                 }
             },
         );
-        if let Some(s) = seq {
+        // (A label the GPU writes was promised with its write.)
+        if let Some(s) = seq.filter(|_| write) {
             match data_sel {
                 1 => promise(s, a, data & 0xFFFF_FFFF, 4, true, self.fe2_promise_view()),
                 2 => promise(s, a, data, 8, true, self.fe2_promise_view()),
