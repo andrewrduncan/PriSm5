@@ -9247,11 +9247,38 @@ fn late_labels_part() -> String {
     format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads waited for one", v[0] + v[1], v[1], v[2], v[3])
 }
 
-/// The status line's part for `images::CMASK_AGAIN` (empty while none was).
+/// The status line's part for `images::CMASK_AGAIN` and `CMASK_FILL_BARRIERS` (empty while none was).
 fn cmask_again_part() -> String {
+    let [ordered, open] = CMASK_FILL_BARRIERS.each_ref().map(|v| v.load(Ordering::Relaxed));
+    let fills = if ordered + open == 0 { String::new() } else { format!("; CMASK marks' fills behind a barrier of their own {open}, already ordered {ordered}") };
     match super::images::CMASK_AGAIN.load(Ordering::Relaxed) {
-        0 => String::new(),
-        n => format!("; CMASKs the title wrote over, marked drawn again {n}"),
+        0 => fills,
+        n => format!("; CMASKs the title wrote over, marked drawn again {n}{fills}"),
+    }
+}
+
+/// CMASK marks' fills (`Exec::expand_cmasks`): [after a full barrier since every write the
+/// batch could have made to the CMASK, behind a barrier of their own].
+static CMASK_FILL_BARRIERS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether a CMASK mark's fill needs a barrier before it: on Metal always (it orders nothing by
+/// itself); on Vulkan only where the batch wrote the CMASK, or wrote where its lists cannot see,
+/// since its last full barrier (WRIG). A title waits between its own CMASK write and the draw
+/// that reads it, and that wait lies before the fill too, so one that waits pays nothing.
+fn cmask_fill_needs_barrier(metal: bool, written_since_barrier: bool, unseen_since_barrier: bool) -> bool {
+    metal || written_since_barrier || unseen_since_barrier
+}
+
+#[cfg(test)]
+mod cmask_fill_tests {
+    /// A CMASK mark's fill: a barrier of its own on Vulkan only after a write the batch has not
+    /// ordered, listed or not; on Metal every time.
+    #[test]
+    fn a_cmask_fill_waits_only_for_writes_not_yet_ordered() {
+        use super::cmask_fill_needs_barrier as need;
+        assert!(!need(false, false, false));
+        assert!(need(false, true, false) && need(false, false, true) && need(false, true, true));
+        assert!(need(true, false, false) && need(true, true, true));
     }
 }
 
@@ -21940,10 +21967,15 @@ impl Exec {
                 continue;
             }
             let len = (w.next_multiple_of(512) as u64 / 8) * (h.next_multiple_of(512) as u64 / 8) / 2;
-            // (The fill waits for the title's own writes of the
-            // CMASK (Madden 27 zeroes it with a compute pass each frame), and the next GPU work
-            // waits for the fill, which the title's reader does not know of.)
-            self.barrier_wanted = true;
+            // (The fill waits for the title's own writes of the CMASK (a title zeroes it with a
+            // compute pass each frame) where the batch has not ordered them already
+            // (`cmask_fill_needs_barrier`). What comes after the fill: below.)
+            let open = self.written_since_barrier(meta, len) || self.cpw_overlaps(meta, len);
+            let need = cmask_fill_needs_barrier(cfg!(gpu_metal), open, self.unseen.since_barrier);
+            CMASK_FILL_BARRIERS[need as usize].fetch_add(1, Ordering::Relaxed);
+            if need {
+                self.barrier_wanted = true;
+            }
             match self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
                 // (A GPU write of this batch like the title's: a read-only binding of the CMASK
                 // recorded after is not copied from guest memory now (`snapshot_as`) or at the
