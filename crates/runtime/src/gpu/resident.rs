@@ -2900,10 +2900,10 @@ pub fn cold_mib(flips: u32) -> u64 {
 static UNBACKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Front end 2's status: the mirror's video memory unbound since boot
-/// (MiB), its blocks freed, cold words a placement kept.
-pub fn unbacked_status() -> (u64, u64, u64) {
+/// (MiB), its blocks freed, cold words a placement kept, the longest unbind (us).
+pub fn unbacked_status() -> (u64, u64, u64, u64) {
     let page = MIRROR.get().map_or(64 << 10, |m| m.page);
-    ((UNBACKED[1].load(Ordering::Relaxed) * page) >> 20, UNBACKED[2].load(Ordering::Relaxed), UNBACKED[3].load(Ordering::Relaxed))
+    ((UNBACKED[1].load(Ordering::Relaxed) * page) >> 20, UNBACKED[2].load(Ordering::Relaxed), UNBACKED[3].load(Ordering::Relaxed), UNBIND_LONGEST_US.load(Ordering::Relaxed))
 }
 
 /// A cold word drains this many flips before it is unbound
@@ -2918,6 +2918,47 @@ const UNBACK_EVERY_MS: u64 = 5000;
 const PRESSURE_EVERY_MS: u64 = 1000;
 const PRESSURE_COLD_FLIPS: u32 = 300;
 const PRESSURE_COLD_SECS: f64 = 15.0;
+
+/// In Windows an unbind holds the whole card up for as long as the driver works on it: 105 to
+/// 221 words in one call (366 to 735 MiB) took 204 to 411 ms on an RX 9070 XT, a stutter each,
+/// 2026-12-23. So there cold words stay bound while a quarter of the budget is free (the mark the
+/// image cache evicts down to: textures aren't thrown out while cold pages lie there), and a
+/// sweep unbinds one word a call (about 2 ms) with a pause between, shorter under pressure.
+const WINDOWS_SPARE_SHARE: u64 = 4;
+const WINDOWS_UNBIND_WORDS: usize = 1;
+const UNBIND_PAUSE_MS: u64 = 17;
+const UNBIND_PRESSURE_PAUSE_MS: u64 = 5;
+/// A sweep ends after this long; the next goes on with what is left.
+const SWEEP_MS: u128 = 20_000;
+/// The longest unbind so far, in microseconds (its call and its fence).
+static UNBIND_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// This process's free video memory and its budget, when the driver tells.
+fn spare_memory() -> Option<(u64, u64)> {
+    if !super::hal::ready() {
+        return None;
+    }
+    super::hal::device_budget().map(|(used, budget)| (budget.saturating_sub(used), budget))
+}
+
+/// How many times `mirror_cold` a word may lie without a placement before it is given back, from
+/// the video memory still free and the budget (`None`: unknown); `None`: it stays bound.
+fn cold_factor(spare: Option<(u64, u64)>, windows: bool, linux: bool) -> Option<u32> {
+    match spare {
+        Some((s, _)) if s >= ROOMY_BYTES => linux.then_some(ROOMY_COLD),
+        Some((s, budget)) if windows && s > 0 && s >= budget / WINDOWS_SPARE_SHARE => None,
+        _ => Some(1),
+    }
+}
+
+/// The drained words a call of `unback_cold` unbinds, `max` at most: the longest drained first.
+/// True when some are left for the next.
+fn unbind_now(mut ready: Vec<(u32, usize)>, max: usize) -> (Vec<usize>, bool) {
+    ready.sort_unstable_by_key(|&(age, w)| (std::cmp::Reverse(age), w));
+    let more = ready.len() > max;
+    ready.truncate(max);
+    (ready.into_iter().map(|(_, w)| w).collect(), more)
+}
 
 /// Starts the thread that runs `unback_cold` (front end 2 only; called by
 /// the completion thread, which it keeps clear of the unbinds' waits).
@@ -2949,21 +2990,38 @@ pub fn maybe_unback() {
                 // words stay bound `ROOMY_COLD` times as long (Linux; elsewhere for good) unless `DS_MIRROR_COLD` is set: each one unbound and
                 // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
                 // 13-minute session on a 96 GB card, 2026-12-01; `roomy`.)
-                let roomy = super::hal::ready() && super::hal::device_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
-                ROOMY.store(roomy, Ordering::Relaxed);
+                let spare = spare_memory();
+                ROOMY.store(spare.is_some_and(|(s, _)| s >= ROOMY_BYTES), Ordering::Relaxed);
                 let cold = super::tune::mirror_cold().min(u32::MAX as u64) as u32;
                 if cold == 0 {
                     continue;
                 }
-                let keep = roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none();
-                if keep && !cfg!(target_os = "linux") {
-                    continue;
-                }
-                let cold = if keep { cold.saturating_mul(ROOMY_COLD) } else { cold };
+                let by_hand = std::env::var_os("DS_MIRROR_COLD").is_some();
+                let factor_now = |spare, pressure| if pressure || by_hand { Some(1) } else { cold_factor(spare, cfg!(windows), cfg!(target_os = "linux")) };
+                let factor = factor_now(spare, pressure);
+                let Some(factor) = factor else { continue };
+                let cold = cold.saturating_mul(factor);
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
                 let (flips, words) = if super::images::under_pressure() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
-                if let Err(e) = unback_cold(flips, words) {
-                    crate::warn!("resident: cold mirror pages not unbound: {e}");
+                let max_unbind = if cfg!(windows) { WINDOWS_UNBIND_WORDS } else { usize::MAX };
+                let mut started = words;
+                let sweep = std::time::Instant::now();
+                loop {
+                    match unback_cold(flips, started, max_unbind) {
+                        Ok(true) => {
+                            let pressure = super::images::under_pressure();
+                            if sweep.elapsed().as_millis() >= SWEEP_MS || factor_now(spare_memory(), pressure).is_none() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(if pressure { UNBIND_PRESSURE_PAUSE_MS } else { UNBIND_PAUSE_MS }));
+                        }
+                        Ok(false) => break,
+                        Err(e) => {
+                            crate::warn!("resident: cold mirror pages not unbound: {e}");
+                            break;
+                        }
+                    }
+                    started = 0;
                 }
             }
         });
@@ -2986,21 +3044,24 @@ pub fn maybe_unback() {
 /// (`take_page`), a block left with no page bound is freed, and front end 2
 /// holds its guest pages invalid (`fe2::invalidate`), so a later placement
 /// backs and uploads them again. No batch can read it then: every batch
-/// that placed it was recorded `flips` flips before.
-fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
+/// that placed it was recorded `flips` flips before. At most `max_unbind`
+/// words are unbound a call; true when more are ready.
+fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let t0 = std::time::Instant::now();
     let now = super::FRAMES.load(Ordering::Relaxed) as u32;
     if now < flips {
-        return Ok(());
+        return Ok(false);
     }
     let mut g = m.blocks.lock();
     if g.binding || !g.pending.is_empty() {
-        return Ok(());
+        // (Linux sweeps once and leaves them to the next, as before.)
+        return Ok(cfg!(windows) && !g.draining.is_empty());
     }
     // Drained words: unbound unless placed since.
     let mut words: Vec<(usize, u64)> = Vec::new();
-    let ready: Vec<usize> = g.draining.iter().filter(|&(_, &(_, _, f))| now.wrapping_sub(f) >= DRAIN_FLIPS).map(|(&w, _)| w).collect();
+    let ready = g.draining.iter().map(|(&w, &(_, _, f))| (now.wrapping_sub(f), w)).filter(|&(age, _)| age >= DRAIN_FLIPS).collect();
+    let (ready, more) = unbind_now(ready, max_unbind);
     // (Front end 4's held pages: the mirror holds their newest words, never
     // unbound.)
     let held = |w: usize| {
@@ -3035,7 +3096,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
         started += 1;
     }
     if words.is_empty() {
-        return Ok(());
+        return Ok(more);
     }
     let mut unbinds = Vec::new();
     for &(w, bits) in &words {
@@ -3048,7 +3109,12 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     // Other threads' binds go on meanwhile (`binding` stays as it is): the
     // words' pages stay claimed until the unbind is done, so a placement
     // reaching them waits for it (`bound`) and binds them again after.
-    let r = parking_lot::MutexGuard::unlocked(&mut g, || bind_pages_now(m, &unbinds, &[], " (unbinding)"));
+    let r = parking_lot::MutexGuard::unlocked(&mut g, || {
+        let t = std::time::Instant::now();
+        let r = bind_pages_now(m, &unbinds, &[], " (unbinding)");
+        UNBIND_LONGEST_US.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        r
+    });
     let (mut pages, mut freed) = (0u64, 0u64);
     match &r {
         Ok(()) => {
@@ -3096,10 +3162,10 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     let first = UNBACKED[0].fetch_add(words.len() as u64, Ordering::Relaxed) == 0;
     UNBACKED[1].fetch_add(pages, Ordering::Relaxed);
     UNBACKED[2].fetch_add(freed, Ordering::Relaxed);
-    if first || freed > 0 {
+    if first || freed > 0 || t0.elapsed().as_millis() >= 50 {
         crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, BLOCK >> 20, t0.elapsed().as_millis());
     }
-    r
+    r.map(|()| more)
 }
 
 
@@ -5223,6 +5289,33 @@ mod tests {
         }
         let taken: Vec<usize> = std::iter::from_fn(|| free.pop()).map(|(b, _)| b).collect();
         assert_eq!(taken, [0, 1, 0, 2, 2]);
+    }
+
+    /// Cold words stay bound in Windows while a quarter of the budget is free, on a card of any
+    /// size; Linux and a card with 16 GiB free keep the rule they had.
+    #[test]
+    fn cold_words_stay_bound_in_windows_while_memory_is_free() {
+        let gib = |s: u64, b: u64| Some((s << 30, b << 30));
+        assert_eq!(cold_factor(gib(5, 15), true, false), None);
+        assert_eq!(cold_factor(gib(2, 8), true, false), None);
+        assert_eq!(cold_factor(gib(1, 8), true, false), Some(1));
+        assert_eq!(cold_factor(gib(1, 15), true, false), Some(1));
+        assert_eq!(cold_factor(gib(0, 0), true, false), Some(1));
+        assert_eq!(cold_factor(None, true, false), Some(1));
+        assert_eq!(cold_factor(gib(5, 15), false, true), Some(1));
+        assert_eq!(cold_factor(gib(20, 96), false, true), Some(ROOMY_COLD));
+        assert_eq!(cold_factor(gib(20, 24), true, false), None);
+    }
+
+    /// A call unbinds at most what it is given, the longest drained first, and says whether
+    /// some are left.
+    #[test]
+    fn drained_words_are_unbound_a_few_at_a_time() {
+        let ready = vec![(10, 7), (30, 2), (20, 9), (30, 1)];
+        assert_eq!(unbind_now(ready.clone(), 3), (vec![1, 2, 9], true));
+        assert_eq!(unbind_now(ready.clone(), 4), (vec![1, 2, 9, 7], false));
+        assert_eq!(unbind_now(ready, usize::MAX).0.len(), 4);
+        assert_eq!(unbind_now(Vec::new(), 4), (Vec::new(), false));
     }
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
