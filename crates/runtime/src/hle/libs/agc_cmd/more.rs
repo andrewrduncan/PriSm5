@@ -90,6 +90,62 @@ unsafe fn write_data_cache_policy(cmd: u64, policy: u32) -> i32 {
     OK
 }
 
+/// The text of a marker span: `length` bytes at `text`, not NUL-terminated (at most 255
+/// characters kept, as `marker` keeps them).
+unsafe fn span_text(text: *const u8, length: u32) -> String {
+    if text.is_null() || length == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(text, length as usize) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).chars().take(255).collect()
+}
+
+/// ATOMIC_MEM's dwords after the header: op, command, cache policy and engine, then the address,
+/// source and compare data and the loop interval in 64-cycle units.
+#[allow(clippy::too_many_arguments)]
+fn atomic_mem_body(engine: u32, atomic: u32, command: u32, cache_policy: u32, addr: u64, src: u64, cmp: u64, interval: u32) -> [u32; 8] {
+    [(atomic & 0x7F) | ((command & 0xF) << 8) | ((cache_policy & 3) << 25) | ((engine & 3) << 30), lo(addr), hi(addr), lo(src), hi(src), lo(cmp), hi(cmp), ((interval & 0xFFFF) >> 6) & 0x3FF]
+}
+
+/// ATOMIC_GDS's dwords after the header (a bit layout from public sources, not measured on a
+/// console; our command processor leaves the packet unexecuted).
+#[allow(clippy::too_many_arguments)]
+fn atomic_gds_body(engine: u32, control: u32, mode: u32, gds_op: u32, src: u32, offset: u32, index: u32, mask: u32, data: u32, cmp: u64, extra: u64) -> [u32; 10] {
+    let mut c = (control & 0xFF) | (((control >> 9) & 1) << 16) | (((control >> 5) & 1) << 18) | (((control >> 6) & 1) << 20) | ((engine & 3) << 30);
+    if control & (1 << 5) == 0 && mode == 1 {
+        c |= 1 << 17;
+    }
+    [c, ((gds_op & 1) << 8) | (src & 0x3F), offset & 0xFFFF, index & 0xFFFF, mask & 0x00FF_00FF, data, lo(cmp), hi(cmp), lo(extra), hi(extra)]
+}
+
+/// PRIME_UTCL2's dwords after the header: permission and mode (graphics engine on the graphics
+/// queue), the 16 KiB page and the page count.
+fn prime_utcl2_body(compute: bool, permission: u32, mode: u32, addr: u64, pages: u32) -> [u32; 4] {
+    [(permission & 7) | ((mode & 1) << 3) | if compute { 0 } else { 1 << 30 }, lo(addr) & !0x3FFF, hi(addr), pages & 0x3FFF]
+}
+
+/// The memory semaphore as the console's library writes it, 11 dwords: a user-data tag naming the
+/// semaphore (SET_UCONFIG_REG 0x342), then for a signal a 3-dword NOP and the MEM_SEMAPHORE, for a
+/// wait the MEM_SEMAPHORE and a closing tag; other operations the tag and the packet alone.
+fn mem_semaphore_packets(compute: bool, addr: u64, mailbox: u32, signal_type: u32, operation: u32) -> Vec<u32> {
+    let operation = operation & 7;
+    let tag = match operation {
+        6 => 0xC901_0000,
+        7 => 0xC902_0000,
+        _ => 0xC900_0000,
+    } | (hi(addr) & 0xFFFF);
+    let mut v = vec![0xC002_7900, 0x342, tag, lo(addr)];
+    if operation == 6 {
+        v.extend_from_slice(&[0xC001_1000, 0, 0]);
+    }
+    v.extend_from_slice(&[0xC002_3900, lo(addr) & !7, hi(addr), (operation << 29) | ((signal_type & 1) << 20) | ((mailbox & 1) << 16)]);
+    if operation == 7 {
+        v.extend_from_slice(&[if compute { 0xC001_7900 } else { 0xC001_7904 }, 0x342, 0xC900_0000]);
+    }
+    v
+}
+
 /// `sceAgcSetShaderInstrumentation`'s flags; nothing else reads them.
 static INSTRUMENTATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -204,6 +260,57 @@ sysv! {
         *c = (*c & !7) | function;
         OK
     }
+
+    // ---- packets (the Acb ones DeS, GR, NBA, Ratchet, SAROS, SM2, Silent Hill; the Dcb ones DeS
+    // and Silent Hill, the marker spans as listed)
+    #[allow(clippy::too_many_arguments)]
+    fn sceAgcAcbAtomicMem(cb: u64, atomic: u32, command: u32, addr: u64, cache_policy: u32, src: u64, cmp: u64, interval: u32) -> u64 {
+        let mut v = vec![hdr(op::ATOMIC_MEM, 8, ACB)];
+        v.extend_from_slice(&atomic_mem_body(0, atomic, command, cache_policy, addr, src, cmp, interval));
+        emit(cb, &v)
+    }
+    /// (The graphics form takes the cache policy before the address, and an engine first.)
+    #[allow(clippy::too_many_arguments)]
+    fn sceAgcDcbAtomicMem(cb: u64, engine: u32, atomic: u32, command: u32, cache_policy: u32, addr: u64, src: u64, cmp: u64, interval: u32) -> u64 {
+        let mut v = vec![hdr(op::ATOMIC_MEM, 8, DCB)];
+        v.extend_from_slice(&atomic_mem_body(engine, atomic, command, cache_policy, addr, src, cmp, interval));
+        emit(cb, &v)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sceAgcAcbAtomicGds_0900(cb: u64, control: u32, mode: u32, gds_op: u32, src: u32, offset: u32, index: u32, mask: u32, data: u32, cmp: u64, extra: u64) -> u64 {
+        let mut v = vec![hdr(op::ATOMIC_GDS, 10, ACB)];
+        v.extend_from_slice(&atomic_gds_body(0, control, mode, gds_op, src, offset, index, mask, data, cmp, extra));
+        emit(cb, &v)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sceAgcDcbAtomicGds_0900(cb: u64, engine: u32, control: u32, mode: u32, gds_op: u32, src: u32, offset: u32, index: u32, mask: u32, data: u32, cmp: u64, extra: u64) -> u64 {
+        let mut v = vec![hdr(op::ATOMIC_GDS, 10, DCB)];
+        v.extend_from_slice(&atomic_gds_body(engine, control, mode, gds_op, src, offset, index, mask, data, cmp, extra));
+        emit(cb, &v)
+    }
+    fn sceAgcAcbPrimeUtcl2(cb: u64, permission: u32, mode: u32, addr: u64, pages: u32) -> u64 {
+        let mut v = vec![hdr(op::PRIME_UTCL2, 4, ACB)];
+        v.extend_from_slice(&prime_utcl2_body(ACB, permission, mode, addr, pages));
+        emit(cb, &v)
+    }
+    fn sceAgcDcbPrimeUtcl2(cb: u64, permission: u32, mode: u32, addr: u64, pages: u32) -> u64 {
+        let mut v = vec![hdr(op::PRIME_UTCL2, 4, DCB)];
+        v.extend_from_slice(&prime_utcl2_body(DCB, permission, mode, addr, pages));
+        emit(cb, &v)
+    }
+    /// (A signal is operation 6, a wait 7; the semaphore a label of `sceAgcGetSemaphoreLabel`.)
+    fn sceAgcAcbMemSemaphore(cb: u64, addr: u64, mailbox: u32, signal_type: u32, operation: u32) -> u64 { emit(cb, &mem_semaphore_packets(ACB, addr, mailbox, signal_type, operation)) }
+    fn sceAgcDcbMemSemaphore(cb: u64, addr: u64, mailbox: u32, signal_type: u32, operation: u32) -> u64 { emit(cb, &mem_semaphore_packets(DCB, addr, mailbox, signal_type, operation)) }
+    /// Marker spans: `length` bytes of text, as the pushed and set markers (DeS, GR, NBA, Ratchet,
+    /// SAROS, SM2 the Acb ones; DeS the Dcb ones).
+    fn sceAgcDcbPushMarkerSpan(cb: u64, text: *const u8, length: u32, color: u32) -> u64 { private(cb, DCB, pop::PUSH_MARKER, &marker_payload(color, &span_text(text, length))) }
+    fn sceAgcDcbSetMarkerSpan(cb: u64, text: *const u8, length: u32, color: u32) -> u64 { private(cb, DCB, pop::SET_MARKER, &marker_payload(color, &span_text(text, length))) }
+    fn sceAgcAcbPushMarkerSpan(cb: u64, text: *const u8, length: u32, color: u32) -> u64 { private(cb, ACB, pop::PUSH_MARKER, &marker_payload(color, &span_text(text, length))) }
+    fn sceAgcAcbSetMarkerSpan(cb: u64, text: *const u8, length: u32, color: u32) -> u64 { private(cb, ACB, pop::SET_MARKER, &marker_payload(color, &span_text(text, length))) }
+    /// A workload stream gone inactive: nothing to do here, as for the active and complete ones
+    /// (9 dwords, the console driver's packet size).
+    fn sceAgcDcbSetWorkloadStreamInactive(cb: u64, stream: u32) -> u64 { private(cb, DCB, pop::WORKLOAD_INACTIVE, &[stream, 0, 0, 0, 0, 0]) }
+    fn sceAgcAcbSetWorkloadStreamInactive(cb: u64, stream: u32) -> u64 { private(cb, ACB, pop::WORKLOAD_INACTIVE, &[stream, 0, 0, 0, 0, 0]) }
 }
 
 pub(super) fn register(r: &mut Registry) {
@@ -216,6 +323,9 @@ pub(super) fn register(r: &mut Registry) {
         sceAgcAsyncCondExecPatchSetEnd, sceAgcAsyncCondExecPatchSetCommandAddress, sceAgcAsyncWriteDataPatchSetAddressOrOffset,
         sceAgcAsyncWriteDataPatchSetDst, sceAgcWriteDataPatchSetCachePolicy, sceAgcAsyncWriteDataPatchSetCachePolicy, sceAgcAcquireMemSetEngine,
         sceAgcQueueEndOfPipeActionPatchType, sceAgcQueueEndOfPipeActionPatchGcrCntl, sceAgcWaitRegMemPatchCompareFunction,
+        sceAgcAcbAtomicMem, sceAgcDcbAtomicMem, sceAgcAcbAtomicGds_0900, sceAgcDcbAtomicGds_0900, sceAgcAcbPrimeUtcl2, sceAgcDcbPrimeUtcl2,
+        sceAgcAcbMemSemaphore, sceAgcDcbMemSemaphore, sceAgcDcbPushMarkerSpan, sceAgcDcbSetMarkerSpan, sceAgcAcbPushMarkerSpan,
+        sceAgcAcbSetMarkerSpan, sceAgcDcbSetWorkloadStreamInactive, sceAgcAcbSetWorkloadStreamInactive,
     ]);
 }
 
@@ -312,6 +422,54 @@ mod tests {
             assert_eq!(wait[1], 0x16);
             assert_eq!(sceAgcWaitRegMemPatchCompareFunction(k, 7), ERR_INVALID);
             assert_eq!(sceAgcWaitRegMemPatchCompareFunction(0, 3), ERR_WRONG_PACKET);
+        }
+    }
+
+    #[test]
+    fn packets_fill_their_fields() {
+        let a = atomic_mem_body(1, 0x8F, 0x12, 5, 0x1_0000_0004, 0x2_0000_0003, 0x3_0000_0002, 0x1FC0);
+        assert_eq!(a, [0x0F | 2 << 8 | 1 << 25 | 1 << 30, 4, 1, 3, 2, 2, 3, 0x7F]);
+        let g = atomic_gds_body(2, 0x2FF | 1 << 9, 1, 3, 0x7F, 0x1_0010, 7, 0xFFFF_FFFF, 9, 0x1_0000_0002, 0x3_0000_0004);
+        // (Control bit 5 set: no bit 17 from the mode.)
+        assert_eq!(g[0], 0xFF | 1 << 16 | 1 << 18 | 1 << 20 | 2 << 30);
+        assert_eq!(&g[1..], &[1 << 8 | 0x3F, 0x10, 7, 0x00FF_00FF, 9, 2, 1, 4, 3]);
+        assert_eq!(atomic_gds_body(0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)[0], 1 << 17);
+        assert_eq!(prime_utcl2_body(false, 0xF, 3, 0x1_0000_7FFF, 0x5_0001), [7 | 1 << 3 | 1 << 30, 0x4000, 1, 1]);
+        assert_eq!(prime_utcl2_body(true, 2, 0, 0, 3)[0], 2);
+    }
+
+    #[test]
+    fn a_memory_semaphore_is_eleven_dwords_with_its_tags() {
+        let s = mem_semaphore_packets(false, 0x2_0000_1238, 1, 1, 6);
+        assert_eq!(s.len(), 11);
+        assert_eq!(&s[..4], &[0xC002_7900, 0x342, 0xC901_0002, 0x1238]);
+        assert_eq!(&s[4..7], &[0xC001_1000, 0, 0]);
+        assert_eq!(&s[7..], &[0xC002_3900, 0x1238, 2, 6 << 29 | 1 << 20 | 1 << 16]);
+        let w = mem_semaphore_packets(true, 0x2_0000_1238, 0, 0, 7);
+        assert_eq!(w.len(), 11);
+        assert_eq!(w[2], 0xC902_0002);
+        assert_eq!(&w[4..8], &[0xC002_3900, 0x1238, 2, 7 << 29]);
+        assert_eq!(&w[8..], &[0xC001_7900, 0x342, 0xC900_0000]);
+        assert_eq!(mem_semaphore_packets(false, 0x1000, 0, 0, 7)[8], 0xC001_7904);
+        assert_eq!(mem_semaphore_packets(false, 0x1000, 0, 0, 2).len(), 8);
+        // (Every header's count matches the dwords that follow, as the command processor reads them.)
+        for v in [s, w] {
+            let mut i = 0;
+            while i < v.len() {
+                i += 2 + ((v[i] >> 16) & 0x3FFF) as usize;
+            }
+            assert_eq!(i, v.len());
+        }
+    }
+
+    #[test]
+    fn a_span_takes_its_length_not_a_terminator() {
+        let t = b"frame passXYZ";
+        unsafe {
+            assert_eq!(span_text(t.as_ptr(), 10), "frame pass");
+            assert_eq!(span_text(t.as_ptr(), 0), "");
+            assert_eq!(span_text(std::ptr::null(), 4), "");
+            assert_eq!(span_text(b"ab\0cd".as_ptr(), 5), "ab");
         }
     }
 
