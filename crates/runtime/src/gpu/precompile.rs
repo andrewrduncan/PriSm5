@@ -625,10 +625,11 @@ fn exact_write(jobs: Vec<(u64, u64, u64, Spec)>) {
 /// At the session's end: the specs still queued written (the writer's batch in hand first, 2 s at
 /// most: a writer held up does not hold the end).
 pub(crate) fn exact_flush() {
-    let Some(_busy) = EXACT_BUSY.try_lock_for(std::time::Duration::from_secs(2)) else { return };
-    let jobs: Vec<(u64, u64, u64, Spec)> = EXACT_JOBS.lock().drain(..).collect();
-    if !jobs.is_empty() {
-        exact_write(jobs);
+    if let Some(_busy) = EXACT_BUSY.try_lock_for(std::time::Duration::from_secs(2)) {
+        let jobs: Vec<(u64, u64, u64, Spec)> = EXACT_JOBS.lock().drain(..).collect();
+        if !jobs.is_empty() {
+            exact_write(jobs);
+        }
     }
 }
 
@@ -850,7 +851,9 @@ fn keep_code(addr: u64, h: u64) {
     }
     STATS[CODES_KEPT].fetch_add(1, Ordering::Relaxed);
     if let Some(p) = code_path() {
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(&rec));
+        super::aside::later(move || {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(&rec));
+        });
     }
 }
 
@@ -986,10 +989,15 @@ fn gfx_learned<R>(f: impl FnOnce(&mut GfxLearned) -> R) -> R {
     f(g.get_or_insert_with(GfxLearned::default))
 }
 
-/// Appends a line to the store.
+/// Appends a line to the store, aside (`super::aside`).
 fn store_line(line: &str) {
     // (Lines written together count each: the next learned spec's rank.)
     LINES.fetch_add(line.matches('\n').count().max(1) as u64, Ordering::Relaxed);
+    let line = line.to_string();
+    super::aside::later(move || append_line(&line));
+}
+
+fn append_line(line: &str) {
     if let Some(p) = STORE.get() {
         // (A store whose last line was cut short, by a power loss: this session's first line on a
         // line of its own, not glued to it. Until the first line is written the appends go one
@@ -1862,9 +1870,10 @@ pub(crate) fn stored_shapes() -> HashMap<(u64, usize), (ImageDim, NumClass)> {
 
 pub(crate) fn keep_shape(key: u64, r: usize, shape: (ImageDim, NumClass)) {
     let Some(p) = shapes_path() else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = f.write_all(shape_line(key, r, shape).as_bytes());
-    }
+    let line = shape_line(key, r, shape);
+    super::aside::later(move || {
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(line.as_bytes()));
+    });
 }
 
 #[cfg(test)]

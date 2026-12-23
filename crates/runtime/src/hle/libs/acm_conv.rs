@@ -16,11 +16,15 @@
 //! first one shows.
 //!
 //! Other titles use other sizes: GTA VI's blocks are 256 samples (512-point spectra), its set has
-//! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024. Only those
-//! have the 4 samples before an output (`lead`). GTA's code (eboot+0x838ee80 and +0x838f370 set a
-//! reverb up, +0x78a123 copies its outputs) allocates an output's state and the output as two
-//! blocks of samples in one piece and copies from the output's first sample: 4 more overwrote the
-//! heap header after it. Its state buffers are cleared at each set-up, so the marker works there.
+//! no partition gains (a null pointer: all 1).
+//!
+//! An output is one block, from its buffer's first sample, whatever the size. The title whose
+//! module is described above makes its buffers 4 samples longer, but reads from the first one
+//! (eboot+0x1dfc670) and puts the samples a resampler needs before it there itself (+0x1dfc833).
+//! Others have exactly a block: Wolverine (1024 samples: eboot+0x18f30, read at +0x19380) and
+//! GTA VI (eboot+0x838ee80, +0x838f370, read at +0x78a123). 4 samples more, as this once wrote,
+//! overwrite the header of the heap block behind: both then crashed in their heap's free, now and
+//! then. GTA's state buffers are cleared at each set-up, so the marker works there.
 //!
 //! Layouts (offsets in bytes):
 //! - convolver: u32 block, u32 partitions (its capacity: 248 where seen,
@@ -33,8 +37,7 @@
 //!   (partitions x 2048 f16), u64 sizes (partitions x 2 u16: bytes)} per
 //!   channel.
 //! - output: u32 block, u32 channels, +8 list of state buffers (block f32),
-//!   +0x10 list of output buffers (4 + block f32: the block before's last 4
-//!   samples, then the block).
+//!   +0x10 list of output buffers (block f32).
 
 use super::acm_fft::{C, fft, half};
 use parking_lot::Mutex;
@@ -59,8 +62,6 @@ struct State {
     /// whether its frame was (its spectrum is zero: skipped, not stored).
     prev_zero: Vec<bool>,
     zero: Vec<Vec<bool>>,
-    /// Per output channel: the last 4 samples written.
-    last4: Vec<[f32; 4]>,
     /// The job count when last used (states of convolvers the title no
     /// longer submits are dropped).
     used: u64,
@@ -77,7 +78,6 @@ impl State {
             pos: 0,
             prev_zero: vec![true; inputs],
             zero: vec![vec![true; parts]; inputs],
-            last4: vec![[0.0; 4]; channels],
             used: 0,
         }
     }
@@ -87,7 +87,6 @@ impl State {
         self.prev.iter_mut().for_each(|p| p.fill(0.0));
         self.prev_zero.fill(true);
         self.zero.iter_mut().for_each(|z| z.fill(true));
-        self.last4.fill([0.0; 4]);
         self.pos = 0;
     }
 }
@@ -113,11 +112,6 @@ fn half_table() -> &'static [f32] {
 /// waited long enough for the sound to run dry: a mapping change holds it for up to 68 ms.)
 pub(super) fn readable(a: u64, n: u64) -> bool {
     a >= 0x10000 && a.checked_add(n).is_some() && crate::mem::readable(a, n)
-}
-
-/// Samples of the block before that an output starts with (module docs).
-fn lead(block: usize) -> usize {
-    if block == 1024 { 4 } else { 0 }
 }
 
 unsafe fn rd64(a: u64) -> u64 {
@@ -177,14 +171,14 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         let bad = [
             ("spectra", !readable(spec_at, (4 * block * iparts) as u64)),
             ("partition sizes", sizes_at != 0 && !readable(sizes_at, 4 * iparts as u64)),
-            ("output", !readable(ob, 4 * (block + lead(block)) as u64)),
+            ("output", !readable(ob, 4 * block as u64)),
         ];
         if let Some((what, _)) = bad.iter().find(|b| b.1) {
             return Err(format!("channel {c}'s {what} not readable (pair {pair:#x}: spectra {spec_at:#x}, sizes {sizes_at:#x}; output {ob:#x}; {iparts} partitions of {block})"));
         }
         let sizes: &[u16] = if sizes_at == 0 { full.get_or_init(|| vec![(4 * block) as u16; 2 * iparts]) } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
         ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), sizes) });
-        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + lead(block)) });
+        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block) });
     }
     let mut dry = Vec::with_capacity(inputs);
     for i in 0..inputs {
@@ -242,8 +236,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
 }
 
 /// One block: the inputs' `dry` samples in, each channel's output buffer
-/// (`out`: what it has over a block of the last block's last samples (at most 4), then this block) from its
-/// impulse response `ir` (packed half-float spectra of 2048 values per
+/// (`out`, one block) from its impulse response `ir` (packed half-float spectra of 2048 values per
 /// partition, sizes in bytes per partition), partition gains `pgain` and
 /// gain. `lv`: levels (`LEVELS`).
 fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32], gain: f32, out: &mut [&mut [f32]], lv: &mut [f64; 6]) {
@@ -305,21 +298,19 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
         } else {
             y.fill(0.0);
         }
-        let lead = o.len() - block;
-        o[..lead].copy_from_slice(&st.last4[c][4 - lead..]);
+        debug_assert_eq!(o.len(), block);
         for k in 0..block {
             let v = y[block + k] * gain;
             if v.is_finite() {
-                o[lead + k] = v;
+                o[k] = v;
                 lv[2] += v as f64 * v as f64;
                 lv[4] = lv[4].max(v.abs() as f64);
             } else {
-                o[lead + k] = 0.0;
+                o[k] = 0.0;
                 lv[5] += 1.0;
             }
         }
         lv[3] += block as f64;
-        st.last4[c].copy_from_slice(&o[block + lead - 4..]);
     }
 }
 
@@ -424,6 +415,54 @@ mod tests {
             .collect()
     }
 
+    /// A job as a title submits it writes its output's one block and nothing behind it: titles
+    /// make the buffer exactly that long, and their heap's next header follows.
+    #[test]
+    fn a_job_writes_nothing_behind_its_output() {
+        crate::mem::reserve_guest_range().unwrap();
+        for (n, block) in [256usize, 1024].into_iter().enumerate() {
+            let at = crate::mem::GUEST_BASE + 0x7_3000_0000 + n as u64 * 0x10_0000;
+            crate::mem::MEM.lock().map(at, 0x10_0000, crate::mem::VmaKind::Internal, 3, 0, 0, "reverb output test").unwrap();
+            let bytes = 4 * block as u64;
+            // (The structures, then the buffers, each on a page of its own.)
+            let (conv, irs, out, pair, lists) = (at, at + 0x100, at + 0x200, at + 0x300, at + 0x400);
+            let (spectra, dry, output) = (at + 0x10000, at + 0x20000, at + 0x30000);
+            let w32 = |a: u64, v: u32| unsafe { (a as *mut u32).write_unaligned(v) };
+            let w64 = |a: u64, v: u64| unsafe { (a as *mut u64).write_unaligned(v) };
+            for (s, third) in [(conv, 1), (irs, 1)] {
+                w32(s, block as u32);
+                w32(s + 4, 1);
+                w32(s + 8, third);
+            }
+            w64(conv + 0x18, lists);
+            w64(conv + 0x20, lists + 0x20);
+            w64(lists + 0x20, dry);
+            w64(irs + 0x18, lists + 0x30);
+            w64(lists + 0x30, pair);
+            w64(pair, spectra);
+            w32(out, block as u32);
+            w32(out + 4, 1);
+            w64(out + 0x10, lists + 0x40);
+            w64(lists + 0x40, output);
+            for (i, v) in noise(2 * block, 5).iter().enumerate() {
+                unsafe { (spectra as *mut u16).add(i).write(to_half(*v)) };
+            }
+            for (i, v) in noise(block, 9).iter().enumerate() {
+                unsafe { (dry as *mut f32).add(i).write(*v) };
+            }
+            const GUARD: u32 = 0xDEAD_BEEF;
+            for k in 0..16 {
+                w32(output + bytes + 4 * k, GUARD);
+            }
+            for _ in 0..2 {
+                run(conv, irs, 1.0, out).unwrap();
+            }
+            let o = unsafe { std::slice::from_raw_parts(output as *const u32, block + 16) };
+            assert!(o[..block].iter().any(|&v| v != 0), "the block is written ({block} samples)");
+            assert!(o[block..].iter().all(|&v| v == GUARD), "written behind an output of {block} samples: {:x?}", &o[block..]);
+        }
+    }
+
     /// A state set up again in place gives what a new one gives.
     #[test]
     fn a_cleared_state_is_as_new() {
@@ -435,7 +474,7 @@ mod tests {
                 (0..5)
                     .flat_map(|b| {
                         let input = noise(block, seed + b);
-                        let mut buf = vec![0f32; block + lead(block)];
+                        let mut buf = vec![0f32; block];
                         process(st, &[&input], &[(&spectra[..], &sizes[..])], &pgain, 0.5, &mut [&mut buf[..]], &mut [0.0; 6]);
                         buf
                     })
@@ -500,17 +539,12 @@ mod tests {
         for b in 0..blocks {
             let dry = [&input[b * block..(b + 1) * block]];
             let ir: Vec<(&[u16], &[u16])> = spectra.iter().map(|s| (&s[..], &sizes[..])).collect();
-            let lead = lead(block);
-            let mut bufs = vec![vec![0f32; block + lead]; channels];
+            let mut bufs = vec![vec![0f32; block]; channels];
             let mut outs: Vec<&mut [f32]> = bufs.iter_mut().map(|v| &mut v[..]).collect();
             let mut lv = [0f64; 6];
             process(&mut st, &dry, &ir, &pgain, gain, &mut outs, &mut lv);
             for c in 0..channels {
-                if b > 0 {
-                    // The last block's last 4 samples come first.
-                    assert_eq!(&bufs[c][..lead], &got[c][got[c].len() - lead..]);
-                }
-                got[c].extend_from_slice(&bufs[c][lead..]);
+                got[c].extend_from_slice(&bufs[c]);
             }
         }
         for c in 0..channels {
@@ -538,7 +572,7 @@ mod tests {
         let input = noise(BLOCK, 4);
         let mut st = State::new(BLOCK, parts, channels, 1);
         let ir: Vec<(&[u16], &[u16])> = spectra.iter().map(|s| (&s[..], &sizes[..])).collect();
-        let mut bufs = vec![vec![0f32; BLOCK + 4]; channels];
+        let mut bufs = vec![vec![0f32; BLOCK]; channels];
         let mut lv = [0f64; 6];
         let fft = Fft::new(N);
         let t = std::time::Instant::now();
@@ -571,7 +605,7 @@ mod tests {
         let pgain = vec![1.0f32; parts];
         let input = noise(block, 4);
         let mut states: Vec<State> = (0..9).map(|_| State::new(block, parts, 1, 1)).collect();
-        let mut buf = vec![0f32; block + lead(block)];
+        let mut buf = vec![0f32; block];
         let mut lv = [0f64; 6];
         let mut run = |n: usize| {
             let t = std::time::Instant::now();

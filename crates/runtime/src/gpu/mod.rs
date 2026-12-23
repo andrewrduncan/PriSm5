@@ -3138,6 +3138,7 @@ pub mod pcache;
 #[cfg_attr(gpu_metal, path = "off/reconv.rs")]
 pub mod reconv;
 pub mod trcache;
+pub mod aside;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
@@ -4565,6 +4566,11 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    // (A leak shows here before the limit stops the title.)
+    #[cfg(target_os = "linux")]
+    if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
+        s.push_str(&format!("    open files of this process: {}\n", fds.count()));
+    }
     s.push_str(&segreserve::line());
     s.push_str(&still::line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);

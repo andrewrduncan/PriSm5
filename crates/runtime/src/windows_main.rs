@@ -757,6 +757,7 @@ pub fn shutdown(code: i32) -> ! {
     gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
+    gpu::aside::flush_at_end();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
     pgo_write();
