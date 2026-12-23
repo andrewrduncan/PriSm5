@@ -11037,11 +11037,14 @@ fn tess_fit(front: u64, back: u64, hw: u32, out_cp: u32, slot: u64) -> Option<u3
     if let Some(&r) = FITS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
         return r;
     }
-    let mut code: Vec<rdna::Inst> = f.as_ref().clone();
-    if let Some((b, _)) = &b {
-        code.extend(b.iter().copied());
+    let l = rdna::offchip::layout_of_halves(&f, b.as_ref().map(|(b, _)| &b[..]), 2);
+    if l.unknown != 0 {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::info!("gpu: hull {front:#x}+{back:#x}: {} off-chip slot stores whose address is not followed, the first at {:#x} of its half ({} followed)", l.unknown, l.first_unknown.unwrap_or(0), l.stores.len());
+        }
     }
-    let r = rdna::offchip::layout(&code, 2).fits(hw, out_cp, slot);
+    let r = l.fits(hw, out_cp, slot);
     FITS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, r);
     r
 }

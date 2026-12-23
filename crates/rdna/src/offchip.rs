@@ -55,6 +55,24 @@ pub struct Layout {
     pub stores: Vec<Store>,
     /// Stores to the slot whose address this does not follow.
     pub unknown: u32,
+    /// The first of them (its byte offset in its half), for the log.
+    pub first_unknown: Option<u32>,
+}
+
+/// The slot's stores of a merged program's two halves, each read from its own start with the ids
+/// in v1 (the back half reads them there; the front half's later use of v1 does not reach it). The
+/// front half is read up to its jump to the back half (`s_setpc_b64`) or its end: what follows in
+/// memory is not its code.
+pub fn layout_of_halves(front: &[Inst], back: Option<&[Inst]>, slot_sgpr: u16) -> Layout {
+    let end = front.iter().position(|i| matches!(i.name(), Some("s_setpc_b64" | "s_endpgm"))).map_or(front.len(), |k| k + 1);
+    let mut l = layout(&front[..end], slot_sgpr);
+    if let Some(b) = back {
+        let m = layout(b, slot_sgpr);
+        l.stores.extend(m.stores);
+        l.first_unknown = l.first_unknown.or(m.first_unknown);
+        l.unknown += m.unknown;
+    }
+    l
 }
 
 impl Layout {
@@ -163,16 +181,13 @@ pub fn layout(code: &[Inst], slot_sgpr: u16) -> Layout {
                     };
                     match at {
                         Some(a) => out.stores.push(Store { at: a.add(Aff::k(ins.buf_offset() as i64)), size }),
-                        None => out.unknown += 1,
-                    }
-                } else if !name.contains("store") && !name.contains("atomic") {
-                    // A load writes its VGPRs.
-                    let d = ins.vdst() as usize;
-                    for k in 0..4 {
-                        if d + k < 256 {
-                            v[d + k] = None;
+                        None => {
+                            out.unknown += 1;
+                            out.first_unknown.get_or_insert(ins.pc);
                         }
                     }
+                } else if !name.contains("store") && !name.contains("atomic") || name.contains("_rtn") || ins.glc() && name.contains("atomic") {
+                    forget(&mut v, ins.vdst(), written_dwords(ins, name));
                 }
             }
             Enc::Smem => {
@@ -184,19 +199,42 @@ pub fn layout(code: &[Inst], slot_sgpr: u16) -> Layout {
                 }
             }
             Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Vop3p | Enc::Vintrp => {
-                if !name.contains("store") && !name.contains("write") {
-                    let d = ins.vdst() as usize;
-                    for k in 0..4 {
-                        if d + k < 256 {
-                            v[d + k] = None;
-                        }
-                    }
+                if !name.contains("store") && !name.contains("write") || name.contains("_rtn") {
+                    forget(&mut v, ins.vdst(), written_dwords(ins, name));
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// VGPRs `n` from `d` on hold values this does not follow.
+fn forget(v: &mut [Option<Val>; 256], d: u16, n: usize) {
+    for k in 0..n {
+        if let Some(x) = v.get_mut(d as usize + k) {
+            *x = None;
+        }
+    }
+}
+
+/// The dwords a memory instruction writes to its VGPRs (from its name; an image load's from its
+/// channel mask, plus one for a residency status); 4 where the name does not say.
+fn written_dwords(ins: &Inst, name: &str) -> usize {
+    if ins.enc == Enc::Mimg {
+        return (ins.mimg_dmask().count_ones() as usize).max(1) + (ins.mimg_tfe_lwe() != 0) as usize;
+    }
+    let tail = name.rsplit('_').next().unwrap_or("");
+    let n: usize = match tail {
+        "x" | "dword" | "b32" | "u8" | "i8" | "u16" | "i16" | "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short" | "f32" | "u32" | "i32" => 1,
+        "xy" | "dwordx2" | "b64" | "f64" | "u64" | "i64" => 2,
+        "xyz" | "dwordx3" | "b96" => 3,
+        "xyzw" | "dwordx4" | "b128" => 4,
+        _ => 4,
+    };
+    // (ds_read2: two of them; a 16-bit format load packs two channels a dword.)
+    let n = if name.starts_with("ds_read2") { 2 * n } else { n };
+    if name.contains("_d16_") { n.div_ceil(2) } else { n }
 }
 
 fn sconst(ins: &Inst, code: u16, s: &[Option<i64>; 128]) -> Option<i64> {
@@ -354,6 +392,22 @@ mod tests {
         let l = layout(&crate::decode_program(&a.words()).unwrap(), 2);
         assert_eq!(l.unknown, 1);
         assert_eq!(l.fits(63, 4, 0x8000), None);
+    }
+
+    #[test]
+    fn a_one_dword_load_leaves_the_registers_after_it_alone() {
+        // (GT7's race hull loads into v23 with v26 holding the point id.)
+        let mut a = Asm::new();
+        a.vop3("v_bfe_u32", 26, &[V(1), I(8), I(5)], Mods::default());
+        a.vop2("v_and_b32", 27, L(0xFF), 1);
+        a.mubuf("buffer_load_format_x", 23, 0, 20, I(0), 0, false, true);
+        a.ds("ds_read_b32", 24, 15, 0, 0, 12);
+        a.vop2("v_mul_u32_u24", 19, L(0xA0), 26);
+        a.vop3("v_mad_u32_u24", 28, &[L(0x280), V(27), V(19)], Mods::default());
+        a.mubuf("buffer_store_dword", 12, 28, 84, S(2), 0, true, false);
+        a.end();
+        let l = layout(&crate::decode_program(&a.words()).unwrap(), 2);
+        assert_eq!(l.stores, vec![Store { at: Aff { rel: 0x280, cp: 0xA0, c: 0 }, size: 4 }], "{l:?}");
     }
 
     #[test]
