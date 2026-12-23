@@ -594,25 +594,54 @@ pub fn optional_count() -> u64 {
     STATS[OPTIONAL].load(Ordering::Relaxed)
 }
 
-/// Scans at first uses by why they ended (`ahead::END_*` or an opcode:
-/// buffer end, the command limit, another packet) and the commands found.
-static SCAN_ENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Those ended by another packet, by `why` (an opcode, 0x100 + a private
-/// operation, or another `ahead::END_*`).
-static SCAN_STOPS: [AtomicU64; 0x140] = [const { AtomicU64::new(0) }; 0x140];
+/// `DS_SCAN_GOES_ON=0`: a scan at a first use ends with the buffer it starts in, as before
+/// 2026-12-23 (for a comparison).
+pub fn scan_goes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SCAN_GOES_ON").ok().as_deref() != Some("0"))
+}
 
-/// A scan at a first use ended for `why` after finding `n` commands.
-pub fn note_scan_end(why: usize, n: usize) {
+/// Scans at first uses by why they ended.
+struct Ends {
+    /// The last buffer's end, the command limit, another packet; and the commands found.
+    ends: [AtomicU64; 4],
+    /// Those ended by another packet, by `why` (an opcode, 0x100 + a private operation, or
+    /// another `ahead::END_*`).
+    stops: [AtomicU64; 0x140],
+}
+
+/// Of dispatches, of draws.
+static SCAN_ENDS: [Ends; 2] = [const { Ends { ends: [const { AtomicU64::new(0) }; 4], stops: [const { AtomicU64::new(0) }; 0x140] } }; 2];
+/// Buffers those scans went on into.
+static SCAN_BUFFERS: AtomicU64 = AtomicU64::new(0);
+
+/// A scan at a first use (`gfx`: a draw's) ended for `why` after finding `n` commands.
+pub fn note_scan_end(gfx: bool, why: usize, n: usize) {
+    let e = &SCAN_ENDS[gfx as usize];
     let k = match why {
         super::ahead::END_BUFFER => 0,
         super::ahead::END_MAX => 1,
         _ => 2,
     };
     if k == 2 {
-        SCAN_STOPS[why.min(0x13F)].fetch_add(1, Ordering::Relaxed);
+        e.stops[why.min(0x13F)].fetch_add(1, Ordering::Relaxed);
     }
-    SCAN_ENDS[k].fetch_add(1, Ordering::Relaxed);
-    SCAN_ENDS[3].fetch_add(n as u64, Ordering::Relaxed);
+    e.ends[k].fetch_add(1, Ordering::Relaxed);
+    e.ends[3].fetch_add(n as u64, Ordering::Relaxed);
+}
+
+pub fn note_scan_buffers(n: u32) {
+    SCAN_BUFFERS.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+fn scan_ends(gfx: bool) -> String {
+    let e = &SCAN_ENDS[gfx as usize];
+    let mut stops: Vec<(usize, u64)> = e.stops.iter().enumerate().map(|(k, c)| (k, c.load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+    stops.sort_by(|a, b| b.1.cmp(&a.1));
+    let stops: Vec<String> = stops.iter().take(6).map(|(k, n)| format!("{k:#x} {n}")).collect();
+    let stops = if stops.is_empty() { String::new() } else { format!(" (by {})", stops.join(", ")) };
+    let [end, max, other, found] = [0, 1, 2, 3].map(|k| e.ends[k].load(Ordering::Relaxed));
+    format!("ended by their last buffer's end {end}, the command limit {max}, another packet {other}{stops}; {found} commands found")
 }
 
 /// One status line ("" before any scan).
@@ -621,9 +650,11 @@ pub fn status() -> String {
     let g: Vec<u64> = GFX.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let gfx = if g[0] > 0 {
         format!(
-            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
+            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
             g[0],
             g[9] / 1_000_000,
+            scan_ends(true),
+            SCAN_BUFFERS.load(Ordering::Relaxed),
             g[1],
             g[2],
             g[8],
@@ -640,18 +671,11 @@ pub fn status() -> String {
         return gfx;
     }
     let (waits, wait_ns, dups) = super::exec::inflight_stats();
-    let mut stops: Vec<(usize, u64)> = SCAN_STOPS.iter().enumerate().map(|(k, c)| (k, c.load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
-    stops.sort_by(|a, b| b.1.cmp(&a.1));
-    let stops: Vec<String> = stops.iter().take(6).map(|(k, n)| format!("{k:#x} {n}")).collect();
-    let stops = if stops.is_empty() { String::new() } else { format!(" (by {})", stops.join(", ")) };
     format!(
-        "    pipelines compiled ahead: {} scans at first uses ({} ms; ended by their buffer's end {}, the command limit {}, another packet {}{stops}; {} commands found), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
+        "    pipelines compiled ahead: {} scans at first uses ({} ms; {}), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
         s[SCANS],
         s[SCAN_NS] / 1_000_000,
-        SCAN_ENDS[0].load(Ordering::Relaxed),
-        SCAN_ENDS[1].load(Ordering::Relaxed),
-        SCAN_ENDS[2].load(Ordering::Relaxed),
-        SCAN_ENDS[3].load(Ordering::Relaxed),
+        scan_ends(false),
         s[JOBS],
         WORKERS.load(Ordering::Relaxed),
         s[AGAIN],
