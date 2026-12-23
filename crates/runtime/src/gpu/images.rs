@@ -4878,6 +4878,13 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
 
 /// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
 pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Moves on whenever a CMASK may need marking again (`Images::cmask_to_expand` can answer yes where
+/// it said no): named a target's anew, cleared, written over. A draw's 'no' for a CMASK holds
+/// until it moves (`Exec::expand_cmasks`).
+pub static CMASK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn cmask_moved() {
+    CMASK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 /// `Images::cmask_written_over` on: macOS by default, `DS_CMASK_REARM=1|0` chooses.
 fn cmask_rearm() -> bool {
@@ -13519,6 +13526,7 @@ impl Images {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn name_test_cmask(&mut self, meta: u64) {
         self.cmask_meta.insert(meta);
+        cmask_moved();
     }
 
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
@@ -13529,7 +13537,9 @@ impl Images {
     /// A fast clear of a CMASK target was applied to its image: its CMASK holds the title's
     /// clear codes again.
     pub fn cmask_cleared(&mut self, meta: u64) {
-        self.cmask_expanded.remove(&meta);
+        if self.cmask_expanded.remove(&meta) {
+            cmask_moved();
+        }
     }
 
     /// The clear in the HTILE at `meta` was applied to `key`, or to a run of its layers that
@@ -13568,6 +13578,7 @@ impl Images {
         let before = self.cmask_expanded.len();
         self.cmask_expanded.retain(|&m| !(m >= base && m < end));
         if self.cmask_expanded.len() != before {
+            cmask_moved();
             CMASK_AGAIN.fetch_add((before - self.cmask_expanded.len()) as u64, std::sync::atomic::Ordering::Relaxed);
             static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap();
@@ -15528,7 +15539,9 @@ impl Images {
             }
         }
         if s.cmask && s.meta != 0 {
-            self.cmask_meta.insert(s.meta);
+            if self.cmask_meta.insert(s.meta) {
+                cmask_moved();
+            }
         } else if s.meta != 0 && self.cmask_meta.remove(&s.meta) {
             // (The block holds another kind of metadata now: transient memory.)
             self.cmask_expanded.remove(&s.meta);

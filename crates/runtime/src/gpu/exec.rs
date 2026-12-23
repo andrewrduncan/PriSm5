@@ -22063,8 +22063,22 @@ impl Exec {
     /// CMASK: 4 bits a 8x8 tile over the surface padded to 512x512-pixel blocks (81920 bytes
     /// for 3840x2160, what that title's reader binds).
     pub(crate) fn expand_cmasks(&mut self, targets: &[(u64, u32, u32)]) {
+        // (Asked per CMASK target at every full draw: this thread keeps each CMASK's last 'no' with
+        // the generation it was given at, `images::CMASK_GEN`, and takes the image cache's lock only
+        // once that moved.)
+        thread_local! {
+            static NO: std::cell::RefCell<HashMap<u64, u64, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+        }
         for &(meta, w, h) in targets {
-            if meta == 0 || !super::images::with(|im| im.cmask_to_expand(meta)) {
+            if meta == 0 {
+                continue;
+            }
+            let g = super::images::CMASK_GEN.load(Ordering::Acquire);
+            if NO.with(|n| n.borrow().get(&meta) == Some(&g)) {
+                continue;
+            }
+            if !super::images::with(|im| im.cmask_to_expand(meta)) {
+                NO.with(|n| n.borrow_mut().insert(meta, g));
                 continue;
             }
             let len = (w.next_multiple_of(512) as u64 / 8) * (h.next_multiple_of(512) as u64 / 8) / 2;
