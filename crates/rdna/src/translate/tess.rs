@@ -15,9 +15,11 @@
 //! index giving the patch and the corner. The pass's parameters reach both stages in user
 //! SGPRs after the program's own ([`Tess::param_sgpr`]): HS first patch, patches, the index
 //! buffer's address (low, high) and the base vertex; DS the first patch and the factor ring's
-//! address. A draw of several instances numbers its patches through all of them, as the console
-//! fills its threadgroups: patch g is patch g % n of instance g / n, n (the patches an instance has)
-//! being one more parameter of both stages ([`Tess::instanced`]). The tessellator discards a patch with an outer factor that is not above zero (how
+//! address / 256. A draw of several instances numbers its patches through all of them, as the console
+//! fills its threadgroups: patch g is patch g % n of instance g / n, n being the patches an instance
+//! has ([`Tess::instanced`]): one more HS parameter, and in the DS's first one, beside the first
+//! patch's number within its instance ([`ds_first`]; a domain program with 30 user SGPRs of its own,
+//! Ghost of Yotei's fire, leaves room for two). The tessellator discards a patch with an outer factor that is not above zero (how
 //! hull programs cull; such a patch's outputs may never have been written): the domain pass reads
 //! its patch's outer factors and gives a discarded one three times the same corner.
 
@@ -34,10 +36,27 @@ pub const DOMAIN_QUAD: u32 = 2;
 /// Parameter SGPRs of a pass (after the program's user SGPRs).
 pub const HS_PARAMS: u32 = 5;
 pub const DS_PARAMS: u32 = 1;
-/// The factor ring's address (low, high), after [`DS_PARAMS`] where [`Tess::cull`] is set.
-pub const DS_CULL_PARAMS: u32 = 2;
-/// The patches an instance has, last, where [`Tess::instanced`] is set.
+/// The factor ring's address / 256 (it starts on such a boundary, VGT_TF_MEMORY_BASE), after
+/// [`DS_PARAMS`] where [`Tess::cull`] is set.
+pub const DS_CULL_PARAMS: u32 = 1;
+/// The patches an instance has, the HS pass's last parameter where [`Tess::instanced`] is set.
 pub const INSTANCE_PARAMS: u32 = 1;
+/// The most patches an instance may have where a draw has several ([`ds_first`]).
+pub const MOST_PER_INSTANCE: u32 = 0xFFFF;
+
+/// The DS pass's first parameter: the pass's first patch; of a draw of several instances, its
+/// number within its instance [15:0] and the patches an instance has [31:16].
+pub fn ds_first(first: u32, per_instance: Option<u32>) -> u32 {
+    match per_instance {
+        Some(n) => first % n | n << 16,
+        None => first,
+    }
+}
+
+/// The factor ring's address as the DS pass gets it, where it can have it so.
+pub fn ds_ring(ring: u64) -> Option<u32> {
+    if ring == 0 || ring & 0xFF != 0 { None } else { u32::try_from(ring >> 8).ok() }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Tess {
@@ -100,16 +119,15 @@ impl Tess {
 
     /// SGPRs the pass's parameters take.
     pub fn params(&self) -> u32 {
-        let own = match self.mode {
-            MODE_HS => HS_PARAMS,
+        match self.mode {
+            MODE_HS => HS_PARAMS + if self.instanced { INSTANCE_PARAMS } else { 0 },
             _ => DS_PARAMS + if self.cull { DS_CULL_PARAMS } else { 0 },
-        };
-        own + if self.instanced { INSTANCE_PARAMS } else { 0 }
+        }
     }
 
-    /// The SGPR with the patches an instance has (`instanced`).
+    /// The HS pass's SGPR with the patches an instance has (`instanced`).
     pub fn per_instance_sgpr(&self) -> Option<u32> {
-        self.instanced.then(|| self.param_sgpr + self.params() - 1)
+        (self.instanced && self.mode == MODE_HS).then(|| self.param_sgpr + self.params() - 1)
     }
 
     /// Outer factors of a patch, the first ones of its record in the factor ring.
@@ -155,14 +173,23 @@ mod tests {
         assert_eq!(Tess::unpack(t.pack()), Some(t));
         let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, cull: true, ..t };
         assert_eq!(Tess::unpack(d.pack()), Some(d));
-        assert_eq!((t.params(), d.params(), Tess { cull: false, ..d }.params()), (5, 3, 1));
-        // Several instances: one more parameter, the last, and no other bit moves.
+        assert_eq!((t.params(), d.params(), Tess { cull: false, ..d }.params()), (5, 2, 1));
+        // Several instances: one more HS parameter, the last, none for the DS, and no other bit moves.
         let (ti, di) = (Tess { instanced: true, ..t }, Tess { instanced: true, ..d });
         assert_eq!((Tess::unpack(ti.pack()), Tess::unpack(di.pack())), (Some(ti), Some(di)));
         assert_eq!(ti.pack() ^ t.pack(), 1 << 45);
-        assert_eq!((ti.params(), di.params()), (6, 4));
-        assert_eq!((t.per_instance_sgpr(), ti.per_instance_sgpr(), di.per_instance_sgpr()), (None, Some(22), Some(17)));
+        assert_eq!((ti.params(), di.params()), (6, 2));
+        assert_eq!((t.per_instance_sgpr(), ti.per_instance_sgpr(), di.per_instance_sgpr()), (None, Some(22), None));
         assert_eq!(Tess::unpack(0), None);
+    }
+
+    #[test]
+    fn domain_parameters_fit_a_register_each() {
+        assert_eq!((ds_first(130, None), ds_first(130, Some(1)), ds_first(130, Some(50))), (130, 1 << 16, 30 | 50 << 16));
+        assert_eq!(ds_first(0xFFFE, Some(MOST_PER_INSTANCE)), 0xFFFF_FFFE);
+        // Ghost of Yotei's ring; none, one off the boundary and one too high for a register.
+        assert_eq!(ds_ring(0x50_0001_1000), Some(0x5000_0110));
+        assert_eq!((ds_ring(0), ds_ring(0x1080), ds_ring(1 << 40)), (None, None, None));
     }
 
     #[test]

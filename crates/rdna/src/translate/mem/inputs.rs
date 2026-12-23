@@ -355,7 +355,7 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     Ok(())
 }
 
-/// Patch `g` of a tessellated draw as (the patch within its instance, the instance): itself and 0
+/// Patch `g` of a tessellated draw's hull pass as (the patch within its instance, the instance): itself and 0
 /// without instances (`Tess::instanced`).
 fn tess_patch_of(tr: &mut T, t: crate::translate::tess::Tess, g: Word) -> R<(Word, Word)> {
     let u = tr.t.u32;
@@ -490,10 +490,12 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let c = e(tr.b.u_mod(u, None, vid, kv))?;
     // (A patch the hull stage discarded: all its vertices at one corner, triangles without area.)
     let c = if t.cull {
-        let lo = tr.sreg(t.param_sgpr + 1)?;
-        let hi = tr.sreg(t.param_sgpr + 2)?;
+        // (The ring's address / 256.)
+        let ring = tr.sreg(t.param_sgpr + 1)?;
         let u64t = tr.t.u64;
-        let base = access::u64_of(tr, lo, hi)?;
+        let ring = e(tr.b.u_convert(u64t, None, ring))?;
+        let k8 = tr.u(8);
+        let base = e(tr.b.shift_left_logical(u64t, None, ring, k8))?;
         let kb = tr.u(t.tf_bytes);
         let off = e(tr.b.i_mul(u, None, pi, kb))?;
         let off = e(tr.b.u_convert(u64t, None, off))?;
@@ -540,8 +542,16 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     let tgx = e(tr.b.u_div(u, None, pi, kppt))?;
     let rel = e(tr.b.u_mod(u, None, pi, kppt))?;
     tr.set_vreg_raw(7, rel)?;
-    let pid = e(tr.b.i_add(u, None, first, pi))?;
-    let (pid, _) = tess_patch_of(tr, t, pid)?;
+    // (`tess::ds_first`)
+    let pid = if t.instanced {
+        let (mask, k16) = (tr.u(0xFFFF), tr.u(16));
+        let start = e(tr.b.bitwise_and(u, None, first, mask))?;
+        let n = e(tr.b.shift_right_logical(u, None, first, k16))?;
+        let g = e(tr.b.i_add(u, None, start, pi))?;
+        e(tr.b.u_mod(u, None, g, n))?
+    } else {
+        e(tr.b.i_add(u, None, first, pi))?
+    };
     tr.set_vreg_raw(8, pid)?;
     let ks = tr.u(t.slot_log2);
     let s4 = e(tr.b.shift_left_logical(u, None, tgx, ks))?;
