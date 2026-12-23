@@ -15,6 +15,7 @@ pub mod rpc;
 ///   key <input> [ms]         hold a key of the keyboard layout (controls.txt names:
 ///                            `key W 1000`; default 200 ms)
 ///   stick l|r <x> <y> [ms]   hold a stick at a tilt (-128..127 from the centre; default 1000 ms)
+///   swipe <x> <y> <x2> <y2> [ms]   draw a finger across the touch pad (1920x1080; default 500 ms)
 ///   find32 <hex u32>|<lo>-<hi>  guest addresses (4-byte aligned) holding a 32-bit value (first 64)
 ///   fscan start|changed|same|floats [+|-|=|*]  search the title's flexible memory for a value by
 ///                            how it changes (pages, then f32 values; see `fscan`)
@@ -425,6 +426,18 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         Ok(())
                     }
                     _ => Err("usage: stick l|r <x> <y> [ms]".into()),
+                }
+            }
+            "swipe" => {
+                // `swipe <x> <y> <x2> <y2> [ms]`: a finger across the touch pad, no click.
+                let v: Vec<u64> = parts.by_ref().map_while(|v| v.parse().ok()).collect();
+                match v[..] {
+                    [x, y, x2, y2, ref ms @ ..] if ms.len() < 2 => {
+                        let at = |x: u64, y: u64| (x.min(u16::MAX as u64) as u16, y.min(u16::MAX as u64) as u16);
+                        input::swipe(at(x, y), at(x2, y2), Duration::from_millis(ms.first().copied().unwrap_or(500)));
+                        Ok(())
+                    }
+                    _ => Err("usage: swipe <x> <y> <x2> <y2> [ms]".into()),
                 }
             }
             "poke" => {

@@ -291,6 +291,53 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
     g.push((if flips > 0 { now } else { now + dur }, right, x.clamp(-128, 127), y.clamp(-128, 127), u64::MAX, flips));
 }
 
+/// A finger drawn across the touch pad by the control channel (`swipe`).
+#[derive(Clone, Copy, Debug)]
+struct Swipe {
+    /// The stroke's number: each is a contact of its own.
+    stroke: u32,
+    start: std::time::Instant,
+    dur: std::time::Duration,
+    from: (u16, u16),
+    to: (u16, u16),
+}
+
+static SWIPE: parking_lot::Mutex<Option<Swipe>> = parking_lot::Mutex::new(None);
+
+/// The touch surface's size in the pad's own units (scePadGetControllerInformation).
+pub const TOUCH_SIZE: (u16, u16) = (1920, 1080);
+
+/// Control channel `swipe`: a finger touches the pad at `from` and moves in a straight line to
+/// `to` in `dur`, then lifts; no click. (Yōtei has the player write names on the pad.)
+pub fn swipe(from: (u16, u16), to: (u16, u16), dur: std::time::Duration) {
+    static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let on = |p: (u16, u16)| (p.0.min(TOUCH_SIZE.0 - 1), p.1.min(TOUCH_SIZE.1 - 1));
+    note_device(DEVICE_PAD);
+    let stroke = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *SWIPE.lock() = Some(Swipe { stroke, start: std::time::Instant::now(), dur, from: on(from), to: on(to) });
+}
+
+/// Where the finger of `s` is at `now`; None once it has lifted.
+fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
+    let t = now.saturating_duration_since(s.start);
+    if t >= s.dur {
+        return None;
+    }
+    let part = t.as_secs_f32() / s.dur.as_secs_f32();
+    let along = |a: u16, b: u16| (a as f32 + (b as f32 - a as f32) * part).round() as u16;
+    Some((s.stroke, along(s.from.0, s.to.0), along(s.from.1, s.to.1)))
+}
+
+/// The finger on the touch pad now (stroke, x, y), without a click.
+pub fn finger() -> Option<(u32, u16, u16)> {
+    let mut g = SWIPE.lock();
+    let f = finger_at(g.as_ref()?, std::time::Instant::now());
+    if f.is_none() {
+        *g = None;
+    }
+    f
+}
+
 /// The scripted presses and sticks into `st`.
 fn scripted(st: &mut PadState, flip: u64) {
     let now = std::time::Instant::now();
@@ -1271,6 +1318,16 @@ pub fn pad_state() -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A swipe's finger goes from one end to the other and lifts.
+    #[test]
+    fn a_finger_moves_across_the_touch_pad() {
+        let (start, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+        let s = Swipe { stroke: 7, start, dur: ms(400), from: (400, 900), to: (1200, 100) };
+        assert_eq!(finger_at(&s, start), Some((7, 400, 900)));
+        assert_eq!(finger_at(&s, start + ms(200)), Some((7, 800, 500)));
+        assert_eq!(finger_at(&s, start + ms(400)), None);
+    }
 
     #[test]
     fn script_parses_and_applies() {
