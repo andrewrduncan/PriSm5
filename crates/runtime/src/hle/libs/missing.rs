@@ -48,25 +48,13 @@ pub fn vblank_events(count: u64) {
 }
 
 sysv! {
-    // (Madden 27.) Temporary data has room; every PlayGo language is present; `select` sees no
-    // descriptor ready (no sockets connect offline).
+    // (Madden 27.) Temporary data has room; every PlayGo language is present.
     fn sceAppContentTemporaryDataGetAvailableSpaceKb(mount: *const u8, kb: *mut u64) -> i32 {
         if !kb.is_null() { *kb = 1 << 20; }
         0
     }
     fn scePlayGoGetLanguageMask(handle: i32, mask: *mut u64) -> i32 {
         if !mask.is_null() { *mask = u64::MAX; }
-        0
-    }
-    fn select(n: i32, r: *mut u8, w: *mut u8, e: *mut u8, timeout: *const [i64; 2]) -> i32 {
-        if !timeout.is_null() {
-            let [s, us] = *timeout;
-            std::thread::sleep(std::time::Duration::from_micros((s.max(0) as u64) * 1_000_000 + us.max(0) as u64));
-        }
-        let words = ((n.max(0) as usize) + 63) / 64 * 8;
-        for set in [r, w, e] {
-            if !set.is_null() { std::ptr::write_bytes(set, 0, words); }
-        }
         0
     }
 
@@ -323,7 +311,6 @@ fixed! {
     sceSaveDataLoadIcon => 0x809F_0008u32,
     scePlayGoPrefetchOptionalChunk => 0,
     sceSystemServiceLoadExec => 0,
-    sceVoiceGetPortAttr => 0x8080_0000u32 as i64 + 0x0a,
     sceVoiceGetResourceInfo => 0,
     sceVoiceSetThreadsParams => 0,
 }
@@ -363,9 +350,8 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAppContent", [sceAppContentAddcontMount, sceAppContentAddcontUnmount, sceAppContentTemporaryDataFormat, sceAppContentTemporaryDataGetAvailableSpaceKb]);
     reg!(r, "libSceSaveData", [sceSaveDataLoadIcon]);
     reg!(r, "libScePlayGo", [scePlayGoPrefetchOptionalChunk, scePlayGoGetLanguageMask]);
-    reg!(r, "libScePosix", [select]);
     reg!(r, "libSceSystemService", [sceSystemServiceLoadExec]);
-    reg!(r, "libSceVoice", [sceVoiceGetPortAttr, sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
+    reg!(r, "libSceVoice", [sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
     reg!(r, "libSceSharePlay", [sceSharePlayTerminate]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,
