@@ -8307,7 +8307,7 @@ impl CallTable {
 }
 
 /// The most callees a program is linked with, and a table's addresses read. A call to a callee left
-/// out ends the program for its whole wave.
+/// out returns at once.
 const MOST_CALLEES: usize = 128;
 /// How long a callee may be missing from its table before it can make room for others.
 const CALLEE_KEPT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -8546,7 +8546,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
                 let over = merge_seen(seen, &found, std::time::Instant::now(), MOST_CALLEES);
                 if over > 0 && CALLEES_OVER.fetch_max(over as u64, std::sync::atomic::Ordering::Relaxed) < over as u64 {
-                    crate::warn!("{:?} shader {addr:#x}: {over} callees of its table left out, {MOST_CALLEES} linked: a wave that calls one ends there", spec.stage);
+                    crate::warn!("{:?} shader {addr:#x}: {over} callees of its table left out, {MOST_CALLEES} linked: a call to one returns at once", spec.stage);
                 }
                 in_table = found;
                 seen.iter().map(|s| s.0).collect()
@@ -8592,6 +8592,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             // registers is read from its own code.)
             let saved = super::capture::save_program(target).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked{saved}", spec.stage, words.len());
+        }
         }
     }
     if parts.is_empty() {
