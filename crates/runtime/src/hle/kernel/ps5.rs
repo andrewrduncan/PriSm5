@@ -96,6 +96,24 @@ sysv! {
     }
 }
 
+sysv! {
+    // The kernel's stream writes (a devkit facility for streaming data off the console; NBA 2K27
+    // imports the six, none called in the logs of 2026-12-13..23): there is no such stream here,
+    // so each answers that it does not exist, with errno set, whatever its arguments.
+    fn sceKernelStreamWriteCreate() -> i32 { no_stream() }
+    fn sceKernelStreamWriteDelete() -> i32 { no_stream() }
+    fn sceKernelStreamWriteActivate() -> i32 { no_stream() }
+    fn sceKernelStreamWriteDeactivate() -> i32 { no_stream() }
+    fn sceKernelStreamWriteRead() -> i32 { no_stream() }
+    fn sceKernelStreamWriteWrite() -> i32 { no_stream() }
+}
+
+/// `sceKernelStreamWrite*`'s answer: no stream (ENOENT).
+fn no_stream() -> i32 {
+    super::set_errno(ENOENT);
+    sce(ENOENT)
+}
+
 const COREDUMP_ERROR_INVALID_ARGUMENT: i32 = 0x8118_0000u32 as i32;
 /// A call only valid in the title's crash handler, made outside one.
 const COREDUMP_ERROR_NOT_IN_HANDLER: i32 = 0x8118_0003u32 as i32;
@@ -115,6 +133,10 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelGetGPI, sceKernelGetOperationMode, sceKernelSetPrtAperture, sceKernelGetPrtAperture,
         sceKernelUuidCreate,
+    ]);
+    reg!(r, "libkernel", [
+        sceKernelStreamWriteCreate, sceKernelStreamWriteDelete, sceKernelStreamWriteActivate,
+        sceKernelStreamWriteDeactivate, sceKernelStreamWriteRead, sceKernelStreamWriteWrite,
     ]);
     reg!(r, "libSceCoredump", [
         sceCoredumpRegisterCoredumpHandler, sceCoredumpUnregisterCoredumpHandler, sceCoredumpWriteUserData,
@@ -139,6 +161,14 @@ mod coredump_tests {
             assert_eq!(sceCoredumpWriteUserString(16, 0x1000, 4), COREDUMP_ERROR_INVALID_ARGUMENT);
             assert_eq!(sceCoredumpWriteUserString(15, 0x1000, 256), 0);
             assert_eq!(sceCoredumpAttachUserFile(0, 0), COREDUMP_ERROR_INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn a_stream_write_finds_no_stream() {
+        unsafe {
+            assert_eq!(sceKernelStreamWriteCreate(), 0x8002_0002u32 as i32);
+            assert_eq!(sceKernelStreamWriteWrite(), 0x8002_0002u32 as i32);
         }
     }
 
