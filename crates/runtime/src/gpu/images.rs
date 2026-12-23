@@ -631,7 +631,10 @@ mod clear_tests {
         // The next fill of the block now waits at that target, and the pass finds it there.
         let mut pending = std::collections::HashMap::new();
         merge_clear(&mut pending, metadata[&0x8000].0, 0x8000, Some(0), 0);
+        // (Fill, eliminate, compute's writes, decompress: the second pass finds no clear, so
+        // what compute stored in between stays.)
         assert!(pending.remove(&a).is_some());
+        assert!(pending.remove(&a).is_none());
     }
 
     #[test]
