@@ -53,11 +53,6 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
-    if buf % 8 != 0 {
-        // (Atomic accesses need it on every host; a CommandBuffer holds pointers.)
-        crate::error!("agc: command buffer {buf:#x} is not aligned to 8 bytes");
-        return 0;
-    }
     unsafe {
         // (An atomic access needs 8-byte alignment on every host. A CommandBuffer holds pointers and
         // has it; one that does not is moved in two steps, as one thread at a time needs no more.)
