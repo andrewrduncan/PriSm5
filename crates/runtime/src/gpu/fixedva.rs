@@ -187,7 +187,11 @@ fn init_inner() {
     }
     let mirror = super::resident::mirror_address();
     if found() && !replay() {
-        // (Made here, as on the replay path: a session without a mirror makes neither.)
+        // (Made here, as on the replay path: a session without a mirror makes neither. Without
+        // replay this makes the zero page and the page table earlier than their first use does,
+        // so a fault seen only with =found has that order as a suspect. The addresses reach every
+        // program's key through `rdna::translate::Spec`'s hash (`fixed_addresses()` there), and the
+        // driver's binaries through the SPIR-V, which holds them as constants.)
         let given = (mirror != 0).then(|| (super::exec::zero_page_address(), super::pagetable::address(), mirror));
         match given.and_then(|(zero, table, mirror)| given_addresses(zero, table, mirror)) {
             Some(a) => {
