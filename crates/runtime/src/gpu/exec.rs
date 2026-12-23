@@ -391,6 +391,36 @@ pub static FAST_CLEARS_LAYERED: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Of those, with the mip tail from a view of the tail block (`tune block_tails`).
 pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Block copies that copied (not placed), by destination texture: (base, width, height, format)
+/// -> (copies, texels copied). In the status line, the largest first (GR's 1.7 ms a flip of
+/// `sync_block_textures`, NATIVEC 2026-12-22).
+static BLOCK_COPY_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+/// Overwritten images reloaded in the command stream (`reload_on_gpu`), by image: (base, width,
+/// height, format) -> (reloads, guest bytes). In the status line beside `BLOCK_COPY_BY`.
+static GPU_RELOAD_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), (u64, u64)>>> = Mutex::new(None);
+
+/// The status line's part for `BLOCK_COPY_BY`: the eight textures copied into most, by texels.
+fn block_copy_line() -> String {
+    let g = BLOCK_COPY_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} copies ({} Mtexels)", t / 1_000_000)).collect();
+    let refused = super::images::PLACE_REFUSED.lock();
+    let r: Vec<String> = refused.iter().flatten().map(|((b, w, h), c)| format!("{b:#x} {w}x{h} [moved {}, texture {}, other thread {}]", c[0], c[1], c[2])).collect();
+    let stale = super::images::TWIN_READ_CPU_BYTES.load(Ordering::Relaxed);
+    format!("    block copies that copied, by texture (most texels first): {}; views not placed at a store: {}; reads through a twin while the named texture held the CPU's bytes: {stale}\n", parts.join(", "), r.join(", "))
+}
+
+/// The status line's part for `GPU_RELOAD_BY`: the eight images reloaded most, by bytes.
+fn gpu_reload_line() -> String {
+    let g = GPU_RELOAD_BY.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let parts: Vec<String> = v.iter().take(8).map(|((b, w, h, f), (n, t))| format!("{b:#x} {w}x{h} {f:?} {n} reloads ({} MiB){}", t >> 20, super::images::overwritten_by(*b))).collect();
+    format!("    overwritten images reloaded on the GPU, by image (most bytes first): {}\n", parts.join(", "))
+}
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Storage images bound one view per mip level (image_store_mip /
@@ -1221,6 +1251,58 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
 pub(crate) struct QuietTicket {
     generation: u64,
     seq: Option<u64>,
+}
+
+/// Whether work recorded on another executor (`rec`: its `open_gen.shared`, passed by the one that
+/// records it, `sync_block_textures`) when `t` was
+/// taken is ordered before what this thread records from now on, without waiting for it to
+/// finish: that executor's batch holding it was queued (its `open_gen` moved past `t`: queued
+/// batches take their sequence, and are submitted, in order), every batch goes to the one
+/// queue (no compute queue), and each batch begins with a barrier after all earlier work
+/// (`tune skip_barriers` 64 clear). This thread's open batch is queued later, so it follows.
+pub(crate) fn copy_pushed(t: &QuietTicket, rec: Option<&std::sync::Arc<AtomicU64>>) -> bool {
+    pushed_past(t.generation, rec.map(|g| g.load(Ordering::SeqCst)), hal::timelines().compute.is_some(), super::tune::skip_barriers() & 64 != 0)
+}
+
+fn pushed_past(ticket: u64, open: Option<u64>, compute_queue: bool, no_lead_barrier: bool) -> bool {
+    !compute_queue && !no_lead_barrier && open.is_some_and(|g| g >= ticket)
+}
+
+#[cfg(test)]
+mod copy_pushed_tests {
+    use super::*;
+
+    /// R3's F1: one thread records for two executors in turn. The copy belongs to the one that
+    /// records it, so it counts as pushed only once that executor's batch is queued, whatever
+    /// the other did since.
+    #[test]
+    fn two_executors_on_one_thread() {
+        let compute = OpenGen::new();
+        let gfx = OpenGen::new();
+        compute.open();
+        gfx.open();
+        let ticket = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let pushed = |rec: &OpenGen| pushed_past(ticket, Some(rec.shared.load(Ordering::SeqCst)), false, false);
+        // Graphics' batch is queued; the copy, on compute's open batch, is not.
+        gfx.none_left();
+        assert!(pushed(&gfx), "what the thread-local named: wrongly pushed");
+        assert!(!pushed(&compute));
+        compute.none_left();
+        assert!(pushed(&compute));
+    }
+
+    #[test]
+    fn queued_on_one_queue_only() {
+        // Still recording the batch that holds the copy (opened before the ticket).
+        assert!(!pushed_past(10, Some(7), false, false));
+        // Queued and not recording (MAX), or recording a later batch.
+        assert!(pushed_past(10, Some(u64::MAX), false, false));
+        assert!(pushed_past(10, Some(12), false, false));
+        // Another queue, no leading barrier, or no executor known: wait for it as before.
+        assert!(!pushed_past(10, Some(u64::MAX), true, false));
+        assert!(!pushed_past(10, Some(u64::MAX), false, true));
+        assert!(!pushed_past(10, None, false, false));
+    }
 }
 
 pub(crate) fn quiet_ticket() -> QuietTicket {
@@ -2314,13 +2396,95 @@ fn start_gds_poll(p: *mut u8) {
     });
 }
 
+/// How long a buffer the GPU cannot do without waits for video memory. An allocation refused
+/// because video memory had just run out (`GATE_MS`) is refused for a quarter of a second, whatever
+/// was freed since; the images' eviction frees some meanwhile.
+const NEEDED_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `make` tried again, `pause` between the tries, until it succeeds or `limit` has passed.
+fn until_made<T, E>(limit: std::time::Duration, mut make: impl FnMut() -> Result<T, E>, mut pause: impl FnMut() -> std::time::Duration) -> Result<T, E> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match make() {
+            Err(_) if waited < limit => waited += pause(),
+            done => return done,
+        }
+    }
+}
+
+/// The wait between two tries of `until_made`.
+fn short_pause() -> std::time::Duration {
+    let step = std::time::Duration::from_millis(50);
+    std::thread::sleep(step);
+    step
+}
+
+/// A GPU-only buffer made once and needed from then on: video memory if there is any within
+/// `NEEDED_WAIT`, else host memory (slower, but right). (An allocation refused in a full moment
+/// ended the program: Ratchet & Clank, 2026-12-22, its 32 MiB of LDS slices.)
+fn needed_buffer(name: &str, size: u64, usage: hal::BufUsage) -> (hal::Buffer, hal::Memory) {
+    let t0 = std::time::Instant::now();
+    match until_made(NEEDED_WAIT, || hal::device_buffer(size, usage), short_pause) {
+        Ok(b) => {
+            if t0.elapsed().as_millis() >= 50 {
+                crate::warn!("gpu: {name}: {size} bytes of video memory only after {} ms", t0.elapsed().as_millis());
+            }
+            b
+        }
+        Err(e) => {
+            crate::warn!("gpu: {name}: {size} bytes in host memory for this session (slower), no video memory in {} ms ({e})", t0.elapsed().as_millis());
+            let (buf, mem, _) = hal::host_buffer(size, usage).unwrap_or_else(|h| panic!("{name}: {e}; in host memory: {h}"));
+            (buf, mem)
+        }
+    }
+}
+
+#[cfg(test)]
+mod until_made_tests {
+    use super::until_made;
+    use std::time::Duration;
+
+    const STEP: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_refusal_that_passes_is_waited_for() {
+        let (mut tries, mut pauses) = (0, 0);
+        let r: Result<i32, &str> = until_made(
+            STEP * 10,
+            || {
+                tries += 1;
+                if tries < 4 { Err("refused") } else { Ok(tries) }
+            },
+            || {
+                pauses += 1;
+                STEP
+            },
+        );
+        assert_eq!((r, pauses), (Ok(4), 3));
+    }
+
+    #[test]
+    fn one_that_lasts_ends_with_its_error() {
+        let mut tries = 0;
+        let r: Result<(), &str> = until_made(
+            STEP * 10,
+            || {
+                tries += 1;
+                Err("refused")
+            },
+            || STEP,
+        );
+        assert_eq!((r, tries), (Err("refused"), 11));
+    }
+}
+
 /// Device-memory LDS (`rdna::translate::BindingKind::LdsSlices`), made when a program first needs
 /// it: the slot bitmap zeroed (every slot free), the slices as they come.
 fn lds_slices() -> hal::Buffer {
     static SLICES: std::sync::OnceLock<hal::Buffer> = std::sync::OnceLock::new();
     *SLICES.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
-        let (buf, _) = hal::device_buffer(rdna::translate::LDS_SLICES_BYTES, usage).expect("LDS slices buffer");
+        let (buf, _) = needed_buffer("LDS slices buffer", rdna::translate::LDS_SLICES_BYTES, usage);
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
         let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
         let fence = hal::create_fence(false).expect("fence");
@@ -2347,13 +2511,14 @@ fn fixed() -> &'static Fixed {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
-        let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _, _) = hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage).expect("zero page");
+        let (dummy, _) = needed_buffer("dummy buffer", DUMMY_BYTES, usage);
+        // (Its address may be fixed, so it has no place in host memory instead: a longer wait for these few bytes.)
+        let (zero, _, _) = until_made(5 * NEEDED_WAIT, || hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage), short_pause).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
         }
-        let (lodstats, _) = hal::device_buffer(super::lodstats::SLOT_BYTES, usage).expect("LOD statistics buffer");
+        let (lodstats, _) = needed_buffer("LOD statistics buffer", super::lodstats::SLOT_BYTES, usage);
         let (lod_readback, _, lod_readback_ptr) = hal::host_buffer(super::lodstats::SLOT_BYTES * super::lodstats::RING as u64, usage).expect("LOD statistics readback");
         let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
@@ -2587,6 +2752,110 @@ pub(super) fn import_missed(a: u64) -> (Missed, u64) {
     } else {
         (Missed::Failed, 0)
     }
+}
+
+/// Pages in guest memory in [start, end) that shaders read through the guest page table without a
+/// mapping (`pagetable::page_in_regions`): what the title has mapped and usable there is imported;
+/// a valid import window there is mapped into the table again (its entries may have been
+/// cleared). Returns the bytes imported, the windows mapped again, and whether nothing was found.
+pub(super) fn page_in_range(start: u64, end: u64) -> (u64, u64, bool) {
+    let window = |a: u64| {
+        // (Mapped with the list held, as `map_imports_into_table` does: a window dropped meanwhile
+        // leaves the list first and has its entries cleared after, so none is left leading into
+        // its freed buffer. R3's review of 2026-12-22.)
+        let listed = spans_read();
+        let (s, e, buf) = listed.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, s.buffer))?;
+        super::pagetable::note_window_met(a);
+        super::pagetable::map(s, e - s, hal::buffer_address(buf));
+        drop(listed);
+        // (Read, by programs no binding of which names it.)
+        note_window_use(s, e);
+        Some((s, e))
+    };
+    let mapping = |a: u64| crate::mem::mapping_read().find(a).map(|v| (v.start, v.end(), missed_unusable(v.kind, v.prot).is_none()));
+    let import = |s: u64, n: u64| {
+        let (_, ws, we) = import_span(s, n)?;
+        note_window_use(ws, we);
+        Some(())
+    };
+    page_in_walk(start, end, window, |p| window_buffer_of(p).is_some(), mapping, import)
+}
+
+/// `page_in_range`'s walk over [start, end): `window` maps the listed window over an address again
+/// and tells its range, `listed` only whether there is one, `mapping` tells the title's mapping
+/// over an address and whether it can be read, `import` imports (address, bytes).
+fn page_in_walk(
+    start: u64,
+    end: u64,
+    window: impl Fn(u64) -> Option<(u64, u64)>,
+    listed: impl Fn(u64) -> bool,
+    mapping: impl Fn(u64) -> Option<(u64, u64, bool)>,
+    mut import: impl FnMut(u64, u64) -> Option<()>,
+) -> (u64, u64, bool) {
+    let (mut bytes, mut remapped, mut found) = (0u64, 0u64, false);
+    let mut a = start;
+    while a < end {
+        if let Some((_, e)) = window(a) {
+            remapped += 1;
+            found = true;
+            a = e.max(a + 0x1000);
+            continue;
+        }
+        let Some((vs, ve, usable)) = mapping(a) else {
+            a = (a + 0x1000) & !0xFFF;
+            continue;
+        };
+        let seg_end = ve.min(end);
+        if usable {
+            // (Up to the next window: one is met there.)
+            let mut e = seg_end;
+            let mut p = a + 0x1000;
+            while p < seg_end {
+                if listed(p) {
+                    e = p;
+                    break;
+                }
+                p += 0x1_0000;
+            }
+            let s = a.max(vs) & !0xFFF;
+            if e > s && import(s, e - s).is_some() {
+                bytes += e - s;
+                found = true;
+            }
+            a = e;
+        } else {
+            a = seg_end;
+        }
+    }
+    (bytes, remapped, !found)
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_region_is_paged_in_part_by_part() {
+    let run = |windows: &[(u64, u64)], maps: &[(u64, u64, bool)], fails: bool| {
+        let at = |a: u64| windows.iter().copied().find(|w| w.0 <= a && a < w.1);
+        let mut got = Vec::new();
+        let r = page_in_walk(0x10_0000, 0x14_0000, at, |a| at(a).is_some(), |a| maps.iter().copied().find(|m| m.0 <= a && a < m.1), |s, n| {
+            got.push((s, n));
+            (!fails).then_some(())
+        });
+        (r, got)
+    };
+    // Nothing mapped there, and memory without access: nothing to import.
+    assert_eq!(run(&[], &[], false), ((0, 0, true), vec![]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, false)], false), ((0, 0, true), vec![]));
+    // A mapping reaching past both ends: the region's part alone.
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], false), ((0x4_0000, 0, false), vec![(0x10_0000, 0x4_0000)]));
+    assert_eq!(run(&[], &[(0x0, 0x20_0000, true)], true), ((0, 0, true), vec![(0x10_0000, 0x4_0000)]), "a failed import");
+    // Two mappings with a gap between them.
+    let two = [(0x10_0000, 0x11_0000, true), (0x13_0000, 0x15_0000, true)];
+    assert_eq!(run(&[], &two, false), ((0x2_0000, 0, false), vec![(0x10_0000, 0x1_0000), (0x13_0000, 0x1_0000)]));
+    // A window over the middle or over all of it is mapped again, never imported twice.
+    let (r, got) = run(&[(0x12_1000, 0x13_0000)], &[(0x0, 0x20_0000, true)], false);
+    assert_eq!((r.1, r.2), (1, false));
+    assert_eq!(got, [(0x10_0000, 0x2_1000), (0x13_0000, 0x1_0000)]);
+    assert_eq!(run(&[(0x0, 0x20_0000)], &[], false), ((0, 1, false), vec![]));
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -3805,7 +4074,28 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     // audio running dry on the full card, up to 34 s in all in a 16 GB boot. Before these rules,
     // 4 runs of 428 met that path. FINDINGS.md 2026-11-23. Asked last: the held map's scan costs
     // more than the stamps.)
-    unused && !super::fe2::c4_any_held(start, end)
+    // (Nor one programs read through the guest page table: no binding names it, so its stamp says
+    // nothing. Aged out, its entries went, the programs read zeros, the misses brought it back and
+    // the next pass dropped it again: 0.5-15 million such reads a Ratchet & Clank launch, from the
+    // first pass on, 2026-12-22.)
+    unused && !super::pagetable::programs_read(start, end, flips) && !super::fe2::c4_any_held(start, end)
+}
+
+/// Memory programs read through the guest page table is in use, however long no binding named it.
+#[cfg(test)]
+#[test]
+fn a_window_programs_read_through_the_table_is_cold_only_once_they_stop() {
+    let a = rdna::translate::PT_END - (64 << 20);
+    let w = window_bytes();
+    let was = super::FRAMES.swap(1_000_000, Ordering::Relaxed);
+    let cold = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 500);
+    let read = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 1_000_000 - 700);
+    let left = window_cold(a, a + w, 600, u64::MAX);
+    super::pagetable::set_read_at(a + w / 2, 0);
+    super::FRAMES.store(was, Ordering::Relaxed);
+    assert!(cold && !read && left);
 }
 
 /// Flips since the last use of any import window over [start, end) (`WIN_USE`; 0 outside guest
@@ -3979,14 +4269,45 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// no-copy buffer in the residency set: the OS can neither compress nor page them out), and
 /// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
 /// least `EVICT_COLD_FLIPS`.
+/// By default only while the machine wants memory back (`trim_applies`).
 fn import_trim_flips() -> u32 {
-    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
+    let set = import_trim_set();
     #[cfg(all(gpu_vulkan, target_os = "linux"))]
     let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
     #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
     let aged = || 0;
     set.unwrap_or_else(aged)
+}
+
+/// `DS_IMPORT_TRIM`'s flips, when it is set.
+fn import_trim_set() -> Option<u32> {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+}
+
+/// Whether unused imports are dropped now: `asked` for (`DS_IMPORT_TRIM`), or while the machine
+/// wants memory back (`sections::want_back`). An import is a second way to pages the title holds:
+/// dropping it frees none of them, it only lets them leave RAM where they are to. In Ratchet &
+/// Clank the driver counted 1.6 GB less with the trim and the machine had no more memory free,
+/// for 60 GB of windows dropped and imported again in three minutes (the rig, 2026-12-22).
+fn trim_applies(asked: bool, wanted_back: bool) -> bool {
+    asked || wanted_back
+}
+
+/// Whether the machine wants memory back (dma-buf imports: Linux only).
+fn memory_wanted_back() -> bool {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    return crate::sections::want_back();
+    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn unused_imports_are_dropped_only_where_it_helps_or_is_asked_for() {
+    assert!(!trim_applies(false, false), "memory to spare: they stay");
+    assert!(trim_applies(false, true));
+    assert!(trim_applies(true, false) && trim_applies(true, true));
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
@@ -4108,7 +4429,7 @@ fn evict_cold_imports() {
     super::vk::hostmem::dmabuf::set_memory_short(super::vk::hostmem::dmabuf::Short::Heap, near);
     let used = used.saturating_sub(free_unused_chunks(near));
     let short = used.saturating_add(room) > budget;
-    let trim = import_trim_flips();
+    let trim = if trim_applies(import_trim_set().is_some(), memory_wanted_back()) { import_trim_flips() } else { 0 };
     let trimming = !short && over_count == 0 && trim != 0;
     if !short && over_count == 0 && !trimming || !table && !trimming {
         return;
@@ -9047,19 +9368,13 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// Labels written GPU-side in batches not yet submitted (address & !7 ->
 /// the owning queue's submit request): a command processor about to block on
 /// one asks the owner to submit, which registers its promise.
-/// Plain labels [held back, written again before that, left to the CPU] (`Exec::late_label`).
-/// (The fourth: command processor reads that waited for one, `Cp::sync_reads`.)
+/// Plain labels [held back, written again before that, left to the CPU, reads of the command
+/// processor that found one held back] (`Exec::late_label`, `Cp::sync_reads`).
 pub static LATE_LABELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Whether one of `labels` (address, value, bytes) lies in one of `reads` (address, bytes).
-fn late_label_in(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
-    labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r.saturating_add(n) && r < a + b as u64))
-}
-
-#[test]
-fn a_read_of_a_label_held_back_is_seen() {
-    let held = [(0x1000, 0, 4u8), (0x2008, 7, 8)];
-    assert!(late_label_in(&held, &[(0x1000, 4)]) && late_label_in(&held, &[(0xFF0, 0x11)]) && late_label_in(&held, &[(0x3000, 4), (0x200C, 4)]));
-    assert!(!late_label_in(&held, &[(0xFF0, 0x10), (0x1004, 4), (0x2010, 8)]) && !late_label_in(&held, &[]) && !late_label_in(&[], &[(0, u64::MAX)]));
+/// Whether one of the labels held back (address, value, bytes) lies in one of `reads`
+/// (address, bytes).
+fn labels_in_reads(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
+    labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
 }
 
 /// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
@@ -9075,7 +9390,7 @@ fn late_labels_part() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads waited for one", v[0] + v[1], v[1], v[2], v[3])
+    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU, {} reads of the command processor waited for one", v[0] + v[1], v[1], v[2], v[3])
 }
 
 /// The status line's part for `images::CMASK_AGAIN` (empty while none was).
@@ -9923,8 +10238,13 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         Some(t) => hal::wait_timeline(t, r.seq, 2_000_000_000),
         None => Err("no compute queue".to_string()),
     };
+    // (A batch this late may be signalled by the kernel: a reset, 2 s after a hang, signals what it
+    // threw away, and only a submission is told that the device is lost. With every queue waiting
+    // on a label none would follow, and the run would stand still for good. Counted from its
+    // submission: this thread may come to the wait late.)
+    let done = || if r.submitted.elapsed() < LATE { (true, String::new()) } else { after_late(probe_submission()) };
     if let Ok(true) = first {
-        return (true, String::new());
+        return done();
     }
     if let Ok(false) = first {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -9944,7 +10264,7 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             None => Err("no compute queue".to_string()),
         };
         match res {
-            Ok(true) => return (true, String::new()),
+            Ok(true) => return done(),
             Ok(false) => {
                 let waited = t0.elapsed().as_secs();
                 let after = progress();
@@ -9971,6 +10291,51 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             Err(e) => return (false, format!("{e}")),
         }
     }
+}
+
+/// A batch signalled this long after its submission may have been thrown away by a reset (the
+/// kernel's timeout is 2 s on some cards, more on others).
+const LATE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// What a batch signalled late is worth: finished, unless the device takes no more work. (A probe
+/// not answered yet says nothing: a card with much queued is a healthy one.)
+fn after_late(probe: Result<bool, String>) -> (bool, String) {
+    match probe {
+        Ok(_) => (true, String::new()),
+        Err(e) => (false, format!("signalled late, and the device takes no more work: {e}")),
+    }
+}
+
+/// Submits an empty command buffer to the main queue: Err when the device refuses it, else whether
+/// it is through already. Nothing waits for it (the releasers free the slots recorders wait for):
+/// the refusal comes from the submission itself. One not through stays for the next call, and no
+/// second one is queued behind it.
+fn probe_submission() -> Result<bool, String> {
+    static OPEN: Mutex<Option<(hal::CmdPool, hal::Fence)>> = Mutex::new(None);
+    let mut open = OPEN.lock();
+    if let Some((pool, fence)) = *open {
+        if !hal::wait_fence(fence, 0)? {
+            return Ok(false);
+        }
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
+        *open = None;
+    }
+    let pool = hal::create_cmd_pool(hal::Queue::Main, false)?;
+    let fence = match hal::create_fence(false) {
+        Ok(f) => f,
+        Err(e) => {
+            hal::destroy_cmd_pool(pool);
+            return Err(e);
+        }
+    };
+    // (Kept on an error too: the device is lost then and the run ends.)
+    *open = Some((pool, fence));
+    let cmd = hal::allocate_cmds(pool, 1)?[0];
+    hal::begin(cmd, true)?;
+    hal::end(cmd)?;
+    hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?;
+    hal::wait_fence(fence, 0)
 }
 
 /// Batches waited for past 10 s while other GPU work completed (`wait_release_done`).
@@ -11336,6 +11701,23 @@ fn own_narrow_wait(open: bool, unsent: bool, latest: Option<u64>) -> Result<u64,
         (false, true, _) => Err(3),
         (false, false, Some(s)) => Ok(s),
         (false, false, None) => Err(3),
+    }
+}
+
+#[cfg(test)]
+mod late_label_tests {
+    use super::labels_in_reads;
+
+    /// A read meets a held label by any byte of either, and not by touching it.
+    #[test]
+    fn a_read_meets_the_labels_it_covers() {
+        let held = [(0x1000, 0, 4), (0x2000, 7, 8)];
+        assert!(labels_in_reads(&held, &[(0x1000, 4)]));
+        assert!(labels_in_reads(&held, &[(0x3000, 4), (0x0ff0, 0x14)]));
+        assert!(labels_in_reads(&held, &[(0x2004, 4)]));
+        assert!(!labels_in_reads(&held, &[(0x1004, 4), (0x0ffc, 4), (0x2008, 0x100)]));
+        assert!(!labels_in_reads(&[], &[(0x1000, 4)]));
+        assert!(!labels_in_reads(&held, &[]));
     }
 }
 
@@ -22108,6 +22490,17 @@ impl Exec {
             2 => self.flush_for("image reload"),
             _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for r in &list {
+                if let Some(k) = keys.iter().find(|k| k.base == r.base) {
+                    let e = m.entry((k.base, k.width, k.height, k.format)).or_default();
+                    e.0 += 1;
+                    e.1 += r.size;
+                }
+            }
+        }
         super::images::with(|im| im.reloaded_on_gpu(keys));
         true
     }
@@ -22187,7 +22580,9 @@ impl Exec {
             }
             return;
         }
-        let copies = super::images::with(|im| im.take_block_copies(keys));
+        // (Credited to this executor, the one that records them: R3's F1, a thread recording for two.)
+        let rec = self.open_gen.shared.clone();
+        let copies = super::images::with(|im| im.take_block_copies(keys, rec));
         if !copies.is_empty() {
             self.xq_image_work();
         }
@@ -22228,6 +22623,13 @@ impl Exec {
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
+            if !b.placed && (!b.mips.is_empty() || b.tail.is_some()) {
+                let texels: u64 = b.mips.iter().map(|&l| ((b.width >> l).max(1) * b.scale) as u64 * ((b.height >> l).max(1) * b.scale) as u64 * b.layers as u64).sum();
+                let mut g = BLOCK_COPY_BY.lock();
+                let e = g.get_or_insert_with(HashMap::new).entry((b.key.base, b.key.width, b.key.height, b.key.format)).or_default();
+                e.0 += 1;
+                e.1 += texels;
+            }
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
@@ -23752,7 +24154,7 @@ impl Exec {
 
     /// Whether a label held back (`late_label`) lies in one of `reads`.
     pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
-        late_label_in(&self.late_labels, reads)
+        labels_in_reads(&self.late_labels, reads)
     }
 
     /// Whether a label at `a` is held back (`late_label`).
@@ -29540,6 +29942,8 @@ pub fn status() -> String {
             MIP_VIEW_BINDINGS.load(Ordering::Relaxed),
             draw::ATTACHLESS.load(Ordering::Relaxed)
         )
+        + &block_copy_line()
+        + &gpu_reload_line()
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
@@ -29778,6 +30182,14 @@ mod open_gen_tests {
     }
 
     #[test]
+    fn a_batch_signalled_by_a_reset_is_no_finished_batch() {
+        assert_eq!(after_late(Ok(true)), (true, String::new()));
+        assert_eq!(after_late(Ok(false)), (true, String::new()), "a full queue is no loss");
+        let (ok, why) = after_late(Err("the logical device has been lost".into()));
+        assert!(!ok && why.contains("the logical device has been lost"));
+    }
+
+    #[test]
     fn an_image_looked_up_outlives_a_submission_inside_its_draw() {
         let bury = || SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let mut e = OpenGen::new();
@@ -29806,5 +30218,44 @@ mod open_gen_tests {
         assert!(!may_destroy(&e, bury()), "the outer draw goes on");
         e.work_ends(outer, true);
         assert!(may_destroy(&e, bury()));
+    }
+}
+
+#[cfg(test)]
+mod block_copy_line_tests {
+    use super::*;
+
+    #[test]
+    fn largest_texel_count_first() {
+        *BLOCK_COPY_BY.lock() = None;
+        assert_eq!(block_copy_line(), "");
+        {
+            let mut g = BLOCK_COPY_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 2048, 2048, hal::Format::BC7_UNORM_BLOCK), (3, 3 * 512 * 512));
+            m.insert((0x2000, 11440, 11440, hal::Format::BC3_UNORM_BLOCK), (1, 2860 * 2860 * 16));
+        }
+        let l = block_copy_line();
+        let a = l.find("0x2000").unwrap();
+        let b = l.find("0x1000").unwrap();
+        assert!(a < b, "{l}");
+        assert!(l.contains("0x1000 2048x2048 BC7_UNORM_BLOCK 3 copies (0 Mtexels)"), "{l}");
+        *BLOCK_COPY_BY.lock() = None;
+    }
+
+    #[test]
+    fn reloads_most_bytes_first() {
+        *GPU_RELOAD_BY.lock() = None;
+        assert_eq!(gpu_reload_line(), "");
+        {
+            let mut g = GPU_RELOAD_BY.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert((0x1000, 1920, 1080, hal::Format::R8G8B8A8_UNORM), (10, 10 << 20));
+            m.insert((0x2000, 3840, 2160, hal::Format::R16G16B16A16_SFLOAT), (2, 128 << 20));
+        }
+        let l = gpu_reload_line();
+        assert!(l.find("0x2000").unwrap() < l.find("0x1000").unwrap(), "{l}");
+        assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
+        *GPU_RELOAD_BY.lock() = None;
     }
 }

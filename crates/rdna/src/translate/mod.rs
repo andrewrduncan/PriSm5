@@ -820,6 +820,10 @@ pub const PT_MISSES: u64 = 64;
 pub const PT_MISS_SLOTS: u64 = 64;
 /// What a slot is picked by: the address's 64 KiB block.
 pub const PT_MISS_SHIFT: u32 = 16;
+/// The regions reads through unmapped pages are reported by (`mem::paging::report_miss`): a u32
+/// per region, as [`PT_REGIONS`]'s, from this many bytes into the feedback words, set to 1. The
+/// runtime pages in every region so reported, not only the last address.
+pub const PT_MISS_REGIONS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -2485,6 +2489,11 @@ pub(crate) struct T<'a> {
     /// (`mem::pt_translate_on`), then its answer.
     pub next_page: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
+    /// A function variable (u64): the guest address of a GPU-resolved buffer access's byte
+    /// through a page the table does not map (0: none), reported once the instruction is done
+    /// (`mem::buffer_access`). Only the V#'s first page was checked: a view whose first page was
+    /// mapped read zeros above it, unreported, and nothing paged it in.
+    pub rt_missed: Option<Word>,
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
@@ -5627,6 +5636,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         one_piece: None,
         next_page: None,
         rt_vsharp: None,
+        rt_missed: None,
         rt_span: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
@@ -5951,6 +5961,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+    }
+    if !tr.spec.pt_linear {
+        let p64 = tr.b.type_pointer(None, StorageClass::Function, tr.t.u64);
+        let z = tr.u64c(0);
+        tr.rt_missed = Some(tr.b.variable(p64, None, StorageClass::Function, Some(z)));
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().chain(tr.plan.inst_tables.values()).copied().collect();
     table_pcs.sort();
@@ -10148,6 +10163,37 @@ pub(crate) mod tests {
         assert_eq!(a.warnings, b.warnings);
     }
 
+    /// A GPU-resolved buffer's load (`Spec::gpu_res`) reports reads through pages the table does
+    /// not map twice: its V#'s first page (`check_rt_base`), and after the access any byte past
+    /// it (`T::rt_missed`): an 8 MiB ray tree whose first page was mapped read zeros above it,
+    /// unreported (Ratchet & Clank, 2026-12-22). `Spec::pt_linear` reports none.
+    #[test]
+    fn gpu_resolved_loads_report_misses_past_their_first_page() {
+        // buffer_load_dword v1, v0, s[0:3] idxen; buffer_store_dword v1, v0, s[4:7] idxen.
+        let words = [0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.addresses = true;
+        let r = plan.resources.iter().position(|r| r.read && !r.written).expect("the loaded buffer");
+        spec.gpu_res = 1 << r;
+        let atomics = |w: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < w.len() {
+                n += (w[i] & 0xFFFF == 234) as usize; // OpAtomicIAdd
+                i += (w[i] >> 16).max(1) as usize;
+            }
+            n
+        };
+        let a = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&a.spirv).unwrap();
+        spec.pt_linear = true;
+        let b = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(atomics(&a.spirv), atomics(&b.spirv) + 2, "with the table / linear");
+    }
+
     /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].
     const STORES: [u32; 13] = [
         0xE0702000, 0x80000100, 0xE0742000, 0x80000100, 0xE07C2000, 0x80000100, 0xE0782000, 0x80000100, // dword, x2, x3, x4
@@ -11505,8 +11551,15 @@ pub(crate) mod tests {
         assert!(out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
         spirv_val(&out.spirv).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        u64_lookups(&m)
+    }
+
+    /// The u64 loads of a module but those of function variables (`T::rt_missed`): the page
+    /// table's entries and the like.
+    fn u64_lookups(m: &rspirv::dr::Module) -> usize {
         let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        let locals: std::collections::HashSet<Word> = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Function))).filter_map(|i| i.result_id).collect();
+        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t && !matches!(i.operands.first(), Some(Operand::IdRef(p)) if locals.contains(p))).count()
     }
 
     /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look
@@ -11545,8 +11598,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         let (off, on) = (loads(0), loads(2));
         assert!(on < off, "{on} with, {off} without");
@@ -12005,8 +12057,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         // s_load_dword / x2 / x8 / x16 s8, s[4:5], 0
         let one = lookups([0xf4000202, 0xfa000000], "s_load_dword");
@@ -12165,8 +12216,7 @@ pub(crate) mod tests {
             assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
-            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+            u64_lookups(&m)
         };
         // global_load_dwordx4 v4, v[0:1], off; global_load_dword v8, v[0:1], off offset:0x7c;
         // global_load_dwordx2 v10, v[0:1], off offset:0x28

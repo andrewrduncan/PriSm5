@@ -438,6 +438,14 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
     let (dev, mapped) = pt_translate(tr, ga, entry)?;
+    // (In the range, on a page the table does not map: kept for `buffer_access` to report.)
+    if let Some(var) = tr.rt_missed {
+        let nm = e(tr.b.logical_not(b, None, mapped))?;
+        let m = e(tr.b.logical_and(b, None, inr, nm))?;
+        let old = e(tr.b.load(u64t, None, var, None, []))?;
+        let nv = e(tr.b.select(u64t, None, m, ga, old))?;
+        ok(tr.b.store(var, nv, None, []))?;
+    }
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;
@@ -532,7 +540,28 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let sa = e(tr.b.i_add(u64t, None, fb, k))?;
         let sp = e(tr.b.convert_u_to_ptr(p64, None, sa))?;
         let (ma, ops) = aligned(8);
-        ok(tr.b.store(sp, guest, ma, ops))
+        ok(tr.b.store(sp, guest, ma, ops))?;
+        // Its region's miss word (`PT_MISS_REGIONS`), inside the table's span.
+        let b = tr.t.bool_;
+        let (lo, hi) = (tr.u64c(crate::translate::PT_BASE), tr.u64c(crate::translate::PT_END));
+        let ge = e(tr.b.u_greater_than_equal(b, None, guest, lo))?;
+        let lt = e(tr.b.u_less_than(b, None, guest, hi))?;
+        let inside = e(tr.b.logical_and(b, None, ge, lt))?;
+        tr.guarded(inside, &mut |tr| {
+            let rel = e(tr.b.i_sub(u64t, None, guest, lo))?;
+            let sh = tr.u64c(crate::translate::PT_REGION_SHIFT as u64);
+            let region = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
+            let two = tr.u64c(2);
+            let k = e(tr.b.shift_left_logical(u64t, None, region, two))?;
+            let first = tr.u64c(crate::translate::PT_MISS_REGIONS);
+            let k = e(tr.b.i_add(u64t, None, k, first))?;
+            let a = e(tr.b.i_add(u64t, None, fb, k))?;
+            let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+            let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+            let one = tr.u(1);
+            let (ma, ops) = aligned(4);
+            ok(tr.b.store(p, one, ma, ops))
+        })
     })
 }
 

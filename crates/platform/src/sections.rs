@@ -164,8 +164,11 @@ pub fn dmem_allocated(start: u64, len: u64) {
 /// pages go back to the system unless it is allocated again soon (`give_back`).
 pub fn dmem_released(start: u64, len: u64) {
     #[cfg(target_os = "linux")]
-    if let Some(st) = STATE.lock().as_mut() {
-        rs_add(&mut st.released[0], start, start + len);
+    {
+        ahead::released(start, start + len);
+        if let Some(st) = STATE.lock().as_mut() {
+            rs_add(&mut st.released[0], start, start + len);
+        }
     }
     let _ = (start, len);
 }
@@ -832,8 +835,10 @@ unsafe fn zero(at: u64, n: u64) {
 /// once: ~21 ms on the thread that records the frame, three in a row where STAR WARS Galactic
 /// Racer maps its new 928 MiB heap at the start of a race (2 ms each once the pages exist). Titles
 /// take direct memory from the bottom up, so a helper keeps the pages up to `AHEAD` past the
-/// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off, as
-/// on a 16 GB machine, where the pages a title never touches are missed elsewhere).
+/// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off). On
+/// machines under `SMALL_IMPORTS`, where the pages a title never touches are missed elsewhere,
+/// only those of what it has mapped, and only while the store is small (`Plan::Mapped`); on a
+/// 16 GB machine none.
 #[cfg(target_os = "linux")]
 pub mod ahead {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -851,25 +856,146 @@ pub mod ahead {
         if top == 0 || ahead == 0 { 0 } else { (top + ahead).next_multiple_of(STEP).min(size) }
     }
 
-    /// Direct memory up to `end` is being mapped.
-    pub(super) fn mapped(end: u64, warn: fn(&str)) {
-        if TOP.fetch_max(end, Relaxed) >= end {
-            return;
+    /// Which pages are made before their first use.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum Plan {
+        Off,
+        /// All up to so many bytes past the highest mapping.
+        Past(u64),
+        /// Those of the ranges the title maps, in that order, while the store holds less than so
+        /// many bytes.
+        Mapped(u64),
+    }
+
+    /// `Plan::Mapped`'s ranges.
+    #[derive(Default)]
+    pub(super) struct Ranges {
+        /// Mapped and not made yet, the first mapped first.
+        queue: std::collections::VecDeque<(u64, u64)>,
+        /// Mapped and not released since: each part is queued once.
+        seen: std::collections::BTreeMap<u64, u64>,
+    }
+
+    impl Ranges {
+        /// [a, e) is mapped: whether any of it was queued.
+        pub(super) fn map(&mut self, a: u64, e: u64) -> bool {
+            let new = unseen(&mut self.seen, a, e);
+            self.queue.extend(&new);
+            !new.is_empty()
         }
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| {
-            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
-            if ahead > 0 {
-                let _ = std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn));
+
+        /// The title released [a, e): not made any more, but made again once it is mapped again
+        /// (`give_back` lets go of its pages).
+        pub(super) fn release(&mut self, a: u64, e: u64) {
+            super::rs_take(&mut self.seen, a, e);
+            self.queue = std::mem::take(&mut self.queue).into_iter().flat_map(|(s, t)| [(s, t.min(a)), (s.max(e), t)]).filter(|r| r.0 < r.1).collect();
+        }
+
+        /// The next piece to make, at most `STEP` bytes.
+        pub(super) fn next(&mut self) -> Option<(u64, u64)> {
+            let (a, e) = self.queue.pop_front()?;
+            if e - a > STEP {
+                self.queue.push_front((a + STEP, e));
             }
+            Some((a, e.min(a + STEP)))
+        }
+
+        /// No room for `piece` and what is queued: queued again if mapped again later.
+        pub(super) fn give_up(&mut self, piece: (u64, u64)) {
+            for (a, e) in std::iter::once(piece).chain(std::mem::take(&mut self.queue)) {
+                super::rs_take(&mut self.seen, a, e);
+            }
+        }
+    }
+
+    static RANGES: parking_lot::Mutex<Ranges> = parking_lot::Mutex::new(Ranges { queue: std::collections::VecDeque::new(), seen: std::collections::BTreeMap::new() });
+
+    /// The title released direct memory [a, e).
+    pub(super) fn released(a: u64, e: u64) {
+        RANGES.lock().release(a, e);
+    }
+
+    /// `Plan::Mapped`: [bytes of mapped ranges gone through, stops at the store's limit, stops for
+    /// want of memory, the store's bytes at the last stop].
+    static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// Status: what was made ahead of the title's use (empty when not by its mappings).
+    pub fn status() -> String {
+        let [n, full, short, at] = MADE.each_ref().map(|x| x.load(Relaxed));
+        if n + full + short == 0 {
+            return String::new();
+        }
+        format!("; pages of mapped guest memory made ahead of use: {} MiB gone through, stopped {full} times with the store at its limit of {} MiB and {short} times for want of memory (the store at {} MiB the last time)", n >> 20, MAPPED_MOST >> 20, at >> 20)
+    }
+
+    /// The parts of [a, e) not in `seen`, which has all of it from now on.
+    pub(super) fn unseen(seen: &mut std::collections::BTreeMap<u64, u64>, a: u64, e: u64) -> Vec<(u64, u64)> {
+        let mut new = std::collections::BTreeMap::from([(a, e)]);
+        let first = seen.range(..=a).next_back().map_or(a, |(&s, _)| s);
+        for (&s, &t) in seen.range(first..e) {
+            super::rs_take(&mut new, s, t);
+        }
+        super::rs_add(seen, a, e);
+        new.into_iter().collect()
+    }
+
+    /// Direct memory [off, end) is being mapped.
+    pub(super) fn mapped(off: u64, end: u64, warn: fn(&str)) {
+        static PLAN: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+        let plan = *PLAN.get_or_init(|| {
+            let asked = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let p = plan(meminfo("MemTotal:"), asked);
+            let name = std::thread::Builder::new().name("dmem-ahead".into());
+            let _ = match p {
+                Plan::Off => return p,
+                Plan::Past(ahead) => name.spawn(move || helper(ahead, warn)),
+                Plan::Mapped(most) => name.spawn(move || mapped_helper(most, warn)),
+            };
+            p
         });
+        match plan {
+            Plan::Off => return,
+            Plan::Past(_) => {
+                if TOP.fetch_max(end, Relaxed) >= end {
+                    return;
+                }
+            }
+            Plan::Mapped(_) => {
+                if !RANGES.lock().map(off, end) {
+                    return;
+                }
+            }
+        }
         let _g = WAKE.0.lock();
         WAKE.1.notify_one();
     }
 
-    /// RAM under which no pages are made ahead: between a 16 GB machine's and a 24 GB one's, whose
-    /// `MemTotal` is a little less than what is installed.
+    /// RAM under which released pages always go back (`want_back`): between a 16 GB machine's and
+    /// a 24 GB one's, whose `MemTotal` is a little less than what is installed.
     pub(super) const SMALL_MACHINE: u64 = 20 << 30;
+
+    /// RAM under which the GPU imports guest memory in 32 MiB chunks instead of 256 MiB ones
+    /// (`dmabuf::chunk_bytes`), and no pages are made outside the title's mappings: a chunk's pages
+    /// take at most ~2.6 ms at its import, not the ~21 ms they were made ahead for, and made
+    /// ahead they were all of the store up to the highest mapping: Demon's Souls held 13.0 GiB of
+    /// guest pages two seconds after its start and 13.3 in play, 9.7 with none made ahead (rig,
+    /// 2026-12-22). Galactic Racer had 1.1 GiB less without them, but more small stalls.
+    pub const SMALL_IMPORTS: u64 = 40 << 30;
+
+    /// What the store may hold for pages to be made ahead on machines under `SMALL_IMPORTS`: half
+    /// of a 16 GB machine. Past it a title's own first use, and the imports, make them.
+    pub(super) const MAPPED_MOST: u64 = 8 << 30;
+
+    /// The plan for a machine with `total` bytes of RAM (`asked`: `DS_DMEM_AHEAD_MIB`).
+    pub(super) fn plan(total: u64, asked: Option<u64>) -> Plan {
+        match asked {
+            Some(0) => Plan::Off,
+            Some(mib) => Plan::Past(mib << 20),
+            None if total < SMALL_MACHINE => Plan::Off,
+            None if total < SMALL_IMPORTS => Plan::Mapped(MAPPED_MOST),
+            None => Plan::Past(AHEAD),
+        }
+    }
 
     /// Memory the kernel can give without swapping, bytes.
     fn available() -> u64 {
@@ -880,6 +1006,40 @@ pub mod ahead {
     pub fn meminfo(name: &str) -> u64 {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         m.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
+    }
+
+    /// `Plan::Mapped`.
+    fn mapped_helper(most: u64, warn: fn(&str)) {
+        let Some(h) = super::handle(super::Sec::Dmem) else { return };
+        let fd = h as usize as i32 - 1;
+        loop {
+            let mut g = WAKE.0.lock();
+            // (A piece at a time: what is released meanwhile leaves the queue.)
+            let Some((a, e)) = RANGES.lock().next() else {
+                WAKE.1.wait(&mut g);
+                continue;
+            };
+            drop(g);
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            let held = if unsafe { libc::fstat(fd, &mut s) } == 0 { s.st_blocks as u64 * 512 } else { u64::MAX };
+            let short = available() < SPARE + STEP;
+            if held >= most || short {
+                // (The rest is made at its first use.)
+                RANGES.lock().give_up((a, e));
+                MADE[if held >= most { 1 } else { 2 }].fetch_add(1, Relaxed);
+                MADE[3].store(held, Relaxed);
+                continue;
+            }
+            // (Pages that exist keep their bytes.)
+            while unsafe { libc::fallocate(fd, 0, a as libc::off_t, (e - a) as libc::off_t) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    warn(&format!("mem: direct memory not made ahead of use: {e}"));
+                    return;
+                }
+            }
+            MADE[0].fetch_add(e - a, Relaxed);
+        }
     }
 
     fn helper(ahead: u64, warn: fn(&str)) {
@@ -916,6 +1076,57 @@ pub mod ahead {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn only_mapped_pages_are_made_ahead_where_imports_are_small() {
+            use super::{AHEAD, MAPPED_MOST, Plan, plan};
+            assert_eq!(plan(15 << 30, None), Plan::Off);
+            for gb in [23, 31, 32] {
+                assert_eq!(plan(gb << 30, None), Plan::Mapped(MAPPED_MOST), "{gb} GB");
+            }
+            assert_eq!(plan(62 << 30, None), Plan::Past(AHEAD));
+            assert_eq!(plan(31 << 30, Some(0)), Plan::Off);
+            assert_eq!(plan(31 << 30, Some(1024)), Plan::Past(1 << 30));
+        }
+
+        #[test]
+        fn released_ranges_are_not_made_until_mapped_again() {
+            use super::{Ranges, STEP};
+            let mut r = Ranges::default();
+            assert!(r.map(0, 3 * STEP));
+            assert_eq!(r.next(), Some((0, STEP)));
+            r.release(STEP, 2 * STEP);
+            assert_eq!(r.next(), Some((2 * STEP, 3 * STEP)), "the released part left the queue");
+            assert_eq!(r.next(), None);
+            assert!(!r.map(0, STEP), "made and still mapped");
+            assert!(r.map(0, 3 * STEP));
+            assert_eq!(r.next(), Some((STEP, 2 * STEP)), "released, mapped again: made again");
+            assert_eq!(r.next(), None);
+        }
+
+        #[test]
+        fn a_range_without_room_is_made_when_mapped_again() {
+            use super::{Ranges, STEP};
+            let mut r = Ranges::default();
+            r.map(0, 2 * STEP);
+            r.map(4 * STEP, 5 * STEP);
+            let p = r.next().unwrap();
+            r.give_up(p);
+            assert_eq!(r.next(), None);
+            assert!(r.map(4 * STEP, 5 * STEP));
+            assert_eq!(r.next(), Some((4 * STEP, 5 * STEP)));
+        }
+
+        #[test]
+        fn a_range_mapped_again_is_not_made_again() {
+            use super::unseen;
+            let mut seen = Default::default();
+            assert_eq!(unseen(&mut seen, 100, 200), [(100, 200)]);
+            assert_eq!(unseen(&mut seen, 100, 200), []);
+            assert_eq!(unseen(&mut seen, 300, 400), [(300, 400)], "not the gap between");
+            assert_eq!(unseen(&mut seen, 50, 350), [(50, 100), (200, 300)]);
+            assert_eq!(unseen(&mut seen, 50, 400), []);
+        }
+
         #[test]
         fn pages_are_made_a_stretch_past_the_highest_mapping() {
             use super::{STEP, target};
@@ -994,7 +1205,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool, ho
     let h = handle(sec).ok_or("sections not set up")?;
     #[cfg(target_os = "linux")]
     if sec == Sec::Dmem {
-        ahead::mapped(off + n, hooks.warn);
+        ahead::mapped(off, off + n, hooks.warn);
     }
     #[cfg(unix)]
     let t = std::time::Instant::now();
