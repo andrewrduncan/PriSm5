@@ -105,8 +105,8 @@ pub enum Ptr {
 
 /// `Ptr::Words`' two computed words with their structural hash, taken once when the plan is
 /// made. It stands for them in `Hash` and is compared before them: the words are expression
-/// trees, and hashing them each time a draw's preparation looked a pointer up was 57% of NBA
-/// 2K27's graphics command processor in play (2026-12-23).
+/// trees, and hashing them each time a draw's preparation looked a pointer up was 57% of the
+/// graphics command processor in a title's play (2026-12-23).
 #[derive(Clone, Debug, Eq)]
 pub struct Words {
     pub words: [Prov; 2],
@@ -757,7 +757,7 @@ pub fn may_loop(code: &[Inst]) -> bool {
 
 /// Whether a pointer is numbered for a preparation's memo (`Plan::number_chains`): those whose
 /// value takes a lookup (loaded from memory, a V#'s base, computed words). Until 2026-12-23 only
-/// those loaded from memory: NBA 2K27's materials (`Words`) were looked up again for each
+/// those loaded from memory: a title's materials (`Words`) were looked up again for each
 /// texture of each draw.
 fn numbered(p: &Ptr) -> bool {
     matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(..))
