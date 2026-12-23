@@ -2388,6 +2388,16 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 
 static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
 
+/// The mirror's uses (before `Ctx::addressable`).
+#[cfg(gpu_vulkan)]
+pub fn mirror_usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::INDIRECT_BUFFER
+}
+
 #[cfg(gpu_vulkan)]
 fn make_mirror() -> Result<Mirror, String> {
     let c = ctx();
@@ -2401,11 +2411,7 @@ fn make_mirror() -> Result<Mirror, String> {
     if c.limits.sparse_address_space_size < together {
         return Err(format!("the device's sparse address space of {} GiB is smaller than the mirror and its written-bit maps ({} GiB)", c.limits.sparse_address_space_size >> 30, together.div_ceil(1 << 30)));
     }
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-        | vk::BufferUsageFlags::TRANSFER_SRC
-        | vk::BufferUsageFlags::TRANSFER_DST
-        | vk::BufferUsageFlags::INDEX_BUFFER
-        | vk::BufferUsageFlags::INDIRECT_BUFFER;
+    let usage = mirror_usage();
     let mut bi = vk::BufferCreateInfo::default().size(size).usage(c.addressable(usage)).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
     if c.families.len() > 1 {
         bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);

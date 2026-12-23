@@ -12,6 +12,11 @@
 //! (`mirror-probe.txt` in the cache folder), so it is asked once; an answer out of time is kept
 //! for this start only (a busy disk or a scanner can do that).
 //!
+//! When the answer is no, smaller forms are asked too, a process each (a fault ends one): the
+//! mirror's buffer alone at 84, 42, 16 and 4 GiB, without residency, and for one queue family
+//! (`FORMS`); each one's answer goes into the log's line, so a player's log says what their
+//! driver can make.
+//!
 //! `DS_MIRROR_PROBE=0` never asks, `=1` asks on every driver and every start (kept answers
 //! aside), `=crash` makes the separate process fault before it opens the device, as the driver
 //! does (the failure path's test; not kept).
@@ -26,6 +31,31 @@ pub const PROBE_SECS: u64 = 20;
 pub const FAST_FAIL: u32 = 0xC000_0409;
 /// The answer, for the processes a start starts (the hosted game): "yes" or "no", a tab, the line.
 pub const SAID_ENV: &str = "DS_MIRROR_PROBE_SAID";
+
+/// The smaller forms (`--probe-mirror <form>`): the mirror's buffer alone, its size in GiB, with
+/// sparse residency or not, shared by the queue families or for the main one alone.
+pub const FORMS: [(&str, u64, bool, bool); 6] = [
+    ("84", 84, true, true),
+    ("42", 42, true, true),
+    ("16", 16, true, true),
+    ("4", 4, true, true),
+    ("84-bound", 84, false, true),
+    ("84-one-family", 84, true, false),
+];
+
+pub fn form(name: &str) -> Option<(u64, bool, bool)> {
+    FORMS.iter().find(|f| f.0 == name).map(|f| (f.1, f.2, f.3))
+}
+
+/// A smaller form's answer for the line: made, refused, faulted or out of time.
+pub fn form_word(end: &End) -> &'static str {
+    match end {
+        End::Ended(c) if *c == MADE => "made",
+        End::Ended(_) => "refused",
+        End::Faulted(_) => "faulted",
+        End::Other(_) => "no answer",
+    }
+}
 
 /// How the separate process ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,11 +241,24 @@ mod win {
             return said(yes, &format!("{l} (asked before, kept in {})", file.display()));
         }
         let t0 = std::time::Instant::now();
-        let (end, out) = run(mode);
+        let (end, out) = run(mode, None);
         let secs = t0.elapsed().as_secs_f32();
         let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         let l = line(&end, mode, secs, &last);
         let (yes, keep_it) = verdict(&end, mode);
+        // (No, and kept: what this driver can make, each form in a process of its own.)
+        let mut out = out;
+        let l = if !yes && keep_it {
+            let mut words = Vec::new();
+            for f in FORMS {
+                let (e, o) = run(mode, Some(f.0));
+                words.push(format!("{} {}", f.0, form_word(&e)));
+                out.push_str(&format!("--- form {}: {e:?}\n{o}", f.0));
+            }
+            format!("{l}; the mirror's buffer alone: {}", words.join(", "))
+        } else {
+            l
+        };
         let _ = std::fs::create_dir_all(&cache);
         if keep_it {
             let _ = std::fs::write(&file, keep(&text, &key, yes, &l));
@@ -239,7 +282,7 @@ mod win {
 
     /// Runs `prism5 --probe-mirror` (front end 2 on for it, its output read) and waits up to
     /// `PROBE_SECS` and a little more.
-    fn run(mode: Mode) -> (End, String) {
+    fn run(mode: Mode, form: Option<&str>) -> (End, String) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = match std::env::current_exe() {
@@ -247,7 +290,11 @@ mod win {
             Err(e) => return (End::Other(format!("could not start ({e})")), String::new()),
         };
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--probe-mirror")
+        cmd.arg("--probe-mirror");
+        if let Some(f) = form {
+            cmd.arg(f);
+        }
+        cmd
             .env("DS_FE2", "1")
             .env_remove(SAID_ENV)
             .stdin(std::process::Stdio::null())
@@ -291,6 +338,46 @@ mod win {
             }
         };
         (end, reader.join().unwrap_or_default())
+    }
+
+    /// One smaller form: the mirror's buffer of `bytes`, sparse (with residency or not), shared by
+    /// the queue families or the main one's alone, one page bound and its address read.
+    fn make_form(bytes: u64, residency: bool, shared: bool, say: &dyn Fn(&str)) -> Result<(), String> {
+        let c = super::super::vk::ctx();
+        let flags = if residency { vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY } else { vk::BufferCreateFlags::SPARSE_BINDING };
+        let mut bi = vk::BufferCreateInfo::default().size(bytes).usage(c.addressable(super::super::resident::mirror_usage())).flags(flags);
+        if shared && c.families.len() > 1 {
+            bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
+        }
+        say(&format!("form: making a sparse buffer of {} GiB ({}, {})", bytes >> 30, if residency { "binding and residency" } else { "binding only" }, if shared && c.families.len() > 1 { "shared" } else { "one family" }));
+        let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        say("form: made");
+        let r = (|| {
+            let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
+            let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local memory type")?;
+            // (Without residency every page must be bound before use; one is bound either way,
+            // the call is what is asked about.)
+            let mem = unsafe { c.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.alignment).memory_type_index(ty), None) }.map_err(|e| format!("vkAllocateMemory: {e}"))?;
+            say("form: binding one page");
+            let bind = [vk::SparseMemoryBind::default().resource_offset(0).size(req.alignment).memory(mem)];
+            let binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&bind)];
+            let info = vk::BindSparseInfo::default().buffer_binds(&binds);
+            let fence = super::super::hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
+            let r = {
+                let q = c.queue.lock();
+                unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
+            };
+            let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| super::super::hal::wait_fence_done(fence, 5_000_000_000).map_err(|e| format!("bind fence: {e}")));
+            super::super::hal::destroy_fence(fence);
+            r?;
+            say("form: one page bound");
+            if c.device_addresses {
+                say(&format!("form: device address {:#x}", super::super::hal::buffer_address(buf)));
+            }
+            Ok(())
+        })();
+        unsafe { c.device.destroy_buffer(buf, None) };
+        r
     }
 
     /// `prism5 --probe-mirror` (`main`, before anything else of a start): opens the device a start
@@ -337,6 +424,15 @@ mod win {
             c.limits.sparse_address_space_size >> 30,
             c.families
         ));
+        if let Some((gib, residency, shared)) = std::env::args().nth(2).as_deref().and_then(form) {
+            match make_form(gib << 30, residency, shared, &say) {
+                Ok(()) => end(MADE),
+                Err(e) => {
+                    say(&format!("refused: {e}"));
+                    end(REFUSED)
+                }
+            }
+        }
         match super::super::resident::make_for_fe2_noted(&say) {
             Ok(s) => {
                 say(&format!("made: {s}"));
@@ -387,5 +483,8 @@ mod tests {
             t = keep(&t, &format!("k{i}"), true, "");
         }
         assert_eq!((t.lines().count(), kept(&t, "k3"), kept(&t, "k19").is_some()), (16, None, true));
+        // The smaller forms by name, and their words in the line.
+        assert_eq!((form("16"), form("84-bound"), form("84-one-family"), form("x")), (Some((16, true, true)), Some((84, false, true)), Some((84, true, false)), None));
+        assert_eq!([form_word(&End::Ended(MADE)), form_word(&End::Ended(REFUSED)), form_word(&End::Faulted(0xC000_0005)), form_word(&End::Other(String::new()))], ["made", "refused", "faulted", "no answer"]);
     }
 }
