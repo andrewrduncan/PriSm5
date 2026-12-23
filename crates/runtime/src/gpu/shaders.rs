@@ -588,6 +588,26 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
+/// The words of the function called at `addr`, as far as its flow goes (`pcflow::callee_words`; all
+/// of `code_slice`'s where that does not decode). Kept per address while they are unchanged.
+fn callee_slice(addr: u64) -> Option<&'static [u32]> {
+    static ENDS: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
+    let had = ENDS.lock().as_ref().and_then(|m| m.get(&addr).copied());
+    if let Some((n, h)) = had {
+        if super::cp::guest_readable(addr, 4 * n as u64) {
+            let words = unsafe { std::slice::from_raw_parts(addr as *const u32, n) };
+            if hash_words(words) == h {
+                return Some(words);
+            }
+        }
+    }
+    let all = code_slice(addr)?;
+    let Some(n) = rdna::pcflow::callee_words(all) else { return Some(all) };
+    let words = &all[..n];
+    ENDS.lock().get_or_insert_with(HashMap::new).insert(addr, (n, hash_words(words)));
+    Some(words)
+}
+
 /// `code_slice`'s words, copied. The title may unmap a program while another thread decodes it (NBA
 /// 2K27 streams its shader objects, and the precompile workers look at each): the copy then
 /// fails, where reading in place faulted.
@@ -8560,7 +8580,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                     Some(v) if v.len() == 4 => table_targets([v[0], v[1], v[2], v[3]], t.at, t.step, t.words, |a| rd.u32(a)),
                     _ => Vec::new(),
                 };
-                let found: Vec<u64> = found.into_iter().filter(|&t| code_slice(t).is_some()).collect();
+                let found: Vec<u64> = found.into_iter().filter(|&t| callee_slice(t).is_some()).collect();
                 let mut g = SEEN.lock();
                 let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
                 let over = merge_seen(seen, &found, std::time::Instant::now(), MOST_CALLEES);
@@ -8578,7 +8598,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
             continue;
         }
-        let Some(words) = code_slice(target) else { continue };
+        let Some(words) = callee_slice(target) else { continue };
         let hash = hash_words(words);
         let back = insts.iter().find(|i| i.pc == *pc).map_or(0, |i| i.sdst());
         let (words, hash) = match callee_error(hash, words) {

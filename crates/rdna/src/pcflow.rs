@@ -182,6 +182,9 @@ pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
                 todo.push(t);
             }
             let name = inst.name();
+            if name == Some("s_call_b64") {
+                todo.push((next as i64 + inst.simm16() as i16 as i64).try_into().ok().filter(|&t| t < words.len())?);
+            }
             let computed = name == Some("s_setpc_b64");
             let stop = matches!(name, Some("s_setpc_b64" | "s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
             seen.insert(i, inst);
@@ -203,6 +206,13 @@ pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
 /// past its return: its metadata, or other functions' code and data, which may not decode).
 pub fn decode_callee(words: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     decode_program(words).or_else(|e| decode_reachable(words).ok_or(e))
+}
+
+/// How many of `words` are a called function: up to the last its flow reaches. (It ends in a return,
+/// no program end: a scan for one runs on through whatever lies behind it, other functions and data
+/// that change with every frame.) None: its flow does not decode.
+pub fn callee_words(words: &[u32]) -> Option<usize> {
+    decode_reachable(words)?.last().map(|i| end_pc(i) as usize / 4)
 }
 
 /// `main` with callee code linked in: each `(offset, words)` decoded with its pcs at `offset`
@@ -279,6 +289,22 @@ pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callee_ends_where_its_flow_does() {
+        // s_cbranch_scc0 to 3 ; s_nop ; s_setpc_b64 s[30:31] ; 3: s_nop ; s_setpc_b64 s[30:31]
+        let code = [0xBF84_0002, 0xBF80_0000, 0xBE80_201E, 0xBF80_0000, 0xBE80_201E];
+        // Behind it: another function, data that is no instruction, the end of a program.
+        for behind in [&[0xBF80_0000, 0xBE80_201E, 0xBF81_0000][..], &[0xE403_0010, 0xBF81_0000]] {
+            let all = [&code[..], behind].concat();
+            assert_eq!(callee_words(&all), Some(5));
+            assert_eq!(decode_callee(&all[..5]).unwrap().len(), 5);
+        }
+        // A function it calls by a relative call lies behind it: 0: s_call_b64 s[2:3], 2 ;
+        // 1: s_setpc_b64 s[30:31] ; 2: data ; 3: s_setpc_b64 s[2:3]
+        assert_eq!(callee_words(&[0xBB02_0002, 0xBE80_201E, 0xE403_0010, 0xBE80_2002, 0]), Some(4));
+        assert_eq!(callee_words(&[0xBF80_0000]), None);
+    }
 
     #[test]
     fn a_callee_with_data_after_its_return_links_by_its_flow() {
