@@ -1696,6 +1696,19 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
 mod tests {
     use super::fit;
 
+    /// The bits a frame is copied into before the blit: an sRGB frame's stored values, and the
+    /// display buffer's channel order where it is another; a UNORM frame in its own order needs no
+    /// copy (R3).
+    #[test]
+    fn a_frames_bits_take_the_display_buffers_order() {
+        use ash::vk::Format as F;
+        assert_eq!(super::bits_format(F::B8G8R8A8_UNORM, None), None);
+        assert_eq!(super::bits_format(F::B8G8R8A8_SRGB, None), Some(F::B8G8R8A8_UNORM));
+        assert_eq!(super::bits_format(F::R8G8B8A8_UNORM, Some(F::B8G8R8A8_UNORM)), Some(F::B8G8R8A8_UNORM));
+        assert_eq!(super::bits_format(F::R8G8B8A8_SRGB, Some(F::B8G8R8A8_SRGB)), Some(F::B8G8R8A8_UNORM));
+        assert_eq!(super::bits_format(F::A2B10G10R10_UNORM_PACK32, Some(F::A2R10G10B10_UNORM_PACK32)), Some(F::A2R10G10B10_UNORM_PACK32));
+    }
+
     #[test]
     fn srgb_frames_keep_their_bits() {
         use ash::vk::Format as F;
