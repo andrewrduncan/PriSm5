@@ -1,0 +1,157 @@
+//! The advanced settings: one catalogue ([`CATALOGUE`]) that the runtime reads its values from and
+//! PriSm5 OS lists, so a new setting is an entry here and a reader in the runtime, and needs no
+//! work in the app.
+//!
+//! Each setting is automatic until the player chooses a value. Only choices are kept, in
+//! advanced.txt (`Paths::advanced_file`, `<id> = <key>` lines); the automatic value is asked for at
+//! every start, never kept, so another card, driver or memory size needs no re-check, and nothing
+//! automatic ever overwrites a choice.
+//!
+//! The runtime reads a value once, when the game starts, and keeps it: a change made in the app
+//! takes effect at the next start ([`TAKES_EFFECT`]). Nothing asks here per draw or per frame.
+
+use crate::paths::{read_kv, Paths};
+
+/// Said with the settings in the app: true of every one.
+pub const TAKES_EFFECT: &str = "Changes take effect the next time a game starts.";
+
+/// A value a setting can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// As kept in the file.
+    pub key: &'static str,
+    /// As the player reads it.
+    pub label: &'static str,
+}
+
+/// A setting of the catalogue.
+#[derive(Debug)]
+pub struct Setting {
+    /// Its name in the file.
+    pub id: &'static str,
+    /// Its row in the app.
+    pub name: &'static str,
+    /// One plain sentence for the player: what it is for, or when to change it.
+    pub about: &'static str,
+    pub choices: &'static [Choice],
+    /// The key used while the player has chosen none.
+    pub automatic: &'static str,
+    /// The systems whose runtime reads it (`std::env::consts::OS`).
+    pub systems: &'static [&'static str],
+}
+
+/// How large a range of addresses the graphics card is asked for (`address_range`).
+pub static ADDRESS_RANGE: Setting = Setting {
+    id: "address_range",
+    name: "Graphics address range",
+    about: "Only change this if games crash while starting.",
+    choices: &[Choice { key: "84", label: "84 GB" }, Choice { key: "42", label: "42 GB" }, Choice { key: "off", label: "Off (slower)" }],
+    automatic: "84",
+    systems: &["windows", "linux"],
+};
+
+/// Every advanced setting, in the app's order.
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE];
+
+/// The settings this system's runtime reads: the app's list.
+pub fn here() -> impl Iterator<Item = &'static Setting> {
+    CATALOGUE.iter().copied().filter(|s| s.systems.contains(&std::env::consts::OS))
+}
+
+impl Setting {
+    fn choice(&self, key: &str) -> Option<&'static Choice> {
+        self.choices.iter().find(|c| c.key == key)
+    }
+
+    /// The player's choice; None: automatic (nothing kept, or a value this version has not).
+    pub fn chosen(&self, paths: &Paths) -> Option<&'static str> {
+        read_kv(&paths.advanced_file()).iter().rev().find(|(k, _)| k == self.id).and_then(|(_, v)| self.choice(v)).map(|c| c.key)
+    }
+
+    /// The value in force: the player's, else the automatic one.
+    pub fn value(&self, paths: &Paths) -> &'static str {
+        self.chosen(paths).unwrap_or(self.automatic)
+    }
+
+    /// The app's choices for this setting: automatic first (None, with its value named), then each
+    /// value. The first of each pair is what [`Setting::choose`] takes.
+    pub fn options(&self) -> Vec<(Option<&'static str>, String)> {
+        let auto = self.choice(self.automatic).map_or("", |c| c.label);
+        std::iter::once((None, format!("Automatic ({auto})"))).chain(self.choices.iter().map(|c| (Some(c.key), c.label.to_string()))).collect()
+    }
+
+    /// Keeps the player's choice, or None: automatic again. The file's other lines stay, those of
+    /// settings this version doesn't know too.
+    pub fn choose(&self, paths: &Paths, key: Option<&str>) -> std::io::Result<()> {
+        if key.is_some_and(|k| self.choice(k).is_none()) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: no such value: {}", self.id, key.unwrap_or_default())));
+        }
+        let file = paths.advanced_file();
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# Advanced settings chosen in PriSm5 OS; one without a line here is automatic\n".into(),
+            Err(e) => return Err(e),
+        };
+        let mine = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == self.id);
+        let mut lines: Vec<String> = text.lines().filter(|l| !mine(l)).map(String::from).collect();
+        lines.extend(key.map(|k| format!("{} = {k}", self.id)));
+        std::fs::create_dir_all(&paths.user)?;
+        std::fs::write(file, lines.join("\n") + "\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Layout;
+
+    fn folders(name: &str) -> (Paths, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("prism5-advanced-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Paths { layout: Layout::Portable, exe_dir: dir.clone(), user: dir.join("user"), cache: dir.join("cache"), root: None }, dir)
+    }
+
+    /// Ids and keys are unique and can be kept in the file, the automatic value is one of the
+    /// choices, and the player finds words and a system for each.
+    #[test]
+    fn the_catalogue_is_whole() {
+        let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        for (i, s) in CATALOGUE.iter().enumerate() {
+            assert!(plain(s.id) && CATALOGUE[..i].iter().all(|o| o.id != s.id), "{}", s.id);
+            assert!(!s.name.is_empty() && s.about.ends_with('.') && !s.systems.is_empty(), "{}", s.id);
+            assert!(s.choice(s.automatic).is_some(), "{}: automatic", s.id);
+            for (j, c) in s.choices.iter().enumerate() {
+                assert!(plain(c.key) && !c.label.is_empty() && s.choices[..j].iter().all(|o| o.key != c.key), "{}: {}", s.id, c.key);
+            }
+        }
+    }
+
+    #[test]
+    fn a_choice_is_kept_until_automatic_is_asked_for() {
+        let (p, dir) = folders("kept");
+        for s in CATALOGUE {
+            assert_eq!((s.chosen(&p), s.value(&p)), (None, s.automatic));
+            for (key, _) in s.options() {
+                s.choose(&p, key).unwrap();
+                assert_eq!((s.chosen(&p), s.value(&p)), (key, key.unwrap_or(s.automatic)));
+            }
+            s.choose(&p, None).unwrap();
+            assert_eq!(s.chosen(&p), None);
+        }
+        assert_eq!(ADDRESS_RANGE.options()[0], (None, "Automatic (84 GB)".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A value this version hasn't is automatic; one it can't keep is refused; other lines stay.
+    #[test]
+    fn unknown_values_and_lines_do_no_harm() {
+        let (p, dir) = folders("unknown");
+        std::fs::create_dir_all(&p.user).unwrap();
+        std::fs::write(p.advanced_file(), "# mine\naddress_range = 63\nfrom_a_newer_version = 7\n").unwrap();
+        assert_eq!(ADDRESS_RANGE.chosen(&p), None);
+        assert!(ADDRESS_RANGE.choose(&p, Some("63")).is_err());
+        ADDRESS_RANGE.choose(&p, Some("42")).unwrap();
+        assert_eq!(std::fs::read_to_string(p.advanced_file()).unwrap(), "# mine\nfrom_a_newer_version = 7\naddress_range = 42\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

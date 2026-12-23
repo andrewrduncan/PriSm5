@@ -2,10 +2,12 @@
 //! (`paths`), the game folder's checks (`game`), what the player
 //! owns (`owned`), the import of saves made elsewhere (`saves`), the game read in place from a
 //! `.zar` archive or `.pkg` package (`zar`) and the conversion of a folder or package into a
-//! `.zar` (`convert`), which controller buttons open the game's panel (`panel_button`), and how
-//! large a range of addresses the graphics card is asked for (`address_range`).
+//! `.zar` (`convert`), which controller buttons open the game's panel (`panel_button`), and the
+//! advanced settings (`advanced`), among them how large a range of addresses the graphics card is
+//! asked for (`address_range`).
 
 pub mod address_range;
+pub mod advanced;
 pub mod convert;
 pub mod display;
 pub mod game;
