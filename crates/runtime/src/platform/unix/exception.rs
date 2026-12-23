@@ -131,8 +131,19 @@ fn read_symbols(f: &std::fs::File, base: u64) -> Option<Vec<(u64, u64, String)>>
     Some(out)
 }
 
-/// A legacy-mangled Rust name (`_ZN..E`) as a path without its hash; others as they are.
+/// A mangled Rust name as a path: the v0 scheme (`_R..`, `V0::path`) or the legacy one (`_ZN..E`,
+/// without its hash); others, and any this cannot read, as they are.
 fn demangle(name: &str) -> String {
+    if let Some(v0) = name.strip_prefix("_R") {
+        // (A suffix the linker added, `.llvm.<n>`, left out.)
+        let v0 = v0.split('.').next().unwrap_or(v0);
+        let mut d = V0 { s: v0.as_bytes(), at: 0, depth: 0 };
+        // (An encoding version number first, if any.)
+        while d.peek().is_some_and(|c| c.is_ascii_digit()) {
+            d.at += 1;
+        }
+        return d.path().unwrap_or_else(|| name.to_string());
+    }
     let Some(mut rest) = name.strip_prefix("_ZN") else { return name.to_string() };
     let mut parts: Vec<String> = Vec::new();
     while !rest.starts_with('E') {
@@ -154,6 +165,238 @@ fn demangle(name: &str) -> String {
     out.strip_prefix("_$").map(|s| format!("${s}")).unwrap_or(out)
 }
 
+/// A v0 symbol's reader (`demangle`): paths, impls, generic arguments, back references and the
+/// common types; None where it meets what it does not know.
+struct V0<'a> {
+    s: &'a [u8],
+    at: usize,
+    depth: u32,
+}
+
+impl V0<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.at).copied()
+    }
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.at += 1;
+        Some(c)
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        let yes = self.peek() == Some(c);
+        self.at += yes as usize;
+        yes
+    }
+    /// A base-62 number ended by `_` ("_" alone: 0).
+    fn base62(&mut self) -> Option<u64> {
+        if self.eat(b'_') {
+            return Some(0);
+        }
+        let mut n = 0u64;
+        loop {
+            let c = self.next()?;
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'z' => c - b'a' + 10,
+                b'A'..=b'Z' => c - b'A' + 36,
+                b'_' => return n.checked_add(1),
+                _ => return None,
+            };
+            n = n.checked_mul(62)?.checked_add(d as u64)?;
+        }
+    }
+    fn disambiguator(&mut self) -> Option<()> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        Some(())
+    }
+    fn ident(&mut self) -> Option<String> {
+        self.disambiguator()?;
+        let punycode = self.eat(b'u');
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.at += 1;
+        }
+        let n: usize = std::str::from_utf8(&self.s[start..self.at]).ok()?.parse().ok()?;
+        self.eat(b'_');
+        let id = std::str::from_utf8(self.s.get(self.at..self.at + n)?).ok()?.to_string();
+        self.at += n;
+        Some(if punycode { format!("{{{id}}}") } else { id })
+    }
+    /// What a back reference names, read where it points.
+    fn backref<T>(&mut self, read: fn(&mut Self) -> Option<T>) -> Option<T> {
+        let to = self.base62()? as usize;
+        if to >= self.at || self.depth > 64 {
+            return None;
+        }
+        let (back, depth) = (self.at, self.depth);
+        self.at = to;
+        self.depth += 1;
+        let r = read(self);
+        self.at = back;
+        self.depth = depth;
+        r
+    }
+    fn path(&mut self) -> Option<String> {
+        match self.next()? {
+            b'C' => self.ident(),
+            b'N' => {
+                let ns = self.next()?;
+                let inner = self.path()?;
+                let id = self.ident()?;
+                Some(match (ns, id.is_empty()) {
+                    (b'C', _) => format!("{inner}::{{closure}}"),
+                    (_, true) => inner,
+                    _ => format!("{inner}::{id}"),
+                })
+            }
+            b'M' => {
+                self.disambiguator()?;
+                self.path()?;
+                // (An inherent method reads as its type's path, as Windows names it.)
+                self.ty()
+            }
+            b'X' => {
+                self.disambiguator()?;
+                self.path()?;
+                let t = self.ty()?;
+                let tr = self.path()?;
+                Some(format!("<{t} as {tr}>"))
+            }
+            b'Y' => {
+                let t = self.ty()?;
+                let tr = self.path()?;
+                Some(format!("<{t} as {tr}>"))
+            }
+            b'I' => {
+                let p = self.path()?;
+                let mut args = Vec::new();
+                while !self.eat(b'E') {
+                    args.push(self.generic_arg()?);
+                }
+                let args: Vec<String> = args.into_iter().flatten().collect();
+                Some(if args.is_empty() { p } else { format!("{p}::<{}>", args.join(", ")) })
+            }
+            b'B' => self.backref(Self::path),
+            _ => None,
+        }
+    }
+    /// A generic argument (lifetimes: None, left out).
+    fn generic_arg(&mut self) -> Option<Option<String>> {
+        if self.eat(b'L') {
+            self.base62()?;
+            return Some(None);
+        }
+        if self.eat(b'K') {
+            return self.konst().map(Some);
+        }
+        self.ty().map(Some)
+    }
+    fn konst(&mut self) -> Option<String> {
+        if self.eat(b'B') {
+            return self.backref(Self::konst);
+        }
+        if self.eat(b'p') {
+            return Some("_".into());
+        }
+        let t = self.next()?;
+        let neg = self.eat(b'n');
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            self.at += 1;
+        }
+        let hex = std::str::from_utf8(&self.s[start..self.at]).ok()?.to_string();
+        if !self.eat(b'_') {
+            return None;
+        }
+        let v = u128::from_str_radix(if hex.is_empty() { "0" } else { &hex }, 16).ok()?;
+        Some(match t {
+            b'b' => (v != 0).to_string(),
+            _ => format!("{}{v}", if neg { "-" } else { "" }),
+        })
+    }
+    fn ty(&mut self) -> Option<String> {
+        let c = self.peek()?;
+        let basic = match c {
+            b'a' => "i8", b'b' => "bool", b'c' => "char", b'd' => "f64", b'e' => "str", b'f' => "f32", b'h' => "u8", b'i' => "isize", b'j' => "usize", b'l' => "i32", b'm' => "u32", b'n' => "i128", b'o' => "u128", b's' => "i16", b't' => "u16", b'u' => "()", b'v' => "...", b'x' => "i64", b'y' => "u64", b'z' => "!", b'p' => "_",
+            _ => "",
+        };
+        if !basic.is_empty() {
+            self.at += 1;
+            return Some(basic.into());
+        }
+        self.at += 1;
+        match c {
+            b'R' | b'Q' => {
+                if self.eat(b'L') {
+                    self.base62()?;
+                }
+                let t = self.ty()?;
+                Some(format!("&{}{t}", if c == b'Q' { "mut " } else { "" }))
+            }
+            b'P' | b'O' => {
+                let t = self.ty()?;
+                Some(format!("*{} {t}", if c == b'O' { "mut" } else { "const" }))
+            }
+            b'A' => {
+                let t = self.ty()?;
+                let n = self.konst()?;
+                Some(format!("[{t}; {n}]"))
+            }
+            b'S' => Some(format!("[{}]", self.ty()?)),
+            b'T' => {
+                let mut ts = Vec::new();
+                while !self.eat(b'E') {
+                    ts.push(self.ty()?);
+                }
+                Some(format!("({})", ts.join(", ")))
+            }
+            b'F' => {
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                self.eat(b'U');
+                if self.eat(b'K') {
+                    if !self.eat(b'C') {
+                        self.ident()?;
+                    }
+                }
+                let mut ts = Vec::new();
+                while !self.eat(b'E') {
+                    ts.push(self.ty()?);
+                }
+                let ret = self.ty()?;
+                Some(format!("fn({}) -> {ret}", ts.join(", ")))
+            }
+            b'D' => {
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                let mut traits = Vec::new();
+                while !self.eat(b'E') {
+                    let mut t = self.path()?;
+                    while self.eat(b'p') {
+                        let id = self.ident()?;
+                        let v = self.ty()?;
+                        t = format!("{t}<{id} = {v}>");
+                    }
+                    traits.push(t);
+                }
+                if self.eat(b'L') {
+                    self.base62()?;
+                }
+                Some(format!("dyn {}", traits.join(" + ")))
+            }
+            b'B' => self.backref(Self::ty),
+            _ => {
+                self.at -= 1;
+                self.path()
+            }
+        }
+    }
+}
+
 /// The function of this program holding `addr` and the offset into it.
 fn image_symbol(addr: u64) -> Option<(&'static str, u64)> {
     let syms = image_symbols();
@@ -168,6 +411,14 @@ fn this_programs_functions_are_named_from_its_own_symbol_table() {
     assert_eq!(demangle("_ZN6prism53gpu4exec10record_one17h0123456789abcdefE"), "prism5::gpu::exec::record_one");
     assert_eq!(demangle("_ZN4core3ptr46drop_in_place$LT$alloc..vec..Vec$LT$u8$GT$$GT$17h0123456789abcdefE"), "core::ptr::drop_in_place<alloc::vec::Vec<u8>>");
     assert_eq!(demangle("memcpy"), "memcpy");
+    // (v0, from NBA's profile of 2026-12-23.)
+    assert_eq!(demangle("_RNvMs2_NtNtCsegIEyOkgY3_6prism53gpu7shadersNtB5_6Reader3ptr.llvm.3989846775202891300"), "prism5::gpu::shaders::Reader::ptr");
+    assert_eq!(
+        demangle("_RINvXsQ_NtCs5jn76DfBWiN_4rdna8analysisNtB6_4ExprNtNtCsiNekjdl96nZ_4core4hash4Hash4hashNtNtCsdOVgV3yVJmJ_10prism_util2fx8FxHasherECsegIEyOkgY3_6prism5"),
+        "<rdna::analysis::Expr as core::hash::Hash>::hash::<prism_util::fx::FxHasher>"
+    );
+    assert_eq!(demangle("_RNvNtNtNtCsegIEyOkgY3_6prism53gpu4exec4draw8draw_sig"), "prism5::gpu::exec::draw::draw_sig");
+    assert_eq!(demangle("_RNvNtCs74EwnIr01Nv_8platform2os13WaitOnAddress"), "platform::os::WaitOnAddress");
     let here = this_programs_functions_are_named_from_its_own_symbol_table as usize as u64;
     let label = frame_label(here + 4);
     assert!(label.contains("this_programs_functions_are_named_from_its_own_symbol_table"), "{label}");

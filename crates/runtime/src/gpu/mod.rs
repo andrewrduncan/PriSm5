@@ -4174,7 +4174,7 @@ pub fn start_profiler() {
                     let labels: Vec<String> = frames.iter().map(|&a| crate::exception::frame_label(a)).collect();
                     let mut fns: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
                     let waiting = fns.iter().any(|f| f.contains("Wait") || f.contains("Sleep") || f.contains("DelayExecution") || f.contains("SetTimer") || f.contains("CreateWaitableTimer"));
-                    let is_ours = |f: &str| (f.starts_with("prism5::") || f.starts_with("rdna::")) && !f.contains("parking_lot");
+                    let is_ours = |f: &str| ["prism5::", "rdna::", "<prism5::", "<rdna::"].iter().any(|p| f.starts_with(p)) && !f.contains("parking_lot");
                     let at = fns.iter().position(|f| is_ours(f));
                     let ours = at.map_or("(none)", |i| fns[i]);
                     // (A thread whose innermost function of ours is its entry
