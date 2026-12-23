@@ -9415,6 +9415,24 @@ fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[
     hal::Cmd::raw(cmd).dispatch(1, 1, 1);
 }
 
+/// Each copy of a home back into guest memory lists its range for the clamps (`Exec::copied`, or
+/// `note_write`), and the prologue's condition asks for it. (By this file's text: the recorders
+/// need a device.)
+#[test]
+fn homes_copied_back_keep_clamps_of_their_words_out_of_the_prologue() {
+    let source = include_str!("exec.rs");
+    let body = |name: &str| {
+        let at = source.find(&format!("fn {name}(&mut self")).unwrap_or_else(|| panic!("{name} is gone"));
+        let end = source[at..].find("\n    }\n").expect("its end");
+        &source[at..at + end]
+    };
+    for name in ["homes_evict_all", "home_write_back"] {
+        assert!(body(name).contains("self.copied.insert(a, n)"), "{name} does not list its range");
+    }
+    assert!(body("evict_watched_homes").contains("self.note_write("));
+    assert!(body("clamp_indirect").contains("!self.copied.overlaps_any(&r)"));
+}
+
 /// Clamps of indirect arguments recorded [in a batch's prologue, among its dispatches with one
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -15971,6 +15989,10 @@ pub struct Exec {
     /// What the batch being recorded wrote by GPU-performed CP writes and
     /// the title's GPU timestamps (`only_effect_writes`).
     effect_writes: super::ranges::Ranges,
+    /// Guest ranges the batch being recorded copied homes' GPU-written parts back into: their data
+    /// may be an earlier batch's, so `pending` need not hold them. Asked by `clamp_indirect`
+    /// alone, whose prologue runs before those copies.
+    copied: super::ranges::Ranges,
     /// The open batch's command buffers are claimed (`vk::defer`): its
     /// commands go to lists the submission thread replays into them just
     /// before submitting it (`tune record_defer`).
@@ -17874,6 +17896,7 @@ impl Exec {
                 run_writes: Vec::new(),
                 hs_seg: 0,
                 effect_writes: Default::default(),
+                copied: Default::default(),
                 batch_lists: false,
                 held: false,
                 past: false,
@@ -18440,6 +18463,7 @@ impl Exec {
         self.slots[self.cur].pool_at = 0;
         self.ops = [0; OPS];
         self.effect_writes = Default::default();
+        self.copied = Default::default();
         self.eop_unordered = false;
         note_seg_use(self.deferred, self.compute_cp, self.shadow_used, 0);
         self.shadow_used = 0;
@@ -19162,6 +19186,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
+            self.copied.insert(a, n);
         }
         self.barrier();
         self.barrier_wanted = false;
@@ -19279,6 +19304,7 @@ impl Exec {
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
             self.slots[self.cur].homes.push(hb);
+            self.copied.insert(a, n);
         }
         self.barrier();
         super::homes::WRITE_BACKS.fetch_add(1, Ordering::Relaxed);
@@ -20766,7 +20792,7 @@ impl Exec {
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
         let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
-        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
+        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.copied.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
             let _ = self.open_pre();
             self.pre_clamps.push((set, pc));
             CLAMPED_HOW[0].fetch_add(1, Ordering::Relaxed);
