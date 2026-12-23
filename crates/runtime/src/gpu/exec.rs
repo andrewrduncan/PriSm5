@@ -2262,7 +2262,9 @@ pub(super) fn zero_page_address() -> u64 {
 
 /// The base addresses translated programs are handed with every dispatch and draw where the session
 /// pushes them (`rdna::translate::set_base_push`): the zero page's, the page table's and the
-/// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push.
+/// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which
+/// makes the zero page and the page table there if nothing has yet (an order of creation of its
+/// own, as `DS_FIXED_ADDRS=found`'s; the mirror, when there is one, is made before `fixedva::init`).
 pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
     rdna::translate::base_push()?;
     static BYTES: std::sync::OnceLock<[u8; 24]> = std::sync::OnceLock::new();
