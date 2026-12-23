@@ -6367,7 +6367,7 @@ pub const PAIR_SLOT: u32 = 3;
 
 /// `DS_PAIR_WAVES=0` (diagnosis): no pair waves ([`pair_waves_refusal`]); such programs keep masks
 /// each lane sees only its own bit of, as before.
-fn pair_waves_on() -> bool {
+pub fn pair_waves_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_PAIR_WAVES").ok().as_deref() != Some("0"))
 }

@@ -4079,10 +4079,40 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // (A primitive shader made a mesh stage is a compute translation: the same, for its wrapped lane
     // reads alone, review C34; `rdna::translate::translate`.)
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
-    // Without them, where the device's compute subgroups are exactly 32: a wave64 needing whole
-    // masks as a pair of them (the translator decides per program, `Spec::pair_waves`).
-    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && crate::gpu::hal::translation().compute_subgroups32;
+    spec.pair_waves = pair_waves_wanted(spec, crate::gpu::hal::translation().compute_subgroups32, rdna::translate::pair_waves_on());
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
+}
+
+/// `Spec::pair_waves`: a wave64 compute program needing whole masks runs each wave as a pair of
+/// subgroups where the device's are exactly 32 lanes (`exact32`; the translator decides per
+/// program). Not where it has subgroups of 64: the translator then makes no pairs, and the flag is
+/// part of the key, so every wave64 program kept from before it was made anew (Demon's Souls: 683
+/// specs beside the 725 stored, each translated at its dispatch). Nor with `DS_PAIR_WAVES=0`
+/// (`on`), whose programs are others and must not share a key with these.
+fn pair_waves_wanted(spec: &rdna::translate::Spec, exact32: bool, on: bool) -> bool {
+    spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && exact32 && !spec.wave_sg64 && on
+}
+
+#[test]
+fn pair_waves_change_a_key_only_where_they_can_be_made() {
+    use std::hash::{Hash, Hasher};
+    let words = |s: &rdna::translate::Spec| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
+    let mut spec = compute_spec(0x1000, 0, 0, [64, 1, 1], true, Vec::new(), false);
+    // A device with subgroups of 64 (they can be required 32 as well): the key of before the flag.
+    (spec.wave_sg64, spec.pair_waves) = (true, false);
+    let before = words(&spec);
+    spec.pair_waves = pair_waves_wanted(&spec, true, true);
+    assert_eq!((spec.pair_waves, words(&spec)), (false, before));
+    // 32 alone: pairs, under a key of their own; not with `DS_PAIR_WAVES=0`, nor on other sizes.
+    spec.wave_sg64 = false;
+    let plain = words(&spec);
+    assert!(pair_waves_wanted(&spec, true, true) && !pair_waves_wanted(&spec, true, false) && !pair_waves_wanted(&spec, false, true));
+    spec.pair_waves = true;
+    assert_ne!(words(&spec), plain);
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
