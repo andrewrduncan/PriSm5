@@ -24,6 +24,12 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
     // (A title submission: never a replay's control entry, which a stretch
     // held past a run or label wait must not run into.)
     cp.more_follows = Some(Box::new(move || q.pending.lock().front().is_some_and(|b| b.ctl.is_none())));
+    // (Up to a replay's control entry. While kept submissions run again (`run_kept`) those between
+    // are missing: a scan then prepares from older registers, at worst for nothing.)
+    cp.queued_bufs = Some(Box::new(move || {
+        let g = q.pending.lock();
+        g.iter().take_while(|b| b.ctl.is_none()).flat_map(|b| b.bufs.iter().copied()).take(cp::SCAN_BUFFERS_MAX as usize).collect()
+    }));
     // Register states kept for a frame replay (`Ctl::Save`).
     let mut saved: [Option<cp::ChunkState>; 2] = [None, None];
     // Submissions a stretch past a label wait runs through.
@@ -199,6 +205,7 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64, u64)>, name: &s
     cp.sub_index = k.index;
     cp.new_submission();
     let nbufs = k.bufs.len();
+    cp.sub_bufs.clone_from(&k.bufs);
     let (mut i, mut at) = match from {
         Some((b, a, e)) => (b, Some((a, e))),
         None => (0, None),
@@ -235,6 +242,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     cp.sub_index = batch.index;
     cp.new_submission();
     let nbufs = batch.bufs.len();
+    cp.sub_bufs.clone_from(&batch.bufs);
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
