@@ -989,22 +989,24 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
 fn answer(pointer: usize) {
     let r = unsafe { &*(pointer as *const Request) };
     crate::pagetrack::FAULT_RIP.with(|v| v.set(r.rip));
+    // (A held page: put back by front end 2's release thread while this request waits.)
+    let held = crate::hosted::page_held(r.address) && crate::hosted::serve_held(r.address, r.write, r.rip);
     let generation = crate::sections::split_generation();
-    let split = crate::sections::wait_split(r.address);
-    let resident = crate::pagetrack::on_fault(r.address, r.write);
-    let tracked = r.write && crate::gpu::backend::write_fault(r.address);
+    let split = !held && crate::sections::wait_split(r.address);
+    let resident = !held && crate::pagetrack::on_fault(r.address, r.write);
+    let tracked = !held && r.write && crate::gpu::backend::write_fault(r.address);
     // (An armed page whose fault the handler could not answer during a remap.)
-    let armed = !(split || resident || tracked) && crate::hosted::service_fault(r.address, r.write, r.rip);
+    let armed = !(held || split || resident || tracked) && crate::hosted::service_fault(r.address, r.write, r.rip);
     let tracked = tracked || armed;
     // Run after the renderer has disarmed its page, preserving both dirty records.
-    let watched = r.write && super::os::write_watch_fault(r.address as usize);
-    let remapped = !(split || resident || tracked || watched)
+    let watched = !held && r.write && super::os::write_watch_fault(r.address as usize);
+    let remapped = !(held || split || resident || tracked || watched)
         && super::os::mapping_allows(r.address as usize, r.write);
     // Another split can start after wait_split returned false and make the subsequent
     // mapping query see a placeholder. A completed split's generation also covers the case
     // where both its beginning and end fell between the checks. Retry against the new mapping.
     let split_race = generation != crate::sections::split_generation();
-    let handled = split || resident || tracked || watched || remapped || split_race;
+    let handled = held || split || resident || tracked || watched || remapped || split_race;
     if handled {
         let n = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n % 10000 == 0 {

@@ -424,7 +424,8 @@ pub fn linux_protection_span(a: u64, end: u64) -> (u64, bool) {
 /// with a lock-free reader count; the slow service handles collisions and readback faults.
 #[cfg(unix)]
 pub fn linux_write_fault(addr: u64) -> bool {
-    if !LINUX_DIRECT.load(Ordering::Acquire) { return false; }
+    // (A held page (C4) is never made writable here: the service thread puts its words back.)
+    if !LINUX_DIRECT.load(Ordering::Acquire) || crate::hosted::page_held(addr) { return false; }
     let Some(c) = chunk(addr, false) else { return false };
     if !signal_admit() { return false; }
     let timed = LINUX_FAULT_TIMING.load(Ordering::Relaxed) && STATS[S_FAULTS].load(Ordering::Relaxed) % 256 == 0;

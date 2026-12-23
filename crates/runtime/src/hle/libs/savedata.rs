@@ -670,7 +670,11 @@ sysv! {
         let size = *icon.add(2) as usize;
         if buf.is_null() || size == 0 { return ERR_PARAMETER; }
         let _ = std::fs::create_dir_all(dir.join("sce_sys"));
-        if std::fs::write(dir.join("sce_sys").join("icon0.png"), std::slice::from_raw_parts(buf, size)).is_err() { return ERR_INTERNAL; }
+        // (Copied out first: the kernel reading guest memory itself fails on a page that is
+        // no-access for the moment (a held page, front end 2's C4), where our own read faults
+        // and waits for it.)
+        let bytes = std::slice::from_raw_parts(buf, size).to_vec();
+        if std::fs::write(dir.join("sce_sys").join("icon0.png"), bytes).is_err() { return ERR_INTERNAL; }
         0
     }
     /// The icon from an image file the title names (a guest path, often in its package):

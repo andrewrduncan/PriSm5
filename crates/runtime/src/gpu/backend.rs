@@ -227,7 +227,12 @@ impl Backend for VulkanBackend {
 
     fn unmapped(&self, range: GuestRange) { dmempool::unmapped(range.start, range.start + range.size); }
 
-    fn before_host_access(&self, range: GuestRange) { super::resident::release_range(range.start, range.size); }
+    fn before_host_access(&self, range: GuestRange) {
+        super::resident::release_range(range.start, range.size);
+        // (Held pages (C4) put back before the kernel reads or writes them: a syscall over a
+        // no-access page fails, or stops short, rather than faulting.)
+        super::fe2::c4_release_sync(range.start, range.size, false);
+    }
 
     fn release_held(&self, range: GuestRange) { super::fe2::c4_release_sync(range.start, range.size, false); }
 

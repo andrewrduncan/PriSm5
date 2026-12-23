@@ -6923,7 +6923,13 @@ fn c4_wanted() -> bool {
 /// (`Spec::marks_held`) stay the ones the pipeline store holds (turned on with arming, every
 /// affected pipeline was made anew in play, 3,412 of them in a 2.5-minute session).
 fn hosted_c4() -> bool {
-    cfg!(windows) && crate::hosted::on()
+    if cfg!(windows) {
+        return crate::hosted::on();
+    }
+    // (Linux, in-process: held pages served by the fault service thread (`hosted::serve_held`),
+    // with `DS_C4=1` while it is measured; 2026-12-23.)
+    static LINUX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux") && crate::hosted::on() && *LINUX.get_or_init(|| std::env::var("DS_C4").ok().as_deref() == Some("1"))
 }
 
 /// This process only makes translations for the game's sessions (`--precompile-all`, the
@@ -6943,7 +6949,12 @@ pub fn specs_as_hosted() {
 /// `DS_C5=0` off). Decided at start like C4 (translations are keyed by it).
 pub fn c5_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_C5").ok().as_deref() != Some("0")) && c4_wanted()
+    // (Linux: only with `DS_C5=1`. It keys translations, and Linux's stores were made without it.)
+    *ON.get_or_init(|| match std::env::var("DS_C5").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(windows),
+    }) && c4_wanted()
 }
 
 /// `c5 off` (in-run A/Bs): the GPU's held region kept zero, so every store
@@ -7560,6 +7571,12 @@ fn c4_quiet() -> u64 {
 /// and released them ~0.3 times a flip (the swamp -10% in boots,
 /// TRIED.md 2026-11-11).
 fn c4_targets() -> [bool; 256] {
+    // (No engine map, which is every game but Demon's Souls: every page is a target. Pages the
+    // CPU writes are kept out by `c4_quiet`, and one released by a fault is never held again
+    // (`NO_HOLD_FAULT`), which is what the allocator names did for frame allocations.)
+    if crate::engine::tracking().is_none() {
+        return [true; 256];
+    }
     let mut t = [false; 256];
     for a in crate::engine::allocators() {
         if a.mtype == 2 && (a.name.starts_with("PageAllocator") || a.name.starts_with("HeapAllocator")) {
@@ -8010,16 +8027,41 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         }
     };
     let lock = crate::hosted::arm_lock();
+    #[cfg(not(target_os = "linux"))]
     use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
-    // The pages with a window: their guest copy is current; read-write now.
+    // The pages with a window: their guest copy is current; read-write now (Linux: the plain
+    // protection change its arming made, `hosted::release`, past the mapping table's).
     for (i, &p) in pages.iter().enumerate() {
         if wins[i].is_some() {
-            let _ = vm::protect(p, PAGE, PAGE_READWRITE);
-            crate::hosted::released_bits(p, PAGE);
+            c4_open(p);
             unarm(i, p);
         }
     }
-    // The others through host memory, every other thread suspended.
+    // The others through host memory. Linux: each page's words stored through its section's file
+    // while it is still no-access (`hosted::store_through`), then read-write: no thread sees it
+    // half put back, and none is stopped.
+    #[cfg(target_os = "linux")]
+    if let Some((sbuf, smem, sptr)) = staged {
+        let t1 = std::time::Instant::now();
+        for (j, &i) in cpu.iter().enumerate() {
+            let p = pages[i];
+            // SAFETY: the staging buffer holds `cpu.len()` pages, filled by the copy above.
+            let words = unsafe { std::slice::from_raw_parts(sptr.add(j * PAGE as usize), PAGE as usize) };
+            match crate::hosted::store_through(p, words) {
+                Ok(()) => {
+                    c4_open(p);
+                    unarm(i, p);
+                }
+                // (Left held: a later fault or release tries again.)
+                Err(e) => crate::error!("fe2: C4: {e}: page {p:#x} stays held"),
+            }
+        }
+        C4X[X_SUSPEND_US].fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        C4X[X_CPU_PAGES].fetch_add(cpu.len() as u64, Ordering::Relaxed);
+        hal::free_buffer(sbuf, smem);
+    }
+    // (Windows: every other thread suspended while the pages are stored.)
+    #[cfg(not(target_os = "linux"))]
     if let Some((sbuf, smem, sptr)) = staged {
         let mut handles: Vec<crate::platform::os::Win32::Foundation::HANDLE> = Vec::with_capacity(4096);
         let mut tids: Vec<u32> = Vec::with_capacity(4096);
@@ -8050,6 +8092,20 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     C4X[X_RELEASED].fetch_add(pages.len() as u64, Ordering::Relaxed);
     C4X[X_NOW].fetch_sub(pages.len() as u64, Ordering::Relaxed);
     Ok(())
+}
+
+/// A released page made read-write, its held and armed bits cleared.
+fn c4_open(p: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = crate::hosted::release(p, PAGE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
+        let _ = vm::protect(p, PAGE, PAGE_READWRITE);
+        crate::hosted::released_bits(p, PAGE);
+    }
 }
 
 /// Front end 2's write-backs without an import (`Fallback`): [batches, pages stored, dwords
