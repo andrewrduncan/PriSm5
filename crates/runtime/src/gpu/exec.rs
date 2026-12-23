@@ -21557,6 +21557,9 @@ impl Exec {
         // already left out, `zk`; any other store clears the pages' bits. Only on the main
         // queue: the bits it sets and the clears recorded on both queues then meet in the
         // title's own order, which the compute queue's batches keep with the main queue's.)
+        if v == 0 {
+            super::zk::note_fill(base, len, if self.deferred { 2 } else { self.batch_c as usize });
+        }
         let zk = v == 0 && super::zk::on() && !self.batch_c && super::zk::eligible(base, len);
         let dst0 = if zk { hal::buffer_address(buffer) } else { 0 };
         let mut zk_pipe = None;
@@ -22834,6 +22837,21 @@ impl Exec {
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
         self.write_late_labels();
+        // (Zero-known bits: the CPU writes the range through a host pointer, which the write
+        // watch need not see. Marked now, and around the write when it runs: before it, so no
+        // zero store decided while it becomes visible finds the range clean (R2), and after it,
+        // for a zero store that took the first mark meanwhile. Each such store stores whole.)
+        let f: Action = match write {
+            Some((a, n)) if super::zk::on() => {
+                super::zk::cpu_dirty_range(a, n);
+                Box::new(move || {
+                    super::zk::cpu_dirty_range(a, n);
+                    f();
+                    super::zk::cpu_dirty_range(a, n);
+                })
+            }
+            _ => f,
+        };
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
         if let Some(w) = write {
@@ -23940,7 +23958,9 @@ impl Exec {
             }
             // (Not by the GPU: by the CPU once the batch completed.)
             LATE_LABELS[2].fetch_add(1, Ordering::Relaxed);
+            super::zk::cpu_dirty_range(a, bytes as u64);
             self.actions.push(Box::new(move || {
+                super::zk::cpu_dirty_range(a, bytes as u64);
                 unsafe {
                     match bytes {
                         4 => (a as *mut u32).write_volatile(v as u32),
@@ -23951,6 +23971,7 @@ impl Exec {
                 if super::fe2::on() {
                     super::fe2::invalidate(a, bytes as u64);
                 }
+                super::zk::cpu_dirty_range(a, bytes as u64);
             }));
             self.pending_promises.push((a, v, bytes));
         }

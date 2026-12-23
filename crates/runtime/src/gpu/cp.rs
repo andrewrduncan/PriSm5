@@ -1559,13 +1559,21 @@ unsafe fn rd32(a: u64) -> u32 {
 unsafe fn rd64(a: u64) -> u64 {
     unsafe { std::ptr::read_volatile(a as *const u64) }
 }
+/// The command processor's CPU stores into guest memory. Zero-known bits are marked around each
+/// (`zk::cpu_dirty_range`): before, so no zero store decided while it becomes visible finds the
+/// page clean, and after, for one that took the first mark meanwhile. Some are performed at once,
+/// not through `Exec::after_gpu` (timestamps, WRITE_DATA and COPY_DATA with nothing outstanding).
 unsafe fn wr32(a: u64, v: u32) {
     super::precache::invalidate(a, 4);
+    super::zk::cpu_dirty_range(a, 4);
     unsafe { std::ptr::write_volatile(a as *mut u32, v) }
+    super::zk::cpu_dirty_range(a, 4);
 }
 unsafe fn wr64(a: u64, v: u64) {
     super::precache::invalidate(a, 8);
+    super::zk::cpu_dirty_range(a, 8);
     unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    super::zk::cpu_dirty_range(a, 8);
 }
 
 fn addr64(lo: u32, hi: u32) -> u64 {

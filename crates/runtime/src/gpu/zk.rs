@@ -312,7 +312,7 @@ pub fn cpu_dirty_range(base: u64, len: u64) {
     while w < p1.div_ceil(32) {
         if TRACKED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 {
             for p in (w * 32).max(p0)..((w + 1) * 32).min(p1) {
-                d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
+                d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::SeqCst);
             }
         }
         w += 1;
@@ -355,7 +355,7 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
     let mut wi = 0;
     for p in p0..p1 {
         let bit = 1u64 << (p % 64);
-        let from_take = d[(p / 64) as usize].fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+        let from_take = d[(p / 64) as usize].fetch_and(!bit, Ordering::SeqCst) & bit != 0;
         while wi < written.len() && page_of(written[wi]) < p {
             wi += 1;
         }
@@ -400,12 +400,44 @@ pub fn note_plain() {
     STATS[5].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Zero fills of at least `ELIGIBLE_MIN` in front end 2's span, by where they were recorded:
+/// [main queue, compute queues, parallel workers] x [fills, bytes]. Only the main queue's may be
+/// left out: which queue the large ones are on says what the rule can win (Wolverine's ~48 MiB a
+/// flip were all ineligible, 2026-12-22).
+static FILL_QUEUES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A zero fill of `len` bytes recorded on `queue` (`FILL_QUEUES`'s order): counted when large and
+/// in the span, and the warm-up polled, so words wait for no further eligible fill to arm.
+pub fn note_fill(base: u64, len: u64, queue: usize) {
+    if !span_ok(base, len) || !on() {
+        return;
+    }
+    FILL_QUEUES[2 * queue.min(2)].fetch_add(1, Ordering::Relaxed);
+    FILL_QUEUES[2 * queue.min(2) + 1].fetch_add(len, Ordering::Relaxed);
+    poll_warm();
+}
+
+/// Arms the words whose warm-up has ended (`Warm::poll`).
+fn poll_warm() {
+    let mut g = WARM.lock();
+    let Some(warm) = g.as_mut() else { return };
+    if warm.pending.is_empty() {
+        return;
+    }
+    let (oldest_open, next, done) = super::exec::zk_view();
+    for (a, b) in warm.poll(oldest_open, next, done) {
+        for w in a..b {
+            ARMED[(w / 64) as usize].fetch_or(1 << (w % 64), Ordering::Release);
+        }
+    }
+}
+
 /// Status: the zero stores, what the GPU stored and left out (as of the last counter copy),
 /// the clears.
 pub fn status_line() -> String {
     let Some(z) = get() else { return String::new() };
     let s: Vec<u64> = STATS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
-    if s[0] == 0 && s[5] == 0 && s[6] == 0 {
+    if s[0] == 0 && s[5] == 0 && s[6] == 0 && FILL_QUEUES[0].load(Ordering::Relaxed) + FILL_QUEUES[2].load(Ordering::Relaxed) + FILL_QUEUES[4].load(Ordering::Relaxed) == 0 {
         return String::new();
     }
     let g: Vec<u32> = (0..rdna::kernels::ZERO_STORE_COUNTERS as usize).map(|i| unsafe { std::ptr::read_volatile((z.readback_ptr as *const u32).add(i)) }).collect();
@@ -430,7 +462,10 @@ pub fn status_line() -> String {
         s[3],
         s[6],
         s[5]
-    )
+    ) + &{
+        let q = FILL_QUEUES.each_ref().map(|x| x.load(Ordering::Relaxed));
+        format!("      large zero fills in the span by queue: main {} ({} MiB), compute {} ({} MiB), parallel workers {} ({} MiB); words warming {}\n", q[0], q[1] >> 20, q[2], q[3] >> 20, q[4], q[5] >> 20, WARM.lock().as_ref().map_or(0, |w| w.pending.len()))
+    }
 }
 
 #[cfg(test)]
@@ -462,6 +497,28 @@ mod tests {
         // (The sequence was fixed at the first poll that found (1): 60, not 70.)
         assert_eq!(w.poll(u64::MAX, 80, 59), vec![(10, 12)]);
         assert!(!w.waiting(10));
+    }
+
+    /// R2 (2026-12-23): the CPU's own stores into guest memory mark their pages before the store
+    /// and after it, in the command processor's store helpers, in every effect with a write range
+    /// (`Exec::after_gpu`) and in labels left to the CPU.
+    #[test]
+    fn cpu_stores_mark_their_pages_around_the_store() {
+        let cp = include_str!("cp.rs");
+        for f in ["unsafe fn wr32(", "unsafe fn wr64("] {
+            let body = &cp[cp.find(f).unwrap()..];
+            let body = &body[..body.find("\n}").unwrap()];
+            let (m1, w, m2) = (body.find("zk::cpu_dirty_range").unwrap(), body.find("write_volatile").unwrap(), body.rfind("zk::cpu_dirty_range").unwrap());
+            assert!(m1 < w && w < m2, "{f}");
+        }
+        let ex = include_str!("exec.rs");
+        let body = &ex[ex.find("pub fn after_gpu(").unwrap()..];
+        let body = &body[..body.find("if self.held {").unwrap()];
+        let (m1, f, m2) = (body.find("Box::new(move || {\n                    super::zk::cpu_dirty_range(a, n);").unwrap(), body.find("                    f();").unwrap(), body.rfind("super::zk::cpu_dirty_range(a, n);").unwrap());
+        assert!(m1 < f && f < m2, "after_gpu");
+        let body = &ex[ex.find("pub fn write_late_labels(").unwrap()..];
+        let body = &body[..body.find("self.pending_promises.push").unwrap()];
+        assert!(body.matches("zk::cpu_dirty_range(a, bytes as u64)").count() >= 2, "labels left to the CPU");
     }
 
     #[test]
