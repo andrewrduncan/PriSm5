@@ -8936,7 +8936,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         }
         if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
             CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): the program's calls are not linked", spec.stage);
+            // (Its words saved with the programs' (DS_CAPTURE_CODE=1): data, a wrong start or code
+            // we don't read is told from them.)
+            let saved = super::capture::save_program(target).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
+            crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): the program's calls are not linked{saved}", spec.stage);
         }
         return (insts, code_hash);
     }
