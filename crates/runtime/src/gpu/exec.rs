@@ -2260,6 +2260,54 @@ pub(super) fn zero_page_address() -> u64 {
     fixed().zero_va
 }
 
+/// The base addresses translated programs are handed with every dispatch and draw where the session
+/// pushes them (`rdna::translate::set_base_push`): the zero page's, the page table's and the
+/// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push.
+pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
+    rdna::translate::base_push()?;
+    static BYTES: std::sync::OnceLock<[u8; 24]> = std::sync::OnceLock::new();
+    Some(BYTES.get_or_init(|| {
+        let a = [zero_page_address(), super::pagetable::address(), super::resident::mirror_address()];
+        crate::info!("gpu: base addresses pushed to programs: zero page {:#x}, page table {:#x}, mirror {:#x}", a[0], a[1], a[2]);
+        bases_bytes(a)
+    }))
+}
+
+fn bases_bytes(a: [u64; 3]) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    for (k, v) in a.into_iter().enumerate() {
+        b[8 * k..8 * k + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// A translated pipeline's push constants from byte 0: `head` (its SGPR data offsets or table
+/// offset) and, where the bases are pushed, them too, in one call over the layout's one range
+/// (zeros between): `stages` must then be all the layout's stages. Our own kernels push over the
+/// same bytes with their layouts, so this goes with every translated dispatch and draw.
+pub(super) fn push_translated(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, stages: hal::ShaderStages, head: &[u8]) {
+    match pushed_bases() {
+        Some(b) => hal::Cmd::raw(cmd).push_constants(layout, stages, 0, &with_bases(head, b)),
+        None if !head.is_empty() => hal::Cmd::raw(cmd).push_constants(layout, stages, 0, head),
+        None => {}
+    }
+}
+
+fn with_bases(head: &[u8], b: &[u8; 24]) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
+    let mut all = [0u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize];
+    all[..head.len()].copy_from_slice(head);
+    let at = rdna::translate::BASE_PUSH_OFFSET as usize;
+    all[at..at + 24].copy_from_slice(b);
+    all
+}
+
+/// A translated pipeline layout's push-constant ranges where the bases are pushed: one range of
+/// all its stages over [`rdna::translate::PUSH_BYTES_WITH_BASES`] bytes (a layout names a stage in
+/// one range only). None: the session doesn't push them.
+pub(super) fn bases_range(stages: hal::ShaderStages) -> Option<[hal::PushRange; 1]> {
+    rdna::translate::base_push().map(|_| [hal::PushRange { stages, offset: 0, size: rdna::translate::PUSH_BYTES_WITH_BASES }])
+}
+
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
@@ -5740,7 +5788,8 @@ fn build_compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mod
     let bindings: Vec<hal::BindingDesc> = descriptor_bindings(out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: binding_count(b.kind), stages: hal::ShaderStages::COMPUTE }).collect();
     // (The SGPR data offset, 4 bytes, when the program reads it: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 }];
-    let push_constants: &[hal::PushRange] = if out.sgpr_pc.is_some() { &pc } else { &[] };
+    let with_bases = bases_range(hal::ShaderStages::COMPUTE);
+    let push_constants: &[hal::PushRange] = if let Some(r) = &with_bases { r } else if out.sgpr_pc.is_some() { &pc } else { &[] };
     let b = hal::build_compute(&hal::ComputeBuild { spirv, bindings: &bindings, push_mode, push_constants, cache_key, program_hash, temporary })?;
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
 }
@@ -5757,6 +5806,11 @@ fn build_compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mod
 /// replaces a translation by `<dir>/<12-digit hex address>.spv` when that
 /// exists (an optimizer's output of it: `spvval --opt`).
 pub fn pipeline_test(capture: &str) -> i32 {
+    // (Its programs run with no push constants: not with pushed bases, `pushed_bases`.)
+    if std::env::var("DS_BASE_PUSH").is_ok_and(|v| v == "1") {
+        crate::error!("DS_BASE_PUSH=1: not in this bench");
+        return 2;
+    }
     let env_num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
     let nonce = env_num("DS_PT_NONCE", 1) != 0;
     let min_words = env_num("DS_PT_MIN_WORDS", 0) as usize;
@@ -5894,6 +5948,11 @@ pub fn pipeline_test(capture: &str) -> i32 {
 /// shader with the most bindings. (Vulkan only: push descriptors are what it measures.)
 #[cfg(gpu_vulkan)]
 pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
+    // (Its programs run with no push constants: not with pushed bases, `pushed_bases`.)
+    if std::env::var("DS_BASE_PUSH").is_ok_and(|v| v == "1") {
+        crate::error!("DS_BASE_PUSH=1: not in this bench");
+        return 2;
+    }
     if let Err(e) = crate::gpu::hal::init() {
         crate::error!("record bench: Vulkan: {e}");
         return 2;
@@ -8123,7 +8182,7 @@ impl Bound {
 
 /// Pushes the SGPR data offsets of a command's stages (`Spec::sgpr_pc`;
 /// `layout` has the SGPR push constant range when one of them reads it).
-fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, compute: bool, bounds: &[Bound]) {
+fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, stages: hal::ShaderStages, bounds: &[Bound]) {
     let mut v = [0u32; 2];
     let mut any = false;
     for b in bounds {
@@ -8132,13 +8191,16 @@ fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, compute: bo
             any = true;
         }
     }
-    if !any {
+    // (The SGPR push constant ranges: compute 4 bytes, the vertex and pixel stages 8; a mesh
+    // layout's pixel stage 8 too, its mesh stage's words elsewhere. With pushed bases one range
+    // of all the layout's stages, pushed whether or not a stage reads its offset.)
+    if !any && pushed_bases().is_none() {
         return;
     }
-    // (The SGPR push constant ranges: compute 4 bytes, the vertex and pixel stages 8.)
-    let (stages, n) = if compute { (hal::ShaderStages::COMPUTE, 4) } else { (hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, 8) };
+    let n = if stages == hal::ShaderStages::COMPUTE { 4 } else { 8 };
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) };
-    hal::Cmd::raw(cmd).push_constants(layout, stages, 0, bytes);
+    let stages = if pushed_bases().is_some() || stages == hal::ShaderStages::COMPUTE { stages } else { hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT };
+    push_translated(cmd, layout, stages, bytes);
 }
 
 /// Commands about to be recorded with an in-place buffer binding that GPU
@@ -28750,7 +28812,7 @@ impl Exec {
                         args.add(1).write(1);
                         args.add(2).write(1);
                         let t = ((off + 16 - wbase) / 4) as u32;
-                        hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::COMPUTE, 0, &t.to_le_bytes());
+                        push_translated(cmd, layout, hal::ShaderStages::COMPUTE, &t.to_le_bytes());
                         hal::Cmd::raw(cmd).dispatch_indirect(ring, off);
                         let gpu = if p.tr.spec.gpu_res != 0 {
                             super::gpures::decided(p.addr).map(|d| {
@@ -28814,7 +28876,7 @@ impl Exec {
                     _ => {
                         // On its own: the push constant names its SGPR data.
                         let pc = rdna::translate::BATCH_SINGLE | item;
-                        hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::COMPUTE, 0, &pc.to_le_bytes());
+                        push_translated(cmd, layout, hal::ShaderStages::COMPUTE, &pc.to_le_bytes());
                         BATCHED[2].fetch_add(1, Ordering::Relaxed);
                         if let Some((buffer, offset)) = args {
                             let a = indirect.unwrap_or(0);
@@ -28844,7 +28906,7 @@ impl Exec {
                 self.dyncache.cs_pipeline = pipeline;
             }
             bind_descriptors(cmd, hal::BindPoint::Compute, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
-            push_sgpr_bases(cmd, layout, true, std::slice::from_ref(&bound));
+            push_sgpr_bases(cmd, layout, hal::ShaderStages::COMPUTE, std::slice::from_ref(&bound));
             if let Some((buffer, offset)) = args {
                 lap.mark(12);
                 // Work of this batch since its last barrier wrote the
