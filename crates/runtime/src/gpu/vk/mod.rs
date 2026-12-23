@@ -1821,8 +1821,8 @@ impl Ctx {
     }
 
     /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
-    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
-    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
+    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap`,
+    /// `DS_SIM_VRAM_MIB` and the limit, `limit::now`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
     /// Each reading of the first goes on the account of the video memory limit (`limit`).
     fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
         let before = limit::LEDGER.before_reading();
@@ -1836,7 +1836,8 @@ impl Ctx {
             let l = limit::settle(props.memory_heaps[i].size.min(vram_cap()), budget.heap_budget[i].min(vram_cap()), sim_vram_limit());
             limit::LEDGER.read(gate_clock_ms(), budget.heap_usage[i], before, l);
         }
-        let dev = d.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))));
+        let most = vram_cap().min(sim_vram_limit().unwrap_or(u64::MAX)).min(match limit::now() { 0 => u64::MAX, l => l });
+        let dev = d.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(most)));
         let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
         // (Linux: within what the card has free for every process, `kernel_free`.)
         #[cfg(target_os = "linux")]
@@ -1898,7 +1899,8 @@ impl Ctx {
     /// type's heap is the largest device-local one and this process's usage of it plus the
     /// request would pass the limit. Counted in `SIM_VRAM_FAILS`.
     pub fn sim_alloc_fails(&self, ty: u32, size: u64) -> bool {
-        let Some(limit) = sim_vram_limit() else { return false };
+        // (With the video memory limit on, that very number is the limit: `limit::settle`.)
+        let Some(limit) = sim_vram_limit().filter(|_| !limit::on()) else { return false };
         if !self.memory_budget || ty >= self.mem_props.memory_type_count {
             return false;
         }
@@ -1936,8 +1938,8 @@ impl Ctx {
     /// (budget 5,226): its imports failed, then its device. A refusal here counts as pressure and
     /// opens the budget's refusal window (`gate_refuses`).
     #[track_caller]
-    pub fn past_budget(&self, ty: u32, size: u64) -> bool {
-        let past = self.in_main_heap(ty) && self.over_budget(size);
+    pub fn past_budget(&self, ty: u32, size: u64, class: limit::Class) -> bool {
+        let past = self.in_main_heap(ty) && self.over_budget(size, class);
         if past {
             note_budget_refusal(std::panic::Location::caller());
             BUDGET_GATE.open(size);
@@ -1949,8 +1951,8 @@ impl Ctx {
     /// Whether `size` more bytes of video memory would pass this process's budget, by its reading
     /// (asked of the driver at most every `BUDGET_READ_MS`: under pressure every placement over
     /// pages not yet backed asks, 294,202 refusals in a 6 GB room's walk) and what was allocated
-    /// since.
-    fn over_budget(&self, size: u64) -> bool {
+    /// since; or the class's line under the limit (`past_limit`).
+    fn over_budget(&self, size: u64, class: limit::Class) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let now = gate_clock_ms();
         if now >= BUDGET_READ_AT.load(Relaxed) + BUDGET_READ_MS {
@@ -1958,7 +1960,7 @@ impl Ctx {
             BUDGET_READ.store(budget, Relaxed);
             BUDGET_READ_AT.store(now, Relaxed);
         }
-        over(limit::LEDGER.held(), BUDGET_READ.load(Relaxed), size)
+        over(limit::LEDGER.held(), BUDGET_READ.load(Relaxed), size) || limit::LEDGER.past(class, size, limit::now())
     }
 
     /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
@@ -1985,12 +1987,12 @@ impl Ctx {
             self.note_alloc_fail(ty, size);
             return Some("refused: DS_SIM_VRAM_MIB");
         }
-        if !self.over_budget(size) {
+        if !self.over_budget(size, limit::Class::Mirror) {
             return None;
         }
         // (The heaps read anew: blocks granted since the last reading would not count, and a burst
         // of them pass the heap itself. Without a margin there is no floor to ask for.)
-        if COMBINED[5].load(Relaxed) != 0 {
+        if COMBINED[5].load(Relaxed) != 0 && !limit::LEDGER.past(limit::Class::Mirror, size, limit::now()) {
             self.device_budget();
             let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
             if floor_holds(du, db, free, margin, size) {
@@ -1998,8 +2000,7 @@ impl Ctx {
                 return None;
             }
         }
-        note_budget_refusal(std::panic::Location::caller());
-        MIRROR_SHORT_MS.store(gate_clock_ms(), Relaxed);
+        note_mirror_short();
         Some("refused: past this process's video memory budget and its floor")
     }
 
@@ -2007,11 +2008,11 @@ impl Ctx {
     /// call: inside a refusal window (`gate_refuses`) or as on a card with less room
     /// (`sim_alloc_fails`, noted as a failure). Other heaps' types are never refused here.
     #[track_caller]
-    pub fn refuse_alloc(&self, ty: u32, size: u64) -> bool {
+    pub fn refuse_alloc(&self, ty: u32, size: u64, class: limit::Class) -> bool {
         if !self.in_main_heap(ty) {
             return false;
         }
-        if gate_refuses(size) {
+        if gate_refuses(size, class) {
             return true;
         }
         if self.sim_alloc_fails(ty, size) {
@@ -2027,6 +2028,24 @@ impl Ctx {
     #[track_caller]
     pub fn note_alloc_fail(&self, ty: u32, size: u64) {
         self.note_alloc_fail_at(std::panic::Location::caller(), ty, size);
+    }
+
+    /// `timed_alloc` gave no memory for `size` bytes of type `ty`: the driver's failure
+    /// (`note_alloc_fail`), or a refusal for the limit, noted as `past_budget` notes one.
+    #[track_caller]
+    pub fn note_no_memory(&self, ty: u32, size: u64, e: NoMemory) {
+        self.note_no_memory_at(std::panic::Location::caller(), ty, size, e);
+    }
+
+    fn note_no_memory_at(&self, at: &'static std::panic::Location<'static>, ty: u32, size: u64, e: NoMemory) {
+        match e {
+            NoMemory::Driver(_) => self.note_alloc_fail_at(at, ty, size),
+            NoMemory::Limit => {
+                note_budget_refusal(at);
+                BUDGET_GATE.open(size);
+                super::images::note_pressure();
+            }
+        }
     }
 
     /// `note_alloc_fail` for the caller at `at`.
@@ -2058,16 +2077,19 @@ impl Ctx {
 /// Each allocation: (its tag's file or name, its line or 0, bytes, in a device-local heap).
 static TRACKED: parking_lot::Mutex<Option<std::collections::HashMap<u64, (&'static str, u32, u64, bool)>>> = parking_lot::Mutex::new(None);
 
+/// The owner of buffers in system memory past the limit (`Ctx::system_buffer`).
+const SYSTEM_BUFFERS: &str = "buffers past the video memory limit";
+
 /// Notes an allocation for the census: `name` for a fixed owner, else the caller's place
 /// (`alloc` and the buffer helpers are `#[track_caller]`).
 /// `vkAllocateMemory`, video memory on the account of the limit (`limit`): the one way to it. Slow
 /// and large calls are logged with `DS_MEM_TIMES=1` (diagnosis).
 #[track_caller]
-pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo, class: limit::Class) -> Result<vk::DeviceMemory, vk::Result> {
+pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo, class: limit::Class) -> Result<vk::DeviceMemory, NoMemory> {
     let t0 = std::time::Instant::now();
     let counts = CTX.get().is_some_and(|c| c.in_main_heap(ai.memory_type_index));
-    if counts {
-        limit::LEDGER.ask(class, ai.allocation_size);
+    if counts && !limit::LEDGER.ask(class, ai.allocation_size, limit::now()) {
+        return Err(NoMemory::Limit);
     }
     let r = unsafe { d.allocate_memory(ai, None) };
     if counts {
@@ -2075,7 +2097,24 @@ pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo, class: l
     }
     mem_time("alloc", ai.allocation_size, t0);
     note_slow_alloc(ai.allocation_size, ai.memory_type_index, std::panic::Location::caller(), t0);
-    r
+    r.map_err(NoMemory::Driver)
+}
+
+/// Why `timed_alloc` gave no memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoMemory {
+    /// It would have passed the video memory limit (`limit`); the driver was not asked.
+    Limit,
+    Driver(vk::Result),
+}
+
+impl std::fmt::Display for NoMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoMemory::Limit => write!(f, "{SIM_OOM} (refused: past the video memory limit)"),
+            NoMemory::Driver(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// An allocation the driver took 50 ms or more for (with the card full it moves other memory out
@@ -2211,8 +2250,10 @@ impl FreeTracked for ash::Device {
             return;
         }
         if mem != vk::DeviceMemory::null() {
-            if let Some(m) = TRACKED.lock().as_mut() {
-                m.remove(&vk::Handle::as_raw(mem));
+            let was = TRACKED.lock().as_mut().and_then(|m| m.remove(&vk::Handle::as_raw(mem)));
+            if let Some((SYSTEM_BUFFERS, _, size, _)) = was {
+                SYSTEM_STATS[0].fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+                SYSTEM_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         #[cfg(target_os = "macos")]
@@ -2402,6 +2443,12 @@ pub fn fits_in_floor(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
     floor_holds(du, db, free, margin, size)
+}
+
+/// Whether `size` bytes fit under the video memory limit in what is kept for a frame's needs: for
+/// an image that system memory refused, which would not be made.
+pub fn fits_the_limit(size: u64) -> bool {
+    limit::now() != 0 && !limit::LEDGER.past(limit::Class::Frame, size, limit::now())
 }
 
 /// What of video memory's floor the mirror and images leave free.
@@ -2658,6 +2705,13 @@ static MIRROR_SHORT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// How long the mirror gives its cold pages back sooner after that, as pressure holds.
 const MIRROR_SHORT_HOLD_MS: u64 = 10_000;
 
+/// The mirror was refused a block for the budget or the limit.
+#[track_caller]
+pub fn note_mirror_short() {
+    note_budget_refusal(std::panic::Location::caller());
+    MIRROR_SHORT_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the mirror was refused a block for the budget in the last `MIRROR_SHORT_HOLD_MS`.
 pub fn mirror_short() -> bool {
     let at = MIRROR_SHORT_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2695,8 +2749,8 @@ fn gate_clock_ms() -> u64 {
 
 /// Whether a refusal window refuses a video-memory request of `size` bytes now (counted): the one
 /// after a failure, or the budget's for a request that would pass the budget too.
-pub fn gate_refuses(size: u64) -> bool {
-    let refused = FAILURE_GATE.refuses(size) || (BUDGET_GATE.refuses(size) && CTX.get().is_some_and(|c| c.over_budget(size)));
+pub fn gate_refuses(size: u64, class: limit::Class) -> bool {
+    let refused = FAILURE_GATE.refuses(size) || (BUDGET_GATE.refuses(size) && CTX.get().is_some_and(|c| c.over_budget(size, class)));
     if refused {
         GATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2791,7 +2845,7 @@ pub fn ctx_types() -> String {
 /// only (the mirror's type bits 0x2), so the mirror cannot use it: textures go to system memory
 /// first while video memory is under pressure or over its mark (`images::create_texture`),
 /// leaving video memory to the mirror, and come back once it has room (`images::maybe_evict`).
-/// [images' bytes there now, images placed there in all, refusals for want of room or a failed
+/// [images' and buffers' bytes there now, how many were placed there in all, refusals for want of room or a failed
 /// allocation, textures moved back to video memory].
 pub static SYSTEM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// The most images held there at once, bytes (the preparation's health line).
@@ -2878,7 +2932,7 @@ pub fn system_line() -> String {
         return String::new();
     }
     format!(
-        "    system memory for want of video memory: images {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms)\n",
+        "    system memory for want of video memory: images and buffers {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms)\n",
         s[0] >> 20,
         s[1],
         SYSTEM_PEAK.load(Relaxed) >> 20,
@@ -3288,15 +3342,21 @@ impl Ctx {
 
     #[track_caller]
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
+        self.alloc_as(req, want, limit::Class::Frame)
+    }
+
+    /// `alloc` for a request of `class` (`limit`).
+    #[track_caller]
+    pub fn alloc_as(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, class: limit::Class) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
-        if self.refuse_alloc(ty, req.size) {
+        if self.refuse_alloc(ty, req.size, class) {
             return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         let t0 = std::time::Instant::now();
         let at = std::panic::Location::caller();
-        let r = unsafe { timed_alloc(&self.device, &ai, limit::Class::Frame) }.map_err(|e| {
-            self.note_alloc_fail_at(at, ty, req.size);
+        let r = unsafe { timed_alloc(&self.device, &ai, class) }.map_err(|e| {
+            self.note_no_memory_at(at, ty, req.size, e);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
         note_alloc("memory", req.size, t0);
@@ -3314,22 +3374,50 @@ impl Ctx {
             return self.alloc(req, want);
         }
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
-        if self.refuse_alloc(ty, req.size) {
-            return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
+        let at = std::panic::Location::caller();
+        if self.refuse_alloc(ty, req.size, limit::Class::Frame) || self.limit_refuses(ty, req.size) {
+            // (Slower to read, but the frame has its buffer: `limit`.)
+            if let Some(m) = self.system_buffer(req, want, at) {
+                return Ok(m);
+            }
+            return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, DS_SIM_VRAM_MIB, or past the video memory limit)", req.size));
         }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
         let t0 = std::time::Instant::now();
-        let at = std::panic::Location::caller();
-        let r = unsafe { timed_alloc(&self.device, &ai, limit::Class::Frame) }.map_err(|e| {
-            self.note_alloc_fail_at(at, ty, req.size);
-            format!("vkAllocateMemory({}): {e}", req.size)
-        });
+        let r = unsafe { timed_alloc(&self.device, &ai, limit::Class::Frame) };
         note_alloc("buffer memory", req.size, t0);
-        if let Ok(m) = r {
-            track_mem(m, None, std::panic::Location::caller(), req.size, self.is_local(ty));
+        match r {
+            Ok(m) => {
+                track_mem(m, None, at, req.size, self.is_local(ty));
+                Ok(m)
+            }
+            Err(e) => {
+                self.note_no_memory_at(at, ty, req.size, e);
+                self.system_buffer(req, want, at).ok_or_else(|| format!("vkAllocateMemory({}): {e}", req.size))
+            }
         }
-        r
+    }
+
+    /// Whether the limit refuses `size` bytes of type `ty` for a frame's needs now.
+    fn limit_refuses(&self, ty: u32, size: u64) -> bool {
+        self.in_main_heap(ty) && limit::LEDGER.past(limit::Class::Frame, size, limit::now())
+    }
+
+    /// System memory for a buffer the video memory limit refused: only for one asked in video
+    /// memory alone (the CPU does not write it), and only with the limit on. Counted with the
+    /// images there, and taken off again where it is freed (`free_tracked`, `SYSTEM_BUFFERS`).
+    fn system_buffer(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, at: &'static std::panic::Location<'static>) -> Option<vk::DeviceMemory> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if limit::now() == 0 || want.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return None;
+        }
+        let (m, ty) = self.system_alloc(req.memory_type_bits, req.size, true)?;
+        track_mem(m, Some(SYSTEM_BUFFERS), at, req.size, self.is_local(ty));
+        SYSTEM_STATS[1].fetch_add(1, Relaxed);
+        SYSTEM_COUNT.fetch_add(1, Relaxed);
+        SYSTEM_PEAK.fetch_max(SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size, Relaxed);
+        Some(m)
     }
 
     /// Usage flags for a buffer that shaders may address (`Spec::addresses`).
@@ -3359,25 +3447,13 @@ impl Ctx {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
-            let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-                self.device.destroy_buffer(buf, None);
-                return Err("no suitable memory type".into());
-            };
-            if self.refuse_alloc(ty, req.size) {
-                self.device.destroy_buffer(buf, None);
-                return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
-            }
-            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
-            let mem = match timed_alloc(&self.device, &ai, limit::Class::Frame) {
+            let mem = match self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(m) => m,
                 Err(e) => {
-                    self.note_alloc_fail(ty, req.size);
                     self.device.destroy_buffer(buf, None);
-                    return Err(format!("vkAllocateMemory({}): {e}", req.size));
+                    return Err(e);
                 }
             };
-            track_mem(mem, None, std::panic::Location::caller(), req.size, self.is_local(ty));
             if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
                 self.device.destroy_buffer(buf, None);
                 self.device.free_tracked(mem, None);

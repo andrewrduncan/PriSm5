@@ -285,19 +285,25 @@ fn slab_size() -> u64 {
     *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
 }
 
-fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
+/// What this thread makes image memory for (`limit`): a texture, or an image the GPU writes.
+fn image_class() -> super::vk::limit::Class {
+    if super::images::making_texture() { super::vk::limit::Class::Texture } else { super::vk::limit::Class::Frame }
+}
+
+fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, super::vk::NoMemory> {
     // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
     // (And past this process's budget, `Ctx::past_budget`: the images then go to system memory
     // rather than overcommitting the card; issue #27.)
-    if ctx().refuse_alloc(ty, size) || ctx().past_budget(ty, size) {
-        return Err(super::vk::SIM_OOM);
+    let class = image_class();
+    if ctx().refuse_alloc(ty, size, class) || ctx().past_budget(ty, size, class) {
+        return Err(super::vk::NoMemory::Driver(super::vk::SIM_OOM));
     }
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
     let t0 = std::time::Instant::now();
-    let r = unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, crate::gpu::vk::limit::Class::Image) };
+    let r = unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, class) };
     match r {
         Ok(m) => super::vk::track_mem(m, Some("image slabs"), std::panic::Location::caller(), size, ctx().is_local(ty)),
-        Err(_) => ctx().note_alloc_fail(ty, size),
+        Err(e) => ctx().note_no_memory(ty, size, e),
     }
     super::vk::note_alloc("an image slab", size, t0);
     r
@@ -314,7 +320,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     }
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
+        if ctx().past_budget(ty, req.size, image_class()) && super::images::past_budget_to_system(req.size) {
             let m = system(req);
             // (No room there either: the last of video memory rather than an image not made. Not
             // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,
@@ -332,7 +338,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
             return r;
         }
     }
-    let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+    let memory = match ctx().alloc_as(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, image_class()) {
         Ok(m) => m,
         Err(e) => return system(req).ok_or(e),
     };
@@ -369,12 +375,12 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
         ctx().device_budget();
     }
     let asked = SINCE.fetch_add(size, Relaxed) + size;
-    if ctx().sim_alloc_fails(ty, size) || !super::vk::fits_in_floor(asked) {
+    if ctx().sim_alloc_fails(ty, size) || !super::vk::fits_in_floor(asked) && !super::vk::fits_the_limit(size) {
         SINCE.fetch_sub(size.min(SINCE.load(Relaxed)), Relaxed);
         return refused("past this process's video memory budget and its floor");
     }
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
-    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, crate::gpu::vk::limit::Class::Image) } {
+    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, crate::gpu::vk::limit::Class::Frame) } {
         Ok(memory) => {
             super::vk::track_mem(memory, Some("images in video memory's floor"), std::panic::Location::caller(), size, ctx().is_local(ty));
             IN_FLOOR[0].fetch_add(1, Relaxed);
@@ -382,8 +388,10 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
             Ok(Mem { memory, offset: 0, size, slab: OWN, ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
         }
         Err(e) => {
-            FAILED.store(clock_ms(), Relaxed);
-            ctx().note_alloc_fail(ty, size);
+            if e != super::vk::NoMemory::Limit {
+                FAILED.store(clock_ms(), Relaxed);
+            }
+            ctx().note_no_memory(ty, size, e);
             Err(format!("vkAllocateMemory({size}): {e}"))
         }
     }
@@ -395,15 +403,16 @@ pub fn alloc_export(image: vk::Image, req: vk::MemoryRequirements, handle: vk::E
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let c = ctx();
     let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no local export memory type")?;
-    if c.refuse_alloc(ty, req.size) || c.past_budget(ty, req.size) {
+    let class = image_class();
+    if c.refuse_alloc(ty, req.size, class) || c.past_budget(ty, req.size, class) {
         return Err("export image allocation would exceed memory budget".into());
     }
     let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
     let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut export).push_next(&mut dedicated);
     let t0 = std::time::Instant::now();
-    let memory = unsafe { super::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Image) }.map_err(|e| {
-        c.note_alloc_fail(ty, req.size);
+    let memory = unsafe { super::vk::timed_alloc(&c.device, &ai, class) }.map_err(|e| {
+        c.note_no_memory(ty, req.size, e);
         format!("export image allocation: {e}")
     })?;
     super::vk::track_mem(memory, Some("exportable image"), std::panic::Location::caller(), req.size, c.is_local(ty));

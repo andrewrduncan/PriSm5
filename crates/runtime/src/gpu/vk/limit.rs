@@ -7,30 +7,52 @@
 //! since. A request is on the account before the driver is asked (`Ledger::ask`) and off it again
 //! if the driver refuses, so two threads never both count on the last room.
 //!
-//! So far the account only counts (peaks, time and size past the limit, on the status line);
-//! `DS_SIM_VRAM_MIB` and the budget refuse as before.
+//! A request that would pass its class's line (`Class::line`) is refused with no driver call; the
+//! caller then takes system memory. So nothing of ours passes the limit; what the driver takes for
+//! itself (pipelines' code, the swapchain) can, and `DRIVER_KEEPS` under the limit is left for it.
+//! `DS_VRAM_LIMIT_MIB=<n>` sets a lower limit, 0 none (the driver's budget alone, as before).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What a request for video memory is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
-    /// Buffers, staging, the page table, the presenter's images: what a frame cannot do without.
+    /// Buffers, staging, the page table, render targets and storage images: what a frame cannot
+    /// do without.
     Frame,
-    /// Blocks of the mirror's pages.
+    /// Blocks of the mirror's pages. (Where sparse buffers take video memory only, NVIDIA, a page
+    /// refused is read as zeros: so the mirror too has the reserve.)
     Mirror,
-    /// Images, in slabs and with memory of their own.
-    Image,
+    /// Textures, copies of guest memory.
+    Texture,
 }
 
-const CLASSES: [Class; 3] = [Class::Frame, Class::Mirror, Class::Image];
+const CLASSES: [Class; 3] = [Class::Frame, Class::Mirror, Class::Texture];
+
+/// What stays free under the limit for the driver's own share, which it takes without asking.
+const DRIVER_KEEPS: u64 = 256 << 20;
+
+/// What only a frame's needs and the mirror may use, for what they ask while memory freed is still
+/// held by frames in flight: 6 % of the limit, at least 512 MiB.
+fn reserve(limit: u64) -> u64 {
+    (limit / 100 * 6).max(512 << 20)
+}
 
 impl Class {
     fn name(self) -> &'static str {
         match self {
             Class::Frame => "buffers",
             Class::Mirror => "the mirror",
-            Class::Image => "images",
+            Class::Texture => "textures",
+        }
+    }
+
+    /// How far this class may fill the card under `limit` (0: no limit).
+    fn line(self, limit: u64) -> u64 {
+        match (limit, self) {
+            (0, _) => u64::MAX,
+            (l, Class::Texture) => l.saturating_sub(reserve(l)),
+            (l, _) => l.saturating_sub(DRIVER_KEEPS),
         }
     }
 }
@@ -71,14 +93,15 @@ pub struct Ledger {
     over_most: AtomicU64,
     over_ms: AtomicU64,
     read_at: AtomicU64,
-    /// Per class: [requests, bytes asked, bytes refused by the driver].
-    by: [[AtomicU64; 3]; CLASSES.len()],
+    /// Per class: [requests, bytes asked, bytes refused by the driver, requests past the class's
+    /// line, their bytes].
+    by: [[AtomicU64; 5]; CLASSES.len()],
 }
 
 impl Ledger {
     pub const fn new() -> Self {
         const Z: AtomicU64 = AtomicU64::new(0);
-        Ledger { used: Z, granted: Z, counted: Z, asked: Z, peak: Z, over_most: Z, over_ms: Z, read_at: Z, by: [const { [Z; 3] }; CLASSES.len()] }
+        Ledger { used: Z, granted: Z, counted: Z, asked: Z, peak: Z, over_most: Z, over_ms: Z, read_at: Z, by: [const { [Z; 5] }; CLASSES.len()] }
     }
 
     /// What this process holds of the card as far as known: never less than it does, but for what
@@ -87,13 +110,28 @@ impl Ledger {
         self.used.load(Relaxed) + self.granted.load(Relaxed).saturating_sub(self.counted.load(Relaxed)) + self.asked.load(Relaxed)
     }
 
-    /// `size` bytes on the account, before the driver is asked.
-    pub fn ask(&self, class: Class, size: u64) {
+    /// Whether `size` more bytes would pass the class's line.
+    pub fn past(&self, class: Class, size: u64, limit: u64) -> bool {
+        self.held().saturating_add(size) > class.line(limit)
+    }
+
+    /// `size` bytes on the account, before the driver is asked: false, and off it again, when they
+    /// pass the class's line. (Two threads asking for the last room at once may both be refused,
+    /// never both be let through.)
+    #[must_use]
+    pub fn ask(&self, class: Class, size: u64, limit: u64) -> bool {
         self.asked.fetch_add(size, Relaxed);
         let c = &self.by[class as usize];
+        if self.held() > class.line(limit) {
+            self.asked.fetch_sub(size, Relaxed);
+            c[3].fetch_add(1, Relaxed);
+            c[4].fetch_add(size, Relaxed);
+            return false;
+        }
         c[0].fetch_add(1, Relaxed);
         c[1].fetch_add(size, Relaxed);
         self.peak.fetch_max(self.held(), Relaxed);
+        true
     }
 
     /// The driver's answer to `ask`.
@@ -130,8 +168,8 @@ impl Ledger {
     fn line(&self, limit: u64) -> String {
         let mib = |v: u64| v >> 20;
         let by = CLASSES.iter().map(|&c| {
-            let [n, asked, refused] = [0, 1, 2].map(|k| self.by[c as usize][k].load(Relaxed));
-            format!("{} {n} ({} MiB, refused by the driver {} MiB)", c.name(), mib(asked), mib(refused))
+            let [n, asked, refused, past, past_bytes] = [0, 1, 2, 3, 4].map(|k| self.by[c as usize][k].load(Relaxed));
+            format!("{} {n} ({} MiB; past the line {past}, {} MiB; refused by the driver {} MiB)", c.name(), mib(asked), mib(past_bytes), mib(refused))
         });
         format!(
             "    video memory limit {} MiB: {} MiB held by the driver's count, at most {}; {:.1} s past the limit, by at most {} MiB; asked for so far: {}\n",
@@ -150,6 +188,22 @@ pub static LEDGER: Ledger = Ledger::new();
 /// The limit now; 0 before the first reading.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_VRAM_LIMIT_MIB`: a lower limit than the automatic one; 0: none.
+fn chosen() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var("DS_VRAM_LIMIT_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m << 20))
+}
+
+/// Whether there is a limit (`DS_VRAM_LIMIT_MIB=0`: no).
+pub fn on() -> bool {
+    chosen() != Some(0)
+}
+
+/// The limit requests are held to; 0: none, or not known yet.
+pub fn now() -> u64 {
+    if on() { LIMIT.load(Relaxed) } else { 0 }
+}
+
 /// The limit after a reading: set at the first from the card's size, what is granted and
 /// `simulated` (`DS_SIM_VRAM_MIB`: that very number, no margin), then only falling.
 pub fn settle(card: u64, granted: u64, simulated: Option<u64>) -> u64 {
@@ -157,10 +211,10 @@ pub fn settle(card: u64, granted: u64, simulated: Option<u64>) -> u64 {
     if now != 0 {
         return LIMIT.fetch_min(after(now, granted).max(1), Relaxed).min(after(now, granted).max(1));
     }
-    let first = simulated.unwrap_or_else(|| at_start(card, granted, None)).max(1);
+    let first = simulated.unwrap_or_else(|| at_start(card, granted, chosen().filter(|&c| c != 0))).max(1);
     match LIMIT.compare_exchange(0, first, Relaxed, Relaxed) {
         Ok(_) => {
-            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}); counted against, not enforced yet", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB" } else { "" });
+            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB" } else { "" }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
             first
         }
         Err(v) => v,
@@ -202,15 +256,15 @@ mod tests {
     fn a_request_is_never_off_the_account_in_between() {
         let l = Ledger::new();
         l.read(1, m(1000), l.before_reading(), m(2000));
-        l.ask(Class::Image, m(64));
+        assert!(l.ask(Class::Texture, m(64), 0));
         assert_eq!(l.held(), m(1064));
         let before = l.before_reading();
-        l.answered(Class::Image, m(64), true);
+        l.answered(Class::Texture, m(64), true);
         l.read(20, m(1000), before, m(2000));
         assert_eq!(l.held(), m(1064), "granted after the reading began");
         l.read(40, m(1064), l.before_reading(), m(2000));
         assert_eq!(l.held(), m(1064));
-        l.ask(Class::Mirror, m(64));
+        assert!(l.ask(Class::Mirror, m(64), 0));
         l.answered(Class::Mirror, m(64), false);
         assert_eq!(l.held(), m(1064), "refused: off again");
         assert_eq!(l.peak.load(Relaxed), m(1128));
@@ -220,7 +274,7 @@ mod tests {
     fn two_readings_at_once_take_a_grant_off_once() {
         let l = Ledger::new();
         let grant = |n| {
-            l.ask(Class::Frame, n);
+            assert!(l.ask(Class::Frame, n, 0));
             l.answered(Class::Frame, n, true);
         };
         grant(m(100));
@@ -231,6 +285,48 @@ mod tests {
         assert_eq!(l.held(), m(164));
     }
 
+    /// Textures stop at the reserve, the frame's needs and the mirror go on to what is the
+    /// driver's; a refused request is off the account.
+    #[test]
+    fn each_class_stops_at_its_line() {
+        let limit = m(8192);
+        assert_eq!(Class::Texture.line(limit), m(8192 - 512));
+        assert_eq!(Class::Texture.line(m(20_000)), m(20_000 - 1200));
+        let l = Ledger::new();
+        l.read(1, m(8192 - 512 - 64), 0, limit);
+        assert!(l.past(Class::Texture, m(65), limit) && !l.past(Class::Texture, m(64), limit));
+        assert!(!l.ask(Class::Texture, m(65), limit));
+        assert_eq!(l.held(), m(8192 - 512 - 64));
+        for (class, size, fits) in [(Class::Texture, 64, true), (Class::Texture, 1, false), (Class::Mirror, 64, true), (Class::Frame, 192, true), (Class::Frame, 1, false), (Class::Mirror, 1, false)] {
+            assert_eq!(l.ask(class, m(size), limit), fits, "{class:?} {size}");
+            if fits {
+                l.answered(class, m(size), true);
+            }
+        }
+        assert_eq!(l.held(), limit - DRIVER_KEEPS);
+        assert!(!l.past(Class::Frame, m(100_000), 0), "no limit");
+    }
+
+    /// Four threads on the last room: what is let through never passes the line.
+    #[test]
+    fn the_last_room_goes_out_once() {
+        let l = Ledger::new();
+        let limit = 1 << 30;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        if l.ask(Class::Frame, 1 << 20, limit) {
+                            l.answered(Class::Frame, 1 << 20, true);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(l.held() <= Class::Frame.line(limit));
+        assert!(l.held() > Class::Frame.line(limit) - (8 << 20), "and it is used");
+    }
+
     #[test]
     fn two_threads_both_count() {
         let l = Ledger::new();
@@ -238,7 +334,7 @@ mod tests {
             for _ in 0..4 {
                 s.spawn(|| {
                     for i in 0..1000 {
-                        l.ask(Class::Frame, 3);
+                        assert!(l.ask(Class::Frame, 3, 0));
                         l.answered(Class::Frame, 3, i % 2 == 0);
                     }
                 });

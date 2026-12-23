@@ -2122,7 +2122,9 @@ fn refill_spare(m: &Mirror) {
         SPARE_ALLOCATING.store(true, Release);
         let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) };
         SPARE_ALLOCATING.store(false, Release);
-        if let Ok(mem) = r {
+        if let Err(e) = r {
+            note_block_refused(c, m.mem_type, e);
+        } else if let Ok(mem) = r {
             super::vk::note_alloc("a spare mirror block", BLOCK, ta);
             super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
             let mut g = m.blocks.lock();
@@ -2134,8 +2136,6 @@ fn refill_spare(m: &Mirror) {
                 drop(g);
                 unsafe { c.device.free_tracked(mem, None) };
             }
-        } else {
-            c.note_alloc_fail(m.mem_type, BLOCK);
         }
     }
     SPARE_FILLING.store(false, Release);
@@ -2246,6 +2246,17 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     Ok((g.mems[b], off, b))
 }
 
+/// The driver had no block for the mirror. (A refusal for the limit between `Ctx::mirror_refused`
+/// and the request is another thread's having taken the room: the mirror's own affair, as there.)
+#[cfg(gpu_vulkan)]
+#[track_caller]
+fn note_block_refused(c: &super::vk::Ctx, ty: u32, e: super::vk::NoMemory) {
+    match e {
+        super::vk::NoMemory::Limit => super::vk::note_mirror_short(),
+        super::vk::NoMemory::Driver(_) => c.note_alloc_fail(ty, BLOCK),
+    }
+}
+
 /// A block of device memory for the mirror's pages (BLOCK bytes), under the backing's lock.
 #[cfg(gpu_vulkan)]
 #[track_caller]
@@ -2261,7 +2272,7 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
         return Err(format!("vkAllocateMemory (mirror block): {} ({why})", super::vk::SIM_OOM));
     }
     let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) }.map_err(|e| {
-        c.note_alloc_fail(m.mem_type, BLOCK);
+        note_block_refused(c, m.mem_type, e);
         format!("vkAllocateMemory (mirror block): {e}")
     })?;
     super::vk::note_alloc("a mirror block", BLOCK, ta);
@@ -2536,7 +2547,7 @@ fn back_tail(m: &Mirror, va: u64, note: &dyn Fn(&str)) -> Result<(), String> {
     let ai = vk::MemoryAllocateInfo::default().allocation_size(t.bytes).memory_type_index(m.mem_type);
     let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
     let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Frame) }.map_err(|e| {
-        c.note_alloc_fail(m.mem_type, t.bytes);
+        c.note_no_memory(m.mem_type, t.bytes, e);
         format!("vkAllocateMemory (page table, {} MiB): {e}", t.bytes >> 20)
     })?;
     super::vk::track_mem(mem, Some("the page table"), std::panic::Location::caller(), t.bytes, c.is_local(m.mem_type));

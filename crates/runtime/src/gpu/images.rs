@@ -3799,8 +3799,24 @@ impl Drop for TextureAlloc {
 /// 2026-12-02); textures there have their own fallbacks and the mirror its imports. Not while the
 /// GPU's memory as a whole is short (Linux, `vk::combined_room_short`): past that a render target
 /// in video memory is had by evicting the desktop's.
-pub fn past_budget_to_system() -> bool {
-    TEXTURE_ALLOC.with(|t| t.get()) || hal::card_room() < SMALL_CARD || combined_room_short()
+/// And any image of `size` bytes that would pass the video memory limit (`vk::limit`).
+pub fn past_budget_to_system(size: u64) -> bool {
+    making_texture() || hal::card_room() < SMALL_CARD || combined_room_short() || past_the_limit(size)
+}
+
+/// Whether this thread makes a texture's memory now (`TEXTURE_ALLOC`).
+pub fn making_texture() -> bool {
+    TEXTURE_ALLOC.with(|t| t.get())
+}
+
+#[cfg(gpu_vulkan)]
+fn past_the_limit(size: u64) -> bool {
+    super::vk::limit::now() != 0 && !super::vk::fits_the_limit(size)
+}
+
+#[cfg(not(gpu_vulkan))]
+fn past_the_limit(_size: u64) -> bool {
+    false
 }
 
 #[cfg(gpu_vulkan)]
