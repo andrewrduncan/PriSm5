@@ -2833,7 +2833,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     }
     // (Tessellation pipelines' draws are patches (`PATCH_LIST`, set at each draw over the dynamic
     // topology); a mesh draw checks its pipeline has the mesh stage.)
-    let shape = if tess { super::SHAPE_TESS } else { 0 } | if mesh { super::SHAPE_MESH } else { 0 };
+    let shape = (if tess { super::SHAPE_TESS } else { 0 }) | (if mesh { super::SHAPE_MESH } else { 0 });
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push, shape })
 }
 
