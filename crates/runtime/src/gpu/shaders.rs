@@ -724,10 +724,9 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        // (Taken once, when the plan was made: `rdna::analysis::Words`.)
         Ptr::Words(w) => {
-            let mut h = super::fx::FxHasher::default();
-            w.hash(&mut h);
-            h.finish()
+            w.hash
         }
     }
 }
