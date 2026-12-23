@@ -614,6 +614,8 @@ struct Ends {
 static SCAN_ENDS: [Ends; 2] = [const { Ends { ends: [const { AtomicU64::new(0) }; 4], stops: [const { AtomicU64::new(0) }; 0x140] } }; 2];
 /// Buffers those scans went on into.
 static SCAN_BUFFERS: AtomicU64 = AtomicU64::new(0);
+/// Those scans that went on past a CLEAR_STATE.
+pub(super) static SCANS_PAST_CLEAR: AtomicU64 = AtomicU64::new(0);
 
 /// A scan at a first use (`gfx`: a draw's) ended for `why` after finding `n` commands.
 pub fn note_scan_end(gfx: bool, why: usize, n: usize) {
@@ -648,13 +650,14 @@ fn scan_ends(gfx: bool) -> String {
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let g: Vec<u64> = GFX.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let gfx = if g[0] > 0 {
+    let gfx = big_status() + &if g[0] > 0 {
         format!(
-            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
+            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into and {} scans past a CLEAR_STATE, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
             g[0],
             g[9] / 1_000_000,
             scan_ends(true),
             SCAN_BUFFERS.load(Ordering::Relaxed),
+            SCANS_PAST_CLEAR.load(Ordering::Relaxed),
             g[1],
             g[2],
             g[8],
@@ -731,29 +734,141 @@ pub fn driver_permit() -> CompilePermit<'static> {
     }
 }
 
-/// Driver compiles of modules this large (SPIR-V words) take a permit of their own. (A
-/// precaution: several of GTA VI's 640k-780k-word compute programs, 4-5 s each, were compiling at
-/// once when the rig ran out of memory, 2026-12-18. Most of that memory was the kept translations,
-/// `shaders::release_unused`; what one compile takes in the driver was not measured.)
+/// Driver compiles of modules this large (SPIR-V words) take a permit of their own, for their
+/// memory: several of GTA VI's 640k-780k-word compute programs were compiling at once when a
+/// machine ran out of it (2026-12-18; most of that was the kept translations, `release_unused`).
 pub const BIG_COMPILE_WORDS: usize = 300_000;
 
-/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
-/// above it, at most `DS_BIG_COMPILES` (default 2) at a time.
-pub fn big_permit(words: usize) -> CompilePermit<'static> {
-    static GATE: std::sync::OnceLock<CompileGate> = std::sync::OnceLock::new();
-    if words < BIG_COMPILE_WORDS {
-        return CompilePermit(None);
+/// Memory a compile is taken to need, bytes per SPIR-V word. On RADV the process grew by at most
+/// ~75 a word with ten of ~450k words under way (Wolverine, 2026-12-23, read once a second); the
+/// rest is margin for peaks between the readings.
+const BIG_BYTES_PER_WORD: u64 = 256;
+/// Memory left alone by them.
+const BIG_SPARE: u64 = 4 << 30;
+/// Whether the driver in use is the one that was measured on. On others two run at a time.
+pub static BIG_MEASURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The large compiles under way: how many, and the memory they are taken to need.
+struct BigGate {
+    active: Mutex<(usize, u64)>,
+    wake: Condvar,
+    /// [most at once, waits, ns waited].
+    stats: [AtomicU64; 3],
+}
+
+/// Whether one more large compile may start beside `count` that need `held` bytes. One always
+/// may. `room`: the memory free now, None when unknown or the driver's need is; `most`: at once.
+fn big_admits(count: usize, held: u64, need: u64, room: Option<u64>, most: usize) -> bool {
+    count == 0
+        || match room {
+            // (What those under way have taken already is counted twice: on the safe side.)
+            Some(room) => count < most && room >= BIG_SPARE + held + need,
+            None => count < most.min(2),
+        }
+}
+
+impl BigGate {
+    const fn new() -> Self {
+        BigGate { active: Mutex::new((0, 0)), wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
     }
-    let gate = GATE.get_or_init(|| {
-        let limit = std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(2).min(16);
-        CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit }
-    });
-    gate.enter()
+    fn enter(&self, need: u64, most: usize, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
+        let mut a = self.active.lock();
+        if !big_admits(a.0, a.1, need, room(), most) {
+            let t = std::time::Instant::now();
+            // (One is under way, and its end wakes this.)
+            while !big_admits(a.0, a.1, need, room(), most) {
+                self.wake.wait(&mut a);
+            }
+            self.stats[1].fetch_add(1, Ordering::Relaxed);
+            self.stats[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        *a = (a.0 + 1, a.1 + need);
+        self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
+        BigPermit(Some((self, need)))
+    }
+}
+
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64)>);
+impl Drop for BigPermit<'_> {
+    fn drop(&mut self) {
+        if let Some((gate, need)) = self.0 {
+            let mut a = gate.active.lock();
+            *a = (a.0 - 1, a.1 - need);
+            // (All: another's need may fit where the first one's doesn't.)
+            gate.wake.notify_all();
+        }
+    }
+}
+
+static BIG_GATE: BigGate = BigGate::new();
+
+/// The memory free now, where the driver's need is known.
+fn big_room() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if BIG_MEASURED.load(Ordering::Relaxed) {
+        return Some(crate::sections::memory_room().1);
+    }
+    None
+}
+
+/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
+/// above it, as many at a time as the free memory allows, and at most half the CPUs.
+/// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
+pub fn big_permit(words: usize) -> BigPermit<'static> {
+    if words < BIG_COMPILE_WORDS {
+        return BigPermit(None);
+    }
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let need = words as u64 * BIG_BYTES_PER_WORD;
+    match *FIXED.get_or_init(|| std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n.min(16))) {
+        Some(n) => BIG_GATE.enter(need, n, || Some(u64::MAX)),
+        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), big_room),
+    }
+}
+
+/// One status line ("" before any large compile).
+fn big_status() -> String {
+    let [most, waits, ns] = [0, 1, 2].map(|k| BIG_GATE.stats[k].load(Ordering::Relaxed));
+    if most == 0 {
+        return String::new();
+    }
+    format!("    large driver compiles (over {BIG_COMPILE_WORDS} words): at most {most} at once, {waits} waited for their turn ({} ms)\n", ns / 1_000_000)
 }
 
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    /// Large compiles run beside each other while the memory lasts, and one always runs.
+    #[test]
+    fn large_compiles_follow_the_free_memory() {
+        let need = 450_000 * BIG_BYTES_PER_WORD;
+        let fit = |room: Option<u64>, most: usize| {
+            let mut n = 0;
+            while n < 64 && big_admits(n, n as u64 * need, need, room, most) {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(fit(Some(BIG_SPARE + 5 * need), 16), 5);
+        assert_eq!(fit(Some(16 << 30), 8), 8);
+        assert_eq!((fit(Some(BIG_SPARE), 16), fit(Some(0), 16)), (1, 1));
+        // No reading, or a driver that wasn't measured.
+        assert_eq!(fit(None, 16), 2);
+
+        let gate = BigGate::new();
+        let room = || Some(BIG_SPARE + 3 * need);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    let _permit = gate.enter(need, 16, room);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+        });
+        assert!((1..=3).contains(&gate.stats[0].load(Ordering::Relaxed)));
+        assert_eq!(*gate.active.lock(), (0, 0));
+    }
     #[test]
     fn aggregate_limit_and_release() {
         let gate = CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit: 2 };

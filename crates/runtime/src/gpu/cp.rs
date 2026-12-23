@@ -6152,6 +6152,7 @@ impl Cp {
         // compiled it unbatched first, then it was made again batched: 11-25
         // first uses, 5.7-7.5 s in a first session's walk).
         let mut streak = (0u64, 0u32);
+        let mut past_clear = false;
         let (mut cur, mut end) = (from, end);
         loop {
             if cur >= end {
@@ -6260,6 +6261,7 @@ impl Cp {
                 // (Of these the scan keeps one register: the words of the others are not read.)
                 Op::State(State::Set { bank: Bank::Uconfig, first, values }) if !(first..first.saturating_add(values.count)).contains(&REG_PRIMITIVE_TYPE) => {}
                 Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::ClearContext | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
+                    past_clear |= matches!(state, State::ClearContext);
                     guest_gpu::state::apply(&mut st, &mut stack, context_defaults(), &state, &p);
                 }
                 Op::State(State::Load { bank, address: a, pairs }) => {
@@ -6390,6 +6392,7 @@ impl Cp {
         }
         *self.scan_regs.borrow_mut() = (st.sh, st.ctx);
         super::compile::note_scan_buffers(path.entered);
+        super::compile::SCANS_PAST_CLEAR.fetch_add(past_clear as u64, Ordering::Relaxed);
         (cmds, why, t0.elapsed().as_nanos() as u64)
     }
 
@@ -10670,7 +10673,7 @@ mod scan_path_tests {
         let (cmds, _, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
         assert_eq!(cmds.iter().map(|c| c.gfx.as_ref().unwrap().points()).collect::<Vec<_>>(), [false, true]);
 
-        // CLEAR_STATE (at the head of most of Wolverine's submissions) sets known values: the draw
+        // CLEAR_STATE (at the head of most submissions of some titles) sets known values: the draw
         // after it is found, with the context's defaults.
         // (A register a vertex stage's snapshot keeps.)
         let at_reg = super::super::shaders::reg_lists(super::super::shaders::StageKind::Vertex).1[0];
