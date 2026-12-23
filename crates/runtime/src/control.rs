@@ -204,8 +204,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 crate::pcsettings::convar::set_for_test(name, value)
             }
             "shot" => {
+                // `shot NAME [shown]`: `shown` lays the port's overlays (the panel, the performance
+                // overlay, a dialog) over the game's picture where they are shown.
                 let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
+                let shown = parts.next() == Some("shown");
+                let mut request = hle::libs::videoout::SHOT_REQUEST.lock();
+                hle::libs::videoout::SHOT_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+                *request = Some(name);
                 Ok(())
             }
             "framewatch" => {

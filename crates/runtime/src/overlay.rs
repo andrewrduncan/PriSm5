@@ -61,6 +61,17 @@ static BOX: Mutex<Option<((u64, u32, bool), Arc<Vec<u8>>)>> = Mutex::new(None);
 
 /// The layers over a frame shown at `picture` (x, y, w, h in the target); `hdr`: HDR10 values.
 pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
+    placed_layers(picture, hdr, true)
+}
+
+/// The layers as `layers` places them over a saved picture of `w`x`h` (`shot NAME shown`), in
+/// display values: where the panel's buttons are on screen is left as it is.
+pub fn shown_layers(w: u32, h: u32) -> Vec<Layer> {
+    placed_layers((0, 0, w, h), false, false)
+}
+
+/// `layers`; `place`: the panel's place on screen is recorded (for its pointer).
+fn placed_layers(picture: (u32, u32, u32, u32), hdr: bool, place: bool) -> Vec<Layer> {
     let (rx, ry, rw, rh) = picture;
     let mut out = Vec::new();
     // The text entry's box, or the save list's: centred across the picture at 38% of its height.
@@ -109,8 +120,49 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
         && p.h <= rh
     {
         let (x, y) = (rx + (rw - p.w) / 2, ry + (rh - p.h) / 2);
-        crate::panel::placed(x, y);
+        if place {
+            crate::panel::placed(x, y);
+        }
         out.push(Layer { name: "panel", key: p.key, w: p.w, h: p.h, px: Pixels::Box(p.px), x, y });
     }
     out
+}
+
+/// Draws `layers` over `rgba` (`w`x`h`, top-down RGBA8) as the presenters do: each opaque, at
+/// 1:1, cut where it leaves the picture.
+pub fn lay_over(rgba: &mut [u8], w: u32, h: u32, layers: &[Layer]) {
+    for l in layers {
+        let px = l.px();
+        for row in 0..l.h.min(h.saturating_sub(l.y)) {
+            let n = l.w.min(w.saturating_sub(l.x)) as usize;
+            let src = &px[(row * l.w) as usize * 4..][..n * 4];
+            let dst = &mut rgba[((l.y + row) * w + l.x) as usize * 4..][..n * 4];
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up layer of 3x2 BGRA pixels at (2, 1) over a 4x3 picture: its pixels go in as RGBA,
+    /// opaque, and its column past the right edge is cut; the rest of the picture is untouched.
+    #[test]
+    fn a_layer_is_laid_over_a_saved_picture_where_it_is_shown() {
+        let px: Vec<u8> = (0..6u8).flat_map(|i| [10 * i, 1, 2, 0]).collect();
+        let l = Layer { name: "test", key: (0, 0), w: 3, h: 2, px: Pixels::Box(Arc::new(px)), x: 2, y: 1 };
+        let mut rgba = vec![7u8; 4 * 3 * 4];
+        lay_over(&mut rgba, 4, 3, &[l]);
+        let at = |x: usize, y: usize| &rgba[(y * 4 + x) * 4..][..4];
+        assert_eq!(at(2, 1), [2, 1, 0, 255]);
+        assert_eq!(at(3, 1), [2, 1, 10, 255]);
+        assert_eq!(at(2, 2), [2, 1, 30, 255]);
+        assert_eq!(at(3, 2), [2, 1, 40, 255]);
+        assert_eq!(at(1, 1), [7; 4]);
+        assert_eq!(at(3, 0), [7; 4]);
+        assert!(rgba[..4 * 4].iter().all(|&v| v == 7));
+    }
 }

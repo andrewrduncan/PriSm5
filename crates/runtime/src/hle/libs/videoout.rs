@@ -940,6 +940,9 @@ fn present_buffer(b: &DisplayBuffer) {
 
 /// Screenshot requested through the control channel (file name stem).
 pub static SHOT_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+/// The requested shot has the port's overlays laid over it as shown (`shot NAME shown`:
+/// `overlay::shown_layers`), not only the game's picture.
+pub static SHOT_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A burst of shots of consecutive flips (`burst`: diagnosis of one-frame glitches): the name
 /// stem, the shots left, the next index and a crop (x, y, width, height) of the frame.
@@ -1112,6 +1115,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         let pending = taken.as_ref().map(|_| PendingShot::new());
         (taken, pending)
     };
+    let shown = requested.is_some() && SHOT_SHOWN.swap(false, std::sync::atomic::Ordering::Relaxed);
     let mut crop = None;
     let mut half = false;
     let mut reduce = 1u32;
@@ -1171,9 +1175,12 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     let addr = b.addr;
     match read() {
         Ok((readback, path, hdr)) => {
+            // (Taken here, as they are at this flip.)
+            let layers = if shown { crate::overlay::shown_layers(readback.size().0, readback.size().1) } else { Vec::new() };
             let write = move || {
                 let _pending = pending;
-                let r = readback.rgba8(hdr).and_then(|(rgba, w, h)| {
+                let r = readback.rgba8(hdr).and_then(|(mut rgba, w, h)| {
+                    crate::overlay::lay_over(&mut rgba, w, h, &layers);
                     if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
                         crate::gpu::images::picture_channel_check(n, &rgba, w, h);
                     }
