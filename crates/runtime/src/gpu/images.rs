@@ -13545,7 +13545,7 @@ impl Images {
             .map
             .values()
             .filter(|i| i.key.base == t.base)
-            .map(|i| format!("{}x{}x{} {:?} l{} m{}{}{}", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.layers, i.key.levels, if i.gpu_written { " gpu" } else { "" }, if i.key == key { " =key" } else { "" }))
+            .map(|i| format!("{}x{}x{} {:?} l{} m{}{}{}", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.layers, i.key.levels, if i.gpu_written { format!(" gpu, written {} taken {}", i.write_gen, i.block_gen) } else { String::new() }, if i.key == key { " =key" } else { "" }))
             .collect();
         let pick = match self.lookup(&key, false) {
             Some((k, "exact")) => format!("exact{}", if self.map[&k].gpu_written { "" } else { " (uploaded)" }),

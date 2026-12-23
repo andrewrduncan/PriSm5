@@ -1273,6 +1273,20 @@ pub fn dispatch(cp: &Cp, what: &str) {
             for l in super::shaders::describe_resources(&p) {
                 let _ = writeln!(s, "      {l}");
             }
+            // (Which image each read of a GPU-written one gets: a depth plane has two, its depth
+            // image and the color view compute stores to.)
+            if super::exec::enabled() {
+                for (i, r) in p.resources.iter().enumerate() {
+                    let super::shaders::Resolved::Image(t) = r else { continue };
+                    if p.tr.plan.resources[i].written {
+                        continue;
+                    }
+                    let d = super::images::with(|im| im.describe(t));
+                    if d.contains(" gpu") {
+                        let _ = writeln!(s, "      image {:#x}: {d}", t.base);
+                    }
+                }
+            }
             note_textures(&mut c.textures, &p);
             dump_inputs(c.flip, c.events, p.addr, &p, &mut s);
             for (i, r) in p.resources.iter().enumerate() {
