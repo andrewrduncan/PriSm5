@@ -39,6 +39,8 @@ const NAMES: [&str; DOUBTS] = ["the pass ended between", "dumps apart", "overlap
 
 /// Pairs given their count, and those left visible by reason.
 static REAL: AtomicU64 = AtomicU64::new(0);
+/// Queries found open in another command buffer than the one they began in (must stay 0).
+static STRAY: AtomicU64 = AtomicU64::new(0);
 static KEPT: [AtomicU64; DOUBTS] = [const { AtomicU64::new(0) }; DOUBTS];
 
 /// The queries of one batch are taken in blocks of this many from the pool's `BLOCKS`.
@@ -252,10 +254,20 @@ impl Exec {
         self.deferred || self.held
     }
 
-    /// Ends `o`'s query where it is active: in the command buffer it began in, or not at all.
+    /// Ends `o`'s query where it is active. That is in the command buffer it began in: a query lies
+    /// inside one rendering instance, both ways an instance ends come here first, and the buffer
+    /// changes only where a batch was closed (its instance ended) or none is being recorded; a held
+    /// stretch begins with a batch of its own. `STRAY` counts any found otherwise.
     fn occlusion_stop(&mut self, o: &Open) {
+        if o.query.is_some() && o.cmd != self.cmd() {
+            debug_assert!(false, "a visibility query open across command buffers");
+            if STRAY.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::error!("gpu[{}]: a visibility query was open across command buffers", self.name);
+            }
+            return;
+        }
         #[cfg(gpu_vulkan)]
-        if let (Some(q), Some(p)) = (o.query.filter(|_| o.cmd == self.cmd()), pool()) {
+        if let (Some(q), Some(p)) = (o.query, pool()) {
             crate::gpu::vk::occlusion_end(self.cmd(), p, q);
         }
         #[cfg(not(gpu_vulkan))]
@@ -325,7 +337,7 @@ pub(super) fn line() -> String {
         return String::new();
     }
     let kept: Vec<String> = NAMES.iter().zip(&KEPT).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect();
-    format!("; pairs with their real count {}, left visible: {}", REAL.load(Ordering::Relaxed), kept.join(", "))
+    format!("; pairs with their real count {}, left visible: {}; open across command buffers {}", REAL.load(Ordering::Relaxed), kept.join(", "), STRAY.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
