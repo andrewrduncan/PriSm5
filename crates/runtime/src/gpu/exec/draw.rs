@@ -2711,7 +2711,45 @@ fn stages_share_no_binding() {
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
 }
 
+/// Whether target 0's blend `blend0` (CB_BLEND0_CONTROL) reads source 1 while the pixel stage
+/// wasn't translated with one (`source1`: its MRT1 spec has `MrtSpec::SOURCE1`, from
+/// `MrtSpec::apply_dual_source`; never while `shaders::dual_source_on` is off). Its MRT1 export
+/// then goes to location 1 and no output is source 1: Metal refuses such a pipeline and Vulkan's
+/// result is undefined (a title's haze pass blended the scene away to white), so the draw is
+/// left out on every backend.
+fn source1_untranslated(blend0: u32, source1: bool) -> bool {
+    !source1 && rdna::translate::MrtSpec::blend_reads_source1(blend0)
+}
+
+/// Logs a pixel program left out by `source1_untranslated`, once per program (up to 16).
+fn note_source1_untranslated(program: u64) {
+    static SEEN: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() < 16 && !seen.contains(&program) {
+        seen.push(program);
+        crate::warn!("gpu: ps {program:#x} blends with source 1 but wasn't translated with one (DS_DUAL_SOURCE off, or a blend apply_dual_source declines): its draws are left out");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_source1_blend_is_left_out_while_untranslated() {
+    // Blend on, colour SRC: ONE (1), DST: SRC1_ALPHA (17); a title's haze pass is 0x60011101.
+    let src1 = 1 << 30 | 17 << 8 | 1;
+    assert!(source1_untranslated(src1, false));
+    assert!(source1_untranslated(0x6001_1101, false));
+    assert!(!source1_untranslated(src1, true), "translated with source 1: the pipeline has it");
+    // SRC_ALPHA (4) / ONE_MINUS_SRC_ALPHA (5), and a source-1 factor with blending off.
+    assert!(!source1_untranslated(1 << 30 | 5 << 8 | 4, false));
+    assert!(!source1_untranslated(17 << 8 | 1, false));
+}
+
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
+    if source1_untranslated(key.blend[0], ps.is_some_and(|p| p.0.spec.mrt[1].source1())) {
+        let program = ps.map_or(0, |p| p.1);
+        note_source1_untranslated(program);
+        return Err(format!("ps {program:#x} blends with source 1, not translated (DS_DUAL_SOURCE)"));
+    }
     let c = hal::caps();
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
