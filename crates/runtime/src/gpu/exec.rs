@@ -16381,6 +16381,9 @@ pub struct Exec {
     args_read: bool,
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
+    /// The last dispatch was refused (its program could not be prepared): a tessellated draw's
+    /// domain pass is then not drawn (`Cp::draw_tess`).
+    pub(super) dispatch_refused: bool,
     reported: HashMap<String, u64>,
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
@@ -18375,6 +18378,7 @@ impl Exec {
                 barrier_wanted: false,
                 args_read: false,
                 dispatched: false,
+                dispatch_refused: false,
                 reported: HashMap::new(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
@@ -27670,6 +27674,7 @@ impl Exec {
     }
 
     fn dispatch_in(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
+        self.dispatch_refused = false;
         // (No buffer-delta draw after a dispatch.)
         self.delta.at = None;
         self.pair_ring_n = 0;
@@ -27697,6 +27702,7 @@ impl Exec {
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
+        self.dispatch_refused = r.as_ref().is_err_and(|e| e != STOPPED);
         if let Err(e) = r {
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -30023,12 +30029,12 @@ fn zpass_line() -> String {
 
 /// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
 fn tess_line() -> String {
-    use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_FEWER, TESS_INSTANCED, TESS_LAYOUT_UNKNOWN, TESS_REFUSED, TESS_UNCULLED};
-    let [draws, instanced, unculled, appended, refused, fewer, unknown] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED, &TESS_FEWER, &TESS_LAYOUT_UNKNOWN].map(|c| c.load(Ordering::Relaxed));
+    use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_FEWER, TESS_HULL_REFUSED, TESS_INSTANCED, TESS_LAYOUT_UNKNOWN, TESS_REFUSED, TESS_UNCULLED};
+    let [draws, instanced, unculled, appended, refused, fewer, unknown, hull_refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED, &TESS_FEWER, &TESS_LAYOUT_UNKNOWN, &TESS_HULL_REFUSED].map(|c| c.load(Ordering::Relaxed));
     if draws + refused == 0 {
         return String::new();
     }
-    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone\n")
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone, {hull_refused} passes whose hull program was refused and whose domain pass was left out\n")
 }
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.

@@ -5501,15 +5501,17 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
             return (insts, code_hash, 0);
         }
     };
-    let off = fused_offset(&insts, &back_insts, back.wrapping_sub(addr));
+    // (The front half's own code only: what lies behind its jump is not, `rdna::pcflow::front_half`.)
+    let front = rdna::pcflow::front_half(&insts);
+    let off = fused_offset(front, &back_insts, back.wrapping_sub(addr));
     let key = (code_hash, back_hash, off);
     // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
     // `USER_ADDR`; translations stored before stay unused.)
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0003;
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
-    match rdna::pcflow::link_decoded(&insts, &[(off as i64, &back_insts[..])]) {
+    match rdna::pcflow::link_decoded(front, &[(off as i64, &back_insts[..])]) {
         Ok(mut v) => {
             // (The jump as a branch: a structured program, which real waves need.)
             rdna::pcflow::branch_to_back_half(&mut v, off as u32);
