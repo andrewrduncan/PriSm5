@@ -5676,6 +5676,17 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     r
 }
 
+/// A sampler's part of the key by the first word of its S#: FORCE_UNNORMALIZED (bit 15) makes its
+/// instructions' coordinates texels.
+fn sampler_spec(w0: u32) -> ResSpec {
+    if w0 >> 15 & 1 == 0 {
+        return ResSpec::Sampler;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| crate::info!("gpu: a sampler takes coordinates in texels (S# {w0:08x}, FORCE_UNNORMALIZED): divided by the image's size in its programs"));
+    ResSpec::TexelSampler
+}
+
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
@@ -9258,7 +9269,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
-                spec.resources.push(ResSpec::Sampler);
+                spec.resources.push(sampler_spec(w[0]));
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             // A table that is written: the views of the image that its list's first record names, and

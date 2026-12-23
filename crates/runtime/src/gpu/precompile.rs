@@ -2046,6 +2046,7 @@ fn res_tokens(res: &[ResSpec]) -> Vec<String> {
             ResSpec::Buffer { format, dst_sel } => format!("b{format}/{dst_sel}"),
             ResSpec::Global => "g".into(),
             ResSpec::Sampler => "s".into(),
+            ResSpec::TexelSampler => "t".into(),
             ResSpec::Image { dim, class, depth, order } => image_token(dim, class, *depth, *order),
         })
         .collect()
@@ -2058,6 +2059,7 @@ fn res_token(t: &str) -> Option<ResSpec> {
         ("b", [f, d]) => ResSpec::Buffer { format: u8::try_from(*f).ok()?, dst_sel: u16::try_from(*d).ok()? },
         ("g", []) => ResSpec::Global,
         ("s", []) => ResSpec::Sampler,
+        ("t", []) => ResSpec::TexelSampler,
         ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
         ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
         _ => return None,
