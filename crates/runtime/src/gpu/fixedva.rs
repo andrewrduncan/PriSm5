@@ -145,7 +145,30 @@ pub fn init_bench() {
 /// made, before the first translation.
 pub fn init() {
     init_inner();
+    // (Where the addresses aren't fixed: handed to programs as start values, when asked.)
+    if base_push_wanted() && !rdna::translate::has_fixed_addresses() {
+        #[cfg(gpu_vulkan)]
+        let radv = super::vk::driver_radv();
+        #[cfg(not(gpu_vulkan))]
+        let radv = false;
+        let b = base_push_for(radv);
+        crate::info!("gpu: programs take the base addresses as start values (DS_BASE_PUSH=1){}", if b.long_from_header { "; long programs read them anew from their header (RADV)" } else { "" });
+        rdna::translate::set_base_push(b);
+    }
     SETTLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// `DS_BASE_PUSH=1` (experiment, off by default until measured): where the addresses aren't
+/// fixed, programs take them as start values (push constants, `rdna::translate::set_base_push`)
+/// instead of reading them from their data's header: no address in programs or their keys.
+fn base_push_wanted() -> bool {
+    std::env::var("DS_BASE_PUSH").is_ok_and(|v| v == "1")
+}
+
+/// How the bases are pushed on a driver: long programs keep their header reads anew on RADV, whose
+/// compiler may spill a start value and can't make it anew (the fault `FRESH_HEADER_INSTS` avoids).
+fn base_push_for(radv: bool) -> rdna::translate::BasePush {
+    rdna::translate::BasePush { long_from_header: radv }
 }
 
 /// Whether [`init`] has run: from then on a spec's key is what it stays (the addresses are part
@@ -209,6 +232,12 @@ mod tests {
         assert!(replay_for(true, nvidia, true, false));
         // DS_FIXED_ADDRS=0: off everywhere.
         assert!(!replay_for(false, radv, false, false));
+    }
+
+    #[test]
+    fn long_programs_read_the_bases_from_their_header_on_radv_alone() {
+        assert!(base_push_for(true).long_from_header);
+        assert!(!base_push_for(false).long_from_header);
     }
 
     #[test]

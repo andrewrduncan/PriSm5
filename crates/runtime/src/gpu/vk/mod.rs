@@ -51,6 +51,11 @@ unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFmaFeatures {}
 /// The device's driver (`vk::DriverId`, raw), for choices made later in its creation.
 static DRIVER_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Whether the device's driver is RADV (Mesa's).
+pub fn driver_radv() -> bool {
+    DRIVER_ID.load(std::sync::atomic::Ordering::Relaxed) == vk::DriverId::MESA_RADV.as_raw()
+}
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,

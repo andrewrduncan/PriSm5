@@ -654,6 +654,8 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     }
     if let Some(addresses) = rdna::translate::fixed_addresses() {
         crate::info!("translation prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if let Some(b) = rdna::translate::base_push() {
+        crate::info!("translation prebuild: base addresses pushed (no address in the keys){}", if b.long_from_header { "; long programs read their header" } else { "" });
     } else if super::fixedva::wanted()
         && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
     {
@@ -715,6 +717,8 @@ fn init_graphics_prebuild_profile() -> Result<(), String> {
     }
     if let Some(addresses) = rdna::translate::fixed_addresses() {
         crate::info!("graphics prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if let Some(b) = rdna::translate::base_push() {
+        crate::info!("graphics prebuild: base addresses pushed (no address in the keys){}", if b.long_from_header { "; long programs read their header" } else { "" });
     } else if super::fixedva::wanted()
         && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
     {
