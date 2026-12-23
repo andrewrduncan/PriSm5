@@ -24,6 +24,7 @@ pub mod format;
 mod laneloop;
 pub mod kernels;
 pub mod pcflow;
+pub mod ptrbound;
 pub mod reenc;
 pub mod translate;
 pub mod tables;

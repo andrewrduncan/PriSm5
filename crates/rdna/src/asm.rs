@@ -200,6 +200,15 @@ impl Asm {
         self.w.push((vdst as u32) << 24 | sa << 16 | (data as u32) << 8 | vaddr as u32);
     }
 
+    /// A global access: `vaddr` a 32-bit offset from the SGPR pair `saddr`, or with no `saddr` a
+    /// 64-bit address.
+    pub fn global(&mut self, name: &str, vdst: u16, vaddr: u16, data: u16, saddr: Option<u16>, offset: i16) {
+        let op = opcode(tables::GLOBAL, name) as u32;
+        self.w.push(0xDC00_0000 | op << 18 | 2 << 14 | (offset as u32 & 0xFFF));
+        let sa = saddr.unwrap_or(crate::OP_NULL) as u32;
+        self.w.push((vdst as u32) << 24 | sa << 16 | (data as u32) << 8 | vaddr as u32);
+    }
+
     /// Typed buffer access with unified format `format`.
     #[allow(clippy::too_many_arguments)]
     pub fn mtbuf(&mut self, name: &str, vdata: u16, vaddr: u16, srsrc: u16, soffset: Src, offset: u16, offen: bool, idxen: bool, format: u32) {
