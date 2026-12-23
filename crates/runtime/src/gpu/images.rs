@@ -1675,6 +1675,25 @@ pub fn note_depth16(base: u64, yes: bool) {
 /// The color format GPU work writes a depth surface's depth plane through
 /// (the title's compute shaders store depth as R32 float texels under D32,
 /// R16 unorm under D16).
+/// Whether a texture of memory that a colour image last drawn in frame `colour` and a depth
+/// surface last drawn in `depth` both cover reads the depth: drawn in the same frame or later
+/// (`lookup`). Frames, not draws: in one frame the depth goes first, a depth view being what the
+/// texture asks for.
+fn depth_is_newer(colour: Option<u64>, depth: Option<u64>) -> bool {
+    depth.is_some_and(|d| d >= colour.unwrap_or(0))
+}
+
+#[cfg(test)]
+#[test]
+fn a_depth_drawn_after_a_colour_image_of_its_memory_is_read() {
+    // Last frame's colour, this frame's depth in the same memory.
+    assert!(depth_is_newer(Some(3173), Some(3174)));
+    assert!(depth_is_newer(Some(3174), Some(3174)), "same frame: the depth");
+    assert!(!depth_is_newer(Some(3175), Some(3174)), "colour drawn over it since");
+    assert!(depth_is_newer(None, Some(1)));
+    assert!(!depth_is_newer(Some(1), None), "a depth never drawn");
+}
+
 fn depth_feed_format(depth: &ImageKey) -> Option<hal::Format> {
     use hal::Format as F;
     match depth.format {
@@ -12741,13 +12760,21 @@ impl Images {
             return Some((*key, "exact"));
         }
         if self.gpu_bases.contains(&key.base) {
+            let depth = if storage { None } else { self.depth_alias(key) };
+            let depth_of = if key.format == hal::Format::R8_UINT { "stencil of" } else { "depth of" };
             if let Some(k) = self.alias(key, true) {
+                // (A colour image and a rendered depth surface of the same memory: the one drawn
+                // last holds it. A title puts a frame's final colour where the next frame's depth
+                // goes, and its depth copy read last frame's colour as depth: white and dark
+                // patches over the scene, 2026-12-23.)
+                let drawn = |k: &ImageKey| self.map.get(k).and_then(|i| i.used.last_drawn());
+                if let Some(d) = depth.filter(|d| depth_is_newer(drawn(&k), drawn(d))) {
+                    return Some((d, depth_of));
+                }
                 return Some((k, "alias"));
             }
-            if !storage {
-                if let Some(k) = self.depth_alias(key) {
-                    return Some((k, if key.format == hal::Format::R8_UINT { "stencil of" } else { "depth of" }));
-                }
+            if let Some(k) = depth {
+                return Some((k, depth_of));
             }
         }
         exact.map(|_| (*key, "exact"))
@@ -15552,6 +15579,13 @@ impl Images {
             gpu_images_changed(6);
         }
         img.gpu_written = true;
+        // (First drawn in this frame, with another GPU-written image at its address: lookups of
+        // that memory may take it now instead, `lookup`'s newest of a colour image and a depth
+        // surface. Once a frame.)
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if img.used.last_drawn() != Some(frame) && self.by_base.get(&k.base).is_some_and(|ks| ks.len() > 1) {
+            depth_side_changed(k.base);
+        }
         img.unsequenced_write = true;
         self.gpu_bases.insert(k.base);
         // Generations move only on a change (every draw with a depth/stencil
