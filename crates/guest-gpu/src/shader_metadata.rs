@@ -105,8 +105,23 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
     SHADERS.lock().programs.get(&addr).map(|&(_, _, _, r)| r)
 }
 
+/// When each program address was first registered (a census of how early a title's programs
+/// are known: `registered_at`).
+static FIRST_SEEN: Mutex<Option<std::collections::HashMap<u64, std::time::Instant>>> = Mutex::new(None);
+
+/// When the program at `addr` was first registered as a shader object.
+pub fn registered_at(addr: u64) -> Option<std::time::Instant> {
+    FIRST_SEEN.lock().as_ref().and_then(|m| m.get(&addr).copied())
+}
+
+/// Distinct program addresses registered so far.
+pub fn registered_programs() -> usize {
+    FIRST_SEEN.lock().as_ref().map_or(0, |m| m.len())
+}
+
 /// Publish a shader object and invalidate the recording threads’ memoized slots.
 pub fn register_shader(addr: u64, stage: u8, size: usize, instance_offset: impl FnOnce() -> Option<u8>) {
+    FIRST_SEEN.lock().get_or_insert_with(Default::default).entry(addr).or_insert_with(std::time::Instant::now);
     let slot = instance_offset();
     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let mut shaders = SHADERS.lock();

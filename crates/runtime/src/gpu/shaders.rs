@@ -7759,7 +7759,45 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
 }
 
+/// First uses of programs by how long before them their code was registered (`first_use_line`):
+/// [unregistered, < 0.1 s, < 1 s, < 10 s, >= 10 s]. A census of how many programs a title makes
+/// known (loads and registers) well before it first needs them.
+static FIRST_USES: Mutex<Option<(std::collections::HashSet<u64>, [u64; 5])>> = Mutex::new(None);
+
+fn note_first_use(addr: u64) {
+    let mut g = FIRST_USES.lock();
+    let (seen, n) = g.get_or_insert_with(Default::default);
+    if !seen.insert(addr) {
+        return;
+    }
+    let k = match guest_gpu::shader_metadata::registered_at(addr).map(|t| t.elapsed().as_secs_f64()) {
+        None => 0,
+        Some(s) if s < 0.1 => 1,
+        Some(s) if s < 1.0 => 2,
+        Some(s) if s < 10.0 => 3,
+        Some(_) => 4,
+    };
+    n[k] += 1;
+}
+
+/// Status line of the census (`note_first_use`), empty before any use.
+pub fn first_use_line() -> String {
+    let g = FIRST_USES.lock();
+    let Some((seen, n)) = g.as_ref() else { return String::new() };
+    format!(
+        "    programs first used: {} ({} registered under 0.1 s before, {} under 1 s, {} under 10 s, {} 10 s or more; {} never registered); programs registered: {}\n",
+        seen.len(),
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[0],
+        guest_gpu::shader_metadata::registered_programs()
+    )
+}
+
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
+    note_first_use(addr);
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
     let tracing = traces(code_hash, &insts);
