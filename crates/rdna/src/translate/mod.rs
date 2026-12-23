@@ -6276,6 +6276,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if spirv_counts() {
         print_spirv_counts(&tr, code.len());
     }
+    // (Counted: programs with scalar reads, and the long ones left without them, `scalar_reads_line`;
+    // before the module is taken out of `tr`.)
+    if scalar_reads() {
+        SCALAR_PROGRAMS[usize::from(!tr.scalar_reads_here())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let spirv = tr.b.module().assemble();
     let (sampler_images, lod_free) = sampled_images(code, plan);
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -6283,10 +6288,6 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    // (Counted: programs with scalar reads, and the long ones left without them, `scalar_reads_line`.)
-    if scalar_reads() {
-        SCALAR_PROGRAMS[usize::from(!tr.scalar_reads_here())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
     Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, pair_waves: tr.pair, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
 }
 
