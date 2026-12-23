@@ -391,7 +391,8 @@ pub struct Spec {
     /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
     /// [`DUMP_POS`] in n, at a position export: only the exported position,
     /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384).
+    /// instances, up to 16384). A primitive shader (`ngg_mesh`): (pc, [workgroup of the draw, ..]),
+    /// each of its threads one slot.
     pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
@@ -5183,6 +5184,9 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         s.cs_local_size = [mesh::NGG_THREADS, 1, 1];
         s.sgpr_pc = None;
         s.base_instance_sgpr = None;
+        // (A register dump asked for by vertex: such a stage has no vertex of its own per thread. Its
+        // first number is the draw's workgroup (subgroup), all of whose threads store theirs.)
+        s.dump = s.dump.map(|(pc, g)| (pc, [g[0], 0, 0]));
         // (`wave_sg64` on a primitive shader says only that the device gives its mesh stage
         // subgroups of 64: the translation is as before, and one whose wave64 lane reads would
         // stay within subgroups of 32 is made again asking for them, as a compute program's,
@@ -11936,6 +11940,33 @@ pub(crate) mod tests {
         // The spec keeps the offset through its words.
         let w = spec.to_words();
         assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
+    }
+
+    /// A register dump in a joined pair's back half: the mesh stage stores to the debug buffer (it
+    /// had a buffer and no thread that ever matched: the vertex numbers were read as a workgroup).
+    #[test]
+    fn a_joined_pair_dumps_its_registers() {
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let make = |dump| {
+            let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.ngg_mesh = true;
+            spec.fused_back = 0x100;
+            spec.dump = dump;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            out
+        };
+        // `DS_VS_DUMP=0:0:4`: the four instances mean nothing here, the first workgroup is taken.
+        let (with, first) = (make(Some((0x100, [0, 0, 4]))), make(Some((0x100, [0, 0, 0]))));
+        assert!(with.bindings.iter().any(|b| b.kind == BindingKind::Debug));
+        assert_eq!(with.spirv, first.spirv);
+        assert!(with.spirv.len() > make(None).spirv.len() + 256);
     }
 
     /// A fused pair whose geometry stage chooses the layer (Unreal's colour table): the mesh stage

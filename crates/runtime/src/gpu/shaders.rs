@@ -6027,6 +6027,14 @@ pub fn ngg_addr(cp: &Cp) -> u64 {
     ((sh(ES_PGM_LO) as u64) | ((sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8
 }
 
+/// The vertex program bound on `cp` as it is translated: joined with its back half where it has one
+/// (`link_fused`).
+pub fn vertex_program(cp: &Cp) -> Result<Arc<Local<Vec<rdna::Inst>>>, String> {
+    let addr = ngg_addr(cp);
+    let (insts, code_hash) = program_local(addr)?;
+    Ok(link_fused(fused_back_addr(cp), addr, insts, code_hash).0)
+}
+
 /// The first position export (`exp pos0`) of a vertex program.
 pub fn pos_export(insts: &[rdna::Inst]) -> Option<&rdna::Inst> {
     insts.iter().find(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 12)

@@ -589,6 +589,8 @@ fn dumps_env() -> Option<(u64, u64)> {
 /// vertex's exported position to draws/<event>_vs.txt (at the export) and
 /// all registers to draws/<event>_vs.bin (per vertex: instance, vertex
 /// index, then `DUMP_STRIDE` dwords: VGPRs, SGPRs at 256, SCC at 384).
+/// A program that makes its own primitives (a mesh stage): `<first>` is the draw's workgroup, the
+/// "vertex index" its thread.
 pub fn vs_dump() -> Option<(u32, u32, u32)> {
     let v = vs_dump_env()?;
     draw_dumps().then_some(v)
@@ -648,7 +650,8 @@ fn vs_dump_report(cp: &Cp, event: u64) -> Option<String> {
     }
     let per = (rdna::translate::DUMP_DWORDS / rdna::translate::DUMP_STRIDE / count) as usize;
     let addr = super::shaders::ngg_addr(cp);
-    let (insts, _) = super::shaders::program(addr).ok()?;
+    // (A joined pair's both halves: the first alone has no position export.)
+    let insts = super::shaders::vertex_program(cp).ok()?;
     let exp = super::shaders::pos_export(&insts)?;
     let at_export = vs_dump_pc().is_none_or(|pc| pc == exp.pc || !insts.iter().any(|i| i.pc == pc));
     let regs = super::exec::debug_dump(true);
