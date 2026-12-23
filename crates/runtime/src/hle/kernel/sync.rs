@@ -389,6 +389,24 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     Ok(c)
 }
 
+/// A timed wait from this length on is a watchdog rather than pacing (`past_capture`).
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A long wait whose time is up while a frame is being captured goes on until the returned time:
+/// a capture holds the GPU's work up for seconds, and a title that watches its GPU takes it for
+/// dead (Madden 27 after 4 s: it submits nothing more, and no captured frame came to its end).
+/// None: the wait ends as the title asked.
+fn past_capture(long: bool, capturing: bool, now: Instant) -> Option<Instant> {
+    (long && capturing).then(|| now + 2 * LONG_WAIT)
+}
+
+#[test]
+fn only_a_long_wait_outlasts_a_frame_capture() {
+    let now = Instant::now();
+    assert!(past_capture(true, true, now).is_some_and(|t| t > now));
+    assert!(past_capture(false, true, now).is_none() && past_capture(true, false, now).is_none());
+}
+
 impl GCond {
     fn wait(&self, m: &GMutex, deadline: Option<Instant>) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "cond".into(), deadline.map_or(0, |d| d.saturating_duration_since(Instant::now()).as_micros() as u64));
@@ -402,11 +420,19 @@ impl GCond {
         self.mutex.store(m as *const GMutex as u64, Ordering::Relaxed);
         self.waiters.fetch_add(1, Ordering::Relaxed);
         let _w = crate::thread::waiting(if deadline.is_some() { "cond (timed)" } else { "cond" }, self as *const _ as u64, Some(cond_detail));
+        let long = deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) >= LONG_WAIT);
+        let mut deadline = deadline;
         loop {
             match deadline {
                 Some(d) => {
                     if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut g, Some(d)) {
-                        timed_out = *g == start;
+                        if *g == start {
+                            if let Some(later) = past_capture(long, crate::gpu::capture::capturing(), Instant::now()) {
+                                deadline = Some(later);
+                                continue;
+                            }
+                            timed_out = true;
+                        }
                         break;
                     }
                 }
