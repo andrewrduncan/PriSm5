@@ -418,7 +418,7 @@ pub(super) fn reset_import_window() {
 pub(super) fn import_window_line() -> String {
     let v: Vec<u64> = IMPORT_WIN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {} (imported then over the binding's own pages {}, met on every try {}, of those copied for the work {}, written ones imported after waiting {} and not {}, longest wait {} ms, of those homed {}); written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}\n",
+        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {} (imported then over the binding's own pages {}, met on every try {}, of those copied for the work {}, written ones imported after waiting {} and not {}, longest wait {} ms, not waited for as remembered {}, of those homed {}); written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}\n",
         v[0],
         v[1] >> 20,
         v[2] / 1_000_000,
@@ -433,6 +433,7 @@ pub(super) fn import_window_line() -> String {
         PATIENT[0].load(Ordering::Relaxed),
         PATIENT[1].load(Ordering::Relaxed),
         PATIENT[2].load(Ordering::Relaxed) / 1000,
+        PATIENT_SKIPPED.load(Ordering::Relaxed),
         RACED_HOMES.load(Ordering::Relaxed),
         NARROW_IMPORTS[0].load(Ordering::Relaxed),
         NARROW_IMPORTS[1].load(Ordering::Relaxed),
@@ -2369,6 +2370,23 @@ fn absent_buffers_are_told_once_whatever_their_size() {
 
 /// A failed import's exit is told for the binding it was made for, on the thread that tried it.
 #[cfg(test)]
+#[test]
+fn a_range_that_ended_at_zeros_is_not_waited_for_again_for_a_while() {
+    let mut r = RefusedRanges::new();
+    assert!(r.wait_wanted(0x1000, 0x200, 10));
+    r.note(0x1000, 0x200, 10);
+    assert!(!r.wait_wanted(0x1000, 0x200, 11), "the same range right after: no wait");
+    assert!(r.wait_wanted(0x1000, 0x400, 11), "another size is another binding");
+    assert!(!r.wait_wanted(0x1000, 0x200, 10 + RefusedRanges::FLIPS - 1));
+    assert!(r.wait_wanted(0x1000, 0x200, 10 + RefusedRanges::FLIPS), "waited for again once its time is up");
+    for i in 0..RefusedRanges::MOST as u64 + 1 {
+        r.note(0x10_0000 + i * 0x1000, 0x100, 500);
+    }
+    assert_eq!(r.v.len(), RefusedRanges::MOST);
+    assert!(r.wait_wanted(0x10_0000, 0x100, 501), "the oldest went first");
+    assert!(!r.wait_wanted(0x10_0000 + RefusedRanges::MOST as u64 * 0x1000, 0x100, 501));
+}
+
 #[test]
 fn an_import_met_by_mapping_changes_is_tried_over_the_bindings_pages_then_copied() {
     // Three tries over the window, then three over the binding's pages where the window is the
@@ -4681,6 +4699,40 @@ static PATIENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static RACED_HOMES: AtomicU64 = AtomicU64::new(0);
 /// Written bindings left at zeros after every fallback (raced imports, no home): own status line.
 static RACED_ZEROS: AtomicU64 = AtomicU64::new(0);
+/// Patient waits left out for a range remembered in [`RACED_REFUSED`].
+static PATIENT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Written ranges whose raced binding ended at zeros (no import after waiting, home refused).
+static RACED_REFUSED: Mutex<RefusedRanges> = Mutex::new(RefusedRanges::new());
+
+/// Ranges whose raced binding ended at zeros, by the flip it did: for
+/// [`RefusedRanges::FLIPS`] flips after, the patient wait is left out for them (it would take its
+/// 50 ms at every binding for the same end; R3's F1). Bounded: the oldest go first.
+struct RefusedRanges {
+    v: Vec<(u64, u64, u64)>,
+}
+
+impl RefusedRanges {
+    const FLIPS: u64 = 120;
+    const MOST: usize = 64;
+
+    const fn new() -> Self {
+        RefusedRanges { v: Vec::new() }
+    }
+
+    /// Whether a binding of [base, base+size) at `flip` should wait for its import.
+    fn wait_wanted(&mut self, base: u64, size: u64, flip: u64) -> bool {
+        self.v.retain(|&(_, _, at)| flip.saturating_sub(at) < Self::FLIPS);
+        !self.v.iter().any(|&(b, n, _)| b == base && n == size)
+    }
+
+    fn note(&mut self, base: u64, size: u64, flip: u64) {
+        self.v.retain(|&(b, n, _)| !(b == base && n == size));
+        if self.v.len() == Self::MOST {
+            self.v.remove(0);
+        }
+        self.v.push((base, size, flip));
+    }
+}
 
 /// Imports that went through only over the binding's own pages, and those mapping changes met on
 /// every try (status line).
@@ -26128,7 +26180,14 @@ impl Exec {
                         // (its stores would be lost): tried again over its own pages, bounded
                         // (`patient_import`). A stutter once against a title waiting for ever.
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written && import_miss_over(base, size) == Some(ImportMiss::Raced) {
-                            span = patient_import(base, size);
+                            // (Not again while the range is remembered as having ended at zeros
+                            // lately: each later binding would wait up to 50 ms for nothing, R3's F1.)
+                            let flip = super::FRAMES.load(Ordering::Relaxed);
+                            if RACED_REFUSED.lock().wait_wanted(base, size, flip) {
+                                span = patient_import(base, size);
+                            } else {
+                                PATIENT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                            }
                             // Still none: a video-memory home of its range (copied in, written back
                             // after the batch, `homes`), as R2 2026-12-23: never zeros for mapped memory.
                             if span.is_none() && super::homes::create(base, size) {
@@ -26141,6 +26200,7 @@ impl Exec {
                             // see written. Loud, each range once: a standstill after it is named.)
                             if span.is_none() && home.is_none() {
                                 RACED_ZEROS.fetch_add(1, Ordering::Relaxed);
+                                RACED_REFUSED.lock().note(base, size, flip);
                                 static TOLD: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
                                 if TOLD.lock().get_or_insert_with(HashSet::new).insert((base, size)) {
                                     crate::error!("gpu[{}]: {:?} shader {:#x}: written buffer {base:#x}+{size:#x}: no import (mapping changes met every try) and no home (refused: budget or overlap): bound as ZEROS, its stores are lost", self.name, p.stage, p.addr);
