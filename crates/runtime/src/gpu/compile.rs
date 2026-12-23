@@ -188,8 +188,62 @@ pub fn gfx_ahead() -> bool {
 /// translations and pipelines (keyed by their programs' addresses, a first walk's worker waited
 /// ~140 ms each for five pipelines of two program pairs one after another, 2026-11-19). At most
 /// `DRAWS_SEEN_MAX` (then forgotten).
-static DRAWS_SEEN: Mutex<Option<std::collections::HashSet<(u64, u64, u64)>>> = Mutex::new(None);
+static DRAWS_SEEN: Mutex<Option<DrawsSeen>> = Mutex::new(None);
 const DRAWS_SEEN_MAX: usize = 200_000;
+
+/// What tells a scanned draw's pipeline from others, from the surest sign to the weakest.
+#[derive(Clone, Copy)]
+struct DrawKey {
+    /// The programs' addresses.
+    programs: (u64, u64),
+    /// The baked-state registers.
+    state: u64,
+    /// Both stages' registers, descriptors included.
+    regs: (u64, u64),
+}
+
+#[derive(Default)]
+struct DrawsSeen {
+    draws: std::collections::HashSet<(u64, u64, u64)>,
+    programs: std::collections::HashSet<(u64, u64)>,
+    states: std::collections::HashSet<(u64, u64, u64)>,
+}
+
+impl DrawsSeen {
+    /// Which of a scan's draws to hand over, at most `max`, and how many new ones are left for a
+    /// later scan: first those with programs none had yet, then with other baked state, then those
+    /// that differ in their registers alone, whose pipeline is mostly there. (In the scan's order,
+    /// the limit went to the last kind: of 6,449 handed over 359 queued a pipeline, 9,567 were over
+    /// it, and 26 of the 28 pipelines the command processor made itself in the longest frame were
+    /// of programs never handed over; 2026-12-23.)
+    fn pick(&mut self, keys: &[DrawKey], max: usize) -> (Vec<usize>, usize) {
+        if self.draws.len() > DRAWS_SEEN_MAX {
+            *self = Self::default();
+        }
+        let full = |k: &DrawKey| (k.regs.0, k.regs.1, k.state);
+        let state = |k: &DrawKey| (k.programs.0, k.programs.1, k.state);
+        let mut here = DrawsSeen::default();
+        let mut ranked: [Vec<usize>; 3] = Default::default();
+        for (i, k) in keys.iter().enumerate() {
+            if k.programs.0 == 0 || self.draws.contains(&full(k)) || !here.draws.insert(full(k)) {
+                continue;
+            }
+            let new_programs = here.programs.insert(k.programs) && !self.programs.contains(&k.programs);
+            let new_state = here.states.insert(state(k)) && !self.states.contains(&state(k));
+            ranked[if new_programs { 0 } else if new_state { 1 } else { 2 }].push(i);
+        }
+        let mut picked = ranked.concat();
+        let over = picked.len().saturating_sub(max);
+        picked.truncate(max);
+        // (Those over the limit are not marked, so a later scan hands them over.)
+        for k in picked.iter().map(|&i| &keys[i]) {
+            self.draws.insert(full(k));
+            self.programs.insert(k.programs);
+            self.states.insert(state(k));
+        }
+        (picked, over)
+    }
+}
 
 /// A stage snapshot's registers by hash (`DRAWS_SEEN`).
 fn regs_hash(r: &shaders::StageRegs) -> u64 {
@@ -211,27 +265,18 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     GFX[0].fetch_add(1, Ordering::Relaxed);
     GFX[1].fetch_add(draws.len() as u64, Ordering::Relaxed);
     GFX[9].fetch_add(ns, Ordering::Relaxed);
-    let mut jobs = Vec::new();
-    {
-        let mut g = DRAWS_SEEN.lock();
-        let seen = g.get_or_insert_with(Default::default);
-        if seen.len() > DRAWS_SEEN_MAX {
-            seen.clear();
-        }
-        for (vs, ps, regs) in draws {
-            let key = (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs())), regs.hash64());
-            if shaders::ngg_addr_of(vs.regs()) == 0 || seen.contains(&key) {
-                continue;
-            }
-            // (Over the limit: not marked seen, so a later scan hands it over.)
-            if jobs.len() >= MAX_DRAW_JOBS {
-                GFX[8].fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            seen.insert(key);
-            jobs.push(Job::Draw(Box::new((vs, ps, regs))));
-        }
-    }
+    let keys: Vec<DrawKey> = draws
+        .iter()
+        .map(|(vs, ps, regs)| DrawKey {
+            programs: (shaders::ngg_addr_of(vs.regs()), ps.as_ref().map_or(0, |p| shaders::ps_addr_of(p.regs()))),
+            state: regs.hash64(),
+            regs: (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs()))),
+        })
+        .collect();
+    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, MAX_DRAW_JOBS);
+    GFX[8].fetch_add(over as u64, Ordering::Relaxed);
+    let mut draws: Vec<_> = draws.into_iter().map(Some).collect();
+    let jobs: Vec<Job> = picked.into_iter().filter_map(|i| draws[i].take()).map(|d| Job::Draw(Box::new(d))).collect();
     if jobs.is_empty() {
         return;
     }
@@ -839,6 +884,22 @@ fn big_status() -> String {
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    /// The limit of a scan goes to new programs first, then new state, then other descriptors.
+    #[test]
+    fn a_scan_hands_over_new_programs_first() {
+        let d = |program: u64, state: u64, descriptors: u64| DrawKey { programs: (program, 9), state, regs: (program << 32 | descriptors, 0) };
+        // Three draws of one pair, a repeat, another state of it, then two other pairs; no program.
+        let keys = [d(1, 0, 0), d(1, 0, 1), d(1, 0, 2), d(1, 0, 1), d(1, 5, 0), d(2, 0, 0), d(3, 0, 0), d(0, 0, 0)];
+        let mut seen = DrawsSeen::default();
+        assert_eq!(seen.pick(&keys, 4), (vec![0, 5, 6, 4], 2));
+        // The ones left over come with the next scan, and each draw once.
+        assert_eq!(seen.pick(&keys, 4), (vec![1, 2], 0));
+        assert_eq!(seen.pick(&keys, 4), (vec![], 0));
+        // New programs left over are still new to the next scan.
+        let more = [d(4, 0, 0), d(5, 0, 0), d(5, 0, 1)];
+        assert_eq!(seen.pick(&more, 1), (vec![0], 2));
+        assert_eq!(seen.pick(&[d(4, 0, 1), d(5, 0, 1), d(5, 0, 0)], 1), (vec![1], 2));
+    }
     /// Large compiles run beside each other while the memory lasts, and one always runs.
     #[test]
     fn large_compiles_follow_the_free_memory() {
