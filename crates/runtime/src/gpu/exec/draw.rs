@@ -1028,6 +1028,13 @@ fn stencil_reference(ops: u32, func: u32, refs: u32) -> u32 {
     }
 }
 
+/// Whether a face adds or subtracts (ADD_CLAMP 5, SUB_CLAMP 6, ADD_WRAP 8, SUB_WRAP 9) an op value
+/// other than 1: the hardware steps by DB_STENCILREFMASK's op value (bits 24-31), Vulkan's
+/// INCREMENT/DECREMENT by 1 (`STENCIL_GAPS`' last kind, so a title counting in steps shows).
+fn step_gap(ops: u32, refs: u32) -> bool {
+    (0..3).any(|k| matches!((ops >> (4 * k)) & 0xF, 5 | 6 | 8 | 9)) && (refs >> 24) & 0xFF != 1
+}
+
 /// Whether a face writes with REPLACE_OP an op value its reference can't be (`stencil_reference`).
 fn replace_op_gap(ops: u32, func: u32, refs: u32) -> bool {
     (0..3).any(|k| (ops >> (4 * k)) & 0xF == 4) && stencil_reference(ops & 0xFFF, func, refs) != (refs >> 24) & 0xFF
@@ -1052,7 +1059,8 @@ fn stencil_op(op: u32) -> hal::StencilOp {
 /// compare function or REPLACE_TEST op uses it, it exports the op value
 /// (bit 2) and a REPLACE_OP op writes it, a REPLACE_OP op writes an op
 /// value other than the test value (Vulkan replaces with the reference),
-/// an op without a Vulkan equivalent (ONES, logic ops: KEEP)]. Each
+/// an op without a Vulkan equivalent (ONES, logic ops: KEEP; an add or
+/// subtract by an op value other than 1, which Vulkan does by 1)]. Each
 /// distinct (kind, pixel shader, registers) is logged once.
 pub static STENCIL_GAPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -1067,7 +1075,7 @@ fn note_stencil_gaps(ps: u64, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, dbs
         dbsc & 4 != 0 && ops.contains(&4),
         // (Only where the test value is used as well: else the op value is the reference.)
         replace_op_gap(sctl, funcs[0], refm) || back && replace_op_gap(bs, funcs[1], refm_bf),
-        ops.iter().any(|&o| o == 2 || o >= 10),
+        ops.iter().any(|&o| o == 2 || o >= 10) || step_gap(sctl, refm) || back && step_gap(bs, refm_bf),
     ];
     if !kinds.iter().any(|&k| k) {
         return;
@@ -6731,5 +6739,10 @@ mod stencil_tests {
         assert!(!replace_op_gap(0x030, EQUAL, 0x80ff_ff05));
         // Op and test values alike: no gap either way.
         assert!(!replace_op_gap(0x040, EQUAL, 0x0505_ff05));
+        // Adds and subtracts step by the op value: a gap unless it is 1 (Vulkan steps by 1).
+        assert!(!step_gap(0x050, 0x01ff_ff00));
+        assert!(step_gap(0x050, 0x04ff_ff00));
+        assert!(step_gap(0x900, 0x00ff_ff00));
+        assert!(!step_gap(0x040, 0x04ff_ff00));
     }
 }
