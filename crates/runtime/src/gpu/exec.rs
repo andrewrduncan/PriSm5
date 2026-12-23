@@ -21035,6 +21035,7 @@ impl Exec {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
             let marked = self.fill_in_place(meta, len, super::images::HTILE_EXPANDED);
+            HTILE_MARKS[match (&marked, self.recording) { (Ok(true), _) => 0, (_, false) => 1, (_, true) => 2 }].fetch_add(1, Ordering::Relaxed);
             // (Not made outside a recording: the next draw, recording, makes it. One that fails while
             // recording (no buffer over the range, or the title's memory in a home) stays so and
             // would be tried at every draw: left. R3 on the breadth line, a2a244321.)
@@ -29083,6 +29084,18 @@ fn note_clear_resolve(rendering: bool) {
     }
 }
 
+/// Marks on cleared HTILE (`expand_htile`): [made, put back for the next draw (not recording),
+/// left (failed while recording)].
+static HTILE_MARKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn htile_line() -> String {
+    let n = |i: usize| HTILE_MARKS[i].load(Ordering::Relaxed);
+    if n(0) + n(1) + n(2) == 0 {
+        return String::new();
+    }
+    format!("    cleared HTILE marked expanded: {} marks made, {} put back for the next draw, {} left\n", n(0), n(1), n(2))
+}
+
 fn clear_pass_line() -> String {
     format!(
         "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
@@ -29169,6 +29182,7 @@ pub fn status() -> String {
         + &slot_mem_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
+        + &htile_line()
         + &super::images::pressure_line()
         + &clock_line()
         + &super::upmerge::status_line()
