@@ -36,6 +36,7 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 pub(crate) const TRANSLATOR_ENV: &[&str] = &[
     "DS_PAIR_WAVES",
     "DS_LDS_BARRIERS",
+    "DS_TRACE_PT_NULL",
     "DS_REAL_WAVES",
     "DS_VS_OUTLIER_REGS",
     "DS_TR_COUNTS",
@@ -1073,7 +1074,7 @@ mod tests {
             assert!(out.status.success() && log.contains("1 passed"), "{key}={value}: {log}");
         };
         check("", "");
-        for key in ["DS_LDS_BARRIERS", "DS_REAL_WAVES", "DS_VS_OUTLIER_REGS"] {
+        for key in ["DS_LDS_BARRIERS", "DS_REAL_WAVES", "DS_VS_OUTLIER_REGS", "DS_TRACE_PT_NULL"] {
             for value in ["0", "1"] {
                 check(key, value);
             }

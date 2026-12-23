@@ -824,12 +824,28 @@ pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
 /// Byte offset into the feedback words of the record of a read below [`PT_NULL_BELOW`] (a load
-/// through a pointer that read 0): u32 claimed (0: free; the first such read sets 1 and writes
-/// the rest), u32 the program's [`code_tag`], u32 the instruction's pc, u32 unused, u64 the
-/// address. The runtime logs it and frees it once a flip. (Bytes 16 to 40: free before.)
+/// through a pointer that read 0), written only under `DS_TRACE_PT_NULL=1` ([`null_reads_traced`]):
+/// u32 claimed (0: free; the first such read sets 1 and writes the rest), u32 the program's
+/// [`code_tag`], u32 the instruction's pc, u32 ready (1 once the other words are written: a wave
+/// still running may have claimed it), u64 the address. The runtime logs a ready record and frees
+/// it once a flip. (Bytes 16 to 40: free before.)
 pub const PT_NULL_READ: u64 = 16;
 /// Reads below this address count as through a zero pointer (`PT_NULL_READ`).
 pub const PT_NULL_BELOW: u64 = 0x1_0000;
+
+thread_local! {
+    /// Tests: `null_reads_traced` as given, whatever the environment says.
+    static NULL_TRACE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DS_TRACE_PT_NULL=1` (diagnosis): reads through the table below `PT_NULL_BELOW` fill the
+/// `PT_NULL_READ` record. Off by default: it adds a compare to every read the table misses, so
+/// every translation that reads through the table changes. The runtime lists it among the
+/// translator's switches (`trcache::TRANSLATOR_ENV`): the launch that sets it translates anew.
+pub fn null_reads_traced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    NULL_TRACE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_TRACE_PT_NULL").ok().as_deref() == Some("1")))
+}
 
 /// A program's tag in `PT_NULL_READ`: its instructions' words hashed (`analysis::StableHasher`),
 /// low 32 bits. The runtime takes the same of the program it names in its log.
@@ -10312,12 +10328,21 @@ pub(crate) mod tests {
             false
         };
         let tag = code_tag(&code);
-        let a = translate(&code, &plan, &spec).unwrap();
+        let traced = |on: bool, spec: &Spec| {
+            NULL_TRACE_TEST.with(|c| c.set(Some(on)));
+            let o = translate(&code, &plan, spec).unwrap();
+            NULL_TRACE_TEST.with(|c| c.set(None));
+            o
+        };
+        let a = traced(true, &spec);
         spirv_val(&a.spirv).unwrap();
         assert!(count(&a.spirv, 230) > 0, "OpAtomicCompareExchange claims the record");
         assert!(has32(&a.spirv, tag), "the program's tag is stored");
+        let off = traced(false, &spec);
+        assert_eq!(count(&off.spirv, 230), 0, "off by default: no record");
+        assert!(!has32(&off.spirv, tag));
         spec.pt_linear = true;
-        let b = translate(&code, &plan, &spec).unwrap();
+        let b = traced(true, &spec);
         assert_eq!(count(&b.spirv, 230), 0);
     }
 
