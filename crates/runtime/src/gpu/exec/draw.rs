@@ -31,6 +31,23 @@ thread_local! {
     static BOUND_META: std::cell::RefCell<std::collections::HashMap<u64, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// The report for a colour target bound in slots `first` and `second`: both slots' channel
+/// masks (CB_TARGET_MASK & CB_SHADER_MASK) and export formats (SPI_SHADER_COL_FORMAT), and
+/// whether the second slot writes channels the first does not (those are lost here).
+fn two_slots_note(base: u64, first: u32, second: u32, target_mask: u32, col_format: u32, ps: u64) -> String {
+    let m = |i: u32| (target_mask >> (4 * i)) & 0xF;
+    let f = |i: u32| (col_format >> (4 * i)) & 0xF;
+    let lost = m(second) & !m(first);
+    format!(
+        "color target {base:#x} bound to two MRT slots (second ignored): slot {first} channels {:#x} format {}, slot {second} channels {:#x} format {}; {}; ps {ps:#x}",
+        m(first),
+        f(first),
+        m(second),
+        f(second),
+        if lost == 0 { "no channel only the second writes".to_string() } else { format!("channels {lost:#x} only the second writes are LOST") }
+    )
+}
+
 /// Draws without visible effect here (metadata passes, all writes disabled).
 pub static DRAW_NOOP: AtomicU64 = AtomicU64::new(0);
 pub static DRAW_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -4151,8 +4168,11 @@ impl Exec {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
                         let t = images::target(&s)?;
-                        if colors.iter().flatten().any(|c| c.view == t.view) {
-                            self.report(format!("color target {:#x} bound to two MRT slots (second ignored)", s.base));
+                        if let Some(j) = colors.iter().position(|c| c.as_ref().is_some_and(|c| c.view == t.view)) {
+                            // (Only the first slot's channels are written. A loss when the two
+                            // slots write different channels of it or different values: the
+                            // line says which, by both slots' channel masks and formats.)
+                            self.report(two_slots_note(s.base, j as u32, i, target_mask, col_format, ps.as_ref().map_or(0, |p| p.addr)));
                             continue;
                         }
                         // Diagnosis (`DS_CB_DRAWS=<hex base>`): each program pair drawing to
@@ -6454,5 +6474,19 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod two_slot_tests {
+    #[test]
+    fn the_note_names_channels_only_the_second_slot_writes() {
+        // Slot 0 writes RG (0x3), slot 1 writes BA (0xC) of the same target.
+        let n = super::two_slots_note(0x5000, 0, 1, 0xC3, 0x44, 0x80);
+        assert!(n.contains("slot 0 channels 0x3 format 4, slot 1 channels 0xc format 4"), "{n}");
+        assert!(n.contains("channels 0xc only the second writes are LOST"), "{n}");
+        // Both write all four: nothing only the second writes.
+        let n = super::two_slots_note(0x5000, 0, 2, 0xF0F, 0x404, 0x80);
+        assert!(n.contains("no channel only the second writes"), "{n}");
     }
 }
