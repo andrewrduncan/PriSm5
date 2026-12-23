@@ -760,6 +760,7 @@ pub fn enabled() -> bool {
         match crate::gpu::hal::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
+                super::mirror_probe::report();
                 super::reconv::check();
                 super::reconv::nan_check();
                 super::resident::init();

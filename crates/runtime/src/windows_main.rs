@@ -789,6 +789,11 @@ fn main() {
             gpu::upscale::probe_streamline(std::path::Path::new(&args.next().unwrap_or_default()));
         }
     }
+    // `--probe-mirror`: a start's separate check that front end 2's mirror can be made
+    // (`gpu::mirror_probe`, issue #7), before anything else as above.
+    if std::env::args().nth(1).as_deref() == Some("--probe-mirror") {
+        gpu::mirror_probe::run_child();
+    }
     // Per-monitor DPI awareness for the whole process, before any window, monitor or surface is
     // asked about (a player's report, 2026-11-23: at 175% Windows scaling the picture covered the
     // top-left 2194x1234 of a 3840x2160 fullscreen. Only the window's thread was aware; the

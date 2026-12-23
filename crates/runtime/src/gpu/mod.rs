@@ -3115,6 +3115,7 @@ pub mod prio;
 pub mod precache;
 pub mod snapkeep;
 pub mod fe2;
+pub mod mirror_probe;
 pub mod zk;
 pub mod kco;
 pub mod fe2census;

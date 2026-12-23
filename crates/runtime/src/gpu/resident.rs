@@ -1750,19 +1750,31 @@ const _: () = assert!(MIRROR_BASE == rdna::translate::PT_BASE && MIRROR_END == r
 /// Front end 2 (`fe2`): the mirror and the written-bit map, made without
 /// turning residency on (none of its placements run). Ok: what was made.
 pub fn make_for_fe2() -> Result<String, String> {
+    make_for_fe2_noted(&|_| {})
+}
+
+/// `make_for_fe2` with a line before and after each call (`mirror_probe::run_child`).
+pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
     if MIRROR.get().is_none() {
+        note(&format!("mirror: making a sparse buffer of {} GiB", (MIRROR_END - MIRROR_BASE) >> 30));
         let m = make_mirror()?;
+        note("mirror: made");
         let _ = MIRROR.set(m);
     }
     let m = MIRROR.get().ok_or("no mirror")?;
     let at = MIRROR_END - m.page;
     let data: Vec<u8> = (0..m.page).map(|i| (i * 7 + 3) as u8).collect();
+    note("mirror: binding its last page, writing it");
     upload_now(at, &data)?;
+    note("mirror: reading it back");
     if readback_now(at, m.page)? != data {
         return Err("a page through the mirror and back differs".into());
     }
+    note("mirror: read back");
     if MARKS.get().is_none() {
+        note(&format!("written-bit maps: making them ({} MiB each)", MARK_BYTES >> 20));
         make_marks()?;
+        note("written-bit maps: made");
     }
     Ok(format!("mirror of {} GiB (sparse pages of {} KiB), written-bit map of {} MiB", (MIRROR_END - MIRROR_BASE) >> 30, m.page >> 10, MARK_BYTES >> 20))
 }
@@ -2383,6 +2395,12 @@ fn make_mirror() -> Result<Mirror, String> {
         return Err("sparse buffers not enabled".into());
     }
     let size = MIRROR_END - MIRROR_BASE;
+    // (The device's own limit for all its sparse resources together, asked before the call: the
+    // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
+    let together = size + MARK_BYTES * (1 + c.compute.is_some() as u64);
+    if c.limits.sparse_address_space_size < together {
+        return Err(format!("the device's sparse address space of {} GiB is smaller than the mirror and its written-bit maps ({} GiB)", c.limits.sparse_address_space_size >> 30, together.div_ceil(1 << 30)));
+    }
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC
         | vk::BufferUsageFlags::TRANSFER_DST

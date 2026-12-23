@@ -1274,7 +1274,9 @@ pub fn wanted() -> bool {
     *W.get_or_init(|| match std::env::var("DS_FE2").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => cfg!(not(target_os = "macos")),
+        // (Where a separate process of ours made the mirror first, on AMD's Windows driver:
+        // `mirror_probe`, issue #7.)
+        _ => cfg!(not(target_os = "macos")) && super::mirror_probe::allows(),
     })
 }
 
