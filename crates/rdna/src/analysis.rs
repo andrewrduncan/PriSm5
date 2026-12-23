@@ -1785,8 +1785,27 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     queued[0] = true;
     let mut scratch = Plan { joined, ..Plan::default() };
     let joins = thorough.then(|| Joins::new(&succ));
+    // Blocks whose predecessors have left something new since their entry was made: it is made again
+    // when the block's turn comes, once for all of them. (Made at each predecessor it took the square
+    // of their number: every return of a linked callee may go to every return point, and Spider-Man
+    // 2's ray programs, with their hit programs linked in, 41,000 instructions, took 10 s.)
+    let mut stale = vec![false; starts.len()];
+    // Blocks to go through again whether or not their entry changed.
+    let mut again = vec![false; starts.len()];
     while let Some(b) = work.pop_front() {
         queued[b] = false;
+        let forced = std::mem::take(&mut again[b]);
+        if std::mem::take(&mut stale[b]) {
+            let mut states = preds[b].iter().filter_map(|&p| left[p].as_ref()).chain((b == 0).then_some(&init));
+            let mut now = states.next().unwrap().clone();
+            for o in states {
+                now.merge(o);
+            }
+            if entry[b].as_ref() == Some(&now) && !forced {
+                continue;
+            }
+            entry[b] = Some(now);
+        }
         let mut st = entry[b].clone().unwrap();
         let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
         // (Only a run that follows reads the notes, `list_word`.)
@@ -1799,13 +1818,17 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
-                if entry[x].is_some() && x != b && !queued[x] {
-                    queued[x] = true;
-                    work.push_back(x);
+                if entry[x].is_some() && x != b {
+                    again[x] = true;
+                    if !queued[x] {
+                        queued[x] = true;
+                        work.push_back(x);
+                    }
                 }
             }
         }
         visits[b] += 1;
+        let same = left[b].as_ref() == Some(&st);
         left[b] = Some(st);
         for &sb in &succ[b] {
             // A join waits for both sides, then selects between their values by the branch's
@@ -1838,15 +1861,9 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                     changed
                 }
                 (Some(old), None) if visits[sb] >= REVISITS => old.merge(left[b].as_ref().unwrap()),
-                (old, None) => {
-                    let mut states = preds[sb].iter().filter_map(|&p| left[p].as_ref()).chain((sb == 0).then_some(&init));
-                    let mut now = states.next().unwrap().clone();
-                    for o in states {
-                        now.merge(o);
-                    }
-                    let changed = old.as_ref() != Some(&now);
-                    *old = Some(now);
-                    changed
+                (_, None) => {
+                    stale[sb] |= !same;
+                    !same
                 }
             };
             if changed && !queued[sb] {
