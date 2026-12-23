@@ -6893,6 +6893,30 @@ pub(crate) mod replay_completion {
     }
 }
 
+/// Whether a batch can share a submission with others.
+fn plain(s: &SubmitSpec) -> bool {
+    s.xpre.is_none() && !s.on_c && s.cpu_wait == 0
+}
+
+/// Whether a batch can go behind another in one submission. Not one whose prologue reads what
+/// earlier batches write (`SubmitSpec::pre_reads`): a fused group's prologues all run first
+/// (`seamless_replay`), and its first barrier may be cut there. `clamp_place` relies on it.
+fn joins_group(s: &SubmitSpec) -> bool {
+    plain(s) && !s.pre_reads
+}
+
+#[test]
+fn a_batch_whose_prologue_reads_is_not_fused_behind_another() {
+    let spec = |pre_reads| SubmitSpec {
+        xpre: None, pre: None, cmd: hal::CmdBuffer::default(), lists: None, wait: 0, on_c: false, pre_on_c: false,
+        pre_reads, awaited: false, xwait: 0, cpu_wait: 0, name: String::new(),
+    };
+    assert!(joins_group(&spec(false)));
+    assert!(!joins_group(&spec(true)));
+    // (It can begin a group.)
+    assert!(plain(&spec(true)));
+}
+
 /// Submits batches in sequence order: consecutive ones on the main queue
 /// without a copy-queue part go to Vulkan in one call (`tune
 /// submit_coalesce`: at most that many; the GPU then starts each right
@@ -6909,7 +6933,6 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
         }
     };
-    let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
     // (A group signals once, after its last batch: a thread waiting for an earlier one went on
     // only when the others had run too, 1.5 to 2.7 ms later at Galactic Racer's command lists.)
     let ends_group = |(seq, s): &(u64, SubmitSpec)| {
@@ -6925,7 +6948,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j].1.pre_reads && !ends_group(&specs[j - 1]) {
+            while j < specs.len() && j - i < max && joins_group(&specs[j].1) && !ends_group(&specs[j - 1]) {
                 j += 1;
             }
         }
@@ -9391,7 +9414,11 @@ pub(crate) struct ClampSeen {
 /// for 17.)
 pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
     let since_barrier = s.since_barrier || s.blind_since_barrier;
-    if s.early && s.prologue_ok && !s.blind && !s.listed && !since_barrier {
+    // (Not asked for the prologue: what ran before the batch's first barrier was submitted before
+    // it, and `end_pre` records a full barrier before the clamps. A batch with any is never fused
+    // behind another, `joins_group`, so that barrier is not cut and no earlier batch's commands
+    // come after its prologue.)
+    if s.early && s.prologue_ok && !s.blind && !s.listed && !s.since_barrier {
         ClampPlace::Prologue
     } else if !s.early || since_barrier {
         ClampPlace::AfterBarrier
@@ -9416,8 +9443,6 @@ pub(crate) struct Unseen {
 
 /// The kinds of unseen work (`Unseen::why`).
 pub(crate) mod unseen {
-    /// The batch's first barrier may be cut at a seam: no work of the batch itself.
-    pub const SEAM: u8 = 1;
     pub const DRAW: u8 = 2;
     pub const IMAGE_STORE: u8 = 4;
     /// A program that computes the addresses it writes or reads.
@@ -9430,7 +9455,8 @@ pub(crate) mod unseen {
     pub const LINEAR: u8 = 64;
     /// Commands appended to an open run.
     pub const APPENDED: u8 = 128;
-    pub const NAMES: [&str; 8] = ["seam at the batch's start", "draw", "image store", "computed address", "resolved on the card", "shadow copy", "linear image", "appended commands"];
+    /// By bit, from bit 1.
+    pub const NAMES: [&str; 7] = ["draw", "image store", "computed address", "resolved on the card", "shadow copy", "linear image", "appended commands"];
 }
 
 /// Clamps kept out of the prologue by unseen work alone, by the kinds the batch had until then.
@@ -9450,14 +9476,14 @@ fn clamp_why_lines() -> String {
     use unseen::*;
     let by: [u64; 256] = std::array::from_fn(|k| CLAMP_WHY[k].load(Ordering::Relaxed));
     let e: [u64; 3] = std::array::from_fn(|k| CLAMP_ELSE[k].load(Ordering::Relaxed));
-    let has: Vec<String> = (0..8).map(|b| format!("{} {} ({} alone)", NAMES[b], by.iter().enumerate().filter(|(k, _)| k >> b & 1 != 0).map(|(_, n)| n).sum::<u64>(), by[1 << b])).collect();
+    let has: Vec<String> = (1..8).map(|b| format!("{} {} ({} alone)", NAMES[b - 1], by.iter().enumerate().filter(|(k, _)| k >> b & 1 != 0).map(|(_, n)| n).sum::<u64>(), by[1 << b])).collect();
     let mut top: Vec<(u64, usize)> = by.iter().copied().enumerate().map(|(k, n)| (n, k)).filter(|x| x.0 != 0).collect();
     top.sort_unstable_by(|a, b| b.cmp(a));
     let top: Vec<String> = top.iter().take(6).map(|(n, k)| format!("{k:#04x} {n}")).collect();
     format!(
-        "    clamps kept out of the prologue: {} by unseen work alone; not allowed there {}, arguments written in the batch {}, since the last barrier {}\n    ... by the unseen work their batch had: {}; none named {}; most met together: {}\n    ... into the prologue if these did not count: the seam {}, draws {}, image stores {}, draws and image stores {}, all three {}\n",
+        "    clamps kept out of the prologue: {} by unseen work alone; not allowed there {}, arguments written in the batch {}, since the last barrier {}\n    ... by the unseen work their batch had: {}; none named {}; most met together: {}\n    ... into the prologue if these did not count: draws {}, image stores {}, both {}\n",
         by.iter().sum::<u64>(), e[0], e[1], e[2], has.join(", "), by[0], top.join(", "),
-        clamps_freed(&by, SEAM), clamps_freed(&by, DRAW), clamps_freed(&by, IMAGE_STORE), clamps_freed(&by, DRAW | IMAGE_STORE), clamps_freed(&by, SEAM | DRAW | IMAGE_STORE),
+        clamps_freed(&by, DRAW), clamps_freed(&by, IMAGE_STORE), clamps_freed(&by, DRAW | IMAGE_STORE),
     )
 }
 
@@ -9484,6 +9510,12 @@ impl Unseen {
     /// Such work was recorded: after every barrier that comes before it.
     fn recorded(&mut self, why: u8) {
         *self = Unseen { in_batch: true, since_barrier: true, why: self.why | why };
+    }
+
+    /// The barrier just recorded may be cut at a seam, where another batch's commands come right
+    /// before it: they are not ordered. The batch itself has written nothing by it.
+    fn barrier_may_be_cut(&mut self) {
+        self.since_barrier = true;
     }
 
     /// A full barrier was recorded.
@@ -9560,27 +9592,40 @@ mod unseen_tests {
         assert_eq!(place(u), ClampPlace::AfterBarrier);
     }
 
-    /// Every start waits for a barrier of its own: a new recorder (a worker's first chunk, a
-    /// held stretch's), and the next batch of one whose last ended ordered, or not.
+    /// Where a clamp goes that may not go into the prologue (a held stretch, a compute batch).
+    fn place_among(u: Unseen) -> ClampPlace {
+        clamp_place(ClampSeen { early: true, prologue_ok: false, blind: u.in_batch, blind_since_barrier: u.since_barrier, ..Default::default() })
+    }
+
+    /// Every start waits for a barrier of its own among the commands: a new recorder (a worker's
+    /// first chunk, a held stretch's), and the next batch of one whose last ended ordered, or not.
+    /// The prologue is open to it: the batch has written nothing.
     #[test]
     fn a_start_is_not_a_barrier() {
-        assert_eq!(place(Unseen::default()), ClampPlace::AfterBarrier);
+        assert_eq!(place_among(Unseen::default()), ClampPlace::AfterBarrier);
+        assert_eq!(place(Unseen::default()), ClampPlace::Prologue);
         let (ordered, mut open) = (begun(), begun());
         open.recorded(unseen::DRAW);
         for mut last in [ordered, open] {
             last.batch_begins();
-            assert_eq!(place(last), ClampPlace::AfterBarrier);
+            assert_eq!(place_among(last), ClampPlace::AfterBarrier);
             last.barrier();
+            assert_eq!(place_among(last), ClampPlace::InPlace);
             assert_eq!(place(last), ClampPlace::Prologue);
         }
     }
 
-    /// A batch whose first barrier may be cut at a seam (marked right after it).
+    /// A batch whose first barrier may be cut at a seam: the prologue stays open until the batch's
+    /// own first unseen work; a clamp among the commands takes a barrier of its own.
     #[test]
     fn a_first_barrier_that_may_be_cut() {
         let mut u = begun();
+        u.barrier_may_be_cut();
+        assert_eq!(place(u), ClampPlace::Prologue);
+        assert_eq!(place_among(u), ClampPlace::AfterBarrier);
         u.recorded(unseen::DRAW);
-        assert_eq!(place(u), ClampPlace::AfterBarrier);
+        u.barrier();
+        assert_eq!(place(u), ClampPlace::InPlace);
     }
 
     /// The clamp's own barriers order what came before it: the next one of a stretch needs none.
@@ -18650,7 +18695,7 @@ impl Exec {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
                 // (The barrier may be cut at a seam: what ran before it is not in the lists.)
                 self.since_unknown = true;
-                self.unseen.recorded(unseen::SEAM);
+                self.unseen.barrier_may_be_cut();
             }
         }
         self.barrier_wanted = false;
