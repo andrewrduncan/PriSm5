@@ -473,7 +473,13 @@ fn htile_bytes(width: u32, height: u32) -> u64 {
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
 /// that were neither drawn over nor written since: they still hold the title's clear code.
 #[derive(Default)]
-struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>);
+struct ClearedHtile {
+    blocks: super::fx::Map<ImageKey, Vec<(u64, u64)>>,
+    /// How far the title's last fill at each start address reached: a mark goes no further than
+    /// the clear did, as what lies past it may be other data (a surface's metadata need not take
+    /// the whole of `htile_bytes`).
+    filled: super::fx::Map<u64, u64>,
+}
 
 /// Whether any block waits to be marked (`ClearedHtile`): a draw asks this without the lock.
 static HTILE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -483,8 +489,26 @@ pub fn htile_waits() -> bool {
 }
 
 impl ClearedHtile {
+    /// The title filled [base, base + len), HTILE of a known depth image within it.
+    fn filled(&mut self, base: u64, len: u64) {
+        let end = base.saturating_add(len);
+        // (What an older fill put there is gone, and how far it reached with it.)
+        self.filled.retain(|&b, &mut e| b >= end || e <= base);
+        self.filled.insert(base, end);
+    }
+
+    /// The bytes of [base, base + len) the title's fills covered from `base` on; 0: none did.
+    fn covered(&self, base: u64, len: u64) -> u64 {
+        let end = self.filled.iter().filter(|&(&b, &e)| b <= base && base < e).map(|(_, &e)| e).max();
+        end.map_or(0, |e| (e - base).min(len))
+    }
+
     fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
-        let blocks = self.0.entry(key).or_default();
+        let len = self.covered(base, len);
+        if len == 0 {
+            return;
+        }
+        let blocks = self.blocks.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
     }
@@ -492,14 +516,14 @@ impl ClearedHtile {
     /// Other data in [base, base + len): a block that begins there holds what the title put there.
     fn written_over(&mut self, base: u64, len: u64) {
         let end = base.saturating_add(len);
-        self.0.retain(|_, blocks| {
+        self.blocks.retain(|_, blocks| {
             blocks.retain(|b| !(b.0 >= base && b.0 < end));
             !blocks.is_empty()
         });
     }
 
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        self.0.remove(key).unwrap_or_default()
+        self.blocks.remove(key).unwrap_or_default()
     }
 }
 
@@ -510,6 +534,19 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert_eq!(htile_clears(HTILE_EXPANDED, false), (false, false));
     assert_eq!(htile_clears(HTILE_EXPANDED, true), (false, false));
     let mut c = ClearedHtile::default();
+    // No fill of the title's known there: nothing is marked.
+    c.applied(key(1), 0x1000, 0x100);
+    assert!(c.take(&key(1)).is_empty());
+    // One fill over several blocks; a mark ends where the fill did (0x3080).
+    c.filled(0x1000, 0x2080);
+    c.applied(key(3), 0x3000, 0x100);
+    assert_eq!(c.take(&key(3)), [(0x3000, 0x80)]);
+    // A shorter fill later: its own end counts, not the older one's.
+    c.filled(0x3000, 0x40);
+    c.applied(key(3), 0x3000, 0x100);
+    assert_eq!(c.take(&key(3)), [(0x3000, 0x40)]);
+    c.filled(0x1000, 0x1000);
+    c.filled(0x3000, 0x100);
     // Applied twice (a frame each): one mark at the next draw, none at the one after.
     c.applied(key(1), 0x1000, 0x100);
     c.applied(key(1), 0x1000, 0x100);
@@ -518,9 +555,9 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert!(c.take(&key(1)).is_empty());
     // The title's own write comes first: nothing of ours over it.
     c.written_over(0x2000, 0x1000);
-    assert_eq!(c.0.len(), 1);
+    assert_eq!(c.blocks.len(), 1);
     c.written_over(0x2000, 0x1001);
-    assert!(c.0.is_empty());
+    assert!(c.blocks.is_empty());
 }
 
 /// The layers of a layered surface (metadata at `meta`, `per` bytes a layer, `layers`) whose
@@ -13433,6 +13470,9 @@ impl Images {
             }
             self.native_dcc_unknown.remove(&meta);
             merge_clear(&mut self.pending_clears, key, meta, Some(v), layers);
+            if is_depth(key.format) {
+                self.htile_cleared.filled(base, len);
+            }
             // Published for the draws' check without the lock (`pending_hit`). A fill's entry
             // with no write noted before it in the same `with` (`fill_note_mode` 1 and 2) was
             // missing from the published set: draws passed the image by, and the next parallel
@@ -13534,13 +13574,13 @@ impl Images {
             _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
         };
         self.htile_cleared.applied(key, meta, len);
-        HTILE_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+        HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
     pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
         let blocks = self.htile_cleared.take(key);
-        HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        HTILE_WAITS.store(!self.htile_cleared.blocks.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
     }
 
@@ -13552,7 +13592,7 @@ impl Images {
     /// EA intro movie, drawn there, never shown). (macOS by default; `DS_CMASK_REARM=1` elsewhere,
     /// `=0` off.)
     fn cmask_written_over(&mut self, base: u64, len: u64) {
-        if !self.htile_cleared.0.is_empty() {
+        if !self.htile_cleared.blocks.is_empty() {
             self.htile_cleared.written_over(base, len);
         }
         if self.cmask_expanded.is_empty() || !cmask_rearm() {
