@@ -2767,7 +2767,11 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         hal::PushRange { stages: hal::ShaderStages::MESH, offset: rdna::translate::mesh::NGG_PUSH_OFFSET, size: rdna::translate::mesh::NGG_PUSH_BYTES },
         hal::PushRange { stages: hal::ShaderStages::FRAGMENT, offset: 0, size: 8 },
     ];
-    let push_constants: &[hal::PushRange] = if mesh {
+    // (With pushed bases one range of all the layout's stages, `super::bases_range`.)
+    let with_bases = super::bases_range(if mesh { hal::ShaderStages::MESH | hal::ShaderStages::FRAGMENT } else { hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT });
+    let push_constants: &[hal::PushRange] = if let Some(r) = &with_bases {
+        r
+    } else if mesh {
         if ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) { &mesh_pc } else { &mesh_pc[..1] }
     } else if vs.0.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) {
         &pc
@@ -3118,7 +3122,7 @@ impl Exec {
             hal::Cmd::raw(cmd).blit_image(tile_tex.image, hal::Layout::General, timg, hal::Layout::TransferDst, &[region], hal::Filter::Nearest);
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
-            super::push_sgpr_bases(cmd, layout, false, bounds);
+            super::push_sgpr_bases(cmd, layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, bounds);
             let att = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
             hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: o.0, height: o.1 } });
             // (The title's viewport and scissor scaled to ours: its viewport is flipped, a negative
@@ -3198,7 +3202,7 @@ impl Exec {
         }
         {
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
-            super::push_sgpr_bases(cmd, layout, false, bounds);
+            super::push_sgpr_bases(cmd, layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, bounds);
             let att = [Some(hal::ColorAttachment { view: tg.hudless_view, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
             hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height } });
             hal::Cmd::raw(cmd).set_viewport(vp);
@@ -4858,7 +4862,7 @@ impl Exec {
                 dc.pipeline = pipeline;
             }
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
-            super::push_sgpr_bases(cmd, layout, false, &bounds);
+            super::push_sgpr_bases(cmd, layout, if vs.tr.spec.ngg_mesh { hal::ShaderStages::MESH | hal::ShaderStages::FRAGMENT } else { hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT }, &bounds);
             if delta.is_none() || ended {
                 let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
@@ -5121,7 +5125,9 @@ impl Exec {
                     None => [base_vertex as u32, a.count, a.first_instance, group | mode],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
+                // (With pushed bases the layout's one range has the pixel stage too: a push names it.)
+                let stages = if super::pushed_bases().is_some() { hal::ShaderStages::MESH | hal::ShaderStages::FRAGMENT } else { hal::ShaderStages::MESH };
+                hal::Cmd::raw(cmd).push_constants(layout, stages, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {
                     Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
                     None => hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1),
@@ -5628,7 +5634,7 @@ impl Exec {
             table.add(1).write((at[1] / 4) as u32);
             count.write(1);
             let t = (table_off / 4) as u32;
-            hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, 0, &t.to_le_bytes());
+            super::push_translated(cmd, layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, &t.to_le_bytes());
             match index {
                 Some((b, o, size)) => {
                     let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };

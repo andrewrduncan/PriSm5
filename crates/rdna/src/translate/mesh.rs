@@ -604,11 +604,25 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let mut vars: Vec<Var> = Vec::new();
     let mut local_index = None;
     let mut group_id = None;
+    // (A translation's own push constants: only the block laid out for a mesh stage, its draw
+    // words first and the pushed bases after, `translate::push_block`; it becomes the draw's.)
+    let mut own_push = None;
     for v in m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable) {
         let id = v.result_id.unwrap();
         let sc = v.operands[0].unwrap_storage_class();
         if sc == StorageClass::PushConstant {
-            return Err("ngg mesh: the translation has push constants".into());
+            let ptr = v.result_type.unwrap();
+            let st = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).map(|p| p.operands[1].unwrap_id_ref());
+            let first = st.and_then(|st| {
+                m.annotations.iter().find(|a| {
+                    a.class.opcode == Op::MemberDecorate && a.operands[0].unwrap_id_ref() == st && a.operands[1] == Operand::LiteralBit32(0) && a.operands[2] == Operand::Decoration(Decoration::Offset)
+                })
+            });
+            if own_push.is_some() || first.map(|a| a.operands[3].clone()) != Some(Operand::LiteralBit32(NGG_PUSH_OFFSET)) {
+                return Err("ngg mesh: the translation has push constants".into());
+            }
+            own_push = Some(id);
+            continue;
         }
         let builtin = deco(&m, id, Decoration::BuiltIn).map(|b| b[0].clone());
         if sc == StorageClass::Input {
@@ -698,7 +712,7 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
             v
         }
     };
-    // The draw's push constants.
+    // The draw's push constants (the translation's block where it has one).
     let push_block = {
         let id = b.id();
         let s = b.type_struct_id(Some(id), [u32t, u32t, u32t, u32t]);
@@ -708,7 +722,10 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         }
         s
     };
-    let push = global(&mut b, push_block, StorageClass::PushConstant);
+    let push = match own_push {
+        Some(v) => v,
+        None => global(&mut b, push_block, StorageClass::PushConstant),
+    };
     // (Or where the GPU wrote them, `NGG_WORDS_AT`.)
     if !b.module_ref().capabilities.iter().any(|i| i.operands[0] == Operand::Capability(Capability::PhysicalStorageBufferAddresses)) {
         b.capability(Capability::PhysicalStorageBufferAddresses);
