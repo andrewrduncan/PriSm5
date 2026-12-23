@@ -2487,18 +2487,19 @@ fn a_missed_page_says_why_it_cannot_be_imported() {
 
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
 /// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
-/// the 64 KiB around it, within what the title has mapped.
-pub(super) fn import_missed(a: u64) -> Missed {
+/// the 2 MiB block around it, within what the title has mapped. Also the bytes imported.
+pub(super) fn import_missed(a: u64) -> (Missed, u64) {
+    const STEP: u64 = 2 << 20;
     if window_of(a).is_some() {
-        return Missed::Window;
+        return (Missed::Window, 0);
     }
-    let lo = a & !0xFFFF;
-    let Some((v, why)) = crate::mem::mapping_read().find(a).map(|v| ((v.start, v.end()), missed_unusable(v.kind, v.prot))) else { return Missed::Unmapped };
+    let Some(why) = crate::mem::mapping_read().find(a).map(|v| missed_unusable(v.kind, v.prot)) else { return (Missed::Unmapped, 0) };
     if let Some(why) = why {
-        return why;
+        return (why, 0);
     }
-    let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
-    if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
+    let lo = a & !(STEP - 1);
+    let Some((s, e, _)) = mapping_run(a, lo, lo + STEP) else { return (Missed::Unmapped, 0) };
+    if e > s && import_span(s, e - s).is_some() { (Missed::Imported, e - s) } else { (Missed::Failed, 0) }
 }
 
 /// Maps every import window into the guest page table (when it is made).

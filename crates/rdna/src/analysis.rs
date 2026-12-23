@@ -1393,6 +1393,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
         table_extents(&mut p);
+        address_windows(&mut p, code);
         p.number_chains();
         p
     };
@@ -1512,6 +1513,29 @@ fn constant_store(ins: &Inst, name: &str) -> Option<(u32, u32)> {
     };
     let at = soffset + ins.buf_offset();
     Some((at & !3, (at + bytes).next_multiple_of(4)))
+}
+
+/// Buffers a program only reads, at offsets it computes, through a V# it made of a plain address:
+/// NUM_RECORDS is the constant -1, so the V# says nothing about how far the data goes. NBA 2K27's
+/// vertex programs reach all their geometry through one such V# of 4 GiB at the start of its heaps,
+/// where nothing is mapped: bound as a range it was no memory at all, and players and stands were
+/// drawn from zeros. Such a V# is taken from the program's registers and read through the guest
+/// page table, where each page is there or not by itself (`Resource::runtime`). One read at
+/// constant offsets only (a draw's arguments) stays a range.
+fn address_windows(plan: &mut Plan, code: &[Inst]) {
+    let mut computed = vec![false; plan.resources.len()];
+    for i in code.iter().filter(|i| matches!(i.enc, crate::Enc::Mubuf | crate::Enc::Mtbuf) && (i.buf_offen() || i.buf_idxen())) {
+        if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
+            computed[r] = true;
+        }
+    }
+    for (r, _) in plan.resources.iter_mut().zip(computed).filter(|x| x.1) {
+        let window = r.kind == ResKind::Buffer && !r.written && !r.open && !r.picked && !r.runtime
+            && matches!(r.dwords.as_slice(), [base, _, Prov::Const(u32::MAX), _] if !matches!(base, Prov::Const(_)));
+        if window {
+            (r.dwords, r.runtime) = (vec![Prov::Const(0); 4], true);
+        }
+    }
 }
 
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
