@@ -29283,8 +29283,6 @@ pub fn pool_chain_line() -> String {
     )
 }
 
-/// Status line of the vertex-stage first-lane reads translated as the lane's own value
-/// (`rdna::translate::vs_first_lane_own`), empty without any.
 /// Status line of the buffers over a whole heap read through the guest page table
 /// (`rdna::translate::HEAP_WINDOWS`), empty without any.
 fn heap_window_line() -> String {
@@ -29295,6 +29293,8 @@ fn heap_window_line() -> String {
     format!("    buffers over a whole heap read through the guest page table: {b} in {p} programs translated\n")
 }
 
+/// Status line of the vertex-stage first-lane reads translated as the lane's own value
+/// (`rdna::translate::vs_first_lane_own`), empty without any.
 fn own_lane_line() -> String {
     let n = rdna::translate::VS_OWN_LANE_SITES.load(Ordering::Relaxed);
     if n == 0 {
