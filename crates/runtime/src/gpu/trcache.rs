@@ -6,8 +6,8 @@
 //! depends only on the program's code and analysis (the plan key holds its
 //! code hash and user-data layout), the spec (its hash; the program's
 //! address is not in it: `Spec::code_base`) and the translator's code
-//! (`rdna::SOURCE_HASH` names the store; stores of other hashes are removed
-//! at startup). Off while a switch the translator reads from the
+//! (`rdna::SOURCE_HASH` names the store; stores of other hashes stay beside
+//! it up to `OTHER_STORES_BYTES`). Off while a switch the translator reads from the
 //! environment is set (`TRANSLATOR_ENV`); `DS_TRCACHE=0`: off.
 //! `DS_TRCACHE_VERIFY=1`: each translation loaded is made again and compared
 //! (status line).
@@ -256,6 +256,56 @@ fn kept_with(kept: &mut Vec<Vec<String>>, last: Vec<String>) {
 }
 
 #[cfg(test)]
+mod store_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    /// Three translator versions in one home: each finds its store again while they fit beside
+    /// each other, and past that the longest unused goes, never the one in use.
+    #[test]
+    fn other_translators_stores_stay_within_their_budget() {
+        let base = std::env::temp_dir().join(format!("prism5-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = |name: &str| base.join(name);
+        // (A store's folder has the time of the files made in it: the times set are after all of those.)
+        let hour = SystemTime::now() + Duration::from_secs(3600);
+        let used = |name: &str, at: u64| {
+            let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store(name).join(USED_FILE)).unwrap();
+            file.set_modified(hour + Duration::from_secs(at)).unwrap();
+        };
+        let make = |name: &str, at: u64| {
+            std::fs::create_dir_all(store(name)).unwrap();
+            std::fs::write(store(name).join("1-2.tr"), [0; 1000]).unwrap();
+            used(name, at);
+        };
+        let left = || ["a", "b", "c"].map(|n| store(n).join("1-2.tr").exists());
+        (make("a", 100), make("b", 200), make("c", 300));
+        assert_eq!(prune_others(&base, &store("c"), 2000), (2, 0));
+        assert_eq!(left(), [true, true, true]);
+        // Back to the first one, the oldest of them: in use, it stays, and `b` is the longest unused.
+        assert_eq!(prune_others(&base, &store("a"), 1000), (1, 1));
+        assert_eq!(left(), [true, false, true]);
+        // It counts from its last use, not from when it was made.
+        (make("b", 200), used("a", 400));
+        assert_eq!(prune_others(&base, &store("c"), 1000), (1, 1));
+        assert_eq!(left(), [true, false, true]);
+        // No room at all: only the one in use.
+        assert_eq!(prune_others(&base, &store("c"), 0), (0, 1));
+        assert_eq!(left(), [false, false, true]);
+        // Nor one that another session has in use, until that ends.
+        (make("a", 100), make("b", 200));
+        let other = lock_store(&store("a")).unwrap();
+        assert!(last_used(&store("a")) < hour && last_used(&store("b")) > hour);
+        assert_eq!(prune_others(&base, &store("c"), 0), (1, 1));
+        assert_eq!(left(), [true, false, true]);
+        drop(other);
+        assert_eq!(prune_others(&base, &store("c"), 0), (0, 1));
+        assert_eq!(left(), [false, false, true]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod order_tests {
     use super::kept_with;
 
@@ -370,7 +420,7 @@ pub fn fresh() -> bool {
 }
 
 /// Where the store lives (set once at startup; none: translations are not
-/// kept). Removes the stores of other translator hashes in the background.
+/// kept). Prunes the stores of other translator hashes in the background (`prune_others`).
 fn store_dir(base: &std::path::Path) -> Result<PathBuf, String> {
     if std::env::var("DS_TRCACHE").ok().as_deref() == Some("0") {
         return Err("translation store: off (DS_TRCACHE=0)".into());
@@ -393,17 +443,10 @@ pub fn set_dir(base: PathBuf) {
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
+    mark_used(&dir);
     preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
-        let mut removed = 0;
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() && p != dir && std::fs::remove_dir_all(&p).is_ok() {
-                    removed += 1;
-                }
-            }
-        }
+        let (kept, removed) = prune_others(&base, &dir, OTHER_STORES_BYTES);
         let (mut n, mut bytes) = (0u64, 0u64);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -422,9 +465,79 @@ pub fn set_dir(base: PathBuf) {
                 }
             }
         }
-        crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
+        crate::info!("translation store {}: {n} translations, {} MiB (of other translator versions: {kept} stores kept, {removed} removed)", rdna::SOURCE_HASH, bytes >> 20);
         warm(&dir);
     });
+}
+
+/// Bytes the stores of other translator versions may take together, beside the one in use. A
+/// store is 300 to 500 MiB after one title: some versions stay, and a build tried in between,
+/// or one gone back to, finds its translations again.
+const OTHER_STORES_BYTES: u64 = 2 << 30;
+
+/// A store's file that every session using it gives the time of its start and holds locked
+/// (shared) until its end.
+const USED_FILE: &str = "used";
+/// This session's lock on its store.
+static IN_USE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Opens and locks a store's `USED_FILE`, with the time now.
+fn lock_store(store: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join(USED_FILE))?;
+    file.set_modified(std::time::SystemTime::now())?;
+    // (Waits: another session's `in_use` holds it for an instant.)
+    file.lock_shared()?;
+    Ok(file)
+}
+
+fn mark_used(store: &std::path::Path) {
+    match lock_store(store) {
+        Ok(file) => *IN_USE.lock() = Some(file),
+        Err(e) => crate::warn!("translation store {}: not marked as in use: {e}", store.display()),
+    }
+}
+
+/// Whether a session, of this process or another, has the store in use.
+fn in_use(store: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(store.join(USED_FILE)).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// When a store was last used: its `USED_FILE`, or a file made in it since (an offline fill, and
+/// stores from before that file).
+fn last_used(store: &std::path::Path) -> std::time::SystemTime {
+    let time = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+    time(store).max(time(&store.join(USED_FILE)))
+}
+
+/// Removes the stores under `base` of other translator versions than `own`'s, the longest unused
+/// first, until the rest take at most `budget` bytes. One that another session has in use stays
+/// whatever it takes. (kept, removed).
+fn prune_others(base: &std::path::Path, own: &std::path::Path, budget: u64) -> (usize, usize) {
+    // (A store is flat: its files are all there is.)
+    let size = |store: &std::path::Path| -> u64 {
+        std::fs::read_dir(store).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+    };
+    let mut others: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(base)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).map(|p| (last_used(&p), p)).collect())
+        .unwrap_or_default();
+    others.sort_by(|a, b| b.cmp(a));
+    let (mut kept, mut removed, mut bytes) = (0, 0, 0u64);
+    for (_, store) in others {
+        // (Past the first that doesn't fit, all are older: they go too.)
+        if bytes <= budget {
+            bytes += size(&store);
+            if bytes <= budget {
+                kept += 1;
+                continue;
+            }
+        }
+        if in_use(&store) {
+            kept += 1;
+        } else {
+            removed += std::fs::remove_dir_all(&store).is_ok() as usize;
+        }
+    }
+    (kept, removed)
 }
 
 /// An offline fill uses the ordinary store namespace without warming or pruning it.
@@ -432,6 +545,7 @@ pub fn set_dir(base: PathBuf) {
 pub(super) fn open_prebuild(base: PathBuf) -> Result<(), String> {
     let dir = store_dir(&base)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    mark_used(&dir);
     DIR.set(dir).map_err(|_| "translation store already initialized".into())
 }
 
