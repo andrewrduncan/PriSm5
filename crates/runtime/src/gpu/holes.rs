@@ -70,6 +70,13 @@ pub fn note(addr: u64, r: usize, paged: bool) {
     }
 }
 
+/// Whether the guest has memory mapped in [`run_end`, `end`), behind the end of the mapped run a
+/// binding from its base stops at (`mappings`: (start, end, usable) in address order; usable:
+/// not a reservation, accessible).
+pub fn mapped_behind(run_end: u64, end: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> bool {
+    mappings.into_iter().any(|(s, e, usable)| usable && s < end && e > run_end)
+}
+
 /// The bytes of [`base`, `base + size`) up to the end of the last usable mapping in it
 /// (`mappings` as in `mapped_behind`); 0 when none is.
 pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> u64 {
