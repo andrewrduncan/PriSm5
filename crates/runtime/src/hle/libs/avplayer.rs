@@ -819,8 +819,12 @@ impl Player {
         self.free(bufs, why);
     }
 
-    /// The next frame of stream `kind` due now, with its buffer: (buffer, time stamp µs).
-    fn frame(&self, kind: usize) -> Option<(u64, u64, mp4::Media, u64)> {
+    /// The next frame of stream `kind` due now, with its buffer: (buffer, time stamp µs, media,
+    /// a video's picture; without one the buffer stays black). `None` too while the decoder has
+    /// no new picture for it: a title takes frames until there are none, so an old picture handed
+    /// out as a new one, by a decoder slower than the video, kept it in that loop for good
+    /// (SAROS's render thread at its opening movie: 33 ms a picture, one due every 17).
+    fn frame(&self, kind: usize) -> Option<(u64, u64, mp4::Media, Option<Arc<Vec<u8>>>)> {
         let mut g = self.inner.lock().unwrap();
         // A jump while paused still shows the frame at the new position, once (players decode
         // it at once, so a paused video shows where it was moved to: Unity's VideoPlayer
@@ -852,11 +856,20 @@ impl Player {
         if seeked && g.state == State::Paused {
             next = k + 1;
         }
+        let picture = match g.dec.as_ref().filter(|_| kind == 0).map(|d| d.frame(k)) {
+            Some(decode::Got::Picture(f)) => Some(f),
+            Some(decode::Got::Later) => {
+                // (Still due, and still owed after a jump.)
+                g.seek_frame[kind] = seeked;
+                return None;
+            }
+            Some(decode::Got::Failed) | None => None,
+        };
         g.next[kind] = next;
         let turn = g.bufs.turn[kind];
         g.bufs.turn[kind] = (turn + 1) % n;
         let buf = if kind == 0 { g.bufs.video[turn] } else { g.bufs.audio[turn] };
-        Some((buf, s.stamp(k), media, k))
+        Some((buf, s.stamp(k), media, picture))
     }
 }
 
@@ -1083,11 +1096,9 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
         return false;
     }
     let Some(p) = player(h) else { return false };
-    let Some((buf, stamp, media, k)) = p.frame(0) else { return false };
+    let Some((buf, stamp, media, picture)) = p.frame(0) else { return false };
     let Some(v) = &media.video else { return false };
-    // (A frame not decoded in time: the newest earlier one, so the picture never steps back.)
-    let dec = p.inner.lock().unwrap().dec.clone();
-    if let Some(f) = dec.and_then(|d| d.frame(k, std::time::Duration::from_millis(25))) {
+    if let Some(f) = picture {
         let size = Player::layout(v).3 as usize;
         unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, size.min(f.len())) };
     }
@@ -1460,7 +1471,7 @@ pub mod decode {
     use super::{mp4, Data};
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Frames decoded ahead of the one the title last took.
     const AHEAD: usize = 8;
@@ -1475,9 +1486,46 @@ pub mod decode {
         /// Start again from the first frame (a jump back).
         restart: bool,
         stop: bool,
-        /// The newest frame handed out, shown again while a later one is late.
+        /// The newest frame handed out.
         last: Option<(u64, Arc<Vec<u8>>)>,
         failed: bool,
+    }
+
+    /// What the decoder has for a frame asked for.
+    pub enum Got {
+        /// The frame, or the newest one before it that was not handed out yet.
+        Picture(Arc<Vec<u8>>),
+        /// Nothing new so far.
+        Later,
+        /// Nothing any more: the decoder gave up.
+        Failed,
+    }
+
+    impl Q {
+        fn new() -> Q {
+            Q { ready: VecDeque::new(), pos: 0, want: 0, restart: false, stop: false, last: None, failed: false }
+        }
+
+        fn take(&mut self, k: u64) -> Got {
+            if k < self.last.as_ref().map_or(0, |l| l.0) || k + 1 < self.pos.saturating_sub(self.ready.len() as u64) && !self.ready.iter().any(|f| f.0 == k) {
+                // A jump back: from the first frame again.
+                self.restart = true;
+                self.ready.clear();
+                self.last = None;
+            }
+            self.want = k + 1;
+            let mut new = false;
+            while self.ready.front().is_some_and(|f| f.0 <= k) {
+                self.last = self.ready.pop_front();
+                new = true;
+            }
+            match &self.last {
+                // (Frame `k` itself again: asked for once more by a jump to where it is.)
+                Some((n, f)) if new || *n == k => Got::Picture(f.clone()),
+                _ if self.failed || self.stop => Got::Failed,
+                _ => Got::Later,
+            }
+        }
     }
 
     /// One playing video's decoder thread; stops when dropped.
@@ -1485,13 +1533,13 @@ pub mod decode {
         q: Arc<(Mutex<Q>, Condvar)>,
     }
 
-    /// [frames decoded, ns decoding, frames late to the title, frames handed out]
+    /// [frames decoded, ns decoding, times a due frame was not decoded yet, frames handed out]
     pub static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
     impl Stream {
         /// Decodes `avc` from `data` into NV12 frames of `pitch` x `height` (aligned) luma rows.
         pub fn start(name: String, data: Data, avc: Arc<mp4::Avc>, width: u32, pitch: u32, height: u32) -> Stream {
-            let q = Arc::new((Mutex::new(Q { ready: VecDeque::new(), pos: 0, want: 0, restart: false, stop: false, last: None, failed: false }), Condvar::new()));
+            let q = Arc::new((Mutex::new(Q::new()), Condvar::new()));
             let q2 = q.clone();
             let _ = std::thread::Builder::new().name("avplayer-decode".into()).spawn(move || {
                 if let Err(e) = run(&q2, &data, &avc, width, pitch, height) {
@@ -1503,38 +1551,18 @@ pub mod decode {
             Stream { q }
         }
 
-        /// Frame `k`'s pixels: waits up to `wait` for it; then the newest earlier frame (None:
-        /// none yet, or the decoder failed).
-        pub fn frame(&self, k: u64, wait: Duration) -> Option<Arc<Vec<u8>>> {
+        /// Frame `k`'s pixels, or the newest earlier ones not handed out yet; never waits.
+        pub fn frame(&self, k: u64) -> Got {
             use std::sync::atomic::Ordering::Relaxed;
             let (m, cv) = &*self.q;
-            let mut g = m.lock().unwrap();
-            if k < g.last.as_ref().map_or(0, |l| l.0) || k + 1 < g.pos.saturating_sub(g.ready.len() as u64) && !g.ready.iter().any(|f| f.0 == k) {
-                // A jump back: from the first frame again.
-                g.restart = true;
-                g.ready.clear();
-                g.last = None;
-            }
-            g.want = k + 1;
+            let got = m.lock().unwrap().take(k);
             cv.notify_all();
-            let deadline = Instant::now() + wait;
-            loop {
-                while g.ready.front().is_some_and(|f| f.0 <= k) {
-                    g.last = g.ready.pop_front();
-                }
-                if g.last.as_ref().is_some_and(|l| l.0 == k) || g.failed || g.stop {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    STATS[2].fetch_add(1, Relaxed);
-                    break;
-                }
-                g = cv.wait_timeout(g, deadline - now).unwrap().0;
-            }
-            cv.notify_all();
-            STATS[3].fetch_add(1, Relaxed);
-            g.last.as_ref().map(|l| l.1.clone())
+            match got {
+                Got::Picture(_) => STATS[3].fetch_add(1, Relaxed),
+                Got::Later => STATS[2].fetch_add(1, Relaxed),
+                Got::Failed => 0,
+            };
+            got
         }
     }
 
@@ -1544,7 +1572,7 @@ pub mod decode {
             self.q.0.lock().unwrap().stop = true;
             self.q.1.notify_all();
             let [n, ns, late, out] = [0, 1, 2, 3].map(|i| STATS[i].load(Relaxed));
-            crate::info!("avplayer: decoding stopped; so far {n} frames decoded, {:.1} ms each, {out} handed out, {late} of them late (an earlier frame shown)", ns as f64 / 1e6 / n.max(1) as f64);
+            crate::info!("avplayer: decoding stopped; so far {n} frames decoded, {:.1} ms each, {out} handed out, {late} times asked for one not decoded yet", ns as f64 / 1e6 / n.max(1) as f64);
         }
     }
 
@@ -1648,6 +1676,37 @@ pub mod decode {
             }
         });
         out
+    }
+
+    /// A decoder slower than the video: a picture is handed out once, then there is nothing new
+    /// until the next one is decoded, however late it is.
+    #[test]
+    fn a_picture_is_handed_out_once() {
+        let mut q = Q::new();
+        let add = |q: &mut Q, n: u64| {
+            q.ready.push_back((n, Arc::new(vec![n as u8])));
+            q.pos = n + 1;
+        };
+        let got = |q: &mut Q, k: u64| match q.take(k) {
+            Got::Picture(f) => f[0] as i32,
+            Got::Later => -1,
+            Got::Failed => -2,
+        };
+        assert_eq!(got(&mut q, 0), -1);
+        add(&mut q, 0);
+        assert_eq!((got(&mut q, 2), got(&mut q, 3), got(&mut q, 4)), (0, -1, -1));
+        // Late pictures: the newest one, the ones before it left out.
+        add(&mut q, 1);
+        add(&mut q, 2);
+        assert_eq!((got(&mut q, 6), got(&mut q, 7)), (2, -1));
+        // In time: the one asked for; the later one stays for its turn.
+        add(&mut q, 7);
+        add(&mut q, 8);
+        assert_eq!((got(&mut q, 7), got(&mut q, 7), got(&mut q, 8)), (7, 7, 8));
+        // A jump back starts the decoder again and hands out nothing meanwhile.
+        assert_eq!((got(&mut q, 1), q.restart), (-1, true));
+        q.failed = true;
+        assert_eq!(got(&mut q, 2), -2);
     }
 
     fn run(q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
@@ -1879,7 +1938,14 @@ mod tests {
         let n = avc.samples.len() as u64;
         let mut got = 0;
         for k in 0..n {
-            if let Some(f) = s.frame(k, std::time::Duration::from_secs(5)) {
+            let f = loop {
+                match s.frame(k) {
+                    super::decode::Got::Picture(f) => break Some(f),
+                    super::decode::Got::Failed => break None,
+                    super::decode::Got::Later => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            };
+            if let Some(f) = f {
                 got += 1;
                 if k == 60.min(n - 1) {
                     if let Ok(out) = std::env::var("DS_TEST_MP4_SHOT") {
