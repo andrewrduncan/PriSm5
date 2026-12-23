@@ -713,6 +713,8 @@ pub struct Reader<'a> {
     /// What the records of this preparation's tables were read from so far (`PickGroup`; None: not
     /// asked for, or a table's answer is not to be kept).
     walked: Option<(Vec<(u64, u64)>, Vec<u32>)>,
+    /// `read_laps_on`, asked once a reader.
+    laps: bool,
 }
 
 thread_local! {
@@ -755,6 +757,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            laps: read_laps_on(),
         }
     }
 
@@ -773,6 +776,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            laps: read_laps_on(),
         }
     }
 
@@ -822,6 +826,24 @@ impl<'a> Reader<'a> {
     /// as `readable_full`, which looks in the spans first).
     #[inline(always)]
     fn readable(&mut self, addr: u64, n: u64) -> bool {
+        if self.laps {
+            return self.readable_timed(addr, n);
+        }
+        self.readable_untimed(addr, n)
+    }
+
+    #[inline(never)]
+    fn readable_timed(&mut self, addr: u64, n: u64) -> bool {
+        let t = crate::hostarch::cycles();
+        let end = addr.saturating_add(n);
+        let kept = self.spans.iter().any(|&(s, e)| addr >= s && end <= e);
+        let r = self.readable_untimed(addr, n);
+        read_lap(0, crate::hostarch::cycles().wrapping_sub(t), Some(!kept));
+        r
+    }
+
+    #[inline(always)]
+    fn readable_untimed(&mut self, addr: u64, n: u64) -> bool {
         if super::tune::fast_read() != 0 && super::tune::span_cache() {
             let end = addr.saturating_add(n);
             if self.spans.iter().any(|&(s, e)| addr >= s && end <= e) {
@@ -902,9 +924,23 @@ impl<'a> Reader<'a> {
     /// `word`, not noted as read.
     #[inline(always)]
     fn peek(&mut self, addr: u64) -> u32 {
+        if self.laps {
+            return self.peek_timed(addr);
+        }
         // A copy recorded earlier leaves other words there (`gpu::forward`).
         let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
         if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) }
+    }
+
+    #[inline(never)]
+    fn peek_timed(&mut self, addr: u64) -> u32 {
+        let t0 = crate::hostarch::cycles();
+        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        let t1 = crate::hostarch::cycles();
+        let w = if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) };
+        read_lap(1, t1.wrapping_sub(t0), None);
+        read_lap(2, crate::hostarch::cycles().wrapping_sub(t1), None);
+        w
     }
 
     /// Reads `out.len()` consecutive dwords at `addr` with one readability
@@ -922,13 +958,19 @@ impl<'a> Reader<'a> {
             Some(r) if r.0 + r.1 == addr => r.1 += n,
             _ => self.reads.push((addr, n)),
         }
+        let t0 = if self.laps { crate::hostarch::cycles() } else { 0 };
         for (k, o) in out.iter_mut().enumerate() {
             *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
         }
+        let t1 = if self.laps { crate::hostarch::cycles() } else { 0 };
         if super::tune::fast_read() != 0 {
             super::forward::overlay_memo(&mut self.fwd, addr, out);
         } else {
             super::forward::overlay(addr, out);
+        }
+        if self.laps {
+            read_lap(1, t1.wrapping_sub(t0), None);
+            read_lap(2, crate::hostarch::cycles().wrapping_sub(t1), None);
         }
         self.words.extend_from_slice(out);
         true
@@ -2792,8 +2834,13 @@ fn mark_now(addr: u64) {
 /// compute, compute of indirect dispatches), then preparations, those the
 /// stage cache served, and the words, read ranges, loaded pointers and
 /// resources of the others (`prep_lap_volume`).
-static PREP_PARTS: [[std::sync::atomic::AtomicU64; PREP_PARTS_N + 6]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS_N + 6] }; 4];
+static PREP_PARTS: [[std::sync::atomic::AtomicU64; PREP_SLOTS]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; PREP_SLOTS] }; 4];
 const PREP_PARTS_N: usize = 10;
+/// `DS_READ_LAPS=1` (with the laps): after the six volume slots, each part's cycles in the reader's
+/// three steps (`READ_STEPS`), then the reader's lookups and those past its kept spans.
+const READ_LAP_AT: usize = PREP_PARTS_N + 6;
+const READ_STEPS: [&str; 3] = ["looking up", "copying", "forwarding"];
+const PREP_SLOTS: usize = READ_LAP_AT + 3 * PREP_PARTS_N + 2;
 const PREP_PART_NAMES: [&str; PREP_PARTS_N] = ["registers", "program", "spec", "plan", "cache check", "descriptors", "depth views", "translation", "scalar loads", "result and cache"];
 
 /// A thread's preparation laps: the preparation being timed (its kind, the
@@ -2802,12 +2849,14 @@ struct PrepLaps {
     on: bool,
     kind: usize,
     last: u64,
-    acc: [[u64; PREP_PARTS_N + 6]; 4],
+    acc: [[u64; PREP_SLOTS]; 4],
     n: u32,
+    /// The reader's cycles by step since the last lap (`read_lap`), given to the part it ends.
+    pend: [u64; 3],
 }
 
 thread_local! {
-    static PREP_LAPS: std::cell::RefCell<PrepLaps> = const { std::cell::RefCell::new(PrepLaps { on: false, kind: 0, last: 0, acc: [[0; PREP_PARTS_N + 6]; 4], n: 0 }) };
+    static PREP_LAPS: std::cell::RefCell<PrepLaps> = const { std::cell::RefCell::new(PrepLaps { on: false, kind: 0, last: 0, acc: [[0; PREP_SLOTS]; 4], n: 0, pend: [0; 3] }) };
 }
 
 thread_local! {
@@ -2835,6 +2884,32 @@ impl Drop for IndirectLaps {
             PREP_INDIRECT.with(|c| c.set(false));
         }
     }
+}
+
+/// `DS_READ_LAPS=1` with the laps (`DS_PROFILE_GPU=1` or `DS_STEP_LAPS=1`), diagnosis: the
+/// reader's time split into looking addresses up (`Reader::readable`), copying the words, and
+/// asking forwarding for them (`gpu::forward`), by part. Costs a TSC read either side of each
+/// step: the parts' own times grow by it.
+fn read_laps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| prep_laps_on() && std::env::var("DS_READ_LAPS").ok().as_deref() == Some("1"))
+}
+
+/// Adds `cycles` to the reader's step `step` (and with `lookup`, counts a lookup, `slow` past the
+/// kept spans).
+#[inline(never)]
+fn read_lap(step: usize, cycles: u64, lookup: Option<bool>) {
+    PREP_LAPS.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.on {
+            l.pend[step] += cycles;
+            if let Some(slow) = lookup {
+                let k = l.kind;
+                l.acc[k][READ_LAP_AT + 3 * PREP_PARTS_N] += 1;
+                l.acc[k][READ_LAP_AT + 3 * PREP_PARTS_N + 1] += slow as u64;
+            }
+        }
+    });
 }
 
 fn prep_laps_on() -> bool {
@@ -2869,6 +2944,7 @@ fn prep_lap_begin(kind: usize) {
             let mut l = l.borrow_mut();
             l.on = true;
             l.kind = kind;
+            l.pend = [0; 3];
             l.last = crate::hostarch::cycles();
         });
     }
@@ -2885,6 +2961,12 @@ fn prep_lap(part: usize) {
                 let (k, d) = (l.kind, now.wrapping_sub(l.last));
                 l.acc[k][part] += d;
                 l.last = now;
+                if read_laps_on() {
+                    let pend = std::mem::take(&mut l.pend);
+                    for (j, c) in pend.into_iter().enumerate() {
+                        l.acc[k][READ_LAP_AT + 3 * part + j] += c;
+                    }
+                }
             }
         });
     }
@@ -2904,7 +2986,7 @@ fn prep_lap_end() {
             l.n += 1;
             if l.n >= 512 {
                 l.n = 0;
-                let acc = std::mem::replace(&mut l.acc, [[0; PREP_PARTS_N + 6]; 4]);
+                let acc = std::mem::replace(&mut l.acc, [[0; PREP_SLOTS]; 4]);
                 for (g, a) in PREP_PARTS.iter().zip(acc.iter()) {
                     for (c, &x) in g.iter().zip(a.iter()) {
                         c.fetch_add(x, std::sync::atomic::Ordering::Relaxed);
@@ -3593,6 +3675,23 @@ pub fn prep_parts_line() -> String {
             v[PREP_PARTS_N + 4] as f64 / full,
             v[PREP_PARTS_N + 5] as f64 / full
         ));
+        if read_laps_on() {
+            let by: Vec<String> = PREP_PART_NAMES
+                .iter()
+                .enumerate()
+                .filter_map(|(p, name)| {
+                    let c = &v[READ_LAP_AT + 3 * p..READ_LAP_AT + 3 * p + 3];
+                    (c.iter().sum::<u64>() > 0).then(|| format!("{name}: {} (of {:.0})", READ_STEPS.iter().zip(c).map(|(st, &x)| format!("{st} {:.0}", ns(x))).collect::<Vec<_>>().join(", "), ns(v[p])))
+                })
+                .collect();
+            let (looks, slow) = (v[READ_LAP_AT + 3 * PREP_PARTS_N], v[READ_LAP_AT + 3 * PREP_PARTS_N + 1]);
+            s.push_str(&format!(
+                "    reader steps, {name} (ns a preparation, `DS_READ_LAPS`): {}; {:.1} lookups a preparation, {:.1} past the kept spans\n",
+                by.join("; "),
+                looks as f64 / full,
+                slow as f64 / full
+            ));
+        }
     }
     s
 }
