@@ -1534,6 +1534,11 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
     }))
 }
 
+/// Targets first bound with their clear metadata by a metadata pass, and the fast clears such
+/// passes carried out (`Exec::eliminate_fast_clears`).
+pub(super) static ELIMINATES_BOUND: AtomicU64 = AtomicU64::new(0);
+pub(super) static ELIMINATES_CLEARED: AtomicU64 = AtomicU64::new(0);
+
 /// A draw's pass for the pass census (`exec::pass_note`): its depth target's base (0: none)
 /// and, packed, the depth target's size (bits 0-27), the first bound colour slot's size (bits
 /// 28-55) and the colour slots bound (from bit 56; a slot counts by its format, as
@@ -3540,6 +3545,43 @@ impl Exec {
     }
 
     /// Records the draw; Ok(false) when it has no effect here.
+    /// A metadata pass (CB_COLOR_CONTROL.MODE 2: eliminate fast clear; 5, 6: the decompressions,
+    /// which do the same): the hardware stores the clear colour over the tiles the metadata still
+    /// marks cleared. Images here take a fast clear when a draw or a read next uses them, by the
+    /// metadata their target was bound with. A target that only ever sees this pass was never
+    /// bound, so its clears were lost: SAROS clears its display buffers that way and composes its
+    /// interface over them with a compute pass (old screens stayed behind the new ones).
+    /// (The metadata itself is left as the title filled it: titles refill it before each clear.)
+    fn eliminate_fast_clears(&mut self, cp: &Cp) -> Result<(), String> {
+        let mask = ctx_reg(cp, 0x28238);
+        for i in (0..MAX_RT as u32).filter(|i| mask >> (4 * i) & 0xF != 0) {
+            let Ok(Some(s)) = color_surface(cp, i) else { continue };
+            if s.meta == 0 {
+                continue;
+            }
+            let key = match images::with(|im| im.bound_with(s.meta, s.base, s.clear)) {
+                Some(key) => key,
+                None => {
+                    ELIMINATES_BOUND.fetch_add(1, Ordering::Relaxed);
+                    match images::target(&s) {
+                        Ok(t) => t.key,
+                        Err(e) if self.stopped => return Err(e),
+                        Err(_) => continue, // (No image of that kind here, so nothing to clear.)
+                    }
+                }
+            };
+            if self.held_hit(&[key]) || self.held || images::with(|im| im.clears_pending(&[key])) {
+                ELIMINATES_CLEARED.fetch_add(1, Ordering::Relaxed);
+                super::RESOLVE_SITE.with(|s| s.set("eliminate"));
+                self.resolve_fast_clears(&[key]);
+            }
+            if self.stopped {
+                return Err(super::STOPPED.into());
+            }
+        }
+        Ok(())
+    }
+
     /// A resolve pass (CB_COLOR_CONTROL.MODE 3): the hardware averages colour target 0's samples
     /// into colour target 1 over the draw. MSAA targets render single-sampled here, so the
     /// resolve is a copy of target 0's image into target 1's (a blit when their formats differ),
@@ -3629,7 +3671,8 @@ impl Exec {
         let reg = |r: u32| ctx_reg(cp, r);
         // CB_COLOR_CONTROL.MODE: 0 color disabled, 1 normal; others are
         // metadata passes (fast-clear eliminate, FMASK/DCC decompress, resolve)
-        // that have nothing to do on uncompressed single-sample images.
+        // that draw nothing here (images are uncompressed and single-sampled), but whose
+        // targets' waiting fast clears are due (`eliminate_fast_clears`).
         let cb_mode = (reg(0x28808) >> 4) & 7;
         if cb_mode > 1 {
             if cb_mode == 3 {
@@ -3637,6 +3680,7 @@ impl Exec {
             }
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: metadata CB mode", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
+            self.eliminate_fast_clears(cp)?;
             return Ok(false);
         }
         let clip = reg(0x28810);
