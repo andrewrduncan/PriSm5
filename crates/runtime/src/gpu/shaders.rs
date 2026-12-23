@@ -2111,7 +2111,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
         // prepared ahead missed, and a cached preparation outlived a change of the blend alone,
         // its MRT1 export at location 1 where the pipeline blends with source 1.)
-        // (Only where that is on: elsewhere each blend state would prepare the stage again.)
+        // (Only where that is on. On Vulkan only its source-1 bit parts preparations, `as_read`.)
         if cfg!(gpu_metal) || dual_source_on() {
             ps_ctx.push(CB_BLEND0_CONTROL);
         }
@@ -2306,7 +2306,7 @@ impl StageRegs {
     /// Whether `r` holds the same values.
     pub fn matches<R: RegRead + ?Sized>(&self, r: &R) -> bool {
         let (sh, ctx) = reg_lists(self.kind);
-        sh.iter().zip(&self.sh).all(|(&i, &v)| r.sh(i) == v) && ctx.iter().zip(&self.ctx).all(|(&a, &v)| r.ctx(a) == v)
+        sh.iter().zip(&self.sh).all(|(&i, &v)| r.sh(i) == v) && ctx.iter().zip(&self.ctx).all(|(&a, &v)| as_read(a, r.ctx(a)) == as_read(a, v))
     }
 }
 
@@ -3462,9 +3462,41 @@ pub fn prep_memo_key<R: RegRead + ?Sized>(kind: StageKind, packet: u64, r: &R, e
         h.write_u32(r.sh(i));
     }
     for &a in ctx {
-        h.write_u32(r.ctx(a));
+        h.write_u32(as_read(a, r.ctx(a)));
     }
     h.finish()
+}
+
+/// A listed register's value as a stage preparation uses it: of target 0's blend on Vulkan only
+/// whether it reads source 1 (`ps_spec`, through `MrtSpec::apply_dual_source`), so preparations
+/// made ahead and memoized hold for every blend state that leaves source 1 alone (R3, F2 of
+/// 2026-12-23). Metal translates the blend itself: the whole register there.
+fn as_read(a: u32, v: u32) -> u32 {
+    if a == CB_BLEND0_CONTROL && !cfg!(gpu_metal) { MrtSpec::blend_reads_source1(v) as u32 } else { v }
+}
+
+#[cfg(test)]
+#[test]
+fn preparations_part_by_the_source1_bit_alone() {
+    struct Regs(u32);
+    impl RegRead for Regs {
+        fn sh(&self, _: u32) -> u32 {
+            0
+        }
+        fn ctx(&self, a: u32) -> u32 {
+            if a == CB_BLEND0_CONTROL { self.0 } else { 0 }
+        }
+    }
+    // A source-1 blend (DST SRC1_ALPHA), and two plain ones (SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ONE / ONE).
+    let (source1, plain, additive) = (1 << 30 | 17 << 8 | 1, 1 << 30 | 5 << 8 | 4, 1 << 30 | 1 << 8 | 1);
+    let key = |b: u32| prep_memo_key(StageKind::Pixel, 0x1000, &Regs(b), 0);
+    let taken = StageRegs::capture(StageKind::Pixel, &Regs(plain));
+    if dual_source_on() && !cfg!(gpu_metal) {
+        assert_eq!(key(plain), key(additive));
+        assert!(taken.matches(&Regs(additive)));
+        assert_ne!(key(plain), key(source1));
+        assert!(!taken.matches(&Regs(source1)));
+    }
 }
 
 /// The memoized preparation of `key` (a copy), else `f`'s, kept.
