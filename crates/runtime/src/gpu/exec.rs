@@ -29095,7 +29095,10 @@ impl Exec {
                     shaders::note_data_wait(&p, c);
                 }
                 let same = shaders::words_unchanged(&p);
-                super::still::note([p.addr, 0], same);
+                // (Its record is read only with `tune still_reads` on, or in the profile's line.)
+                if super::tune::still_reads() || profiling() {
+                    super::still::note([p.addr, 0], same);
+                }
                 READ_WAIT_WORDS[if same { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             } else if !read_early(read_from, &p) {
                 break;
@@ -29826,8 +29829,11 @@ impl Exec {
                 }
             };
             BATCH_MISS[miss].fetch_add(1, Ordering::Relaxed);
-            *BATCH_MISS_PROGRAMS.lock().get_or_insert_with(HashMap::new).entry((p.addr, miss as u8)).or_default() += 1;
-            if miss == 4 {
+            // (By program and command line: the profile's line only.)
+            if profiling() {
+                *BATCH_MISS_PROGRAMS.lock().get_or_insert_with(HashMap::new).entry((p.addr, miss as u8)).or_default() += 1;
+            }
+            if miss == 4 && profiling() {
                 *BATCH_MISS_SITES.lock().get_or_insert_with(HashMap::new).entry(self.last_cmd_line.get()).or_default() += 1;
             }
             // A new batched dispatch: its arguments and table in the ring.

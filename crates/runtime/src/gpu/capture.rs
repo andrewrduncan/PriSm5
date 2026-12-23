@@ -342,7 +342,7 @@ pub fn draw_dumps() -> bool {
 /// A frame capture with a watched pixel (`capture pixel=x,y`): each draw
 /// completes before its texel is read back.
 pub fn watching() -> bool {
-    WATCH_PIXEL.lock().is_some() && capturing()
+    capturing() && WATCH_PIXEL.lock().is_some()
 }
 
 /// `DS_CAPTURE_DISPATCHES=1` or `capture dispatches` (control command, from

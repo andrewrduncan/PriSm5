@@ -3879,7 +3879,10 @@ impl Exec {
                     super::explain_wait(&self.name, c, &st);
                 }
                 let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
-                super::super::still::note(programs, same);
+                // (Its record is read only with `tune still_reads` on, or in the profile's line.)
+                if super::super::tune::still_reads() || super::profiling() {
+                    super::super::still::note(programs, same);
+                }
                 super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
             } else if !super::read_early(read_from, &vs) && !ps.as_ref().is_some_and(|p| super::read_early(read_from, p)) {
                 break;
