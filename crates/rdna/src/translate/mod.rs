@@ -10235,7 +10235,7 @@ pub(crate) mod tests {
     /// A read through an unmapped page is reported with its instruction (`PT_MISS_PC`).
     #[test]
     fn a_missed_read_names_its_instruction() {
-        let (mut code, plan, spec) = gpu_resolved_load_program();
+        let (mut code, _, spec) = gpu_resolved_load_program();
         let has = |w: &[u32], v: u32| {
             let mut i = 5;
             while i < w.len() {
@@ -10250,6 +10250,7 @@ pub(crate) mod tests {
         for i in code.iter_mut() {
             i.pc += 0x7730;
         }
+        let plan = crate::analysis::analyze(&code, 8, 0);
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
         assert!(has(&out.spirv, 0x7731));
