@@ -387,6 +387,9 @@ pub struct Cp {
     /// submission holds more, or its next submission is queued): its end
     /// need not submit the batch (`tune cmdbuf_merge`).
     pub more_follows: Option<Box<dyn Fn() -> bool + Send>>,
+    /// The command buffers (address, dwords) of the title's submissions queued behind this one, in
+    /// order (`scan_commands`).
+    pub queued_bufs: Option<Box<dyn Fn() -> Vec<(u64, u32)> + Send>>,
     pub next_in_submission: bool,
     /// The queue's number of the title submission being run (set by the
     /// queue's worker), and where to run from again when what was recorded
@@ -3371,6 +3374,7 @@ impl Cp {
             sub_index: 0,
             rewind_sub: None,
             more_follows: None,
+            queued_bufs: None,
             next_in_submission: false,
             region: (0, 0),
             ahead: std::collections::VecDeque::new(),
@@ -6123,8 +6127,12 @@ impl Cp {
         };
         let mut why = END_BUFFER;
         let mut path = match goes_on {
-            Some(written) => ScanPath::new(&self.callers, self.sub_bufs.get(self.cur_buf + 1..).unwrap_or(&[]), written),
-            None => ScanPath::new(&[], &[], &|_, _| false),
+            Some(written) => {
+                let mut bufs = self.sub_bufs.get(self.cur_buf + 1..).unwrap_or(&[]).to_vec();
+                bufs.extend(self.queued_bufs.as_ref().map(|f| f()).unwrap_or_default());
+                ScanPath::new(&self.callers, bufs, written)
+            }
+            None => ScanPath::new(&[], Vec::new(), &|_, _| false),
         };
         let (mut sh, mut ctx) = std::mem::take(&mut *self.scan_regs.borrow_mut());
         sh.clear();
@@ -10461,12 +10469,13 @@ fn held_chain() -> bool {
 }
 
 /// The buffers a scan for missing pipelines goes on through, in the command processor's order: a
-/// called or chained buffer, then the callers' rest, then the submission's next buffers. (Scans
+/// called or chained buffer, then the callers' rest, then the submission's next buffers, then those
+/// of the submissions queued behind it. (Scans
 /// ended with the buffer they began in: 38 of 40 logged in a Wolverine first start, whose longest
 /// frame, 32 s, made 41 graphics pipelines one after another, none asked for ahead, 2026-12-23.)
 struct ScanPath<'a> {
     callers: Vec<Option<(u64, u64)>>,
-    bufs: std::slice::Iter<'a, (u64, u32)>,
+    bufs: std::vec::IntoIter<(u64, u32)>,
     /// Buffers gone into so far, at most SCAN_BUFFERS_MAX: a jump back would go round for ever.
     entered: u32,
     /// Whether GPU work still writes a range: its packets aren't known yet.
@@ -10475,11 +10484,11 @@ struct ScanPath<'a> {
     stop: usize,
 }
 
-const SCAN_BUFFERS_MAX: u32 = 1024;
+pub(crate) const SCAN_BUFFERS_MAX: u32 = 1024;
 
 impl<'a> ScanPath<'a> {
-    fn new(callers: &[Option<(u64, u64)>], bufs: &'a [(u64, u32)], written: &'a dyn Fn(u64, u64) -> bool) -> Self {
-        ScanPath { callers: callers.to_vec(), bufs: bufs.iter(), entered: 0, written, stop: super::ahead::END_BUFFER }
+    fn new(callers: &[Option<(u64, u64)>], bufs: Vec<(u64, u32)>, written: &'a dyn Fn(u64, u64) -> bool) -> Self {
+        ScanPath { callers: callers.to_vec(), bufs: bufs.into_iter(), entered: 0, written, stop: super::ahead::END_BUFFER }
     }
 
     /// The buffer at `address`, if it can be read now; `back`: where its caller goes on (None: chained).
@@ -10506,7 +10515,7 @@ impl<'a> ScanPath<'a> {
             // (None: the caller's packets are streamed; nothing after them is known yet.)
             Some(back) => back,
             None => {
-                let &(address, words) = self.bufs.next()?;
+                let (address, words) = self.bufs.next()?;
                 self.enter(address, words, None)
             }
         }
@@ -10608,9 +10617,15 @@ mod scan_path_tests {
         cp.callers = vec![None];
         assert_eq!(scan(&cp, at(2), end(2, c), true).0, vec![cd[0]]);
         cp.callers.clear();
-        // The last buffer of the submission.
+        // The last buffer of the submission; then the submissions queued behind it, at a first use.
         cp.cur_buf = 1;
         assert_eq!(scan(&cp, at(3), end(3, d), true).0, vec![dd[0]]);
+        let queued = vec![(at(1), b), (at(3), d)];
+        cp.queued_bufs = Some(Box::new(move || queued.clone()));
+        assert_eq!(scan(&cp, at(3), end(3, d), true).0, vec![dd[0], bd[0], cd[0], dd[0]]);
+        assert_eq!(scan(&cp, end(3, d), end(3, d), true).0, vec![bd[0], cd[0], dd[0]]);
+        assert!(scan(&cp, end(3, d), end(3, d), false).0.is_empty());
+        cp.queued_bufs = None;
         // A buffer that jumps to itself ends at a limit; one that isn't mapped isn't read.
         unsafe { ((end(4, round) - 4) as *mut u32).write(round | 1 << 20) };
         let (found, why) = scan(&cp, at(4), end(4, round), true);
