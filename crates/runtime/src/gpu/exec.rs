@@ -6955,7 +6955,7 @@ mod raise_order_tests {
     fn an_import_holds_its_own_alias_slot_alone() {
         let slot = |n| crate::sections::alias_of(0, n);
         let (a, e) = (0x11_8080_0000, 0x11_8100_0000);
-        let held = |imports: &[(u64, u64, u64)], n| holds_alias(imports.iter().copied(), a, e, slot(n));
+        let held = |imports: &[(u64, u64, u64)], n| crate::gpu::exec::holds_alias(imports.iter().copied(), a, e, slot(n));
         // Imported again over a wider range through slot 1: slot 0 is free.
         let again = [(0x11_8000_0000, 0x11_8400_0000, slot(1))];
         assert!(held(&again, 1) && !held(&again, 0));
