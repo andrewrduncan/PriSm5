@@ -340,6 +340,51 @@ pub static FENCE_NS: AtomicU64 = AtomicU64::new(0);
 pub static ACTION_NS: AtomicU64 = AtomicU64::new(0);
 /// Watchdog record of `Fixed` (host visible; null before GPU execution starts).
 static WATCHDOG_PTR: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Diagnosis (`DS_CRUMBS=1`): after each dispatch a batch records serially, the GPU writes its
+/// position in the batch (from 1) into a host-visible slot of its queue, so a batch still running
+/// after 2 s names the dispatch the GPU had reached (`wait_release_done`). The batch log's
+/// "dispatch of cs X took N ms" is CPU recording time and cannot. Approximate where the device
+/// does not order the write after the dispatch's completion; off by default (one fill a dispatch).
+mod crumbs {
+    use std::sync::OnceLock;
+    pub const SLOTS: usize = 64;
+    struct Crumbs {
+        buf: super::hal::Buffer,
+        ptr: usize,
+    }
+    // (The buffer handle is only recorded into command buffers.)
+    unsafe impl Send for Crumbs {}
+    unsafe impl Sync for Crumbs {}
+    static C: OnceLock<Option<Crumbs>> = OnceLock::new();
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_CRUMBS").ok().as_deref() == Some("1"))
+    }
+    fn get() -> Option<&'static Crumbs> {
+        C.get_or_init(|| {
+            let usage = super::hal::BufUsage::STORAGE | super::hal::BufUsage::TRANSFER_DST;
+            let (buf, _, ptr) = super::hal::host_buffer(SLOTS as u64 * 4, usage).ok()?;
+            unsafe { std::ptr::write_bytes(ptr, 0, SLOTS * 4) };
+            Some(Crumbs { buf, ptr: ptr as usize })
+        })
+        .as_ref()
+    }
+    /// The slot of queue `name`.
+    pub fn slot(name: &str) -> usize {
+        name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % SLOTS
+    }
+    /// Records the write of `value` into `name`'s slot.
+    pub fn record(cmd: super::hal::CmdBuffer, name: &str, value: u32) {
+        if let Some(c) = get() {
+            super::hal::Cmd::raw(cmd).fill_buffer(c.buf, slot(name) as u64 * 4, 4, value);
+        }
+    }
+    /// What `name`'s slot holds now.
+    pub fn read(name: &str) -> Option<u32> {
+        get().map(|c| unsafe { std::ptr::read_volatile((c.ptr as *const u32).add(slot(name))) })
+    }
+}
 /// Invocations stopped by the loop watchdog (`rdna::translate::LOOP_LIMIT`).
 pub static WATCHDOG_STOPS: AtomicU64 = AtomicU64::new(0);
 /// Fast clears performed (metadata writes, see `Exec::resolve_fast_clears`).
@@ -9590,6 +9635,10 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
+            if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
+                let next = r.shaders.get(k as usize).map_or("none".to_string(), |a| format!("{a:#x}"));
+                crate::warn!("gpu[{}]: batch #{} crumbs: the GPU reached command {k} of {}; next is {next}", r.name, r.seq, r.shaders.len());
+            }
             log_batch_disp(&r.name, r.seq);
             for &a in &r.shaders {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
@@ -12004,6 +12053,7 @@ fn report_release_fault(_queue: &str, report: impl FnOnce()) {
 /// Reports invocations the loop watchdog stopped (after each completed
 /// batch): once per program, which is saved for analysis.
 fn check_watchdog(queue: &str, shaders: &[u64]) {
+    gds_watch(queue, shaders);
     let p = WATCHDOG_PTR.load(Ordering::Acquire);
     if p.is_null() {
         return;
@@ -12015,6 +12065,23 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     }
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
     report_release_fault(queue, || log_watchdog(queue, shaders, p, n));
+}
+
+/// Diagnosis (`DS_GDS_WATCH=1`): after each completed batch, GDS dwords 0 and 1 (a count a
+/// program leaves for the next, and the work counter that one takes items from: Madden 27's
+/// persistent list kernels), logged at each new maximum of either.
+fn gds_watch(queue: &str, shaders: &[u64]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_GDS_WATCH").ok().as_deref() == Some("1")) {
+        return;
+    }
+    static MAX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let g = gds_ptr() as *const u32;
+    let v = unsafe { [std::ptr::read_volatile(g), std::ptr::read_volatile(g.add(1))] };
+    if (0..2).any(|k| v[k] as u64 > MAX[k].fetch_max(v[k] as u64, Ordering::Relaxed)) {
+        let last: Vec<String> = shaders.iter().rev().take(4).map(|a| format!("{a:#x}")).collect();
+        crate::warn!("gpu[{queue}]: GDS watch: dword0 {} dword1 {} at flip {} (batch's last shaders {})", v[0], v[1], super::FRAMES.load(Ordering::Relaxed), last.join(" "));
+    }
 }
 
 #[cold]
@@ -28924,6 +28991,9 @@ impl Exec {
         lap.mark(19);
         EXECUTED.fetch_add(1, Ordering::Relaxed);
         self.batch_shaders.push(p.addr);
+        if !batched && crumbs::on() {
+            crumbs::record(self.cmd(), &self.name, self.batch_shaders.len() as u32);
+        }
         let total = t_start.elapsed();
         if profiling() {
             note_phases(&CS_PHASES, [t_prep, t_pipe, t_bind, total]);
