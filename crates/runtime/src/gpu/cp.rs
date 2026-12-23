@@ -6960,7 +6960,23 @@ impl Cp {
         let ls_hs = self.reg(Space::Ctx, 0x2D6);
         let tf = self.reg(Space::Ctx, 0x2DB);
         let stages = self.reg(Space::Ctx, 0x2D5);
-        let (ppt, in_cp, out_cp) = (ls_hs & 0xFF, (ls_hs >> 8) & 0x3F, (ls_hs >> 14) & 0x3F);
+        let (hw_ppt, in_cp, out_cp) = (ls_hs & 0xFF, (ls_hs >> 8) & 0x3F, (ls_hs >> 14) & 0x3F);
+        // (A workgroup may hold fewer patches than the title's threadgroups: each has its own
+        // off-chip slot, and the programs see only the relative patch ids and wave counts.)
+        // Where the hull program's outputs for the title's count would pass its slot's end or meet
+        // each other (`rdna::offchip`), a workgroup holds as many as fit.
+        let sh_addr = |lo: u32| ((self.reg(Space::Sh, lo) as u64) << 8) | ((self.reg(Space::Sh, lo + 1) & 0xFF) as u64) << 40;
+        let fit = tess_fit(sh_addr(0x148), sh_addr(0x108), hw_ppt, out_cp, 1 << tess_slot_log2());
+        match fit {
+            Some(n) if n < hw_ppt => TESS_FEWER.fetch_add(1, Ordering::Relaxed),
+            Some(_) => 0,
+            None => TESS_LAYOUT_UNKNOWN.fetch_add(1, Ordering::Relaxed),
+        };
+        let ppt = group_patches(fit.map_or(hw_ppt, |n| n.min(hw_ppt)), tess_ppt());
+        if tess_new_config(ls_hs, sh_addr(0x108)) {
+            let how = fit.map_or("its slot's addresses not followed".to_string(), |n| format!("{n} fit its slot"));
+            crate::info!("gpu[{}]: tessellated draws with VGT_LS_HS_CONFIG {ls_hs:#x} and hull {:#x} ({hw_ppt} patches a threadgroup, {in_cp} control points in, {out_cp} out; {how}): {ppt} a workgroup (`DS_TESS_PPT`)", self.name, sh_addr(0x108));
+        }
         let domain = tf & 3;
         let topology = (tf >> 5) & 7;
         let user_n = |rsrc2: u32| ((rsrc2 >> 1) & 0x1F) | ((rsrc2 >> 27) & 1) << 5;
@@ -11005,6 +11021,11 @@ pub static TESS_INSTANCED: AtomicU64 = AtomicU64::new(0);
 pub static TESS_UNCULLED: AtomicU64 = AtomicU64::new(0);
 /// Tessellated draws with a pass whose parameters are appended to its data (`Tess::appended`).
 pub static TESS_APPENDED: AtomicU64 = AtomicU64::new(0);
+/// Tessellated draws whose workgroups hold fewer patches than the title's threadgroups, so the
+/// hull program's outputs stay within their off-chip slot (`tess_fit`).
+pub static TESS_FEWER: AtomicU64 = AtomicU64::new(0);
+/// Tessellated draws whose hull program's slot addresses are not followed (the title's count).
+pub static TESS_LAYOUT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_TESS=1`: tessellated draws are drawn (`Cp::draw_tess`); otherwise skipped. Opt-in while
 /// the domain pass's positions are wrong (GT7's race, 2026-12-20: patches come out as huge quads
@@ -11032,6 +11053,68 @@ fn tess_level() -> u32 {
 fn tess_slot_log2() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DS_TESS_SLOT_LOG2").ok().and_then(|v| v.parse().ok()).filter(|v| (8..=20).contains(v)).unwrap_or(15))
+}
+
+/// The most patches a workgroup of the hull pass holds (`DS_TESS_PPT`, diagnosis; default 0:
+/// VGT_LS_HS_CONFIG.NUM_PATCHES as it is). A hull program lays its patches out in its off-chip
+/// slot by relative patch id; where the title's count would carry them past the slot's end (GT7's
+/// race hull: 640 bytes of control points a patch from the slot's start, its constants from the
+/// slot's end, 63 patches a threadgroup) fewer a workgroup keeps them apart.
+fn tess_ppt() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_PPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Patches a workgroup of the hull pass: the threadgroup's, at most `cap` where it is not 0.
+fn group_patches(hw: u32, cap: u32) -> u32 {
+    if cap == 0 { hw } else { hw.min(cap) }
+}
+
+/// Whether a VGT_LS_HS_CONFIG value and hull program are met together for the first time (logged
+/// once each, the first 32).
+fn tess_new_config(ls_hs: u32, hull: u64) -> bool {
+    static SEEN: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 32 || seen.contains(&(ls_hs, hull)) {
+        return false;
+    }
+    seen.push((ls_hs, hull));
+    true
+}
+
+/// The patches (at most `hw`) a workgroup of the hull pass holds with the merged program's
+/// outputs within its off-chip slot of `slot` bytes and apart (`rdna::offchip`): the front half
+/// at `front`, the back half at `back`. `None` where its slot's addresses are not followed.
+/// Kept by the halves' code.
+fn tess_fit(front: u64, back: u64, hw: u32, out_cp: u32, slot: u64) -> Option<u32> {
+    use std::collections::HashMap;
+    static FITS: std::sync::Mutex<Option<HashMap<(u64, u64, u32, u32, u64), Option<u32>>>> = std::sync::Mutex::new(None);
+    let (f, fh) = super::shaders::program(front).ok()?;
+    let b = if back != 0 && back != front { super::shaders::program(back).ok() } else { None };
+    let key = (fh, b.as_ref().map_or(0, |(_, h)| *h), hw, out_cp, slot);
+    if let Some(&r) = FITS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+        return r;
+    }
+    let mut code: Vec<rdna::Inst> = f.as_ref().clone();
+    if let Some((b, _)) = &b {
+        code.extend(b.iter().copied());
+    }
+    let r = rdna::offchip::layout(&code, 2).fits(hw, out_cp, slot);
+    FITS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, r);
+    r
+}
+
+#[cfg(test)]
+mod tess_group_tests {
+    use super::group_patches;
+
+    #[test]
+    fn a_workgroup_holds_the_threadgroups_patches_or_fewer() {
+        assert_eq!(group_patches(63, 0), 63);
+        assert_eq!(group_patches(63, 16), 16);
+        assert_eq!(group_patches(8, 16), 8);
+        assert_eq!(group_patches(0, 16), 0);
+    }
 }
 
 /// Threadgroups per pass of a tessellated draw (`DS_TESS_TGS`, default 128: 4 MiB of off-chip

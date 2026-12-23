@@ -23,6 +23,7 @@ pub mod emu;
 pub mod format;
 mod laneloop;
 pub mod kernels;
+pub mod offchip;
 pub mod pcflow;
 pub mod reenc;
 pub mod translate;
