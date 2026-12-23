@@ -2297,7 +2297,10 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
+        let zero_va = hal::buffer_address(zero);
+        // (Two starts' logs say whether the driver gave the same address, issue #7.)
+        crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
+        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
     })
 }
 
@@ -10318,6 +10321,7 @@ mod span_lookup_tests {
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
     /// reach pages that belong to someone else by then.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn an_import_over_two_joined_views_is_dropped_with_either() {

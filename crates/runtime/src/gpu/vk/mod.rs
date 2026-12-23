@@ -48,6 +48,9 @@ impl Default for ShaderFmaFeatures {
 // SAFETY: laid out as Vulkan's structure, its type and chain pointer first.
 unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFmaFeatures {}
 
+/// The device's driver (`vk::DriverId`, raw), for choices made later in its creation.
+static DRIVER_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -637,6 +640,7 @@ fn init_inner() -> Result<(), String> {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver));
         crate::gpu::compile::BIG_MEASURED.store(driver.driver_id == vk::DriverId::MESA_RADV, std::sync::atomic::Ordering::Relaxed);
+        DRIVER_ID.store(driver.driver_id.as_raw(), std::sync::atomic::Ordering::Relaxed);
         // (The driver's version and pipeline cache id: players' logs are compared by them.)
         let driver_desc = {
             let v = props.driver_version;
@@ -1292,7 +1296,7 @@ fn init_inner() -> Result<(), String> {
         // them off.
         let buffer64 = f12_supported.shader_buffer_int64_atomics != 0 && std::env::var("DS_BUFFER_INT64").ok().as_deref() != Some("0");
         // (Asked for only where wanted: the features are part of the driver binaries' key.)
-        let replay = device_addresses && f12_supported.buffer_device_address_capture_replay != 0 && crate::gpu::fixedva::wanted();
+        let replay = device_addresses && f12_supported.buffer_device_address_capture_replay != 0 && crate::gpu::fixedva::replay_wanted(DRIVER_ID.load(std::sync::atomic::Ordering::Relaxed));
         crate::gpu::fixedva::set_replay(replay);
         let mut f12 = f12.shader_buffer_int64_atomics(buffer64).buffer_device_address_capture_replay(replay);
         rdna::translate::set_buffer_int64_atomics(buffer64);
