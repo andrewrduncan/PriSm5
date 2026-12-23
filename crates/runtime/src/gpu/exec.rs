@@ -15323,6 +15323,7 @@ pub fn shader_profile() -> String {
     s.push_str(&super::cp::draw_state_line());
     s.push_str(&draw::draw_diff_line());
     s.push_str(&draw::delta_line());
+    s.push_str(&draw::mdi_ps_line());
     s.push_str(&draw::prep_repeat_line());
     s.push_str(&shaders::record_picks_line());
     s.push_str(&bind_steps_line());
@@ -15855,6 +15856,10 @@ pub struct Exec {
     /// The last pixel stage prepared that reads no memory, with its `ps_epoch` and the
     /// tunables' generation (`draw::EMPTY_PS`).
     empty_ps: Option<(u64, u64, Prepared)>,
+    /// The multi-draw packet whose record this draw is (`Cp::mdi_packet`; 0: none).
+    pub(crate) mdi_packet: u64,
+    /// The pixel stage prepared for the packet's record before (`draw::MdiPs`).
+    mdi_ps: Option<draw::MdiPs>,
     #[cfg(gpu_metal)]
     draw_stage_cache: [draw::DrawStageCache; 2],
     last_draw_end: (u64, u64),
@@ -17688,6 +17693,8 @@ impl Exec {
                 draw_same_ctx: false,
                 ps_epoch: 0,
                 empty_ps: None,
+                mdi_packet: 0,
+                mdi_ps: None,
                 #[cfg(gpu_metal)]
                 draw_stage_cache: Default::default(),
                 last_draw_end: (u64::MAX, 0),
@@ -29107,6 +29114,7 @@ pub fn status() -> String {
         + &super::cp::draw_state_line()
         + &draw::draw_diff_line()
         + &draw::delta_line()
+        + &draw::mdi_ps_line()
         + &draw::prep_repeat_line()
         + &shaders::record_picks_line()
         + &super::tablelearn::line()

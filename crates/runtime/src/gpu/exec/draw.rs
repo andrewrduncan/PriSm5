@@ -65,6 +65,76 @@ static STEPS_SPLIT: [[AtomicU64; 19]; 8] = [const { [const { AtomicU64::new(0) }
 /// preparation (`tune buffer_delta` 2), differing].
 pub static EMPTY_PS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// A multi-draw packet's records differ only in the vertex side's user registers the packet
+/// names (base vertex, start instance, draw index), so their pixel stage normally prepares the
+/// same each time: about a third of a record's draw (Wolverine's 768d1a29 profile: 7.5 us of a
+/// serial draw's 21.5, 30 of a worker's 65). A record's draw takes the one prepared for the
+/// record before when nothing it depends on changed (`MdiPs::holds`): the pixel program's
+/// registers and the context registers (`Cp::ps_epoch`, which a record's write to a pixel
+/// register also moves), the tunables, the words it read (read again and compared), and its
+/// depth views. Not when either stage writes memory (a record's draw could change what the
+/// next one reads), nor for image tables, unread pointers, probes or LOD rotation.
+pub(super) struct MdiPs {
+    packet: u64,
+    epoch: u64,
+    tune_gen: u64,
+    p: Prepared,
+}
+
+/// MdiPs: [taken, refused for words read since or depth views, kept] (counted when profiling:
+/// workers on nine threads would contend for these at every record).
+pub static MDI_PS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+impl MdiPs {
+    /// Whether the kept preparation was made under this packet, epoch and tunables.
+    fn same_state(&self, packet: u64, epoch: u64, tune_gen: u64, addr: u64) -> bool {
+        mdi_state_matches([self.packet, self.epoch, self.tune_gen, self.p.addr], [packet, epoch, tune_gen, addr])
+    }
+
+    /// The kept preparation, when it holds for a draw of `packet` now.
+    fn holds(&self, packet: u64, epoch: u64, tune_gen: u64, addr: u64) -> Option<Prepared> {
+        if !self.same_state(packet, epoch, tune_gen, addr) {
+            return None;
+        }
+        if !shaders::words_unchanged(&self.p) || !shaders::depth_views_hold(&self.p) {
+            if super::profiling() {
+                MDI_PS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+        if super::profiling() {
+            MDI_PS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(self.p.clone())
+    }
+
+    /// Whether a draw's pixel stage may be kept for the packet's next record.
+    fn may_keep(vs: &Prepared, ps: &Prepared, lod_rotated: bool) -> bool {
+        let writes = |p: &Prepared| p.tr.plan.resources.iter().any(|r| r.written);
+        !lod_rotated
+            && !writes(vs)
+            && !writes(ps)
+            && ps.unread.is_empty()
+            && ps.tr.spec.probe.is_none()
+            && !ps.resources.iter().any(|r| matches!(r, Resolved::ImageTable(_)))
+    }
+}
+
+/// Whether a pixel stage kept as [packet, epoch, tunables' generation, program] serves a draw in
+/// `now`'s: the same packet (none: never) and everything else unchanged.
+fn mdi_state_matches(kept: [u64; 4], now: [u64; 4]) -> bool {
+    now[0] != 0 && kept == now
+}
+
+/// Status part: `MDI_PS` ("" when unused).
+pub(super) fn mdi_ps_line() -> String {
+    let v = MDI_PS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v == [0; 3] {
+        return String::new();
+    }
+    format!("    multi-draw records whose pixel stage was taken from the record before: {} (refused, words or depth views changed: {}; kept for the next {})\n", v[0], v[1], v[2])
+}
+
 /// Whether a prepared stage depends on no guest memory: nothing read, no resources.
 fn reads_nothing(p: &Prepared) -> bool {
     p.found.reads.is_empty() && p.found.resources.is_empty() && p.found.unread.is_empty() && p.found.data_loads.is_empty() && p.cmp_images == 0
@@ -73,7 +143,9 @@ fn reads_nothing(p: &Prepared) -> bool {
 /// Whether two preparations of a stage are the same (`tune buffer_delta` 2).
 fn same_prepared(a: &Prepared, b: &Prepared) -> bool {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
-    a.addr == b.addr && std::sync::Arc::ptr_eq(&a.found.tr, &b.found.tr) && a.sgpr_data == b.sgpr_data && a.user == b.user && a.code_hash == b.code_hash && reads_nothing(b)
+    a.addr == b.addr && std::sync::Arc::ptr_eq(&a.found.tr, &b.found.tr) && a.sgpr_data == b.sgpr_data && a.user == b.user && a.code_hash == b.code_hash
+        // (A multi-draw record's, `MdiPs`, may read memory: the same reads, words and resources.)
+        && (reads_nothing(b) || (a.reads == b.reads && a.words == b.words && a.resources == b.resources))
 }
 
 /// Status part: `STEPS_SPLIT`.
@@ -3728,6 +3800,13 @@ impl Exec {
         } else {
             None
         };
+        // (A multi-draw packet's record: the record before's, `MdiPs`.)
+        let taken = match taken {
+            None if ps_addr != 0 && !batched && !memo && self.mdi_packet != 0 => {
+                self.mdi_ps.as_ref().and_then(|m| m.holds(self.mdi_packet, self.ps_epoch, tune_gen, ps_addr))
+            }
+            t => t,
+        };
         let (taken, compare) = if super::super::tune::buffer_delta() == 2 { (None, taken) } else { (taken, None) };
         let ps_taken = taken.is_some();
         let mut ps = if ps_addr != 0 {
@@ -3912,6 +3991,16 @@ impl Exec {
                 _ => None,
             };
         }
+        // (As the stage stands after its reads' waits: a preparation made again replaces it.)
+        self.mdi_ps = match &ps {
+            Some(p) if self.mdi_packet != 0 && !batched && !memo && MdiPs::may_keep(&vs, p, lod_rotated) => {
+                if super::profiling() && !self.mdi_ps.as_ref().is_some_and(|m| m.same_state(self.mdi_packet, self.ps_epoch, tune_gen, p.addr) && std::sync::Arc::ptr_eq(&m.p.found, &p.found)) {
+                    MDI_PS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                Some(MdiPs { packet: self.mdi_packet, epoch: self.ps_epoch, tune_gen, p: p.clone() })
+            }
+            _ => None,
+        };
         lap.mark(2);
         #[cfg(gpu_metal)]
         if census_on() && crate::gpu::cpu_profile::active() {
@@ -6454,5 +6543,38 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod mdi_ps_tests {
+    #[test]
+    fn a_multi_draw_record_takes_the_pixel_stage_only_within_its_packet_and_state() {
+        let kept = [7, 40, 3, 0x1000];
+        assert!(super::mdi_state_matches(kept, [7, 40, 3, 0x1000]));
+        // Another packet, a pixel or context register written (epoch), the tunables, the program.
+        assert!(!super::mdi_state_matches(kept, [8, 40, 3, 0x1000]));
+        assert!(!super::mdi_state_matches(kept, [7, 41, 3, 0x1000]));
+        assert!(!super::mdi_state_matches(kept, [7, 40, 4, 0x1000]));
+        assert!(!super::mdi_state_matches(kept, [7, 40, 3, 0x2000]));
+        // Outside any packet: never, even against a stage kept as packet 0.
+        assert!(!super::mdi_state_matches([0, 40, 3, 0x1000], [0, 40, 3, 0x1000]));
+    }
+
+    /// The command processor names the packet only while its records are drawn, a write to a
+    /// pixel register moves the epoch the stage is kept under, and a taken stage is still checked
+    /// against memory.
+    #[test]
+    fn the_packet_is_named_only_around_its_records_and_words_are_checked() {
+        let cp = include_str!("../cp.rs");
+        let body = &cp[cp.find("fn draw_indirect_multi(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let (set, lp, clear) = (body.find("self.mdi_packet = packet;").unwrap(), body.find("for i in 0..count").unwrap(), body.find("self.mdi_packet = 0;").unwrap());
+        assert!(set < lp && lp < clear);
+        assert!(cp.contains("(0x08..0x2C).contains(&index) && v[index as usize] != value {\n                self.ps_dirty = true;"));
+        let draw = include_str!("draw.rs");
+        let holds = &draw[draw.find("fn holds(").unwrap()..];
+        let holds = &holds[..holds.find("\n    }\n").unwrap()];
+        assert!(holds.contains("shaders::words_unchanged(&self.p)") && holds.contains("shaders::depth_views_hold(&self.p)"));
     }
 }

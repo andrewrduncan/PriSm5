@@ -330,6 +330,8 @@ pub struct Cp {
     /// A register of the pixel program (its address, RSRC1/2 or user data: shader registers
     /// 0x08-0x2B) changed value since the last draw.
     ps_dirty: bool,
+    /// The multi-draw packet whose records are being drawn (`draw_indirect_multi`; 0: none).
+    mdi_packet: u64,
     /// Names the context registers and the pixel program's registers of the last draw: a
     /// new value from `PS_EPOCH` at each draw that finds one of them changed
     /// (`Exec::ps_epoch`: a pixel stage that reads no memory is then the same stage).
@@ -3331,6 +3333,7 @@ impl Cp {
             repeat_ok: false,
             ctx_dirty: true,
             ps_dirty: true,
+            mdi_packet: 0,
             ps_epoch: 0,
             last_draw_progs: (0, 0, 0),
             same_run: 0,
@@ -6899,6 +6902,7 @@ impl Cp {
         let mut e = self.exec.take().unwrap();
         e.draw_same = same;
         e.draw_same_ctx = same_ctx;
+        e.mdi_packet = self.mdi_packet;
         e.ps_epoch = self.ps_epoch;
         float_mode_census(self, "ps", 0x00A);
         float_mode_census(self, "gs", 0x08A);
@@ -7168,7 +7172,7 @@ impl Cp {
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
         let mut count = max_count;
         let mut count_src = format!("max {count}");
-        MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
+        let packet = MDI_PACKETS.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
@@ -7200,6 +7204,9 @@ impl Cp {
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
+        // (Its records' draws may take the pixel stage prepared for the record before,
+        // `Exec::mdi_ps`.)
+        self.mdi_packet = packet;
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !valid(a, rec) {
@@ -7242,6 +7249,7 @@ impl Cp {
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
         }
+        self.mdi_packet = 0;
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
     }
