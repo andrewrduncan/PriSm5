@@ -24,6 +24,25 @@ pub struct UserField {
     pub shift: u8,
 }
 
+/// The two sources of a VOP2 as operands: those of an SDWA form too, where it reads whole dwords as
+/// they are and writes a whole one.
+fn vop2_sources(ins: &Inst) -> Option<[u16; 2]> {
+    if ins.enc != Enc::Vop2 {
+        return (ins.ext == crate::Ext::None).then(|| [ins.src(0), ins.src(1)]);
+    }
+    match ins.ext {
+        crate::Ext::None => Some([ins.src(0), ins.src(1)]),
+        crate::Ext::Sdwa(d) => {
+            // (DST_SEL and both SRC_SELs 6: the dword. No clamp, omod, sext, neg or abs.)
+            const PLAIN: u32 = 6 << 8 | 6 << 16 | 6 << 24;
+            const LOOKED_AT: u32 = 0x7F3F_E700;
+            let of = |scalar: bool, n: u16| if scalar { n } else { OP_VGPR0 + n };
+            (d & LOOKED_AT == PLAIN).then(|| [of(d >> 23 & 1 != 0, (d & 0xFF) as u16), of(d >> 31 != 0, (ins.w0 >> 9 & 0xFF) as u16)])
+        }
+        _ => None,
+    }
+}
+
 /// A constant operand's value.
 fn constant(ins: &Inst, op: u16) -> Option<u32> {
     match op {
@@ -107,6 +126,58 @@ impl<'a> Origins<'a> {
         !self.code[..end].iter().any(|i| writes_sgpr(i, s))
     }
 
+    /// The instruction that SGPR `s` has its value from where instruction `at` reads it: the last
+    /// one before it, if every way to `at` leads through that one.
+    fn sgpr(&self, at: usize, s: u16) -> Option<usize> {
+        let k = (0..at).rev().find(|&k| writes_sgpr(&self.code[k], s))?;
+        let (from, to) = (self.code[k].pc, self.code[at].pc);
+        // (A branch over it, or a loop that brings a later write.)
+        let over = self.code[..k].iter().any(|i| i.branch_target().is_some_and(|t| t > from && t <= to));
+        let later = self.back[at] <= to && self.code[at..].iter().any(|i| writes_sgpr(i, s));
+        (!over && !later && !self.code.iter().any(|i| i.base_name().is_some_and(|n| n.starts_with("s_movreld")))).then_some(k)
+    }
+
+    /// `below` for an operand that is an SGPR or a VGPR.
+    fn operand_below(&self, at: usize, op: u16, bits: u8) -> bool {
+        if let Some(v) = op.checked_sub(OP_VGPR0) {
+            return self.below(at, v, bits);
+        }
+        let Some(k) = self.sgpr(at, op) else { return false };
+        let i = &self.code[k];
+        match i.base_name() {
+            Some("s_and_b32") => [i.ssrc0(), i.ssrc1()].into_iter().filter_map(|o| constant(i, o)).any(|m| (m as u64) < 1 << bits),
+            Some("s_lshr_b32") => constant(i, i.ssrc1()).is_some_and(|n| 32 - (n & 31) <= bits as u32),
+            _ => false,
+        }
+    }
+
+    /// `field` for an operand that is an SGPR or a VGPR.
+    fn operand_field(&self, at: usize, op: u16, f: FlatField, users: std::ops::Range<u16>) -> Option<UserField> {
+        if let Some(v) = op.checked_sub(OP_VGPR0) {
+            return self.field(at, v, f, users);
+        }
+        if users.contains(&op) && self.untouched(at, op) {
+            return Some(UserField { word: op - users.start, shift: f.shift });
+        }
+        let k = self.sgpr(at, op)?;
+        let i = &self.code[k];
+        match i.base_name()? {
+            "s_mov_b32" => self.operand_field(k, i.ssrc0(), f, users),
+            "s_lshl_b32" => {
+                let n = (constant(i, i.ssrc1())? & 31) as u8;
+                (n <= f.shift).then(|| self.operand_field(k, i.ssrc0(), FlatField { shift: f.shift - n, ..f }, users)).flatten()
+            }
+            "s_or_b32" => self.either(k, [i.ssrc0(), i.ssrc1()], f, users),
+            _ => None,
+        }
+    }
+
+    /// The field of `a | b`, instruction `at`'s operands, from the one that has it while the other
+    /// ends below it.
+    fn either(&self, at: usize, [a, b]: [u16; 2], f: FlatField, users: std::ops::Range<u16>) -> Option<UserField> {
+        [(a, b), (b, a)].into_iter().find_map(|(has, low)| self.operand_below(at, low, f.shift).then(|| self.operand_field(at, has, f, users.clone())).flatten())
+    }
+
     /// Whether a VGPR read by instruction `at` is below 1 << `bits` in every lane.
     fn below(&self, at: usize, v: u16, bits: u8) -> bool {
         let Some(k) = self.vgpr(at, v) else { return false };
@@ -126,7 +197,14 @@ impl<'a> Origins<'a> {
     fn field(&self, at: usize, v: u16, f: FlatField, users: std::ops::Range<u16>) -> Option<UserField> {
         let k = self.vgpr(at, v)?;
         let i = &self.code[k];
-        if i.ext != crate::Ext::None || f.shift as u32 + f.width as u32 > 32 {
+        if f.shift as u32 + f.width as u32 > 32 {
+            return None;
+        }
+        // (NBA 2K27's players: the same packing in SGPRs, joined on the way to the export.)
+        if i.base_name() == Some("v_or_b32") {
+            return self.either(k, vop2_sources(i)?, f, users);
+        }
+        if i.ext != crate::Ext::None {
             return None;
         }
         let s = i.src(0);
@@ -228,6 +306,42 @@ mod tests {
             a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(32));
         };
         assert_eq!(find(&vertex(0xF_FFFF, none, some), f), None);
+    }
+
+    #[test]
+    fn a_draw_number_packed_in_scalars() {
+        const VCC: u16 = crate::OP_VCC_LO;
+        let f = FlatField { attr: 0, chan: 0, shift: 20, width: 12 };
+        // vcc_lo = s23 << 20; vcc_hi = s5 & mask; v13 = vcc_hi | vcc_lo; exp param0, v13
+        let program = |mask: u32, sdwa: u32, first: &dyn Fn(&mut Asm), between: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            first(&mut a);
+            a.sop2("s_lshl_b32", VCC, S(23), I(20));
+            a.sop2("s_and_b32", VCC + 1, S(5), L(mask));
+            between(&mut a);
+            a.raw(&[0x381a_d4f9, sdwa]); // v_or_b32 v13, vcc_hi, vcc_lo sdwa
+            a.raw(&[0xf800_0201, 0x0000_000d]); // exp param0, v13, off, off, off
+            a.end();
+            crate::decode_program(&a.words()).unwrap()
+        };
+        let find = |code: &[Inst]| exported(code, 16, 8, 0, f);
+        let none = |_: &mut Asm| {};
+        const WHOLE: u32 = 0x8686_066b;
+        let plain = program(0xF_FFFF, WHOLE, &none, &none);
+        assert!(plain.iter().any(|i| i.base_name() == Some("v_or_b32") && vop2_sources(i) == Some([VCC + 1, VCC])), "{plain:?}");
+        assert_eq!(find(&plain), Some(UserField { word: 15, shift: 0 }));
+        // The low part reaches into the field; a half of a source, a sign, a byte written.
+        assert_eq!(find(&program(0x1F_FFFF, WHOLE, &none, &none)), None);
+        for d in [0x8586_066b, 0x8685_066b, 0x868e_066b, 0x8686_056b, 0x9686_066b, 0x8686_266b] {
+            assert_eq!(find(&program(0xF_FFFF, d, &none, &none)), None, "{d:#x}");
+        }
+        // The draw number overwritten before, and a part of the pair after.
+        assert_eq!(find(&program(0xF_FFFF, WHOLE, &|a| a.sop1("s_mov_b32", 23, I(1)), &none)), None);
+        assert_eq!(find(&program(0xF_FFFF, WHOLE, &none, &|a| a.sop1("s_mov_b32", VCC, I(1)))), None);
+        // A branch over the shift: what the register holds then is not known.
+        assert_eq!(find(&program(0xF_FFFF, WHOLE, &|a| a.raw(&[0xbf84_0001]), &none)), None); // s_cbranch_scc0 +1
+        // One to the shift itself is no matter.
+        assert_eq!(find(&program(0xF_FFFF, WHOLE, &|a| a.raw(&[0xbf84_0001, 0xbf80_0000]), &none)), Some(UserField { word: 15, shift: 0 }));
     }
 
     #[test]
