@@ -666,6 +666,9 @@ pub struct Plan {
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
     /// Native descriptor admission must not treat those words as proven constants.
     pub approximate_samplers: HashSet<usize>,
+    /// Of those, the samplers whose S# the program reads from memory as it runs (run-time images
+    /// on): looked up in the run-time heap by their words, the default S# until learned.
+    pub runtime_samplers: HashSet<usize>,
     /// Images and image tables only read, whose place is not known before the program runs, that an
     /// empty image stands in for (`Plan::without_unknown_images`): how many.
     pub absent: usize,
@@ -2083,7 +2086,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // constant-buffer value, merged by the analysis): a default S# (linear filters,
                 // wrap, the whole LOD range: the title's usual one) rather than refusing the
                 // program, which drops its draws. Filtering and addressing may differ.
-                plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                if runtime_images() && r.dwords.iter().all(|p| matches!(p, Prov::Table(..) | Prov::Unknown)) {
+                    plan.notes.push(format!("sampler resource {i} ({:?}): an S# only known when the program runs, looked up in the heap (a default linear, wrapping S# until learned)", r.dwords));
+                    plan.runtime_samplers.insert(i);
+                } else {
+                    plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                }
                 plan.approximate_samplers.insert(i);
                 r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
                 continue;

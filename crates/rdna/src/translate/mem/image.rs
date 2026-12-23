@@ -333,7 +333,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let image = match table {
         // A T# only known when the program runs: the heap view its words name (`runtime_slot`).
         _ if runtime.is_some() => {
-            let idx = runtime_slot(tr, ins, runtime.unwrap_or(0))?;
+            let idx = runtime_slot(tr, ins, ins.mimg_srsrc() as u32, (ins.w0 >> 15) & 1 != 0, runtime.unwrap_or(0))?;
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -738,17 +738,17 @@ pub(super) fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
 /// `RUNTIME_DIR_PROBES` directory entries from `runtime_image_start`. Not there: slot 0 (a view
 /// that reads zeros), and an active lane notes the T# in the miss ring once
 /// (`RUNTIME_DIR_NOTED`), for the runtime to make its view.
-fn runtime_slot(tr: &mut T, ins: &Inst, hc: u32) -> R<Word> {
+/// `base`: the descriptor's first SGPR; `four`: only four words (an R128 T#, or an S#), the
+/// other four taken as 0.
+pub(super) fn runtime_slot(tr: &mut T, ins: &Inst, base: u32, four: bool, hc: u32) -> R<Word> {
     use crate::translate::{RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING};
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let dir = tr.runtime_dir.ok_or("run-time image without its directory")?;
-    let base = ins.mimg_srsrc() as u32;
     // (R128, word 0 bit 15: a 128-bit T#, its four SGPRs; the hardware takes dwords 4-7 as 0,
     // and so do the key and the ring record, as the runtime decodes them.)
-    let r128 = (ins.w0 >> 15) & 1 != 0;
     let mut w = Vec::new();
     for k in 0..8 {
-        w.push(if r128 && k >= 4 { tr.u(0) } else { tr.sreg(base + k)? });
+        w.push(if four && k >= 4 { tr.u(0) } else { tr.sreg(base + k)? });
     }
     // (`runtime_image_key`.)
     let fnv = tr.u(0x0100_0193);

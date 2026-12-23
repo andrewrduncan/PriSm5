@@ -16,6 +16,10 @@
 //! (`Bound::images`: ordered after its GPU writers as a bound one is), and resolved again at
 //! the first such command of each frame, as bound ones are each frame (O(learned) a frame).
 //!
+//! S#s the program reads from memory (`Plan::runtime_samplers`) go the same way, heap class
+//! `RUNTIME_SAMPLER_CLASS` and their own array (`RUNTIME_SAMPLER_BINDING`, entry 0 the default
+//! S#'s sampler): the image cache's sampler of the words, which lives as long as the cache.
+//!
 //! `DS_RUNTIME_IMAGES=1` turns it on (off by default until its first cases are checked); the
 //! device needs descriptor indexing's partially bound, update-after-bind sampled images.
 #![cfg_attr(windows, allow(dead_code))]
@@ -24,7 +28,7 @@ use super::hal;
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
-    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_GEN_BINDING, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
+    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_SAMPLER_BINDING, RUNTIME_SAMPLER_CLASS, RUNTIME_GEN_BINDING, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,14 +96,17 @@ struct Heap {
     generation: u32,
     /// (key low, key high, class) to its heap slot.
     slots: HashMap<(u32, u32, u32), u32>,
-    /// Next free slot of each class (slot 0 is the zero view).
-    next: [u32; CLASSES as usize],
+    /// Next free slot of each class (slot 0 is the zero view), and of the samplers last.
+    next: [u32; CLASSES as usize + 1],
     /// Whether entry 0 of every class holds its zero view.
     zeros: bool,
     /// The learned T#s: words, class, slot, the view in the slot and its directory entry.
     /// A slot is never used again: a view made again goes to a new one, so no batch that may
     /// still read a slot sees its descriptor change.
     learned: Vec<([u32; 8], u32, u32, hal::ImageView, u32)>,
+    /// The learned S#s (each with its slot and entry: a sampler of the same words is the same
+    /// for the cache's life, so they are learned once).
+    samplers: usize,
     /// Their images as of `frame`, kept with every command of such programs.
     images: Vec<hal::Image>,
     /// The frame whose first such command resolved the learned T#s again.
@@ -166,6 +173,8 @@ fn make() -> Result<Heap, String> {
             bindings.push(vk::DescriptorSetLayoutBinding::default().binding(1 + k).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(RUNTIME_HEAP_LEN).stage_flags(vk::ShaderStageFlags::ALL));
             flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING);
         }
+        bindings.push(vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_SAMPLER_BINDING).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(RUNTIME_HEAP_LEN).stage_flags(vk::ShaderStageFlags::ALL));
+        flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING);
         bindings.push(vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
         flags.push(vk::DescriptorBindingFlags::empty());
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
@@ -177,6 +186,7 @@ fn make() -> Result<Heap, String> {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: CLASSES * RUNTIME_HEAP_LEN },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: RUNTIME_HEAP_LEN },
         ];
         let pool = c
             .device
@@ -194,7 +204,7 @@ fn make() -> Result<Heap, String> {
         let ginfo = [vk::DescriptorBufferInfo { buffer: gbuf, offset: 0, range: 16 }];
         c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&ginfo)], &[]);
         crate::info!("run-time images: heap of {CLASSES} classes x {RUNTIME_HEAP_LEN} views, directory of {RUNTIME_DIR_ENTRIES} entries ({} KiB)", bytes / 1024);
-        Ok(Heap { layout, set, dir: ptr as *mut u32, gens: gptr as *mut u32, generation: 0, slots: HashMap::new(), next: [1; CLASSES as usize], zeros: false, learned: Vec::new(), images: Vec::new(), frame: u64::MAX })
+        Ok(Heap { layout, set, dir: ptr as *mut u32, gens: gptr as *mut u32, generation: 0, slots: HashMap::new(), next: [1; CLASSES as usize + 1], zeros: false, learned: Vec::new(), samplers: 0, images: Vec::new(), frame: u64::MAX })
     }
 }
 
@@ -247,7 +257,7 @@ pub fn completed() {
         let key = runtime_image_key(&t);
         let m = runtime_image_start(key) >> (RUNTIME_DIR_ENTRIES.trailing_zeros() - RUNTIME_NOTED.trailing_zeros());
         let noted = (at(RUNTIME_DIR_NOTED + 2 * m), at(RUNTIME_DIR_NOTED + 2 * m + 1));
-        if noted != key || class >= CLASSES {
+        if noted != key || (class >= CLASSES && class != RUNTIME_SAMPLER_CLASS) {
             TORN.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -291,11 +301,16 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
         let info = [hal::image_binding(view)];
         unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
     };
+    let write_sampler = |h: &Heap, slot: u32, s: hal::Sampler| {
+        let info = [hal::sampler_binding(s)];
+        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(RUNTIME_SAMPLER_BINDING).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info)], &[]) };
+    };
     if !h.zeros {
         for c in 0..CLASSES {
             let view = im.dummy_view(class_shape(c))?;
             write(h, c, 0, view);
         }
+        write_sampler(h, 0, im.sampler(rdna::analysis::DEFAULT_SAMPLER, false)?);
         h.zeros = true;
     }
     // Entries made now get the next generation: batches already recorded don't take them.
@@ -348,6 +363,27 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
         if h.slots.contains_key(&(key.0, key.1, class)) {
             continue;
         }
+        if class == RUNTIME_SAMPLER_CLASS {
+            let s = match im.sampler([t[0], t[1], t[2], t[3]], false) {
+                Ok(s) => s,
+                Err(e) => {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    note_failure(&t, class, &e);
+                    continue;
+                }
+            };
+            let Some((slot, e)) = place(h, &t, class) else {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            write_sampler(h, slot, s);
+            put_entry(h.dir, e, key, slot, class, generation);
+            h.slots.insert((key.0, key.1, class), slot);
+            h.samplers += 1;
+            made = true;
+            LEARNED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let ts = super::desc::Tsharp::decode(&t);
         let (dim, _) = class_shape(class);
         let (view, image) = match im.view_as(&ts, false, frame, Some(view_dim(dim))) {
@@ -384,7 +420,8 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
 /// A new slot of `class` and a free directory entry within the probes the programs make for the
 /// T#'s key; None when the class is full or no entry is free.
 fn place(h: &mut Heap, t: &[u32; 8], class: u32) -> Option<(u32, u32)> {
-    let slot = h.next[class as usize];
+    let i = if class == RUNTIME_SAMPLER_CLASS { CLASSES as usize } else { class as usize };
+    let slot = h.next[i];
     if slot >= RUNTIME_HEAP_LEN {
         FULL.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -394,7 +431,7 @@ fn place(h: &mut Heap, t: &[u32; 8], class: u32) -> Option<(u32, u32)> {
         FULL.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    h.next[class as usize] = slot + 1;
+    h.next[i] = slot + 1;
     Some((slot, e))
 }
 
@@ -439,10 +476,10 @@ pub fn line() -> String {
     if !on() || m == 0 {
         return String::new();
     }
-    let used: u32 = HEAP.lock().as_ref().map_or(0, |h| h.next.iter().map(|n| n - 1).sum());
+    let (used, samplers) = HEAP.lock().as_ref().map_or((0, 0), |h| (h.next.iter().map(|n| n - 1).sum::<u32>() - h.samplers as u32, h.samplers));
     let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     format!(
-        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned ({} for a full class or directory), {} records torn or noted over by another T#, {} views made again, {} dead entries; {used} views in the heap; {} commands, {:.1} learned images and {:.1} us of learning a command\n",
+        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned ({} for a full class or directory), {} records torn or noted over by another T#, {} views made again, {} dead entries; {used} views and {samplers} samplers in the heap; {} commands, {:.1} learned images and {:.1} us of learning a command\n",
         n(&READ),
         n(&LEARNED),
         n(&FAILED),
