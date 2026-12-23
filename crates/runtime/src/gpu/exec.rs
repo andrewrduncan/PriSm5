@@ -4774,6 +4774,71 @@ fn settled_parts(a: u64, b: u64) -> Option<Vec<(u64, u64)>> {
     Some(parts)
 }
 
+/// Why guest [a, b) is not wholly inside settled live imports, in bytes:
+/// [covered by no live import, covered but under a live import not settled
+/// (younger than `fe2::SETTLE` flips, or not used yet), under neither but a
+/// dropped import not settled]; None: the lists were busy. Diagnosis only
+/// (C4's arming line): it reads what `settled_parts` reads and changes
+/// nothing.
+pub(super) fn window_why(a: u64, b: u64) -> Option<[u64; 3]> {
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    let settled = |born: u64| born + super::fe2::SETTLE <= now;
+    let used = |s: &Span| s.used_at.load(Ordering::Acquire).checked_add(super::fe2::SETTLE).is_some_and(|t| t <= now);
+    let g = SPANS.try_read()?;
+    let near = |s: &Span| s.start < b && a < s.end;
+    let live: Vec<(u64, u64)> = g.iter().filter(|s| s.valid && near(s)).map(|s| (s.start, s.end)).collect();
+    let young: Vec<(u64, u64)> = g.iter().filter(|s| near(s) && !(settled(s.born) && used(s))).map(|s| (s.start, s.end)).collect();
+    drop(g);
+    let dead: Vec<(u64, u64)> = GRAVEYARD.try_lock()?.iter().filter(|d| near(&d.span) && !settled(d.span.born)).map(|d| (d.span.start, d.span.end)).collect();
+    Some(split_window(a, b, live, young, dead))
+}
+
+/// `window_why`'s sums from the spans' ranges (any order, overlapping).
+fn split_window(a: u64, b: u64, live: Vec<(u64, u64)>, young: Vec<(u64, u64)>, dead: Vec<(u64, u64)>) -> [u64; 3] {
+    // (Sorted, disjoint, clipped to [a, b).)
+    let norm = |mut v: Vec<(u64, u64)>| {
+        v = v.into_iter().map(|(x, y)| (x.max(a), y.min(b))).filter(|&(x, y)| x < y).collect();
+        v.sort_unstable();
+        let mut m: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+        for (x, y) in v {
+            match m.last_mut() {
+                Some(l) if x <= l.1 => l.1 = l.1.max(y),
+                _ => m.push((x, y)),
+            }
+        }
+        m
+    };
+    let len = |v: &[(u64, u64)]| v.iter().map(|&(x, y)| y - x).sum::<u64>();
+    let inter = |p: &[(u64, u64)], q: &[(u64, u64)]| {
+        let mut out = Vec::new();
+        for &(x, y) in p {
+            for &(s, e) in q {
+                if s.max(x) < e.min(y) {
+                    out.push((s.max(x), e.min(y)));
+                }
+            }
+        }
+        out
+    };
+    let (live, young, dead) = (norm(live), norm(young), norm(dead));
+    let covered_young = inter(&live, &young);
+    let covered_dead = len(&inter(&live, &dead)) - len(&inter(&covered_young, &dead));
+    [(b - a) - len(&live), len(&covered_young), covered_dead]
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_refusal_is_split_into_no_import_a_young_import_and_a_young_dropped_one() {
+    const P: u64 = 0x1000;
+    // [0, 10) pages asked. Live imports [1, 4) and [3, 7); young: [3, 5); dropped young: [4, 6)
+    // and [8, 9) (outside every live import: counted as no import).
+    let w = split_window(0, 10 * P, vec![(3 * P, 7 * P), (P, 4 * P)], vec![(3 * P, 5 * P)], vec![(4 * P, 6 * P), (8 * P, 9 * P)]);
+    assert_eq!(w, [4 * P, 2 * P, P]);
+    // Spans beyond the asked range are clipped.
+    assert_eq!(split_window(2 * P, 3 * P, vec![(0, 100 * P)], vec![], vec![]), [0, 0, 0]);
+    assert_eq!(split_window(2 * P, 3 * P, vec![], vec![(0, 100 * P)], vec![]), [P, 0, 0]);
+}
+
 /// Front end 2 (`fe2::arm_part`, under the arm lock): whether guest [a, b)
 /// is still wholly inside settled live imports (an import listed since the
 /// caller looked is young); None: the lists were busy.

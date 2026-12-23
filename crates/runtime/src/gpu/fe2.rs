@@ -3954,6 +3954,23 @@ const R_BUSY: usize = 7;
 /// The same reasons for C4's own arming (`c4_round`: the pages it offered).
 static C4_NOT_ARMED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// C4's own arming's 'no settled window' pages split (`exec::window_why`): no live import, a
+/// live import not settled, a dropped one not settled.
+static C4_WINDOW_WHY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts `n` pages of [x, y) not armed for want of a settled window; in C4's own arming, also
+/// why.
+fn not_armed_window(x: u64, y: u64, n: u64) {
+    not_armed(R_WINDOW, n);
+    if C4_ARMING.with(|f| f.get()) {
+        if let Some(w) = super::exec::window_why(x, y) {
+            for (k, b) in w.iter().enumerate() {
+                C4_WINDOW_WHY[k].fetch_add(b / PAGE, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Counts `n` pages not armed for reason `k` (C4's own arming apart).
 fn not_armed(k: usize, n: u64) {
     if C4_ARMING.with(|f| f.get()) {
@@ -4516,7 +4533,7 @@ fn arm_run(x: u64, y: u64, frame: u64, armable: &Armable) {
     if !listed {
         not_armed(R_BUSY, (y - x) / PAGE);
     } else if inside < y - x {
-        not_armed(R_WINDOW, (y - x - inside) / PAGE);
+        not_armed_window(x, y, (y - x - inside) / PAGE);
     }
 }
 
@@ -4538,7 +4555,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
             return;
         }
         if super::exec::fe2_settled_over(x, y) != Some(true) {
-            not_armed(R_WINDOW, (y - x) / PAGE);
+            not_armed_window(x, y, (y - x) / PAGE);
             return;
         }
         if held(x, y, frame) {
@@ -4559,7 +4576,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
     // (Still inside settled imports: the caller looked without the arm lock,
     // and an import listed since is young.)
     if super::exec::fe2_settled_over(x, y) != Some(true) {
-        not_armed(R_WINDOW, (y - x) / PAGE);
+        not_armed_window(x, y, (y - x) / PAGE);
         return;
     }
     if held(x, y, frame) {
@@ -8678,7 +8695,7 @@ fn c4_line() -> String {
     let line = if c4_arm_wanted() {
         let na: [u64; 8] = std::array::from_fn(|k| C4_NOT_ARMED[k].load(Ordering::Relaxed));
         line + &format!(
-            "    C4's own arming{} (since boot): {} pages offered, {} armed; not armed: armed already {}, too few clean epochs {}, written lately {}, chunk held {}, no settled window {}, not plain read-write {}, import list busy {}\n",
+            "    C4's own arming{} (since boot): {} pages offered, {} armed; not armed: armed already {}, too few clean epochs {}, written lately {}, chunk held {}, no settled window {} (no live import {}, its import young {}, a dropped import young {}), not plain read-write {}, import list busy {}\n",
             if C4_ARM_OFF.load(Ordering::Relaxed) { " (off)" } else { "" },
             now[X_ARM_TRIED],
             now[X_ARM_DONE],
@@ -8687,6 +8704,9 @@ fn c4_line() -> String {
             na[R_QUIET],
             na[R_HELD],
             na[R_WINDOW],
+            C4_WINDOW_WHY[0].load(Ordering::Relaxed),
+            C4_WINDOW_WHY[1].load(Ordering::Relaxed),
+            C4_WINDOW_WHY[2].load(Ordering::Relaxed),
             na[R_RW],
             na[R_BUSY]
         )
