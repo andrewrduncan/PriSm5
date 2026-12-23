@@ -6901,7 +6901,8 @@ impl Cp {
         let hs_rsrc2 = self.reg(Space::Sh, 0x10B);
         let hs_user = user_n(hs_rsrc2);
         let ds_user = user_n(self.reg(Space::Sh, 0x8B));
-        let instanced = args.instances > 1;
+        // (No room for the parameter among the user SGPRs: the first instance alone is drawn.)
+        let instanced = args.instances > 1 && hs_user + tess::HS_PARAMS + tess::INSTANCE_PARAMS <= 16 && ds_user + tess::DS_PARAMS + tess::INSTANCE_PARAMS <= 32;
         let of_instances = if instanced { tess::INSTANCE_PARAMS } else { 0 };
         let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
             Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
@@ -6909,7 +6910,7 @@ impl Cp {
             Some("indirect arguments".into())
         } else if domain == tess::DOMAIN_ISOLINE {
             Some("isoline domain".into())
-        } else if hs_user + tess::HS_PARAMS + of_instances > 16 || ds_user + tess::DS_PARAMS + of_instances > 32 {
+        } else if hs_user + tess::HS_PARAMS > 16 || ds_user + tess::DS_PARAMS > 32 {
             Some(format!("user SGPRs: HS {hs_user}, DS {ds_user}"))
         } else {
             None
@@ -6924,7 +6925,13 @@ impl Cp {
         }
         // (Numbered through all instances, as the console fills its threadgroups.)
         let per_instance = args.count / in_cp;
-        let patches = per_instance.saturating_mul(args.instances.max(1));
+        if args.instances > 1 && !instanced {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn (user SGPRs: HS {hs_user}, DS {ds_user})", self.name, args.instances);
+            }
+        }
+        let patches = if instanced { per_instance.saturating_mul(args.instances) } else { per_instance };
         if patches == 0 {
             return;
         }
