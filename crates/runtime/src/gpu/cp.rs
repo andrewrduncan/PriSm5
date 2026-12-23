@@ -6493,7 +6493,7 @@ impl Cp {
     /// backends' 64-bit counter at 16-byte steps (`zpass_value`), written in its place in the
     /// stream like any CP write. A title clears a query's counters with a WRITE_DATA before it
     /// begins; that write may be the GPU's (`gpu_cp_write`), and a dump that did not wait its turn
-    /// was wiped by it: the title read counters that were never valid (Silent Hill, 220 queries a
+    /// was wiped by it: the title read counters that were never valid (seen with 220 queries a
     /// frame, 2026-12-23).
     fn zpass_dump(&mut self, a: u64) {
         use super::exec::{ZPASS_BACKENDS, ZPASS_BYTES};
@@ -6626,7 +6626,7 @@ impl Cp {
             e.note_held_reads(reads, 4);
         }
         // A label held back (`late_label`) that this read covers: written, and the work before it
-        // completed. (Madden NFL 27 zeroes a GDS counter's save slot with one at a frame's end and
+        // completed. (A title zeroes a GDS counter's save slot with one at a frame's end and
         // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
         // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
         // A held stretch cannot complete work: it stops before the packet, which runs again once
