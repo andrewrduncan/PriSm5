@@ -34,6 +34,7 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 /// translator. Other settings (e.g. the effective tr_set) enter Spec::hash_as_set
 /// or the file name and can share the store.
 pub(crate) const TRANSLATOR_ENV: &[&str] = &[
+    "DS_PAIR_WAVES",
     "DS_LDS_BARRIERS",
     "DS_REAL_WAVES",
     "DS_VS_OUTLIER_REGS",
