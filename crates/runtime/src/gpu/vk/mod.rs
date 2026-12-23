@@ -388,6 +388,31 @@ pub fn sparse_images() -> bool {
     SPARSE_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A pool of `n` occlusion queries that count samples (`exec/occlusion.rs`); None: the card only
+/// tells whether there were any, or has no room.
+pub fn occlusion_pool(n: u32) -> Option<vk::QueryPool> {
+    let c = ctx();
+    let precise = unsafe { c.instance.get_physical_device_features(c.pdev) }.occlusion_query_precise != 0;
+    let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(n);
+    precise.then(|| unsafe { c.device.create_query_pool(&info, None) }.ok()).flatten()
+}
+
+/// Begins query `q` of `pool`, inside a rendering instance.
+pub fn occlusion_begin(cmd: vk::CommandBuffer, pool: vk::QueryPool, q: u32) {
+    unsafe { ctx().device.cmd_begin_query(cmd, pool, q, vk::QueryControlFlags::PRECISE) }
+}
+
+/// Ends query `q` of `pool`, inside the same rendering instance.
+pub fn occlusion_end(cmd: vk::CommandBuffer, pool: vk::QueryPool, q: u32) {
+    unsafe { ctx().device.cmd_end_query(cmd, pool, q) }
+}
+
+/// The count of query `q` of `pool`, 32 bits of it, to `at` in `to` once the GPU has it; outside
+/// any rendering instance.
+pub fn occlusion_copy(cmd: vk::CommandBuffer, pool: vk::QueryPool, q: u32, to: vk::Buffer, at: u64) {
+    unsafe { ctx().device.cmd_copy_query_pool_results(cmd, pool, q, 1, to, at, 4, vk::QueryResultFlags::WAIT) }
+}
+
 pub fn ctx() -> &'static Ctx {
     CTX.get().expect("Vulkan not initialized")
 }
@@ -1221,6 +1246,7 @@ fn init_inner() -> Result<(), String> {
             .shader_image_gather_extended(core.shader_image_gather_extended != 0)
             .draw_indirect_first_instance(first_instance)
             .robust_buffer_access(true)
+            .occlusion_query_precise(core.occlusion_query_precise != 0)
             .geometry_shader(core.geometry_shader != 0)
             .tessellation_shader(core.tessellation_shader != 0)
             .independent_blend(core.independent_blend != 0)

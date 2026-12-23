@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 pub(crate) mod fastpipe;
+mod occlusion;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -11264,6 +11265,8 @@ enum CpData<'a> {
     /// An occlusion-counter dump: this value for each of `ZPASS_BACKENDS` render backends, 16 bytes
     /// apart; the 8 bytes between them (the pair's other half) are left as they are.
     Counters(u64),
+    /// A query's two dumps, with this query's count (`occlusion::write_pair`).
+    Counted(u32),
 }
 
 /// The render backends an occlusion-counter dump has a counter of.
@@ -16323,6 +16326,8 @@ pub struct Exec {
     late_labels: Vec<(u64, u64, u8)>,
     /// Occlusion-counter dumps not written yet (`gpu_cp_counters`): address, value.
     late_counters: Vec<(u64, u64)>,
+    /// The title's visibility queries with real answers (`exec/occlusion.rs`).
+    occ: occlusion::Queries,
     /// The CP write being recorded belongs to a list whose first one had the barrier
     /// (`write_late_counters`): None outside a list, Some(false) until that one is written.
     counter_list: Option<bool>,
@@ -18347,6 +18352,7 @@ impl Exec {
                 pending_promises: Vec::new(),
                 late_labels: Vec::new(),
                 late_counters: Vec::new(),
+                occ: Default::default(),
                 counter_list: None,
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
@@ -19377,6 +19383,8 @@ impl Exec {
         }
         (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
         self.slots[i].seq = seq;
+        self.occlusion_batch_ends();
+        self.occ.submitted(seq);
         self.open_gen.none_left();
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
@@ -19488,6 +19496,8 @@ impl Exec {
         self.raises = 0;
         self.late_labels.clear();
         self.late_counters.clear();
+        self.occlusion_batch_ends();
+        self.occ.submitted(0);
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -24233,11 +24243,13 @@ impl Exec {
             // (Dumped again before the batch wrote it: the last value stands.)
             self.late_counters.retain(|&(b, _)| b != a);
             if self.recording && self.actions.is_empty() {
+                self.occlusion_dump(a);
                 self.late_counters.push((a, v));
                 LATE_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
                 return true;
             }
         }
+        self.occlusion_batch_ends();
         self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false)
     }
 
@@ -24304,7 +24316,9 @@ impl Exec {
                     let half = if k & 2 == 0 { v } else { end.unwrap_or(0) };
                     (half >> (32 * (k & 1))) as u32
                 });
+                let counted = self.occ.take(a);
                 let done = match end {
+                    Some(_) if counted.is_some() => self.gpu_cp_store(a, 16 * ZPASS_BACKENDS, CpData::Counted(counted.unwrap_or(0)), None, false),
                     Some(_) => self.gpu_cp_store(a, 16 * ZPASS_BACKENDS, CpData::Words(&words), None, false),
                     None => self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false),
                 };
@@ -24380,7 +24394,7 @@ impl Exec {
         }
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
+            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) | CpData::Counted(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -24422,7 +24436,7 @@ impl Exec {
             return false;
         }
         let from = match what {
-            CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) => None,
+            CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) | CpData::Counted(_) => None,
             CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
@@ -24504,6 +24518,7 @@ impl Exec {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
+                CpData::Counted(q) => occlusion::write_pair(cmd, to, at, q),
                 CpData::Counters(v) => (0..ZPASS_BACKENDS).for_each(|rb| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * rb, &v.to_le_bytes())),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
@@ -29996,7 +30011,7 @@ fn zpass_line() -> String {
     if gpu + cpu == 0 {
         return String::new();
     }
-    format!("    occlusion counters: {gpu} dumps written by the GPU in order with its work, {cpu} by the CPU (every query reads visible); held back {}, written in {} lists, {} writes left to the CPU\n", LATE_COUNTERS[0].load(Ordering::Relaxed), LATE_COUNTERS[1].load(Ordering::Relaxed), LATE_COUNTERS[2].load(Ordering::Relaxed))
+    format!("    occlusion counters: {gpu} dumps written by the GPU in order with its work, {cpu} by the CPU (every query reads visible); held back {}, written in {} lists, {} writes left to the CPU{}\n", LATE_COUNTERS[0].load(Ordering::Relaxed), LATE_COUNTERS[1].load(Ordering::Relaxed), LATE_COUNTERS[2].load(Ordering::Relaxed), occlusion::line())
 }
 
 /// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
