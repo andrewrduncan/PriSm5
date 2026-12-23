@@ -20,9 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static FOUND: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 /// Programs in `FOUND` (none: `bits` takes no lock).
 static FOUND_N: AtomicU64 = AtomicU64::new(0);
-/// Programs given the page-table read, resources, and stage preparations that took them (for
-/// the status line).
-pub static HOLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Programs given the page-table read, resources, stage preparations that took them, and of
+/// the resources those whose program read nothing else through the page table (for the
+/// status line).
+pub static HOLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Resources of program `addr` read through the page table (`Spec::gpu_res`).
 pub fn bits(addr: u64) -> u64 {
@@ -39,8 +40,8 @@ pub fn known(addr: u64, r: usize) -> bool {
 
 /// Notes resource `r` of program `addr` as read through the page table from its next
 /// preparation on: the switches' generation moves, so stages prepared or templated before are
-/// prepared again.
-pub fn note(addr: u64, r: usize) {
+/// prepared again. `paged`: the program reads other memory through the page table already.
+pub fn note(addr: u64, r: usize, paged: bool) {
     if r >= 64 {
         return;
     }
@@ -59,29 +60,14 @@ pub fn note(addr: u64, r: usize) {
         FOUND_N.fetch_add(1, Ordering::Relaxed);
         HOLES[0].fetch_add(1, Ordering::Relaxed);
     }
-    HOLES[1].fetch_add(1, Ordering::Relaxed);
+    let n = HOLES[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if !paged {
+        HOLES[3].fetch_add(1, Ordering::Relaxed);
+    }
     super::tune::moved();
-    if HOLES[1].load(Ordering::Relaxed) <= 16 {
-        crate::info!("gpu: program {addr:#x}: resource {r} goes on past a hole in the guest's mappings: read through the page table from now on");
+    if n <= 64 {
+        crate::info!("gpu: program {addr:#x}: resource {r} goes on past a hole in the guest's mappings: read through the page table from now on{}", if paged { "" } else { " (its first read through it)" });
     }
-}
-
-/// Programs whose buffer goes on past a hole but which don't read through the page table
-/// otherwise (`Output::guest_reads`): left with the short binding, logged once each (up to 16).
-pub fn refused(addr: u64, r: usize) {
-    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock();
-    if seen.len() < 16 && !seen.contains(&(addr, r)) {
-        seen.push((addr, r));
-        crate::warn!("gpu: program {addr:#x}: resource {r} goes on past a hole in the guest's mappings, but the program reads nothing else through the page table: left bound up to the hole");
-    }
-}
-
-/// Whether the guest has memory mapped in [`run_end`, `end`), behind the end of the mapped run a
-/// binding from its base stops at (`mappings`: (start, end, usable) in address order; usable:
-/// not a reservation, accessible).
-pub fn mapped_behind(run_end: u64, end: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> bool {
-    mappings.into_iter().any(|(s, e, usable)| usable && s < end && e > run_end)
 }
 
 /// The bytes of [`base`, `base + size`) up to the end of the last usable mapping in it
@@ -123,11 +109,11 @@ pub fn guest_mapped_behind(run_end: u64, end: u64) -> bool {
 
 /// Status line part ("" while none).
 pub fn line() -> String {
-    let [p, r, n] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
+    let [p, r, n, first] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
     if r == 0 {
         return String::new();
     }
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs, {n} stage preparations (front end 2's mirror off for them)\n")
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them)\n")
 }
 
 #[cfg(test)]
@@ -183,9 +169,9 @@ mod tests {
     fn a_noted_resource_is_read_through_the_page_table() {
         let addr = 0x8000_dead_0000;
         assert_eq!(bits(addr), 0);
-        note(addr, 3);
-        note(addr, 3);
-        note(addr, 70);
+        note(addr, 3, true);
+        note(addr, 3, true);
+        note(addr, 70, false);
         assert_eq!(bits(addr), 1 << 3);
         assert!(known(addr, 3) && !known(addr, 2));
     }
