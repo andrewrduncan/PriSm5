@@ -29792,12 +29792,12 @@ pub fn pool_chain_line() -> String {
 
 /// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
 fn tess_line() -> String {
-    use super::cp::{TESS_DRAWS, TESS_INSTANCED, TESS_REFUSED, TESS_UNCULLED};
-    let [draws, instanced, unculled, refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_REFUSED].map(|c| c.load(Ordering::Relaxed));
+    use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_INSTANCED, TESS_REFUSED, TESS_UNCULLED};
+    let [draws, instanced, unculled, appended, refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED].map(|c| c.load(Ordering::Relaxed));
     if draws + refused == 0 {
         return String::new();
     }
-    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too), {refused} skipped\n")
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data), {refused} skipped\n")
 }
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
