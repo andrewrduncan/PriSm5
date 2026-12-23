@@ -9356,9 +9356,20 @@ static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
 /// 2026-12-17.
+///
+/// Not on Metal by default: there a batch's prologue is not ordered after the work of the
+/// batch before it, and a clamp in it read arguments that work was still writing. Madden 27
+/// (2026-12-23): a dispatch whose arguments the batch before had written read last frame's
+/// values ([0xFFFFFFFF; 3], [786432; 3], the data of programs that write over them later),
+/// none with the clamp in the batch behind its barrier. `DS_CLAMP_EARLY=1`: in the prologue there
+/// too.
 fn clamp_early() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_CLAMP_EARLY").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_CLAMP_EARLY").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !cfg!(gpu_metal),
+    })
 }
 
 fn clamp_pipe() -> Result<&'static MergePipe, String> {
@@ -20657,7 +20668,7 @@ impl Exec {
                 // (Guest memory's words now: the GPU's own write of them may not have reached it.)
                 let read: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add((CLAMP_SLOTS + slot) as usize * 4 + k)) }).collect();
                 let g: Option<Vec<u32>> = super::cp::guest_readable(za, 12).then(|| (0..3).map(|k| unsafe { std::ptr::read_volatile((za as *const u32).add(k)) }).collect());
-                crate::info!("gpu[{}]: a clamped dispatch of cs {zcs:#x} was zeroed on the GPU (read as {read:?} (0s: a program's size slot); its slot now {:?}; arguments at {za:#x}, guest memory now {g:?}; images over them [{}])", self.name, w, super::images::with(|im| im.covering_report(za, 12)));
+                crate::info!("gpu[{}]: a clamped dispatch of cs {zcs:#x} was zeroed on the GPU (read as {read:?} (0s: a program's size slot); its slot now {:?}; arguments at {za:#x}, guest memory now {g:?}; images over them [{}]; written bindings over them (DS_WRITE_JOURNAL=1): [{}])", self.name, w, super::images::with(|im| im.covering_report(za, 12)), journal_for(za, 12));
             }
         }
         self.clamp_cs[slot as usize] = (cs, a);
