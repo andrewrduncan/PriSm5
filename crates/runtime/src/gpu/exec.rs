@@ -8875,6 +8875,35 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 pub static LATE_LABELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Whether one of the labels held back (address, value, bytes) lies in one of `reads`
 /// (address, bytes).
+/// Whether the words of an occlusion-counter dump at `a` (8 bytes of each 16) lie partly in those of
+/// a dump at `b`: neither the same words nor the other half of the pairs.
+fn counters_cross(a: u64, b: u64) -> bool {
+    a != b && a < b + ZPASS_BYTES && b < a + ZPASS_BYTES && a.abs_diff(b) != 8
+}
+
+/// Whether one of the occlusion-counter dumps `held` (address, value) has bytes in [a, a + n).
+fn counters_in(held: &[(u64, u64)], a: u64, n: u64) -> bool {
+    held.iter().any(|&(c, _)| c < a + n && a < c + ZPASS_BYTES)
+}
+
+/// The dumps held back as single writes: a query's begin and end, 8 bytes apart, become one write
+/// of both (`(address, begin, Some(end))`).
+fn counter_pairs(held: &[(u64, u64)]) -> Vec<(u64, u64, Option<u64>)> {
+    let at: HashMap<u64, u64> = held.iter().copied().collect();
+    held.iter()
+        .filter(|(a, _)| !(at.contains_key(&a.wrapping_sub(8)) && !at.contains_key(&a.wrapping_sub(16))))
+        .map(|&(a, v)| (a, v, at.get(&(a + 8)).copied().filter(|_| !at.contains_key(&a.wrapping_sub(8)))))
+        .collect()
+}
+
+#[test]
+fn a_querys_two_dumps_become_one_write() {
+    assert_eq!(counter_pairs(&[(0x1000, 1), (0x1008, 2), (0x2000, 3), (0x3008, 4)]), vec![(0x1000, 1, Some(2)), (0x2000, 3, None), (0x3008, 4, None)]);
+    assert!(!counters_cross(0x1000, 0x1000) && !counters_cross(0x1000, 0x1008) && !counters_cross(0x1008, 0x1000));
+    assert!(counters_cross(0x1000, 0x1010) && !counters_cross(0x1000, 0x1000 + ZPASS_BYTES));
+    assert!(counters_in(&[(0x1000, 1)], 0x10F0, 8) && !counters_in(&[(0x1000, 1)], 0x10F8, 8));
+}
+
 fn labels_in_reads(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
     labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
 }
@@ -15604,6 +15633,11 @@ pub struct Exec {
     pending_promises: Vec<(u64, u64, u8)>,
     /// Plain labels not written yet (`late_label`): address, value, bytes.
     late_labels: Vec<(u64, u64, u8)>,
+    /// Occlusion-counter dumps not written yet (`gpu_cp_counters`): address, value.
+    late_counters: Vec<(u64, u64)>,
+    /// The CP write being recorded belongs to a list whose first one had the barrier
+    /// (`write_late_counters`): None outside a list, Some(false) until that one is written.
+    counter_list: Option<bool>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
@@ -17624,6 +17658,8 @@ impl Exec {
                 begun_usage: [0; 4],
                 pending_promises: Vec::new(),
                 late_labels: Vec::new(),
+                late_counters: Vec::new(),
+                counter_list: None,
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
                 pending: Default::default(),
@@ -18760,6 +18796,7 @@ impl Exec {
         self.actions.clear();
         self.raises = 0;
         self.late_labels.clear();
+        self.late_counters.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -23450,7 +23487,24 @@ impl Exec {
 
     /// An occlusion-counter dump of `v` at `a` that follows earlier GPU work, performed as
     /// `gpu_cp_write`'s writes are. False: not possible here.
+    ///
+    /// Held back until something can tell, as the plain labels are (`late_label`), and written with
+    /// the others of its batch behind one barrier (`write_late_counters`): the event orders nothing,
+    /// and the title learns that a query is done from a label after it. Written one by one, each
+    /// ended the render pass and waited for all earlier work (Silent Hill: 825 a frame).
     pub fn gpu_cp_counters(&mut self, a: u64, v: u64) -> bool {
+        if self.recording && self.actions.is_empty() && self.unimported.is_empty() && late_labels_on() && a % 8 == 0 && self.late_counters.len() < 4096 && !super::cp::cp_waited(a) && !super::homes::overlaps(a, ZPASS_BYTES) && span(a, ZPASS_BYTES).is_some() {
+            if self.late_counters.iter().any(|&(b, _)| counters_cross(a, b)) {
+                self.write_late_counters();
+            }
+            // (Dumped again before the batch wrote it: the last value stands.)
+            self.late_counters.retain(|&(b, _)| b != a);
+            if self.recording && self.actions.is_empty() {
+                self.late_counters.push((a, v));
+                LATE_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false)
     }
 
@@ -23502,8 +23556,52 @@ impl Exec {
         true
     }
 
-    /// Writes the labels held back (`late_label`), in the order of their last values.
+    /// Writes the occlusion-counter dumps held back (`gpu_cp_counters`): all behind the first
+    /// one's barrier, a query's begin and end in one write.
+    fn write_late_counters(&mut self) {
+        if self.late_counters.is_empty() {
+            return;
+        }
+        LATE_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        let mut behind = false;
+        for (a, v, end) in counter_pairs(&std::mem::take(&mut self.late_counters)) {
+            if self.recording && self.actions.is_empty() {
+                self.counter_list = Some(behind);
+                let words: [u32; 4 * ZPASS_BACKENDS as usize] = std::array::from_fn(|k| {
+                    let half = if k & 2 == 0 { v } else { end.unwrap_or(0) };
+                    (half >> (32 * (k & 1))) as u32
+                });
+                let done = match end {
+                    Some(_) => self.gpu_cp_store(a, 16 * ZPASS_BACKENDS, CpData::Words(&words), None, false),
+                    None => self.gpu_cp_store(a, ZPASS_BYTES, CpData::Counters(v), None, false),
+                };
+                self.counter_list = None;
+                if done {
+                    behind = true;
+                    continue;
+                }
+            }
+            // (Not by the GPU: by the CPU once the batch completed.)
+            LATE_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+            self.actions.push(Box::new(move || {
+                for (at, v) in [(a, Some(v)), (a + 8, end)] {
+                    let Some(v) = v else { continue };
+                    for rb in 0..ZPASS_BACKENDS {
+                        unsafe { ((at + 16 * rb) as *mut u64).write_unaligned(v) };
+                    }
+                }
+                super::resident::cp_wrote(a, 16 * ZPASS_BACKENDS);
+                if super::fe2::on() {
+                    super::fe2::invalidate(a, 16 * ZPASS_BACKENDS);
+                }
+            }));
+        }
+    }
+
+    /// Writes the labels held back (`late_label`), in the order of their last values, after the
+    /// occlusion counters held back: a title reads those once it sees a label.
     pub fn write_late_labels(&mut self) {
+        self.write_late_counters();
         if self.late_labels.is_empty() {
             return;
         }
@@ -23532,16 +23630,21 @@ impl Exec {
 
     /// Whether a label held back (`late_label`) lies in one of `reads`.
     pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
-        labels_in_reads(&self.late_labels, reads)
+        labels_in_reads(&self.late_labels, reads) || reads.iter().any(|&(a, n)| counters_in(&self.late_counters, a, n))
     }
 
     /// Whether a label at `a` is held back (`late_label`).
     pub fn label_is_late(&self, a: u64) -> bool {
-        self.late_labels.iter().any(|l| l.0 & !7 == a & !7)
+        self.late_labels.iter().any(|l| l.0 & !7 == a & !7) || counters_in(&self.late_counters, a, 4)
     }
 
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
-        self.write_late_labels();
+        // (A plain write elsewhere tells nobody that a counter dump before it is done: the dumps
+        // held back stay so past it, the clear of the next query between two of them.)
+        let reads_held = matches!(what, CpData::Copy(src) if counters_in(&self.late_counters, src, bytes));
+        if self.counter_list.is_none() && (end_of_pipe || label.is_some() || !self.late_labels.is_empty() || reads_held || counters_in(&self.late_counters, a, bytes)) {
+            self.write_late_labels();
+        }
         let data = match what {
             CpData::Words(w) => w,
             CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
@@ -23737,7 +23840,10 @@ impl Exec {
             // (What a copy reads counts like what it writes.)
             let source = if let CpData::Copy(src) = what { Some(src) } else { None };
             let touched = |x: u64| self.written_since_barrier(x, bytes) || self.cpw_overlaps(x, bytes);
-            let before = !lazy || counts || self.barrier_wanted || touched(a) || source.is_some_and(touched);
+            let before = match self.counter_list {
+                Some(listed) => !listed,
+                None => !lazy || counts || self.barrier_wanted || touched(a) || source.is_some_and(touched),
+            };
             // (Right after front end 2's write-back none: see above.)
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -29103,13 +29209,17 @@ pub fn pool_chain_line() -> String {
     )
 }
 
+/// Occlusion-counter dumps held back (`Exec::gpu_cp_counters`), the lists they were written in, and
+/// those left to the CPU.
+static LATE_COUNTERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Status line of the occlusion counters' dumps (`Cp::zpass_dump`), empty without any.
 fn zpass_line() -> String {
     let [gpu, cpu] = [0, 1].map(|k| super::cp::ZPASS_DUMPS[k].load(Ordering::Relaxed));
     if gpu + cpu == 0 {
         return String::new();
     }
-    format!("    occlusion counters: {gpu} dumps written by the GPU in order with its work, {cpu} by the CPU (every query reads visible)\n")
+    format!("    occlusion counters: {gpu} dumps written by the GPU in order with its work, {cpu} by the CPU (every query reads visible); held back {}, written in {} lists, {} writes left to the CPU\n", LATE_COUNTERS[0].load(Ordering::Relaxed), LATE_COUNTERS[1].load(Ordering::Relaxed), LATE_COUNTERS[2].load(Ordering::Relaxed))
 }
 
 pub fn status() -> String {
