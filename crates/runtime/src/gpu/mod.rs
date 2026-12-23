@@ -4576,6 +4576,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&dmempool::line());
     s.push_str(&segreserve::line());
     s.push_str(&still::line());
+    s.push_str(&shaders::invalid_format_line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
     let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if open != [0; 2] {

@@ -3430,6 +3430,45 @@ fn bvh_miss_names_programs() {
 
 /// Written null T#s bound as null storage views (`prepare`).
 static NULL_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `t` names IMG_FORMAT_INVALID (format 0) with other words not all zero (an all-zero T#
+/// is null as it is): the hardware reads such an image as 0 and drops its stores, as a null T#.
+fn invalid_format(t: &Tsharp) -> bool {
+    t.format == 0 && t.raw != [0; 8]
+}
+
+/// Preparations that bound an image of IMG_FORMAT_INVALID as a null one, by program.
+static INVALID_FORMATS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+fn note_invalid_format(addr: u64) {
+    *INVALID_FORMATS.lock().get_or_insert_with(HashMap::new).entry(addr).or_default() += 1;
+}
+
+/// The status line of `INVALID_FORMATS`: how many, and the programs most often.
+pub fn invalid_format_line() -> String {
+    let g = INVALID_FORMATS.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<(u64, u64)> = m.iter().map(|(&a, &n)| (a, n)).collect();
+    v.sort_by_key(|&(a, n)| (std::cmp::Reverse(n), a));
+    let named: Vec<String> = v.iter().take(8).map(|(a, n)| format!("{a:#x} {n}x")).collect();
+    format!("    images of format 0 (IMG_FORMAT_INVALID) bound as null ones, read as 0 and stores dropped: {} preparations of {} programs; the most: {}\n", v.iter().map(|x| x.1).sum::<u64>(), v.len(), named.join(", "))
+}
+
+#[test]
+fn an_image_of_format_0_is_a_null_one_whatever_else_it_holds() {
+    // Format 0 with an address and a size left in it: null.
+    let mut w = [0u32; 8];
+    w[0] = 0x0012_3400;
+    w[2] = (255 << 14) | 127;
+    w[3] = 9 << 28;
+    assert!(invalid_format(&Tsharp::decode(&w)));
+    // All zero: null already, not counted as format 0.
+    assert!(!invalid_format(&Tsharp::decode(&[0; 8])));
+    // A real format: unchanged.
+    w[1] = 56 << 20;
+    let t = Tsharp::decode(&w);
+    assert!(t.format != 0 && !invalid_format(&t));
+}
 static FMT_PENDING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Keys whose background making failed: made in place from then on (which
 /// reports the error).
@@ -9218,7 +9257,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // dimension. So is any entry picked from a table that the program does not reach
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
-                let null = !t.has_address() || t.dim().is_none();
+                // A T# of IMG_FORMAT_INVALID (0) is null too, whatever address and size are left in
+                // it (`invalid_format`): a binding of one took the whole draw with it (GT7, one
+                // line a run).
+                let invalid = invalid_format(&t);
+                let null = !t.has_address() || t.dim().is_none() || invalid;
+                if invalid && (!res.written || super::hal::caps().robust_null) {
+                    note_invalid_format(addr);
+                }
                 // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
