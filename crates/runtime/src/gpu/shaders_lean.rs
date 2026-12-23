@@ -406,11 +406,14 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
 }
 
 /// With `DS_LEAN_TWICE`: cycles of a lean preparation's phases [plan and reader, resources,
-/// depth views and translation, scalar loads and SGPR data, result], and preparations timed.
-static PHASES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// depth views and translation, scalar loads and SGPR data, result], preparations timed, and the
+/// resources phase's parts [their words found and read, buffers made, images and samplers made].
+static PHASES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// With `DS_LEAN_TWICE`: the resources of the preparations timed.
+static RES_TIMED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static PHASE_LOCAL: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+    static PHASE_LOCAL: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
     /// The preparation in progress is the first of the two (`DS_LEAN_TWICE`): its phases are timed.
     static PHASE_FIRST: Cell<bool> = const { Cell::new(true) };
 }
@@ -462,7 +465,7 @@ pub fn reset_cycles() {
             c.store(0, Ordering::Relaxed);
         }
     }
-    for c in PHASES.iter().chain(REPEATS.iter()) {
+    for c in PHASES.iter().chain(REPEATS.iter()).chain([&RES_TIMED]) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -517,6 +520,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         pool::put_addrs(res_addrs);
         STATS[3].fetch_add(1, Ordering::Relaxed);
     };
+    // (The resources phase's parts, `PHASES[6..9]`.)
+    let mut part = [0u64; 3];
+    let mut tr0 = if phases { crate::hostarch::cycles() } else { 0 };
+    let mut lap = |k: usize| {
+        if phases {
+            let t = crate::hostarch::cycles();
+            part[k] += t.wrapping_sub(tr0);
+            tr0 = t;
+        }
+    };
     for (i, r) in lp.res.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match r.first {
@@ -551,6 +564,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 }
             }
         }
+        lap(0);
         match r.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
@@ -588,6 +602,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 };
                 specs.push(ResSpec::Buffer { format, dst_sel });
                 resources.push(Resolved::Buffer(v));
+                lap(1);
             }
             ResKind::Global => {
                 specs.push(ResSpec::Global);
@@ -616,6 +631,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::null_shape(lp.key, i, dim) };
                     specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                    lap(2);
                     continue;
                 }
                 let Some(dim) = dim else { unreachable!("an image without a type is none") };
@@ -635,10 +651,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
                 specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
+                lap(2);
             }
             ResKind::Sampler => {
                 specs.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
+                lap(2);
             }
             ResKind::ImageTable => {
                 FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
@@ -646,6 +664,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 return None;
             }
         }
+    }
+    if phases {
+        PHASE_LOCAL.with(|c| {
+            let mut v = c.get();
+            for k in 0..3 {
+                v[6 + k] += part[k];
+            }
+            c.set(v);
+        });
+        RES_TIMED.fetch_add(lp.res.len() as u64, Ordering::Relaxed);
     }
     mark(1);
     // Depth views for the images comparison instructions sample.
@@ -768,7 +796,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 for (a, b) in PHASES.iter().zip(v.iter()) {
                     a.fetch_add(*b, Ordering::Relaxed);
                 }
-                v = [0; 6];
+                v = [0; 9];
             }
             c.set(v);
         });
@@ -1173,9 +1201,9 @@ pub fn status() -> String {
     } else {
         let ns = |c: u64| c as f64 * 1e9 / hz / ph[5] as f64;
         format!(
-            "    lean preparation by phase (`DS_LEAN_TWICE`, {} timed): plan and reader {:.0} ns, resources {:.0}, depth views and translation {:.0}, scalar loads and SGPR data {:.0}, result {:.0}
+            "    lean preparation by phase (`DS_LEAN_TWICE`, {} timed): plan and reader {:.0} ns, resources {:.0} (their words found and read {:.0}, buffers {:.0}, images and samplers {:.0}; {:.1} resources each), depth views and translation {:.0}, scalar loads and SGPR data {:.0}, result {:.0}
 ",
-            ph[5], ns(ph[0]), ns(ph[1]), ns(ph[2]), ns(ph[3]), ns(ph[4])
+            ph[5], ns(ph[0]), ns(ph[1]), ns(ph[6]), ns(ph[7]), ns(ph[8]), RES_TIMED.load(Ordering::Relaxed) as f64 / ph[5] as f64, ns(ph[2]), ns(ph[3]), ns(ph[4])
         )
     };
     let r: Vec<u64> = REPEATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
