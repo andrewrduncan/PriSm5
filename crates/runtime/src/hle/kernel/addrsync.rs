@@ -119,6 +119,12 @@ sysv! {
         first_call("Wait64", || format!("{addr:#x} {expected:#x} {timeout:p} {a3:#x}"));
         wait(addr, expected, timeout, 8)
     }
+    /// The word's size is not in the name. The caller read (libc.prx's call_once, 2K27) loads 64
+    /// bits, passes the value 1 for them, no timeout, and looks at the word again after it.
+    fn sceKernelSyncOnAddressWait(addr: u64, expected: u64, timeout: *mut u32, a3: u64) -> i32 {
+        first_call("Wait", || format!("{addr:#x} {expected:#x} {timeout:p} {a3:#x}"));
+        wait(addr, expected, timeout, 8)
+    }
     fn sceKernelSyncOnAddressWake(addr: u64, a1: u64, a2: u64) -> i32 {
         first_call("Wake", || format!("{addr:#x} {a1:#x} {a2:#x}"));
         wake(addr)
@@ -128,7 +134,7 @@ sysv! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelSyncOnAddressWait8, sceKernelSyncOnAddressWait16, sceKernelSyncOnAddressWait32,
-        sceKernelSyncOnAddressWait64, sceKernelSyncOnAddressWake,
+        sceKernelSyncOnAddressWait64, sceKernelSyncOnAddressWait, sceKernelSyncOnAddressWake,
     ]);
 }
 

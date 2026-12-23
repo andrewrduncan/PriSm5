@@ -32,6 +32,8 @@ pub mod fiber;
 pub mod libc_internal;
 #[path = "libs/missing.rs"]
 pub mod missing;
+#[path = "libs/ngs2.rs"]
+pub mod ngs2;
 #[path = "libs/online.rs"]
 pub mod online;
 #[path = "libs/ps5svc.rs"]
@@ -60,6 +62,7 @@ pub fn register(r: &mut super::Registry) {
     json2::register(r);
     fiber::register(r);
     audio2::register(r);
+    ngs2::register(r);
     ps5svc::register(r);
     app::register(r);
     online::register(r);
