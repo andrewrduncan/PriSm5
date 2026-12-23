@@ -575,14 +575,13 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     true
 }
 
-/// Which buttons open the panel: PriSm5 OS's choice (`dsconfig::panel_button::ENV`), read once.
+/// Which buttons open the panel: PriSm5 OS's choice (`dsconfig::panel_button::ENV`; Automatic:
+/// View + Menu only under Steam), read once.
 fn buttons() -> PanelButton {
     static CHOICE: std::sync::OnceLock<PanelButton> = std::sync::OnceLock::new();
     *CHOICE.get_or_init(|| {
         let b = PanelButton::from_env();
-        if b != PanelButton::Either {
-            crate::info!("panel: opened by {} (PriSm5 OS's Settings)", b.label());
-        }
+        crate::info!("panel: opened by {}", b.label());
         b
     })
 }

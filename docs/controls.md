@@ -50,8 +50,17 @@ While the panel is open the game keeps running and gets no input. Clicking in it
 
 The PS / Guide button may also belong to the system:
 
-- **Steam** (Gaming Mode, Big Picture, or a game added to Steam): Steam's overlay opens on the same press. Choose **View + Menu only** (below). In desktop Steam, Settings, Controller, **Guide Button Focuses Steam** can also be turned off; in Gaming Mode the button stays Steam's.
+- **Steam** (SteamOS's Gaming Mode, Big Picture, or a game started from Steam): Steam's overlay opens on the same press, so there the PS / Guide button is left to Steam and **holding View and Menu opens the panel** (the Automatic choice, below).
 - **Windows:** Xbox Game Bar may open on the same press. Turn that off in Settings, Gaming, Game Bar ("Allow your controller to open Game Bar"), or choose View + Menu only. An Xbox controller's Guide button needs XInput 1.4 (every Windows 10 and 11 PC has it); without it, hold View and Menu.
 - **macOS:** the system may take the PS button for itself (System Settings, Game Controllers).
 
-**Which buttons open the panel** is a choice in PriSm5 OS, Settings, **Open the in-game menu with**: PS / Guide or View + Menu (the default), PS / Guide button only, or View + Menu only. With PS / Guide button only, View and Menu held together reach the game as usual. Games started without PriSm5 OS use the default.
+**Which buttons open the panel** is a choice in PriSm5 OS, Settings, **Open the in-game menu with**:
+
+| Choice | Opens the panel |
+|---|---|
+| Automatic (the default) | Under Steam: View + Menu held. Elsewhere: the PS / Guide button, or View + Menu held |
+| PS / Guide or View + Menu | Either, also under Steam |
+| PS / Guide button only | The PS / Guide button; View and Menu held together reach the game as usual |
+| View + Menu only | View + Menu held, everywhere |
+
+Games started without PriSm5 OS use Automatic.
