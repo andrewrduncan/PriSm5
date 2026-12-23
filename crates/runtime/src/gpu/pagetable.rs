@@ -947,8 +947,46 @@ pub fn page_in_misses() {
     }
 }
 
-/// Reads through a zero pointer recorded so far (`PT_NULL_READ`), and lines written for them.
+/// Reads through a zero pointer recorded so far (`PT_NULL_READ`).
 static NULL_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Records of a read through a zero pointer logged per program and pc (`note_null_read`): one
+/// program's reads once a flip filled a run's lines and hid every other (a title's match).
+const NULL_READ_LINES: u32 = 2;
+/// Places (program tag, pc) logged at most.
+const NULL_READ_PLACES: usize = 64;
+
+/// Whether this record of (`tag`, `pc`) is logged: the first `NULL_READ_LINES` of each place, for
+/// up to `NULL_READ_PLACES` places.
+fn null_read_logged(tag: u32, pc: u32) -> bool {
+    static SEEN: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+    null_read_count(&mut SEEN.lock(), tag, pc)
+}
+
+fn null_read_count(seen: &mut Vec<(u32, u32, u32)>, tag: u32, pc: u32) -> bool {
+    if let Some(e) = seen.iter_mut().find(|e| e.0 == tag && e.1 == pc) {
+        e.2 += 1;
+        return e.2 <= NULL_READ_LINES;
+    }
+    if seen.len() >= NULL_READ_PLACES {
+        return false;
+    }
+    seen.push((tag, pc, 1));
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn zero_pointer_reads_are_logged_per_place() {
+    let mut seen = Vec::new();
+    let logged: Vec<bool> = [(1, 8), (1, 8), (1, 8), (2, 8), (1, 12), (2, 8), (2, 8)].iter().map(|&(t, p)| null_read_count(&mut seen, t, p)).collect();
+    assert_eq!(logged, [true, true, false, true, true, true, false]);
+    for k in 0..NULL_READ_PLACES as u32 {
+        null_read_count(&mut seen, 100 + k, 0);
+    }
+    assert!(!null_read_count(&mut seen, 999, 0), "places are capped");
+    assert!(null_read_count(&mut seen, 1, 12), "a known place still logs its second");
+}
 
 /// Once a flip (`DS_TRACE_PT_NULL=1`): the record of the first read below `PT_NULL_BELOW` since the last look (a load
 /// through a pointer that read 0), logged with the program its tag names (`exec::tagged_program`)
@@ -967,10 +1005,11 @@ fn note_null_read() {
     let (tag, pc, lo, hi) = unsafe { (std::ptr::read_volatile(t.feedback.add(w + 1)), std::ptr::read_volatile(t.feedback.add(w + 2)), std::ptr::read_volatile(t.feedback.add(w + 4)), std::ptr::read_volatile(t.feedback.add(w + 5))) };
     ready.store(0, Ordering::Release);
     claimed.store(0, Ordering::Release);
-    if NULL_READS.fetch_add(1, Ordering::Relaxed) < 64 {
+    let n = NULL_READS.fetch_add(1, Ordering::Relaxed) + 1;
+    if null_read_logged(tag, pc) {
         let at = (hi as u64) << 32 | lo as u64;
         let program = super::exec::tagged_program(tag).map_or_else(|| "a program not named yet".to_string(), |a| format!("program {a:#x}"));
-        crate::info!("gpu: guest page table: {at:#x} read through a zero pointer by {program} (tag {tag:#010x}) at pc {pc:#x}; batch {} completed", super::exec::completed_seq());
+        crate::info!("gpu: guest page table: {at:#x} read through a zero pointer by {program} (tag {tag:#010x}) at pc {pc:#x}; batch {} completed; record {n} of the run", super::exec::completed_seq());
     }
     // The first record of each program: its code to past the read, once.
     static LISTED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
